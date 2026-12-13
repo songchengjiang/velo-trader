@@ -16,7 +16,35 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::protocol::CommandError;
+use crate::protocol::{CommandError, SmartOrderSummary};
+
+/// Wire capability token enabling TS strategy local smart-order APIs (`Chase`, `Swarm`,
+/// `LocalTwap`, `CancelAlgo`, `Algos`) and parent smart-order lifecycle events.
+pub const CAPABILITY_SMART_ORDERS: &str = "smart_orders";
+
+/// Default capabilities advertised by a current `velod` host in `Start.capabilities`.
+#[must_use]
+pub fn host_default_capabilities() -> BTreeSet<String> {
+    BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()])
+}
+
+/// Default capabilities advertised by a current `velo-runner` strategy host in `Ready.capabilities`.
+#[must_use]
+pub fn runner_default_capabilities() -> BTreeSet<String> {
+    BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()])
+}
+
+/// Computes the effective negotiated capabilities (`Start.capabilities ∩ Ready.capabilities`).
+#[must_use]
+pub fn negotiate_capabilities(
+    host_capabilities: &BTreeSet<String>,
+    runner_capabilities: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    host_capabilities
+        .intersection(runner_capabilities)
+        .cloned()
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -27,6 +55,8 @@ pub enum StrategyHostRequest {
         bar_type: Option<BarType>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         indicator_bars: BTreeMap<String, BarType>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        capabilities: BTreeSet<String>,
     },
     Quote {
         quote: QuoteTick,
@@ -64,6 +94,8 @@ pub enum StrategyHostReply {
         indicators: StrategyIndicatorSubscriptions,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         execution_callbacks: bool,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        capabilities: BTreeSet<String>,
     },
     Completed {
         logs: Vec<String>,
@@ -83,6 +115,15 @@ pub enum StrategyHostReply {
     },
 }
 
+/// Parent smart-order lifecycle update delivered to the owning strategy instance when the
+/// `smart_orders` capability has been negotiated by both host and runner.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartOrderEvent {
+    pub strategy_id: StrategyId,
+    pub instrument_id: InstrumentId,
+    pub parent: SmartOrderSummary,
+}
+
 /// Strategy-owned execution events backed by the corresponding Nautilus model types.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "data")]
@@ -96,6 +137,7 @@ pub enum StrategyExecutionEvent {
     PositionOpened(PositionOpened),
     PositionChanged(PositionChanged),
     PositionClosed(PositionClosed),
+    SmartOrderUpdated(Box<SmartOrderEvent>),
 }
 
 impl StrategyExecutionEvent {
@@ -110,7 +152,13 @@ impl StrategyExecutionEvent {
             Self::PositionOpened(e) => (e.strategy_id, e.instrument_id),
             Self::PositionChanged(e) => (e.strategy_id, e.instrument_id),
             Self::PositionClosed(e) => (e.strategy_id, e.instrument_id),
+            Self::SmartOrderUpdated(e) => (e.strategy_id, e.instrument_id),
         }
+    }
+
+    #[must_use]
+    pub const fn is_smart_order_event(&self) -> bool {
+        matches!(self, Self::SmartOrderUpdated(_))
     }
 }
 
@@ -270,13 +318,67 @@ pub enum StrategyTrade {
     Batch {
         orders: Vec<StrategyBatchOrder>,
     },
+    Chase {
+        side: OrderSide,
+        amount: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeg_threshold_ticks: Option<u32>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Swarm {
+        side: OrderSide,
+        amount: String,
+        slices: u32,
+        #[serde(default)]
+        irregular: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    LocalTwap {
+        side: OrderSide,
+        amount: String,
+        slices: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    CancelAlgo {
+        parent_id: String,
+    },
 }
 
 impl StrategyTrade {
     pub fn creates_order(&self) -> bool {
         !matches!(
             self,
-            Self::Cancel { .. } | Self::CancelAll {} | Self::CancelTwap { .. }
+            Self::Cancel { .. }
+                | Self::CancelAll {}
+                | Self::CancelTwap { .. }
+                | Self::CancelAlgo { .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn requires_smart_orders_capability(&self) -> bool {
+        matches!(
+            self,
+            Self::Chase { .. }
+                | Self::Swarm { .. }
+                | Self::LocalTwap { .. }
+                | Self::CancelAlgo { .. }
         )
     }
 }
@@ -356,9 +458,19 @@ pub enum StrategyQuery {
     Twap {
         instrument: Option<String>,
     },
+    Algos {
+        instrument: Option<String>,
+    },
     Status,
     Pending,
     Risk,
+}
+
+impl StrategyQuery {
+    #[must_use]
+    pub const fn requires_smart_orders_capability(&self) -> bool {
+        matches!(self, Self::Algos { .. })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -978,6 +1090,7 @@ mod tests {
             instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
             bar_type: None,
             indicator_bars: BTreeMap::new(),
+            capabilities: BTreeSet::new(),
         };
         let wire = serde_json::to_value(&start).unwrap();
         assert_eq!(

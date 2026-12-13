@@ -30,7 +30,10 @@ use velo_venues::{
     PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX,
 };
 
-use crate::risk_gate::ProposedRiskOrder;
+use crate::{
+    risk_gate::ProposedRiskOrder,
+    smart_order_planner::{PlannedSmartOrder, plan_strategy_smart_order},
+};
 
 fn invalid(error: impl std::fmt::Display) -> CommandError {
     CommandError::new("invalid_input", error.to_string())
@@ -103,6 +106,11 @@ pub enum PlannedStrategyTrade {
     },
     /// Native venue TWAP cancellation (live venue extension only; unsupported in paper/replay/backtest).
     CancelNativeTwap { twap_id: u64 },
+    /// Local smart-order parent (`Chase`, `Swarm`, or `LocalTwap`) executed by `SmartOrderManager`
+    /// in Live/Paper or `ReplaySmartOrders` in Replay/Backtest.
+    SmartOrder(Box<PlannedSmartOrder>),
+    /// Cooperative cancellation of a strategy-owned local smart-order parent by `parent_id`.
+    CancelSmartOrder { parent_id: String },
 }
 
 /// Stateless venue-agnostic planner converting DSL [`CompiledCommand`]s into Nautilus orders.
@@ -531,6 +539,25 @@ impl OrderPlanner {
             StrategyTrade::CancelTwap { twap_id } => Ok(PlannedStrategyTrade::CancelNativeTwap {
                 twap_id: parse_strategy_twap_id(twap_id)?,
             }),
+            StrategyTrade::Chase { .. }
+            | StrategyTrade::Swarm { .. }
+            | StrategyTrade::LocalTwap { .. } => plan_strategy_smart_order(trade, ctx)
+                .map(Box::new)
+                .map(PlannedStrategyTrade::SmartOrder),
+            StrategyTrade::CancelAlgo { parent_id } => {
+                let trimmed = parent_id.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(invalid(format!(
+                        "Invalid smart order parent_id: {parent_id:?}"
+                    )));
+                }
+                Ok(PlannedStrategyTrade::CancelSmartOrder {
+                    parent_id: trimmed.to_owned(),
+                })
+            }
         }
     }
 
@@ -2111,7 +2138,7 @@ fn parse_unsigned_decimal_str<'a>(
     Ok((raw, val))
 }
 
-fn parse_strategy_amount(
+pub(crate) fn parse_strategy_amount(
     raw: &str,
     allow_quote: bool,
     allow_percent: bool,
@@ -2166,7 +2193,7 @@ fn parse_strategy_amount(
     })
 }
 
-fn parse_strategy_price(raw: &str) -> Result<Expr, CommandError> {
+pub(crate) fn parse_strategy_price(raw: &str) -> Result<Expr, CommandError> {
     let trimmed = raw.trim();
     let (decimal, val) = parse_unsigned_decimal_str(trimmed, "price")?;
     if val <= Decimal::ZERO {

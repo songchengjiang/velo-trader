@@ -354,6 +354,40 @@ impl ReplayJobManager {
         Ok(())
     }
 
+    /// Pauses active smart-order parents owned by `strategy_id` in the active replay engine.
+    pub async fn pause_strategy(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> Result<(), CommandError> {
+        let active_handle = self.state.lock().await.active.clone();
+        if let Some(handle) = active_handle
+            && matches!(
+                handle.backtest_status().state,
+                ReplayState::Running | ReplayState::Paused
+            )
+        {
+            handle.pause_strategy(strategy_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Resumes paused smart-order parents owned by `strategy_id` in the active replay engine.
+    pub async fn resume_strategy(
+        &self,
+        strategy_id: nautilus_model::identifiers::StrategyId,
+    ) -> Result<(), CommandError> {
+        let active_handle = self.state.lock().await.active.clone();
+        if let Some(handle) = active_handle
+            && matches!(
+                handle.backtest_status().state,
+                ReplayState::Running | ReplayState::Paused
+            )
+        {
+            handle.resume_strategy(strategy_id).await?;
+        }
+        Ok(())
+    }
+
     /// Handles `replay ...` commands (`--environment replay`).
     pub async fn handle_replay(
         &self,

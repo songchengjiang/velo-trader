@@ -155,14 +155,42 @@ enum StagedRiskLimitMutation {
     },
 }
 
+/// Valuation of a single in-flight smart-order child reservation in [`RiskAdmissionGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentChildValuation {
+    /// Fixed notional (e.g. from known order price, `price_bound`, or live submission budget).
+    FixedNotional(Decimal),
+    /// Quantity-only reservation for an unpriced child (e.g. recovered `Swarm`/`LocalTwap` market
+    /// child with no `active_child_price`, no `price_bound`, and no order price).
+    ///
+    /// Dynamically valued at `leaves_qty * live_quote_conservative_px` whenever `Cache` has a
+    /// positive quote for the instrument, and fails closed (blocks exposure-increasing orders on
+    /// that instrument under `max_market_exposure`) whenever no positive `Cache` quote exists.
+    UnpricedQty(Decimal),
+}
+
+impl ParentChildValuation {
+    fn normalized(self) -> Self {
+        match self {
+            Self::FixedNotional(n) => Self::FixedNotional(n.max(Decimal::ZERO)),
+            Self::UnpricedQty(q) => Self::UnpricedQty(q.max(Decimal::ZERO)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ParentAlgoReservation {
     instrument_id: InstrumentId,
-    /// Unallocated remaining notional budget still held by the parent algo.
+    /// Unallocated remaining fixed notional budget still held by the parent algo.
     reserved_remaining_notional: Decimal,
-    /// Per-child allocated notional while each child is in-flight (excluded when the child is
-    /// already counted in `Cache::orders_open()` so parent + child are never double-counted).
-    allocated_children: HashMap<ClientOrderId, Decimal>,
+    /// Unallocated remaining unpriced quantity held by a parked active parent awaiting deferred
+    /// startup recovery when no order/bound price exists (valued dynamically from live `Cache`
+    /// quote, or fail-closed if no quote exists).
+    reserved_unpriced_qty: Decimal,
+    /// Per-child allocated valuation while each child is in-flight (excluded when the child is
+    /// already counted with a positive price in `Cache::orders_open()` so parent + child are never
+    /// double-counted).
+    allocated_children: HashMap<ClientOrderId, ParentChildValuation>,
     /// `true` while the parent remains active; once terminal (`release_parent_algo`), canceled or
     /// unfilled child budget is no longer refunded to `reserved_remaining_notional`.
     active: bool,
@@ -177,6 +205,8 @@ struct RiskGateState {
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
     /// Opening local smart-order parent budget pools keyed by `parent_id`.
     parent_algos: HashMap<String, ParentAlgoReservation>,
+    /// Cumulative terminal release count per `parent_id` (guarantees strictly single release).
+    parent_algo_release_counts: HashMap<String, u64>,
     /// Active opening native TWAPs keyed by venue `twap_id`, valued by quantity × live price.
     active_twaps: BTreeMap<u64, ActiveNativeTwap>,
     /// Post-`twapHistory` cold-start/recovery position lag reservations keyed by `InstrumentId`.
@@ -745,15 +775,13 @@ impl RiskAdmissionGate {
                 ));
             }
             let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
-            let existing_reserved =
-                compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id)?;
-            let existing_parent = guard
-                .parent_algos
-                .get(parent_id)
-                .map_or(Decimal::ZERO, |p| {
-                    parent_reservation_exposure(p, &active_cids)
-                });
-            let net_reserved = existing_reserved - existing_parent;
+            let net_reserved = compute_total_reserved_exposure(
+                &guard,
+                cache,
+                &active_cids,
+                instrument_id,
+                Some(parent_id),
+            )?;
             let total = observed
                 .checked_add(net_reserved)
                 .and_then(|v| v.checked_add(total_notional))
@@ -773,6 +801,7 @@ impl RiskAdmissionGate {
             ParentAlgoReservation {
                 instrument_id,
                 reserved_remaining_notional: total_notional,
+                reserved_unpriced_qty: Decimal::ZERO,
                 allocated_children: HashMap::new(),
                 active: true,
             },
@@ -858,15 +887,13 @@ impl RiskAdmissionGate {
                 ));
             }
             let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
-            let existing_reserved =
-                compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id)?;
-            let existing_parent = guard
-                .parent_algos
-                .get(parent_id)
-                .map_or(Decimal::ZERO, |p| {
-                    parent_reservation_exposure(p, &active_cids)
-                });
-            let net_reserved = existing_reserved - existing_parent;
+            let net_reserved = compute_total_reserved_exposure(
+                &guard,
+                cache,
+                &active_cids,
+                instrument_id,
+                Some(parent_id),
+            )?;
             let uncounted_open_child = recovered_open_child
                 .as_ref()
                 .filter(|(cid, _)| !active_cids.contains(cid))
@@ -890,13 +917,14 @@ impl RiskAdmissionGate {
 
         let mut allocated_children = HashMap::new();
         if let Some((cid, open_notional)) = recovered_open_child {
-            allocated_children.insert(cid, open_notional);
+            allocated_children.insert(cid, ParentChildValuation::FixedNotional(open_notional));
         }
         guard.parent_algos.insert(
             parent_id.to_owned(),
             ParentAlgoReservation {
                 instrument_id,
                 reserved_remaining_notional: unallocated_remaining_notional,
+                reserved_unpriced_qty: Decimal::ZERO,
                 allocated_children,
                 active: true,
             },
@@ -976,8 +1004,13 @@ impl RiskAdmissionGate {
             let overflow = (child_notional - reserved_remaining_notional).max(Decimal::ZERO);
             if overflow > Decimal::ZERO {
                 let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
-                let existing_reserved =
-                    compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id)?;
+                let existing_reserved = compute_total_reserved_exposure(
+                    &guard,
+                    cache,
+                    &active_cids,
+                    instrument_id,
+                    None,
+                )?;
                 let total = observed
                     .checked_add(existing_reserved)
                     .and_then(|v| v.checked_add(overflow))
@@ -1003,7 +1036,10 @@ impl RiskAdmissionGate {
             .expect("parent checked above");
         let deduct = child_notional.min(parent.reserved_remaining_notional);
         parent.reserved_remaining_notional -= deduct;
-        parent.allocated_children.insert(child_cid, child_notional);
+        parent.allocated_children.insert(
+            child_cid,
+            ParentChildValuation::FixedNotional(child_notional),
+        );
         Ok(())
     }
 
@@ -1022,8 +1058,9 @@ impl RiskAdmissionGate {
     ) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         let remove_parent = if let Some(parent) = guard.parent_algos.get_mut(parent_id) {
-            if let Some(allocated) = parent.allocated_children.remove(child_cid)
+            if let Some(valuation) = parent.allocated_children.remove(child_cid)
                 && parent.active
+                && let ParentChildValuation::FixedNotional(allocated) = valuation
             {
                 let max_refundable =
                     (allocated - filled_notional.max(Decimal::ZERO)).max(Decimal::ZERO);
@@ -1034,30 +1071,169 @@ impl RiskAdmissionGate {
         } else {
             false
         };
-        if remove_parent {
-            guard.parent_algos.remove(parent_id);
+        if remove_parent && guard.parent_algos.remove(parent_id).is_some() {
+            *guard
+                .parent_algo_release_counts
+                .entry(parent_id.to_owned())
+                .or_insert(0) += 1;
         }
     }
 
     /// Releases all remaining unallocated parent budget once the parent reaches a terminal state.
     /// Any still-in-flight child allocation stays tracked until [`Self::settle_parent_child`]
-    /// settles it, after which the parent entry is removed automatically.
+    /// settles it, after which the parent entry is removed automatically (strictly once).
     pub fn release_parent_algo(&self, parent_id: &str) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         let remove_now = if let Some(parent) = guard.parent_algos.get_mut(parent_id) {
             parent.active = false;
             parent.reserved_remaining_notional = Decimal::ZERO;
+            parent.reserved_unpriced_qty = Decimal::ZERO;
             parent.allocated_children.is_empty()
         } else {
             false
         };
-        if remove_now {
-            guard.parent_algos.remove(parent_id);
+        if remove_now && guard.parent_algos.remove(parent_id).is_some() {
+            *guard
+                .parent_algo_release_counts
+                .entry(parent_id.to_owned())
+                .or_insert(0) += 1;
         }
     }
 
+    /// Registers a closing/canceling parent's already-open or pending recovered child order (e.g.
+    /// after a cancel-interrupted restart) so its reservation is tracked while open/pending and
+    /// released strictly once upon child terminal confirmation, even if opening orders are paused.
+    ///
+    /// Never freezes a bogus placeholder: upgrading from [`ParentChildValuation::UnpricedQty`] or
+    /// zero notional when a positive [`ParentChildValuation::FixedNotional`] becomes known replaces
+    /// the prior entry cleanly, and refreshing [`ParentChildValuation::UnpricedQty`] updates leaves
+    /// after offline partial fills.
+    pub fn restore_closing_parent_child(
+        &self,
+        parent_id: &str,
+        instrument_id: InstrumentId,
+        child_cid: ClientOrderId,
+        valuation: ParentChildValuation,
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let entry = guard
+            .parent_algos
+            .entry(parent_id.to_owned())
+            .or_insert_with(|| ParentAlgoReservation {
+                instrument_id,
+                reserved_remaining_notional: Decimal::ZERO,
+                reserved_unpriced_qty: Decimal::ZERO,
+                allocated_children: HashMap::new(),
+                active: false,
+            });
+        entry.active = false;
+        entry.reserved_remaining_notional = Decimal::ZERO;
+        entry.reserved_unpriced_qty = Decimal::ZERO;
+        let incoming = valuation.normalized();
+        match entry.allocated_children.entry(child_cid) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(incoming);
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => match (*o.get(), incoming) {
+                (ParentChildValuation::UnpricedQty(_), ParentChildValuation::FixedNotional(n))
+                    if n > Decimal::ZERO =>
+                {
+                    o.insert(ParentChildValuation::FixedNotional(n));
+                }
+                (ParentChildValuation::UnpricedQty(_), ParentChildValuation::UnpricedQty(q)) => {
+                    o.insert(ParentChildValuation::UnpricedQty(q));
+                }
+                (ParentChildValuation::FixedNotional(cur), next) if cur <= Decimal::ZERO => {
+                    o.insert(next);
+                }
+                (
+                    ParentChildValuation::FixedNotional(_),
+                    ParentChildValuation::FixedNotional(n),
+                ) if n > Decimal::ZERO => {
+                    o.insert(ParentChildValuation::FixedNotional(n));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Registers a conservative temporary reservation for a smart-order parent parked in
+    /// `awaiting_startup_reconcile` during slow/incomplete startup reconciliation (covering manual
+    /// `Active`/`Paused`, `Canceling`, and strategy-owned parents alike) so exposure remains
+    /// protected even if deferred SQLite recovery transiently fails after account `Ready`.
+    pub fn restore_deferred_parent_reservation(
+        &self,
+        parent_id: &str,
+        instrument_id: InstrumentId,
+        active: bool,
+        unallocated_fixed_notional: Decimal,
+        unallocated_unpriced_qty: Decimal,
+        child: Option<(ClientOrderId, ParentChildValuation)>,
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let mut allocated_children = HashMap::new();
+        if let Some((cid, valuation)) = child {
+            allocated_children.insert(cid, valuation.normalized());
+        }
+        guard.parent_algos.insert(
+            parent_id.to_owned(),
+            ParentAlgoReservation {
+                instrument_id,
+                reserved_remaining_notional: unallocated_fixed_notional.max(Decimal::ZERO),
+                reserved_unpriced_qty: unallocated_unpriced_qty.max(Decimal::ZERO),
+                allocated_children,
+                active,
+            },
+        );
+    }
+
+    /// Updates the remaining open leaves quantity of an [`ParentChildValuation::UnpricedQty`]
+    /// child reservation after a partial fill so exposure does not double-count filled position
+    /// alongside unfilled leaves.
+    pub fn update_parent_child_unpriced_leaves(
+        &self,
+        parent_id: &str,
+        child_cid: &ClientOrderId,
+        remaining_leaves: Decimal,
+    ) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if let Some(parent) = guard.parent_algos.get_mut(parent_id)
+            && let Some(ParentChildValuation::UnpricedQty(qty)) =
+                parent.allocated_children.get_mut(child_cid)
+        {
+            *qty = remaining_leaves.max(Decimal::ZERO);
+        }
+    }
+
+    /// Returns the number of times `parent_id`'s parent-algo reservation has reached final
+    /// terminal removal (0 while active or awaiting child terminal confirmation, 1 once released).
+    #[must_use]
+    pub fn parent_algo_release_count(&self, parent_id: &str) -> u64 {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .parent_algo_release_counts
+            .get(parent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` if `parent_id` currently holds an active or awaiting-child parent reservation.
+    #[must_use]
+    pub fn has_parent_algo_reservation(&self, parent_id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .parent_algos
+            .contains_key(parent_id)
+    }
+
     /// Returns the total currently reserved parent-algo notional on `instrument_id` (excluding any
-    /// child orders already counted in `Cache::orders_open()`).
+    /// child orders already counted with a positive price in `Cache::orders_open()`).
+    ///
+    /// Unpriced reservations are valued dynamically from `Cache::quote(&instrument_id)` when a
+    /// positive quote exists (contributing `0` here if no quote is present, while
+    /// [`Self::has_unpriced_parent_algo_exposure`] reports the fail-closed unpriced state).
     #[must_use]
     pub fn parent_algo_reserved_exposure(
         &self,
@@ -1066,7 +1242,20 @@ impl RiskAdmissionGate {
     ) -> Decimal {
         let (_, active_cids) = observed_market_exposure(cache, instrument_id);
         let guard = self.state.lock().expect("risk gate state poisoned");
-        compute_parent_algo_exposure(&guard, &active_cids, instrument_id)
+        compute_parent_algo_exposure_best_effort(&guard, cache, &active_cids, instrument_id)
+    }
+
+    /// Returns `true` if any recovered parent-algo reservation on `instrument_id` currently has
+    /// unpriced exposure with no live `Cache` quote available (fail-closed for opening orders).
+    #[must_use]
+    pub fn has_unpriced_parent_algo_exposure(
+        &self,
+        cache: &Cache,
+        instrument_id: InstrumentId,
+    ) -> bool {
+        let (_, active_cids) = observed_market_exposure(cache, instrument_id);
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        compute_parent_algo_exposure(&guard, cache, &active_cids, instrument_id, None).is_err()
     }
 
     /// Binds an admitted opening native TWAP to its confirmed venue `twap_id`, conservatively
@@ -1563,6 +1752,7 @@ impl RiskAdmissionGate {
                         cache,
                         &active_cids,
                         instrument_id,
+                        None,
                     )?;
                     let total = observed
                         .checked_add(reserved)
@@ -1763,29 +1953,129 @@ fn compute_twap_exposure(
     Ok(total)
 }
 
+fn live_quote_conservative_px(cache: &Cache, instrument_id: InstrumentId) -> Option<Decimal> {
+    cache.quote(&instrument_id).and_then(|q| {
+        let bid = q.bid_price.as_decimal();
+        let ask = q.ask_price.as_decimal();
+        let px = bid.max(ask);
+        (px > Decimal::ZERO).then_some(px)
+    })
+}
+
 fn parent_reservation_exposure(
     parent: &ParentAlgoReservation,
     active_cids: &HashSet<ClientOrderId>,
-) -> Decimal {
-    let inflight_children: Decimal = parent
-        .allocated_children
-        .iter()
-        .filter(|(cid, _)| !active_cids.contains(*cid))
-        .map(|(_, notional)| *notional)
-        .fold(Decimal::ZERO, |acc, v| acc + v);
-    parent.reserved_remaining_notional + inflight_children
+    live_quote_px: Option<Decimal>,
+) -> Result<Decimal, CommandError> {
+    let mut total = parent.reserved_remaining_notional;
+    if parent.reserved_unpriced_qty > Decimal::ZERO {
+        let px = live_quote_px.ok_or_else(|| {
+            CommandError::new(
+                "risk_market_limit",
+                format!(
+                    "Unpriced recovered smart-order reservation on {} has no live quote; refusing new opening order",
+                    parent.instrument_id
+                ),
+            )
+        })?;
+        let add = parent
+            .reserved_unpriced_qty
+            .checked_mul(px)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "Parent exposure overflow"))?;
+        total = total
+            .checked_add(add)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "Parent exposure overflow"))?;
+    }
+    for (cid, valuation) in &parent.allocated_children {
+        if active_cids.contains(cid) {
+            continue;
+        }
+        let child_notional = match *valuation {
+            ParentChildValuation::FixedNotional(notional) => notional,
+            ParentChildValuation::UnpricedQty(qty) => {
+                if qty <= Decimal::ZERO {
+                    Decimal::ZERO
+                } else {
+                    let px = live_quote_px.ok_or_else(|| {
+                        CommandError::new(
+                            "risk_market_limit",
+                            format!(
+                                "Unpriced recovered smart-order child {cid} on {} has no live quote; refusing new opening order",
+                                parent.instrument_id
+                            ),
+                        )
+                    })?;
+                    qty.checked_mul(px).ok_or_else(|| {
+                        CommandError::new("risk_unavailable", "Parent child exposure overflow")
+                    })?
+                }
+            }
+        };
+        total = total
+            .checked_add(child_notional)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "Parent exposure overflow"))?;
+    }
+    Ok(total)
 }
 
 fn compute_parent_algo_exposure(
     guard: &RiskGateState,
+    cache: &Cache,
+    active_cids: &HashSet<ClientOrderId>,
+    instrument_id: InstrumentId,
+    exclude_parent_id: Option<&str>,
+) -> Result<Decimal, CommandError> {
+    let live_quote_px = live_quote_conservative_px(cache, instrument_id);
+    let mut total = Decimal::ZERO;
+    for (pid, parent) in &guard.parent_algos {
+        if parent.instrument_id != instrument_id
+            || exclude_parent_id.is_some_and(|excluded| excluded == pid.as_str())
+        {
+            continue;
+        }
+        let exp = parent_reservation_exposure(parent, active_cids, live_quote_px)?;
+        total = total
+            .checked_add(exp)
+            .ok_or_else(|| CommandError::new("risk_unavailable", "Parent exposure overflow"))?;
+    }
+    Ok(total)
+}
+
+fn compute_parent_algo_exposure_best_effort(
+    guard: &RiskGateState,
+    cache: &Cache,
     active_cids: &HashSet<ClientOrderId>,
     instrument_id: InstrumentId,
 ) -> Decimal {
+    let live_quote_px = live_quote_conservative_px(cache, instrument_id);
     guard
         .parent_algos
         .values()
         .filter(|p| p.instrument_id == instrument_id)
-        .map(|p| parent_reservation_exposure(p, active_cids))
+        .map(|p| {
+            let mut total = p.reserved_remaining_notional;
+            if let Some(px) = live_quote_px
+                && p.reserved_unpriced_qty > Decimal::ZERO
+            {
+                total += p.reserved_unpriced_qty * px;
+            }
+            for (cid, valuation) in &p.allocated_children {
+                if active_cids.contains(cid) {
+                    continue;
+                }
+                match *valuation {
+                    ParentChildValuation::FixedNotional(notional) => total += notional,
+                    ParentChildValuation::UnpricedQty(qty) => {
+                        if let Some(px) = live_quote_px
+                            && qty > Decimal::ZERO
+                        {
+                            total += qty * px;
+                        }
+                    }
+                }
+            }
+            total
+        })
         .fold(Decimal::ZERO, |acc, v| acc + v)
 }
 
@@ -1794,6 +2084,7 @@ fn compute_total_reserved_exposure(
     cache: &Cache,
     active_cids: &HashSet<ClientOrderId>,
     instrument_id: InstrumentId,
+    exclude_parent_id: Option<&str>,
 ) -> Result<Decimal, CommandError> {
     let regular_reserved: Decimal = guard
         .reservations
@@ -1802,7 +2093,8 @@ fn compute_total_reserved_exposure(
         .map(|(_, (_, notional))| *notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
     let twap_reserved = compute_twap_exposure(guard, cache, instrument_id)?;
-    let parent_reserved = compute_parent_algo_exposure(guard, active_cids, instrument_id);
+    let parent_reserved =
+        compute_parent_algo_exposure(guard, cache, active_cids, instrument_id, exclude_parent_id)?;
     regular_reserved
         .checked_add(twap_reserved)
         .and_then(|v| v.checked_add(parent_reserved))
@@ -1833,14 +2125,17 @@ fn observed_market_exposure(
         if order.is_reduce_only() {
             continue;
         }
-        active_cids.insert(order.client_order_id());
         let remaining = order.leaves_qty().as_decimal();
         let px = order
             .price()
             .or_else(|| order.trigger_price())
             .map(|p| p.as_decimal())
             .or(quote_mid)
+            .filter(|p| *p > Decimal::ZERO)
             .unwrap_or(Decimal::ZERO);
+        if remaining <= Decimal::ZERO || px > Decimal::ZERO {
+            active_cids.insert(order.client_order_id());
+        }
         exposure += remaining * px;
     }
 
@@ -2775,6 +3070,230 @@ mod tests {
         assert_eq!(
             gate.parent_algo_reserved_exposure(&cache, inst_id),
             Decimal::ZERO
+        );
+    }
+
+    #[test]
+    fn unpriced_parent_child_fails_closed_without_quote_upgrades_on_quote_and_releases_once() {
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::{OrderSide, TimeInForce},
+            events::{OrderAccepted, OrderEventAny},
+            identifiers::{AccountId, StrategyId, TraderId, VenueOrderId},
+            orders::{MarketOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+
+        let gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(1_500)));
+        let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid = ClientOrderId::from("VELO-ALGO-UNPRICED-S0-A0");
+        let mut cache = Cache::default();
+
+        // 1. Register unpriced market child (0.02 BTC) with NO quote in Cache.
+        gate.restore_closing_parent_child(
+            "ALGO-UNPRICED",
+            inst_id,
+            cid,
+            ParentChildValuation::UnpricedQty(Decimal::from_str_exact("0.02").unwrap()),
+        );
+        assert!(gate.has_unpriced_parent_algo_exposure(&cache, inst_id));
+
+        // Opening orders fail closed with `risk_market_limit`; `reduce_only` remains allowed!
+        let open_err = gate
+            .admit(
+                &cache,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-NO-QUOTE"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(100)),
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(open_err.code, "risk_market_limit");
+
+        let parent_err = gate
+            .reserve_parent_algo(
+                "ALGO-NEW",
+                inst_id,
+                Decimal::from(100),
+                &cache,
+                Some(Decimal::from(50_000)),
+            )
+            .unwrap_err();
+        assert_eq!(parent_err.code, "risk_market_limit");
+
+        gate.admit(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: ClientOrderId::from("REDUCE-NO-QUOTE"),
+                instrument_id: inst_id,
+                reduce_only: true,
+                notional: Some(Decimal::from(600)),
+            }],
+        )
+        .expect("reduce_only must remain allowed while unpriced child lacks quote");
+
+        // An open unpriced Market order in Cache WITHOUT quote must STILL fail closed!
+        let mut market_order = OrderAny::Market(MarketOrder::new(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            cid,
+            OrderSide::Buy,
+            Quantity::from("0.0200"),
+            TimeInForce::Ioc,
+            UUID4::new(),
+            UnixNanos::from(10u64),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        market_order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                TraderId::from("TRADER-1"),
+                StrategyId::from("VELO-MANUAL-001"),
+                inst_id,
+                cid,
+                VenueOrderId::from("V-UNPRICED"),
+                AccountId::from("HYPERLIQUID-001"),
+                UUID4::new(),
+                UnixNanos::from(11u64),
+                UnixNanos::from(11u64),
+                false,
+            )))
+            .unwrap();
+        let mut cache_with_order_no_quote = Cache::default();
+        cache_with_order_no_quote
+            .add_order(market_order.clone(), None, None, false)
+            .unwrap();
+        assert!(gate.has_unpriced_parent_algo_exposure(&cache_with_order_no_quote, inst_id));
+        let still_blocked = gate
+            .admit(
+                &cache_with_order_no_quote,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-ORDER-NO-QUOTE"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(100)),
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(still_blocked.code, "risk_market_limit");
+
+        // 2. Quote arrives (50000) BEFORE child is in Cache -> exact 1000 valuation!
+        let quote = QuoteTick::new(
+            inst_id,
+            Price::from("50000.00"),
+            Price::from("50000.00"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            UnixNanos::from(12u64),
+            UnixNanos::from(12u64),
+        );
+        cache.add_quote(quote).unwrap();
+        assert!(!gate.has_unpriced_parent_algo_exposure(&cache, inst_id));
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::from(1_000)
+        );
+        let over_err = gate
+            .admit(
+                &cache,
+                &[ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from("OPEN-600"),
+                    instrument_id: inst_id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(600)),
+                }],
+            )
+            .unwrap_err();
+        assert_eq!(over_err.code, "risk_market_limit");
+
+        let ok_cid = ClientOrderId::from("OPEN-400");
+        gate.admit(
+            &cache,
+            &[ProposedRiskOrder {
+                client_order_id: ok_cid,
+                instrument_id: inst_id,
+                reduce_only: false,
+                notional: Some(Decimal::from(400)),
+            }],
+        )
+        .expect("400 order must succeed once quote establishes 1000 exposure under 1500 cap");
+        gate.release(&ok_cid);
+
+        // 3. Partial fill shrinks UnpricedQty leaves (0.02 -> 0.01 -> 500 exposure).
+        gate.update_parent_child_unpriced_leaves(
+            "ALGO-UNPRICED",
+            &cid,
+            Decimal::from_str_exact("0.01").unwrap(),
+        );
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::from(500)
+        );
+
+        // 4. Subsequent `restore_closing_parent_child` with FixedNotional upgrades cleanly (no frozen placeholder).
+        gate.restore_closing_parent_child(
+            "ALGO-UNPRICED",
+            inst_id,
+            cid,
+            ParentChildValuation::FixedNotional(Decimal::from(1_000)),
+        );
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::from(1_000)
+        );
+
+        // 5. Child arrives in Cache -> zero double-counting!
+        cache.add_order(market_order, None, None, false).unwrap();
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&cache, inst_id),
+            Decimal::ZERO
+        );
+
+        // 6. Settle child -> strictly single release!
+        gate.settle_parent_child("ALGO-UNPRICED", &cid, Decimal::ZERO, Decimal::from(1_000));
+        assert!(!gate.has_parent_algo_reservation("ALGO-UNPRICED"));
+        assert_eq!(gate.parent_algo_release_count("ALGO-UNPRICED"), 1);
+
+        // 7. Deferred active unpriced parent upgrading via `restore_parent_algo` never self-blocks.
+        let empty_cache = Cache::default();
+        let def_cid = ClientOrderId::from("VELO-ALGO-DEF-S0-A0");
+        gate.restore_deferred_parent_reservation(
+            "ALGO-DEF",
+            inst_id,
+            true,
+            Decimal::ZERO,
+            Decimal::from_str_exact("0.01").unwrap(),
+            Some((
+                def_cid,
+                ParentChildValuation::UnpricedQty(Decimal::from_str_exact("0.01").unwrap()),
+            )),
+        );
+        assert!(gate.has_unpriced_parent_algo_exposure(&empty_cache, inst_id));
+        gate.restore_parent_algo(
+            "ALGO-DEF",
+            inst_id,
+            Decimal::from(500),
+            Some((def_cid, Decimal::from(500))),
+            &empty_cache,
+            Some(Decimal::from(50_000)),
+        )
+        .expect("restore_parent_algo must upgrade its own deferred unpriced reservation without self-blocking");
+        assert!(!gate.has_unpriced_parent_algo_exposure(&empty_cache, inst_id));
+        assert_eq!(
+            gate.parent_algo_reserved_exposure(&empty_cache, inst_id),
+            Decimal::from(1_000)
         );
     }
 }

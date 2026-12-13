@@ -682,4 +682,44 @@ mod tests {
             SmartOrderAction::SubmitChild { qty, .. } if *qty == dec("0.003")
         ));
     }
+
+    #[test]
+    fn owner_strategy_id_state_json_backward_compatibility() {
+        // Manual smart orders omit `owner_strategy_id` in serialized `state_json`.
+        let manual = SmartOrderParent::new_chase(
+            base_params(
+                "ALGO-MANUAL",
+                OrderSide::Buy,
+                "0.010",
+                Some("50100"),
+                None,
+                7,
+                1_000,
+            ),
+            1,
+        )
+        .unwrap();
+        assert!(!manual.is_strategy_owned());
+        let manual_json = serde_json::to_string(&manual).unwrap();
+        assert!(
+            !manual_json.contains("owner_strategy_id"),
+            "manual state_json must omit owner_strategy_id for legacy compatibility: {manual_json}"
+        );
+        // Legacy rows without `owner_strategy_id` deserialize as manual (`None`).
+        let legacy_decoded: SmartOrderParent = serde_json::from_str(&manual_json).unwrap();
+        assert_eq!(legacy_decoded.owner_strategy_id, None);
+        assert!(!legacy_decoded.is_strategy_owned());
+
+        // Strategy-owned smart orders persist `owner_strategy_id` inside `state_json`.
+        let strat_parent = manual.with_owner_strategy_id(Some("VELO-STRAT-alpha-1".to_owned()));
+        assert!(strat_parent.is_strategy_owned());
+        let strat_json = serde_json::to_string(&strat_parent).unwrap();
+        assert!(strat_json.contains("\"owner_strategy_id\":\"VELO-STRAT-alpha-1\""));
+        let decoded: SmartOrderParent = serde_json::from_str(&strat_json).unwrap();
+        assert_eq!(
+            decoded.owner_strategy_id.as_deref(),
+            Some("VELO-STRAT-alpha-1")
+        );
+        assert!(decoded.is_strategy_owned());
+    }
 }

@@ -38,8 +38,10 @@ use velo_command::{
     strategy_wire::build_bar_type_table,
 };
 use velo_engine::{
+    backtest_host::SharedReplaySmartOrders,
     backtest_strategy_core::{
-        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
+        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,
+        bounded_message,
     },
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
@@ -54,9 +56,13 @@ use velo_ts_runtime::{
 
 type QueuedTradeList = Rc<RefCell<Vec<(u32, Option<u32>, StrategyTrade)>>>;
 
+type SharedStrategySmartOrders = Rc<RefCell<Option<(SharedReplaySmartOrders, u64, u64)>>>;
+
 struct InProcessChannel {
     cache_rc: Rc<RefCell<Cache>>,
+    strategy_id: StrategyId,
     instrument: InstrumentAny,
+    smart_orders: SharedStrategySmartOrders,
     emitted_trades: QueuedTradeList,
     next_id: u32,
     pending_trade_limit: usize,
@@ -65,13 +71,17 @@ struct InProcessChannel {
 impl InProcessChannel {
     fn new(
         cache_rc: Rc<RefCell<Cache>>,
+        strategy_id: StrategyId,
         instrument: InstrumentAny,
+        smart_orders: SharedStrategySmartOrders,
         emitted_trades: QueuedTradeList,
         pending_trade_limit: usize,
     ) -> Self {
         Self {
             cache_rc,
+            strategy_id,
             instrument,
+            smart_orders,
             emitted_trades,
             next_id: 1,
             pending_trade_limit,
@@ -94,7 +104,16 @@ impl StrategyHostChannel for InProcessChannel {
 
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let cache = self.cache_rc.borrow();
-        let result = match answer_backtest_query(&self.instrument, query, Some(&cache)) {
+        let smart_orders_slot = self.smart_orders.borrow();
+        let so_ctx = smart_orders_slot
+            .as_ref()
+            .map(|(so, owner_epoch, run_epoch)| (so, self.strategy_id, *owner_epoch, *run_epoch));
+        let result = match answer_backtest_query_with_smart_orders(
+            &self.instrument,
+            query,
+            Some(&cache),
+            so_ctx,
+        ) {
             Ok(data) => StrategyQueryResult::Ok { data },
             Err(error) => StrategyQueryResult::Error { error },
         };
@@ -239,9 +258,12 @@ impl InProcessBacktestStepHandlerFactory {
 
         let tokio_rt = tokio::runtime::Builder::new_current_thread().build()?;
         let emitted_trades: QueuedTradeList = Rc::new(RefCell::new(Vec::new()));
+        let smart_orders: SharedStrategySmartOrders = Rc::new(RefCell::new(None));
         let channel_impl = Rc::new(RefCell::new(InProcessChannel::new(
             Rc::clone(&cache_rc),
+            self.strategy_id,
             self.instrument.clone(),
+            Rc::clone(&smart_orders),
             Rc::clone(&emitted_trades),
             self.pending_trade_limit,
         )));
@@ -307,6 +329,7 @@ impl InProcessBacktestStepHandlerFactory {
             _staged: self.staged,
             runtime,
             emitted_trades,
+            smart_orders,
             tokio_rt,
             core: BacktestStrategyCore::new(self.strategy_id, self.instrument),
             callbacks: subscribed,
@@ -395,6 +418,7 @@ pub struct InProcessBacktestStepHandler {
     // Drop order: `runtime` drops on `BacktestEngine`'s OS thread BEFORE `tokio_rt` and `_staged`.
     runtime: StrategyRuntime,
     emitted_trades: QueuedTradeList,
+    smart_orders: SharedStrategySmartOrders,
     tokio_rt: tokio::runtime::Runtime,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
@@ -529,6 +553,15 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         self.core.take_startup_commands()
     }
 
+    fn attach_replay_smart_orders(
+        &mut self,
+        smart_orders: SharedReplaySmartOrders,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        *self.smart_orders.borrow_mut() = Some((smart_orders, owner_epoch, run_epoch));
+    }
+
     fn on_step_with_cache(
         &mut self,
         input: BacktestStepInput,
@@ -539,6 +572,8 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         }
         self.core
             .observe_outcomes(&input.rejected_commands, &input.execution_events);
+        self.core
+            .observe_smart_order_outcomes(&input.smart_order_outcomes);
 
         let mut all_commands = self.core.take_startup_commands();
 

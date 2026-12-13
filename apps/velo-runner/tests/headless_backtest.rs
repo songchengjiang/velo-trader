@@ -1187,6 +1187,7 @@ export default VeloStrategy({
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
             initial_params: BTreeMap::new(),
+            capabilities: std::collections::BTreeSet::new(),
         },
         None,
     );

@@ -6,6 +6,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     env,
     error::Error,
     io::{self, Write as _},
@@ -16,9 +17,11 @@ use std::{
 
 use velo_command::{
     ipc::{Endpoint, SyncLocalClient, connect_sync},
+    protocol::CommandError,
     strategy::{
-        LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyQuery,
-        StrategyQueryResult, StrategyTrade,
+        CAPABILITY_SMART_ORDERS, LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES,
+        STRATEGY_PENDING_TRADES_ENV, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        negotiate_capabilities, runner_default_capabilities,
     },
     strategy_wire::{
         STRATEGY_ENDPOINT_ENV, STRATEGY_INDICATORS_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV,
@@ -46,6 +49,7 @@ struct WireChannel {
     writer: SyncWireWriter<SyncLocalClient>,
     next_id: u32,
     pending_trade_limit: usize,
+    negotiated_capabilities: BTreeSet<String>,
 }
 
 impl WireChannel {
@@ -59,7 +63,17 @@ impl WireChannel {
             writer: SyncWireWriter::new(write_stream),
             next_id: 1,
             pending_trade_limit,
+            negotiated_capabilities: BTreeSet::new(),
         }
+    }
+
+    fn set_negotiated_capabilities(&mut self, capabilities: BTreeSet<String>) {
+        self.negotiated_capabilities = capabilities;
+    }
+
+    fn has_smart_orders(&self) -> bool {
+        self.negotiated_capabilities
+            .contains(CAPABILITY_SMART_ORDERS)
     }
 
     fn receive(&mut self) -> Result<Option<WireRequest>, WireError> {
@@ -85,6 +99,14 @@ impl StrategyHostChannel for WireChannel {
     }
 
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
+        if query.requires_smart_orders_capability() && !self.has_smart_orders() {
+            return Ok(StrategyQueryResult::Error {
+                error: CommandError::new(
+                    "unsupported_capability",
+                    "Smart orders capability ('smart_orders') was not negotiated with host",
+                ),
+            });
+        }
         let id = self.allocate_id()?;
         self.send(&WireReply::Query { id, query })
             .map_err(io::Error::other)?;
@@ -105,6 +127,12 @@ impl StrategyHostChannel for WireChannel {
     }
 
     fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+        if trade.requires_smart_orders_capability() && !self.has_smart_orders() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Smart orders capability ('smart_orders') was not negotiated with host",
+            ));
+        }
         let id = self.allocate_id()?;
         self.send(&WireReply::Trade { id, trade, after })
             .map_err(io::Error::other)?;
@@ -168,6 +196,7 @@ async fn run_loop(
         }
     };
 
+    let runner_caps = runner_default_capabilities();
     connection.borrow_mut().send(&WireReply::Ready {
         callbacks,
         indicators,
@@ -175,6 +204,7 @@ async fn run_loop(
         param_schema: runtime.param_schema().clone(),
         initial_params: runtime.params().clone(),
         commands: runtime.commands().to_vec(),
+        capabilities: runner_caps.clone(),
     })?;
 
     let mut bound_instrument = None;
@@ -227,14 +257,20 @@ async fn run_loop(
                         indicator_bars,
                         bar_type_table: _,
                         initial_params,
+                        capabilities,
                     } if bound_instrument.is_none() => {
                         bound_instrument = Some(instrument_id);
+                        let negotiated = negotiate_capabilities(&capabilities, &runner_caps);
+                        connection
+                            .borrow_mut()
+                            .set_negotiated_capabilities(negotiated.clone());
                         runtime
-                            .start_with_params(
+                            .start_with_params_and_capabilities(
                                 instrument_id,
                                 bar_type,
                                 indicator_bars,
                                 initial_params,
+                                &negotiated,
                             )
                             .await
                     }

@@ -742,6 +742,10 @@ fn write_smart_order(output: &mut impl Write, summary: &SmartOrderSummary) -> io
         field("Active Child", optional(summary.active_child_id.as_deref())),
         field("Reduce Only", summary.reduce_only),
         field("Seed", summary.seed),
+        field(
+            "Owner",
+            summary.owner_strategy_id.as_deref().unwrap_or("manual"),
+        ),
     ];
     if let Some(error) = &summary.last_error {
         rows.push(field("Last Error", error));
@@ -763,6 +767,7 @@ fn write_smart_orders(output: &mut impl Write, summaries: &[SmartOrderSummary]) 
             "Remaining",
             "Price Bound",
             "Active Child",
+            "Owner",
         ],
         summaries.iter().map(|s| {
             [
@@ -775,6 +780,9 @@ fn write_smart_orders(output: &mut impl Write, summaries: &[SmartOrderSummary]) 
                 s.remaining_qty.to_string(),
                 optional(s.price_bound),
                 optional(s.active_child_id.as_deref()),
+                s.owner_strategy_id
+                    .clone()
+                    .unwrap_or_else(|| "manual".to_owned()),
             ]
         }),
         "No smart orders",

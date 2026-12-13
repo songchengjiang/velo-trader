@@ -33,8 +33,8 @@ use velo_command::{
 };
 
 use crate::{
-    backtest_host::validate_historical_instrument,
-    bridge::{BacktestCommandRejection, BufferedStrategyCommand},
+    backtest_host::{SharedReplaySmartOrders, validate_historical_instrument},
+    bridge::{BacktestCommandRejection, BacktestSmartOrderOutcome, BufferedStrategyCommand},
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
 };
 
@@ -162,16 +162,29 @@ pub struct BacktestCallbackOutcome {
     pub queued_trades: Vec<(u32, Option<u32>, StrategyTrade)>,
 }
 
+/// Canonical host-side error returned when a peer without negotiated `smart_orders` capability
+/// attempts any smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`) or `Algos` query.
+#[must_use]
+pub fn unsupported_smart_orders_capability_error() -> CommandError {
+    CommandError::new(
+        "unsupported_capability",
+        "Smart orders require negotiated `smart_orders` capability",
+    )
+}
+
 /// Transport-agnostic backtest/replay strategy state machine shared by subprocess (`velod`
 /// `replay`) and in-process (`velo-runner` `backtest`) step handlers.
 #[derive(Debug)]
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
     instrument: InstrumentAny,
+    smart_orders_negotiated: bool,
     recent_logs: VecDeque<String>,
     settled_trade_ok: BoundedTradeOutcomeHistory,
     queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
     in_flight_trades: Vec<InFlightBacktestTrade>,
+    in_flight_smart_trades: HashSet<u32>,
+    settled_smart_outcomes: VecDeque<BacktestSmartOrderOutcome>,
     pending_startup_commands: Vec<BufferedStrategyCommand>,
 }
 
@@ -181,11 +194,35 @@ impl BacktestStrategyCore {
         Self {
             strategy_id,
             instrument,
+            smart_orders_negotiated: true,
             recent_logs: VecDeque::new(),
             settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
             queued_trades: VecDeque::new(),
             in_flight_trades: Vec::new(),
+            in_flight_smart_trades: HashSet::new(),
+            settled_smart_outcomes: VecDeque::new(),
             pending_startup_commands: Vec::new(),
+        }
+    }
+
+    /// Configures whether the strategy peer negotiated the `smart_orders` capability.
+    #[must_use]
+    pub const fn with_smart_orders_negotiated(mut self, negotiated: bool) -> Self {
+        self.smart_orders_negotiated = negotiated;
+        self
+    }
+
+    /// Returns whether the strategy peer negotiated the `smart_orders` capability.
+    #[must_use]
+    pub const fn smart_orders_negotiated(&self) -> bool {
+        self.smart_orders_negotiated
+    }
+
+    fn check_trade_capability(&self, trade: &StrategyTrade) -> Result<(), CommandError> {
+        if !self.smart_orders_negotiated && trade.requires_smart_orders_capability() {
+            Err(unsupported_smart_orders_capability_error())
+        } else {
+            Ok(())
         }
     }
 
@@ -257,7 +294,14 @@ impl BacktestStrategyCore {
 
     fn is_trade_pending(&self, id: u32) -> bool {
         self.in_flight_trades.iter().any(|t| t.id == id)
+            || self.in_flight_smart_trades.contains(&id)
             || self.queued_trades.iter().any(|(qid, _, _)| *qid == id)
+    }
+
+    /// Records settled outcomes of buffered historical smart-order trades (`Chase`, `Swarm`,
+    /// `LocalTwap`, `CancelAlgo`) executed during Phase A.
+    pub fn observe_smart_order_outcomes(&mut self, outcomes: &[BacktestSmartOrderOutcome]) {
+        self.settled_smart_outcomes.extend(outcomes.iter().cloned());
     }
 
     /// Records pre-submission command rejections and simulated execution events against tracked
@@ -368,6 +412,42 @@ impl BacktestStrategyCore {
         self.in_flight_trades = remaining;
 
         let mut logs = Vec::new();
+        while let Some(smart_outcome) = self.settled_smart_outcomes.pop_front() {
+            self.in_flight_smart_trades.remove(&smart_outcome.trade_id);
+            let (trade_result, ok) = match smart_outcome.result {
+                Ok(summary) => {
+                    #[derive(serde::Serialize)]
+                    struct TradeResultPayload {
+                        simulated: bool,
+                        exchange: Option<ExchangeResult>,
+                        limit: Option<LimitResult>,
+                        market_estimate: Option<MarketEstimate>,
+                    }
+                    let exchange = ExchangeResult::SmartOrder(summary);
+                    let dep_ok = confirmed_trade(&exchange);
+                    let mut data = serde_json::to_value(TradeResultPayload {
+                        simulated: true,
+                        exchange: Some(exchange),
+                        limit: None,
+                        market_estimate: None,
+                    })
+                    .map_err(io::Error::other)?;
+                    normalize_strategy_data(&mut data, None);
+                    (
+                        StrategyTradeResult::Ok {
+                            data,
+                            dependency_succeeded: dep_ok,
+                        },
+                        dep_ok,
+                    )
+                }
+                Err(error) => (StrategyTradeResult::Error { error }, false),
+            };
+            self.record_settled(smart_outcome.trade_id, ok);
+            let outcome = deliver_trade_result(smart_outcome.trade_id, trade_result)?;
+            self.queued_trades.extend(outcome.queued_trades);
+            logs.extend(outcome.logs);
+        }
         for trade in completed {
             let (trade_result, ok) =
                 build_settled_backtest_trade_result(&self.instrument, &trade, cache)?;
@@ -402,15 +482,22 @@ impl BacktestStrategyCore {
         let mut logs = Vec::new();
         let mut commands = Vec::new();
 
-        while let Some(ready_idx) = self
-            .queued_trades
-            .iter()
-            .position(|(_, after, _)| after.is_none_or(|dep| !self.is_trade_pending(dep)))
-        {
+        while let Some(ready_idx) = self.queued_trades.iter().position(|(_, after, trade)| {
+            (!self.smart_orders_negotiated && trade.requires_smart_orders_capability())
+                || after.is_none_or(|dep| !self.is_trade_pending(dep))
+        }) {
             let (id, after, trade) = self
                 .queued_trades
                 .remove(ready_idx)
                 .expect("ready_idx must be in bounds");
+
+            if let Err(error) = self.check_trade_capability(&trade) {
+                self.record_settled(id, false);
+                let outcome = deliver_trade_result(id, StrategyTradeResult::Error { error })?;
+                self.queued_trades.extend(outcome.queued_trades);
+                logs.extend(outcome.logs);
+                continue;
+            }
 
             let dep_failed = after.is_some_and(|dep| self.settled_trade_ok.get(dep) != Some(true));
             if dep_failed {
@@ -430,7 +517,8 @@ impl BacktestStrategyCore {
             }
 
             let is_batch = matches!(&trade, StrategyTrade::Batch { .. });
-            match plan_backtest_trade(
+            match plan_backtest_trade_with_id(
+                id,
                 self.strategy_id,
                 &self.instrument,
                 trade,
@@ -438,6 +526,11 @@ impl BacktestStrategyCore {
                 ts_event_ns,
             ) {
                 Ok(cmd) => {
+                    let is_smart_trade = matches!(
+                        &cmd,
+                        BufferedStrategyCommand::SubmitSmartOrder { .. }
+                            | BufferedStrategyCommand::CancelSmartOrder { .. }
+                    );
                     let tracked_orders = match &cmd {
                         BufferedStrategyCommand::SubmitOrder { order, .. } => {
                             Some(vec![order.clone()])
@@ -456,7 +549,9 @@ impl BacktestStrategyCore {
                     };
                     commands.push(cmd);
 
-                    if let Some(tracked_orders) = tracked_orders {
+                    if is_smart_trade {
+                        self.in_flight_smart_trades.insert(id);
+                    } else if let Some(tracked_orders) = tracked_orders {
                         // Defer Promise settlement and `after`-dependency resolution until real
                         // `RiskAdmissionGate` + `SimulatedExchange` outcomes arrive on the next frame.
                         self.in_flight_trades.push(InFlightBacktestTrade {
@@ -507,7 +602,10 @@ impl BacktestStrategyCore {
     {
         let mut logs = Vec::new();
         for _round in 0..64 {
-            if self.in_flight_trades.is_empty() && self.queued_trades.is_empty() {
+            if self.in_flight_trades.is_empty()
+                && self.in_flight_smart_trades.is_empty()
+                && self.queued_trades.is_empty()
+            {
                 break;
             }
             let remaining_in_flight = std::mem::take(&mut self.in_flight_trades);
@@ -527,9 +625,27 @@ impl BacktestStrategyCore {
                 self.queued_trades.extend(outcome.queued_trades);
                 logs.extend(outcome.logs);
             }
-            while let Some((id, after, _trade)) = self.queued_trades.pop_front() {
+            let mut remaining_smart: Vec<u32> = self.in_flight_smart_trades.drain().collect();
+            remaining_smart.sort_unstable();
+            for trade_id in remaining_smart {
+                self.record_settled(trade_id, false);
+                let outcome = deliver_trade_result(
+                    trade_id,
+                    StrategyTradeResult::Error {
+                        error: CommandError::new(
+                            "backtest_ended_unsubmitted",
+                            "Historical run ended before the buffered smart order could be submitted",
+                        ),
+                    },
+                )?;
+                self.queued_trades.extend(outcome.queued_trades);
+                logs.extend(outcome.logs);
+            }
+            while let Some((id, after, trade)) = self.queued_trades.pop_front() {
                 self.record_settled(id, false);
-                let err = if after.is_some() {
+                let err = if let Err(cap_err) = self.check_trade_capability(&trade) {
+                    cap_err
+                } else if after.is_some() {
                     CommandError::new(
                         "trade_dependency_failed",
                         "Dependent trade was canceled because the prerequisite trade did not succeed",
@@ -557,6 +673,24 @@ impl BacktestStrategyCore {
 /// Returns a [`CommandError`] if the trade is unsupported in historical mode or if typed order
 /// validation/planning fails.
 pub fn plan_backtest_trade(
+    strategy_id: StrategyId,
+    instrument: &InstrumentAny,
+    trade: StrategyTrade,
+    cache: Option<&Cache>,
+    ts_event_ns: u64,
+) -> Result<BufferedStrategyCommand, CommandError> {
+    plan_backtest_trade_with_id(0, strategy_id, instrument, trade, cache, ts_event_ns)
+}
+
+/// Plans a typed strategy trade request with its request `trade_id` directly into a buffered
+/// Nautilus backtest command without any DSL formatting or re-parsing.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] if the trade is unsupported in historical mode or if typed order
+/// validation/planning fails.
+pub fn plan_backtest_trade_with_id(
+    trade_id: u32,
     strategy_id: StrategyId,
     instrument: &InstrumentAny,
     trade: StrategyTrade,
@@ -685,6 +819,15 @@ pub fn plan_backtest_trade(
                 "Native venue TWAP is only supported in live mode and is unavailable in backtest/replay",
             ))
         }
+        PlannedStrategyTrade::SmartOrder(plan) => {
+            Ok(BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan })
+        }
+        PlannedStrategyTrade::CancelSmartOrder { parent_id } => {
+            Ok(BufferedStrategyCommand::CancelSmartOrder {
+                trade_id,
+                parent_id,
+            })
+        }
     }
 }
 
@@ -699,6 +842,21 @@ pub fn answer_backtest_query(
     query: StrategyQuery,
     cache: Option<&Cache>,
 ) -> Result<Value, CommandError> {
+    answer_backtest_query_with_smart_orders(instrument, query, cache, None)
+}
+
+/// Evaluates a synchronous `ctx.query.*` call including strategy-scoped `Algos` queries against
+/// the engine-thread [`SharedReplaySmartOrders`] registry.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] if the queried instrument, time range, or query kind is unsupported.
+pub fn answer_backtest_query_with_smart_orders(
+    instrument: &InstrumentAny,
+    query: StrategyQuery,
+    cache: Option<&Cache>,
+    smart_orders: Option<(&SharedReplaySmartOrders, StrategyId, u64, u64)>,
+) -> Result<Value, CommandError> {
     let selector = match &query {
         StrategyQuery::Quote { instrument }
         | StrategyQuery::Instrument { instrument }
@@ -707,7 +865,8 @@ pub fn answer_backtest_query(
         | StrategyQuery::Orders { instrument }
         | StrategyQuery::Order { instrument, .. }
         | StrategyQuery::History { instrument }
-        | StrategyQuery::Fills { instrument, .. } => instrument.as_deref(),
+        | StrategyQuery::Fills { instrument, .. }
+        | StrategyQuery::Algos { instrument } => instrument.as_deref(),
         _ => None,
     };
     if let Some(selector) = selector {
@@ -878,6 +1037,20 @@ pub fn answer_backtest_query(
             max_order_notional: None,
             max_market_exposure: None,
         }),
+        StrategyQuery::Algos { .. } => {
+            let items = match smart_orders {
+                Some((so, strategy_id, owner_epoch, run_epoch)) => {
+                    so.borrow().query_strategy_parents(
+                        strategy_id,
+                        owner_epoch,
+                        run_epoch,
+                        Some(&instrument.id().to_string()),
+                    )
+                }
+                None => Vec::new(),
+            };
+            serde_json::to_value(items)
+        }
         _ => {
             return Err(CommandError::new(
                 "unsupported_query",
@@ -1374,6 +1547,222 @@ mod tests {
             cancel_err.message.contains("live mode"),
             "{}",
             cancel_err.message
+        );
+    }
+
+    #[test]
+    fn smart_orders_capability_guard_blocks_all_smart_trades_and_preserves_plain_after_chains() {
+        use nautilus_model::{
+            identifiers::{InstrumentId, Symbol},
+            instruments::CryptoPerpetual,
+            types::{Currency, Price, Quantity},
+        };
+
+        let inst = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+                .raw_symbol(Symbol::from("BTC"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDC())
+                .settlement_currency(Currency::USDC())
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.10"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::from(1u64))
+                .ts_init(UnixNanos::from(1u64))
+                .build()
+                .unwrap(),
+        );
+        let sid = StrategyId::from("STRAT-NO-SMART-CAP");
+        let mut core = BacktestStrategyCore::new(sid, inst).with_smart_orders_negotiated(false);
+        assert!(!core.smart_orders_negotiated());
+
+        // Queue initial Chase (1), plain Limit (10), dependent plain Limit (11 after 10),
+        // and dependent plain Limit (12 after 1 — must fail dependency because 1 is rejected!).
+        core.extend_queued_trades(vec![
+            (
+                1,
+                None,
+                StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "50000".into(),
+                    duration_ms: None,
+                    repeg_threshold_ticks: None,
+                    reduce_only: false,
+                },
+            ),
+            (
+                10,
+                None,
+                StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "50000".into(),
+                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                    tp: None,
+                    sl: None,
+                },
+            ),
+            (
+                11,
+                Some(10),
+                StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49900".into(),
+                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                    tp: None,
+                    sl: None,
+                },
+            ),
+            (
+                12,
+                Some(1),
+                StrategyTrade::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    price: "49800".into(),
+                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                    reduce_only: false,
+                    tp: None,
+                    sl: None,
+                },
+            ),
+        ]);
+
+        let mut received: Vec<(u32, String)> = Vec::new();
+        let (_logs, cmds) = core
+            .drain_queued_trades(None, 1_000, &mut |id, result| {
+                let code = match &result {
+                    StrategyTradeResult::Ok { .. } => "ok".to_owned(),
+                    StrategyTradeResult::Error { error } => error.code.clone(),
+                };
+                received.push((id, code));
+                // Follow-up smart-order emissions inside rejection callbacks MUST also be blocked!
+                let follow = match id {
+                    1 => vec![(
+                        2,
+                        None,
+                        StrategyTrade::Swarm {
+                            side: OrderSide::Buy,
+                            amount: "0.02".into(),
+                            slices: 2,
+                            irregular: false,
+                            seed: Some(7),
+                            duration_ms: Some(1_000),
+                            limit_price: None,
+                            reduce_only: false,
+                        },
+                    )],
+                    2 => vec![
+                        (
+                            3,
+                            None,
+                            StrategyTrade::LocalTwap {
+                                side: OrderSide::Buy,
+                                amount: "0.02".into(),
+                                slices: 2,
+                                duration_ms: Some(1_000),
+                                limit_price: None,
+                                reduce_only: false,
+                            },
+                        ),
+                        (
+                            4,
+                            None,
+                            StrategyTrade::CancelAlgo {
+                                parent_id: "ALGO-R1".into(),
+                            },
+                        ),
+                    ],
+                    _ => Vec::new(),
+                };
+                Ok(BacktestCallbackOutcome {
+                    logs: Vec::new(),
+                    queued_trades: follow,
+                })
+            })
+            .unwrap();
+
+        // Only plain trade 10 was emitted; ZERO smart-order commands!
+        assert_eq!(cmds.len(), 1);
+        let cid10 = match &cmds[0] {
+            BufferedStrategyCommand::SubmitOrder { order, .. } => order.client_order_id(),
+            other => panic!("expected plain SubmitOrder for trade 10, got {other:?}"),
+        };
+        assert_eq!(
+            received,
+            vec![
+                (1, "unsupported_capability".to_owned()),
+                (12, "trade_dependency_failed".to_owned()),
+                (2, "unsupported_capability".to_owned()),
+                (3, "unsupported_capability".to_owned()),
+                (4, "unsupported_capability".to_owned()),
+            ]
+        );
+
+        // Now settle plain trade 10; inside its settlement callback emit smart order (20) ->
+        // must be blocked with `unsupported_capability`, while dependent plain trade (11) succeeds!
+        received.clear();
+        let accepted10 = nautilus_model::events::OrderAccepted::new(
+            TraderId::from("TRADER-001"),
+            sid,
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            cid10,
+            VenueOrderId::from("V-10"),
+            AccountId::from("HYPERLIQUID-001"),
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2_000u64),
+            UnixNanos::from(2_000u64),
+            false,
+        );
+        core.observe_outcomes(&[], &[StrategyExecutionEvent::OrderAccepted(accepted10)]);
+        let (_logs2, cmds2) = core
+            .settle_completed_in_flight(None, 2_000, &mut |id, result| {
+                let code = match &result {
+                    StrategyTradeResult::Ok { .. } => "ok".to_owned(),
+                    StrategyTradeResult::Error { error } => error.code.clone(),
+                };
+                received.push((id, code));
+                let follow = if id == 10 {
+                    vec![(
+                        20,
+                        None,
+                        StrategyTrade::Chase {
+                            side: OrderSide::Buy,
+                            amount: "0.01".into(),
+                            target: "50000".into(),
+                            duration_ms: None,
+                            repeg_threshold_ticks: None,
+                            reduce_only: false,
+                        },
+                    )]
+                } else {
+                    Vec::new()
+                };
+                Ok(BacktestCallbackOutcome {
+                    logs: Vec::new(),
+                    queued_trades: follow,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(
+            received,
+            vec![
+                (10, "ok".to_owned()),
+                (20, "unsupported_capability".to_owned()),
+            ]
+        );
+        assert_eq!(cmds2.len(), 1);
+        assert!(
+            matches!(&cmds2[0], BufferedStrategyCommand::SubmitOrder { .. }),
+            "dependent plain trade 11 must still plan normally: {cmds2:?}"
         );
     }
 }

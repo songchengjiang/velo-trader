@@ -367,6 +367,8 @@ pub struct SmartOrderSummary {
     pub seed: u64,
     pub owner_epoch: u64,
     pub run_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_strategy_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

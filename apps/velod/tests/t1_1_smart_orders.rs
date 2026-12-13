@@ -4916,10 +4916,21 @@ fn transient_slow_startup_reconcile_preserves_opening_chase_and_resumes_on_ready
 
                 let empty_cache = nautilus_common::cache::Cache::default();
                 assert_eq!(
+                    mgr.awaiting_startup_reconcile_count(),
+                    1,
+                    "parked opening Chase must remain deferred until Ready"
+                );
+                assert_eq!(
+                    ctx.risk_gate
+                        .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                    Decimal::ZERO,
+                    "parked opening Chase must deduplicate open Cache child without double-counting before Ready"
+                );
+                assert_eq!(
                     ctx.risk_gate
                         .parent_algo_reserved_exposure(&empty_cache, btc_id),
-                    Decimal::ZERO,
-                    "parked opening Chase must not call restore_parent_algo before Ready"
+                    Decimal::from(500),
+                    "parked opening Chase must hold conservative deferred child reservation before Ready"
                 );
 
                 // Push a moved BBO tick while reconciliation is still pending -> zero venue actions!
@@ -4964,6 +4975,7 @@ fn transient_slow_startup_reconcile_preserves_opening_chase_and_resumes_on_ready
                 .await
                 .expect("resumed Chase did not re-peg child order to 50020 after Ready");
 
+                assert_eq!(mgr.awaiting_startup_reconcile_count(), 0);
                 let reserved_in_gate = ctx
                     .risk_gate
                     .parent_algo_reserved_exposure(&empty_cache, btc_id);
@@ -5178,7 +5190,8 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
             mgr.recover_from_db().await.unwrap();
 
             let empty_cache = nautilus_common::cache::Cache::default();
-            // 1. Parked (`active`), resting child untouched, zero premature reservation.
+            // 1. Parked (`active`), resting child untouched, deferred child reservation held
+            //    conservatively without double-counting live Cache exposure.
             let initial = mgr
                 .query_parents(Some("BTC"))
                 .unwrap()
@@ -5186,12 +5199,18 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
                 .find(|p| p.parent_id == pid)
                 .expect("parked parent must exist");
             assert_eq!(initial.status, "active");
+            assert_eq!(mgr.awaiting_startup_reconcile_count(), 1);
             assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
             assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
             assert_eq!(
                 ctx.risk_gate
-                    .parent_algo_reserved_exposure(&empty_cache, btc_id),
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
                 Decimal::ZERO
+            );
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&empty_cache, btc_id),
+                Decimal::from(500)
             );
 
             // 2. Execute `Action::Halt` while snapshot is still in flight -> `paused`, resting
@@ -5233,10 +5252,21 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
                 velo_command::protocol::RecoveryState::WaitingForReconciliation
             );
             assert_eq!(
+                mgr.awaiting_startup_reconcile_count(),
+                1,
+                "resume during WaitingForReconciliation must keep parent deferred until Ready"
+            );
+            assert_eq!(
+                ctx.risk_gate
+                    .parent_algo_reserved_exposure(&ctx.cache.borrow(), btc_id),
+                Decimal::ZERO,
+                "resume during WaitingForReconciliation must not double-count resting Cache child"
+            );
+            assert_eq!(
                 ctx.risk_gate
                     .parent_algo_reserved_exposure(&empty_cache, btc_id),
-                Decimal::ZERO,
-                "resume during WaitingForReconciliation must NOT restore reservation prematurely"
+                Decimal::from(500),
+                "resume during WaitingForReconciliation must preserve deferred child reservation"
             );
 
             // Push moved BBO while still WaitingForReconciliation -> ZERO venue dispatches!
@@ -5288,6 +5318,7 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
                 after_ready.status, "active",
                 "parent must remain active (NOT halted) after Ready: {after_ready:?}"
             );
+            assert_eq!(mgr.awaiting_startup_reconcile_count(), 0);
             let reserved_in_gate = ctx
                 .risk_gate
                 .parent_algo_reserved_exposure(&empty_cache, btc_id);
@@ -5499,6 +5530,7 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             );
 
             let empty_cache = nautilus_common::cache::Cache::default();
+            assert_eq!(mgr.awaiting_startup_reconcile_count(), 0);
             let reserved_in_gate = ctx
                 .risk_gate
                 .parent_algo_reserved_exposure(&empty_cache, btc_id);

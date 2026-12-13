@@ -176,6 +176,47 @@ export interface PositionClosed extends PositionAfterOpen {
 
 export type PositionEvent = PositionOpened | PositionChanged | PositionClosed;
 
+export interface SmartOrderSummary {
+  readonly parent_id: string;
+  readonly kind: "chase" | "swarm" | "local_twap" | string;
+  readonly account_id: string;
+  readonly instrument_id: string;
+  readonly side: OrderSide;
+  readonly reduce_only: boolean;
+  readonly status:
+    | "active"
+    | "paused"
+    | "canceling"
+    | "completed"
+    | "canceled"
+    | "expired"
+    | "failed"
+    | "halted"
+    | string;
+  readonly total_qty: DecimalString;
+  readonly filled_qty: DecimalString;
+  readonly remaining_qty: DecimalString;
+  readonly slice_index: number;
+  readonly total_slices?: number;
+  readonly price_bound?: DecimalString;
+  readonly deadline_ms?: UnixMillis;
+  readonly active_child_id?: string;
+  readonly seed: UnixMillis;
+  readonly owner_epoch: UnixMillis;
+  readonly run_epoch: UnixMillis;
+  readonly owner_strategy_id?: string;
+  readonly created_at_ms: UnixMillis;
+  readonly updated_at_ms: UnixMillis;
+  readonly last_error?: string;
+}
+
+export interface SmartOrderEvent {
+  readonly type: "SmartOrderUpdated";
+  readonly strategy_id: string;
+  readonly instrument_id: string;
+  readonly parent: SmartOrderSummary;
+}
+
 export interface QuoteTick {
   readonly type?: "QuoteTick";
   readonly instrument_id: string;
@@ -501,6 +542,8 @@ export interface StrategyQueries {
   leverage(instrument?: string): MarginSettings;
   /** Native TWAP history. Defaults to the strategy's instrument. */
   twap(instrument?: string): readonly TwapHistoryRow[];
+  /** Strategy-owned local smart orders (`Chase`, `Swarm`, `LocalTwap`). */
+  algos(instrument?: string): readonly SmartOrderSummary[];
   status(): RecoveryStatus;
   pending(): PendingOrders;
   risk(): RiskStatus;
@@ -660,6 +703,7 @@ export type TradeExchangeResult =
   | ExchangeReply<"cancel_batch", CancelBatchResult>
   | ExchangeReply<"twap_placed", TwapPlacedResult>
   | ExchangeReply<"twap_cancel", TwapCancelResult>
+  | ExchangeReply<"smart_order", SmartOrderSummary>
   | ExchangeReply<"trailing_stop_placed", TrailingStopPlacedResult>
   | ExchangeReply<"protection", readonly ProtectionLegResult[]>;
 
@@ -743,6 +787,42 @@ export interface TradeCancelTwapOptions extends TradeDependencyOptions {
   readonly twap_id: string;
 }
 
+export interface TradeChaseOptions extends TradeOrderOptions {
+  /** Worst-price bound (absolute decimal price, or offset such as "+10", "0.5%", "50bps"). */
+  readonly target: string;
+  /** Optional relative deadline duration in milliseconds (must be positive). */
+  readonly duration_ms?: number;
+  /** Optional minimum tick move before canceling and re-pegging (defaults to 1). */
+  readonly repeg_threshold_ticks?: number;
+}
+
+export interface TradeSwarmOptions extends TradeOrderOptions {
+  /** Number of child slices (`1..=500`). */
+  readonly slices: number;
+  /** Use fixed-seed randomized irregular sizes and timing. */
+  readonly irregular?: boolean;
+  /** Optional deterministic PRNG seed for irregular slicing. */
+  readonly seed?: number;
+  /** Optional total execution duration in milliseconds. */
+  readonly duration_ms?: number;
+  /** Optional IOC limit price bound for each child slice. */
+  readonly limit_price?: DecimalString;
+}
+
+export interface TradeLocalTwapOptions extends TradeOrderOptions {
+  /** Number of child slices (`1..=500`). */
+  readonly slices: number;
+  /** Optional total duration in milliseconds (defaults to 60000 ms). */
+  readonly duration_ms?: number;
+  /** Optional IOC limit price bound for each child slice. */
+  readonly limit_price?: DecimalString;
+}
+
+export interface TradeCancelAlgoOptions extends TradeDependencyOptions {
+  /** Parent smart-order ID returned by `chase`, `swarm`, `localTwap`, or `ctx.query.algos()`. */
+  readonly parent_id: string;
+}
+
 export interface TradeCloseOptions extends TradeDependencyOptions {
   readonly amount?: TradeAmount;
 }
@@ -817,6 +897,10 @@ export interface StrategyTrading {
   amend(options: TradeAmendOptions): Promise<TradeResult>;
   cancelAll(options?: TradeDependencyOptions): Promise<TradeResult>;
   cancelTwap(options: TradeCancelTwapOptions): Promise<TradeResult>;
+  chase(options: TradeChaseOptions): Promise<TradeResult>;
+  swarm(options: TradeSwarmOptions): Promise<TradeResult>;
+  localTwap(options: TradeLocalTwapOptions): Promise<TradeResult>;
+  cancelAlgo(options: TradeCancelAlgoOptions): Promise<TradeResult>;
   close(options?: TradeCloseOptions): Promise<TradeResult>;
   protect(options: TradeProtectOptions): Promise<TradeResult>;
 }
@@ -1400,7 +1484,7 @@ export interface StrategyStopContext<
   Params extends StrategyParamsSchema = {},
 > extends Omit<StrategyContext<Declarations, Params>, "trade"> {
   /** Submit a cancellation before the strategy host exits. */
-  readonly trade: Pick<StrategyTrading, "cancel">;
+  readonly trade: Pick<StrategyTrading, "cancel" | "cancelAlgo">;
 }
 
 /** Strategy hooks finish synchronously without a return value. */
@@ -1423,6 +1507,7 @@ export interface Strategy<
   on_bar?(ctx: StrategyContext<Declarations, Params>, bar: Bar): void | undefined;
   on_order_event?(ctx: StrategyContext<Declarations, Params>, event: OrderEvent): void | undefined;
   on_position_event?(ctx: StrategyContext<Declarations, Params>, event: PositionEvent): void | undefined;
+  on_smart_order_event?(ctx: StrategyContext<Declarations, Params>, event: SmartOrderEvent): void | undefined;
   on_stop?(ctx: StrategyStopContext<Declarations, Params>): void | undefined;
 }
 

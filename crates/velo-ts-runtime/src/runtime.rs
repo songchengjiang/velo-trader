@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::{self, Write as _},
     fs::File,
     io::Read,
@@ -30,10 +30,11 @@ use serde_json::Value;
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec, StrategyExecutionEvent,
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
-        StrategyQueryResult, StrategyTrade, StrategyTradeResult, validate_command_args,
-        validate_command_specs, validate_param_schema, validate_param_updates,
+        CAPABILITY_SMART_ORDERS, SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec,
+        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
+        runner_default_capabilities, validate_command_args, validate_command_specs,
+        validate_param_schema, validate_param_updates,
     },
 };
 
@@ -1025,6 +1026,26 @@ impl StrategyRuntime {
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
+        let caps = runner_default_capabilities();
+        self.start_with_params_and_capabilities(
+            instrument_id,
+            bar_type,
+            indicator_bars,
+            initial_params,
+            &caps,
+        )
+        .await
+    }
+
+    pub async fn start_with_params_and_capabilities(
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
+        negotiated_capabilities: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let smart_orders_enabled = negotiated_capabilities.contains(CAPABILITY_SMART_ORDERS);
         let resolved_params = if initial_params.is_empty() {
             self.params.clone()
         } else {
@@ -1065,6 +1086,7 @@ impl StrategyRuntime {
                         "indicator_bars": indicator_bars,
                         "params": self.params,
                         "param_version": self.param_version,
+                        "smart_orders_enabled": smart_orders_enabled,
                     }),
                 )
                 .map_err(|error| error.to_string())?;
@@ -1373,7 +1395,14 @@ impl StrategyRuntime {
                 deno_core::scope!(scope, self.runtime.js());
                 let hook =
                     v8::String::new(scope, "execution").ok_or("Could not allocate hook name")?;
-                let event = serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?;
+                let event = if matches!(event, StrategyExecutionEvent::SmartOrderUpdated(_)) {
+                    let mut value =
+                        serde_json::to_value(event).map_err(|error| error.to_string())?;
+                    normalize_unsafe_integers(&mut value);
+                    serde_v8::to_v8(scope, &value).map_err(|error| error.to_string())?
+                } else {
+                    serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?
+                };
                 [
                     v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
                     v8::Global::new(scope, event),
@@ -1604,6 +1633,34 @@ impl ModuleLoader for StrategyLoader {
             })
             .map_err(JsErrorBox::generic);
         ModuleLoadResponse::Sync(result)
+    }
+}
+
+/// Stringifies JavaScript-unsafe integers (`|v| > 2^53 - 1`) recursively before `serde_v8::to_v8`,
+/// matching `normalize_strategy_data` so `on_smart_order_event` (`event.parent`) produces identical
+/// JS types to `ctx.query.algos()` and `ctx.trade.*` and never exposes `BigInt` values.
+fn normalize_unsafe_integers(value: &mut Value) {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                normalize_unsafe_integers(item);
+            }
+        }
+        Value::Object(fields) => {
+            for val in fields.values_mut() {
+                normalize_unsafe_integers(val);
+            }
+        }
+        Value::Number(number)
+            if number.as_u64().is_some_and(|v| v > MAX_SAFE_INTEGER)
+                || number
+                    .as_i64()
+                    .is_some_and(|v| v.unsigned_abs() > MAX_SAFE_INTEGER) =>
+        {
+            *value = Value::String(number.to_string());
+        }
+        _ => {}
     }
 }
 
@@ -3593,5 +3650,129 @@ export default {
         assert_eq!(ver, 2);
         assert_eq!(params["levels"], json!(5));
         assert_eq!(logs, ["changed:5"]);
+    }
+
+    #[tokio::test]
+    async fn on_smart_order_event_normalizes_large_u64_fields_for_json_stringify_and_algos_parity()
+    {
+        use nautilus_model::identifiers::StrategyId;
+        use velo_command::{
+            protocol::SmartOrderSummary,
+            strategy::{SmartOrderEvent, StrategyExecutionEvent},
+        };
+
+        let large_seed: u64 = (1u64 << 53) + 987_654_321_012;
+        let large_deadline: u64 = (1u64 << 53) + 555_555;
+        let summary: SmartOrderSummary = serde_json::from_value(json!({
+            "parent_id": "so-default-chase-1",
+            "kind": "chase",
+            "account_id": "HYPERLIQUID-001",
+            "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+            "side": "BUY",
+            "reduce_only": false,
+            "status": "active",
+            "total_qty": "0.02",
+            "filled_qty": "0",
+            "remaining_qty": "0.02",
+            "slice_index": 0,
+            "price_bound": "50000",
+            "deadline_ms": large_deadline,
+            "active_child_id": "VELO-ALGO-so-default-chase-1-0-0",
+            "seed": large_seed,
+            "owner_epoch": 1,
+            "run_epoch": 1,
+            "owner_strategy_id": "VELO-STRAT-bigint-test",
+            "created_at_ms": 1_700_000_000_000u64,
+            "updated_at_ms": 1_700_000_000_500u64
+        }))
+        .unwrap();
+
+        struct AlgosChannel {
+            summary: SmartOrderSummary,
+        }
+        impl crate::StrategyHostChannel for AlgosChannel {
+            fn pending_trade_limit(&self) -> usize {
+                8
+            }
+            fn query(
+                &mut self,
+                query: velo_command::strategy::StrategyQuery,
+            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
+                match query {
+                    velo_command::strategy::StrategyQuery::Algos { .. } => {
+                        let mut val = serde_json::to_value(vec![self.summary.clone()]).unwrap();
+                        normalize_unsafe_integers(&mut val);
+                        Ok(velo_command::strategy::StrategyQueryResult::Ok { data: val })
+                    }
+                    _ => Ok(velo_command::strategy::StrategyQueryResult::Ok { data: json!({}) }),
+                }
+            }
+            fn trade(
+                &mut self,
+                _: velo_command::strategy::StrategyTrade,
+                _: Option<u32>,
+            ) -> std::io::Result<u32> {
+                Ok(1)
+            }
+        }
+
+        let ch = std::rc::Rc::new(std::cell::RefCell::new(AlgosChannel {
+            summary: summary.clone(),
+        }));
+        let src = r#"
+            import { VeloStrategy } from '@velo/strategy-sdk';
+            export default VeloStrategy({
+                on_smart_order_event(ctx, event) {
+                    if (typeof event.parent.seed === "bigint") {
+                        throw new Error("event.parent.seed must not be a BigInt");
+                    }
+                    if (typeof event.parent.deadline_ms === "bigint") {
+                        throw new Error("event.parent.deadline_ms must not be a BigInt");
+                    }
+                    const fullJson = JSON.stringify(event);
+                    const parentJson = JSON.stringify(event.parent);
+                    const algos = ctx.query.algos();
+                    if (algos.length !== 1) {
+                        throw new Error(`expected 1 algo, got ${algos.length}`);
+                    }
+                    if (event.parent.seed !== algos[0].seed) {
+                        throw new Error(`seed mismatch: event=${typeof event.parent.seed}:${event.parent.seed} vs algo=${typeof algos[0].seed}:${algos[0].seed}`);
+                    }
+                    if (event.parent.deadline_ms !== algos[0].deadline_ms) {
+                        throw new Error(`deadline mismatch: ${event.parent.deadline_ms} vs ${algos[0].deadline_ms}`);
+                    }
+                    if (event.parent.created_at_ms !== algos[0].created_at_ms) {
+                        throw new Error(`created_at_ms mismatch`);
+                    }
+                    ctx.log(`ok:seed_type=${typeof event.parent.seed}:full_len=${fullJson.length}:parent_len=${parentJson.length}`);
+                },
+            });
+        "#;
+        let (mut runtime, _, _) =
+            StrategyRuntime::new(Path::new("so_bigint.ts"), src, Some(ch), None)
+                .await
+                .unwrap();
+        runtime
+            .start_with_params_and_capabilities(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                &BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()]),
+            )
+            .await
+            .unwrap();
+
+        let event = StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
+            strategy_id: StrategyId::from("VELO-STRAT-bigint-test"),
+            instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            parent: summary,
+        }));
+        let logs = runtime.invoke_execution(&event).await.unwrap();
+        assert_eq!(logs.len(), 1, "logs={logs:?}");
+        assert!(
+            logs[0].starts_with("ok:seed_type=string:"),
+            "unexpected log: {logs:?}"
+        );
     }
 }

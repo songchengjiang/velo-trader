@@ -48,9 +48,10 @@ use velo_command::{
 use velo_engine::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
     order_planner::PlanContext,
+    risk_gate::ParentChildValuation,
     smart_order_planner::{
-        build_child_order, build_smart_order_parent, parent_to_persisted, parent_to_summary,
-        quote_tick_to_market_quote,
+        PlannedSmartOrder, build_child_order, build_smart_order_parent, parent_to_persisted,
+        parent_to_summary, quote_tick_to_market_quote,
     },
 };
 
@@ -127,10 +128,82 @@ struct ManagerState {
     /// degraded `WaitingForReconciliation`) whose `RiskAdmissionGate` parent reservation and active
     /// stepping are deferred until account reconciliation succeeds cleanly.
     awaiting_startup_reconcile: HashSet<String>,
+    /// Synchronously fenced `(owner_strategy_id, owner_epoch, run_epoch)` strategy instances
+    /// forbidden from submitting any new smart-order child slices (set immediately on
+    /// `Stop` / `FreezeForHandover` / `Nuke`).
+    fenced_instances: HashSet<(String, u64, u64)>,
     latest_quotes: HashMap<InstrumentId, QuoteTick>,
     last_persist_errors: HashMap<String, String>,
     next_persist_retry_at: Option<Instant>,
+    last_deferred_recovery_error: Option<String>,
+    deferred_recovery_error_count: u64,
+    next_deferred_recovery_retry_at: Option<Instant>,
     attached: Option<AttachedRuntime>,
+}
+
+impl ManagerState {
+    fn clear_deferred_recovery_error_if_empty(&mut self) {
+        if self.awaiting_startup_reconcile.is_empty() {
+            self.last_deferred_recovery_error = None;
+            self.next_deferred_recovery_retry_at = None;
+        }
+    }
+
+    fn remove_awaiting_startup_reconcile(&mut self, parent_id: &str) -> bool {
+        remove_awaiting_startup_reconcile_fields(
+            &mut self.awaiting_startup_reconcile,
+            &mut self.last_deferred_recovery_error,
+            &mut self.next_deferred_recovery_retry_at,
+            parent_id,
+        )
+    }
+}
+
+fn remove_awaiting_startup_reconcile_fields(
+    awaiting_startup_reconcile: &mut HashSet<String>,
+    last_deferred_recovery_error: &mut Option<String>,
+    next_deferred_recovery_retry_at: &mut Option<Instant>,
+    parent_id: &str,
+) -> bool {
+    let removed = awaiting_startup_reconcile.remove(parent_id);
+    if awaiting_startup_reconcile.is_empty() {
+        *last_deferred_recovery_error = None;
+        *next_deferred_recovery_retry_at = None;
+    }
+    removed
+}
+
+fn child_valuation_from_price(
+    known_px: Option<Decimal>,
+    leaves_qty: Decimal,
+) -> ParentChildValuation {
+    let qty = leaves_qty.max(Decimal::ZERO);
+    match known_px.filter(|p| *p > Decimal::ZERO) {
+        Some(px) => ParentChildValuation::FixedNotional(qty * px),
+        None => ParentChildValuation::UnpricedQty(qty),
+    }
+}
+
+fn valuation_fixed_notional(valuation: ParentChildValuation) -> Decimal {
+    match valuation {
+        ParentChildValuation::FixedNotional(notional) => notional,
+        ParentChildValuation::UnpricedQty(_) => Decimal::ZERO,
+    }
+}
+
+fn pending_child_valuation(parent: &SmartOrderParent) -> Option<ParentChildValuation> {
+    if parent.reduce_only {
+        return None;
+    }
+    let child_leaves =
+        (parent.active_child_qty - parent.active_child_filled_qty).max(Decimal::ZERO);
+    if child_leaves <= Decimal::ZERO {
+        return None;
+    }
+    Some(child_valuation_from_price(
+        parent.active_child_price.or(parent.price_bound),
+        child_leaves,
+    ))
 }
 
 /// Single-threaded `LocalSet` manager for `Chase`, `Swarm`, and `LocalTwap` parent orders.
@@ -219,9 +292,13 @@ impl SmartOrderManager {
         st.parents.clear();
         st.children.clear();
         st.awaiting_startup_reconcile.clear();
+        st.fenced_instances.clear();
         st.latest_quotes.clear();
         st.last_persist_errors.clear();
         st.next_persist_retry_at = None;
+        st.last_deferred_recovery_error = None;
+        st.deferred_recovery_error_count = 0;
+        st.next_deferred_recovery_retry_at = None;
         st.attached = Some(AttachedRuntime {
             ctx: ctx.clone(),
             event_tx,
@@ -249,9 +326,13 @@ impl SmartOrderManager {
         st.parents.clear();
         st.children.clear();
         st.awaiting_startup_reconcile.clear();
+        st.fenced_instances.clear();
         st.latest_quotes.clear();
         st.last_persist_errors.clear();
         st.next_persist_retry_at = None;
+        st.last_deferred_recovery_error = None;
+        st.deferred_recovery_error_count = 0;
+        st.next_deferred_recovery_retry_at = None;
     }
 
     /// Shuts down the manager cleanly during daemon exit.
@@ -260,12 +341,48 @@ impl SmartOrderManager {
     }
 
     /// Returns `true` if any non-terminal smart-order parent (`Active`, `Paused`, or `Canceling`)
-    /// is currently managed, or any terminal parent still has a pending SQLite persistence retry.
+    /// is currently managed, or any terminal parent still has a pending SQLite persistence retry,
+    /// or deferred startup recovery is still retrying after a SQLite read failure.
     /// Used by UX-1 `disconnect` fail-closed guards.
     #[must_use]
     pub fn has_active_parents(&self) -> bool {
         let st = self.state.borrow();
-        st.parents.values().any(|p| p.status.is_active()) || !st.last_persist_errors.is_empty()
+        st.parents.values().any(|p| p.status.is_active())
+            || !st.last_persist_errors.is_empty()
+            || st.last_deferred_recovery_error.is_some()
+    }
+
+    /// Returns the most recent SQLite read failure observed during
+    /// [`Self::complete_deferred_startup_recovery`], if deferred recovery is still pending retry.
+    #[must_use]
+    pub fn last_deferred_recovery_error(&self) -> Option<String> {
+        self.state.borrow().last_deferred_recovery_error.clone()
+    }
+
+    /// Returns the total number of SQLite read failures observed during
+    /// [`Self::complete_deferred_startup_recovery`] since context attachment.
+    #[must_use]
+    pub fn deferred_recovery_error_count(&self) -> u64 {
+        self.state.borrow().deferred_recovery_error_count
+    }
+
+    /// Returns the number of smart-order parents still parked in `awaiting_startup_reconcile`.
+    #[must_use]
+    pub fn awaiting_startup_reconcile_count(&self) -> usize {
+        self.state.borrow().awaiting_startup_reconcile.len()
+    }
+
+    /// Returns the number of child orders currently tracked in memory for active/closing parents.
+    #[must_use]
+    pub fn tracked_children_count(&self) -> usize {
+        self.state.borrow().children.len()
+    }
+
+    /// Returns the next background driver sleep duration, or `None` when the driver can park
+    /// completely idle until woken by an event.
+    #[must_use]
+    pub fn next_driver_sleep_duration(&self) -> Option<Duration> {
+        self.next_driver_sleep()
     }
 
     fn current_ctx(&self) -> Result<LiveNodeContext, CommandError> {
@@ -479,6 +596,589 @@ impl SmartOrderManager {
         Ok(summary)
     }
 
+    /// Submits a typed strategy-owned local smart-order parent (`Chase`, `Swarm`, or `LocalTwap`)
+    /// bound to the host-verified `(strategy_id, owner_epoch, run_epoch)`.
+    ///
+    /// Zero DSL formatting or re-parsing is used; reuses the exact same `RiskAdmissionGate`
+    /// reservation, fail-closed SQLite persistence, and quote-subscription pipeline as manual orders.
+    pub async fn submit_strategy_plan(
+        &self,
+        strategy_id: StrategyId,
+        run_epoch: u64,
+        plan: PlannedSmartOrder,
+        quote: Option<QuoteTick>,
+    ) -> Result<SmartOrderSummary, CommandError> {
+        let ctx = self.current_ctx()?;
+        let owner_epoch = ctx.owner_epoch();
+        let owner_sid = strategy_id.to_string();
+
+        if self.state.borrow().fenced_instances.contains(&(
+            owner_sid.clone(),
+            owner_epoch,
+            run_epoch,
+        )) || !ctx.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch)
+        {
+            return Err(CommandError::new(
+                "strategy_fenced",
+                format!(
+                    "Strategy {strategy_id} (owner_epoch={owner_epoch}, run_epoch={run_epoch}) is frozen or inactive and cannot submit smart orders"
+                ),
+            ));
+        }
+
+        let inst_id = plan.instrument_id.parse::<InstrumentId>().map_err(|err| {
+            CommandError::new(
+                "invalid_instrument",
+                format!(
+                    "Invalid smart-order instrument {}: {err}",
+                    plan.instrument_id
+                ),
+            )
+        })?;
+        let parent_notional = plan.parent_notional;
+        let ref_px = Some(plan.budget_price);
+        let now_ms = self.now_ms();
+        let parent_id = self.next_parent_id();
+        let parent = plan.into_parent(
+            parent_id.clone(),
+            ctx.account_id.to_string(),
+            Some(owner_sid.clone()),
+            owner_epoch,
+            run_epoch,
+            now_ms,
+        )?;
+
+        if !parent.reduce_only
+            && parent.kind == SmartOrderKind::Chase
+            && let Some(max_order) = ctx.risk_gate.settings().max_order_notional
+            && parent_notional > max_order
+        {
+            return Err(CommandError::new(
+                "risk_order_limit",
+                format!("Order notional {parent_notional} exceeds the per-order limit {max_order}"),
+            ));
+        }
+
+        // Re-check fence right before reserving/persisting.
+        if self.state.borrow().fenced_instances.contains(&(
+            owner_sid.clone(),
+            owner_epoch,
+            run_epoch,
+        )) || !ctx.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch)
+        {
+            return Err(CommandError::new(
+                "strategy_fenced",
+                format!(
+                    "Strategy {strategy_id} (owner_epoch={owner_epoch}, run_epoch={run_epoch}) was fenced before smart-order submission"
+                ),
+            ));
+        }
+
+        // 1. Reserve total parent notional budget once (skipped for reduce_only).
+        if !parent.reduce_only {
+            let cache = ctx.cache.borrow();
+            ctx.risk_gate.reserve_parent_algo(
+                &parent_id,
+                inst_id,
+                parent_notional,
+                &cache,
+                ref_px,
+            )?;
+        }
+
+        // 2. Durable SQLite persistence BEFORE any child submission (fail closed!).
+        if let Some(db) = &ctx.intent_db {
+            let persisted = match parent_to_persisted(&parent) {
+                Ok(row) => row,
+                Err(err) => {
+                    if !parent.reduce_only {
+                        ctx.risk_gate.release_parent_algo(&parent_id);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) = db.upsert_smart_order_parent(&persisted) {
+                if !parent.reduce_only {
+                    ctx.risk_gate.release_parent_algo(&parent_id);
+                }
+                return Err(CommandError::new(
+                    "algo_persist_failed",
+                    format!("Failed to persist smart order before submission: {err}"),
+                ));
+            }
+        }
+
+        // 3. Register parent, subscribe quote feed, emit initial snapshot, and step immediately.
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(q) = quote {
+                st.latest_quotes.insert(inst_id, q);
+            }
+            st.parents.insert(parent_id.clone(), parent);
+        }
+        self.ensure_quote_subscription(inst_id);
+
+        self.step_single_parent(&parent_id, now_ms);
+        self.wake_driver.notify_one();
+
+        let (summary, snapshot) = {
+            let st = self.state.borrow();
+            let parent = st.parents.get(&parent_id).ok_or_else(|| {
+                CommandError::new("internal", "Smart order disappeared after insert")
+            })?;
+            (parent_to_summary(parent), parent.clone())
+        };
+        ctx.deliver_strategy_smart_order_event(&snapshot);
+        Ok(summary)
+    }
+
+    /// Lists smart-order parents owned strictly by `(strategy_id, owner_epoch, run_epoch)`,
+    /// optionally filtered by instrument symbol/ID. Never leaks manual or other-strategy orders.
+    pub fn query_parents_for_strategy(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        instrument_query: Option<&str>,
+    ) -> Result<Vec<SmartOrderSummary>, CommandError> {
+        let ctx = self.current_ctx()?;
+        let filter_inst_id = instrument_query
+            .map(|q| ctx.resolve_instrument(q).map(|i| i.id().to_string()))
+            .transpose()?;
+        let owner_sid = strategy_id.as_str();
+
+        let mut items: Vec<SmartOrderSummary> = self
+            .state
+            .borrow()
+            .parents
+            .values()
+            .filter(|p| {
+                p.owner_strategy_id.as_deref() == Some(owner_sid)
+                    && p.owner_epoch == owner_epoch
+                    && p.run_epoch == run_epoch
+                    && filter_inst_id
+                        .as_deref()
+                        .is_none_or(|inst| p.instrument_id == inst)
+            })
+            .map(parent_to_summary)
+            .collect();
+        items.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.parent_id.cmp(&a.parent_id))
+        });
+        Ok(items)
+    }
+
+    /// Cancels a smart-order parent ONLY when it belongs to `(strategy_id, ctx.owner_epoch(),
+    /// run_epoch)`. Attempting to cancel a manual order or another strategy/epoch's smart order
+    /// is rejected cleanly with `"algo_ownership_denied"`.
+    pub async fn cancel_strategy_parent(
+        &self,
+        strategy_id: StrategyId,
+        run_epoch: u64,
+        parent_id: &str,
+    ) -> Result<SmartOrderSummary, CommandError> {
+        let ctx = self.current_ctx()?;
+        let owner_epoch = ctx.owner_epoch();
+        let owner_sid = strategy_id.as_str();
+
+        let ownership_check = {
+            let st = self.state.borrow();
+            st.parents.get(parent_id).map(|p| {
+                p.owner_strategy_id.as_deref() == Some(owner_sid)
+                    && p.owner_epoch == owner_epoch
+                    && p.run_epoch == run_epoch
+            })
+        };
+        match ownership_check {
+            Some(true) => self.cancel_parent(parent_id).await,
+            Some(false) => Err(CommandError::new(
+                "algo_ownership_denied",
+                format!(
+                    "Strategy {strategy_id} is not authorized to cancel smart order {parent_id:?}"
+                ),
+            )),
+            None => {
+                // Check persisted history so attempting to cancel a persisted manual or foreign
+                // smart order still returns `algo_ownership_denied` cleanly.
+                if let Some(db) = &ctx.intent_db
+                    && let Ok(rows) = db.load_smart_order_parents(200)
+                    && let Some(row) = rows.into_iter().find(|r| r.parent_id == parent_id)
+                {
+                    let matches_owner = serde_json::from_str::<SmartOrderParent>(&row.state_json)
+                        .is_ok_and(|p| {
+                            p.owner_strategy_id.as_deref() == Some(owner_sid)
+                                && p.owner_epoch == owner_epoch
+                                && p.run_epoch == run_epoch
+                        });
+                    if !matches_owner {
+                        return Err(CommandError::new(
+                            "algo_ownership_denied",
+                            format!(
+                                "Strategy {strategy_id} is not authorized to cancel smart order {parent_id:?}"
+                            ),
+                        ));
+                    }
+                }
+                Err(CommandError::new(
+                    "algo_not_found",
+                    format!("Smart order {parent_id:?} not found"),
+                ))
+            }
+        }
+    }
+
+    /// Synchronously fences `(strategy_id, owner_epoch, run_epoch)` so no smart-order timer or
+    /// quote tick can ever submit a new child slice during `Stop`, `FreezeForHandover`, or `Nuke`.
+    pub fn fence_strategy_parents(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let mut st = self.state.borrow_mut();
+        st.fenced_instances
+            .insert((strategy_id.to_string(), owner_epoch, run_epoch));
+        if let Some(attached) = &st.attached {
+            attached
+                .ctx
+                .set_strategy_instance_frozen(strategy_id, owner_epoch, run_epoch, true);
+        }
+    }
+
+    /// Synchronously pauses all active smart-order parents owned by
+    /// `(strategy_id, owner_epoch, run_epoch)` when `velo strat pause` runs.
+    pub fn pause_strategy_parents(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let owner_sid = strategy_id.as_str();
+        {
+            let mut st = self.state.borrow_mut();
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                next_persist_retry_at,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if parent.owner_strategy_id.as_deref() == Some(owner_sid)
+                    && parent.owner_epoch == owner_epoch
+                    && parent.run_epoch == run_epoch
+                    && parent.pause(now_ms)
+                {
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                }
+            }
+        }
+        self.state_notify.notify_waiters();
+    }
+
+    /// Resumes paused smart-order parents owned by `(strategy_id, owner_epoch, run_epoch)` when
+    /// `velo strat resume` runs, strictly respecting global `risk_gate.settings().paused`, nuke,
+    /// and post-restore reconciliation gates for non-`reduce_only` parents, rescheduling
+    /// `LocalTwap` forward with zero burst catch-up, and waking the driver.
+    pub fn resume_strategy_parents(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        if !ctx.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch) {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let owner_sid = strategy_id.as_str();
+        let global_opening_paused = ctx.risk_gate.settings().paused
+            || ctx.is_nuke_in_progress()
+            || ctx.risk_gate.restored_reconcile_required();
+        let mut resumed_ids = Vec::new();
+        let mut resumed_insts = Vec::new();
+        let mut terminal_insts = Vec::new();
+        {
+            let mut st = self.state.borrow_mut();
+            if st
+                .fenced_instances
+                .contains(&(owner_sid.to_owned(), owner_epoch, run_epoch))
+            {
+                return;
+            }
+            let ManagerState {
+                parents,
+                awaiting_startup_reconcile,
+                last_persist_errors,
+                next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if parent.owner_strategy_id.as_deref() != Some(owner_sid)
+                    || parent.owner_epoch != owner_epoch
+                    || parent.run_epoch != run_epoch
+                {
+                    continue;
+                }
+                if !parent.reduce_only && global_opening_paused {
+                    continue;
+                }
+                let is_deferred_startup = awaiting_startup_reconcile.contains(&parent.parent_id);
+                if parent.resume(now_ms) {
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                    if parent.status == SmartOrderStatus::Active {
+                        if !is_deferred_startup {
+                            if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                                resumed_insts.push(inst_id);
+                            }
+                            resumed_ids.push(parent.parent_id.clone());
+                        }
+                    } else if parent.status.is_terminal() {
+                        remove_awaiting_startup_reconcile_fields(
+                            awaiting_startup_reconcile,
+                            last_deferred_recovery_error,
+                            next_deferred_recovery_retry_at,
+                            &parent.parent_id,
+                        );
+                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                            terminal_insts.push(inst_id);
+                        }
+                    }
+                }
+            }
+        }
+        for inst_id in resumed_insts {
+            self.ensure_quote_subscription(inst_id);
+        }
+        for id in resumed_ids {
+            self.step_single_parent(&id, now_ms);
+        }
+        for inst_id in terminal_insts {
+            self.maybe_unpin_unused_quotes(inst_id);
+        }
+        self.wake_driver.notify_one();
+        self.state_notify.notify_waiters();
+    }
+
+    /// Fences all smart-order parents owned by `strategy_id` (optionally scoped to a specific
+    /// `(owner_epoch, run_epoch)` so delayed teardown of a stale epoch never cancels or fences a
+    /// replacement instance registered under the same `StrategyId`), requests cooperative cancel
+    /// on active parents, dispatches child cancellations, and waits up to `deadline` for child
+    /// terminal confirmation.
+    ///
+    /// Reservations are NEVER released early on timeout: if a child cancel times out, the parent
+    /// stays in `Canceling` and the child stays tracked so any late fill or late cancel reconciles
+    /// accurately and releases the risk reservation strictly once.
+    pub async fn cancel_strategy_parents_for_stop_or_handover(
+        &self,
+        strategy_id: StrategyId,
+        epoch_scope: Option<(u64, u64)>,
+        deadline: Instant,
+        fail_on_unresolved: bool,
+        reject_paper_cancel: bool,
+    ) -> Result<usize, CommandError> {
+        let ctx = self.current_ctx()?;
+        let now_ms = self.now_ms();
+        let owner_sid = strategy_id.as_str();
+
+        let mut actions_to_dispatch: Vec<(String, InstrumentId, Vec<SmartOrderAction>)> =
+            Vec::new();
+        let mut target_parent_ids: Vec<String> = Vec::new();
+
+        {
+            let mut st = self.state.borrow_mut();
+            let ManagerState {
+                parents,
+                children,
+                awaiting_startup_reconcile,
+                fenced_instances,
+                last_persist_errors,
+                next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
+                ..
+            } = &mut *st;
+
+            if let Some((oe, re)) = epoch_scope {
+                fenced_instances.insert((owner_sid.to_owned(), oe, re));
+            }
+
+            let matching_ids: Vec<String> = parents
+                .values()
+                .filter(|p| {
+                    p.owner_strategy_id.as_deref() == Some(owner_sid)
+                        && epoch_scope
+                            .is_none_or(|(oe, re)| p.owner_epoch == oe && p.run_epoch == re)
+                })
+                .map(|p| p.parent_id.clone())
+                .collect();
+
+            for parent_id in matching_ids {
+                let Some(current) = parents.get(&parent_id) else {
+                    continue;
+                };
+                fenced_instances.insert((
+                    owner_sid.to_owned(),
+                    current.owner_epoch,
+                    current.run_epoch,
+                ));
+                if !current.status.is_active() && current.active_child_id.is_none() {
+                    continue;
+                }
+                target_parent_ids.push(parent_id.clone());
+
+                if current.status.is_terminal() {
+                    if let Some(active_cid_str) = current.active_child_id.clone() {
+                        let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
+                        let active_cid = ClientOrderId::from(active_cid_str.as_str());
+                        if let Some(parent) = parents.get_mut(&parent_id) {
+                            parent.awaiting_cancel_confirm =
+                                inst_id.is_some() && !reject_paper_cancel;
+                        }
+                        children.entry(active_cid).or_insert_with(|| ChildTrack {
+                            parent_id: parent_id.clone(),
+                            allocated_notional: Decimal::ZERO,
+                            filled_notional: Decimal::ZERO,
+                        });
+                        if let Some(inst_id) = inst_id {
+                            actions_to_dispatch.push((
+                                parent_id,
+                                inst_id,
+                                vec![SmartOrderAction::CancelChild {
+                                    client_order_id: active_cid_str,
+                                }],
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                let mut candidate = current.clone();
+                let actions = candidate.request_cancel(now_ms);
+                let inst_id = candidate.instrument_id.parse::<InstrumentId>().ok();
+                let terminal = candidate.status.is_terminal();
+
+                if let Err(err) = self.persist_parent_strict(&ctx, &candidate) {
+                    if fail_on_unresolved {
+                        return Err(err);
+                    }
+                    last_persist_errors.insert(parent_id.clone(), err.message);
+                    if next_persist_retry_at.is_none() {
+                        *next_persist_retry_at =
+                            Some(Instant::now() + Duration::from_millis(ACTIVE_POLL_INTERVAL_MS));
+                    }
+                } else {
+                    last_persist_errors.remove(&parent_id);
+                    if last_persist_errors.is_empty() {
+                        *next_persist_retry_at = None;
+                    }
+                }
+
+                remove_awaiting_startup_reconcile_fields(
+                    awaiting_startup_reconcile,
+                    last_deferred_recovery_error,
+                    next_deferred_recovery_retry_at,
+                    &parent_id,
+                );
+                if let Some(parent) = parents.get_mut(&parent_id) {
+                    *parent = candidate;
+                    if terminal && parent.active_child_id.is_none() && !parent.reduce_only {
+                        ctx.risk_gate.release_parent_algo(&parent_id);
+                    }
+                }
+                if !actions.is_empty()
+                    && let Some(inst_id) = inst_id
+                {
+                    actions_to_dispatch.push((parent_id, inst_id, actions));
+                }
+            }
+        }
+
+        if !reject_paper_cancel {
+            for (parent_id, inst_id, actions) in actions_to_dispatch {
+                self.execute_actions(&ctx, &parent_id, inst_id, actions, now_ms);
+            }
+            self.wake_driver.notify_one();
+        }
+
+        if !target_parent_ids.is_empty() {
+            loop {
+                let notified = self.state_notify.notified();
+                let all_terminal = {
+                    let st = self.state.borrow();
+                    target_parent_ids.iter().all(|pid| {
+                        st.parents
+                            .get(pid)
+                            .is_none_or(|p| p.status.is_terminal() && p.active_child_id.is_none())
+                    })
+                };
+                if all_terminal {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                if timeout(rem, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+
+        let mut unresolved_parents = Vec::new();
+        let mut unpin_insts = Vec::new();
+        {
+            let st = self.state.borrow();
+            for pid in &target_parent_ids {
+                if let Some(parent) = st.parents.get(pid) {
+                    if parent.status.is_terminal() && parent.active_child_id.is_none() {
+                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                            unpin_insts.push(inst_id);
+                        }
+                    } else {
+                        unresolved_parents.push(pid.clone());
+                    }
+                }
+            }
+        }
+        for inst_id in unpin_insts {
+            self.maybe_unpin_unused_quotes(inst_id);
+        }
+
+        if fail_on_unresolved && !unresolved_parents.is_empty() {
+            return Err(CommandError::new(
+                "handover_unresolved_orders",
+                format!(
+                    "Handover blocked: strategy {strategy_id} smart order(s) {} did not reach terminal state before deadline; source strategy remains paused/frozen.",
+                    unresolved_parents.join(", ")
+                ),
+            ));
+        }
+
+        Ok(target_parent_ids
+            .len()
+            .saturating_sub(unresolved_parents.len()))
+    }
+
     /// Lists known smart-order parents (in-memory plus persisted history in live mode), optionally
     /// filtered by instrument symbol/ID.
     pub fn query_parents(
@@ -544,7 +1244,7 @@ impl SmartOrderManager {
                     let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
                     let active_cid = ClientOrderId::from(active_cid_str.as_str());
                     let parent = st.parents.get_mut(parent_id).expect("parent checked above");
-                    parent.awaiting_cancel_confirm = true;
+                    parent.awaiting_cancel_confirm = inst_id.is_some();
                     st.children.entry(active_cid).or_insert_with(|| ChildTrack {
                         parent_id: parent_id.to_owned(),
                         allocated_notional: Decimal::ZERO,
@@ -592,12 +1292,15 @@ impl SmartOrderManager {
                     st.next_persist_retry_at = None;
                 }
 
-                st.awaiting_startup_reconcile.remove(parent_id);
+                st.remove_awaiting_startup_reconcile(parent_id);
                 let parent = st.parents.get_mut(parent_id).expect("parent checked above");
                 *parent = candidate;
-                if terminal && !parent.reduce_only {
+                if terminal && parent.active_child_id.is_none() && !parent.reduce_only {
                     ctx.risk_gate.release_parent_algo(parent_id);
                 }
+                let updated_snapshot = parent.clone();
+                drop(st);
+                ctx.deliver_strategy_smart_order_event(&updated_snapshot);
                 (actions, inst_id, terminal)
             }
         };
@@ -606,6 +1309,7 @@ impl SmartOrderManager {
             && let Some(inst_id) = inst_id
         {
             self.execute_actions(&ctx, parent_id, inst_id, actions, now_ms);
+            self.wake_driver.notify_one();
         }
 
         if !is_terminal_already {
@@ -707,11 +1411,27 @@ impl SmartOrderManager {
             let ManagerState {
                 parents,
                 awaiting_startup_reconcile,
+                fenced_instances,
                 last_persist_errors,
                 next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
+                if let Some(owner_sid) = parent.owner_strategy_id.as_deref()
+                    && (fenced_instances.contains(&(
+                        owner_sid.to_owned(),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    )) || !ctx.is_strategy_instance_active_unfrozen(
+                        StrategyId::from(owner_sid),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    ))
+                {
+                    continue;
+                }
                 let is_deferred_startup = awaiting_startup_reconcile.contains(&parent.parent_id);
                 if parent.resume(now_ms) {
                     self.finalize_parent_after_transition(
@@ -728,7 +1448,12 @@ impl SmartOrderManager {
                             resumed_ids.push(parent.parent_id.clone());
                         }
                     } else if parent.status.is_terminal() {
-                        awaiting_startup_reconcile.remove(&parent.parent_id);
+                        remove_awaiting_startup_reconcile_fields(
+                            awaiting_startup_reconcile,
+                            last_deferred_recovery_error,
+                            next_deferred_recovery_retry_at,
+                            &parent.parent_id,
+                        );
                         if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
                             terminal_insts.push(inst_id);
                         }
@@ -842,10 +1567,19 @@ impl SmartOrderManager {
                 }
             };
 
-            // 1. Fail-closed epoch / pause / restore / nuke latch check for non-halted parents.
-            //    Do NOT `continue` early — any parent newly halted here MUST flow through the
-            //    unified `Halted` child reconciliation & cancel-redrive path below on this SAME
+            // 1. Fail-closed epoch / pause / restore / nuke / strategy-owner check for non-halted
+            //    parents. Do NOT `continue` early — any parent newly halted here MUST flow through
+            //    the unified `Halted` child reconciliation & cancel-redrive path below on this SAME
             //    startup so known open children are never left resting on the venue!
+            //
+            //    Strategy-owned smart orders (`owner_strategy_id.is_some()`) NEVER auto-resume
+            //    across daemon restarts:
+            //    - Under transient/slow startup snapshots, park safely in `awaiting_startup_reconcile`
+            //      first without emitting any new children, then converge cleanly in
+            //      `complete_deferred_startup_recovery`.
+            //    - Once snapshot reconciliation is ready, `Active`/`Paused` strategy parents halt
+            //      and cancel any open child; `Canceling` strategy parents continue cancel
+            //      reconciliation until child terminal confirmation.
             let mut newly_halted = false;
             if parent.status != SmartOrderStatus::Halted {
                 if parent.owner_epoch != current_owner_epoch {
@@ -865,6 +1599,15 @@ impl SmartOrderManager {
                     };
                     let _ = parent.halt(now_ms, reason);
                     newly_halted = true;
+                } else if parent.is_strategy_owned()
+                    && !transient_startup_reconcile
+                    && parent.status != SmartOrderStatus::Canceling
+                {
+                    let _ = parent.halt(
+                        now_ms,
+                        "Halted on startup: strategy-owned smart orders do not auto-resume across restarts",
+                    );
+                    newly_halted = true;
                 }
             }
 
@@ -877,6 +1620,7 @@ impl SmartOrderManager {
                     &ctx,
                     parent,
                     newly_halted,
+                    transient_startup_reconcile,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -915,8 +1659,15 @@ impl SmartOrderManager {
 
             // 2. Reconcile any in-flight active child order (including offline partial fills)
             //    against Cache & order_intents so we NEVER double-submit an already-dispatched slice!
-            let mut recovered_open_child: Option<(ClientOrderId, Decimal, Decimal)> = None;
+            let mut recovered_open_child: Option<(
+                ClientOrderId,
+                Decimal,
+                Decimal,
+                ParentChildValuation,
+            )> = None;
             let mut recovered_open_cid_str: Option<String> = None;
+            let mut deferred_missing_child: Option<(ClientOrderId, Option<ParentChildValuation>)> =
+                None;
             let mut open_order_px: Option<Decimal> = None;
             if let Some(active_cid_str) = parent.active_child_id.clone() {
                 let active_cid = ClientOrderId::from(active_cid_str.as_str());
@@ -981,12 +1732,17 @@ impl SmartOrderManager {
                             }
                             recovered_open_cid_str = Some(active_cid_str.clone());
                             open_order_px = px.filter(|p| *p > Decimal::ZERO);
-                            let open_ref_px = open_order_px
+                            let open_known_px = open_order_px
                                 .or(parent.active_child_price)
                                 .or(parent.price_bound)
+                                .filter(|p| *p > Decimal::ZERO);
+                            let open_ref_px = open_known_px
                                 .or(live_quote_px)
                                 .filter(|p| *p > Decimal::ZERO);
+                            let open_valuation =
+                                child_valuation_from_price(open_known_px, leaves_qty);
                             if !parent.reduce_only
+                                && !transient_startup_reconcile
                                 && settings.max_market_exposure.is_some()
                                 && open_ref_px.is_none()
                             {
@@ -996,36 +1752,113 @@ impl SmartOrderManager {
                                         "Halted on startup: missing authoritative price for open child {active_cid_str} under max_market_exposure"
                                     ),
                                 );
+                                if leaves_qty > Decimal::ZERO {
+                                    ctx.risk_gate.restore_closing_parent_child(
+                                        &parent.parent_id,
+                                        inst_id,
+                                        active_cid,
+                                        open_valuation,
+                                    );
+                                }
                             } else if leaves_qty > Decimal::ZERO {
                                 let px_for_notional = open_ref_px.unwrap_or(Decimal::ONE);
-                                recovered_open_child =
-                                    Some((active_cid, leaves_qty, leaves_qty * px_for_notional));
+                                recovered_open_child = Some((
+                                    active_cid,
+                                    leaves_qty,
+                                    leaves_qty * px_for_notional,
+                                    open_valuation,
+                                ));
                             }
                         }
                     }
                     None => {
-                        let reason = if pending_intent_cids.contains(&active_cid) {
-                            format!(
-                                "Halted on startup: active child {active_cid_str} is still unconfirmed in order_intents"
-                            )
+                        if transient_startup_reconcile {
+                            // Startup account reconciliation/snapshot is still blocked/incomplete,
+                            // so a Cache miss cannot confirm that `active_cid` is absent or
+                            // terminal on the venue (especially with a pending intent). Keep the
+                            // parent non-resuming & trackable in `awaiting_startup_reconcile` and
+                            // `st.children` so deferred startup recovery AND late order events
+                            // reconcile it cleanly without prematurely halting it.
+                            parent.awaiting_cancel_confirm = false;
+                            let pending_val = pending_child_valuation(&parent);
+                            deferred_missing_child = Some((active_cid, pending_val));
+                        } else if parent.status == SmartOrderStatus::Canceling
+                            && !pending_intent_cids.contains(&active_cid)
+                        {
+                            // Fast-snapshot Cache miss with NO pending intent for a `Canceling`
+                            // parent: the child is already absent from the venue, so finish
+                            // cleanly as terminal `Canceled` with `active_child_id = None` and
+                            // zero leftover `ChildTrack` / driver busy-poll.
+                            parent.reconcile_recovered_child_event(
+                                ChildOrderEvent::Canceled {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: parent.active_child_filled_qty,
+                                    reason: None,
+                                },
+                                now_ms,
+                            );
+                            let mut st = self.state.borrow_mut();
+                            let ManagerState {
+                                parents,
+                                children,
+                                last_persist_errors,
+                                next_persist_retry_at,
+                                ..
+                            } = &mut *st;
+                            if let Some(track) = children.remove(&active_cid) {
+                                let unfilled = (track.allocated_notional - track.filled_notional)
+                                    .max(Decimal::ZERO);
+                                ctx.risk_gate.settle_parent_child(
+                                    &parent.parent_id,
+                                    &active_cid,
+                                    track.filled_notional,
+                                    unfilled,
+                                );
+                            }
+                            self.finalize_parent_after_transition(
+                                &ctx,
+                                &parent,
+                                last_persist_errors,
+                                next_persist_retry_at,
+                            );
+                            parents.insert(parent.parent_id.clone(), parent);
+                            continue;
                         } else {
-                            format!(
-                                "Halted on startup: active child {active_cid_str} state unknown after restart"
-                            )
-                        };
-                        let _ = parent.halt(now_ms, reason);
+                            let reason = if pending_intent_cids.contains(&active_cid) {
+                                format!(
+                                    "Halted on startup: active child {active_cid_str} is still unconfirmed in order_intents"
+                                )
+                            } else {
+                                format!(
+                                    "Halted on startup: active child {active_cid_str} state unknown after restart"
+                                )
+                            };
+                            let _ = parent.halt(now_ms, reason);
+                            self.reconcile_halted_parent_on_recovery(
+                                &ctx,
+                                parent,
+                                true,
+                                false,
+                                &pending_intent_cids,
+                                now_ms,
+                                &mut cancels_to_redrive,
+                            );
+                            continue;
+                        }
                     }
                 }
             }
 
             let defer_opening_restore = transient_startup_reconcile
-                && parent.status == SmartOrderStatus::Active
-                && !parent.reduce_only;
+                && ((parent.status == SmartOrderStatus::Active && !parent.reduce_only)
+                    || (parent.is_strategy_owned() && parent.status.is_active())
+                    || (deferred_missing_child.is_some() && parent.status.is_active()));
 
             // 3. Restart-safe LocalTwap rescheduling (ZERO burst catch-up + past-deadline expiry).
             //    When transient startup reconciliation is still in flight for an opening parent,
             //    defer rescheduling until `complete_deferred_startup_recovery` runs on `Ready`.
             if !defer_opening_restore
+                && !parent.is_strategy_owned()
                 && parent.kind == SmartOrderKind::LocalTwap
                 && parent.status == SmartOrderStatus::Active
             {
@@ -1034,13 +1867,78 @@ impl SmartOrderManager {
 
             // 4. Restore remaining opening budget in RiskAdmissionGate without double-counting an
             //    already-open Cache child or consuming submit rate-limit tokens.
-            if !defer_opening_restore
+            //    - When parked in `awaiting_startup_reconcile` (`defer_opening_restore`), install a
+            //      conservative temporary reservation for EVERY non-`reduce_only` parent (manual
+            //      `Active`/`Paused`, `Canceling`, and strategy-owned alike) so exposure stays
+            //      enforced even if deferred SQLite recovery transiently fails after account `Ready`.
+            //    - For `Canceling` parents (including cancel-interrupted strategy parents), ONLY
+            //      restore the open child's closing reservation so it releases strictly once when
+            //      the open child reaches terminal state!
+            if defer_opening_restore && parent.status.is_active() && !parent.reduce_only {
+                let deferred_active =
+                    !parent.is_strategy_owned() && parent.status != SmartOrderStatus::Canceling;
+                // Retain EVERY non-closed recovered child (absent from `Cache`, `UnpricedQty`, AND
+                // priced `Submitted`/`Accepted` orders in `Cache`). Reloaded persisted intents
+                // hydrate into `Cache` in `Submitted` state (`is_open() == false`,
+                // `is_closed() == false`), so they are NOT in `Cache::orders_open()` yet; once an
+                // order enters `Cache::orders_open()`, `RiskAdmissionGate::parent_reservation_exposure`
+                // deduplicates it via `active_cids` so exposure is never double-counted.
+                let child_arg = deferred_missing_child
+                    .and_then(|(cid, val)| val.map(|v| (cid, v)))
+                    .or_else(|| recovered_open_child.map(|(cid, _, _, val)| (cid, val)));
+                let child_leaves = if let Some((_, leaves, _, _)) = recovered_open_child {
+                    leaves
+                } else if deferred_missing_child.is_some() {
+                    (parent.active_child_qty - parent.active_child_filled_qty).max(Decimal::ZERO)
+                } else {
+                    Decimal::ZERO
+                };
+                let unallocated_qty = (parent.remaining_qty - child_leaves).max(Decimal::ZERO);
+                let (unalloc_fixed, unalloc_unpriced) =
+                    if deferred_active && unallocated_qty > Decimal::ZERO {
+                        match open_order_px
+                            .or(parent.active_child_price)
+                            .or(parent.price_bound)
+                            .filter(|p| *p > Decimal::ZERO)
+                        {
+                            Some(px) => (unallocated_qty * px, Decimal::ZERO),
+                            None => (Decimal::ZERO, unallocated_qty),
+                        }
+                    } else {
+                        (Decimal::ZERO, Decimal::ZERO)
+                    };
+                if unalloc_fixed > Decimal::ZERO
+                    || unalloc_unpriced > Decimal::ZERO
+                    || child_arg.is_some()
+                {
+                    ctx.risk_gate.restore_deferred_parent_reservation(
+                        &parent.parent_id,
+                        inst_id,
+                        deferred_active,
+                        unalloc_fixed,
+                        unalloc_unpriced,
+                        child_arg,
+                    );
+                }
+            } else if !defer_opening_restore
+                && parent.status == SmartOrderStatus::Canceling
+                && !parent.reduce_only
+            {
+                if let Some((open_cid, _, _, open_valuation)) = recovered_open_child {
+                    ctx.risk_gate.restore_closing_parent_child(
+                        &parent.parent_id,
+                        inst_id,
+                        open_cid,
+                        open_valuation,
+                    );
+                }
+            } else if !defer_opening_restore
                 && parent.status.is_active()
                 && !parent.reduce_only
                 && parent.remaining_qty > Decimal::ZERO
             {
                 let open_leaves_qty =
-                    recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _)| leaves);
+                    recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _, _)| leaves);
                 let unallocated_qty = (parent.remaining_qty - open_leaves_qty).max(Decimal::ZERO);
                 let authoritative_px = open_order_px
                     .or(parent.active_child_price)
@@ -1057,7 +1955,7 @@ impl SmartOrderManager {
                     let effective_ref_px = authoritative_px.unwrap_or(Decimal::ONE);
                     let unallocated_notional = unallocated_qty * effective_ref_px;
                     let open_child_arg =
-                        recovered_open_child.map(|(cid, _, notional)| (cid, notional));
+                        recovered_open_child.map(|(cid, _, notional, _)| (cid, notional));
                     if unallocated_notional > Decimal::ZERO || open_child_arg.is_some() {
                         let restore_res = {
                             let cache = ctx.cache.borrow();
@@ -1078,6 +1976,14 @@ impl SmartOrderManager {
                                     err.message
                                 ),
                             );
+                            if let Some((open_cid, _, _, open_valuation)) = recovered_open_child {
+                                ctx.risk_gate.restore_closing_parent_child(
+                                    &parent.parent_id,
+                                    inst_id,
+                                    open_cid,
+                                    open_valuation,
+                                );
+                            }
                         }
                     }
                 }
@@ -1095,7 +2001,9 @@ impl SmartOrderManager {
                 None
             };
 
-            let should_run = parent.status == SmartOrderStatus::Active && !defer_opening_restore;
+            let should_run = parent.status == SmartOrderStatus::Active
+                && !defer_opening_restore
+                && !parent.is_strategy_owned();
             {
                 let mut st = self.state.borrow_mut();
                 let ManagerState {
@@ -1114,15 +2022,33 @@ impl SmartOrderManager {
                         next_persist_retry_at,
                     );
                 }
-                if defer_opening_restore && parent.status == SmartOrderStatus::Active {
+                if defer_opening_restore && parent.status.is_active() {
                     awaiting_startup_reconcile.insert(parent_id.clone());
                 }
+                let has_deferred_child_reservation = !parent.reduce_only
+                    && parent.status.is_active()
+                    && (deferred_missing_child.is_some_and(|(_, val)| val.is_some())
+                        || recovered_open_child.is_some());
                 let open_child_entry = recovered_open_child
-                    .map(|(cid, _, notional)| (cid, notional))
+                    .map(|(cid, _, notional, val)| {
+                        (
+                            cid,
+                            if defer_opening_restore {
+                                valuation_fixed_notional(val)
+                            } else {
+                                notional
+                            },
+                        )
+                    })
                     .or_else(|| {
                         recovered_open_cid_str
                             .as_deref()
                             .map(|cid_str| (ClientOrderId::from(cid_str), Decimal::ZERO))
+                    })
+                    .or_else(|| {
+                        deferred_missing_child.map(|(cid, val)| {
+                            (cid, val.map_or(Decimal::ZERO, valuation_fixed_notional))
+                        })
                     });
                 if let Some((open_cid, open_notional)) = open_child_entry
                     && (parent.status.is_active() || redrive_cancel_cid.is_some())
@@ -1132,8 +2058,8 @@ impl SmartOrderManager {
                         ChildTrack {
                             parent_id: parent_id.clone(),
                             allocated_notional: if parent.reduce_only
-                                || !parent.status.is_active()
-                                || defer_opening_restore
+                                || (!parent.status.is_active() && !has_deferred_child_reservation)
+                                || (defer_opening_restore && !has_deferred_child_reservation)
                             {
                                 Decimal::ZERO
                             } else {
@@ -1142,6 +2068,16 @@ impl SmartOrderManager {
                             filled_notional: Decimal::ZERO,
                         },
                     );
+                } else if parent.status == SmartOrderStatus::Halted
+                    && let Some(active_cid_str) = parent.active_child_id.as_deref()
+                {
+                    children
+                        .entry(ClientOrderId::from(active_cid_str))
+                        .or_insert(ChildTrack {
+                            parent_id: parent_id.clone(),
+                            allocated_notional: Decimal::ZERO,
+                            filled_notional: Decimal::ZERO,
+                        });
                 }
                 parents.insert(parent_id.clone(), parent);
             }
@@ -1151,7 +2087,9 @@ impl SmartOrderManager {
             if should_run {
                 active_to_subscribe.push(inst_id);
                 active_to_step.push(parent_id);
-            } else if defer_opening_restore && recovered_open_cid_str.is_some() {
+            } else if defer_opening_restore
+                && (recovered_open_cid_str.is_some() || deferred_missing_child.is_some())
+            {
                 active_to_subscribe.push(inst_id);
             }
         }
@@ -1182,12 +2120,60 @@ impl SmartOrderManager {
     /// `awaiting_startup_reconcile` while transient startup account reconciliation was in flight.
     ///
     /// Invoked automatically by [`LiveNodeContext`] once account reconciliation succeeds cleanly
-    /// and clears `account_reconcile_blocking()`.
-    pub fn complete_deferred_startup_recovery(&self, ctx: &LiveNodeContext) {
-        let deferred_ids: Vec<String> = {
+    /// and clears `account_reconcile_blocking()`, and retried automatically by the driver loop if
+    /// reading `order_intents` from SQLite fails transiently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if reading `order_intents` from SQLite fails. On error, all parked
+    /// parents remain in `awaiting_startup_reconcile`, all child tracking entries and restored risk
+    /// reservations remain intact, zero fake `Canceled` events are synthesized, and an automatic
+    /// driver retry is armed.
+    pub fn complete_deferred_startup_recovery(
+        &self,
+        ctx: &LiveNodeContext,
+    ) -> Result<(), CommandError> {
+        {
             let mut st = self.state.borrow_mut();
             if st.awaiting_startup_reconcile.is_empty() {
-                return;
+                st.clear_deferred_recovery_error_if_empty();
+                return Ok(());
+            }
+        }
+
+        // Read `order_intents` strictly BEFORE draining `awaiting_startup_reconcile` so a SQLite
+        // read failure is NEVER mistaken for "no pending intent" (which would synthesize a fake
+        // `Canceled`, drop child tracking, and prematurely release restored closing reservations).
+        let pending_intent_cids: HashSet<ClientOrderId> = match ctx.intent_db.as_ref() {
+            Some(db) => match db.list_order_intents() {
+                Ok(rows) => rows.into_iter().map(|r| r.client_order_id).collect(),
+                Err(err) => {
+                    let msg = format!(
+                        "Failed to load pending order_intents during deferred smart-order startup recovery: {err}"
+                    );
+                    eprintln!("velod smart_order_manager: {msg}");
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.last_deferred_recovery_error = Some(msg.clone());
+                        st.deferred_recovery_error_count =
+                            st.deferred_recovery_error_count.saturating_add(1);
+                        st.next_deferred_recovery_retry_at =
+                            Some(Instant::now() + Duration::from_millis(ACTIVE_POLL_INTERVAL_MS));
+                    }
+                    self.wake_driver.notify_one();
+                    self.state_notify.notify_waiters();
+                    return Err(CommandError::new("algo_recovery_failed", msg));
+                }
+            },
+            None => HashSet::new(),
+        };
+
+        let deferred_ids: Vec<String> = {
+            let mut st = self.state.borrow_mut();
+            st.last_deferred_recovery_error = None;
+            st.next_deferred_recovery_retry_at = None;
+            if st.awaiting_startup_reconcile.is_empty() {
+                return Ok(());
             }
             st.awaiting_startup_reconcile.drain().collect()
         };
@@ -1203,12 +2189,6 @@ impl SmartOrderManager {
             || ctx.risk_gate.restored_reconcile_required()
             || active_nuke_latch;
         let reversible_operator_pause = settings.paused && !hard_account_halt;
-        let pending_intent_cids: HashSet<ClientOrderId> = ctx
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
-            .map(|rows| rows.into_iter().map(|r| r.client_order_id).collect())
-            .unwrap_or_default();
 
         let mut active_to_subscribe = Vec::new();
         let mut active_to_step = Vec::new();
@@ -1218,8 +2198,236 @@ impl SmartOrderManager {
             let Some(mut parent) = self.state.borrow_mut().parents.remove(&parent_id) else {
                 continue;
             };
-            if parent.status.is_terminal() || parent.status == SmartOrderStatus::Canceling {
-                self.state.borrow_mut().parents.insert(parent_id, parent);
+            if parent.status.is_terminal() {
+                if parent.status == SmartOrderStatus::Halted && parent.active_child_id.is_some() {
+                    self.reconcile_halted_parent_on_recovery(
+                        ctx,
+                        parent,
+                        false,
+                        false,
+                        &pending_intent_cids,
+                        now_ms,
+                        &mut cancels_to_redrive,
+                    );
+                } else {
+                    self.state.borrow_mut().parents.insert(parent_id, parent);
+                }
+                continue;
+            }
+            if parent.status == SmartOrderStatus::Canceling {
+                // `Canceling` parent (manual or strategy-owned) parked during slow/incomplete
+                // startup snapshot: reconcile its open/closed/absent child cleanly without ever
+                // auto-resuming.
+                let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() else {
+                    let _ =
+                        parent.halt(now_ms, "Invalid instrument_id after startup reconciliation");
+                    self.reconcile_halted_parent_on_recovery(
+                        ctx,
+                        parent,
+                        true,
+                        false,
+                        &pending_intent_cids,
+                        now_ms,
+                        &mut cancels_to_redrive,
+                    );
+                    continue;
+                };
+                let mut redrive_cid: Option<(ClientOrderId, String, Decimal)> = None;
+                let mut pending_missing_notional: Option<Decimal> = None;
+                if let Some(active_cid_str) = parent.active_child_id.clone() {
+                    let active_cid = ClientOrderId::from(active_cid_str.as_str());
+                    let cache_order = {
+                        let cache = ctx.cache.borrow();
+                        cache.order(&active_cid).map(|o| {
+                            (
+                                o.status(),
+                                o.is_closed(),
+                                o.filled_qty().as_decimal(),
+                                o.leaves_qty().as_decimal(),
+                                o.price().map(|p| p.as_decimal()),
+                            )
+                        })
+                    };
+                    match cache_order {
+                        Some((status, true, filled_qty, _, _)) => {
+                            let ev = match status {
+                                OrderStatus::Filled => ChildOrderEvent::Filled {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: filled_qty,
+                                    is_closed: true,
+                                },
+                                OrderStatus::Expired => ChildOrderEvent::Expired {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: filled_qty,
+                                },
+                                OrderStatus::Rejected => ChildOrderEvent::Rejected {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: filled_qty,
+                                    reason: "Rejected during startup reconciliation".into(),
+                                },
+                                OrderStatus::Denied => ChildOrderEvent::Denied {
+                                    client_order_id: active_cid_str,
+                                    reason: "Denied during startup reconciliation".into(),
+                                },
+                                _ => ChildOrderEvent::Canceled {
+                                    client_order_id: active_cid_str,
+                                    cum_filled_qty: filled_qty,
+                                    reason: None,
+                                },
+                            };
+                            if let Some(track) =
+                                self.state.borrow_mut().children.remove(&active_cid)
+                            {
+                                let unfilled = (track.allocated_notional - track.filled_notional)
+                                    .max(Decimal::ZERO);
+                                ctx.risk_gate.settle_parent_child(
+                                    &parent_id,
+                                    &active_cid,
+                                    track.filled_notional,
+                                    unfilled,
+                                );
+                            }
+                            parent.reconcile_recovered_child_event(ev, now_ms);
+                        }
+                        Some((_, false, filled_qty, leaves_qty, px)) => {
+                            parent.awaiting_cancel_confirm = false;
+                            if filled_qty > parent.active_child_filled_qty {
+                                parent.reconcile_recovered_child_event(
+                                    ChildOrderEvent::Filled {
+                                        client_order_id: active_cid_str.clone(),
+                                        cum_filled_qty: filled_qty,
+                                        is_closed: false,
+                                    },
+                                    now_ms,
+                                );
+                            }
+                            parent.awaiting_cancel_confirm = true;
+                            let open_valuation = child_valuation_from_price(
+                                px.or(parent.active_child_price).or(parent.price_bound),
+                                leaves_qty,
+                            );
+                            let open_notional = valuation_fixed_notional(open_valuation);
+                            if !parent.reduce_only && leaves_qty > Decimal::ZERO {
+                                ctx.risk_gate.restore_closing_parent_child(
+                                    &parent.parent_id,
+                                    inst_id,
+                                    active_cid,
+                                    open_valuation,
+                                );
+                            }
+                            redrive_cid = Some((active_cid, active_cid_str, open_notional));
+                        }
+                        None => {
+                            if pending_intent_cids.contains(&active_cid) {
+                                let _ = parent.halt(
+                                    now_ms,
+                                    format!(
+                                        "Halted after startup reconciliation: canceling child {active_cid_str} is still unconfirmed in order_intents"
+                                    ),
+                                );
+                                // No `CancelChild` was dispatched (child is absent from Cache);
+                                // keep `awaiting_cancel_confirm = false` so late `OrderAccepted`
+                                // or later Cache population automatically dispatches one cancel.
+                                parent.awaiting_cancel_confirm = false;
+                                let pending_notional =
+                                    if let Some(valuation) = pending_child_valuation(&parent) {
+                                        ctx.risk_gate.restore_closing_parent_child(
+                                            &parent.parent_id,
+                                            inst_id,
+                                            active_cid,
+                                            valuation,
+                                        );
+                                        valuation_fixed_notional(valuation)
+                                    } else {
+                                        Decimal::ZERO
+                                    };
+                                pending_missing_notional = Some(pending_notional);
+                            } else {
+                                if let Some(track) =
+                                    self.state.borrow_mut().children.remove(&active_cid)
+                                {
+                                    let unfilled = (track.allocated_notional
+                                        - track.filled_notional)
+                                        .max(Decimal::ZERO);
+                                    ctx.risk_gate.settle_parent_child(
+                                        &parent_id,
+                                        &active_cid,
+                                        track.filled_notional,
+                                        unfilled,
+                                    );
+                                }
+                                parent.reconcile_recovered_child_event(
+                                    ChildOrderEvent::Canceled {
+                                        client_order_id: active_cid_str,
+                                        cum_filled_qty: parent.active_child_filled_qty,
+                                        reason: None,
+                                    },
+                                    now_ms,
+                                );
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut st = self.state.borrow_mut();
+                    let ManagerState {
+                        parents,
+                        children,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                        ..
+                    } = &mut *st;
+                    self.finalize_parent_after_transition(
+                        ctx,
+                        &parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                    if let Some((active_cid, active_cid_str, open_notional)) = redrive_cid {
+                        children.insert(
+                            active_cid,
+                            ChildTrack {
+                                parent_id: parent_id.clone(),
+                                allocated_notional: if parent.reduce_only {
+                                    Decimal::ZERO
+                                } else {
+                                    open_notional
+                                },
+                                filled_notional: Decimal::ZERO,
+                            },
+                        );
+                        cancels_to_redrive.push((parent_id.clone(), inst_id, active_cid_str));
+                    } else if let Some(active_cid_str) = parent.active_child_id.as_deref() {
+                        let pending_notional = pending_missing_notional.unwrap_or(Decimal::ZERO);
+                        let track = children
+                            .entry(ClientOrderId::from(active_cid_str))
+                            .or_insert(ChildTrack {
+                                parent_id: parent_id.clone(),
+                                allocated_notional: pending_notional,
+                                filled_notional: Decimal::ZERO,
+                            });
+                        if !parent.reduce_only && track.allocated_notional <= Decimal::ZERO {
+                            track.allocated_notional = pending_notional;
+                        }
+                    }
+                    parents.insert(parent_id, parent);
+                }
+                continue;
+            }
+            if parent.is_strategy_owned() {
+                let _ = parent.halt(
+                    now_ms,
+                    "Halted after startup reconciliation: strategy-owned smart orders do not auto-resume across restarts",
+                );
+                self.reconcile_halted_parent_on_recovery(
+                    ctx,
+                    parent,
+                    true,
+                    false,
+                    &pending_intent_cids,
+                    now_ms,
+                    &mut cancels_to_redrive,
+                );
                 continue;
             }
 
@@ -1233,6 +2441,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1240,7 +2449,7 @@ impl SmartOrderManager {
                 continue;
             }
 
-            if hard_account_halt {
+            if hard_account_halt && (!parent.reduce_only || ctx.is_nuke_in_progress()) {
                 let reason = if ctx.is_nuke_in_progress() {
                     "Halted after startup reconciliation: emergency nuke in progress".to_owned()
                 } else if ctx.risk_gate.restored_reconcile_required() {
@@ -1254,6 +2463,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1261,7 +2471,9 @@ impl SmartOrderManager {
                 continue;
             }
 
-            if reversible_operator_pause || parent.status == SmartOrderStatus::Paused {
+            if (!parent.reduce_only && reversible_operator_pause)
+                || parent.status == SmartOrderStatus::Paused
+            {
                 // Reversible operator `halt` without a hard nuke/restore/epoch halt: keep the
                 // parent parked (and its resting child untouched) until `Action::Resume` clears
                 // `paused = false` and re-invokes `complete_deferred_startup_recovery`.
@@ -1281,6 +2493,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1294,6 +2507,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1357,7 +2571,16 @@ impl SmartOrderManager {
                                 reason: None,
                             },
                         };
-                        self.state.borrow_mut().children.remove(&active_cid);
+                        if let Some(track) = self.state.borrow_mut().children.remove(&active_cid) {
+                            let unfilled = (track.allocated_notional - track.filled_notional)
+                                .max(Decimal::ZERO);
+                            ctx.risk_gate.settle_parent_child(
+                                &parent_id,
+                                &active_cid,
+                                track.filled_notional,
+                                unfilled,
+                            );
+                        }
                         parent.reconcile_recovered_child_event(ev, now_ms);
                     }
                     Some((_, false, filled_qty, leaves_qty, px)) => {
@@ -1377,7 +2600,10 @@ impl SmartOrderManager {
                             .or(parent.price_bound)
                             .or(live_quote_px)
                             .filter(|p| *p > Decimal::ZERO);
-                        if settings.max_market_exposure.is_some() && open_ref_px.is_none() {
+                        if !parent.reduce_only
+                            && settings.max_market_exposure.is_some()
+                            && open_ref_px.is_none()
+                        {
                             let _ = parent.halt(
                                 now_ms,
                                 format!(
@@ -1406,6 +2632,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1418,7 +2645,10 @@ impl SmartOrderManager {
                 parent.reschedule_local_twap_on_restart(now_ms);
             }
 
-            if parent.status.is_active() && parent.remaining_qty > Decimal::ZERO {
+            if parent.status.is_active()
+                && !parent.reduce_only
+                && parent.remaining_qty > Decimal::ZERO
+            {
                 let open_leaves_qty =
                     recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _)| leaves);
                 let unallocated_qty = (parent.remaining_qty - open_leaves_qty).max(Decimal::ZERO);
@@ -1468,6 +2698,7 @@ impl SmartOrderManager {
                     ctx,
                     parent,
                     true,
+                    false,
                     &pending_intent_cids,
                     now_ms,
                     &mut cancels_to_redrive,
@@ -1498,7 +2729,11 @@ impl SmartOrderManager {
                         open_cid,
                         ChildTrack {
                             parent_id: parent_id.clone(),
-                            allocated_notional: open_notional,
+                            allocated_notional: if parent.reduce_only {
+                                Decimal::ZERO
+                            } else {
+                                open_notional
+                            },
                             filled_notional: Decimal::ZERO,
                         },
                     );
@@ -1530,13 +2765,16 @@ impl SmartOrderManager {
         }
         self.wake_driver.notify_one();
         self.state_notify.notify_waiters();
+        Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn reconcile_halted_parent_on_recovery(
         &self,
         ctx: &LiveNodeContext,
         mut parent: SmartOrderParent,
         newly_halted: bool,
+        transient_startup_reconcile: bool,
         pending_intent_cids: &HashSet<ClientOrderId>,
         now_ms: u64,
         cancels_to_redrive: &mut Vec<(String, InstrumentId, String)>,
@@ -1588,12 +2826,18 @@ impl SmartOrderManager {
         let active_cid = ClientOrderId::from(active_cid_str.as_str());
         let cache_order = {
             let cache = ctx.cache.borrow();
-            cache
-                .order(&active_cid)
-                .map(|o| (o.status(), o.is_closed(), o.filled_qty().as_decimal()))
+            cache.order(&active_cid).map(|o| {
+                (
+                    o.status(),
+                    o.is_closed(),
+                    o.filled_qty().as_decimal(),
+                    o.leaves_qty().as_decimal(),
+                    o.price().map(|p| p.as_decimal()),
+                )
+            })
         };
         match cache_order {
-            Some((status, true, filled_qty)) => {
+            Some((status, true, filled_qty, _, _)) => {
                 let ev = match status {
                     OrderStatus::Filled => ChildOrderEvent::Filled {
                         client_order_id: active_cid_str,
@@ -1623,10 +2867,21 @@ impl SmartOrderManager {
                 let mut st = self.state.borrow_mut();
                 let ManagerState {
                     parents,
+                    children,
                     last_persist_errors,
                     next_persist_retry_at,
                     ..
                 } = &mut *st;
+                if let Some(track) = children.remove(&active_cid) {
+                    let unfilled =
+                        (track.allocated_notional - track.filled_notional).max(Decimal::ZERO);
+                    ctx.risk_gate.settle_parent_child(
+                        &parent.parent_id,
+                        &active_cid,
+                        track.filled_notional,
+                        unfilled,
+                    );
+                }
                 self.finalize_parent_after_transition(
                     ctx,
                     &parent,
@@ -1635,7 +2890,7 @@ impl SmartOrderManager {
                 );
                 parents.insert(parent.parent_id.clone(), parent);
             }
-            Some((_, false, filled_qty)) => {
+            Some((_, false, filled_qty, leaves_qty, px)) => {
                 parent.awaiting_cancel_confirm = false;
                 if filled_qty > parent.active_child_filled_qty {
                     parent.reconcile_recovered_child_event(
@@ -1648,6 +2903,23 @@ impl SmartOrderManager {
                     );
                 }
                 parent.awaiting_cancel_confirm = true;
+                let open_valuation = child_valuation_from_price(
+                    px.or(parent.active_child_price).or(parent.price_bound),
+                    leaves_qty,
+                );
+                let open_notional = if parent.reduce_only {
+                    Decimal::ZERO
+                } else {
+                    valuation_fixed_notional(open_valuation)
+                };
+                if !parent.reduce_only && leaves_qty > Decimal::ZERO {
+                    ctx.risk_gate.restore_closing_parent_child(
+                        &parent.parent_id,
+                        inst_id,
+                        active_cid,
+                        open_valuation,
+                    );
+                }
                 let parent_id = parent.parent_id.clone();
                 {
                     let mut st = self.state.borrow_mut();
@@ -1668,7 +2940,7 @@ impl SmartOrderManager {
                         active_cid,
                         ChildTrack {
                             parent_id: parent_id.clone(),
-                            allocated_notional: Decimal::ZERO,
+                            allocated_notional: open_notional,
                             filled_notional: Decimal::ZERO,
                         },
                     );
@@ -1677,14 +2949,71 @@ impl SmartOrderManager {
                 cancels_to_redrive.push((parent_id, inst_id, active_cid_str));
             }
             None => {
+                if transient_startup_reconcile {
+                    // Snapshot reconciliation is still incomplete; keep this halted parent parked
+                    // and its active child tracked until deferred recovery or a late order event
+                    // confirms terminal state. No cancel has been dispatched yet.
+                    parent.awaiting_cancel_confirm = false;
+                    let pending_notional = if let Some(valuation) = pending_child_valuation(&parent)
+                    {
+                        ctx.risk_gate.restore_closing_parent_child(
+                            &parent.parent_id,
+                            inst_id,
+                            active_cid,
+                            valuation,
+                        );
+                        valuation_fixed_notional(valuation)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let mut st = self.state.borrow_mut();
+                    let ManagerState {
+                        parents,
+                        children,
+                        awaiting_startup_reconcile,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                        ..
+                    } = &mut *st;
+                    if newly_halted {
+                        self.finalize_parent_after_transition(
+                            ctx,
+                            &parent,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                        );
+                    }
+                    awaiting_startup_reconcile.insert(parent.parent_id.clone());
+                    let track = children.entry(active_cid).or_insert(ChildTrack {
+                        parent_id: parent.parent_id.clone(),
+                        allocated_notional: pending_notional,
+                        filled_notional: Decimal::ZERO,
+                    });
+                    if !parent.reduce_only && track.allocated_notional <= Decimal::ZERO {
+                        track.allocated_notional = pending_notional;
+                    }
+                    parents.insert(parent.parent_id.clone(), parent);
+                    return;
+                }
                 let mut st = self.state.borrow_mut();
                 let ManagerState {
                     parents,
+                    children,
                     last_persist_errors,
                     next_persist_retry_at,
                     ..
                 } = &mut *st;
                 if !pending_intent_cids.contains(&active_cid) {
+                    if let Some(track) = children.remove(&active_cid) {
+                        let unfilled =
+                            (track.allocated_notional - track.filled_notional).max(Decimal::ZERO);
+                        ctx.risk_gate.settle_parent_child(
+                            &parent.parent_id,
+                            &active_cid,
+                            track.filled_notional,
+                            unfilled,
+                        );
+                    }
                     parent.reconcile_recovered_child_event(
                         ChildOrderEvent::Canceled {
                             client_order_id: active_cid_str,
@@ -1699,13 +3028,42 @@ impl SmartOrderManager {
                         last_persist_errors,
                         next_persist_retry_at,
                     );
-                } else if newly_halted {
-                    self.finalize_parent_after_transition(
-                        ctx,
-                        &parent,
-                        last_persist_errors,
-                        next_persist_retry_at,
-                    );
+                } else {
+                    // Child is absent from Cache while still pending in `order_intents`, so NO
+                    // `CancelChild` was dispatched here; clear `awaiting_cancel_confirm` so late
+                    // `OrderAccepted` or later Cache population automatically dispatches one cancel
+                    // without requiring `CancelRejected`, and restore closing exposure in
+                    // `RiskAdmissionGate` so the unconfirmed in-flight child counts against
+                    // `max_market_exposure` and settles strictly once on terminal confirmation.
+                    parent.awaiting_cancel_confirm = false;
+                    let pending_notional = if let Some(valuation) = pending_child_valuation(&parent)
+                    {
+                        ctx.risk_gate.restore_closing_parent_child(
+                            &parent.parent_id,
+                            inst_id,
+                            active_cid,
+                            valuation,
+                        );
+                        valuation_fixed_notional(valuation)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let track = children.entry(active_cid).or_insert(ChildTrack {
+                        parent_id: parent.parent_id.clone(),
+                        allocated_notional: pending_notional,
+                        filled_notional: Decimal::ZERO,
+                    });
+                    if !parent.reduce_only && track.allocated_notional <= Decimal::ZERO {
+                        track.allocated_notional = pending_notional;
+                    }
+                    if newly_halted {
+                        self.finalize_parent_after_transition(
+                            ctx,
+                            &parent,
+                            last_persist_errors,
+                            next_persist_retry_at,
+                        );
+                    }
                 }
                 parents.insert(parent.parent_id.clone(), parent);
             }
@@ -1725,7 +3083,7 @@ impl SmartOrderManager {
         last_persist_errors: &mut HashMap<String, String>,
         next_persist_retry_at: &mut Option<Instant>,
     ) -> bool {
-        if parent.status.is_terminal() {
+        let persisted_terminal = if parent.status.is_terminal() {
             match self.persist_parent_strict(ctx, parent) {
                 Ok(()) => {
                     last_persist_errors.remove(&parent.parent_id);
@@ -1750,6 +3108,30 @@ impl SmartOrderManager {
         } else {
             self.persist_parent_best_effort(ctx, parent);
             false
+        };
+        ctx.deliver_strategy_smart_order_event(parent);
+        persisted_terminal
+    }
+
+    fn retry_deferred_startup_recovery_if_due(&self) {
+        let due = {
+            let mut st = self.state.borrow_mut();
+            if st.awaiting_startup_reconcile.is_empty() {
+                st.clear_deferred_recovery_error_if_empty();
+                false
+            } else {
+                st.next_deferred_recovery_retry_at
+                    .is_some_and(|at| Instant::now() >= at)
+            }
+        };
+        if !due {
+            return;
+        }
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        if !ctx.risk_gate.account_reconcile_blocking() {
+            let _ = self.complete_deferred_startup_recovery(&ctx);
         }
     }
 
@@ -1903,18 +3285,23 @@ impl SmartOrderManager {
         };
         let now_ms = self.now_ms();
 
-        let (cache_filled_qty, cache_closed) = {
+        let cache_order = {
             let cache = ctx.cache.borrow();
-            cache
-                .order(&cid)
-                .map(|o| {
-                    (
-                        o.filled_qty().as_decimal(),
-                        o.is_closed() || o.status() == OrderStatus::Filled,
-                    )
-                })
-                .unwrap_or((Decimal::ZERO, false))
+            cache.order(&cid).map(|o| {
+                (
+                    o.filled_qty().as_decimal(),
+                    o.is_closed() || o.status() == OrderStatus::Filled,
+                )
+            })
         };
+        let (parent_child_qty, parent_child_filled) = {
+            let st = self.state.borrow();
+            st.parents
+                .get(&parent_id)
+                .map(|p| (p.active_child_qty, p.active_child_filled_qty))
+                .unwrap_or((Decimal::ZERO, Decimal::ZERO))
+        };
+        let (cache_filled_qty, cache_closed) = cache_order.unwrap_or((parent_child_filled, false));
 
         let child_event = match &ev {
             OrderEventAny::Filled(f) => {
@@ -1924,13 +3311,31 @@ impl SmartOrderManager {
                         track.filled_notional += f.last_qty.as_decimal() * f.last_px.as_decimal();
                     }
                 }
+                let (cum_filled_qty, is_closed) = match cache_order {
+                    Some((filled, closed)) => (filled.max(f.last_qty.as_decimal()), closed),
+                    None => {
+                        let cum = parent_child_filled + f.last_qty.as_decimal();
+                        let closed = parent_child_qty > Decimal::ZERO && cum >= parent_child_qty;
+                        (cum, closed)
+                    }
+                };
+                if !is_closed {
+                    let remaining_leaves = (parent_child_qty
+                        - cum_filled_qty.max(parent_child_filled))
+                    .max(Decimal::ZERO);
+                    ctx.risk_gate.update_parent_child_unpriced_leaves(
+                        &parent_id,
+                        &cid,
+                        remaining_leaves,
+                    );
+                }
                 Some((
                     ChildOrderEvent::Filled {
                         client_order_id: cid.to_string(),
-                        cum_filled_qty: cache_filled_qty.max(f.last_qty.as_decimal()),
-                        is_closed: cache_closed,
+                        cum_filled_qty,
+                        is_closed,
                     },
-                    cache_closed,
+                    is_closed,
                 ))
             }
             OrderEventAny::Canceled(c) => Some((
@@ -1993,6 +3398,7 @@ impl SmartOrderManager {
                             next_persist_retry_at,
                         );
                     }
+                    self.wake_driver.notify_one();
                     self.state_notify.notify_waiters();
                     None
                 }
@@ -2027,9 +3433,46 @@ impl SmartOrderManager {
                             next_persist_retry_at,
                         );
                     }
+                    self.wake_driver.notify_one();
                     self.state_notify.notify_waiters();
                     None
                 }
+            }
+            OrderEventAny::Accepted(_) => {
+                if !cache_closed {
+                    let redrive = {
+                        let mut st = self.state.borrow_mut();
+                        if !st.awaiting_startup_reconcile.contains(&parent_id)
+                            && let Some(parent) = st.parents.get_mut(&parent_id)
+                            && matches!(
+                                parent.status,
+                                SmartOrderStatus::Canceling | SmartOrderStatus::Halted
+                            )
+                            && parent.active_child_id.as_deref() == Some(cid.as_str())
+                            && !parent.awaiting_cancel_confirm
+                            && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
+                        {
+                            parent.awaiting_cancel_confirm = true;
+                            Some((inst_id, cid.to_string()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((inst_id, cid_str)) = redrive {
+                        self.execute_actions(
+                            &ctx,
+                            &parent_id,
+                            inst_id,
+                            vec![SmartOrderAction::CancelChild {
+                                client_order_id: cid_str,
+                            }],
+                            now_ms,
+                        );
+                        self.wake_driver.notify_one();
+                        self.state_notify.notify_waiters();
+                    }
+                }
+                None
             }
             _ => None,
         };
@@ -2070,17 +3513,48 @@ impl SmartOrderManager {
             let ManagerState {
                 parents,
                 awaiting_startup_reconcile,
+                fenced_instances,
                 last_persist_errors,
                 next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
                 ..
             } = &mut *st;
             let (actions, terminal) = if let Some(parent) = parents.get_mut(&parent_id) {
-                let actions = if awaiting_startup_reconcile.contains(&parent_id) {
-                    // While parked awaiting startup reconciliation, record fills/cancels (and
-                    // complete if fully filled) WITHOUT dispatching any new opening child orders.
+                let is_fenced_strategy = parent.owner_strategy_id.as_deref().is_some_and(|sid| {
+                    fenced_instances.contains(&(
+                        sid.to_owned(),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    )) || !ctx.is_strategy_instance_active_unfrozen(
+                        StrategyId::from(sid),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    )
+                });
+                let is_deferred_startup = awaiting_startup_reconcile.contains(&parent_id);
+                let actions = if is_deferred_startup || is_fenced_strategy {
+                    // While parked awaiting startup reconciliation OR fenced for stop/handover,
+                    // reconcile fills/cancels accurately (releasing reservations cleanly on
+                    // terminal) WITHOUT dispatching any new child slices.
                     parent.reconcile_recovered_child_event(child_event, now_ms);
-                    if parent.status.is_terminal() {
-                        awaiting_startup_reconcile.remove(&parent_id);
+                    if is_deferred_startup
+                        && parent.is_strategy_owned()
+                        && !parent.status.is_terminal()
+                        && parent.active_child_id.is_none()
+                    {
+                        let _ = parent.halt(
+                            now_ms,
+                            "Halted during startup reconciliation: strategy-owned smart orders do not auto-resume across restarts",
+                        );
+                    }
+                    if parent.status.is_terminal() && parent.active_child_id.is_none() {
+                        remove_awaiting_startup_reconcile_fields(
+                            awaiting_startup_reconcile,
+                            last_deferred_recovery_error,
+                            next_deferred_recovery_retry_at,
+                            &parent_id,
+                        );
                     }
                     Vec::new()
                 } else {
@@ -2114,18 +3588,64 @@ impl SmartOrderManager {
 
     fn tick_all_active(&self) {
         self.retry_pending_terminal_persists();
+        self.retry_deferred_startup_recovery_if_due();
         let now_ms = self.now_ms();
-        let active_ids: Vec<String> = {
-            let st = self.state.borrow();
-            st.parents
-                .values()
-                .filter(|p| {
-                    p.status == SmartOrderStatus::Active
-                        && !st.awaiting_startup_reconcile.contains(&p.parent_id)
-                })
-                .map(|p| p.parent_id.clone())
-                .collect()
+        let (active_ids, pending_cancel_redrives): (
+            Vec<String>,
+            Vec<(String, InstrumentId, String)>,
+        ) = {
+            let mut st = self.state.borrow_mut();
+            let mut active_ids = Vec::new();
+            let mut pending_cancels = Vec::new();
+            let ctx = st.attached.as_ref().map(|a| a.ctx.clone());
+            let ManagerState {
+                parents,
+                awaiting_startup_reconcile,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if awaiting_startup_reconcile.contains(&parent.parent_id) {
+                    continue;
+                }
+                if parent.status == SmartOrderStatus::Active {
+                    active_ids.push(parent.parent_id.clone());
+                } else if matches!(
+                    parent.status,
+                    SmartOrderStatus::Canceling | SmartOrderStatus::Halted
+                ) && !parent.awaiting_cancel_confirm
+                    && let Some(active_cid_str) = parent.active_child_id.clone()
+                    && let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>()
+                    && let Some(ref ctx) = ctx
+                {
+                    let active_cid = ClientOrderId::from(active_cid_str.as_str());
+                    let is_reconcilable_in_cache = ctx
+                        .cache
+                        .borrow()
+                        .order(&active_cid)
+                        .is_some_and(|o| o.is_open() || o.is_closed());
+                    if is_reconcilable_in_cache {
+                        parent.awaiting_cancel_confirm = true;
+                        pending_cancels.push((parent.parent_id.clone(), inst_id, active_cid_str));
+                    }
+                }
+            }
+            (active_ids, pending_cancels)
         };
+        if !pending_cancel_redrives.is_empty()
+            && let Ok(ctx) = self.current_ctx()
+        {
+            for (parent_id, inst_id, cid_str) in pending_cancel_redrives {
+                self.execute_actions(
+                    &ctx,
+                    &parent_id,
+                    inst_id,
+                    vec![SmartOrderAction::CancelChild {
+                        client_order_id: cid_str,
+                    }],
+                    now_ms,
+                );
+            }
+        }
         for parent_id in active_ids {
             self.step_single_parent(&parent_id, now_ms);
         }
@@ -2155,6 +3675,7 @@ impl SmartOrderManager {
 
             let ManagerState {
                 parents,
+                fenced_instances,
                 last_persist_errors,
                 next_persist_retry_at,
                 ..
@@ -2162,6 +3683,19 @@ impl SmartOrderManager {
             let Some(parent) = parents.get_mut(parent_id) else {
                 return;
             };
+            if let Some(owner_sid) = parent.owner_strategy_id.as_deref()
+                && (fenced_instances.contains(&(
+                    owner_sid.to_owned(),
+                    parent.owner_epoch,
+                    parent.run_epoch,
+                )) || !ctx.is_strategy_instance_active_unfrozen(
+                    StrategyId::from(owner_sid),
+                    parent.owner_epoch,
+                    parent.run_epoch,
+                ))
+            {
+                return;
+            }
             let prev_status = parent.status;
             let actions = parent.on_tick(now_ms, quote);
             let terminal = parent.status.is_terminal();
@@ -2204,7 +3738,6 @@ impl SmartOrderManager {
             .copied()
             .or_else(|| ctx.cache.borrow().quote(&inst_id).copied());
         let ts_now = get_atomic_clock_realtime().get_time_ns();
-        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
 
         for action in actions {
             match action {
@@ -2213,6 +3746,50 @@ impl SmartOrderManager {
                     reduce_only,
                     ..
                 } => {
+                    let owner_meta = {
+                        let st = self.state.borrow();
+                        st.parents.get(parent_id).map(|p| {
+                            (
+                                p.owner_strategy_id.clone(),
+                                p.owner_epoch,
+                                p.run_epoch,
+                                p.owner_strategy_id.as_ref().is_some_and(|sid| {
+                                    st.fenced_instances.contains(&(
+                                        sid.clone(),
+                                        p.owner_epoch,
+                                        p.run_epoch,
+                                    ))
+                                }),
+                            )
+                        })
+                    };
+                    let Some((owner_strategy_id, owner_epoch, run_epoch, is_fenced)) = owner_meta
+                    else {
+                        continue;
+                    };
+
+                    // Strategy instance fence: NEVER emit a child slice once the owning instance
+                    // is stopped, frozen for handover, paused, or superseded by a newer epoch.
+                    if let Some(ref owner_sid) = owner_strategy_id {
+                        let sid = StrategyId::from(owner_sid.as_str());
+                        if is_fenced
+                            || !ctx.is_strategy_instance_active_unfrozen(
+                                sid,
+                                owner_epoch,
+                                run_epoch,
+                            )
+                        {
+                            let mut st = self.state.borrow_mut();
+                            if let Some(parent) = st.parents.get_mut(parent_id) {
+                                parent.rollback_undispatched_submit(client_order_id, now_ms);
+                                parent.pause(now_ms);
+                                self.persist_parent_best_effort(ctx, parent);
+                            }
+                            self.state_notify.notify_waiters();
+                            continue;
+                        }
+                    }
+
                     // Opening dispatch gate: respect `halt`, `nuke`, and restore reconciliation.
                     if !reduce_only
                         && (ctx.risk_gate.settings().paused
@@ -2238,9 +3815,13 @@ impl SmartOrderManager {
                         );
                         continue;
                     };
+                    let child_strategy_id = owner_strategy_id.as_deref().map_or_else(
+                        || StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        StrategyId::from,
+                    );
                     let (order, params, notional) = match build_child_order(
                         ctx.trader_id,
-                        StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        child_strategy_id,
                         inst,
                         &action,
                         quote_tick,
@@ -2318,9 +3899,20 @@ impl SmartOrderManager {
                         },
                     );
 
-                    let submit_res = ctx
-                        .submit_via_manual_desk(order, params)
-                        .map_err(|e| anyhow::anyhow!(e.message));
+                    let submit_res = if owner_strategy_id.is_some() {
+                        ctx.submit_strategy_smart_order_child(
+                            child_strategy_id,
+                            owner_epoch,
+                            run_epoch,
+                            order,
+                            params,
+                        )
+                        .map_err(|e| anyhow::anyhow!(e.message))
+                    } else {
+                        ctx.submit_via_manual_desk(order, params)
+                            .map(|_| ())
+                            .map_err(|e| anyhow::anyhow!(e.message))
+                    };
                     if let Err(err) = submit_res {
                         let track = self.state.borrow_mut().children.remove(&cid);
                         if let Some(track) = track {
@@ -2364,6 +3956,7 @@ impl SmartOrderManager {
                                 next_persist_retry_at,
                             );
                         }
+                        self.wake_driver.notify_one();
                         self.state_notify.notify_waiters();
                         continue;
                     };
@@ -2438,12 +4031,7 @@ impl SmartOrderManager {
                         self.state_notify.notify_waiters();
                         continue;
                     }
-                    let cancel_res = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
-                        Some(mut desk) => desk.cancel_manual_order(&order, None),
-                        None => Err(anyhow::anyhow!(
-                            "VeloManualDesk actor missing while canceling child {client_order_id}"
-                        )),
-                    };
+                    let cancel_res = ctx.cancel_order_for_smart_order(&order);
                     if let Err(err) = cancel_res {
                         let mut st = self.state.borrow_mut();
                         let ManagerState {
@@ -2465,6 +4053,7 @@ impl SmartOrderManager {
                                 next_persist_retry_at,
                             );
                         }
+                        self.wake_driver.notify_one();
                         self.state_notify.notify_waiters();
                     }
                 }
@@ -2526,14 +4115,26 @@ impl SmartOrderManager {
             if st.awaiting_startup_reconcile.contains(&parent.parent_id) {
                 continue;
             }
-            if let Some(next_ms) = parent.next_wakeup_ms() {
+            let next_ms = if let Some(next_ms) = parent.next_wakeup_ms() {
+                Some(next_ms)
+            } else if matches!(
+                parent.status,
+                SmartOrderStatus::Canceling | SmartOrderStatus::Halted
+            ) && parent.active_child_id.is_some()
+                && !parent.awaiting_cancel_confirm
+            {
+                Some(now_ms.saturating_add(ACTIVE_POLL_INTERVAL_MS))
+            } else {
+                None
+            };
+            if let Some(next_ms) = next_ms {
                 earliest_ms = Some(match earliest_ms {
                     Some(cur) => cur.min(next_ms),
                     None => next_ms,
                 });
             }
         }
-        let scheduled = earliest_ms.map(|target| {
+        let mut scheduled = earliest_ms.map(|target| {
             let delta = target.saturating_sub(now_ms).min(ACTIVE_POLL_INTERVAL_MS);
             Duration::from_millis(delta.max(1))
         });
@@ -2542,10 +4143,15 @@ impl SmartOrderManager {
                 || Duration::from_millis(ACTIVE_POLL_INTERVAL_MS),
                 |at| at.saturating_duration_since(Instant::now()),
             );
-            Some(scheduled.map_or(retry, |dur| dur.min(retry)))
-        } else {
-            scheduled
+            scheduled = Some(scheduled.map_or(retry, |dur| dur.min(retry)));
         }
+        if !st.awaiting_startup_reconcile.is_empty()
+            && let Some(retry_at) = st.next_deferred_recovery_retry_at
+        {
+            let retry = retry_at.saturating_duration_since(Instant::now());
+            scheduled = Some(scheduled.map_or(retry, |dur| dur.min(retry)));
+        }
+        scheduled
     }
 }
 
@@ -2563,28 +4169,46 @@ impl EmergencyStopParticipant for SmartOrderManager {
         };
 
         let ctx = self.state.borrow().attached.as_ref().map(|a| a.ctx.clone());
-        let mut children_to_cancel: Vec<ClientOrderId> = Vec::new();
+        let mut children_to_cancel: Vec<(String, ClientOrderId)> = Vec::new();
         let mut terminal_insts: Vec<InstrumentId> = Vec::new();
         {
             let mut st = self.state.borrow_mut();
             let ManagerState {
                 parents,
                 awaiting_startup_reconcile,
+                fenced_instances,
                 last_persist_errors,
                 next_persist_retry_at,
+                last_deferred_recovery_error,
+                next_deferred_recovery_retry_at,
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
+                if let Some(ref owner_sid) = parent.owner_strategy_id {
+                    fenced_instances.insert((
+                        owner_sid.clone(),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    ));
+                }
                 if !parent.status.is_active() {
                     continue;
                 }
-                awaiting_startup_reconcile.remove(&parent.parent_id);
+                remove_awaiting_startup_reconcile_fields(
+                    awaiting_startup_reconcile,
+                    last_deferred_recovery_error,
+                    next_deferred_recovery_retry_at,
+                    &parent.parent_id,
+                );
                 summary.frozen_count += 1;
                 summary.frozen_ids.push(parent.parent_id.clone());
 
                 let active_child = parent.halt(now_ms, "Halted by emergency stop (nuke)");
                 if let Some(cid_str) = active_child {
-                    children_to_cancel.push(ClientOrderId::from(cid_str.as_str()));
+                    children_to_cancel.push((
+                        parent.parent_id.clone(),
+                        ClientOrderId::from(cid_str.as_str()),
+                    ));
                     summary.canceled_pending_count += 1;
                 }
 
@@ -2608,17 +4232,30 @@ impl EmergencyStopParticipant for SmartOrderManager {
             }
         }
 
-        // Best-effort cancel any live active children via VeloManualDesk (NukeManager's Canceling
-        // phase also authoritatively verifies and cancels all VELO-ALGO-* orders).
+        // Best-effort cancel any live active children (manual or strategy-owned); NukeManager's
+        // Canceling phase also authoritatively verifies and cancels all VELO-ALGO-* orders.
+        let mut undispatched_parents: Vec<String> = Vec::new();
         if let Some(ctx) = &ctx {
-            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-            for cid in children_to_cancel {
+            for (parent_id, cid) in children_to_cancel {
                 let existing = ctx.cache.borrow().order(&cid).map(|o| (*o).clone());
-                if let Some(order) = existing
-                    && !order.is_closed()
-                    && let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&key)
-                {
-                    let _ = desk.cancel_manual_order(&order, None);
+                let dispatched = match existing {
+                    Some(order) if !order.is_closed() => {
+                        ctx.cancel_order_for_smart_order(&order).is_ok()
+                    }
+                    _ => false,
+                };
+                if !dispatched {
+                    undispatched_parents.push(parent_id);
+                }
+            }
+        } else {
+            undispatched_parents.extend(children_to_cancel.into_iter().map(|(pid, _)| pid));
+        }
+        if !undispatched_parents.is_empty() {
+            let mut st = self.state.borrow_mut();
+            for pid in undispatched_parents {
+                if let Some(parent) = st.parents.get_mut(&pid) {
+                    parent.awaiting_cancel_confirm = false;
                 }
             }
         }
@@ -2648,8 +4285,10 @@ async fn run_driver_loop(
             break;
         };
 
-        // Run due terminal persistence retries unconditionally before checking timers/events.
+        // Run due terminal persistence & deferred recovery retries unconditionally before checking
+        // timers/events.
         mgr.retry_pending_terminal_persists_if_due();
+        mgr.retry_deferred_startup_recovery_if_due();
 
         // Maintain an absolute deadline across loop iterations so frequent bus/quote events can
         // NEVER push back or starve timer ticks or pending SQLite terminal persistence retries.
@@ -2709,6 +4348,7 @@ async fn run_driver_loop(
                         }
                     }
                     mgr.retry_pending_terminal_persists_if_due();
+                    mgr.retry_deferred_startup_recovery_if_due();
                     if let Some(dl) = timer_deadline
                         && Instant::now() >= dl
                     {
