@@ -726,12 +726,24 @@ impl VeloStrategyBridge {
     }
 
     fn smart_orders_negotiated(&self) -> bool {
-        self.instance_filter
+        let filter_ok = self
+            .instance_filter
             .as_ref()
-            .is_none_or(|f| f.smart_orders_negotiated)
+            .is_none_or(|f| f.smart_orders_negotiated);
+        let handler_ok = match &self.mode {
+            BridgeMode::Backtest { handler, .. } => handler.smart_orders_negotiated(),
+            BridgeMode::Live { .. } => true,
+        };
+        filter_ok && handler_ok
     }
 
     fn should_deliver_execution_event(&self, event: &StrategyExecutionEvent) -> bool {
+        if matches!(
+            &self.mode,
+            BridgeMode::Backtest { faulted: true, .. } | BridgeMode::Backtest { frozen: true, .. }
+        ) {
+            return false;
+        }
         let Some(filter) = &self.instance_filter else {
             return true;
         };
@@ -1036,14 +1048,24 @@ impl VeloStrategyBridge {
             }
             BridgeMode::Backtest {
                 pending_exec_events,
+                faulted,
+                frozen,
                 ..
             } => {
-                pending_exec_events.push(event);
+                if !*faulted && !*frozen {
+                    pending_exec_events.push(event);
+                }
             }
         }
     }
 
     pub(crate) fn emit_smart_order_summary_event(&mut self, summary: SmartOrderSummary) {
+        if matches!(
+            &self.mode,
+            BridgeMode::Backtest { faulted: true, .. } | BridgeMode::Backtest { frozen: true, .. }
+        ) {
+            return;
+        }
         if !self.smart_orders_negotiated() {
             return;
         }
@@ -1108,6 +1130,21 @@ impl VeloStrategyBridge {
                     reduce_only,
                     ..
                 } => {
+                    let is_faulted =
+                        matches!(&self.mode, BridgeMode::Backtest { faulted: true, .. });
+                    if is_faulted {
+                        let (owner_epoch, run_epoch) = self.current_instance_epochs();
+                        smart_orders.borrow_mut().rollback_strategy_submit_on_fault(
+                            parent_id,
+                            client_order_id,
+                            self.strategy_id,
+                            owner_epoch,
+                            run_epoch,
+                            &self.risk_gate,
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let is_paused_or_frozen =
                         matches!(&self.mode, BridgeMode::Backtest { frozen: true, .. })
                             || matches!(
@@ -1342,9 +1379,13 @@ impl VeloStrategyBridge {
     }
 
     fn forward_backtest_smart_order_child_event(&mut self, event: &OrderEventAny) {
-        let smart_orders = match &self.mode {
-            BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
-            BridgeMode::Live { .. } => None,
+        let (smart_orders, is_faulted) = match &self.mode {
+            BridgeMode::Backtest {
+                smart_orders,
+                faulted,
+                ..
+            } => (smart_orders.clone(), *faulted),
+            BridgeMode::Live { .. } => (None, false),
         };
         let Some(smart_orders) = smart_orders else {
             return;
@@ -1368,9 +1409,17 @@ impl VeloStrategyBridge {
             )
         };
         if let Some((parent_id, actions, summary)) = handled {
-            if let Some(summary) = summary {
+            if !is_faulted && let Some(summary) = summary {
                 self.emit_smart_order_summary_event(summary);
             }
+            let actions = if is_faulted {
+                actions
+                    .into_iter()
+                    .filter(|a| matches!(a, SmartOrderAction::CancelChild { .. }))
+                    .collect()
+            } else {
+                actions
+            };
             self.execute_backtest_smart_order_actions(
                 &parent_id, actions, quote_tick, ts_now, now_ms,
             );
@@ -1545,6 +1594,21 @@ impl VeloStrategyBridge {
                     }
                 }
                 BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {
+                    if !self.smart_orders_negotiated() {
+                        if let BridgeMode::Backtest {
+                            pending_smart_order_outcomes,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
+                                trade_id,
+                                result: Err(
+                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                ),
+                            });
+                        }
+                        continue;
+                    }
                     let smart_orders = match &self.mode {
                         BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
                         BridgeMode::Live { .. } => None,
@@ -1619,6 +1683,21 @@ impl VeloStrategyBridge {
                     trade_id,
                     parent_id,
                 } => {
+                    if !self.smart_orders_negotiated() {
+                        if let BridgeMode::Backtest {
+                            pending_smart_order_outcomes,
+                            ..
+                        } = &mut self.mode
+                        {
+                            pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
+                                trade_id,
+                                result: Err(
+                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                ),
+                            });
+                        }
+                        continue;
+                    }
                     let smart_orders = match &self.mode {
                         BridgeMode::Backtest { smart_orders, .. } => smart_orders.clone(),
                         BridgeMode::Live { .. } => None,
@@ -1685,25 +1764,62 @@ impl VeloStrategyBridge {
     fn enqueue_backtest_output(&mut self, frame_ts_ns: u64, output: BacktestStepOutput) {
         if let Some(err) = output.faulted {
             *self.telemetry.fault.lock().unwrap() = Some(err);
-            if let BridgeMode::Backtest {
-                faulted,
-                pending_deltas,
-                pending_exec_events,
-                pending_command_rejections,
-                ..
-            } = &mut self.mode
-            {
-                *faulted = true;
-                *pending_deltas = None;
-                pending_exec_events.clear();
-                pending_command_rejections.clear();
+            if let Some(filter) = &self.instance_filter {
+                filter.frozen.store(true, Ordering::Release);
             }
+            let smart_orders = match &mut self.mode {
+                BridgeMode::Backtest {
+                    faulted,
+                    pending_deltas,
+                    pending_exec_events,
+                    pending_command_rejections,
+                    pending_smart_order_outcomes,
+                    smart_orders,
+                    ..
+                } => {
+                    *faulted = true;
+                    *pending_deltas = None;
+                    pending_exec_events.clear();
+                    pending_command_rejections.clear();
+                    pending_smart_order_outcomes.clear();
+                    smart_orders.clone()
+                }
+                BridgeMode::Live { .. } => None,
+            };
             // Discard all unsubmitted scheduled commands and immediately release their risk
             // reservations so a faulted strategy can neither fill later nor starve healthy peers.
             self.release_buffered_backtest_reservations();
             self.telemetry
                 .pending_unsubmitted_commands
                 .store(0, Ordering::Relaxed);
+            // Immediately fence & cancel all active parent smart orders owned by this faulted
+            // instance so between-slice parents release reservations immediately and resting open
+            // children submit cancellation and reconcile cleanly without advancing another slice.
+            if let Some(so) = smart_orders {
+                let ts_now = if frame_ts_ns > 0 {
+                    UnixNanos::from(frame_ts_ns)
+                } else {
+                    DataActorNative::clock_rc(self).borrow().timestamp_ns()
+                };
+                let now_ms = ts_now.as_u64() / 1_000_000;
+                let (owner_epoch, run_epoch) = self.current_instance_epochs();
+                let quote_tick = DataActorNative::cache_rc(self)
+                    .borrow()
+                    .quote(&self.subscriptions.instrument_id)
+                    .copied();
+                let cancels = so.borrow_mut().fence_and_cancel_strategy_instance_parents(
+                    self.strategy_id,
+                    owner_epoch,
+                    run_epoch,
+                    &self.risk_gate,
+                    now_ms,
+                );
+                for (parent_id, actions) in cancels {
+                    self.execute_backtest_smart_order_actions(
+                        &parent_id, actions, quote_tick, ts_now, now_ms,
+                    );
+                }
+            }
             return;
         }
 
@@ -1814,7 +1930,9 @@ impl VeloStrategyBridge {
             let _ = handler.take_startup_commands();
             let trailing = std::mem::take(pending_exec_events);
             let trailing_rejections = std::mem::take(pending_command_rejections);
-            handler.on_finish_with_context(trailing, trailing_rejections);
+            if !*faulted {
+                handler.on_finish_with_context(trailing, trailing_rejections);
+            }
             *faulted = true;
         }
     }
@@ -1865,12 +1983,15 @@ impl VeloStrategyBridge {
         if let Some(so) = smart_orders {
             let ts_now = DataActorNative::clock_rc(self).borrow().timestamp_ns();
             let now_ms = ts_now.as_u64() / 1_000_000;
+            let (owner_epoch, run_epoch) = self.current_instance_epochs();
             let quote_tick = DataActorNative::cache_rc(self)
                 .borrow()
                 .quote(&self.subscriptions.instrument_id)
                 .copied();
-            let cancels = so.borrow_mut().fence_and_cancel_strategy_parents(
+            let cancels = so.borrow_mut().fence_and_cancel_strategy_instance_parents(
                 self.strategy_id,
+                owner_epoch,
+                run_epoch,
                 &self.risk_gate,
                 now_ms,
             );
@@ -1955,6 +2076,7 @@ impl DataActor for VeloStrategyBridge {
             handler,
             pending_exec_events,
             pending_command_rejections,
+            faulted: false,
             ..
         } = &mut self.mode
         {

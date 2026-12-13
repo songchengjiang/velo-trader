@@ -268,6 +268,7 @@ struct MockVenueState {
     suppress_cancel_confirm: AtomicBool,
     twap_seen: AtomicBool,
     hold_post_twap_ch: AtomicBool,
+    hide_open_orders_until_release: AtomicBool,
     release_ch: tokio::sync::Notify,
 }
 
@@ -284,6 +285,7 @@ impl MockVenueState {
             suppress_cancel_confirm: AtomicBool::new(false),
             twap_seen: AtomicBool::new(false),
             hold_post_twap_ch: AtomicBool::new(false),
+            hide_open_orders_until_release: AtomicBool::new(false),
             release_ch: tokio::sync::Notify::new(),
         })
     }
@@ -568,30 +570,34 @@ async fn spawn_mock_http_server(
                     }
                     "spotClearinghouseState" => json!({ "balances": [] }),
                     "frontendOpenOrders" | "openOrders" => {
-                        let orders = state.open_orders.lock().unwrap();
-                        let list: Vec<Value> = orders
-                            .iter()
-                            .map(|o| {
-                                let mut obj = json!({
-                                    "coin": o.coin,
-                                    "side": o.side,
-                                    "limitPx": o.limit_px,
-                                    "sz": o.leaves_sz,
-                                    "oid": o.oid,
-                                    "timestamp": 1_700_000_000_000u64,
-                                    "origSz": o.orig_sz,
-                                    "reduceOnly": false,
-                                    "isTrigger": false,
-                                    "orderType": "Limit",
-                                    "tif": "Gtc"
-                                });
-                                if let Some(ref c) = o.cloid {
-                                    obj["cloid"] = json!(c);
-                                }
-                                obj
-                            })
-                            .collect();
-                        json!(list)
+                        if state.hide_open_orders_until_release.load(Ordering::SeqCst) {
+                            json!([])
+                        } else {
+                            let orders = state.open_orders.lock().unwrap();
+                            let list: Vec<Value> = orders
+                                .iter()
+                                .map(|o| {
+                                    let mut obj = json!({
+                                        "coin": o.coin,
+                                        "side": o.side,
+                                        "limitPx": o.limit_px,
+                                        "sz": o.leaves_sz,
+                                        "oid": o.oid,
+                                        "timestamp": 1_700_000_000_000u64,
+                                        "origSz": o.orig_sz,
+                                        "reduceOnly": false,
+                                        "isTrigger": false,
+                                        "orderType": "Limit",
+                                        "tif": "Gtc"
+                                    });
+                                    if let Some(ref c) = o.cloid {
+                                        obj["cloid"] = json!(c);
+                                    }
+                                    obj
+                                })
+                                .collect();
+                            json!(list)
+                        }
                     }
                     "twapHistory" => {
                         state.twap_seen.store(true, Ordering::SeqCst);
@@ -3247,4 +3253,1279 @@ export default {
             "Manual order must pass risk check after between-slices handover released LocalTwap reservation: {probe_order}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Final Audit Fix 1 (`item:102 e1839`): Replay/Backtest Strategy Fault
+// Smart-Order Cleanup, Reservation Release, and Peer Budget Reuse
+// ---------------------------------------------------------------------------
+
+struct ScriptedFaultSmartOrderHandler {
+    strategy_id: StrategyId,
+    instrument: nautilus_model::instruments::InstrumentAny,
+    smart_orders_negotiated: bool,
+    step: usize,
+    fault_on_step: Option<usize>,
+    submit_on_step: Option<(usize, StrategyTrade)>,
+    faulted_already: bool,
+    callbacks_after_fault: Arc<AtomicUsize>,
+    filled_count: Arc<AtomicUsize>,
+    rejected_count: Arc<AtomicUsize>,
+    smart_outcomes: Arc<Mutex<Vec<Result<String, String>>>>,
+    smart_events_seen: Arc<AtomicUsize>,
+}
+
+impl velo_engine::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHandler {
+    fn on_step(
+        &mut self,
+        _input: velo_engine::bridge::BacktestStepInput,
+    ) -> velo_engine::bridge::BacktestStepOutput {
+        velo_engine::bridge::BacktestStepOutput::default()
+    }
+
+    fn smart_orders_negotiated(&self) -> bool {
+        self.smart_orders_negotiated
+    }
+
+    fn on_step_with_cache(
+        &mut self,
+        input: velo_engine::bridge::BacktestStepInput,
+        cache: &nautilus_common::cache::Cache,
+    ) -> velo_engine::bridge::BacktestStepOutput {
+        if self.faulted_already {
+            self.callbacks_after_fault.fetch_add(1, Ordering::SeqCst);
+            return velo_engine::bridge::BacktestStepOutput::default();
+        }
+        for ev in &input.execution_events {
+            match ev {
+                StrategyExecutionEvent::OrderFilled(_) => {
+                    self.filled_count.fetch_add(1, Ordering::SeqCst);
+                }
+                StrategyExecutionEvent::SmartOrderUpdated(_) => {
+                    self.smart_events_seen.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        if !input.rejected_commands.is_empty() {
+            self.rejected_count
+                .fetch_add(input.rejected_commands.len(), Ordering::SeqCst);
+        }
+        for so in &input.smart_order_outcomes {
+            let entry = match &so.result {
+                Ok(s) => Ok(s.parent_id.clone()),
+                Err(e) => Err(e.code.clone()),
+            };
+            self.smart_outcomes.lock().unwrap().push(entry);
+        }
+
+        self.step += 1;
+        if self.fault_on_step == Some(self.step) {
+            self.faulted_already = true;
+            return velo_engine::bridge::BacktestStepOutput {
+                commands: Vec::new(),
+                faulted: Some("simulated strategy callback fault".into()),
+            };
+        }
+
+        let mut commands = Vec::new();
+        if let Some((target_step, ref trade)) = self.submit_on_step
+            && self.step == target_step
+        {
+            let cmd = velo_engine::backtest_strategy_core::plan_backtest_trade_with_id(
+                target_step as u32,
+                self.strategy_id,
+                &self.instrument,
+                trade.clone(),
+                Some(cache),
+                input.ts_event_ns,
+            )
+            .expect("plan scripted trade");
+            commands.push(cmd);
+        }
+        velo_engine::bridge::BacktestStepOutput {
+            commands,
+            faulted: None,
+        }
+    }
+
+    fn on_finish_with_context(
+        &mut self,
+        _trailing_exec_events: Vec<StrategyExecutionEvent>,
+        _trailing_rejections: Vec<velo_engine::bridge::BacktestCommandRejection>,
+    ) {
+        if self.faulted_already {
+            self.callbacks_after_fault.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[test]
+fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy() {
+    let tmp = TempDir::new().unwrap();
+    let parquet_path = tmp.path().join("fault_between_slices.parquet");
+    let base_ms: i64 = 1_700_000_000_000;
+    let frames: Vec<(i64, &str, &str)> = (0..20)
+        .map(|i| (base_ms + i * 500, "50000.0", "50010.0"))
+        .collect();
+    let end_ms = base_ms + 19 * 500;
+    write_replay_l2_parquet(&parquet_path, &frames);
+
+    let venue = Venue::from("HYPERLIQUID");
+    let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+
+    // Tight $2200 exposure budget:
+    // - Strategy A submits 4-slice LocalTwap (0.04 BTC @ ~50000 = $2000 parent reservation).
+    // - Slice 0 fills (0.01 BTC = $500 position + $1500 remaining parent reservation = $2000).
+    // - Strategy A faults between slice 0 and slice 1!
+    // - Peer Strategy B submits a 0.03 BTC ($1500) order BEFORE the job ends:
+    //   $500 position + $1500 peer = $2000 <= $2200 -> succeeds ONLY if A's $1500 reservation freed!
+    let risk_gate = velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
+
+    let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+    let a_filled = Arc::new(AtomicUsize::new(0));
+    let a_rejected = Arc::new(AtomicUsize::new(0));
+    let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let a_so_events = Arc::new(AtomicUsize::new(0));
+    let strat_a_id = StrategyId::from("VELO-STRAT-fault-a");
+    let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+        strategy_id: strat_a_id,
+        handler: velo_engine::backtest_host::MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions {
+                instrument_id: inst_id,
+                quotes: true,
+                trades: false,
+                book_deltas: true,
+                bar_types: Vec::new(),
+            },
+            handler: Box::new(ScriptedFaultSmartOrderHandler {
+                strategy_id: strat_a_id,
+                instrument: instrument.clone(),
+                smart_orders_negotiated: true,
+                step: 0,
+                // Step 1 submits LocalTwap -> flushed on Frame 2 (slice 0 fills at t=+500ms).
+                // Slice 1 is scheduled at t=+3000ms (step ~7); fault at step 4 (strictly between slices!).
+                fault_on_step: Some(4),
+                submit_on_step: Some((
+                    1,
+                    StrategyTrade::LocalTwap {
+                        side: OrderSide::Buy,
+                        amount: "0.04".into(),
+                        slices: 4,
+                        duration_ms: Some(10_000),
+                        limit_price: None,
+                        reduce_only: false,
+                    },
+                )),
+                faulted_already: false,
+                callbacks_after_fault: Arc::clone(&a_callbacks_after_fault),
+                filled_count: Arc::clone(&a_filled),
+                rejected_count: Arc::clone(&a_rejected),
+                smart_outcomes: Arc::clone(&a_smart_outcomes),
+                smart_events_seen: Arc::clone(&a_so_events),
+            }),
+        },
+        telemetry: BridgeTelemetry::default(),
+        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+    };
+
+    let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+    let b_filled = Arc::new(AtomicUsize::new(0));
+    let b_rejected = Arc::new(AtomicUsize::new(0));
+    let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+    let b_so_events = Arc::new(AtomicUsize::new(0));
+    let strat_b_id = StrategyId::from("VELO-STRAT-peer-b");
+    let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+        strategy_id: strat_b_id,
+        handler: velo_engine::backtest_host::MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions {
+                instrument_id: inst_id,
+                quotes: true,
+                trades: false,
+                book_deltas: true,
+                bar_types: Vec::new(),
+            },
+            handler: Box::new(ScriptedFaultSmartOrderHandler {
+                strategy_id: strat_b_id,
+                instrument: instrument.clone(),
+                smart_orders_negotiated: true,
+                step: 0,
+                fault_on_step: None,
+                // Submit on step 7 (well after Strategy A faulted on step 4, well before job ends at step 20).
+                submit_on_step: Some((
+                    7,
+                    StrategyTrade::Market {
+                        side: OrderSide::Buy,
+                        amount: "0.03".into(),
+                        slippage_bps: None,
+                        reduce_only: false,
+                        tp: None,
+                        sl: None,
+                    },
+                )),
+                faulted_already: false,
+                callbacks_after_fault: Arc::clone(&b_callbacks_after_fault),
+                filled_count: Arc::clone(&b_filled),
+                rejected_count: Arc::clone(&b_rejected),
+                smart_outcomes: Arc::clone(&b_smart_outcomes),
+                smart_events_seen: Arc::clone(&b_so_events),
+            }),
+        },
+        telemetry: BridgeTelemetry::default(),
+        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+    };
+
+    let registry = VenueRegistry::with_defaults();
+    let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+        &registry,
+        decoder,
+        velo_engine::backtest_host::BacktestRunConfig {
+            job_id: 101,
+            trader_id: TraderId::from("TRADER-FAULT-SLICE"),
+            venue,
+            parquet_path,
+            from_ms: base_ms as u64,
+            to_ms: end_ms as u64,
+            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+            risk_gate: risk_gate.clone(),
+            strategies: vec![strat_a, strat_b],
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let st = host.backtest_status();
+        if st.state == velo_command::protocol::ReplayState::Completed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "backtest did not finish: {st:?}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let snap = host.snapshot();
+    assert_eq!(snap.smart_orders.len(), 1);
+    let parent = &snap.smart_orders[0];
+    assert_eq!(
+        parent.status, "canceled",
+        "faulted between-slices parent must be immediately canceled: {parent:?}"
+    );
+    assert!(
+        parent.active_child_id.is_none(),
+        "no active child may remain: {parent:?}"
+    );
+    assert_eq!(
+        parent.slice_index, 1,
+        "zero new child slices may dispatch after fault: {parent:?}"
+    );
+    assert_eq!(parent.filled_qty, dec("0.01"));
+    assert_eq!(
+        a_callbacks_after_fault.load(Ordering::SeqCst),
+        0,
+        "zero callbacks may be delivered to faulted strategy A"
+    );
+    assert!(
+        !risk_gate.has_parent_algo_reservation(&parent.parent_id),
+        "faulted parent reservation must be released"
+    );
+    assert_eq!(
+        risk_gate.parent_algo_release_count(&parent.parent_id),
+        1,
+        "faulted parent reservation must be released strictly once"
+    );
+    assert_eq!(
+        b_rejected.load(Ordering::SeqCst),
+        0,
+        "peer strategy B must NOT be rejected by stale risk reservation"
+    );
+    assert_eq!(
+        b_filled.load(Ordering::SeqCst),
+        1,
+        "peer strategy B must reuse freed risk budget and fill BEFORE the job ends"
+    );
+}
+
+#[test]
+fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_peer_strategy() {
+    let tmp = TempDir::new().unwrap();
+    let venue = Venue::from("HYPERLIQUID");
+    let registry = VenueRegistry::with_defaults();
+
+    // --- Part A: Fault while Chase child is resting -> late cancel reconciles -> peer reuses budget ---
+    {
+        let parquet_path = tmp.path().join("fault_resting_cancel.parquet");
+        let base_ms: i64 = 1_700_000_000_000;
+        let frames: Vec<(i64, &str, &str)> = (0..20)
+            .map(|i| (base_ms + i * 500, "50000.0", "50010.0"))
+            .collect();
+        let end_ms = base_ms + 19 * 500;
+        write_replay_l2_parquet(&parquet_path, &frames);
+
+        let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let instrument = decoder.instrument().clone();
+        let inst_id = instrument.id();
+
+        // Tight $1500 budget: A rests Chase 0.02 BTC @ 49500 ($1000 reservation); A faults on step 4;
+        // open child cancels cleanly -> B submits 0.02 BTC ($1000) order on step 10 -> succeeds!
+        let risk_gate =
+            velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("1500")));
+        let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+        let a_filled = Arc::new(AtomicUsize::new(0));
+        let a_rejected = Arc::new(AtomicUsize::new(0));
+        let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let a_so_events = Arc::new(AtomicUsize::new(0));
+        let strat_a_id = StrategyId::from("VELO-STRAT-fault-cancel-a");
+        let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+            strategy_id: strat_a_id,
+            handler: velo_engine::backtest_host::MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: inst_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: Vec::new(),
+                },
+                handler: Box::new(ScriptedFaultSmartOrderHandler {
+                    strategy_id: strat_a_id,
+                    instrument: instrument.clone(),
+                    smart_orders_negotiated: true,
+                    step: 0,
+                    fault_on_step: Some(4),
+                    submit_on_step: Some((
+                        1,
+                        StrategyTrade::Chase {
+                            side: OrderSide::Buy,
+                            amount: "0.02".into(),
+                            target: "49500".into(),
+                            duration_ms: Some(30_000),
+                            repeg_threshold_ticks: Some(5),
+                            reduce_only: false,
+                        },
+                    )),
+                    faulted_already: false,
+                    callbacks_after_fault: Arc::clone(&a_callbacks_after_fault),
+                    filled_count: Arc::clone(&a_filled),
+                    rejected_count: Arc::clone(&a_rejected),
+                    smart_outcomes: Arc::clone(&a_smart_outcomes),
+                    smart_events_seen: Arc::clone(&a_so_events),
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        };
+
+        let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+        let b_filled = Arc::new(AtomicUsize::new(0));
+        let b_rejected = Arc::new(AtomicUsize::new(0));
+        let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let b_so_events = Arc::new(AtomicUsize::new(0));
+        let strat_b_id = StrategyId::from("VELO-STRAT-peer-cancel-b");
+        let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+            strategy_id: strat_b_id,
+            handler: velo_engine::backtest_host::MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: inst_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: Vec::new(),
+                },
+                handler: Box::new(ScriptedFaultSmartOrderHandler {
+                    strategy_id: strat_b_id,
+                    instrument: instrument.clone(),
+                    smart_orders_negotiated: true,
+                    step: 0,
+                    fault_on_step: None,
+                    submit_on_step: Some((
+                        10,
+                        StrategyTrade::Market {
+                            side: OrderSide::Buy,
+                            amount: "0.02".into(),
+                            slippage_bps: None,
+                            reduce_only: false,
+                            tp: None,
+                            sl: None,
+                        },
+                    )),
+                    faulted_already: false,
+                    callbacks_after_fault: Arc::clone(&b_callbacks_after_fault),
+                    filled_count: Arc::clone(&b_filled),
+                    rejected_count: Arc::clone(&b_rejected),
+                    smart_outcomes: Arc::clone(&b_smart_outcomes),
+                    smart_events_seen: Arc::clone(&b_so_events),
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        };
+
+        let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+            &registry,
+            decoder,
+            velo_engine::backtest_host::BacktestRunConfig {
+                job_id: 102,
+                trader_id: TraderId::from("TRADER-FAULT-CANCEL"),
+                venue,
+                parquet_path,
+                from_ms: base_ms as u64,
+                to_ms: end_ms as u64,
+                initial_balance: Money::new(100_000.0, Currency::USDC()),
+                latency_ms: 100,
+                mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+                risk_gate: risk_gate.clone(),
+                strategies: vec![strat_a, strat_b],
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if host.backtest_status().state == velo_command::protocol::ReplayState::Completed {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = host.snapshot();
+        assert_eq!(snap.smart_orders.len(), 1);
+        let parent = &snap.smart_orders[0];
+        assert_eq!(parent.status, "canceled", "{parent:?}");
+        assert!(parent.active_child_id.is_none(), "{parent:?}");
+        assert_eq!(
+            parent.slice_index, 0,
+            "zero new slices after fault: {parent:?}"
+        );
+        assert_eq!(a_callbacks_after_fault.load(Ordering::SeqCst), 0);
+        assert!(!risk_gate.has_parent_algo_reservation(&parent.parent_id));
+        assert_eq!(risk_gate.parent_algo_release_count(&parent.parent_id), 1);
+        assert_eq!(b_rejected.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            b_filled.load(Ordering::SeqCst),
+            1,
+            "peer B must reuse freed budget after faulted resting child canceled"
+        );
+    }
+
+    // --- Part B: Fault while Chase child is resting -> LATE FILL arrives before cancel settles ->
+    //             zero new slices, zero callbacks to faulted strategy, single release, peer reuses budget! ---
+    {
+        let parquet_path = tmp.path().join("fault_resting_late_fill.parquet");
+        let base_ms: i64 = 1_700_000_000_000;
+        // Frames 0..=4: bid=49500, ask=50010 (Chase buy @ 49500 rests open).
+        // Frame 4: Strategy A faults and sends CancelChild (with latency_ms=600ms, cancel arrives at t=+2600ms).
+        // Frame 5 (t=+2500ms, BEFORE cancel arrives!): ask drops to 49400 -> LATE FILL on resting child!
+        // Frames 6..=19: market rebounds to 50000/50010; Peer B submits 0.02 BTC ($1000) order on step 10.
+        let frames: Vec<(i64, &str, &str)> = (0..20)
+            .map(|i| {
+                let ts = base_ms + i * 500;
+                if i == 5 {
+                    (ts, "49350.0", "49400.0")
+                } else if i <= 4 {
+                    (ts, "49500.0", "50010.0")
+                } else {
+                    (ts, "50000.0", "50010.0")
+                }
+            })
+            .collect();
+        let end_ms = base_ms + 19 * 500;
+        write_replay_l2_parquet(&parquet_path, &frames);
+
+        let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let instrument = decoder.instrument().clone();
+        let inst_id = instrument.id();
+
+        // Tight $2200 budget: A's late fill gives $1000 position exposure.
+        // If A's $1000 parent reservation leaked, total would be $2000 so Peer B's $1000 order ($3000 > $2200)
+        // would be DENIED! With single release on late fill, $1000 + $1000 = $2000 <= $2200 SUCCEEDS!
+        let risk_gate =
+            velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, Some(dec("2200")));
+        let a_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+        let a_filled = Arc::new(AtomicUsize::new(0));
+        let a_rejected = Arc::new(AtomicUsize::new(0));
+        let a_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let a_so_events = Arc::new(AtomicUsize::new(0));
+        let strat_a_id = StrategyId::from("VELO-STRAT-fault-fill-a");
+        let strat_a = velo_engine::backtest_host::MountedBacktestStrategy {
+            strategy_id: strat_a_id,
+            handler: velo_engine::backtest_host::MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: inst_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: Vec::new(),
+                },
+                handler: Box::new(ScriptedFaultSmartOrderHandler {
+                    strategy_id: strat_a_id,
+                    instrument: instrument.clone(),
+                    smart_orders_negotiated: true,
+                    step: 0,
+                    fault_on_step: Some(5), // Frame 4 (1-based step 5) -> faults before frame 5's drop!
+                    submit_on_step: Some((
+                        1,
+                        StrategyTrade::Chase {
+                            side: OrderSide::Buy,
+                            amount: "0.02".into(),
+                            target: "49500".into(),
+                            duration_ms: Some(30_000),
+                            repeg_threshold_ticks: Some(50),
+                            reduce_only: false,
+                        },
+                    )),
+                    faulted_already: false,
+                    callbacks_after_fault: Arc::clone(&a_callbacks_after_fault),
+                    filled_count: Arc::clone(&a_filled),
+                    rejected_count: Arc::clone(&a_rejected),
+                    smart_outcomes: Arc::clone(&a_smart_outcomes),
+                    smart_events_seen: Arc::clone(&a_so_events),
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        };
+
+        let b_callbacks_after_fault = Arc::new(AtomicUsize::new(0));
+        let b_filled = Arc::new(AtomicUsize::new(0));
+        let b_rejected = Arc::new(AtomicUsize::new(0));
+        let b_smart_outcomes = Arc::new(Mutex::new(Vec::new()));
+        let b_so_events = Arc::new(AtomicUsize::new(0));
+        let strat_b_id = StrategyId::from("VELO-STRAT-peer-fill-b");
+        let strat_b = velo_engine::backtest_host::MountedBacktestStrategy {
+            strategy_id: strat_b_id,
+            handler: velo_engine::backtest_host::MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: inst_id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: true,
+                    bar_types: Vec::new(),
+                },
+                handler: Box::new(ScriptedFaultSmartOrderHandler {
+                    strategy_id: strat_b_id,
+                    instrument: instrument.clone(),
+                    smart_orders_negotiated: true,
+                    step: 0,
+                    fault_on_step: None,
+                    submit_on_step: Some((
+                        10,
+                        StrategyTrade::Market {
+                            side: OrderSide::Buy,
+                            amount: "0.02".into(),
+                            slippage_bps: None,
+                            reduce_only: false,
+                            tp: None,
+                            sl: None,
+                        },
+                    )),
+                    faulted_already: false,
+                    callbacks_after_fault: Arc::clone(&b_callbacks_after_fault),
+                    filled_count: Arc::clone(&b_filled),
+                    rejected_count: Arc::clone(&b_rejected),
+                    smart_outcomes: Arc::clone(&b_smart_outcomes),
+                    smart_events_seen: Arc::clone(&b_so_events),
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+        };
+
+        let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+            &registry,
+            decoder,
+            velo_engine::backtest_host::BacktestRunConfig {
+                job_id: 103,
+                trader_id: TraderId::from("TRADER-FAULT-LATE-FILL"),
+                venue,
+                parquet_path,
+                from_ms: base_ms as u64,
+                to_ms: end_ms as u64,
+                initial_balance: Money::new(100_000.0, Currency::USDC()),
+                latency_ms: 600,
+                mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+                risk_gate: risk_gate.clone(),
+                strategies: vec![strat_a, strat_b],
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if host.backtest_status().state == velo_command::protocol::ReplayState::Completed {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = host.snapshot();
+        assert_eq!(snap.smart_orders.len(), 1);
+        let parent = &snap.smart_orders[0];
+        assert!(
+            matches!(parent.status.as_str(), "completed" | "canceled"),
+            "parent must converge to terminal after late fill/cancel: {parent:?}"
+        );
+        assert!(parent.active_child_id.is_none(), "{parent:?}");
+        assert_eq!(
+            parent.slice_index, 0,
+            "zero new slices after fault: {parent:?}"
+        );
+        assert_eq!(
+            a_callbacks_after_fault.load(Ordering::SeqCst),
+            0,
+            "zero callbacks may be delivered to faulted strategy A"
+        );
+        assert!(!risk_gate.has_parent_algo_reservation(&parent.parent_id));
+        assert_eq!(
+            risk_gate.parent_algo_release_count(&parent.parent_id),
+            1,
+            "reservation must be released strictly once"
+        );
+        assert_eq!(b_rejected.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            b_filled.load(Ordering::SeqCst),
+            1,
+            "peer B must reuse freed budget after faulted resting child reconciled"
+        );
+    }
+}
+
+#[test]
+fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
+    let tmp = TempDir::new().unwrap();
+    let parquet_path = tmp.path().join("bridge_nocap.parquet");
+    let base_ms: i64 = 1_700_000_000_000;
+    let frames: Vec<(i64, &str, &str)> = (0..6)
+        .map(|i| (base_ms + i * 500, "50000.0", "50010.0"))
+        .collect();
+    let end_ms = base_ms + 5 * 500;
+    write_replay_l2_parquet(&parquet_path, &frames);
+
+    let venue = Venue::from("HYPERLIQUID");
+    let decoder = velo_replay::default_decoder_for_venue(venue).unwrap();
+    let instrument = decoder.instrument().clone();
+    let inst_id = instrument.id();
+    let risk_gate = velo_engine::risk_gate::RiskAdmissionGate::in_memory(None, None);
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let so_events = Arc::new(AtomicUsize::new(0));
+    let strat_id = StrategyId::from("VELO-STRAT-bridge-nocap");
+    let strat = velo_engine::backtest_host::MountedBacktestStrategy {
+        strategy_id: strat_id,
+        handler: velo_engine::backtest_host::MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions {
+                instrument_id: inst_id,
+                quotes: true,
+                trades: false,
+                book_deltas: true,
+                bar_types: Vec::new(),
+            },
+            handler: Box::new(ScriptedFaultSmartOrderHandler {
+                strategy_id: strat_id,
+                instrument: instrument.clone(),
+                smart_orders_negotiated: false,
+                step: 0,
+                fault_on_step: None,
+                submit_on_step: Some((
+                    1,
+                    StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.01".into(),
+                        target: "49500".into(),
+                        duration_ms: Some(10_000),
+                        repeg_threshold_ticks: None,
+                        reduce_only: false,
+                    },
+                )),
+                faulted_already: false,
+                callbacks_after_fault: Arc::new(AtomicUsize::new(0)),
+                filled_count: Arc::new(AtomicUsize::new(0)),
+                rejected_count: Arc::new(AtomicUsize::new(0)),
+                smart_outcomes: Arc::clone(&outcomes),
+                smart_events_seen: Arc::clone(&so_events),
+            }),
+        },
+        telemetry: BridgeTelemetry::default(),
+        activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+    };
+
+    let registry = VenueRegistry::with_defaults();
+    let host = velo_engine::backtest_host::BacktestHostHandle::spawn(
+        &registry,
+        decoder,
+        velo_engine::backtest_host::BacktestRunConfig {
+            job_id: 104,
+            trader_id: TraderId::from("TRADER-BRIDGE-NOCAP"),
+            venue,
+            parquet_path,
+            from_ms: base_ms as u64,
+            to_ms: end_ms as u64,
+            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: velo_engine::backtest_host::BacktestRunMode::Batch { chunk_frames: 64 },
+            risk_gate,
+            strategies: vec![strat],
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if host.backtest_status().state == velo_command::protocol::ReplayState::Completed {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let snap = host.snapshot();
+    assert!(
+        snap.smart_orders.is_empty(),
+        "VeloStrategyBridge defense-in-depth must create ZERO smart orders when !smart_orders_negotiated: {:?}",
+        snap.smart_orders
+    );
+    assert_eq!(
+        outcomes.lock().unwrap().as_slice(),
+        &[Err("unsupported_capability".to_owned())],
+        "VeloStrategyBridge must return unsupported_capability"
+    );
+    assert_eq!(so_events.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Final Audit Fix 2 (`item:102 e1840`): Slow-Snapshot Startup Recovery When
+// `active_child_id` Is Temporarily Absent From Cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slow_snapshot_missing_active_child_tracks_and_cancels_when_order_appears() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("slow_snapshot_missing_child_open.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let alpha_id = StrategyId::from("VELO-STRAT-slow-miss-open");
+
+        // --- Run 1: Create persisted strategy-owned parent with resting child + pending intent ---
+        let (parent_id, active_cid_str, saved_order) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst = ctx.resolve_instrument("BTC").unwrap();
+            let (_frozen, _rx) = attach_live_strategy_instance(&ctx, alpha_id, inst.id(), 1, true);
+
+            let p = match ctx
+                .execute_strategy_trade_with_epoch(
+                    alpha_id,
+                    1,
+                    &StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.02".into(),
+                        target: "50000".into(),
+                        duration_ms: Some(60_000),
+                        repeg_threshold_ticks: Some(10),
+                        reduce_only: false,
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap()
+                .exchange
+                .unwrap()
+            {
+                ExchangeResult::SmartOrder(s) => s,
+                other => panic!("expected SmartOrder, got {other:?}"),
+            };
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if !state.open_orders.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("child resting on mock venue");
+
+            let db = ctx.intent_db().unwrap();
+            let row = db
+                .load_active_smart_order_parents()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == p.parent_id)
+                .expect("persisted strategy parent");
+            let dec_parent: SmartOrderParent = serde_json::from_str(&row.state_json).unwrap();
+            let active_cid_str = dec_parent.active_child_id.clone().expect("active_child_id");
+            let active_cid =
+                nautilus_model::identifiers::ClientOrderId::from(active_cid_str.as_str());
+            let saved_order = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(o) = ctx.cache.borrow().order(&active_cid).map(|o| (*o).clone())
+                        && nautilus_model::orders::Order::venue_order_id(&o).is_some()
+                    {
+                        return o;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("child accepted in Cache with venue_order_id");
+
+            // Remove order_intents row before Run 2 builds its Cache so Run 2 starts with a
+            // genuine initial Cache miss, then we re-insert the pending intent right before
+            // `recover_from_db()`!
+            db.remove_order_intent(&active_cid).unwrap();
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (p.parent_id, active_cid_str, saved_order)
+        };
+
+        let oid_count_before_restart = state.next_oid.load(Ordering::SeqCst);
+
+        // --- Run 2: Restart under SAME owner_epoch with slow snapshot AND initial Cache miss ---
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(true, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        let active_cid = nautilus_model::identifiers::ClientOrderId::from(active_cid_str.as_str());
+        assert!(
+            ctx2.cache.borrow().order(&active_cid).is_none(),
+            "initial Cache lookup MUST be a miss during slow snapshot"
+        );
+        assert!(
+            ctx2.risk_gate.account_reconcile_blocking(),
+            "account reconciliation must still be blocked"
+        );
+
+        // Re-insert the pending intent row in SQLite (simulating unconfirmed intent in
+        // `order_intents` while Cache has not yet received the venue open-order snapshot).
+        {
+            use nautilus_common::cache::database::CacheDatabaseAdapter;
+            use nautilus_model::{events::OrderEventAny, orders::OrderAny};
+            let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                saved_order.init_event().clone(),
+            )])
+            .unwrap();
+            let db2 = ctx2.intent_db().unwrap();
+            db2.add_order(&intent_order, None).unwrap();
+            assert!(
+                db2.list_order_intents()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.client_order_id == active_cid),
+                "pending intent for active_child_id must be present during recover_from_db"
+            );
+        }
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        // Parent MUST NOT be prematurely Halted; it must stay tracked with reservation held!
+        let during_slow = mgr2
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == parent_id)
+            .expect("recovered parent visible during slow snapshot");
+        assert_eq!(
+            during_slow.status, "active",
+            "initial Cache miss during slow snapshot must NOT prematurely halt parent: {during_slow:?}"
+        );
+        assert_eq!(
+            during_slow.active_child_id.as_deref(),
+            Some(active_cid_str.as_str())
+        );
+        assert!(
+            ctx2.risk_gate.has_parent_algo_reservation(&parent_id),
+            "closing reservation must remain held while child is unconfirmed"
+        );
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&parent_id), 0);
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_count_before_restart,
+            "zero new child slices may be dispatched"
+        );
+
+        // Now the initially missing child appears in Cache as an open resting order,
+        // and the slow snapshot completes -> deferred recovery cancels & reconciles it!
+        state
+            .hide_open_orders_until_release
+            .store(false, Ordering::SeqCst);
+        ctx2.cache
+            .borrow_mut()
+            .add_order(saved_order, None, None, false)
+            .unwrap();
+        assert!(ctx2.cache.borrow().order(&active_cid).is_some());
+
+        // Release slow snapshot so `complete_deferred_startup_recovery` runs!
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let p = mgr2
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == parent_id)
+                    .unwrap();
+                if p.status == "halted" && p.active_child_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("parent converged to terminal after open child canceled");
+
+        assert!(
+            state.open_orders.lock().unwrap().is_empty(),
+            "late open child must be canceled on mock venue"
+        );
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_count_before_restart,
+            "zero new child slices may EVER be dispatched during recovery"
+        );
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&parent_id));
+        assert_eq!(
+            ctx2.risk_gate.parent_algo_release_count(&parent_id),
+            1,
+            "reservation must be released strictly once"
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn slow_snapshot_missing_active_child_reconciles_late_fill_and_late_cancel() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp
+            .path()
+            .join("slow_snapshot_missing_child_late_events.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let alpha_id = StrategyId::from("VELO-STRAT-slow-miss-events");
+
+        // --- Run 1: Persist TWO strategy parents with resting children + pending intents ---
+        let (
+            (p_cancel_id, cid_cancel_str, oid_cancel, order_cancel),
+            (p_fill_id, cid_fill_str, oid_fill, order_fill),
+        ) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst = ctx.resolve_instrument("BTC").unwrap();
+            let (_frozen, _rx) = attach_live_strategy_instance(&ctx, alpha_id, inst.id(), 1, true);
+
+            let p1 = match ctx
+                .execute_strategy_trade_with_epoch(
+                    alpha_id,
+                    1,
+                    &StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.02".into(),
+                        target: "50000".into(),
+                        duration_ms: Some(60_000),
+                        repeg_threshold_ticks: Some(10),
+                        reduce_only: false,
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap()
+                .exchange
+                .unwrap()
+            {
+                ExchangeResult::SmartOrder(s) => s,
+                other => panic!("expected SmartOrder 1, got {other:?}"),
+            };
+            let o1 = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                        return o;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("child 1 resting");
+
+            let p2 = match ctx
+                .execute_strategy_trade_with_epoch(
+                    alpha_id,
+                    1,
+                    &StrategyTrade::Chase {
+                        side: OrderSide::Buy,
+                        amount: "0.02".into(),
+                        target: "49990".into(),
+                        duration_ms: Some(60_000),
+                        repeg_threshold_ticks: Some(10),
+                        reduce_only: false,
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap()
+                .exchange
+                .unwrap()
+            {
+                ExchangeResult::SmartOrder(s) => s,
+                other => panic!("expected SmartOrder 2, got {other:?}"),
+            };
+            let o2 = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(o) = state
+                        .open_orders
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|o| o.oid != o1.oid)
+                        .cloned()
+                    {
+                        return o;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("child 2 resting");
+
+            let db = ctx.intent_db().unwrap();
+            let rows = db.load_active_smart_order_parents().unwrap();
+            let dec1: SmartOrderParent = serde_json::from_str(
+                &rows
+                    .iter()
+                    .find(|r| r.parent_id == p1.parent_id)
+                    .unwrap()
+                    .state_json,
+            )
+            .unwrap();
+            let dec2: SmartOrderParent = serde_json::from_str(
+                &rows
+                    .iter()
+                    .find(|r| r.parent_id == p2.parent_id)
+                    .unwrap()
+                    .state_json,
+            )
+            .unwrap();
+            let cid1_str = dec1.active_child_id.clone().expect("cid1");
+            let cid2_str = dec2.active_child_id.clone().expect("cid2");
+            let cid1 = nautilus_model::identifiers::ClientOrderId::from(cid1_str.as_str());
+            let cid2 = nautilus_model::identifiers::ClientOrderId::from(cid2_str.as_str());
+            let (order1, order2) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let pair = {
+                        let cache = ctx.cache.borrow();
+                        match (cache.order(&cid1), cache.order(&cid2)) {
+                            (Some(o1_c), Some(o2_c))
+                                if nautilus_model::orders::Order::venue_order_id(&*o1_c)
+                                    .is_some()
+                                    && nautilus_model::orders::Order::venue_order_id(&*o2_c)
+                                        .is_some() =>
+                            {
+                                Some(((*o1_c).clone(), (*o2_c).clone()))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(pair) = pair {
+                        return pair;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("both children accepted in Cache");
+
+            // Remove order_intents rows before Run 2 builds Cache so Run 2 starts with genuine
+            // initial Cache misses, then re-insert pending intents right before `recover_from_db()`!
+            db.remove_order_intent(&cid1).unwrap();
+            db.remove_order_intent(&cid2).unwrap();
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (
+                (p1.parent_id, cid1_str, o1.oid, order1),
+                (p2.parent_id, cid2_str, o2.oid, order2),
+            )
+        };
+
+        let oid_count_before_restart = state.next_oid.load(Ordering::SeqCst);
+
+        // --- Run 2: Restart under SAME owner_epoch with slow snapshot + initial Cache miss ---
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(true, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        let cid_cancel = nautilus_model::identifiers::ClientOrderId::from(cid_cancel_str.as_str());
+        let cid_fill = nautilus_model::identifiers::ClientOrderId::from(cid_fill_str.as_str());
+        assert!(ctx2.cache.borrow().order(&cid_cancel).is_none());
+        assert!(ctx2.cache.borrow().order(&cid_fill).is_none());
+        assert!(ctx2.risk_gate.account_reconcile_blocking());
+
+        {
+            use nautilus_common::cache::database::CacheDatabaseAdapter;
+            use nautilus_model::{events::OrderEventAny, orders::OrderAny};
+            let db2 = ctx2.intent_db().unwrap();
+            for ord in [&order_cancel, &order_fill] {
+                let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                    ord.init_event().clone(),
+                )])
+                .unwrap();
+                db2.add_order(&intent_order, None).unwrap();
+            }
+            let intents = db2.list_order_intents().unwrap();
+            assert!(intents.iter().any(|r| r.client_order_id == cid_cancel));
+            assert!(intents.iter().any(|r| r.client_order_id == cid_fill));
+        }
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        // Both parents stayed tracked (NOT prematurely Halted) with reservations held!
+        let mid_parents = mgr2.query_parents(None).unwrap();
+        let mid1 = mid_parents
+            .iter()
+            .find(|p| p.parent_id == p_cancel_id)
+            .unwrap();
+        let mid2 = mid_parents
+            .iter()
+            .find(|p| p.parent_id == p_fill_id)
+            .unwrap();
+        assert_eq!(
+            mid1.status, "active",
+            "p_cancel must not be prematurely halted"
+        );
+        assert_eq!(
+            mid2.status, "active",
+            "p_fill must not be prematurely halted"
+        );
+        assert!(ctx2.risk_gate.has_parent_algo_reservation(&p_cancel_id));
+        assert!(ctx2.risk_gate.has_parent_algo_reservation(&p_fill_id));
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_cancel_id), 0);
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_fill_id), 0);
+
+        // Now deliver late partial fill (0.008) + late cancel on p_cancel, AND late full fill
+        // (0.02) on p_fill! First hydrate the two orders into Cache right as the late venue events
+        // arrive (or publish on the event bus) so ExecutionEngine routes the WS fills/cancels.
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_cancel, None, None, false)
+            .unwrap();
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_fill, None, None, false)
+            .unwrap();
+        state.inject_fill_by_oid(oid_cancel, dec("0.008"), 1_700_000_010_000);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr2
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == p_cancel_id)
+                    .unwrap();
+                if p.filled_qty == dec("0.008") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("late partial fill accounted on p_cancel");
+        assert!(
+            ctx2.risk_gate.has_parent_algo_reservation(&p_cancel_id),
+            "reservation must remain held after partial fill before terminal cancel"
+        );
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_cancel_id), 0);
+
+        state.inject_cancel_by_oid(oid_cancel, 1_700_000_011_000);
+        state.inject_fill_by_oid(oid_fill, dec("0.02"), 1_700_000_012_000);
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let all = mgr2.query_parents(None).unwrap();
+                let p1 = all.iter().find(|p| p.parent_id == p_cancel_id).unwrap();
+                let p2 = all.iter().find(|p| p.parent_id == p_fill_id).unwrap();
+                if p1.status == "halted"
+                    && p1.active_child_id.is_none()
+                    && p2.status == "completed"
+                    && p2.active_child_id.is_none()
+                {
+                    assert_eq!(p1.filled_qty, dec("0.008"));
+                    assert_eq!(p1.remaining_qty, dec("0.012"));
+                    assert_eq!(p2.filled_qty, dec("0.02"));
+                    assert_eq!(p2.remaining_qty, Decimal::ZERO);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both parents reconciled late fill/cancel to terminal cleanly");
+
+        // Now also release slow snapshot so `complete_deferred_startup_recovery` completes and verify
+        // zero double-release and zero new child slices!
+        state
+            .hide_open_orders_until_release
+            .store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_count_before_restart,
+            "zero new child slices may be dispatched"
+        );
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&p_cancel_id));
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&p_fill_id));
+        assert_eq!(
+            ctx2.risk_gate.parent_algo_release_count(&p_cancel_id),
+            1,
+            "p_cancel reservation must be released strictly once"
+        );
+        assert_eq!(
+            ctx2.risk_gate.parent_algo_release_count(&p_fill_id),
+            1,
+            "p_fill reservation must be released strictly once"
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
 }

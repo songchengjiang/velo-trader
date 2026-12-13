@@ -1958,6 +1958,7 @@ pub struct ReplaySmartOrders {
     parents: BTreeMap<String, SmartOrderParent>,
     children: HashMap<ClientOrderId, ReplayChildTrack>,
     reserved_parent_ids: HashSet<String>,
+    fenced_instances: HashSet<(String, u64, u64)>,
     next_seq: u64,
     cleanup_gate: RiskAdmissionGate,
 }
@@ -1975,9 +1976,15 @@ impl ReplaySmartOrders {
             parents: BTreeMap::new(),
             children: HashMap::new(),
             reserved_parent_ids: HashSet::new(),
+            fenced_instances: HashSet::new(),
             next_seq: 1,
             cleanup_gate,
         }
+    }
+
+    fn is_instance_fenced(&self, strategy_id: &str, owner_epoch: u64, run_epoch: u64) -> bool {
+        self.fenced_instances
+            .contains(&(strategy_id.to_owned(), owner_epoch, run_epoch))
     }
 
     fn record_reserved_parent(&mut self, parent_id: String) {
@@ -2092,6 +2099,12 @@ impl ReplaySmartOrders {
         risk_gate: &RiskAdmissionGate,
         now_ms: u64,
     ) -> Result<(String, Vec<SmartOrderAction>), CommandError> {
+        if self.is_instance_fenced(strategy_id.as_str(), owner_epoch, run_epoch) {
+            return Err(CommandError::new(
+                "strategy_fenced",
+                "Strategy instance is fenced or faulted and cannot submit smart orders",
+            ));
+        }
         let parent_id = self.next_parent_id();
         let parent_notional = plan.parent_notional;
         let budget_price = plan.budget_price;
@@ -2185,6 +2198,9 @@ impl ReplaySmartOrders {
         now_ms: u64,
     ) -> Vec<(String, Vec<SmartOrderAction>, Option<SmartOrderSummary>)> {
         let sid = strategy_id.as_str();
+        if self.is_instance_fenced(sid, owner_epoch, run_epoch) {
+            return Vec::new();
+        }
         let market_quote = quote_tick.and_then(quote_tick_to_market_quote);
         let ids: Vec<String> = self
             .parents
@@ -2265,6 +2281,34 @@ impl ReplaySmartOrders {
         }
     }
 
+    /// Rolls back an undispatched strategy child when its owning strategy instance has faulted,
+    /// immediately fencing the instance, transitioning the parent to terminal `Canceled`, and
+    /// releasing its risk reservation strictly once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_strategy_submit_on_fault(
+        &mut self,
+        parent_id: &str,
+        client_order_id: &str,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        risk_gate: &RiskAdmissionGate,
+        now_ms: u64,
+    ) {
+        self.fenced_instances
+            .insert((strategy_id.as_str().to_owned(), owner_epoch, run_epoch));
+        let release_now = if let Some(parent) = self.parents.get_mut(parent_id) {
+            parent.rollback_undispatched_submit(client_order_id, now_ms);
+            let _ = parent.request_cancel(now_ms);
+            parent.status.is_terminal() && parent.active_child_id.is_none() && !parent.reduce_only
+        } else {
+            false
+        };
+        if release_now {
+            self.release_reserved_parent(risk_gate, parent_id);
+        }
+    }
+
     /// Fails a strategy child synchronously when construction/allocation/submission fails.
     pub fn fail_strategy_child_sync(
         &mut self,
@@ -2339,10 +2383,28 @@ impl ReplaySmartOrders {
                 reason: None,
             },
         };
+        let is_fenced = self
+            .parents
+            .get(parent_id)
+            .and_then(|p| {
+                p.owner_strategy_id
+                    .as_deref()
+                    .map(|sid| (sid, p.owner_epoch, p.run_epoch))
+            })
+            .is_some_and(|(sid, owner_epoch, run_epoch)| {
+                self.is_instance_fenced(sid, owner_epoch, run_epoch)
+            });
         let (follow, summary, release_now) = {
             let parent = self.parents.get_mut(parent_id)?;
-            let follow =
-                parent.on_child_event(ev, now_ms, quote_tick.and_then(quote_tick_to_market_quote));
+            let follow = if is_fenced {
+                parent.reconcile_recovered_child_event(ev, now_ms);
+                if !parent.status.is_terminal() && parent.active_child_id.is_none() {
+                    let _ = parent.request_cancel(now_ms);
+                }
+                Vec::new()
+            } else {
+                parent.on_child_event(ev, now_ms, quote_tick.and_then(quote_tick_to_market_quote))
+            };
             let release_now = parent.status.is_terminal()
                 && parent.active_child_id.is_none()
                 && !parent.reduce_only;
@@ -2483,9 +2545,22 @@ impl ReplaySmartOrders {
         }
 
         let market_quote = quote_tick.and_then(quote_tick_to_market_quote);
+        let is_fenced = self.parents.get(&parent_id).is_some_and(|p| {
+            self.is_instance_fenced(strategy_id.as_str(), p.owner_epoch, p.run_epoch)
+        });
         let (actions, summary, release_now) = {
             let parent = self.parents.get_mut(&parent_id)?;
-            let actions = parent.on_child_event(child_event, now_ms, market_quote);
+            let actions = if is_fenced {
+                // Fenced/faulted strategy instance: reconcile late fills/cancels accurately
+                // WITHOUT advancing to any next slice or emitting new child orders.
+                parent.reconcile_recovered_child_event(child_event, now_ms);
+                if !parent.status.is_terminal() && parent.active_child_id.is_none() {
+                    let _ = parent.request_cancel(now_ms);
+                }
+                Vec::new()
+            } else {
+                parent.on_child_event(child_event, now_ms, market_quote)
+            };
             let release_now = parent.status.is_terminal()
                 && parent.active_child_id.is_none()
                 && !parent.reduce_only;
@@ -2497,6 +2572,59 @@ impl ReplaySmartOrders {
         Some((parent_id, actions, summary))
     }
 
+    /// Immediately fences `(strategy_id, owner_epoch, run_epoch)` and requests cancellation for
+    /// every non-terminal parent owned by that instance (used on strategy fault, handover freeze,
+    /// detach, and stop in Replay/Backtest).
+    ///
+    /// - Parents with no open child transition immediately to terminal `Canceled` and release
+    ///   their risk/margin reservation strictly once.
+    /// - Parents with an in-flight open child emit `CancelChild` and stay `Canceling` until the
+    ///   child reconciles to terminal state, releasing their reservation strictly once with zero
+    ///   next-slice advancement.
+    pub fn fence_and_cancel_strategy_instance_parents(
+        &mut self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        risk_gate: &RiskAdmissionGate,
+        now_ms: u64,
+    ) -> Vec<(String, Vec<SmartOrderAction>)> {
+        let sid = strategy_id.as_str();
+        self.fenced_instances
+            .insert((sid.to_owned(), owner_epoch, run_epoch));
+        let ids: Vec<String> = self
+            .parents
+            .iter()
+            .filter(|(_, p)| {
+                p.owner_strategy_id.as_deref() == Some(sid)
+                    && p.owner_epoch == owner_epoch
+                    && p.run_epoch == run_epoch
+                    && p.status.is_active()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut cancels = Vec::new();
+        let mut to_release = Vec::new();
+        for parent_id in ids {
+            if let Some(parent) = self.parents.get_mut(&parent_id) {
+                let actions = parent.request_cancel(now_ms);
+                if parent.status.is_terminal()
+                    && parent.active_child_id.is_none()
+                    && !parent.reduce_only
+                {
+                    to_release.push(parent_id.clone());
+                }
+                if !actions.is_empty() {
+                    cancels.push((parent_id, actions));
+                }
+            }
+        }
+        for parent_id in to_release {
+            self.release_reserved_parent(risk_gate, &parent_id);
+        }
+        cancels
+    }
+
     /// Immediately fences and requests cancellation for every non-terminal parent owned by
     /// `strategy_id` (used on handover freeze, detach, and stop in Replay/Backtest).
     pub fn fence_and_cancel_strategy_parents(
@@ -2506,15 +2634,17 @@ impl ReplaySmartOrders {
         now_ms: u64,
     ) -> Vec<(String, Vec<SmartOrderAction>)> {
         let sid = strategy_id.as_str();
-        let ids: Vec<String> = self
+        let matched: Vec<(String, u64, u64)> = self
             .parents
             .iter()
             .filter(|(_, p)| p.owner_strategy_id.as_deref() == Some(sid) && p.status.is_active())
-            .map(|(id, _)| id.clone())
+            .map(|(id, p)| (id.clone(), p.owner_epoch, p.run_epoch))
             .collect();
         let mut cancels = Vec::new();
         let mut to_release = Vec::new();
-        for parent_id in ids {
+        for (parent_id, owner_epoch, run_epoch) in matched {
+            self.fenced_instances
+                .insert((sid.to_owned(), owner_epoch, run_epoch));
             if let Some(parent) = self.parents.get_mut(&parent_id) {
                 let actions = parent.request_cancel(now_ms);
                 if parent.status.is_terminal()

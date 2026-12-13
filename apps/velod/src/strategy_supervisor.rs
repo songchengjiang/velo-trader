@@ -4232,10 +4232,7 @@ fn answer_subprocess_replay_query(
 ) -> StrategyQueryResult {
     if !smart_orders_negotiated && query.requires_smart_orders_capability() {
         return StrategyQueryResult::Error {
-            error: error(
-                "unsupported_capability",
-                "Smart orders require negotiated `smart_orders` capability",
-            ),
+            error: velo_engine::backtest_strategy_core::unsupported_smart_orders_capability_error(),
         };
     }
     let res = with_thread_replay_smart_orders(|thread_so| {
@@ -4846,7 +4843,8 @@ impl SubprocessBacktestStepHandler {
         let mut handler = Self {
             _staged: staged,
             host,
-            core: BacktestStrategyCore::new(strategy_id, instrument),
+            core: BacktestStrategyCore::new(strategy_id, instrument)
+                .with_smart_orders_negotiated(smart_orders_negotiated),
             callbacks: subscribed,
             execution_callbacks,
             run_epoch,
@@ -4907,6 +4905,28 @@ impl SubprocessBacktestStepHandler {
         self.run_callback_sync_with_cancel(request, cache, ts_event_ns, None)
     }
 
+    fn enqueue_and_drain_trades_with_cancel(
+        &mut self,
+        queued_trades: Vec<(u32, Option<u32>, StrategyTrade)>,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        cancel: Option<&StartupCancel>,
+    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
+        if queued_trades.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.core.extend_queued_trades(queued_trades);
+        let host = &mut self.host;
+        self.core
+            .drain_queued_trades(cache, ts_event_ns, &mut |id, result| {
+                host.exchange_frame_with_cancel(
+                    WireRequest::TradeResult { id, result },
+                    cache,
+                    cancel,
+                )
+            })
+    }
+
     fn run_callback_sync_with_cancel(
         &mut self,
         request: WireRequest,
@@ -4918,42 +4938,12 @@ impl SubprocessBacktestStepHandler {
             .host
             .exchange_frame_with_cancel(request, cache, cancel)?;
         let mut logs = outcome.logs;
-        let mut allowed_trades = Vec::with_capacity(outcome.queued_trades.len());
-        let mut rejected_caps = Vec::new();
-        for (id, after, trade) in outcome.queued_trades {
-            if !self.smart_orders_negotiated && trade.requires_smart_orders_capability() {
-                rejected_caps.push(id);
-            } else {
-                allowed_trades.push((id, after, trade));
-            }
-        }
-        for id in rejected_caps {
-            let cap_err = error(
-                "unsupported_capability",
-                "Smart orders require negotiated `smart_orders` capability",
-            );
-            let res = self.host.exchange_frame_with_cancel(
-                WireRequest::TradeResult {
-                    id,
-                    result: StrategyTradeResult::Error { error: cap_err },
-                },
-                cache,
-                cancel,
-            )?;
-            logs.extend(res.logs);
-            allowed_trades.extend(res.queued_trades);
-        }
-        self.core.extend_queued_trades(allowed_trades);
-        let host = &mut self.host;
-        let (drain_logs, commands) =
-            self.core
-                .drain_queued_trades(cache, ts_event_ns, &mut |id, result| {
-                    host.exchange_frame_with_cancel(
-                        WireRequest::TradeResult { id, result },
-                        cache,
-                        cancel,
-                    )
-                })?;
+        let (drain_logs, commands) = self.enqueue_and_drain_trades_with_cancel(
+            outcome.queued_trades,
+            cache,
+            ts_event_ns,
+            cancel,
+        )?;
         logs.extend(drain_logs);
         Ok((logs, commands))
     }
@@ -5268,17 +5258,11 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
                     ) {
                         Ok(Ok((data, mut logs, queued_trades))) => {
                             if !queued_trades.is_empty() {
-                                self.core.extend_queued_trades(queued_trades);
-                                let host = &mut self.host;
-                                match self.core.drain_queued_trades(
+                                match self.enqueue_and_drain_trades_with_cancel(
+                                    queued_trades,
                                     Some(cache),
                                     ts_ns,
-                                    &mut |id, result| {
-                                        host.exchange_frame(
-                                            WireRequest::TradeResult { id, result },
-                                            Some(cache),
-                                        )
-                                    },
+                                    None,
                                 ) {
                                     Ok((drain_logs, cmds)) => {
                                         logs.extend(drain_logs);
@@ -9507,5 +9491,594 @@ export default VeloStrategy({
 
         let (_logs, stop_res) = host.stop(strategy_id, FuturesUnordered::new()).await;
         stop_res.expect("graceful stop with legacy runner");
+    }
+
+    #[test]
+    #[ignore = "spawned by replay_peer_without_smart_orders_capability_blocked_across_all_paths"]
+    fn helper_replay_peer_without_smart_orders_capability() {
+        use std::io::Write;
+
+        let endpoint_name = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint env");
+        let token = decode_token_hex(&env::var(STRATEGY_TOKEN_ENV).expect("token env")).unwrap();
+        let mut stream = connect_sync(&Endpoint::from_raw_name(endpoint_name).expect("endpoint"))
+            .expect("connect");
+        stream.write_all(&token).expect("write token");
+        let write_stream = stream.try_clone().expect("try_clone");
+        let mut reader = SyncWireReader::new(stream);
+        let mut writer = SyncWireWriter::new(write_stream);
+
+        // 1. Legacy Ready omitting `smart_orders` capability, advertising `cmd_smart`.
+        writer
+            .write_reply(&WireReply::Ready {
+                callbacks: StrategyMarketCallbacks {
+                    quote: true,
+                    ..Default::default()
+                },
+                indicators: StrategyIndicatorSubscriptions::default(),
+                execution_callbacks: true,
+                param_schema: BTreeMap::new(),
+                initial_params: BTreeMap::new(),
+                commands: vec![velo_command::strategy::StrategyCustomCommandSpec {
+                    name: "cmd_smart".into(),
+                    description: Some("emit smart + plain trades".into()),
+                    args: BTreeMap::new(),
+                }],
+                capabilities: BTreeSet::new(),
+            })
+            .expect("write Ready");
+
+        // 2. Start MUST omit capabilities for undeclared peer.
+        match reader.read_request().expect("read Start") {
+            Some(WireRequest::Start { capabilities, .. }) => {
+                assert!(capabilities.is_empty());
+            }
+            other => panic!("Expected Start, got {other:?}"),
+        }
+        writer
+            .write_reply(&WireReply::Completed { logs: Vec::new() })
+            .expect("Start Completed");
+
+        // Helper: loop handling Quote, TradeResult, InvokeCommand, Execution, Stop, FinishStop.
+        let mut rejected_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut ok_ids: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            match reader.read_request().expect("read request") {
+                Some(WireRequest::Quote(_)) => {
+                    // Emit initial Chase (1), plain Limit (10), and dependent plain Limit (11 after 10).
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 1,
+                            trade: StrategyTrade::Chase {
+                                side: nautilus_model::enums::OrderSide::Buy,
+                                amount: "0.01".into(),
+                                target: "50000".into(),
+                                duration_ms: None,
+                                repeg_threshold_ticks: None,
+                                reduce_only: false,
+                            },
+                            after: None,
+                        })
+                        .expect("send Chase 1");
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 10,
+                            trade: StrategyTrade::Limit {
+                                side: nautilus_model::enums::OrderSide::Buy,
+                                amount: "0.01".into(),
+                                price: "50000".into(),
+                                tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                                reduce_only: false,
+                                tp: None,
+                                sl: None,
+                            },
+                            after: None,
+                        })
+                        .expect("send Limit 10");
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 11,
+                            trade: StrategyTrade::Limit {
+                                side: nautilus_model::enums::OrderSide::Buy,
+                                amount: "0.01".into(),
+                                price: "49900".into(),
+                                tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                                reduce_only: false,
+                                tp: None,
+                                sl: None,
+                            },
+                            after: Some(10),
+                        })
+                        .expect("send Limit 11 after 10");
+                    writer
+                        .write_reply(&WireReply::Completed { logs: Vec::new() })
+                        .expect("Quote Completed");
+                }
+                Some(WireRequest::TradeResult { id, result }) => {
+                    match result {
+                        StrategyTradeResult::Error { error } => {
+                            assert_eq!(
+                                error.code, "unsupported_capability",
+                                "trade {id} must be rejected with unsupported_capability, got {error:?}"
+                            );
+                            rejected_ids.insert(id);
+                            if id == 1 {
+                                // Path 1: Consecutive follow-up Swarm (2) after first rejection!
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 2,
+                                        trade: StrategyTrade::Swarm {
+                                            side: nautilus_model::enums::OrderSide::Buy,
+                                            amount: "0.02".into(),
+                                            slices: 2,
+                                            irregular: false,
+                                            seed: Some(7),
+                                            duration_ms: Some(1_000),
+                                            limit_price: None,
+                                            reduce_only: false,
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send follow-up Swarm 2");
+                            } else if id == 2 {
+                                // Path 1 (nested): Follow-up LocalTwap (3), CancelAlgo (4), and Query(Algos)!
+                                writer
+                                    .write_reply(&WireReply::Query {
+                                        id: 99,
+                                        query: StrategyQuery::Algos { instrument: None },
+                                    })
+                                    .expect("send Algos query");
+                                match reader.read_request().expect("read Algos QueryResult") {
+                                    Some(WireRequest::QueryResult {
+                                        id: 99,
+                                        result: StrategyQueryResult::Error { error },
+                                    }) => {
+                                        assert_eq!(error.code, "unsupported_capability");
+                                    }
+                                    other => panic!(
+                                        "Expected unsupported_capability Algos, got {other:?}"
+                                    ),
+                                }
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 3,
+                                        trade: StrategyTrade::LocalTwap {
+                                            side: nautilus_model::enums::OrderSide::Buy,
+                                            amount: "0.02".into(),
+                                            slices: 2,
+                                            duration_ms: Some(1_000),
+                                            limit_price: None,
+                                            reduce_only: false,
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send follow-up LocalTwap 3");
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 4,
+                                        trade: StrategyTrade::CancelAlgo {
+                                            parent_id: "ALGO-R1".into(),
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send follow-up CancelAlgo 4");
+                            } else if id == 20 {
+                                // Path 3 follow-up: Chase (23) emitted from custom-command rejection!
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 23,
+                                        trade: StrategyTrade::Chase {
+                                            side: nautilus_model::enums::OrderSide::Buy,
+                                            amount: "0.01".into(),
+                                            target: "50000".into(),
+                                            duration_ms: None,
+                                            repeg_threshold_ticks: None,
+                                            reduce_only: false,
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send follow-up Chase 23");
+                            }
+                        }
+                        StrategyTradeResult::Ok {
+                            dependency_succeeded,
+                            ..
+                        } => {
+                            assert!(dependency_succeeded, "plain trade {id} must succeed");
+                            ok_ids.insert(id);
+                            if id == 10 {
+                                // Path 2: Plain-trade settlement callback emitting Chase (12) + LocalTwap (13)!
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 12,
+                                        trade: StrategyTrade::Chase {
+                                            side: nautilus_model::enums::OrderSide::Buy,
+                                            amount: "0.01".into(),
+                                            target: "50000".into(),
+                                            duration_ms: None,
+                                            repeg_threshold_ticks: None,
+                                            reduce_only: false,
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send settlement Chase 12");
+                                writer
+                                    .write_reply(&WireReply::Trade {
+                                        id: 13,
+                                        trade: StrategyTrade::LocalTwap {
+                                            side: nautilus_model::enums::OrderSide::Buy,
+                                            amount: "0.02".into(),
+                                            slices: 2,
+                                            duration_ms: Some(1_000),
+                                            limit_price: None,
+                                            reduce_only: false,
+                                        },
+                                        after: None,
+                                    })
+                                    .expect("send settlement LocalTwap 13");
+                            }
+                        }
+                    }
+                    writer
+                        .write_reply(&WireReply::Completed { logs: Vec::new() })
+                        .expect("TradeResult Completed");
+                }
+                Some(WireRequest::InvokeCommand {
+                    command,
+                    allow_trades,
+                    ..
+                }) => {
+                    assert_eq!(command, "cmd_smart");
+                    assert!(allow_trades);
+                    // Path 3: Custom command emitting Swarm (20), CancelAlgo (21), and plain Limit (22)!
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 20,
+                            trade: StrategyTrade::Swarm {
+                                side: nautilus_model::enums::OrderSide::Buy,
+                                amount: "0.02".into(),
+                                slices: 2,
+                                irregular: false,
+                                seed: Some(9),
+                                duration_ms: Some(1_000),
+                                limit_price: None,
+                                reduce_only: false,
+                            },
+                            after: None,
+                        })
+                        .expect("send cmd Swarm 20");
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 21,
+                            trade: StrategyTrade::CancelAlgo {
+                                parent_id: "ALGO-R1".into(),
+                            },
+                            after: None,
+                        })
+                        .expect("send cmd CancelAlgo 21");
+                    writer
+                        .write_reply(&WireReply::Trade {
+                            id: 22,
+                            trade: StrategyTrade::Limit {
+                                side: nautilus_model::enums::OrderSide::Buy,
+                                amount: "0.01".into(),
+                                price: "49800".into(),
+                                tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
+                                reduce_only: false,
+                                tp: None,
+                                sl: None,
+                            },
+                            after: None,
+                        })
+                        .expect("send cmd Limit 22");
+                    writer
+                        .write_reply(&WireReply::CommandCompleted {
+                            data: serde_json::json!({"ok": true}),
+                            logs: Vec::new(),
+                        })
+                        .expect("CommandCompleted");
+                }
+                Some(WireRequest::Execution(ev)) => {
+                    assert!(
+                        !ev.is_smart_order_event(),
+                        "SmartOrderUpdated MUST NEVER be delivered to undeclared-capability peer: {ev:?}"
+                    );
+                    writer
+                        .write_reply(&WireReply::Completed { logs: Vec::new() })
+                        .expect("Execution Completed");
+                }
+                Some(WireRequest::Stop) => {
+                    writer
+                        .write_reply(&WireReply::Completed { logs: Vec::new() })
+                        .expect("Stop Completed");
+                }
+                Some(WireRequest::FinishStop) => {
+                    assert_eq!(
+                        rejected_ids,
+                        BTreeSet::from([1, 2, 3, 4, 12, 13, 20, 21, 23]),
+                        "every smart-order attempt across all 3 paths must have received unsupported_capability"
+                    );
+                    assert_eq!(
+                        ok_ids,
+                        BTreeSet::from([10, 11, 22]),
+                        "plain trades and after dependency chain must have succeeded normally"
+                    );
+                    writer
+                        .write_reply(&WireReply::Completed { logs: Vec::new() })
+                        .expect("FinishStop Completed");
+                    break;
+                }
+                other => panic!("Unexpected request in replay capability peer: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_peer_without_smart_orders_capability_blocked_across_all_paths() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = Endpoint::with_namespace(
+            Environment::Replay,
+            &format!("replay-cap-all-paths-{}", std::process::id()),
+        )
+        .unwrap();
+        let token = [0x5Au8; WIRE_TOKEN_BYTES];
+        let exe = env::current_exe().unwrap();
+
+        let handshake = rt.block_on(async {
+            let listener = LocalListener::bind(&endpoint).unwrap();
+            let mut cmd = Command::new(exe);
+            cmd.arg("--exact")
+                .arg("strategy_supervisor::tests::helper_replay_peer_without_smart_orders_capability")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
+                .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            complete_host_handshake(child, listener, token, None)
+                .await
+                .expect("handshake with simulated replay peer")
+        });
+        assert!(handshake.capabilities.is_empty());
+
+        let inst = nautilus_model::instruments::InstrumentAny::CryptoPerpetual(
+            crate::command::instrument().unwrap(),
+        );
+        let inst_id = inst.id();
+        let strategy_id = StrategyId::from("VELO-STRAT-replay-nocap");
+        let (status_tx, _status_rx) = watch::channel(StrategyStatus {
+            run_id: "run-nocap".into(),
+            name: "nocap".into(),
+            version: "v1".into(),
+            state: StrategyState::Starting,
+            run_epoch: 1,
+            instrument_id: Some(inst_id),
+            candle_interval: None,
+            quotes_processed: 0,
+            trades_processed: 0,
+            book_updates_processed: 0,
+            bars_processed: 0,
+            market_events_dropped: 0,
+            bars_dropped: 0,
+            last_error: None,
+            recent_logs: Vec::new(),
+            param_version: 1,
+            params: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            commands: Vec::new(),
+        });
+        let paused = Arc::new(AtomicBool::new(false));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let staged = StagedStrategy {
+            source: tempfile::NamedTempFile::new().unwrap(),
+            indicators: None,
+        };
+
+        let (mut handler, _subs) =
+            SubprocessBacktestStepHandler::finish_start_from_handshake_with_bars(
+                staged,
+                rt,
+                handshake,
+                strategy_id,
+                inst.clone(),
+                None,
+                BTreeMap::new(),
+                status_tx,
+                paused,
+                None,
+                Some(ctrl_rx),
+            )
+            .expect("start replay handler");
+        assert!(!handler.smart_orders_negotiated());
+
+        let mut cache = Cache::default();
+        cache.add_instrument(inst.clone()).unwrap();
+        let quote = nautilus_model::data::QuoteTick::new(
+            inst_id,
+            Price::from("50000.0"),
+            Price::from("50010.0"),
+            Quantity::from("5.0000"),
+            Quantity::from("5.0000"),
+            nautilus_core::UnixNanos::from(1_000_000_000u64),
+            nautilus_core::UnixNanos::from(1_000_000_000u64),
+        );
+        cache.add_quote(quote).unwrap();
+
+        // Step 1 (Path 1): Quote callback emits Chase(1) + Limit(10) + Limit(11 after 10);
+        // follow-up rejections emit Swarm(2), Algos query, LocalTwap(3), CancelAlgo(4).
+        let out1 = handler.on_step_with_cache(
+            BacktestStepInput {
+                ts_event_ns: 1_000_000_000,
+                execution_events: Vec::new(),
+                rejected_commands: Vec::new(),
+                smart_order_outcomes: Vec::new(),
+                book_deltas: None,
+                quote: Some(quote),
+                trade: None,
+                bar: None,
+            },
+            &cache,
+        );
+        assert!(out1.faulted.is_none(), "step 1 faulted: {:?}", out1.faulted);
+        assert_eq!(
+            out1.commands.len(),
+            1,
+            "ONLY plain trade 10 may be planned (zero smart orders): {:?}",
+            out1.commands
+        );
+        let cid10 = match &out1.commands[0] {
+            BufferedStrategyCommand::SubmitOrder { order, .. } => order.client_order_id(),
+            other => panic!("expected SubmitOrder for trade 10, got {other:?}"),
+        };
+
+        // Step 2 (Path 2): Settle plain trade 10 + inject a SmartOrderUpdated (must be suppressed!).
+        // Settlement callback emits Chase(12) + LocalTwap(13) -> both blocked; dependent Limit(11) plans!
+        let accepted10 = nautilus_model::events::OrderAccepted::new(
+            TraderId::from("TRADER-001"),
+            strategy_id,
+            inst_id,
+            cid10,
+            nautilus_model::identifiers::VenueOrderId::from("V-10"),
+            nautilus_model::identifiers::AccountId::from("HYPERLIQUID-001"),
+            nautilus_core::UUID4::new(),
+            nautilus_core::UnixNanos::from(2_000_000_000u64),
+            nautilus_core::UnixNanos::from(2_000_000_000u64),
+            false,
+        );
+        let so_ev = StrategyExecutionEvent::SmartOrderUpdated(Box::new(
+            velo_command::strategy::SmartOrderEvent {
+                strategy_id,
+                instrument_id: inst_id,
+                parent: velo_command::protocol::SmartOrderSummary {
+                    parent_id: "ALGO-R1".into(),
+                    kind: "chase".into(),
+                    account_id: "HYPERLIQUID-001".into(),
+                    instrument_id: inst_id.to_string(),
+                    side: nautilus_model::enums::OrderSide::Buy,
+                    reduce_only: false,
+                    status: "active".into(),
+                    total_qty: rust_decimal::Decimal::ONE,
+                    filled_qty: rust_decimal::Decimal::ZERO,
+                    remaining_qty: rust_decimal::Decimal::ONE,
+                    slice_index: 0,
+                    total_slices: None,
+                    price_bound: None,
+                    deadline_ms: None,
+                    active_child_id: None,
+                    seed: 1,
+                    owner_epoch: 1,
+                    run_epoch: 1,
+                    owner_strategy_id: Some(strategy_id.to_string()),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_error: None,
+                },
+            },
+        ));
+        let out2 = handler.on_step_with_cache(
+            BacktestStepInput {
+                ts_event_ns: 2_000_000_000,
+                execution_events: vec![StrategyExecutionEvent::OrderAccepted(accepted10), so_ev],
+                rejected_commands: Vec::new(),
+                smart_order_outcomes: Vec::new(),
+                book_deltas: None,
+                quote: None,
+                trade: None,
+                bar: None,
+            },
+            &cache,
+        );
+        assert!(out2.faulted.is_none(), "step 2 faulted: {:?}", out2.faulted);
+        assert_eq!(
+            out2.commands.len(),
+            1,
+            "ONLY dependent plain trade 11 may be planned (zero smart orders): {:?}",
+            out2.commands
+        );
+        let cid11 = match &out2.commands[0] {
+            BufferedStrategyCommand::SubmitOrder { order, .. } => order.client_order_id(),
+            other => panic!("expected SubmitOrder for trade 11, got {other:?}"),
+        };
+
+        // Step 3 (Path 3): Custom command `cmd_smart` emits Swarm(20), CancelAlgo(21), Limit(22),
+        // and follow-up Chase(23) on rejection -> only plain Limit(22) plans!
+        let (cmd_reply_tx, cmd_reply_rx) = oneshot::channel();
+        ctrl_tx
+            .send(ReplayHostControl::InvokeCommand {
+                command: "cmd_smart".into(),
+                args: BTreeMap::new(),
+                allow_trades: true,
+                reply: Arc::new(std::sync::Mutex::new(Some(cmd_reply_tx))),
+            })
+            .unwrap();
+        let out3 = handler.poll_controls(&cache, 3_000_000_000);
+        assert!(
+            out3.faulted.is_none(),
+            "poll_controls faulted: {:?}",
+            out3.faulted
+        );
+        let cmd_exec = cmd_reply_rx.blocking_recv().unwrap().expect("cmd_smart ok");
+        assert_eq!(cmd_exec.command, "cmd_smart");
+        assert_eq!(
+            out3.commands.len(),
+            1,
+            "ONLY plain trade 22 from custom command may be planned (zero smart orders): {:?}",
+            out3.commands
+        );
+        let cid22 = match &out3.commands[0] {
+            BufferedStrategyCommand::SubmitOrder { order, .. } => order.client_order_id(),
+            other => panic!("expected SubmitOrder for trade 22, got {other:?}"),
+        };
+
+        // Settle plain trades 11 and 22, then finish cleanly so the peer verifies all IDs!
+        let accepted11 = nautilus_model::events::OrderAccepted::new(
+            TraderId::from("TRADER-001"),
+            strategy_id,
+            inst_id,
+            cid11,
+            nautilus_model::identifiers::VenueOrderId::from("V-11"),
+            nautilus_model::identifiers::AccountId::from("HYPERLIQUID-001"),
+            nautilus_core::UUID4::new(),
+            nautilus_core::UnixNanos::from(4_000_000_000u64),
+            nautilus_core::UnixNanos::from(4_000_000_000u64),
+            false,
+        );
+        let accepted22 = nautilus_model::events::OrderAccepted::new(
+            TraderId::from("TRADER-001"),
+            strategy_id,
+            inst_id,
+            cid22,
+            nautilus_model::identifiers::VenueOrderId::from("V-22"),
+            nautilus_model::identifiers::AccountId::from("HYPERLIQUID-001"),
+            nautilus_core::UUID4::new(),
+            nautilus_core::UnixNanos::from(4_000_000_000u64),
+            nautilus_core::UnixNanos::from(4_000_000_000u64),
+            false,
+        );
+        let out4 = handler.on_step_with_cache(
+            BacktestStepInput {
+                ts_event_ns: 4_000_000_000,
+                execution_events: vec![
+                    StrategyExecutionEvent::OrderAccepted(accepted11),
+                    StrategyExecutionEvent::OrderAccepted(accepted22),
+                ],
+                rejected_commands: Vec::new(),
+                smart_order_outcomes: Vec::new(),
+                book_deltas: None,
+                quote: None,
+                trade: None,
+                bar: None,
+            },
+            &cache,
+        );
+        assert!(out4.faulted.is_none());
+        assert!(out4.commands.is_empty());
+
+        handler.on_finish_with_context(Vec::new(), Vec::new());
     }
 }
