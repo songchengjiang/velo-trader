@@ -106,4 +106,5 @@ jobs:
             e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input \
             e2e_replay_can_pause_and_stop_with_extremely_slow_speed \
             || test_status=$?
+          cargo test --locked --offline --no-fail-fast -p velod --test p0_2_compound_recovery -- --test-threads=1 || test_status=$?
           exit "$test_status"

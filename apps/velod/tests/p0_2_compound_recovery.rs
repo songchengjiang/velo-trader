@@ -1,0 +1,2146 @@
+//! Real-process fault injection against the loopback-only Hyperliquid adapter.
+
+#[path = "p0_2_compound_recovery/process.rs"]
+mod process;
+#[path = "p0_2_compound_recovery/venue.rs"]
+mod venue;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use nautilus_model::{
+    enums::{OrderSide, OrderStatus},
+    identifiers::{AccountId, ClientOrderId, TradeId},
+    orders::{Order, OrderAny},
+    reports::{FillReport, OrderStatusReport},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rust_decimal::Decimal;
+use serde_json::json;
+use velo_command::{
+    protocol::{
+        CommandError, ExchangeResult, NukeTaskState, PendingOrders, RecoveryState, RecoveryStatus,
+        SmartOrderSummary,
+    },
+    strategy::{HANDOVER_DAEMON_TIMEOUT, StrategyState, StrategyStatus},
+};
+use velo_storage::{CURRENT_SCHEMA_VERSION, VeloIntentDatabase, deterministic_cloid_hex};
+
+use process::{Case, Daemon, until};
+use venue::{POSITION_SNAPSHOT_FAULT, Venue, now_ms};
+
+const BUY: &str = "limit buy 0.01000 at 49000 for BTC";
+const EXTERNAL_CLOID: &str = "0x0000000000000000000000000000f001";
+const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
+const ACCOUNT_ID: &str = "HYPERLIQUID-001";
+
+fn quantity(raw: &str) -> Decimal {
+    Decimal::from_str_exact(raw).unwrap()
+}
+
+fn read_db(path: &Path) -> Connection {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("read daemon WAL")
+}
+
+fn intents(path: &Path) -> BTreeSet<String> {
+    let db = read_db(path);
+    let mut stmt = db.prepare("SELECT cloid FROM order_intents").unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn parent_status(path: &Path, id: &str) -> String {
+    read_db(path)
+        .query_row(
+            "SELECT status FROM smart_order_parents WHERE parent_id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+async fn ready(daemon: &Daemon) -> RecoveryStatus {
+    let status = until("execution Ready", || async {
+        let status = daemon.status().await;
+        (status.state == RecoveryState::Ready).then_some(status)
+    })
+    .await;
+    assert!(status.execution_connected);
+    assert!(
+        status
+            .db
+            .as_ref()
+            .is_some_and(|db| db.integrity_ok && db.writable)
+    );
+    status
+}
+
+async fn connect(daemon: &Daemon, path: &Path) -> RecoveryStatus {
+    daemon
+        .command("connect")
+        .await
+        .expect("activate execution on owned loopback venue");
+    let published = ready(daemon).await;
+    assert_eq!(
+        read_db(path)
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    published
+}
+
+async fn exchange(daemon: &Daemon, expression: &str) -> ExchangeResult {
+    daemon
+        .command(expression)
+        .await
+        .unwrap_or_else(|error| panic!("{expression}: {error:?}"))
+        .expect("exchange result")
+}
+
+async fn cached_fills(daemon: &Daemon) -> Vec<FillReport> {
+    let ExchangeResult::Fills(fills) = exchange(daemon, "query fills for BTC").await else {
+        panic!("fills reply")
+    };
+    fills
+}
+
+async fn assert_fills(
+    daemon: &Daemon,
+    venue: &Venue,
+    expected_ids: &[u64],
+    amount: &str,
+) -> BTreeSet<TradeId> {
+    // The adapter derives TradeId from common HTTP and WS fields. Match the exchange
+    // order, quantity and timestamp, and require an independent TradeId for each fill.
+    let mut expected: Vec<_> = expected_ids.iter().map(|&id| venue.fill_key(id)).collect();
+    expected.sort_unstable();
+    let (keys, unique_ids, total, count) = until("reconciled independent fills", || async {
+        let fills = cached_fills(daemon).await;
+        // Nautilus may synthesize position reconciliation events. The loopback venue uses
+        // numeric order IDs, so only its independent fills belong in this assertion.
+        let venue_fills: Vec<_> = fills
+            .iter()
+            .filter_map(|fill| {
+                fill.venue_order_id
+                    .as_str()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|oid| (fill, oid))
+            })
+            .collect();
+        let ids: BTreeSet<_> = venue_fills.iter().map(|(fill, _)| fill.trade_id).collect();
+        let mut keys: Vec<_> = venue_fills
+            .iter()
+            .map(|(fill, oid)| (*oid, fill.last_qty.as_decimal(), fill.ts_event.as_millis()))
+            .collect();
+        let total: Decimal = venue_fills
+            .iter()
+            .map(|(fill, _)| fill.last_qty.as_decimal())
+            .sum();
+        keys.sort_unstable();
+        (venue_fills.len() >= expected.len()).then_some((keys, ids, total, venue_fills.len()))
+    })
+    .await;
+    assert_eq!(keys, expected);
+    assert_eq!(unique_ids.len(), expected.len());
+    assert_eq!(
+        count,
+        expected.len(),
+        "each execution ID must appear exactly once"
+    );
+    assert_eq!(total, quantity(amount));
+    unique_ids
+}
+
+#[tokio::test]
+async fn s1_same_transaction_fill_identity_survives_http_then_ws_replay() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let before = case.spawn(&venue, &[]).await;
+    connect(&before, &path).await;
+    // Match this fixture's authoritative clearinghouse entry price. Otherwise
+    // startup correctly rejects the synthetic position for a different reason.
+    exchange(&before, "limit buy 0.01000 at 50000 for BTC").await;
+    let order = venue.orders().remove(0);
+    before.crash();
+
+    let first = venue.book_fill(order.oid, 211, quantity("0.002"));
+    let second = venue.book_same_transaction_fill(order.oid, 212, quantity("0.002"), 211);
+    assert_ne!(first["startPosition"], second["startPosition"]);
+    let mut pair_without_start = [first.clone(), second.clone()];
+    for row in &mut pair_without_start {
+        row.as_object_mut().unwrap().remove("startPosition");
+    }
+    assert_eq!(pair_without_start[0], pair_without_start[1]);
+    let after = case.spawn(&venue, &[]).await;
+    connect(&after, &path).await;
+    let from_http = assert_fills(&after, &venue, &[211, 212], "0.004").await;
+    assert!(
+        venue
+            .trace()
+            .iter()
+            .any(|row| row["event"] == "fill_snapshot" && row["fill_ids"] == json!([211, 212]))
+    );
+    assert_positions(&after, &venue, "0", "0.004").await;
+    let sentinel = venue.book_fill(order.oid, 213, quantity("0.001"));
+    venue.fills(vec![second, first, sentinel]);
+    let after_replay = assert_fills(&after, &venue, &[211, 212, 213], "0.005").await;
+    assert!(from_http.is_subset(&after_replay));
+    eprintln!(
+        "same-transaction fill IDs: HTTP {}, after WS duplicates plus sentinel {}",
+        from_http.len(),
+        after_replay.len()
+    );
+    assert_positions(&after, &venue, "0", "0.005").await;
+    after.crash();
+    assert_sends(&venue, 1, 1);
+}
+
+async fn assert_positions(daemon: &Daemon, venue: &Venue, seed: &str, expected: &str) {
+    let fills = cached_fills(daemon).await;
+    let mut local_net = quantity(seed);
+    for fill in fills
+        .iter()
+        .filter(|fill| fill.venue_order_id.as_str().parse::<u64>().is_ok())
+    {
+        assert_eq!(fill.account_id.as_str(), ACCOUNT_ID);
+        assert_eq!(fill.instrument_id.to_string(), BTC);
+        let qty = fill.last_qty.as_decimal();
+        local_net += match fill.order_side {
+            OrderSide::Buy => qty,
+            OrderSide::Sell => -qty,
+        };
+    }
+    assert_eq!(
+        local_net,
+        quantity(expected),
+        "signed daemon fill book plus seed"
+    );
+
+    // Live position queries read the independent clearinghouse. They do not expose
+    // the daemon's per-strategy cache. Query only after the local fill barrier.
+    let trace_start = venue.trace().len();
+    let result = exchange(daemon, "query positions for BTC").await;
+    let ExchangeResult::PositionDetails(positions) = result else {
+        panic!("authoritative position reply: {result:?}")
+    };
+    assert_eq!(
+        positions.len(),
+        1,
+        "expected a single venue BTC position: {positions:?}"
+    );
+    let position = &positions[0].position;
+    assert_eq!(position.account_id.as_str(), ACCOUNT_ID);
+    assert_eq!(position.instrument_id.to_string(), BTC);
+    assert_eq!(position.signed_decimal_qty, quantity(expected));
+    assert!(venue.trace()[trace_start..].iter().any(|row| {
+        row["event"] == "position_snapshot"
+            && row["market"] == "BTC"
+            && row["quantity"].as_str().map(quantity) == Some(quantity(expected))
+    }));
+    eprintln!(
+        "BTC position evidence: daemon signed fills plus seed={local_net}, venue snapshot={}",
+        position.signed_decimal_qty
+    );
+}
+
+fn assert_sends(venue: &Venue, expected_attempts: usize, expected_cloids: usize) {
+    let counts = venue.counts();
+    eprintln!(
+        "client order attempts={}, venue accepted unique cloids={}",
+        counts.order_attempts, counts.accepted_cloids
+    );
+    assert_eq!(
+        counts.order_attempts, expected_attempts,
+        "actual client order legs at both ingress transports"
+    );
+    assert_eq!(
+        counts.accepted_cloids, expected_cloids,
+        "deduplicated venue receipt count"
+    );
+}
+
+fn assert_cache_exposure(
+    error: &CommandError,
+    position_qty: &str,
+    entry_px: Decimal,
+    open: Decimal,
+) {
+    assert_eq!(error.code, "risk_market_limit");
+    // The risk gate reports gross local Cache exposure and its independent reservations.
+    // With these single-price, same-side fills, either the fixed quote midpoint or
+    // the entry price supplies the position mark, depending on quote subscription.
+    let observed = error
+        .message
+        .split_once("(venue ")
+        .and_then(|(_, tail)| tail.split_once(", reserved "))
+        .map(|(observed, rest)| (quantity(observed), rest))
+        .expect("risk refusal with a local exposure breakdown");
+    assert!(
+        [entry_px, quantity("50000")]
+            .iter()
+            .any(|px| quantity(position_qty) * px + open == observed.0),
+        "unexpected cached position exposure with open order notional {open}: {error:?}"
+    );
+    let (reserved, _) = observed
+        .1
+        .split_once(", new ")
+        .expect("reservation breakdown");
+    assert_eq!(quantity(reserved), Decimal::ZERO, "{error:?}");
+    eprintln!(
+        "local risk cache gross={}, reservations={reserved}",
+        observed.0
+    );
+}
+
+#[tokio::test]
+async fn s1_durable_unsent_and_lost_ack_then_two_restarts_and_ws_reconnect() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let first = case.spawn(&venue, &["--ws-action-inflight", "1"]).await;
+    connect(&first, &path).await;
+
+    // The first ACK is suppressed after the independent ledger synchronizes its receipt.
+    // Its sole action slot stays occupied while a second, distinct cloid commits to the WAL.
+    venue.lose_next_order_reply();
+    let _lost = first.begin(BUY).await;
+    venue
+        .wait_count("durable venue receipt without ACK", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let accepted = venue.orders().pop().unwrap();
+    let _unsent = first.begin("limit buy 0.02000 at 48000 for BTC").await;
+    let pending = until(
+        "second intent committed independently of the network",
+        || async {
+            let rows = intents(&path);
+            (rows.len() == 2).then_some(rows)
+        },
+    )
+    .await;
+    assert!(pending.contains(&accepted.cloid));
+    let unsent_cloid = pending
+        .iter()
+        .find(|cloid| *cloid != &accepted.cloid)
+        .unwrap();
+    let accepted_cid = ioc_intent(&path, &accepted.cloid).unwrap().0;
+    let unsent_intent = ioc_intent(&path, unsent_cloid).expect("original committed unsent row");
+    let unsent_cid = &unsent_intent.0;
+    assert_sends(&venue, 1, 1);
+    first.crash();
+    assert_eq!(
+        intents(&path),
+        pending,
+        "both intents must survive the crash"
+    );
+
+    // Crash again while a real startup snapshot is held at the venue.
+    let second = case.spawn(&venue, &[]).await;
+    let initial_reads = venue.counts().snapshot_reads;
+    venue.hold_snapshot(true);
+    let _recovering = second.begin("connect").await;
+    venue
+        .wait_count("second daemon requests recovery snapshot", |counts| {
+            counts.snapshot_reads > initial_reads
+        })
+        .await;
+    second.crash();
+    assert_sends(&venue, 1, 1);
+    venue.hold_snapshot(false);
+
+    let third = case.spawn(&venue, &[]).await;
+    connect(&third, &path).await;
+    let recovered = cached_order(&third, &accepted_cid)
+        .await
+        .expect("lost ACK order recovered by original CID");
+    assert_eq!(recovered.venue_order_id.as_str(), accepted.oid.to_string());
+    let recovered_unsent = cached_order(&third, unsent_cid)
+        .await
+        .expect("unsent intent remains visible under its original CID");
+    assert_eq!(recovered_unsent.order_status, OrderStatus::Submitted);
+    assert_eq!(
+        recovered_unsent
+            .client_order_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some(unsent_cid.as_str())
+    );
+    assert_eq!(recovered_unsent.venue_order_id.as_str(), unsent_cid);
+    assert!(recovered_unsent.filled_qty.as_decimal().is_zero());
+    assert!(
+        !venue
+            .orders()
+            .iter()
+            .any(|order| order.cloid == *unsent_cloid)
+    );
+    let unsent_pending = pending_orders(&third).await.orders.iter().any(|row| {
+        &row.request_id == unsent_cid && row.cloid.as_deref() == Some(unsent_cloid.as_str())
+    });
+    eprintln!(
+        "S1 recovered accepted OID={}, unsent cached status={:?}, same CID/cloid in IPC pending={unsent_pending}",
+        accepted.oid, recovered_unsent.order_status
+    );
+    assert!(unsent_pending);
+    assert_eq!(
+        ioc_intent(&path, unsent_cloid).as_ref(),
+        Some(&unsent_intent)
+    );
+    let before = venue.counts().fill_subscriptions;
+    assert!(before > 0);
+    venue.disconnect_execution();
+    venue
+        .wait_count("execution WS re-subscribes after close", |counts| {
+            counts.fill_subscriptions > before
+        })
+        .await;
+    let fill1 = venue.book_fill(accepted.oid, 201, quantity("0.00300"));
+    let fill2 = venue.book_fill(accepted.oid, 202, quantity("0.00200"));
+    venue.fills(vec![fill2.clone(), fill1.clone(), fill2, fill1]);
+    assert_fills(&third, &venue, &[201, 202], "0.00500").await;
+    assert_positions(&third, &venue, "0", "0.00500").await;
+    assert_eq!(venue.fill_ids(), BTreeSet::from([201, 202]));
+    third.crash();
+    assert_eq!(ioc_intent(&path, unsent_cloid), Some(unsent_intent));
+    assert_sends(&venue, 1, 1);
+}
+
+async fn only_parent(daemon: &Daemon) -> SmartOrderSummary {
+    let ExchangeResult::SmartOrders(mut parents) = exchange(daemon, "query algos for BTC").await
+    else {
+        panic!("algos reply")
+    };
+    assert_eq!(parents.len(), 1, "unexpected parents: {parents:?}");
+    parents.pop().unwrap()
+}
+
+async fn runs(daemon: &Daemon, command: &str) -> Vec<StrategyStatus> {
+    let ExchangeResult::StrategyRuns(runs) = exchange(daemon, command).await else {
+        panic!("strategy reply")
+    };
+    runs
+}
+
+async fn strategy_status(daemon: &Daemon, id: &str) -> StrategyStatus {
+    runs(daemon, &format!("strat status {id}"))
+        .await
+        .into_iter()
+        .find(|run| run.run_id == id)
+        .expect("registered strategy run")
+}
+
+async fn staged_handover(
+    case: &Case,
+    daemon: &Daemon,
+    venue: &Venue,
+) -> (StrategyStatus, SmartOrderSummary, venue::Order) {
+    case.strategy("handover_fence", include_str!("fixtures/p0_2_fence.ts"));
+    let source = runs(daemon, "strat start handover_fence for BTC")
+        .await
+        .remove(0);
+    venue
+        .wait_count("source has an actual open child", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let parent = only_parent(daemon).await;
+    assert_eq!(parent.status, "active");
+    assert_eq!(
+        parent.owner_strategy_id.as_deref(),
+        Some(format!("VELO-STRAT-{}", source.run_id).as_str())
+    );
+    assert_eq!(parent.account_id, ACCOUNT_ID);
+    assert_eq!(parent.instrument_id, BTC);
+    assert_eq!(
+        parent.owner_epoch,
+        daemon.status().await.db.unwrap().owner_epoch
+    );
+    assert_eq!(
+        committed_parent(&case.db_path(), &parent.parent_id),
+        ("active".to_owned(), parent.owner_epoch, source.run_epoch),
+    );
+    let child = venue.orders().remove(0);
+    let active_child_id = parent
+        .active_child_id
+        .as_deref()
+        .expect("active strategy child");
+    assert_eq!(deterministic_cloid_hex(active_child_id.into()), child.cloid);
+    assert_eq!(parent.run_epoch, source.run_epoch);
+    case.strategy(
+        "handover_fence",
+        include_str!("fixtures/p0_2_handover_target.ts"),
+    );
+    (source, parent, child)
+}
+
+async fn wait_frozen_handover(
+    daemon: &Daemon,
+    venue: &Venue,
+    source: &StrategyStatus,
+    child: &venue::Order,
+) {
+    until(
+        "handover reaches venue cancellation for the exact source child",
+        || async {
+            venue.trace().into_iter().find(|row| {
+                row["event"] == "cancel_attempt"
+                    && (row["oid"] == child.oid || row["cloid"] == child.cloid)
+            })
+        },
+    )
+    .await;
+    let frozen = strategy_status(daemon, &source.run_id).await;
+    assert_eq!(frozen.state, StrategyState::Paused);
+    assert!(!frozen.recent_logs.iter().any(|log| log == "late-execution"));
+    assert_eq!(
+        runs(daemon, "strat status")
+            .await
+            .iter()
+            .filter(|run| run.name == "handover_fence")
+            .count(),
+        1
+    );
+    let command = format!("strat cmd {} fence_probe", source.run_id);
+    let ExchangeResult::StrategyCommandResult(probe) = exchange(daemon, &command).await else {
+        panic!("frozen source command receipt")
+    };
+    assert_eq!(probe.data["accepted"], false);
+    assert!(
+        probe.data["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("read-only"))
+    );
+}
+
+fn fills_for_child(
+    book: &[FillReport],
+    order: &venue::Order,
+    cid: &str,
+    amounts: &[&str],
+) -> Vec<(TradeId, Decimal, u64)> {
+    assert_eq!(deterministic_cloid_hex(cid.into()), order.cloid);
+    let oid = order.oid.to_string();
+    let mut executions = Vec::new();
+    for fill in book
+        .iter()
+        .filter(|report| report.venue_order_id.as_str() == oid)
+    {
+        assert_eq!(fill.client_order_id.unwrap().as_str(), cid);
+        assert_eq!(fill.account_id.as_str(), ACCOUNT_ID);
+        assert_eq!(fill.instrument_id.to_string(), BTC);
+        assert_eq!(fill.order_side, OrderSide::Buy);
+        executions.push((
+            fill.trade_id,
+            fill.last_qty.as_decimal(),
+            fill.ts_event.as_millis(),
+        ));
+    }
+    assert_eq!(executions.len(), amounts.len());
+    executions.sort_unstable();
+    assert!(executions.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    let mut observed: Vec<_> = executions.iter().map(|entry| entry.1).collect();
+    observed.sort_unstable();
+    let expected: Vec<_> = amounts.iter().map(|amount| quantity(amount)).collect();
+    assert_eq!(observed, expected);
+    executions
+}
+
+#[tokio::test]
+async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "1250"]).await;
+    connect(&daemon, &case.db_path()).await;
+    let (source, parent, child) = staged_handover(&case, &daemon, &venue).await;
+    let source_cid = parent.active_child_id.as_deref().unwrap();
+    let source_owner = parent.owner_strategy_id.as_deref().unwrap();
+    let source_position = format!("{BTC}-{source_owner}");
+    case.strategy(
+        "sibling",
+        r#"export default { on_start(ctx) {
+      void ctx.trade.limit({ side: "BUY", amount: "0.002", price: "48800" });
+    }};"#,
+    );
+    let sibling = runs(&daemon, "strat start sibling for BTC").await.remove(0);
+    venue
+        .wait_count(
+            "sibling has independently accepted resting order",
+            |counts| counts.accepted_cloids == 2,
+        )
+        .await;
+    let sibling_order = venue
+        .orders()
+        .into_iter()
+        .find(|order| order.oid != child.oid)
+        .unwrap();
+    let sibling_oid = sibling_order.oid;
+    until("sibling resting exposure in daemon cache", || async {
+        cached_order(&daemon, &sibling_oid.to_string())
+            .await
+            .filter(|report| report.order_status == OrderStatus::Accepted)
+    })
+    .await;
+    let command = format!("handover {} to handover_fence", source.run_id);
+    venue.hold_cancels(true);
+    let transfer = daemon.begin(&command).await;
+    wait_frozen_handover(&daemon, &venue, &source, &child).await;
+    assert_eq!(
+        parent_status(&case.db_path(), &parent.parent_id),
+        "canceling"
+    );
+    let first = venue.book_fill(child.oid, 310, quantity("0.006"));
+    let second = venue.book_fill(child.oid, 311, quantity("0.004"));
+    venue.fills(vec![second.clone(), first.clone()]);
+    assert_fills(&daemon, &venue, &[310, 311], "0.010").await;
+    let frozen_fills = fills_for_child(
+        &cached_fills(&daemon).await,
+        &child,
+        source_cid,
+        &["0.004", "0.006"],
+    );
+    venue.fills(vec![second.clone(), first.clone()]);
+    assert!(
+        !strategy_status(&daemon, &source.run_id)
+            .await
+            .recent_logs
+            .iter()
+            .any(|log| log == "late-execution")
+    );
+    let attempted = daemon.command("limit buy 0.007 at 49000 for BTC").await;
+    let attempted = attempted.expect_err("canceling parent must still reserve the remainder");
+    assert_cache_exposure(
+        &attempted,
+        "0.010",
+        child.price,
+        quantity("0.010") * child.price + sibling_order.quantity * sibling_order.price,
+    );
+    assert_sends(&venue, 2, 2);
+
+    venue.terminal(child.oid);
+    let Some(ExchangeResult::StrategyHandover(receipt)) = Daemon::finish(&command, transfer)
+        .await
+        .expect("actual handover completion")
+    else {
+        panic!("handover reply")
+    };
+    assert_eq!(receipt.from_run_id, source.run_id);
+    assert_eq!(receipt.old_run_epoch, source.run_epoch);
+    assert!(receipt.new_run_epoch > receipt.old_run_epoch);
+    assert_eq!(receipt.canceled_orders, 1);
+    // The terminal order update followed the duplicate fills on the execution WS.
+    assert_eq!(
+        fills_for_child(
+            &cached_fills(&daemon).await,
+            &child,
+            source_cid,
+            &["0.004", "0.006"]
+        ),
+        frozen_fills,
+    );
+    eprintln!(
+        "frozen source execution book: both replays left the same two raw records and TradeIds, total 0.010"
+    );
+    assert!(
+        runs(&daemon, &format!("strat status {}", source.run_id))
+            .await
+            .is_empty()
+    );
+    eprintln!(
+        "handover complete: canceled {}, source epoch {}, same-name target epoch {}",
+        receipt.canceled_orders, receipt.old_run_epoch, receipt.new_run_epoch
+    );
+    let target = strategy_status(&daemon, &receipt.to_run_id).await;
+    assert_eq!(target.name, source.name);
+    assert_eq!(target.run_epoch, receipt.new_run_epoch);
+    assert_eq!(target.state, StrategyState::Running);
+    assert!(target.recent_logs.iter().any(|log| log == "target-started"));
+    let late = venue.book_fill(child.oid, 312, quantity("0.001"));
+    venue.fills(vec![late.clone()]);
+    venue.terminal(child.oid);
+    assert_fills(&daemon, &venue, &[310, 311, 312], "0.011").await;
+    let source_fills = fills_for_child(
+        &cached_fills(&daemon).await,
+        &child,
+        source_cid,
+        &["0.001", "0.004", "0.006"],
+    );
+    assert!(frozen_fills.iter().all(|fill| source_fills.contains(fill)));
+    assert_positions(&daemon, &venue, "0", "0.011").await;
+    assert_sends(&venue, 2, 2);
+    venue.quote("49990", "50010");
+    until(
+        "replacement has processed a quote after old execution reports",
+        || async {
+            let status = strategy_status(&daemon, &target.run_id).await;
+            status
+                .recent_logs
+                .iter()
+                .any(|log| log == "target-quote-barrier")
+                .then_some(status)
+        },
+    )
+    .await;
+    let flat_probe = format!("strat cmd {} target_flat_probe", target.run_id);
+    assert!(matches!(
+        exchange(&daemon, &flat_probe).await,
+        ExchangeResult::StrategyCommandResult(_)
+    ));
+    let flat_result = until("target local close probe completion", || async {
+        strategy_status(&daemon, &target.run_id)
+            .await
+            .recent_logs
+            .into_iter()
+            .find_map(|line| line.strip_prefix("target-flat:").map(str::to_owned))
+    })
+    .await;
+    assert_eq!(flat_result, "no_open_position");
+    assert_sends(&venue, 2, 2);
+    eprintln!(
+        "target flat behind source position: {flat_result}; attempts/unique unchanged at 2/2"
+    );
+    let target_probe = format!("strat cmd {} target_probe", target.run_id);
+    assert!(matches!(
+        exchange(&daemon, &target_probe).await,
+        ExchangeResult::StrategyCommandResult(_)
+    ));
+    venue
+        .wait_count(
+            "explicit target probe accepted after terminal release",
+            |counts| counts.accepted_cloids == 3,
+        )
+        .await;
+    let new_order = venue.orders().pop().unwrap();
+    let extra = daemon.command("limit buy 0.006 at 49000 for BTC").await;
+    assert_cache_exposure(
+        &extra.expect_err("sibling exposure must still reserve headroom"),
+        "0.011",
+        child.price,
+        quantity("440.6"),
+    );
+    let fill = venue.book_fill(new_order.oid, 313, quantity("0.001"));
+    venue.fills(vec![late, second, first, fill.clone(), fill]);
+    let fill_marker = format!("target-fill:{}:", new_order.oid);
+    let delivered = until(
+        "replacement receives its own fill and position callbacks on the execution channel",
+        || async {
+            let status = strategy_status(&daemon, &target.run_id).await;
+            let owns_fill = status.recent_logs.iter().any(|log| {
+                log.strip_prefix(&fill_marker)
+                    .is_some_and(|owner| owner.ends_with(&target.run_id))
+            });
+            let owns_position = status
+                .recent_logs
+                .iter()
+                .any(|log| log.starts_with("target-position:") && log.ends_with(&target.run_id));
+            (owns_fill && owns_position).then_some(status)
+        },
+    )
+    .await;
+    let fills: Vec<_> = delivered
+        .recent_logs
+        .iter()
+        .filter(|log| log.starts_with("target-fill:"))
+        .collect();
+    assert_eq!(fills.len(), 1, "unexpected fill callback: {fills:?}");
+    assert_fills(&daemon, &venue, &[310, 311, 312, 313], "0.012").await;
+    assert_positions(&daemon, &venue, "0", "0.012").await;
+    let book = cached_fills(&daemon).await;
+    assert_eq!(
+        fills_for_child(&book, &child, source_cid, &["0.001", "0.004", "0.006"]),
+        source_fills,
+    );
+    let target_report = cached_order(&daemon, &new_order.oid.to_string())
+        .await
+        .unwrap();
+    let target_cid = target_report.client_order_id.as_ref().unwrap().as_str();
+    let target_fills = fills_for_child(&book, &new_order, target_cid, &["0.001"]);
+    let target_owner = format!("VELO-STRAT-{}", target.run_id);
+    let position_callbacks: Vec<_> = delivered
+        .recent_logs
+        .iter()
+        .filter_map(|log| log.strip_prefix("target-position:"))
+        .collect();
+    let [position] = position_callbacks.as_slice() else {
+        panic!("expected only the target's own position callback: {position_callbacks:?}")
+    };
+    let fields: Vec<_> = position.split(':').collect();
+    let [position_id, opening_cid, signed_qty, owner] = fields.as_slice() else {
+        panic!("target position identity, quantity, and owner");
+    };
+    assert_eq!(*opening_cid, target_cid);
+    assert!(position_id.ends_with(&target_owner));
+    assert_ne!(*position_id, source_position.as_str());
+    assert_eq!(quantity(signed_qty), quantity("0.001"));
+    assert_eq!(*owner, target_owner);
+    let execution: Vec<_> = fills[0].split(':').collect();
+    let [
+        "target-fill",
+        oid,
+        cid,
+        trade_id,
+        qty,
+        fill_position,
+        fill_owner,
+    ] = execution.as_slice()
+    else {
+        panic!("target fill callback identity");
+    };
+    assert_eq!(*oid, new_order.oid.to_string());
+    assert_eq!(*cid, target_cid);
+    assert_eq!(*trade_id, target_fills[0].0.as_str());
+    assert_eq!(quantity(qty), target_fills[0].1);
+    assert_eq!(*fill_position, *position_id);
+    assert_eq!(*fill_owner, target_owner);
+    let source_parent = format!("target-smart-order:{}:", parent.parent_id);
+    assert!(
+        !delivered.recent_logs.iter().any(|log| {
+            ["target-fill:", "target-position:", "target-smart-order:"]
+                .iter()
+                .any(|prefix| log.starts_with(prefix))
+                && (log.ends_with(source_owner)
+                    || log.contains(source_cid)
+                    || log.contains(&source_position)
+                    || log.starts_with(&source_parent))
+        }),
+        "old source ownership after target execution barrier: {:?}",
+        delivered.recent_logs
+    );
+    eprintln!("handover execution barrier: target fill and position received, no source events");
+    let sibling_after = strategy_status(&daemon, &sibling.run_id).await;
+    assert_eq!(sibling_after.state, StrategyState::Running);
+    assert_eq!(sibling_after.run_epoch, sibling.run_epoch);
+    assert!(
+        venue
+            .orders()
+            .iter()
+            .any(|order| order.oid == sibling_oid && order.status == "open")
+    );
+    assert_eq!(venue.counts().cancel_attempts, 1);
+    daemon.crash();
+    assert_sends(&venue, 3, 3);
+}
+
+#[tokio::test]
+async fn s2_handover_cancel_timeout_keeps_source_frozen_and_reservation_held() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "1250"]).await;
+    connect(&daemon, &case.db_path()).await;
+    let (source, parent, child) = staged_handover(&case, &daemon, &venue).await;
+    let command = format!("handover {} to handover_fence", source.run_id);
+    venue.hold_cancels(true);
+    let transfer = daemon.begin(&command).await;
+    wait_frozen_handover(&daemon, &venue, &source, &child).await;
+    let error = Daemon::finish_with_timeout(
+        &command,
+        transfer,
+        HANDOVER_DAEMON_TIMEOUT + Duration::from_secs(5),
+    )
+    .await
+    .expect_err("unresolved source cancel must abort handover");
+    assert_eq!(error.code, "handover_unresolved_orders");
+    assert!(error.message.contains(&parent.parent_id));
+    eprintln!(
+        "handover timeout code={}, same parent remained unresolved",
+        error.code
+    );
+    wait_frozen_handover(&daemon, &venue, &source, &child).await;
+    assert_eq!(
+        parent_status(&case.db_path(), &parent.parent_id),
+        "canceling"
+    );
+    assert_eq!(venue.orders()[0].status, "open");
+    assert_eq!(
+        daemon
+            .command("limit buy 0.007 at 49000 for BTC")
+            .await
+            .expect_err("unresolved parent holds exposure")
+            .code,
+        "risk_market_limit"
+    );
+    daemon.crash();
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
+async fn s2_strategy_stop_fences_in_flight_cancel_and_late_fills() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "1250"]).await;
+    connect(&daemon, &case.db_path()).await;
+    case.strategy("fence", include_str!("fixtures/p0_2_fence.ts"));
+    let run = runs(&daemon, "strat start fence for BTC").await.remove(0);
+    venue
+        .wait_count("strategy submits active child", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let order = venue.orders().pop().unwrap();
+    let parent = only_parent(&daemon).await;
+    assert_eq!(parent.status, "active");
+    assert!(parent.owner_strategy_id.is_some());
+    venue.hold_cancels(true);
+    let stop = format!("strat stop {}", run.run_id);
+    let stopping = daemon.begin(&stop).await;
+    venue
+        .wait_count("stop dispatches cancel before late executions", |counts| {
+            counts.cancel_attempts > 0
+        })
+        .await;
+
+    let fill1 = venue.book_fill(order.oid, 301, quantity("0.00600"));
+    let fill2 = venue.book_fill(order.oid, 302, quantity("0.00400"));
+    venue.fills(vec![fill2.clone(), fill1.clone(), fill2]);
+    assert_fills(&daemon, &venue, &[301, 302], "0.01000").await;
+    let probe = "limit buy 0.00700 at 49000 for BTC";
+    let pre_terminal = daemon.command(probe).await;
+    assert_eq!(
+        pre_terminal
+            .expect_err("partial fills must retain the remaining reservation")
+            .code,
+        "risk_market_limit"
+    );
+    assert_sends(&venue, 1, 1);
+    venue.terminal(order.oid);
+    let stopped = Daemon::finish(&stop, stopping)
+        .await
+        .expect("strategy stop completed");
+    let Some(ExchangeResult::StrategyRuns(stopped)) = stopped else {
+        panic!("strategy stop reply: {stopped:?}")
+    };
+    let old = stopped
+        .iter()
+        .find(|status| status.run_id == run.run_id)
+        .expect("stopped run receipt");
+    assert_eq!(old.state, StrategyState::Stopped);
+    assert!(!old.recent_logs.iter().any(|log| log == "late-execution"));
+
+    case.strategy(
+        "fence",
+        r#"export default {
+  on_order_event(ctx) { ctx.log("late-execution"); },
+  on_position_event(ctx) { ctx.log("late-execution"); },
+  on_smart_order_event(ctx) { ctx.log("late-execution"); },
+};"#,
+    );
+    let next = runs(&daemon, "strat start fence for BTC").await.remove(0);
+    assert_ne!(next.run_id, run.run_id);
+    let next_status = format!("strat status {}", next.run_id);
+    until("replacement strategy is running", || async {
+        (runs(&daemon, &next_status).await[0].state == StrategyState::Running).then_some(())
+    })
+    .await;
+    let fill3 = venue.book_fill(order.oid, 303, quantity("0.00100"));
+    venue.fills(vec![fill3.clone(), fill1, fill3]);
+    venue.terminal(order.oid);
+    assert_fills(&daemon, &venue, &[301, 302, 303], "0.01100").await;
+    assert_positions(&daemon, &venue, "0", "0.01100").await;
+    let old_status = format!("strat status {}", run.run_id);
+    assert!(
+        runs(&daemon, &old_status).await.is_empty(),
+        "frozen run must stay unregistered"
+    );
+    let next = runs(&daemon, &next_status).await.remove(0);
+    assert!(
+        !next.recent_logs.iter().any(|log| log == "late-execution"),
+        "late fill delivered to the new run"
+    );
+    assert_sends(&venue, 1, 1);
+    exchange(&daemon, probe).await;
+    venue
+        .wait_count(
+            "explicit post-terminal probe can use the released reservation",
+            |counts| counts.accepted_cloids == 2,
+        )
+        .await;
+    assert_cache_exposure(
+        &daemon
+            .command(BUY)
+            .await
+            .expect_err("prior fills and the live probe still consume exposure"),
+        "0.011",
+        order.price,
+        quantity("343"),
+    );
+    assert_sends(&venue, 2, 2);
+    daemon.crash();
+}
+
+#[tokio::test]
+async fn s3_terminal_sqlite_failure_retains_reservation_and_blocks_disconnect() {
+    run_parent_commit_fault(true).await;
+}
+
+#[tokio::test]
+async fn s3_terminal_sqlite_fault_can_retry_in_place_without_resubmission() {
+    run_parent_commit_fault(false).await;
+}
+
+fn committed_parent(path: &Path, parent_id: &str) -> (String, u64, u64) {
+    let (status, owner, run): (String, i64, i64) = read_db(path)
+        .query_row(
+            "SELECT status, owner_epoch, run_epoch FROM smart_order_parents WHERE parent_id=?1",
+            [parent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("same parent and its epochs in committed SQLite");
+    (status, owner.try_into().unwrap(), run.try_into().unwrap())
+}
+
+async fn run_parent_commit_fault(restart: bool) {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "600"]).await;
+    connect(&daemon, &path).await;
+    let ExchangeResult::SmartOrder(parent) =
+        exchange(&daemon, "chase buy 0.01000 to 49000 for BTC").await
+    else {
+        panic!("chase reply")
+    };
+    venue
+        .wait_count("active chase child accepted", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let oid = venue.orders()[0].oid;
+    let fault = Connection::open(&path).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER p02_terminal_fault BEFORE UPDATE ON smart_order_parents
+        WHEN NEW.status = 'canceled' BEGIN SELECT RAISE(ABORT, 'p02 terminal fault'); END;",
+        )
+        .unwrap();
+    venue.hold_cancels(true);
+    let command = format!("cancel algo {}", parent.parent_id);
+    let cancel = daemon.begin(&command).await;
+    venue
+        .wait_count("terminal write fault: cancel submitted", |counts| {
+            counts.cancel_attempts > 0
+        })
+        .await;
+    assert_eq!(parent_status(&path, &parent.parent_id), "canceling");
+    venue.terminal(oid);
+    let failure = Daemon::finish(&command, cancel)
+        .await
+        .expect_err("terminal SQLite error must be reported");
+    assert_eq!(failure.code, "algo_persist_failed", "{failure:?}");
+    let committed_before = ("canceling".to_owned(), parent.owner_epoch, parent.run_epoch);
+    assert_eq!(committed_parent(&path, &parent.parent_id), committed_before);
+    let listed = only_parent(&daemon).await;
+    assert_eq!(listed.parent_id, parent.parent_id);
+    assert_eq!(
+        (listed.owner_epoch, listed.run_epoch),
+        (parent.owner_epoch, parent.run_epoch)
+    );
+    assert!(listed.owner_strategy_id.is_none());
+    eprintln!(
+        "terminal write failed, manual parent={}, owner/run epochs={}/{}, IPC={}, WAL={}",
+        listed.parent_id, listed.owner_epoch, listed.run_epoch, listed.status, committed_before.0
+    );
+    let denied = daemon
+        .command("limit buy 0.00400 at 49000 for BTC")
+        .await
+        .expect_err("reservation still consumes the market limit");
+    assert_eq!(denied.code, "risk_market_limit");
+    assert!(denied.message.contains("reserved"));
+    eprintln!(
+        "terminal failure={}, additional opening denied={}",
+        failure.code, denied.code
+    );
+    let disconnect = daemon
+        .command("disconnect")
+        .await
+        .expect_err("disconnect must fail closed while terminal persistence is pending");
+    assert_eq!(disconnect.code, "active_algos_present");
+    eprintln!("disconnect denied={}", disconnect.code);
+    assert!(daemon.status().await.execution_connected);
+    assert_sends(&venue, 1, 1);
+    let recovered = if restart {
+        drop(fault);
+        daemon.crash();
+        assert_eq!(committed_parent(&path, &parent.parent_id), committed_before);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER p02_terminal_fault;")
+            .unwrap();
+        venue.hold_cancels(false);
+        let daemon = case.spawn(&venue, &[]).await;
+        connect(&daemon, &path).await;
+        daemon
+    } else {
+        fault
+            .execute_batch("DROP TRIGGER p02_terminal_fault;")
+            .unwrap();
+        drop(fault);
+        venue.hold_cancels(false);
+        daemon
+    };
+    let terminal = until(
+        "terminal state actually commits for the original parent",
+        || async {
+            let committed = committed_parent(&path, &parent.parent_id);
+            (committed.0 == "canceled").then_some(committed)
+        },
+    )
+    .await;
+    let published = only_parent(&recovered).await;
+    assert_eq!(published.parent_id, parent.parent_id);
+    assert_eq!(
+        (published.status, published.owner_epoch, published.run_epoch),
+        terminal
+    );
+    assert_eq!(terminal.2, parent.run_epoch);
+    if !restart {
+        assert_eq!(terminal.1, parent.owner_epoch);
+    }
+    eprintln!(
+        "terminal committed after {}; same parent {}, owner/run epochs={}/{}",
+        if restart { "restart" } else { "in-place retry" },
+        parent.parent_id,
+        terminal.1,
+        terminal.2
+    );
+    assert_sends(&venue, 1, 1);
+    exchange(&recovered, "limit buy 0.01200 at 49000 for BTC").await;
+    venue
+        .wait_count("explicit opening after release is accepted", |counts| {
+            counts.accepted_cloids == 2
+        })
+        .await;
+    let too_much = recovered
+        .command("limit buy 0.00100 at 49000 for BTC")
+        .await;
+    assert_eq!(
+        too_much
+            .expect_err("release must leave existing reservations intact")
+            .code,
+        "risk_market_limit"
+    );
+    assert_sends(&venue, 2, 2);
+    recovered.crash();
+    assert_eq!(
+        listed.status, "canceling",
+        "the first daemon must not publish a parent terminal state before its SQLite commit"
+    );
+}
+
+#[tokio::test]
+async fn s4_waiting_snapshot_rejects_open_and_allows_safety_action_and_late_fill() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let before = case.spawn(&venue, &[]).await;
+    connect(&before, &path).await;
+    exchange(&before, BUY).await;
+    venue
+        .wait_count("resting GTC", |counts| counts.accepted_cloids == 1)
+        .await;
+    let oid = venue.orders()[0].oid;
+    before.crash();
+
+    let after = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    venue.hold_position_snapshot(true);
+    let pending = after.begin("connect").await;
+    venue
+        .wait_count("held post-TWAP position snapshot", |counts| {
+            counts.recovery_position_holds > 0
+        })
+        .await;
+    Daemon::finish("connect", pending)
+        .await
+        .expect("degraded connect");
+    let status = after.status().await;
+    assert_eq!(status.state, RecoveryState::WaitingForReconciliation);
+    let denial = after
+        .command(BUY)
+        .await
+        .expect_err("opening while waiting must be denied");
+    assert_eq!(denial.code, "risk_market_limit");
+    assert!(denial.message.contains("TWAP") && denial.message.contains("reconcil"));
+    eprintln!("degraded opening denied={}", denial.code);
+    venue.order_update(oid);
+    until(
+        "owned order delivered through WS during held snapshot",
+        || async {
+            match exchange(&after, "query orders for BTC").await {
+                ExchangeResult::Orders(orders) => (!orders.is_empty()).then_some(()),
+                other => panic!("open orders reply: {other:?}"),
+            }
+        },
+    )
+    .await;
+    venue.hold_cancels(true);
+    let cancel = after.begin("cancel all for BTC").await;
+    venue
+        .wait_count(
+            "cancel reaches venue while snapshot remains held",
+            |counts| counts.cancel_attempts > 0,
+        )
+        .await;
+    let fill = venue.book_fill(oid, 401, quantity("0.00200"));
+    venue.fills(vec![fill.clone(), fill]);
+    assert_fills(&after, &venue, &[401], "0.00200").await;
+    assert_eq!(
+        after.status().await.state,
+        RecoveryState::WaitingForReconciliation
+    );
+    venue.terminal(oid);
+    let result = Daemon::finish("cancel all", cancel).await.unwrap();
+    let Some(ExchangeResult::CancelBatch(batch)) = result else {
+        panic!("cancel batch reply: {result:?}")
+    };
+    assert_eq!(batch.canceled, 1);
+    venue.hold_position_snapshot(false);
+    venue.hold_cancels(false);
+    ready(&after).await;
+    assert_fills(&after, &venue, &[401], "0.00200").await;
+    assert_positions(&after, &venue, "0", "0.00200").await;
+    let trace_start = venue.trace().len();
+    venue.block_position_details(true);
+    let refused = after.command("query positions for BTC").await;
+    venue.block_position_details(false);
+    let error = refused.expect_err("live position query must propagate a snapshot failure");
+    assert_eq!(error.code, "venue_snapshot_invalid");
+    assert!(error.message.contains(POSITION_SNAPSHOT_FAULT));
+    assert!(
+        venue.trace()[trace_start..]
+            .iter()
+            .any(|row| row["event"] == "position_snapshot_fault")
+    );
+    let error = after
+        .command("limit buy 0.10000 at 49000 for BTC")
+        .await
+        .expect_err("probe must exceed the exposure limit even with no open position");
+    assert_cache_exposure(&error, "0.002", quantity("49000"), Decimal::ZERO);
+    assert_sends(&venue, 1, 1);
+    after.crash();
+}
+
+#[tokio::test]
+async fn s5_interrupted_nuke_stays_latched_with_ambiguous_native_twap() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let before = case.spawn(&venue, &[]).await;
+    connect(&before, &path).await;
+    exchange(&before, BUY).await;
+    venue
+        .wait_count("owned order for nuke", |counts| counts.accepted_cloids == 1)
+        .await;
+    let _twap = before.begin("twap buy 0.01000 over 15 for BTC").await;
+    venue
+        .wait_count(
+            "native TWAP request accepted without a unique reply",
+            |counts| counts.twap_attempts == 1,
+        )
+        .await;
+    venue.add_ambiguous_twaps();
+    venue.hold_cancels(true);
+    let _nuke = before.begin("nuke --all").await;
+    let task_id = until("nuke Canceling committed to WAL", || async {
+        read_db(&path)
+            .query_row(
+                "SELECT task_id FROM nuke_tasks WHERE state = 'canceling'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+    })
+    .await;
+    venue
+        .wait_count("nuke cancellation in flight", |counts| {
+            counts.cancel_attempts > 0
+        })
+        .await;
+    before.crash();
+
+    venue.hold_cancels(false);
+    let after = case.spawn(&venue, &[]).await;
+    after
+        .command("connect")
+        .await
+        .expect("reconnect latched account");
+    let resumed = until("nuke restart elects operator review", || async {
+        after.status().await.nuke_task.filter(|task| {
+            matches!(
+                task.state,
+                NukeTaskState::HaltedForManualReview | NukeTaskState::CompletedLatched
+            )
+        })
+    })
+    .await;
+    assert_eq!(resumed.task_id, task_id);
+    assert_eq!(
+        resumed.state,
+        NukeTaskState::HaltedForManualReview,
+        "ambiguous native TWAP must prohibit success: {resumed:?}"
+    );
+    assert!(resumed.latched);
+    assert!(
+        resumed
+            .failure_reasons
+            .iter()
+            .any(|reason| reason.contains("unconfirmed OutcomeUnknown native order")),
+        "unexpected manual-review reasons: {:?}",
+        resumed.failure_reasons
+    );
+    assert!(
+        pending_orders(&after)
+            .await
+            .orders
+            .iter()
+            .any(|row| row.cloid.is_none() && row.intent.starts_with("twap "))
+    );
+    let denied = after
+        .command(BUY)
+        .await
+        .expect_err("latched nuke prohibits opening");
+    assert_eq!(denied.code, "risk_paused");
+    assert!(denied.message.contains("Opening orders are paused"));
+    eprintln!(
+        "nuke halt for unconfirmed native TWAP, opening denied={}",
+        denied.code
+    );
+    assert_eq!(venue.counts().twap_attempts, 1);
+    assert_eq!(venue.counts().twap_cancels, 0);
+    assert_eq!(after.status().await.native_unconfirmed_count, 1);
+    after.crash();
+    assert_sends(&venue, 1, 1);
+}
+
+async fn pending_orders(daemon: &Daemon) -> PendingOrders {
+    let ExchangeResult::PendingOrders(pending) = exchange(daemon, "query pending").await else {
+        panic!("pending orders reply")
+    };
+    pending
+}
+
+async fn cached_order(daemon: &Daemon, id: &str) -> Option<OrderStatusReport> {
+    let ExchangeResult::OrderStatus(report) =
+        exchange(daemon, &format!("query order {id} for BTC")).await
+    else {
+        panic!("order lookup reply")
+    };
+    report
+}
+
+fn ioc_intent(path: &Path, cloid: &str) -> Option<(String, String)> {
+    read_db(path).query_row(
+        "SELECT client_order_id, order_json FROM order_intents WHERE account_id = 'HYPERLIQUID-001' AND cloid = ?1 COLLATE NOCASE",
+        [cloid],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().expect("read same-account IOC from WAL")
+}
+
+type IocPending = (u32, bool, bool);
+
+const IOC_CLEARED: IocPending = (0, false, false);
+
+async fn ioc_pending(daemon: &Daemon, path: &Path, cloid: &str, global: u32) -> IocPending {
+    let wal_has_order = ioc_intent(path, cloid).is_some();
+    let ipc_has_order = pending_orders(daemon)
+        .await
+        .orders
+        .iter()
+        .any(|row| row.cloid.as_deref() == Some(cloid));
+    (global, ipc_has_order, wal_has_order)
+}
+
+async fn observe_ioc_cleanup(daemon: &Daemon, path: &Path, cloid: &str, stage: &str) -> IocPending {
+    let mut latest = None;
+    let committed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let global = daemon.status().await.pending_count;
+            let result = ioc_pending(daemon, path, cloid, global).await;
+            latest = Some(result);
+            if result == IOC_CLEARED {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let (global, ipc_has_order, wal_has_order) =
+        latest.expect("obtained both IPC and WAL measurements within 3s");
+    eprintln!(
+        "IOC {stage} cleanup: committed absence={committed}, pending_count={global}, same cloid in query pending={ipc_has_order}, same cloid in WAL={wal_has_order}"
+    );
+    (global, ipc_has_order, wal_has_order)
+}
+
+async fn run_partial_ioc(terminal_push: bool) {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    venue.seed_position(quantity("0.03000"));
+    let before = case.spawn(&venue, &[]).await;
+    connect(&before, &path).await;
+    venue.partial_next_ioc(quantity("0.00743"));
+    venue.hold_ioc_ack(true);
+    venue.hold_ioc_snapshots(true);
+    let sell = "sell 0.01000 reduce for BTC";
+    let submitting = before.begin(sell).await;
+    let held = until(
+        "partial IOC response waiting at the real WS transport",
+        || async {
+            venue
+                .trace()
+                .into_iter()
+                .find(|row| row["event"] == "ioc_ack_waiting")
+        },
+    )
+    .await;
+    let order = venue.orders().remove(0);
+    assert!(order.reduce_only);
+    assert_eq!(order.tif, "Ioc");
+    assert_eq!(order.remaining, quantity("0.00257"));
+    assert_eq!(order.status, "canceled");
+    assert_eq!(held["ack"]["oid"], order.oid);
+    assert_eq!(held["ack"]["cloid"], order.cloid);
+    assert_eq!(
+        held["ack"]["totalSz"].as_str().map(quantity),
+        Some(quantity("0.00743"))
+    );
+    let original =
+        ioc_intent(&path, &order.cloid).expect("same cloid committed before the ACK reaches velod");
+    let serialized: OrderAny = serde_json::from_str(&original.1).expect("persisted original order");
+    assert_eq!(serialized.status(), OrderStatus::Initialized);
+    let cid = serialized.client_order_id();
+    assert_eq!(original.0, cid.as_str());
+    assert_eq!(deterministic_cloid_hex(cid), order.cloid);
+    eprintln!(
+        "IOC oid={} cloid suffix={} CID matches separate WAL read before partial WS ACK",
+        order.oid,
+        &order.cloid[order.cloid.len() - 8..]
+    );
+    venue.hold_ioc_ack(false);
+    until("partial IOC ACK was sent on WS", || async {
+        venue
+            .trace()
+            .into_iter()
+            .find(|row| row["event"] == "ioc_ack_sent" && row["ack"]["cloid"] == order.cloid)
+    })
+    .await;
+    // Replay only the pre-fill acceptance in both paths, so the IPC acknowledgement
+    // need not wait on the HTTP reports we deliberately hold across this crash cut.
+    venue.replay_acceptance(order.oid);
+    let receipt = Daemon::finish(sell, submitting).await;
+    if terminal_push {
+        venue.fills(vec![venue.book_fill(
+            order.oid,
+            order.oid + 100_000,
+            quantity("0.00743"),
+        )]);
+        venue.order_update(order.oid);
+        until("terminal IOC WS was sent for the same order", || async {
+            venue.trace().into_iter().find(|row| {
+                row["event"] == "ioc_terminal_ws_sent"
+                    && row["order"]["cloid"] == order.cloid
+                    && row["order"]["oid"] == order.oid
+            })
+        })
+        .await;
+    }
+    let Some(ExchangeResult::Order(ack)) =
+        receipt.expect("same order's nonterminal WS acceptance unlocks IPC receipt")
+    else {
+        panic!("IOC IPC receipt")
+    };
+    assert_eq!(ack.client_order_id, Some(cid));
+    assert_eq!(ack.venue_order_id.as_str(), order.oid.to_string());
+    assert_eq!(ack.order_status, OrderStatus::Accepted);
+    assert!(ack.filled_qty.as_decimal().is_zero());
+    let first_cache = cached_order(&before, cid.as_str())
+        .await
+        .expect("same original client order in first process");
+    assert_eq!(first_cache.client_order_id, Some(cid));
+    if !terminal_push {
+        assert_eq!(first_cache.order_status, OrderStatus::Accepted);
+        assert!(first_cache.filled_qty.as_decimal().is_zero());
+    }
+    eprintln!(
+        "IOC partial ACK sent, terminal WS={terminal_push}, IPC receipt status={:?} fill={}, cache={:?} fill={}, original WAL row={}",
+        ack.order_status,
+        ack.filled_qty,
+        first_cache.order_status,
+        first_cache.filled_qty,
+        ioc_intent(&path, &order.cloid) == Some(original.clone())
+    );
+    let live_cleanup = if terminal_push {
+        let cache = until(
+            "first process cached the same CID's terminal WS",
+            || async {
+                let report = cached_order(&before, cid.as_str()).await?;
+                (report.client_order_id == Some(cid)
+                    && report.venue_order_id.as_str() == order.oid.to_string()
+                    && report.order_status == OrderStatus::Canceled)
+                    .then_some(report)
+            },
+        )
+        .await;
+        let measured = observe_ioc_cleanup(&before, &path, &order.cloid, "live WS").await;
+        eprintln!(
+            "IOC control with HTTP reports still held: status={:?}, fill={}",
+            cache.order_status, cache.filled_qty
+        );
+        Some((measured, cache.order_status, cache.filled_qty.as_decimal()))
+    } else {
+        None
+    };
+    let before_kill = ioc_intent(&path, &order.cloid);
+    let wire_before_kill = venue.trace();
+    assert!(
+        !wire_before_kill
+            .iter()
+            .any(|row| row["event"] == "ioc_snapshot"),
+        "no IOC terminal snapshot is served to the first process"
+    );
+    assert_eq!(
+        wire_before_kill
+            .iter()
+            .filter(|row| row["event"] == "ioc_terminal_ws_sent")
+            .count(),
+        usize::from(terminal_push)
+    );
+    eprintln!(
+        "IOC HTTP terminal snapshots served before crash=0, held query count={}",
+        venue.counts().ioc_snapshot_holds
+    );
+    if !terminal_push {
+        assert_eq!(before_kill, Some(original));
+    }
+    before.crash();
+    assert_eq!(
+        ioc_intent(&path, &order.cloid),
+        before_kill,
+        "same original row after process reap"
+    );
+    venue.hold_ioc_snapshots(false);
+    eprintln!(
+        "IOC terminal WS before crash={terminal_push}, original row after reap={}",
+        before_kill.is_some()
+    );
+
+    let first = recover_ioc(&case, &venue, &order, cid, "first restart").await;
+    let second = recover_ioc(&case, &venue, &order, cid, "second restart").await;
+    assert_sends(&venue, 1, 1);
+    let mut expected_intent = before_kill;
+    let pending = [&first, &second].map(|recovery| recovery.pending);
+    for recovery in [&first, &second] {
+        assert_eq!(recovery.intent_after_reap.is_some(), recovery.pending.2);
+        if expected_intent.is_some() {
+            assert!(
+                recovery.same_cid,
+                "terminal cache must keep the loaded WAL CID; cleanup observations: {pending:?}"
+            );
+        }
+        if recovery.intent_after_reap.is_some() {
+            assert_eq!(
+                recovery.intent_after_reap, expected_intent,
+                "remaining row retains original account/CID/cloid and serialized intent"
+            );
+        }
+        expected_intent = recovery.intent_after_reap.clone();
+    }
+    assert_eq!(
+        first.fills, second.fills,
+        "both startups observed exactly the same normalized execution ID"
+    );
+    if let Some(live) = live_cleanup {
+        assert_eq!(
+            (live, pending),
+            (
+                (IOC_CLEARED, OrderStatus::Canceled, quantity("0.00743")),
+                [IOC_CLEARED; 2]
+            ),
+            "explicit terminal WS should clear the exact row before and across restarts"
+        );
+    }
+    // Compare the unmodified first Ready samples as well as the eventual cleanup.
+    // Deferred until both daemon lifetimes have been checked and reaped.
+    assert_eq!(
+        ([first.first_ready, second.first_ready], pending),
+        ([IOC_CLEARED; 2], [IOC_CLEARED; 2]),
+        "terminal IOC must be clear on each first Ready observation (global pending, same cloid in IPC, same cloid in WAL) and after each bounded cleanup observation"
+    );
+}
+
+struct IocRecovery {
+    first_ready: IocPending,
+    pending: IocPending,
+    intent_after_reap: Option<(String, String)>,
+    same_cid: bool,
+    fills: BTreeSet<TradeId>,
+}
+
+async fn recover_ioc(
+    case: &Case,
+    venue: &Venue,
+    order: &venue::Order,
+    cid: ClientOrderId,
+    stage: &str,
+) -> IocRecovery {
+    let path = case.db_path();
+    let trace_start = venue.trace().len();
+    let after = case.spawn(venue, &[]).await;
+    let published = connect(&after, &path).await;
+    let first_ready = ioc_pending(&after, &path, &order.cloid, published.pending_count).await;
+    eprintln!(
+        "IOC {stage} first observed {:?}: (global pending, query pending, WAL)={first_ready:?}",
+        published.state
+    );
+    let ExchangeResult::Orders(open) = exchange(&after, "query orders for BTC").await else {
+        panic!("open orders reply")
+    };
+    assert!(open.is_empty(), "terminal IOC cannot appear open: {open:?}");
+    let ExchangeResult::OrderHistory(history) = exchange(&after, "query history for BTC").await
+    else {
+        panic!("order history reply")
+    };
+    let closed = history
+        .iter()
+        .find(|report| report.venue_order_id.to_string() == order.oid.to_string())
+        .expect("terminal IOC report");
+    assert_eq!(closed.order_status, OrderStatus::Canceled);
+    assert_eq!(closed.filled_qty.as_decimal(), quantity("0.00743"));
+    let same_cid = closed.client_order_id == Some(cid);
+    let trace = venue.trace();
+    let sourced = trace[trace_start..].iter().any(|row| {
+        row["event"] == "ioc_snapshot"
+            && row["orders"].as_array().is_some_and(|orders| {
+                orders.iter().any(|snapshot| {
+                    snapshot["oid"] == order.oid
+                        && snapshot["cloid"] == order.cloid
+                        && snapshot["status"] == "canceled"
+                        && snapshot["remaining"].as_str().map(quantity) == Some(quantity("0.00257"))
+                })
+            })
+    });
+    assert!(
+        sourced,
+        "restart must request terminal snapshot for the same cloid and oid"
+    );
+    assert!(
+        trace[trace_start..]
+            .iter()
+            .any(|row| row["event"] == "fill_snapshot"
+                && row["fill_ids"] == json!([order.oid + 100_000])),
+        "restart must request the same filled execution"
+    );
+    eprintln!(
+        "IOC {stage} served matching terminal and fill snapshots; cache OID={} status={:?} filled={}, original CID={same_cid}",
+        closed.venue_order_id, closed.order_status, closed.filled_qty
+    );
+    let fills = assert_fills(&after, venue, &[order.oid + 100_000], "0.00743").await;
+    assert_positions(&after, venue, "0.03000", "0.02257").await;
+    eprintln!(
+        "IOC {stage} realized executions={}, net BTC=0.02257",
+        fills.len()
+    );
+    let pending = observe_ioc_cleanup(&after, &path, &order.cloid, stage).await;
+    after.crash();
+    let intent_after_reap = ioc_intent(&path, &order.cloid);
+    eprintln!(
+        "IOC {stage} WAL row after reap={}",
+        intent_after_reap.is_some()
+    );
+    IocRecovery {
+        first_ready,
+        pending,
+        intent_after_reap,
+        same_cid,
+        fills,
+    }
+}
+
+#[tokio::test]
+async fn s6_reduce_only_ioc_keeps_actual_fill_and_cancels_remainder_after_restart() {
+    run_partial_ioc(false).await;
+}
+
+#[tokio::test]
+async fn s6_reduce_only_ioc_with_live_terminal_ws_clears_before_and_after_restart() {
+    run_partial_ioc(true).await;
+}
+
+fn init_db(path: &Path) -> VeloIntentDatabase {
+    VeloIntentDatabase::open(path, AccountId::from("HYPERLIQUID-001"))
+        .expect("seed with current real schema")
+}
+
+#[tokio::test]
+async fn s6_pr27_historical_reduce_only_ioc_sample_preserves_all_independent_fills() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let sample = venue.seed_pr27_ioc_sample();
+    let ids: Vec<_> = venue.fill_ids().into_iter().collect();
+    assert_eq!(ids.len(), 36);
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    let ExchangeResult::Orders(open) = exchange(&daemon, "query orders for BTC").await else {
+        panic!("open orders reply")
+    };
+    assert!(open.is_empty());
+    let ExchangeResult::OrderHistory(history) = exchange(&daemon, "query history for BTC").await
+    else {
+        panic!("history reply")
+    };
+    for (oid, expected) in sample {
+        let closed = history
+            .iter()
+            .find(|order| order.venue_order_id.to_string() == oid.to_string())
+            .expect("terminal order from #27");
+        assert_eq!(closed.order_status, OrderStatus::Canceled);
+        assert_eq!(closed.quantity.as_decimal(), Decimal::ONE);
+        assert_eq!(closed.filled_qty.as_decimal(), expected);
+        let cloid = format!("0x{oid:032x}");
+        assert!(venue.trace().iter().any(|row| {
+            row["event"] == "ioc_snapshot"
+                && row["orders"].as_array().is_some_and(|orders| {
+                    orders.iter().any(|order| {
+                        order["oid"] == oid
+                            && order["cloid"] == cloid
+                            && order["status"] == "filled"
+                    })
+                })
+        }));
+        eprintln!(
+            "historical IOC oid={oid}, fixture cloid linked on history response, cached fill={expected}, terminal=Canceled"
+        );
+    }
+    assert_fills(&daemon, &venue, &ids, "0.14861").await;
+    assert_sends(&venue, 0, 0);
+    daemon.crash();
+}
+
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    path.with_file_name(format!(
+        "{}-{suffix}",
+        path.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+#[derive(PartialEq, Eq)]
+struct DatabaseFiles {
+    main: Vec<u8>,
+    wal: Option<Vec<u8>>,
+}
+
+impl DatabaseFiles {
+    fn read(path: &Path) -> Self {
+        let main = fs::read(path).unwrap();
+        let wal = match fs::read(sqlite_sidecar(path, "wal")) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("read fixture WAL: {error}"),
+        };
+        Self { main, wal }
+    }
+
+    fn copy_to(&self, path: &Path) {
+        fs::write(path, &self.main).unwrap();
+        if let Some(wal) = &self.wal {
+            fs::write(sqlite_sidecar(path, "wal"), wal).unwrap();
+        }
+    }
+
+    fn log(&self, path: &Path, label: &str, stage: &str) {
+        let shm = match fs::metadata(sqlite_sidecar(path, "shm")) {
+            Ok(metadata) => Some(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("stat fixture SHM: {error}"),
+        };
+        eprintln!(
+            "SQLite files {label}/{stage}: main length={}, WAL length={:?}, SHM length={shm:?}",
+            self.main.len(),
+            self.wal.as_ref().map(Vec::len)
+        );
+        // Optional evidence export copies the exact bytes just compared by the test.
+        // The diagnostics runner hashes these copies without reopening SQLite.
+        if let Some(root) = std::env::var_os("VELO_P0_2_SNAPSHOT_DIR") {
+            static NEXT_SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
+            let sequence = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{}-{sequence:03}-{label}-{stage}", std::process::id());
+            let directory = PathBuf::from(root).join(&name);
+            fs::create_dir(&directory).expect("create isolated SQLite evidence directory");
+            self.copy_to(&directory.join("snapshot.db"));
+            eprintln!("SQLite SHA-256 evidence sample: {name}");
+        }
+    }
+}
+
+fn has_marker(message: &str, marker: &str) -> bool {
+    message
+        .split(|c: char| c.is_ascii_whitespace() || ",;[](){}|".contains(c))
+        .any(|token| token == marker)
+}
+
+fn rejects_with(error: Option<&CommandError>, code: &str, markers: &[&str]) -> bool {
+    error.is_some_and(|error| {
+        error.code == code
+            && markers
+                .iter()
+                .all(|marker| has_marker(&error.message, marker))
+    })
+}
+
+async fn refuses_and_preserves(
+    case: &Case,
+    venue: &Venue,
+    expected: &str,
+    markers: &[&str],
+) -> bool {
+    let path = case.db_path();
+    let initial = DatabaseFiles::read(&path);
+    initial.log(&path, "velod case", "before startup");
+    let daemon = case.spawn(venue, &[]).await;
+    let reply = daemon.command("connect").await;
+    let enabled = daemon.info().await.execute_enabled;
+    let refused = DatabaseFiles::read(&path);
+    refused.log(&path, "velod case", "connect returned");
+    daemon.crash();
+    let reaped = DatabaseFiles::read(&path);
+    reaped.log(&path, "velod case", "after reap");
+    eprintln!(
+        "connect reply={reply:?}, expected code={expected}, markers={markers:?}, execution enabled={enabled}, bytes unchanged={}/{}",
+        initial == refused,
+        initial == reaped
+    );
+    assert_sends(venue, 0, 0);
+    rejects_with(reply.as_ref().err(), expected, markers)
+        && !enabled
+        && initial == refused
+        && initial == reaped
+}
+
+fn fixture_wal_writer(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=wal; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn incompatible_database_is_refused_and_preserved() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    drop(init_db(&path));
+    let fixture_writer = fixture_wal_writer(&path);
+    fixture_writer
+        .execute(
+            "INSERT INTO schema_migrations VALUES (?1, 'future schema', 1)",
+            [CURRENT_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+    assert!(
+        refuses_and_preserves(&case, &venue, "db_schema_version_too_new", &[]).await,
+        "future schema refusal must preserve main file and WAL"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_database_creation_is_refused_and_preserved() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    // Model the files left by an interrupted create. No connection is interrupted here.
+    let fixture_writer = fixture_wal_writer(&case.db_path());
+    fixture_writer.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);").unwrap();
+    assert!(
+        refuses_and_preserves(&case, &venue, "db_migration_checksum_mismatch", &[]).await,
+        "partial-create residue refusal must preserve main file and WAL"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_database_and_missing_same_version_shape_are_refused_and_preserved() {
+    for fault in ["truncated database", "missing table", "missing column"] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let path = case.db_path();
+        drop(init_db(&path));
+        let error =
+            match fault {
+                "truncated database" => {
+                    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_len(64).unwrap();
+                    "db_integrity_check_failed"
+                }
+                "missing table" => {
+                    Connection::open(&path)
+                        .unwrap()
+                        .execute_batch("DROP TABLE nuke_tasks;")
+                        .unwrap();
+                    "testnet_execution_init_failed"
+                }
+                _ => {
+                    Connection::open(&path).unwrap().execute_batch(
+                    "ALTER TABLE account_risk_settings RENAME COLUMN paused TO wrong_paused;",
+                ).unwrap();
+                    "testnet_execution_init_failed"
+                }
+            };
+        eprintln!("invalid checkpointed database fault={fault}");
+        assert!(refuses_and_preserves(&case, &venue, error, &[]).await);
+    }
+}
+
+async fn assert_orphan_seen(daemon: &Daemon, venue: &Venue) {
+    let oid = venue
+        .orders()
+        .iter()
+        .find(|order| order.cloid == EXTERNAL_CLOID)
+        .unwrap()
+        .oid;
+    let ExchangeResult::Orders(orders) = exchange(daemon, "query orders for BTC").await else {
+        panic!("open orders reply")
+    };
+    assert!(
+        orders
+            .iter()
+            .any(|order| order.venue_order_id.as_str() == oid.to_string())
+    );
+    eprintln!("daemon saw external fixture oid={oid}");
+}
+
+async fn connect_holding_position_snapshot(daemon: &Daemon, venue: &Venue) {
+    venue.hold_position_snapshot(true);
+    let pending = daemon.begin("connect").await;
+    venue
+        .wait_count("startup reached held post-TWAP snapshot", |counts| {
+            counts.recovery_position_holds > 0
+        })
+        .await;
+    Daemon::finish("connect", pending)
+        .await
+        .expect("connected while reconciliation is blocked on fixture");
+    assert_eq!(
+        daemon.status().await.state,
+        RecoveryState::WaitingForReconciliation
+    );
+}
+
+#[tokio::test]
+async fn orphan_seen_while_reconciling_and_opening_denied_without_dispatch() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    venue.seed_external_order(EXTERNAL_CLOID);
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    connect_holding_position_snapshot(&daemon, &venue).await;
+    assert_orphan_seen(&daemon, &venue).await;
+    let refusal = daemon
+        .command(BUY)
+        .await
+        .expect_err("opening while unresolved must be denied");
+    assert_eq!(refusal.code, "risk_market_limit");
+    assert!(refusal.message.contains("TWAP") && refusal.message.contains("reconcil"));
+    assert!(!intents(&case.db_path()).contains(EXTERNAL_CLOID));
+    venue.hold_position_snapshot(false);
+    daemon.crash();
+    assert_sends(&venue, 0, 0);
+}
+
+#[tokio::test]
+async fn restored_old_backup_books_late_fill_without_resubmission() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let backup = case.root().join("old.sqlite3");
+    init_db(&path)
+        .backup_to(&backup)
+        .expect("create real pre-trade backup");
+    let before = case.spawn(&venue, &[]).await;
+    connect(&before, &path).await;
+    exchange(&before, BUY).await;
+    venue
+        .wait_count("post-backup venue receipt", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let order = venue.orders().remove(0);
+    let owner_epoch = before.status().await.db.unwrap().owner_epoch;
+    before.crash();
+
+    VeloIntentDatabase::restore_from_backup(&backup, &path).expect("restore actual old snapshot");
+    assert!(intents(&path).is_empty());
+    let after = case.spawn(&venue, &[]).await;
+    connect_holding_position_snapshot(&after, &venue).await;
+    let refusal = after
+        .command(BUY)
+        .await
+        .expect_err("restored database must inhibit opening before reconciliation");
+    assert_eq!(refusal.code, "reconciliation_required");
+    assert_sends(&venue, 1, 1);
+    venue.hold_position_snapshot(false);
+    ready(&after).await;
+    assert!(after.status().await.db.unwrap().owner_epoch > owner_epoch);
+    let fill = venue.book_fill(order.oid, 501, quantity("0.00200"));
+    venue.fills(vec![fill.clone(), fill]);
+    assert_fills(&after, &venue, &[501], "0.00200").await;
+    assert_positions(&after, &venue, "0", "0.00200").await;
+    assert!(
+        intents(&path).is_empty(),
+        "stale backup must not claim the orphan intent"
+    );
+    assert_sends(&venue, 1, 1);
+    after.crash();
+}
+
+async fn run_candle_gap() -> (StrategyStatus, u64, usize) {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    case.strategy("candle_gap", include_str!("fixtures/p0_2_candle_gap.ts"));
+    let run = runs(&daemon, "strat start candle_gap candle 1m for BTC")
+        .await
+        .remove(0);
+    let status_command = format!("strat status {}", run.run_id);
+    venue
+        .wait_count("candle subscription", |counts| {
+            counts.candle_subscriptions > 0
+        })
+        .await;
+    let mut narrow = false;
+    until(
+        "quote EMA warms independently of the candle queue",
+        async || {
+            narrow = !narrow;
+            if narrow {
+                venue.quote("49999", "50001");
+            } else {
+                venue.quote("49998", "50002");
+            }
+            let status = strategy_status(&daemon, &run.run_id).await;
+            status
+                .recent_logs
+                .iter()
+                .any(|log| log == "unrelated-quote-before:50000")
+                .then_some(())
+        },
+    )
+    .await;
+    let minute = 60_000;
+    let start = (now_ms() / minute + 10) * minute;
+    let frame = |index: u64| {
+        let open = start + index * minute;
+        json!({"t": open, "T": open + minute - 1, "s": "BTC", "i": "1m", "o": "50000.0",
+            "h": "50001.0", "l": "49999.0", "c": "50000.0", "v": "1.0", "n": 1})
+    };
+    venue.push("candle", (0..=3).map(frame).collect());
+    venue
+        .wait_count("strategy submits after indicator warmup", |counts| {
+            counts.accepted_cloids == 1
+        })
+        .await;
+    let oid = venue.orders()[0].oid;
+    let baseline_fill = venue.book_fill(oid, 600, quantity("0.00100"));
+    venue.fills(vec![baseline_fill]);
+    assert_fills(&daemon, &venue, &[600], "0.00100").await;
+    until(
+        "strategy sees execution before market queue congestion",
+        || async {
+            let status = runs(&daemon, &status_command).await.remove(0);
+            status
+                .recent_logs
+                .iter()
+                .any(|entry| entry.starts_with(&format!("execution-fill:0.001:oid={oid}:bars=")))
+                .then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        runs(&daemon, &format!("strat pause {}", run.run_id)).await[0].state,
+        StrategyState::Paused
+    );
+    venue.push("candle", (4..=4_123).map(frame).collect());
+    let dropped = until("strategy observes its exact market queue drop", || async {
+        let status = runs(&daemon, &status_command).await.remove(0);
+        (status.bars_dropped >= 24).then_some(status)
+    })
+    .await;
+    let resumed = runs(&daemon, &format!("strat resume {}", run.run_id))
+        .await
+        .remove(0);
+    assert_eq!(resumed.state, StrategyState::Running);
+    assert!(
+        resumed.bars_processed < 4099,
+        "the market backlog must still be pending at resume"
+    );
+    let fill = venue.book_fill(oid, 601, quantity("0.00300"));
+    venue.fills(vec![fill.clone(), fill]);
+    assert_fills(&daemon, &venue, &[600, 601], "0.00400").await;
+    until("backlogged closed bars drained", || async {
+        let status = runs(&daemon, &status_command).await.remove(0);
+        (status.bars_processed >= 4099).then_some(())
+    })
+    .await;
+    venue.push("candle", (4_124..=4_128).map(frame).collect());
+    until("post-drop closed bars delivered", || async {
+        let status = runs(&daemon, &status_command).await.remove(0);
+        (status.bars_processed >= 4104).then_some(status)
+    })
+    .await;
+    venue.quote("50009", "50011");
+    let status = until(
+        "new quote sample reaches independent indicator after the gap",
+        || async {
+            let status = strategy_status(&daemon, &run.run_id).await;
+            status
+                .recent_logs
+                .iter()
+                .any(|log| log.starts_with("unrelated-quote-after:"))
+                .then_some(status)
+        },
+    )
+    .await;
+    eprintln!(
+        "candle drops={}, indicator and execution markers={:?}",
+        status.bars_dropped, status.recent_logs
+    );
+    assert_eq!(dropped.bars_dropped, status.bars_dropped);
+    let booked = venue
+        .trace()
+        .iter()
+        .filter(|row| {
+            row["event"] == "fill" && row["data"]["oid"] == oid && row["data"]["tid"] == 601
+        })
+        .count();
+    daemon.crash();
+    assert_sends(&venue, 1, 1);
+    (status, oid, booked)
+}
+
+#[tokio::test]
+async fn pr30_exact_24_closed_bar_drops_keep_execution_callback_and_booking_once() {
+    let (status, oid, booked) = run_candle_gap().await;
+    assert_eq!(status.bars_dropped, 24);
+    assert_eq!(status.market_events_dropped, 24);
+    let prefix = format!("execution-fill:0.003:oid={oid}:bars=");
+    let executions: Vec<u64> = status
+        .recent_logs
+        .iter()
+        .filter_map(|log| log.strip_prefix(&prefix).map(|bars| bars.parse().unwrap()))
+        .collect();
+    assert_eq!(executions.len(), 1);
+    assert!(
+        (3..4099).contains(&executions[0]),
+        "execution callback was observed after the backlog drained: {executions:?}"
+    );
+    assert_eq!(
+        booked, 1,
+        "durable venue journal must book the execution once"
+    );
+}
