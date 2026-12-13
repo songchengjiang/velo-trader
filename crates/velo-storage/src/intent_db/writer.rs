@@ -72,7 +72,7 @@ pub(super) enum DbCommand {
     SetRiskPaused {
         seq: u64,
         paused: bool,
-        reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
+        reply: SyncSender<anyhow::Result<(AccountRiskSettings, u64)>>,
     },
     RecordNativeAttempt {
         seq: u64,
@@ -197,6 +197,7 @@ pub(super) fn run_writer_loop(
     let mut pending: Vec<DbCommand> = Vec::with_capacity(MAX_WRITE_BATCH_OPS);
     let mut carry_over: Option<DbCommand> = None;
     let mut pending_async_error: Option<String> = None;
+    let mut risk_pause_commit_seq: u64 = 0;
     let mut shutdown = false;
 
     while !shutdown {
@@ -269,6 +270,7 @@ pub(super) fn run_writer_loop(
                         &committed_write_count,
                         checkpoint_notifier.as_deref(),
                         &mut pending_async_error,
+                        &mut risk_pause_commit_seq,
                         &health,
                     ),
                 }
@@ -459,6 +461,7 @@ fn execute_single_cmd(
     committed_write_count: &AtomicU64,
     checkpoint_notifier: Option<&CheckpointNotifier>,
     pending_async_error: &mut Option<String>,
+    risk_pause_commit_seq: &mut u64,
     health: &DbHealthState,
 ) {
     match cmd {
@@ -595,7 +598,7 @@ fn execute_single_cmd(
             let _ = reply.send(res);
         }
         DbCommand::SetRiskPaused { seq, paused, reply } => {
-            let res: anyhow::Result<AccountRiskSettings> = (|| {
+            let res: anyhow::Result<(AccountRiskSettings, u64)> = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
@@ -606,7 +609,8 @@ fn execute_single_cmd(
                 )?;
                 let updated = query_load_risk_settings(&tx, account_id)?;
                 tx.commit()?;
-                Ok(updated)
+                *risk_pause_commit_seq = risk_pause_commit_seq.saturating_add(1);
+                Ok((updated, *risk_pause_commit_seq))
             })();
             match &res {
                 Ok(_) => {

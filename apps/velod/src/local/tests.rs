@@ -8315,6 +8315,7 @@ mod hot_swap_tests {
         exchange_url: String,
         ws_url: String,
         open_orders: Arc<std::sync::Mutex<Vec<MockRestingVenueOrder>>>,
+        order_submit_count: Arc<AtomicUsize>,
         cancel_request_count: Arc<AtomicUsize>,
         twap_submit_count: Arc<AtomicUsize>,
         http_task: tokio::task::JoinHandle<()>,
@@ -8825,6 +8826,7 @@ mod hot_swap_tests {
                 exchange_url: format!("http://{http_addr}/exchange"),
                 ws_url: format!("ws://{ws_addr}/ws"),
                 open_orders,
+                order_submit_count,
                 cancel_request_count,
                 twap_submit_count,
                 http_task,
@@ -10382,6 +10384,436 @@ mod hot_swap_tests {
                 .unwrap();
             hot_swap.shutdown_active_host().await.unwrap();
             venue.abort();
+        }));
+    }
+
+    /// Real IPC + controlled SQLite write lock with a restored **reduce-only** smart parent whose
+    /// slice is immediately due during lock hold:
+    /// - Part A: `connect`, `query status`/`query recovery`, and `cancel all` stay responsive
+    ///   while locked; `0` child orders are dispatched while locked; releasing the lock commits
+    ///   the parent (`active_child_id`) to SQLite and dispatches the child order to the venue.
+    /// - Part B: When parent slice persistence fails in SQLite (`BEFORE UPDATE` trigger), the
+    ///   parent surfaces the explicit persistence error and dispatches `0` child orders to the
+    ///   venue (persist-before-send strictly preserved).
+    #[test]
+    fn degraded_connect_restored_reduce_only_smart_parent_offloads_slice_persist_and_preserves_persist_before_send()
+     {
+        use nautilus_model::{enums::OrderSide, identifiers::AccountId};
+        use rusqlite::{Connection, OpenFlags};
+        use smart_orders::{SmartOrderParams, SmartOrderParent, SmartOrderStatus};
+        use std::sync::atomic::Ordering;
+        use velo_command::protocol::RecoveryState;
+        use velod::intent_db::{VeloIntentDatabase, parent_to_persisted};
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            // === Part A: Restored reduce-only smart parent due slice during SQLite lock hold ===
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("ro_smart_parent_lock.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+            let ro_parent_id = "ALGO-RO-RECOVER-LOCK-1";
+
+            let cloid = {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-RO-SMART-1");
+                let owner_epoch = db.owner_epoch();
+                let ro_parent = SmartOrderParent::new_swarm(
+                    SmartOrderParams {
+                        parent_id: ro_parent_id.into(),
+                        account_id: account_id.to_string(),
+                        instrument_id: "BTC-USD-PERP.HYPERLIQUID".into(),
+                        side: OrderSide::Sell,
+                        reduce_only: true,
+                        total_qty: Decimal::from_str_exact("0.01").unwrap(),
+                        size_increment: Decimal::from_str_exact("0.00001").unwrap(),
+                        price_increment: Decimal::from_str_exact("0.1").unwrap(),
+                        price_bound: Some(Decimal::from(49_000)),
+                        deadline_ms: None,
+                        owner_epoch,
+                        run_epoch: 0,
+                        seed: 7,
+                        now_ms: 1_700_000_000_000,
+                    },
+                    2,
+                    10_000,
+                    false,
+                )
+                .unwrap();
+                assert!(ro_parent.reduce_only);
+                assert_eq!(ro_parent.status, SmartOrderStatus::Active);
+                db.upsert_smart_order_parent(&parent_to_persisted(&ro_parent).unwrap())
+                    .unwrap();
+                cloid
+            };
+
+            let venue = SlowCleanupMockVenue::start(cloid, Vec::new(), "0.05").await;
+            let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+
+            let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+            let ns = next_ns("ro-smart-parent-lock");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. IPC `connect` MUST NOT stall at `recover_from_db()` while SQLite write lock is
+            //    held, even though the restored reduce-only smart parent's slice 0 is due!
+            let Reply::CommandResult {
+                result: conn_res, ..
+            } = timeout(Duration::from_secs(5), send_ipc_cmd(&endpoint, "connect"))
+                .await
+                .expect("degraded connect stalled on reduce-only smart-parent slice persistence")
+            else {
+                panic!("expected connect CommandResult");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = conn_res.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            // 2. While SQLite write lock is held: `query status`, `query recovery`, `query algos`,
+            //    and `cancel all` IPC MUST stay responsive, and `0` child orders may be submitted!
+            let Reply::CommandResult { result: st_res, .. } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query status"),
+            )
+            .await
+            .expect("query status stalled while reduce-only slice persist awaited lock") else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(st)) = st_res.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(st.state, RecoveryState::WaitingForReconciliation);
+
+            let Reply::CommandResult {
+                result: rec_res, ..
+            } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query recovery"),
+            )
+            .await
+            .expect("query recovery stalled while locked")
+            else {
+                panic!("expected query recovery ok");
+            };
+            assert!(matches!(
+                rec_res.exchange,
+                Some(ExchangeResult::RecoveryStatus(_))
+            ));
+
+            let Reply::CommandResult {
+                result: cancel_all_res,
+                ..
+            } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "cancel all"),
+            )
+            .await
+            .expect("cancel all stalled while locked")
+            else {
+                panic!("expected cancel all ok");
+            };
+            assert!(cancel_all_res.exchange.is_some());
+
+            // Give the driver a brief moment to prove 0 child orders leak while locked!
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                venue.order_submit_count.load(Ordering::SeqCst),
+                0,
+                "persist-before-send violated: child order submitted while SQLite lock held!"
+            );
+
+            // 3. Release SQLite write lock -> startup cleanup finishes, parent row commits with
+            //    `active_child_id`, and the reduce-only child order dispatches to the venue!
+            barrier.release();
+            let committed_and_dispatched = timeout(Duration::from_secs(5), async {
+                loop {
+                    let submitted = venue.order_submit_count.load(Ordering::SeqCst);
+                    let has_active_child = {
+                        let ro_conn =
+                            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                                .unwrap();
+                        let state_json: String = ro_conn
+                            .query_row(
+                                "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
+                                [ro_parent_id],
+                                |row| row.get(0),
+                            )
+                            .unwrap();
+                        let persisted: SmartOrderParent =
+                            serde_json::from_str(&state_json).unwrap();
+                        persisted.active_child_id.is_some()
+                    };
+                    if submitted >= 1 && has_active_child {
+                        break true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("reduce-only smart parent did not commit & dispatch child after unlock");
+            assert!(committed_and_dispatched);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            // The stub mock venue returns empty `"statuses": []` for `"order"`, so the freshly
+            // dispatched child order intentionally has no synthetic ack before teardown.
+            let _ = hot_swap.shutdown_active_host().await;
+            venue.abort();
+
+            // === Part B: SQLite write failure on reduce-only slice persist -> explicit error + 0 venue submits ===
+            let dir_b = tempfile::tempdir().unwrap();
+            let db_path_b = dir_b.path().join("ro_smart_parent_fail.sqlite3");
+            let ro_fail_id = "ALGO-RO-RECOVER-FAIL-1";
+            {
+                let db = VeloIntentDatabase::open(&db_path_b, account_id).unwrap();
+                let owner_epoch = db.owner_epoch();
+                let ro_parent = SmartOrderParent::new_swarm(
+                    SmartOrderParams {
+                        parent_id: ro_fail_id.into(),
+                        account_id: account_id.to_string(),
+                        instrument_id: "BTC-USD-PERP.HYPERLIQUID".into(),
+                        side: OrderSide::Sell,
+                        reduce_only: true,
+                        total_qty: Decimal::from_str_exact("0.01").unwrap(),
+                        size_increment: Decimal::from_str_exact("0.00001").unwrap(),
+                        price_increment: Decimal::from_str_exact("0.1").unwrap(),
+                        price_bound: Some(Decimal::from(49_000)),
+                        deadline_ms: None,
+                        owner_epoch,
+                        run_epoch: 0,
+                        seed: 9,
+                        now_ms: 1_700_000_000_000,
+                    },
+                    2,
+                    10_000,
+                    false,
+                )
+                .unwrap();
+                db.upsert_smart_order_parent(&parent_to_persisted(&ro_parent).unwrap())
+                    .unwrap();
+            }
+            // Inject SQLite write failure on non-terminal slice persistence (`NEW.status = 'active'`)
+            // so the pre-dispatch child-slice persist fails closed while allowing the resulting
+            // terminal `failed` state + explicit error to commit cleanly.
+            {
+                let fault_conn = Connection::open(&db_path_b).unwrap();
+                fault_conn
+                    .execute_batch(
+                        "CREATE TRIGGER reject_ro_slice_persist
+                         BEFORE UPDATE ON smart_order_parents
+                         WHEN NEW.status = 'active'
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_reduce_only_slice_write_fail');
+                         END;",
+                    )
+                    .unwrap();
+            }
+
+            let venue_b = SlowCleanupMockVenue::start("0x00".into(), Vec::new(), "0.05").await;
+            let factory_b: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path_b.clone(),
+                http_url: venue_b.http_url.clone(),
+                exchange_url: venue_b.exchange_url.clone(),
+                ws_url: venue_b.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(None),
+                locked_rx: std::sync::Mutex::new(None),
+            });
+
+            let (exit_tx_b, exit_rx_b) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host_b = factory_b
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx_b, mut ro_hosted_b) = ro_host_b.spawn_hosted(Some(exit_tx_b.clone()));
+            ro_hosted_b
+                .wait_until_ready(&ro_ctx_b, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted_b.arm_unexpected_exit();
+
+            let shared_state_b = new_shared_live_state(ro_ctx_b, false, None);
+            let hot_swap_b = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory_b,
+                Rc::clone(&shared_state_b),
+                ro_hosted_b,
+                Some(exit_tx_b),
+            ));
+            let ns_b = next_ns("ro-smart-parent-fail");
+            let endpoint_b = Endpoint::with_namespace(Environment::Testnet, &ns_b).unwrap();
+            let mut listener_b = LocalListener::bind(&endpoint_b).unwrap();
+            let reporter_b = Reporter::start().unwrap();
+            let reports_b = reporter_b.sender();
+            let daemon_info_b = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server_b = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state_b);
+                let hot_swap = Rc::clone(&hot_swap_b);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener_b,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports_b,
+                        daemon_info_b,
+                        Some(exit_rx_b),
+                    )
+                    .await
+                }
+            });
+
+            let Reply::CommandResult {
+                result: conn_b_res, ..
+            } = send_ipc_cmd(&endpoint_b, "connect").await
+            else {
+                panic!("expected connect ok in Part B");
+            };
+            assert!(matches!(
+                conn_b_res.exchange,
+                Some(ExchangeResult::AccountConnection(c)) if c.connected
+            ));
+
+            // Wait for the offloaded slice persistence failure to surface explicitly on the parent.
+            let observed_err = timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult {
+                        result: algos_res, ..
+                    } = send_ipc_cmd(&endpoint_b, "query algos").await
+                    else {
+                        panic!("expected query algos ok");
+                    };
+                    if let Some(ExchangeResult::SmartOrders(algos)) = algos_res.exchange
+                        && let Some(row) = algos.iter().find(|a| a.parent_id == ro_fail_id)
+                        && let Some(err) = &row.last_error
+                        && err.contains("injected_reduce_only_slice_write_fail")
+                    {
+                        break err.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("expected explicit slice persistence error on parent");
+            assert!(observed_err.contains("injected_reduce_only_slice_write_fail"));
+            assert_eq!(
+                venue_b.order_submit_count.load(Ordering::SeqCst),
+                0,
+                "write failure MUST NOT dispatch any child order to venue"
+            );
+
+            send_shutdown(&endpoint_b).await;
+            timeout(Duration::from_secs(5), server_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap_b.shutdown_active_host().await.unwrap();
+            venue_b.abort();
         }));
     }
 }

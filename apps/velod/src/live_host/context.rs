@@ -61,24 +61,52 @@ impl LiveNodeContext {
     }
 
     /// Halts or resumes opening orders without blocking the single-threaded `LocalSet` on
-    /// SQLite's FIFO writer, closing `opening_gate`s immediately before offloading `set_risk_paused`.
+    /// SQLite's FIFO writer. Enqueues the pause update immediately in strict `LocalSet` FIFO
+    /// order, keeps opening blocked fail-closed via the in-flight halt latch while `halt` is
+    /// pending, and applies the committed `paused` flag guarded by its monotonic FIFO commit
+    /// sequence so out-of-order async replies can never overwrite a newer SQLite commit.
     pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
-        let store = self.risk_gate.prepare_set_paused(paused)?;
-        if let Some(store) = store {
+        let transition = self
+            .risk_gate
+            .prepare_set_paused(paused, Some(&self.risk_engine))?;
+        let commit_seq = if let Some(store) = transition.store() {
+            let rx = match store.enqueue_set_risk_paused_with_seq(paused) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.risk_gate
+                        .abort_set_paused(transition, Some(&self.risk_engine));
+                    return Err(CommandError::new("risk_unavailable", e.to_string()));
+                }
+            };
             let _guard = self.enter_blocking_db_op();
-            tokio::task::spawn_blocking(move || store.set_risk_paused(paused))
-                .await
-                .map_err(|e| {
-                    CommandError::new(
-                        "risk_unavailable",
-                        format!("risk persistence task failed: {e}"),
-                    )
-                })?
-                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
-        }
+            let res = tokio::task::spawn_blocking(move || {
+                rx.recv()
+                    .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+            })
+            .await
+            .map_err(|e| {
+                CommandError::new(
+                    "risk_unavailable",
+                    format!("risk persistence task failed: {e}"),
+                )
+            })
+            .and_then(|inner| {
+                inner.map_err(|e| CommandError::new("risk_unavailable", e.to_string()))
+            });
+            match res {
+                Ok((_, seq)) => seq,
+                Err(err) => {
+                    self.risk_gate
+                        .abort_set_paused(transition, Some(&self.risk_engine));
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
         Ok(self
             .risk_gate
-            .finish_set_paused(paused, Some(&self.risk_engine)))
+            .finish_set_paused(transition, commit_seq, Some(&self.risk_engine)))
     }
     /// Returns `true` when `LiveNode` has completed startup connect + reconciliation.
     #[must_use]

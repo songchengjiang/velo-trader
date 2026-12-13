@@ -155,6 +155,40 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Enqueues an atomic `paused` update (`halt` / `resume`) on the FIFO writer thread without
+    /// blocking the caller, returning a one-shot receiver that resolves to `(updated_settings,
+    /// commit_seq)` in strict FIFO commit order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer channel has shut down.
+    pub fn enqueue_set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<(AccountRiskSettings, u64)>>> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::SetRiskPaused { seq, paused, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        Ok(rx)
+    }
+
+    /// Atomically persists the `paused` flag (`halt` / `resume`) inside the FIFO writer thread
+    /// without touching limit columns on conflict, returning both updated settings and the
+    /// strictly monotonic FIFO commit sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite write fails.
+    pub fn set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<(AccountRiskSettings, u64)> {
+        let rx = self.enqueue_set_risk_paused_with_seq(paused)?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
     /// Atomically persists the `paused` flag (`halt` / `resume`) inside the FIFO writer thread
     /// without touching limit columns on conflict.
     ///
@@ -162,12 +196,8 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite write fails.
     pub fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
-        let seq = self.inner.fence.allocate_seq();
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::SetRiskPaused { seq, paused, reply })?;
-        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
-        rx.recv()
-            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+        self.set_risk_paused_with_seq(paused)
+            .map(|(settings, _)| settings)
     }
 
     /// Records a pre-submission native venue action (e.g. TWAP) for crash recovery.

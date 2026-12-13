@@ -66,6 +66,49 @@ pub struct RiskAdmissionGate {
     opening_gates: Arc<Mutex<Vec<Arc<dyn OpeningGate>>>>,
 }
 
+/// RAII transition handle returned by [`RiskAdmissionGate::prepare_set_paused`].
+///
+/// While an async `halt` (`paused == true`) persistence is in flight, this guard keeps
+/// `RiskGateState::in_flight_halts > 0` so `opening_blocked_locked()` stays `true` and opening
+/// orders remain blocked fail-closed even if a concurrent older `resume` finishes first.
+/// Dropping the guard without calling [`RiskAdmissionGate::finish_set_paused`] cleanly releases
+/// the in-flight latch and re-synchronizes venue `opening_gate`s.
+#[derive(Debug)]
+pub struct PreparedPauseTransition {
+    gate: RiskAdmissionGate,
+    store: Option<Arc<dyn RiskStateStore>>,
+    paused: bool,
+    halt_armed: bool,
+}
+
+impl PreparedPauseTransition {
+    /// Returns the backing [`RiskStateStore`], if any.
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<dyn RiskStateStore>> {
+        self.store.clone()
+    }
+
+    /// Returns the target `paused` value for this transition.
+    #[must_use]
+    pub const fn paused(&self) -> bool {
+        self.paused
+    }
+}
+
+impl Drop for PreparedPauseTransition {
+    fn drop(&mut self) {
+        if self.halt_armed {
+            self.halt_armed = false;
+            let opening_blocked = {
+                let mut guard = self.gate.state.lock().expect("risk gate state poisoned");
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+                RiskAdmissionGate::opening_blocked_locked(&guard)
+            };
+            self.gate.sync_opening_gates(opening_blocked);
+        }
+    }
+}
+
 /// Lifecycle of a confirmed opening native TWAP in [`RiskAdmissionGate`].
 ///
 /// Strictly conservative: NEVER infers TWAP execution from same-instrument net position growth,
@@ -217,6 +260,13 @@ struct ParentAlgoReservation {
 #[derive(Debug, Default)]
 struct RiskGateState {
     settings: AccountRiskSettings,
+    /// Monotonic FIFO commit sequence of the most recently applied `settings.paused` mutation so
+    /// an out-of-order async reply from an earlier `resume`/`halt` can NEVER overwrite a newer
+    /// SQLite-committed pause state.
+    paused_commit_seq: u64,
+    /// Number of `halt` (`paused = true`) persistence transitions currently in flight; while
+    /// non-zero, `opening_blocked_locked()` stays `true` fail-closed.
+    in_flight_halts: usize,
     /// Optional staged SQLite risk-limit mutation deferred until live host activation succeeds.
     pending_risk_limit_commit: Option<StagedRiskLimitMutation>,
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
@@ -326,12 +376,15 @@ impl RiskAdmissionGate {
         let owner_epoch = store.owner_epoch();
         let restored_reconcile_required = store.restored_requires_reconcile();
         let mut nuke_in_progress = false;
+        let mut paused_commit_seq = 0u64;
         if let Some(status) = store.load_latest_nuke_startup_status()? {
             if status.in_progress {
                 nuke_in_progress = true;
             }
             if status.requires_startup_latch && !settings.paused {
-                settings = store.set_risk_paused(true)?;
+                let (updated, commit_seq) = store.set_risk_paused_with_seq(true)?;
+                settings = updated;
+                paused_commit_seq = commit_seq;
             }
         }
         let pending_risk_limit_commit = match staged_override {
@@ -360,6 +413,7 @@ impl RiskAdmissionGate {
             store: Some(store),
             state: Arc::new(Mutex::new(RiskGateState {
                 settings,
+                paused_commit_seq,
                 pending_risk_limit_commit,
                 owner_epoch,
                 restored_reconcile_required,
@@ -487,8 +541,19 @@ impl RiskAdmissionGate {
         Ok(())
     }
 
+    fn is_paused_locked(guard: &RiskGateState) -> bool {
+        guard.settings.paused || guard.in_flight_halts > 0
+    }
+
+    /// Returns `true` when opening orders are paused OR a `halt` persistence is currently in flight.
+    #[must_use]
+    pub fn is_paused_or_halting(&self) -> bool {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        Self::is_paused_locked(&guard)
+    }
+
     fn opening_blocked_locked(guard: &RiskGateState) -> bool {
-        guard.settings.paused
+        Self::is_paused_locked(guard)
             || guard.restored_reconcile_required
             || guard.startup_intent_cleanup_blocked
             || guard.nuke_in_progress
@@ -671,8 +736,11 @@ impl RiskAdmissionGate {
 
     /// Validates and prepares a `paused` state transition before persisting to SQLite.
     ///
-    /// When `paused == true`, immediately closes all registered venue `opening_gate`s fail-closed
-    /// before any blocking store write so concurrent opening orders are blocked at once.
+    /// When `paused == true`, immediately arms the fail-closed `in_flight_halts` latch (kept armed
+    /// via the returned RAII [`PreparedPauseTransition`] until [`Self::finish_set_paused`] or drop),
+    /// switches `RiskEngine` to `TradingState::Reducing`, and closes all registered venue
+    /// `opening_gate`s before any blocking store write so concurrent opening orders are blocked at
+    /// once.
     ///
     /// # Errors
     ///
@@ -681,7 +749,8 @@ impl RiskAdmissionGate {
     pub fn prepare_set_paused(
         &self,
         paused: bool,
-    ) -> Result<Option<Arc<dyn RiskStateStore>>, CommandError> {
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) -> Result<PreparedPauseTransition, CommandError> {
         if !paused && self.is_nuke_in_progress() {
             return Err(CommandError::new(
                 "nuke_in_progress",
@@ -689,31 +758,80 @@ impl RiskAdmissionGate {
             ));
         }
 
-        // Close gates BEFORE persisting so concurrent openings are blocked immediately.
+        // Arm fail-closed in-flight halt latch and close gates BEFORE persisting so concurrent
+        // openings (and concurrent earlier resumes) cannot reopen gates while halt is in flight.
         if paused {
-            for gate in self
-                .opening_gates
-                .lock()
-                .expect("opening gates poisoned")
-                .iter()
             {
-                gate.close();
+                let mut guard = self.state.lock().expect("risk gate state poisoned");
+                guard.in_flight_halts = guard.in_flight_halts.saturating_add(1);
             }
+            if let Some(engine) = risk_engine {
+                engine
+                    .borrow_mut()
+                    .set_trading_state(TradingState::Reducing);
+            }
+            self.sync_opening_gates(true);
         }
 
-        Ok(self.store.clone())
+        Ok(PreparedPauseTransition {
+            gate: self.clone(),
+            store: self.store.clone(),
+            paused,
+            halt_armed: paused,
+        })
+    }
+
+    /// Aborts a prepared `paused` transition after durable persistence failed, releasing any
+    /// in-flight halt latch and re-synchronizing `RiskEngine` and venue `opening_gate`s to the
+    /// latest committed state.
+    pub fn abort_set_paused(
+        &self,
+        mut transition: PreparedPauseTransition,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) {
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            if transition.halt_armed {
+                transition.halt_armed = false;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+            }
+            Self::opening_blocked_locked(&guard)
+        };
+
+        if let Some(engine) = risk_engine {
+            engine.borrow_mut().set_trading_state(if opening_blocked {
+                TradingState::Reducing
+            } else {
+                TradingState::Active
+            });
+        }
+
+        self.sync_opening_gates(opening_blocked);
     }
 
     /// Completes a `paused` state transition in memory after any durable store write succeeded,
+    /// applying `paused` ONLY when `commit_seq` is at least as new as the last applied FIFO commit
+    /// sequence (or `0` for in-memory gates), atomically releasing any in-flight halt latch, and
     /// synchronizing `RiskEngine` and all venue `opening_gate`s.
     pub fn finish_set_paused(
         &self,
-        paused: bool,
+        mut transition: PreparedPauseTransition,
+        commit_seq: u64,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> RiskStatus {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
-            guard.settings.paused = paused;
+            if commit_seq == 0 {
+                guard.paused_commit_seq = guard.paused_commit_seq.saturating_add(1);
+                guard.settings.paused = transition.paused;
+            } else if commit_seq >= guard.paused_commit_seq {
+                guard.paused_commit_seq = commit_seq;
+                guard.settings.paused = transition.paused;
+            }
+            if transition.halt_armed {
+                transition.halt_armed = false;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
+            }
             Self::opening_blocked_locked(&guard)
         };
 
@@ -741,12 +859,19 @@ impl RiskAdmissionGate {
         paused: bool,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
-        if let Some(store) = self.prepare_set_paused(paused)? {
-            store
-                .set_risk_paused(paused)
-                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
-        }
-        Ok(self.finish_set_paused(paused, risk_engine))
+        let transition = self.prepare_set_paused(paused, risk_engine)?;
+        let commit_seq = if let Some(store) = transition.store() {
+            match store.set_risk_paused_with_seq(paused) {
+                Ok((_, seq)) => seq,
+                Err(e) => {
+                    self.abort_set_paused(transition, risk_engine);
+                    return Err(CommandError::new("risk_unavailable", e.to_string()));
+                }
+            }
+        } else {
+            0
+        };
+        Ok(self.finish_set_paused(transition, commit_seq, risk_engine))
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.
@@ -820,7 +945,7 @@ impl RiskAdmissionGate {
         }
 
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -938,7 +1063,7 @@ impl RiskAdmissionGate {
         }
 
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -1040,7 +1165,7 @@ impl RiskAdmissionGate {
             ));
         }
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        if guard.settings.paused {
+        if Self::is_paused_locked(&guard) {
             return Err(CommandError::new(
                 "risk_paused",
                 "Opening orders are paused for this account. Use 'resume' to resume opening.",
@@ -1768,7 +1893,7 @@ impl RiskAdmissionGate {
             orders.iter().filter(|o| !o.reduce_only).collect();
 
         if !opening_orders.is_empty() {
-            if settings.paused {
+            if Self::is_paused_locked(&guard) {
                 return Err(CommandError::new(
                     "risk_paused",
                     "Opening orders are paused for this account. Use 'resume' to resume opening.",

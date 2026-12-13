@@ -82,6 +82,28 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Enqueues a non-blocking FIFO upsert of a local smart-order parent row immediately on the
+    /// caller thread (preserving exact enqueue order) and returns a one-shot receiver carrying
+    /// the SQLite commit result so callers can wait off `LocalSet` or poll via `try_recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer channel has shut down.
+    pub fn enqueue_upsert_smart_order_parent_with_ack(
+        &self,
+        row: &PersistedSmartOrderParent,
+    ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<()>>> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::UpsertSmartOrderParent {
+            seq,
+            row: Box::new(row.clone()),
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        Ok(rx)
+    }
+
     /// Enqueues a non-blocking FIFO upsert of a local smart-order parent row without waiting for
     /// the writer thread's commit reply (used for best-effort non-terminal checkpoints so `LocalSet`
     /// never blocks behind a write-locked SQLite writer while preserving strict FIFO ordering).
@@ -93,14 +115,7 @@ impl VeloIntentDatabase {
         &self,
         row: &PersistedSmartOrderParent,
     ) -> anyhow::Result<()> {
-        let seq = self.inner.fence.allocate_seq();
-        let (reply, _rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::UpsertSmartOrderParent {
-            seq,
-            row: Box::new(row.clone()),
-            reply,
-        })?;
-        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        let _rx = self.enqueue_upsert_smart_order_parent_with_ack(row)?;
         Ok(())
     }
 

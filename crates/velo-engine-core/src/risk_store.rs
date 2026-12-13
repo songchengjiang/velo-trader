@@ -55,6 +55,33 @@ pub trait RiskStateStore: fmt::Debug + Send + Sync {
     /// Returns an error if persisting the pause flag fails.
     fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings>;
 
+    /// Durably updates `paused` in persisted risk settings and returns the updated settings
+    /// alongside a strictly monotonic FIFO commit sequence (`0` if unsupported by a custom store).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persisting the pause flag fails.
+    fn set_risk_paused_with_seq(&self, paused: bool) -> anyhow::Result<(AccountRiskSettings, u64)> {
+        self.set_risk_paused(paused).map(|settings| (settings, 0))
+    }
+
+    /// Enqueues a durable `paused` update immediately on the caller thread without blocking,
+    /// returning a one-shot receiver yielding `(updated_settings, commit_seq)` in FIFO commit
+    /// order. Custom stores without an async FIFO writer may return `None` to fall back to
+    /// [`Self::set_risk_paused_with_seq`] inside a blocking task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if enqueueing the pause update fails.
+    fn enqueue_set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<std::sync::mpsc::Receiver<anyhow::Result<(AccountRiskSettings, u64)>>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = tx.send(self.set_risk_paused_with_seq(paused));
+        Ok(rx)
+    }
+
     /// Durably clears persisted `max_order_notional` and `max_market_exposure` (preserving `paused`).
     ///
     /// # Errors

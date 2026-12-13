@@ -833,6 +833,17 @@ impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
         Self::set_risk_paused(self, paused)
     }
 
+    fn set_risk_paused_with_seq(&self, paused: bool) -> anyhow::Result<(AccountRiskSettings, u64)> {
+        Self::set_risk_paused_with_seq(self, paused)
+    }
+
+    fn enqueue_set_risk_paused_with_seq(
+        &self,
+        paused: bool,
+    ) -> anyhow::Result<std::sync::mpsc::Receiver<anyhow::Result<(AccountRiskSettings, u64)>>> {
+        Self::enqueue_set_risk_paused_with_seq(self, paused)
+    }
+
     fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
         Self::clear_risk_limits(self)
     }
