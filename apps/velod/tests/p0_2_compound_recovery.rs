@@ -459,6 +459,16 @@ async fn staged_handover(
         parent.owner_strategy_id.as_deref(),
         Some(format!("VELO-STRAT-{}", source.run_id).as_str())
     );
+    assert_eq!(parent.account_id, ACCOUNT_ID);
+    assert_eq!(parent.instrument_id, BTC);
+    assert_eq!(
+        parent.owner_epoch,
+        daemon.status().await.db.unwrap().owner_epoch
+    );
+    assert_eq!(
+        committed_parent(&case.db_path(), &parent.parent_id),
+        ("active".to_owned(), parent.owner_epoch, source.run_epoch),
+    );
     let child = venue.orders().remove(0);
     let active_child_id = parent
         .active_child_id
@@ -512,6 +522,39 @@ async fn wait_frozen_handover(
     );
 }
 
+fn fills_for_child(
+    book: &[FillReport],
+    order: &venue::Order,
+    cid: &str,
+    amounts: &[&str],
+) -> Vec<(TradeId, Decimal, u64)> {
+    assert_eq!(deterministic_cloid_hex(cid.into()), order.cloid);
+    let oid = order.oid.to_string();
+    let mut executions = Vec::new();
+    for fill in book
+        .iter()
+        .filter(|report| report.venue_order_id.as_str() == oid)
+    {
+        assert_eq!(fill.client_order_id.unwrap().as_str(), cid);
+        assert_eq!(fill.account_id.as_str(), ACCOUNT_ID);
+        assert_eq!(fill.instrument_id.to_string(), BTC);
+        assert_eq!(fill.order_side, OrderSide::Buy);
+        executions.push((
+            fill.trade_id,
+            fill.last_qty.as_decimal(),
+            fill.ts_event.as_millis(),
+        ));
+    }
+    assert_eq!(executions.len(), amounts.len());
+    executions.sort_unstable();
+    assert!(executions.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    let mut observed: Vec<_> = executions.iter().map(|entry| entry.1).collect();
+    observed.sort_unstable();
+    let expected: Vec<_> = amounts.iter().map(|amount| quantity(amount)).collect();
+    assert_eq!(observed, expected);
+    executions
+}
+
 #[tokio::test]
 async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill() {
     let case = Case::new();
@@ -519,6 +562,9 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     let daemon = case.spawn(&venue, &["--max-market-exposure", "1250"]).await;
     connect(&daemon, &case.db_path()).await;
     let (source, parent, child) = staged_handover(&case, &daemon, &venue).await;
+    let source_cid = parent.active_child_id.as_deref().unwrap();
+    let source_owner = parent.owner_strategy_id.as_deref().unwrap();
+    let source_position = format!("{BTC}-{source_owner}");
     case.strategy(
         "sibling",
         r#"export default { on_start(ctx) {
@@ -532,12 +578,18 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
             |counts| counts.accepted_cloids == 2,
         )
         .await;
-    let sibling_oid = venue
+    let sibling_order = venue
         .orders()
-        .iter()
+        .into_iter()
         .find(|order| order.oid != child.oid)
-        .unwrap()
-        .oid;
+        .unwrap();
+    let sibling_oid = sibling_order.oid;
+    until("sibling resting exposure in daemon cache", || async {
+        cached_order(&daemon, &sibling_oid.to_string())
+            .await
+            .filter(|report| report.order_status == OrderStatus::Accepted)
+    })
+    .await;
     let command = format!("handover {} to handover_fence", source.run_id);
     venue.hold_cancels(true);
     let transfer = daemon.begin(&command).await;
@@ -548,8 +600,15 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     );
     let first = venue.book_fill(child.oid, 310, quantity("0.006"));
     let second = venue.book_fill(child.oid, 311, quantity("0.004"));
-    venue.fills(vec![second.clone(), first.clone(), second]);
+    venue.fills(vec![second.clone(), first.clone()]);
     assert_fills(&daemon, &venue, &[310, 311], "0.010").await;
+    let frozen_fills = fills_for_child(
+        &cached_fills(&daemon).await,
+        &child,
+        source_cid,
+        &["0.004", "0.006"],
+    );
+    venue.fills(vec![second.clone(), first.clone()]);
     assert!(
         !strategy_status(&daemon, &source.run_id)
             .await
@@ -558,11 +617,12 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
             .any(|log| log == "late-execution")
     );
     let attempted = daemon.command("limit buy 0.007 at 49000 for BTC").await;
-    assert_eq!(
-        attempted
-            .expect_err("canceling parent must still reserve the remainder")
-            .code,
-        "risk_market_limit"
+    let attempted = attempted.expect_err("canceling parent must still reserve the remainder");
+    assert_cache_exposure(
+        &attempted,
+        "0.010",
+        child.price,
+        quantity("0.010") * child.price + sibling_order.quantity * sibling_order.price,
     );
     assert_sends(&venue, 2, 2);
 
@@ -577,6 +637,19 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     assert_eq!(receipt.old_run_epoch, source.run_epoch);
     assert!(receipt.new_run_epoch > receipt.old_run_epoch);
     assert_eq!(receipt.canceled_orders, 1);
+    // The terminal order update followed the duplicate fills on the execution WS.
+    assert_eq!(
+        fills_for_child(
+            &cached_fills(&daemon).await,
+            &child,
+            source_cid,
+            &["0.004", "0.006"]
+        ),
+        frozen_fills,
+    );
+    eprintln!(
+        "frozen source execution book: both replays left the same two raw records and TradeIds, total 0.010"
+    );
     assert!(
         runs(&daemon, &format!("strat status {}", source.run_id))
             .await
@@ -592,9 +665,16 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     assert_eq!(target.state, StrategyState::Running);
     assert!(target.recent_logs.iter().any(|log| log == "target-started"));
     let late = venue.book_fill(child.oid, 312, quantity("0.001"));
-    venue.fills(vec![late.clone(), first, late]);
+    venue.fills(vec![late.clone()]);
     venue.terminal(child.oid);
     assert_fills(&daemon, &venue, &[310, 311, 312], "0.011").await;
+    let source_fills = fills_for_child(
+        &cached_fills(&daemon).await,
+        &child,
+        source_cid,
+        &["0.001", "0.004", "0.006"],
+    );
+    assert!(frozen_fills.iter().all(|fill| source_fills.contains(fill)));
     assert_positions(&daemon, &venue, "0", "0.011").await;
     assert_sends(&venue, 2, 2);
     venue.quote("49990", "50010");
@@ -610,6 +690,24 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         },
     )
     .await;
+    let flat_probe = format!("strat cmd {} target_flat_probe", target.run_id);
+    assert!(matches!(
+        exchange(&daemon, &flat_probe).await,
+        ExchangeResult::StrategyCommandResult(_)
+    ));
+    let flat_result = until("target local close probe completion", || async {
+        strategy_status(&daemon, &target.run_id)
+            .await
+            .recent_logs
+            .into_iter()
+            .find_map(|line| line.strip_prefix("target-flat:").map(str::to_owned))
+    })
+    .await;
+    assert_eq!(flat_result, "no_open_position");
+    assert_sends(&venue, 2, 2);
+    eprintln!(
+        "target flat behind source position: {flat_result}; attempts/unique unchanged at 2/2"
+    );
     let target_probe = format!("strat cmd {} target_probe", target.run_id);
     assert!(matches!(
         exchange(&daemon, &target_probe).await,
@@ -630,7 +728,7 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         quantity("440.6"),
     );
     let fill = venue.book_fill(new_order.oid, 313, quantity("0.001"));
-    venue.fills(vec![fill]);
+    venue.fills(vec![late, second, first, fill.clone(), fill]);
     let fill_marker = format!("target-fill:{}:", new_order.oid);
     let delivered = until(
         "replacement receives its own fill and position callbacks on the execution channel",
@@ -656,6 +754,17 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     assert_eq!(fills.len(), 1, "unexpected fill callback: {fills:?}");
     assert_fills(&daemon, &venue, &[310, 311, 312, 313], "0.012").await;
     assert_positions(&daemon, &venue, "0", "0.012").await;
+    let book = cached_fills(&daemon).await;
+    assert_eq!(
+        fills_for_child(&book, &child, source_cid, &["0.001", "0.004", "0.006"]),
+        source_fills,
+    );
+    let target_report = cached_order(&daemon, &new_order.oid.to_string())
+        .await
+        .unwrap();
+    let target_cid = target_report.client_order_id.as_ref().unwrap().as_str();
+    let target_fills = fills_for_child(&book, &new_order, target_cid, &["0.001"]);
+    let target_owner = format!("VELO-STRAT-{}", target.run_id);
     let position_callbacks: Vec<_> = delivered
         .recent_logs
         .iter()
@@ -664,51 +773,44 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     let [position] = position_callbacks.as_slice() else {
         panic!("expected only the target's own position callback: {position_callbacks:?}")
     };
-    let (position_id, event) = position.split_once(':').expect("position event identity");
-    let (signed_qty, owner) = event
-        .split_once(':')
-        .expect("position event quantity and owner");
-    assert!(position_id.ends_with(&target.run_id));
+    let fields: Vec<_> = position.split(':').collect();
+    let [position_id, opening_cid, signed_qty, owner] = fields.as_slice() else {
+        panic!("target position identity, quantity, and owner");
+    };
+    assert_eq!(*opening_cid, target_cid);
+    assert!(position_id.ends_with(&target_owner));
+    assert_ne!(*position_id, source_position.as_str());
     assert_eq!(quantity(signed_qty), quantity("0.001"));
-    assert_eq!(owner, format!("VELO-STRAT-{}", target.run_id));
-    let execution_book = cached_fills(&daemon).await;
-    let target_report = cached_order(&daemon, &new_order.oid.to_string())
-        .await
-        .unwrap();
-    let source_cid = parent.active_child_id.as_deref().unwrap();
-    for (order, cid, expected_count, expected_qty) in [
-        (&child, source_cid, 3, "0.011"),
-        (
-            &new_order,
-            target_report.client_order_id.as_ref().unwrap().as_str(),
-            1,
-            "0.001",
-        ),
-    ] {
-        assert_eq!(deterministic_cloid_hex(cid.into()), order.cloid);
-        let oid = order.oid.to_string();
-        let owned_fills: Vec<_> = execution_book
-            .iter()
-            .filter(|report| report.venue_order_id.as_str() == oid)
-            .collect();
-        assert_eq!(owned_fills.len(), expected_count);
-        for report in &owned_fills {
-            assert_eq!(report.client_order_id.unwrap().as_str(), cid);
-            assert_eq!(report.order_side, OrderSide::Buy);
-        }
-        let total: Decimal = owned_fills
-            .iter()
-            .map(|report| report.last_qty.as_decimal())
-            .sum();
-        assert_eq!(total, quantity(expected_qty));
-    }
+    assert_eq!(*owner, target_owner);
+    let execution: Vec<_> = fills[0].split(':').collect();
+    let [
+        "target-fill",
+        oid,
+        cid,
+        trade_id,
+        qty,
+        fill_position,
+        fill_owner,
+    ] = execution.as_slice()
+    else {
+        panic!("target fill callback identity");
+    };
+    assert_eq!(*oid, new_order.oid.to_string());
+    assert_eq!(*cid, target_cid);
+    assert_eq!(*trade_id, target_fills[0].0.as_str());
+    assert_eq!(quantity(qty), target_fills[0].1);
+    assert_eq!(*fill_position, *position_id);
+    assert_eq!(*fill_owner, target_owner);
     let source_parent = format!("target-smart-order:{}:", parent.parent_id);
     assert!(
         !delivered.recent_logs.iter().any(|log| {
             ["target-fill:", "target-position:", "target-smart-order:"]
                 .iter()
                 .any(|prefix| log.starts_with(prefix))
-                && (log.ends_with(&source.run_id) || log.starts_with(&source_parent))
+                && (log.ends_with(source_owner)
+                    || log.contains(source_cid)
+                    || log.contains(&source_position)
+                    || log.starts_with(&source_parent))
         }),
         "old source ownership after target execution barrier: {:?}",
         delivered.recent_logs
