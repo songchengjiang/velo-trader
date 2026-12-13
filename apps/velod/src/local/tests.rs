@@ -195,6 +195,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                         info_ref,
                         reports_ref,
                         &mut stop_rx,
+                        None,
                     )
                     .await
                 }
@@ -1217,6 +1218,7 @@ mod hot_swap_tests {
                             &info,
                             &reports,
                             &mut stop_rx,
+                            None,
                         )
                         .await
                         .unwrap_err();
@@ -1581,6 +1583,7 @@ mod hot_swap_tests {
                     &info,
                     &reports,
                     &mut stop_rx,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -5924,6 +5927,1670 @@ mod hot_swap_tests {
         run_slow_nuke_ipc_scenario(
             "nuke-corrupt-read-pause",
             SlowNukeFailureMode::CorruptNukeTasksRead,
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CloseAllIpcScenario {
+        DeadlineBudget,
+        ClientDisconnect,
+        LargeBatch321Positions,
+        ResponseFrameBudget250Positions,
+        ContendedJournalLockNonBlocking,
+        HungWriteBoundedShutdown,
+    }
+
+    fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
+        use futures_util::{SinkExt, StreamExt};
+        use nautilus_model::{
+            enums::OrderStatus,
+            identifiers::{AccountId, InstrumentId, TraderId},
+            types::Quantity,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, broadcast},
+        };
+        use tokio_tungstenite::tungstenite::Message;
+        use velo_command::protocol::{
+            CLOSE_UNSUBMITTED_DEADLINE_CODE, CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
+            CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE, CloseBatchOutcome,
+        };
+        use velo_venues::{VenueEnvironment, VenueLiveOptions};
+        use velod::live_host::LiveNodeHostConfig;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
+        let close_journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel::<()>();
+        let (hook_exited_tx, hook_exited_rx) = std::sync::mpsc::channel::<()>();
+        let mut reporter_for_finish: Option<Reporter> = None;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            struct CloseAllMockVenue {
+                ch_delay_ms: AtomicU64,
+                l2_delay_ms: AtomicU64,
+                hold_eth_l2: AtomicBool,
+                eth_l2_entered: Notify,
+                eth_l2_release: Notify,
+                omit_eth_ack: AtomicBool,
+                next_oid: AtomicU64,
+                next_tid: AtomicU64,
+                submitted_orders: Mutex<Vec<Value>>,
+                ws_tx: broadcast::Sender<Value>,
+            }
+
+            let (ws_tx, _) = broadcast::channel(1024);
+            let venue_state = Arc::new(CloseAllMockVenue {
+                ch_delay_ms: AtomicU64::new(0),
+                l2_delay_ms: AtomicU64::new(0),
+                hold_eth_l2: AtomicBool::new(false),
+                eth_l2_entered: Notify::new(),
+                eth_l2_release: Notify::new(),
+                omit_eth_ack: AtomicBool::new(false),
+                next_oid: AtomicU64::new(95_000),
+                next_tid: AtomicU64::new(75_000),
+                submitted_orders: Mutex::new(Vec::new()),
+                ws_tx,
+            });
+
+            let large_batch_mode = matches!(
+                scenario,
+                CloseAllIpcScenario::LargeBatch321Positions
+                    | CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                    | CloseAllIpcScenario::HungWriteBoundedShutdown
+            );
+            let response_budget_mode =
+                scenario == CloseAllIpcScenario::ResponseFrameBudget250Positions;
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_state = Arc::clone(&venue_state);
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let state = Arc::clone(&http_state);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let n = stream.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..]).unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let universe = if large_batch_mode {
+                            let mut u = Vec::with_capacity(321);
+                            u.push(json!({ "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }));
+                            for idx in 0..320 {
+                                u.push(json!({
+                                    "name": format!("POS{idx:03}"),
+                                    "szDecimals": 2,
+                                    "maxLeverage": 20,
+                                    "onlyIsolated": false
+                                }));
+                            }
+                            u
+                        } else if response_budget_mode {
+                            (0..250)
+                                .map(|idx| {
+                                    json!({
+                                        "name": format!("POS{idx:03}"),
+                                        "szDecimals": 2,
+                                        "maxLeverage": 20,
+                                        "onlyIsolated": false
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            vec![
+                                json!({ "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }),
+                                json!({ "name": "ETH", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false }),
+                                json!({ "name": "SOL", "szDecimals": 2, "maxLeverage": 20, "onlyIsolated": false }),
+                            ]
+                        };
+                        let resp = match req_type {
+                            "allPerpMetas" => json!([{ "universe": universe }]),
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({ "universe": universe }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => {
+                                let ctxs: Vec<Value> = if large_batch_mode {
+                                    let mut c = Vec::with_capacity(321);
+                                    c.push(json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] }));
+                                    for _ in 0..320 {
+                                        c.push(json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }));
+                                    }
+                                    c
+                                } else if response_budget_mode {
+                                    (0..250)
+                                        .map(|_| {
+                                            json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] })
+                                        })
+                                        .collect()
+                                } else {
+                                    vec![
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "50000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0", "impactPxs": ["49999.0", "50001.0"] }),
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "3000.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "3000.0", "markPx": "3000.0", "midPx": "3000.0", "impactPxs": ["2999.0", "3001.0"] }),
+                                        json!({ "funding": "0.0001", "openInterest": "100.0", "prevDayPx": "100.0", "dayNtlVlm": "1000000.0", "premium": "0.0", "oraclePx": "100.0", "markPx": "100.0", "midPx": "100.0", "impactPxs": ["99.9", "100.1"] }),
+                                    ]
+                                };
+                                json!([{ "universe": universe }, ctxs])
+                            }
+                            "l2Book" => {
+                                let coin = req.get("coin").and_then(Value::as_str).unwrap_or("BTC");
+                                if coin == "ETH" || coin == "POS000" {
+                                    while state.hold_eth_l2.load(Ordering::SeqCst) {
+                                        state.eth_l2_entered.notify_waiters();
+                                        state.eth_l2_release.notified().await;
+                                    }
+                                }
+                                let delay_ms = state.l2_delay_ms.load(Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                let (bid, ask) = match coin {
+                                    "ETH" => ("2999.0", "3001.0"),
+                                    "SOL" => ("99.9", "100.1"),
+                                    c if c.starts_with("POS") => ("99.9", "100.1"),
+                                    _ => ("49999.0", "50001.0"),
+                                };
+                                json!({
+                                    "coin": coin,
+                                    "time": 1_700_000_000_000u64,
+                                    "levels": [
+                                        [{"px": bid, "sz": "2.0", "n": 1}],
+                                        [{"px": ask, "sz": "2.0", "n": 1}]
+                                    ]
+                                })
+                            }
+                            "clearinghouseState" => {
+                                let delay_ms = state.ch_delay_ms.load(Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                                let make_pos = |coin: &str, entry: &str, szi: &str, val: &str| {
+                                    json!({
+                                        "type": "oneWay",
+                                        "position": {
+                                            "coin": coin,
+                                            "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                            "entryPx": entry,
+                                            "leverage": { "type": "cross", "value": 5 },
+                                            "liquidationPx": "1.0",
+                                            "marginUsed": "100.0",
+                                            "maxLeverage": 20,
+                                            "positionValue": val,
+                                            "returnOnEquity": "0.0",
+                                            "szi": szi,
+                                            "unrealizedPnl": "0.0"
+                                        }
+                                    })
+                                };
+                                let asset_positions = if large_batch_mode {
+                                    let mut pos = Vec::with_capacity(321);
+                                    pos.push(make_pos("BTC", "50000.0", "0.01", "500.0"));
+                                    for idx in 0..320 {
+                                        pos.push(make_pos(&format!("POS{idx:03}"), "100.0", "1.0", "100.0"));
+                                    }
+                                    pos
+                                } else if response_budget_mode {
+                                    (0..250)
+                                        .map(|idx| {
+                                            make_pos(&format!("POS{idx:03}"), "100.0", "1.0", "100.0")
+                                        })
+                                        .collect()
+                                } else {
+                                    vec![
+                                        make_pos("BTC", "50000.0", "0.01", "500.0"),
+                                        make_pos("ETH", "3000.0", "0.25", "750.0"),
+                                        make_pos("SOL", "100.0", "2.0", "200.0"),
+                                    ]
+                                };
+                                json!({
+                                    "assetPositions": asset_positions,
+                                    "crossMaintenanceMarginUsed": "0.0",
+                                    "crossMarginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "300.0",
+                                        "totalNtlPos": "1450.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "marginSummary": {
+                                        "accountValue": "100000.0",
+                                        "totalMarginUsed": "300.0",
+                                        "totalNtlPos": "1450.0",
+                                        "totalRawUsd": "100000.0"
+                                    },
+                                    "time": 1_700_000_000_000u64,
+                                    "withdrawable": "99700.0"
+                                })
+                            }
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            _ => json!([]),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                    });
+                }
+            });
+
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_state = Arc::clone(&venue_state);
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let state = Arc::clone(&ws_state);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let mut bcast = state.ws_tx.subscribe();
+                        loop {
+                            tokio::select! {
+                                Ok(ev) = bcast.recv() => {
+                                    if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = ws.next() => {
+                                    let Some(Ok(msg)) = msg else { break; };
+                                    let Message::Text(text) = msg else { continue; };
+                                    let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
+                                    match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let _ = ws.send(Message::Text(json!({"channel":"pong"}).to_string().into())).await;
+                                        }
+                                        "subscribe" => {
+                                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                            let ack = json!({
+                                                "channel": "subscriptionResponse",
+                                                "data": { "method": "subscribe", "subscription": sub }
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                        "post" => {
+                                            let req_id = val.get("id").and_then(Value::as_u64).unwrap_or(1);
+                                            let action = val.pointer("/request/payload/action").cloned().unwrap_or(Value::Null);
+                                            if action.get("type").and_then(Value::as_str) != Some("order") {
+                                                continue;
+                                            }
+                                            let orders = action.get("orders").and_then(Value::as_array).cloned().unwrap_or_default();
+                                            let mut omit_reply = false;
+                                            let mut statuses = Vec::new();
+                                            let mut updates = Vec::new();
+                                            let mut pushes = Vec::new();
+                                            for o in orders {
+                                                state.submitted_orders.lock().unwrap().push(o.clone());
+                                                let asset = o.get("a").and_then(Value::as_u64).unwrap_or(0);
+                                                if asset == 1 && state.omit_eth_ack.load(Ordering::SeqCst) {
+                                                    omit_reply = true;
+                                                    continue;
+                                                }
+                                                let coin = if response_budget_mode {
+                                                    format!("POS{asset:03}")
+                                                } else {
+                                                    match asset {
+                                                        1 => "ETH".to_owned(),
+                                                        2 => "SOL".to_owned(),
+                                                        _ => "BTC".to_owned(),
+                                                    }
+                                                };
+                                                let oid = state.next_oid.fetch_add(1, Ordering::SeqCst);
+                                                let tid = state.next_tid.fetch_add(1, Ordering::SeqCst);
+                                                let cloid = o.get("c").and_then(Value::as_str).map(ToOwned::to_owned);
+                                                let is_buy = o.get("b").and_then(Value::as_bool).unwrap_or(true);
+                                                let side = if is_buy { "B" } else { "A" };
+                                                let px = o.get("p").and_then(Value::as_str).unwrap_or("50000.0").to_owned();
+                                                let sz = o.get("s").and_then(Value::as_str).unwrap_or("0.01").to_owned();
+                                                let mut filled = json!({
+                                                    "totalSz": sz,
+                                                    "avgPx": px,
+                                                    "oid": oid
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    filled["cloid"] = json!(c);
+                                                }
+                                                statuses.push(json!({"filled": filled}));
+                                                let mut order_obj = json!({
+                                                    "coin": coin,
+                                                    "side": side,
+                                                    "limitPx": px,
+                                                    "sz": "0.0",
+                                                    "oid": oid,
+                                                    "timestamp": 1_700_000_000_020u64,
+                                                    "origSz": sz
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    order_obj["cloid"] = json!(c);
+                                                }
+                                                updates.push(json!({
+                                                    "order": order_obj,
+                                                    "status": "filled",
+                                                    "statusTimestamp": 1_700_000_000_020u64
+                                                }));
+                                                let mut fill_obj = json!({
+                                                    "coin": coin,
+                                                    "px": px,
+                                                    "sz": sz,
+                                                    "side": side,
+                                                    "time": 1_700_000_000_020u64,
+                                                    "startPosition": sz,
+                                                    "dir": "Close Long",
+                                                    "closedPnl": "0.0",
+                                                    "hash": format!("0x{tid:016x}"),
+                                                    "oid": oid,
+                                                    "crossed": true,
+                                                    "fee": "0.0",
+                                                    "tid": tid,
+                                                    "feeToken": "USDC"
+                                                });
+                                                if let Some(ref c) = cloid {
+                                                    fill_obj["cloid"] = json!(c);
+                                                }
+                                                pushes.push(json!({
+                                                    "channel": "userEvents",
+                                                    "data": { "fills": [fill_obj] }
+                                                }));
+                                            }
+                                            if omit_reply {
+                                                continue;
+                                            }
+                                            if !updates.is_empty() {
+                                                pushes.insert(0, json!({
+                                                    "channel": "orderUpdates",
+                                                    "data": updates
+                                                }));
+                                            }
+                                            let reply = json!({
+                                                "channel": "post",
+                                                "data": {
+                                                    "id": req_id,
+                                                    "response": {
+                                                        "type": "action",
+                                                        "payload": {
+                                                            "status": "ok",
+                                                            "response": {
+                                                                "type": "order",
+                                                                "data": { "statuses": statuses }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                            for push in pushes {
+                                                let _ = state.ws_tx.send(push);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct CloseAllMockFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                ws_url: String,
+                close_batch_budget: Duration,
+            }
+
+            impl LiveHostFactory for CloseAllMockFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(test_credentials())
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                        .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+                    Ok(Some(db))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let venue = self.registry.default_venue();
+                    let trader_id = TraderId::from("TRADER-CLOSE-ALL-IPC");
+                    let account_id = AccountId::from(format!("{venue}-001").as_str());
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_startup_deadline(req.startup_deadline);
+                    host.set_close_batch_budget(self.close_batch_budget);
+                    host.set_close_receipt_wait(Duration::from_millis(80));
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    Duration::from_secs(10)
+                }
+            }
+
+            let close_batch_budget = match scenario {
+                CloseAllIpcScenario::DeadlineBudget => Duration::from_millis(450),
+                CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
+                CloseAllIpcScenario::LargeBatch321Positions => Duration::from_millis(400),
+                CloseAllIpcScenario::ResponseFrameBudget250Positions => Duration::from_secs(30),
+                CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                | CloseAllIpcScenario::HungWriteBoundedShutdown => Duration::from_millis(250),
+            };
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let mut presets = default_presets();
+            if response_budget_mode {
+                presets.max_order_submit_rate = "500/00:00:01".into();
+            }
+            let factory: Box<dyn LiveHostFactory> = Box::new(CloseAllMockFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                close_batch_budget,
+            });
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns(ns_prefix);
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let (reports, _captured_reports_rx) = if response_budget_mode {
+                let (reports, rx) =
+                    Reports::capture_for_test_with_journal(close_journal_path.clone());
+                (reports, Some(rx))
+            } else {
+                let reporter = Reporter::start().unwrap();
+                let mut reports = reporter
+                    .sender()
+                    .with_close_batch_journal(close_journal_path.clone());
+                if scenario == CloseAllIpcScenario::ContendedJournalLockNonBlocking {
+                    reports = reports.with_close_batch_persist_timeout(Duration::from_millis(650));
+                } else if scenario == CloseAllIpcScenario::HungWriteBoundedShutdown {
+                    let release_rx = Mutex::new(hook_release_rx);
+                    reports = reports
+                        .with_close_batch_persist_timeout(Duration::from_millis(120))
+                        .with_close_batch_shutdown_timeout(Duration::from_millis(80))
+                        .with_close_batch_write_hook(Arc::new(move |_| {
+                            let _ = hook_entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                            let _ = hook_exited_tx.send(());
+                        }));
+                }
+                reporter_for_finish = Some(reporter);
+                (reports, None)
+            };
+            let reports_handle = reports.clone();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // Connect cleanly before enabling close-all delays.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected connect to succeed");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            match scenario {
+                CloseAllIpcScenario::DeadlineBudget => {
+                    // Snapshot wait (60ms) + per-order quote fetches (60ms each) + ETH ACK hang
+                    // crosses the 450ms daemon budget well before the 3s client IPC timeout.
+                    venue_state.ch_delay_ms.store(60, Ordering::SeqCst);
+                    venue_state.l2_delay_ms.store(60, Ordering::SeqCst);
+                    venue_state.omit_eth_ack.store(true, Ordering::SeqCst);
+
+                    let started = tokio::time::Instant::now();
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(3), read_frame(&mut client))
+                        .await
+                        .expect("velod must reply strictly before the client IPC timeout")
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "close all must stop promptly at the daemon deadline budget, elapsed={:?}",
+                        started.elapsed()
+                    );
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult, got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert_eq!(batch.omitted, 0);
+                    assert_eq!(batch.items.len(), 3, "every target must be accounted for: {batch:?}");
+
+                    assert_eq!(
+                        batch.items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted, got: {:?}", batch.items[0].outcome);
+                    };
+                    assert!(!batch.items[0].outcome.is_incomplete());
+                    assert_eq!(btc_report.order_status, OrderStatus::Filled);
+                    assert_eq!(btc_report.quantity, Quantity::from("0.0100"));
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(btc_report.client_order_id.is_some());
+
+                    assert_eq!(
+                        batch.items[1].instrument,
+                        InstrumentId::from("ETH-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Unknown(ref eth_err) = batch.items[1].outcome else {
+                        panic!("expected ETH Unknown, got: {:?}", batch.items[1].outcome);
+                    };
+                    assert!(batch.items[1].outcome.is_incomplete());
+                    assert_eq!(eth_err.code, "order_outcome_unknown");
+                    assert!(
+                        eth_err.message.contains("CLS"),
+                        "unknown outcome must preserve client_order_id: {eth_err:?}"
+                    );
+
+                    assert_eq!(
+                        batch.items[2].instrument,
+                        InstrumentId::from("SOL-USD-PERP.HYPERLIQUID")
+                    );
+                    assert!(batch.items[2].outcome.is_unsubmitted());
+                    let CloseBatchOutcome::Failed(ref sol_err) = batch.items[2].outcome else {
+                        panic!("expected SOL Unsubmitted (v7.0 Failed), got: {:?}", batch.items[2].outcome);
+                    };
+                    assert!(batch.items[2].outcome.is_incomplete());
+                    assert_eq!(sol_err.code, CLOSE_UNSUBMITTED_DEADLINE_CODE);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 3);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unknown, 1);
+                    assert_eq!(summary.unsubmitted, 1);
+
+                    // Wait past another budget window to guarantee zero subsequent orders or retries.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        2,
+                        "SOL must never be submitted after deadline and no retries may occur: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["b"], false);
+                    assert_eq!(submitted[0]["r"], true);
+                    assert_eq!(submitted[1]["a"], 1);
+                    assert_eq!(submitted[1]["s"], "0.25");
+                    assert_eq!(submitted[1]["b"], false);
+                    assert_eq!(submitted[1]["r"], true);
+                }
+                CloseAllIpcScenario::ClientDisconnect => {
+                    // Hold ETH's l2Book fetch so BTC finishes, then drop the client IPC connection
+                    // while ETH is waiting for its quote (before ETH or SOL are submitted).
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    timeout(Duration::from_secs(5), venue_state.eth_l2_entered.notified())
+                        .await
+                        .expect("close all should reach ETH quote fetch after closing BTC");
+                    assert_eq!(
+                        venue_state.submitted_orders.lock().unwrap().len(),
+                        1,
+                        "only BTC should be submitted before disconnect"
+                    );
+
+                    // Simulate client IPC timeout & disconnect.
+                    drop(client);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+
+                    // Release ETH's held quote; daemon must have cancelled and submit ZERO further orders!
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        1,
+                        "no subsequent close orders may be submitted after client disconnect: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["r"], true);
+
+                    // Even though the client disconnected and could not receive the IPC reply,
+                    // serve() MUST have durably persisted the full CloseBatch receipt on disk.
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("client-disconnect close all must durably persist receipt journal");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
+                    assert_eq!(persisted_batch.items.len(), 3);
+                    let CloseBatchOutcome::Submitted(btc_report) = &persisted_batch.items[0].outcome
+                    else {
+                        panic!("expected persisted BTC Submitted receipt");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(matches!(
+                        &persisted_batch.items[1].outcome,
+                        CloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+                    ));
+                    assert!(matches!(
+                        &persisted_batch.items[2].outcome,
+                        CloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+                    ));
+                }
+                CloseAllIpcScenario::LargeBatch321Positions => {
+                    // Hold POS000's l2Book quote past the 400ms daemon budget so BTC fills and
+                    // all 320 remaining positions (POS000..POS319) stop as deadline-unsubmitted,
+                    // producing a >64 KiB raw CloseBatch that velod must bound in priority order.
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(5), read_frame(&mut client))
+                        .await
+                        .expect("large 321-position close all must return cleanly before timeout")
+                        .expect("large close all frame must fit under 64 KiB")
+                        .expect("non-empty reply");
+
+                    // Release the held POS000 HTTP handler cleanly before shutdown.
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+
+                    let wire_bytes = serde_json::to_vec(&reply).unwrap();
+                    assert!(
+                        wire_bytes.len() <= MAX_FRAME_BYTES,
+                        "replied close all frame must be <= 64 KiB, got {}",
+                        wire_bytes.len()
+                    );
+
+                    // Verify exact 8e9a681f v7.0 client schema deserializes the real velod reply!
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                        #[serde(default)]
+                        omitted: usize,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).expect(
+                            "8e9a681f v7.0 client must deserialize bounded 321-position reply",
+                        );
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    assert_eq!(
+                        legacy_batch.items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    assert!(matches!(
+                        &legacy_batch.items[0].outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Submitted(r)
+                            if r.order_status == OrderStatus::Filled
+                                && r.filled_qty == Quantity::from("0.0100")
+                    ));
+                    assert!(
+                        legacy_batch.items[1..legacy_batch.items.len() - 1]
+                            .iter()
+                            .all(|item| matches!(
+                                &item.outcome,
+                                Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                                    if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+                            )),
+                        "remaining legacy items must deserialize cleanly as v7.0 Failed(close_deadline_exceeded)"
+                    );
+                    assert!(matches!(
+                        &legacy_batch.items[legacy_batch.items.len() - 1].outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                                && err.message.contains("durably persisted at")
+                    ));
+                    assert!(legacy_batch.omitted > 0);
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult (NOT response_too_large), got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0, "expected lower-priority unsubmitted items omitted");
+                    let real_items: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| !is_truncation_indicator(item))
+                        .collect();
+                    let truncation_indicators: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| is_truncation_indicator(item))
+                        .collect();
+                    assert_eq!(truncation_indicators.len(), 1);
+                    assert_eq!(real_items.len() + batch.omitted, 321);
+                    let summary = batch
+                        .summary
+                        .expect("bounded large batch must carry truthful summary counts");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.incomplete, 0);
+                    assert_eq!(summary.unknown, 0);
+                    assert_eq!(summary.failed, 0);
+                    assert_eq!(summary.unsubmitted, 320);
+
+                    // Filled BTC receipt MUST be preserved first with full order IDs & filled qty.
+                    assert_eq!(
+                        real_items[0].instrument,
+                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+                    );
+                    let CloseBatchOutcome::Submitted(ref btc_report) = real_items[0].outcome else {
+                        panic!("expected preserved BTC Submitted receipt, got: {:?}", real_items[0].outcome);
+                    };
+                    assert_eq!(btc_report.order_status, OrderStatus::Filled);
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert!(btc_report.client_order_id.is_some());
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(
+                        real_items[1..]
+                            .iter()
+                            .all(|item| item.outcome.is_unsubmitted()),
+                        "all remaining real kept items must be unsubmitted"
+                    );
+
+                    // Zero subsequent orders or retries after budget exhaustion.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        1,
+                        "only BTC may be submitted; zero POS000..POS319 orders or retries allowed: {submitted:?}"
+                    );
+                    assert_eq!(submitted[0]["a"], 0);
+                    assert_eq!(submitted[0]["s"], "0.01");
+                    assert_eq!(submitted[0]["r"], true);
+
+                    // Durable JSONL journal on disk preserves all 321 un-truncated items.
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("large 321-position close all must durably persist receipt journal");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
+                    assert_eq!(persisted_batch.omitted, 0);
+                    assert_eq!(persisted_batch.items.len(), 321);
+                    let CloseBatchOutcome::Submitted(btc_report) = &persisted_batch.items[0].outcome
+                    else {
+                        panic!("expected persisted BTC Submitted receipt");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                }
+                CloseAllIpcScenario::ResponseFrameBudget250Positions => {
+                    // Fill the bounded 128-slot `Reports` channel completely BEFORE running
+                    // `close all` to prove durable persistence succeeds even when `Reports::send`
+                    // drops the stream event!
+                    for idx in 0..crate::reporting::TEST_LOG_CAPACITY {
+                        reports_handle.send(Report::Event(json!({ "filler": idx })));
+                    }
+
+                    // 250 open positions whose full Filled receipts would exceed 64 KiB.
+                    // Pre-submission response-frame budgeting in `close_all_positions` must stop
+                    // submitting BEFORE exceeding 64 KiB so ZERO submitted/unknown receipts are
+                    // omitted from the wire reply, remaining positions are never sent to the venue,
+                    // and at least one visible `Failed(close_response_budget_exceeded)` row ensures
+                    // both new CLI and legacy 8e9a681f v7.0 CLI exit non-zero.
+                    let mut client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    let reply: Reply = timeout(Duration::from_secs(20), read_frame(&mut client))
+                        .await
+                        .expect("250-position close all must return cleanly before timeout")
+                        .expect("response-budgeted close all must fit under 64 KiB")
+                        .expect("non-empty reply");
+
+                    let wire_bytes = serde_json::to_vec(&reply).unwrap();
+                    assert!(
+                        wire_bytes.len() <= MAX_FRAME_BYTES,
+                        "replied close all frame must be <= 64 KiB, got {}",
+                        wire_bytes.len()
+                    );
+
+                    // Exact 8e9a681f v7.0 client schema + main.rs:1265 exit-code predicate.
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        #[expect(dead_code)]
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).expect(
+                            "8e9a681f v7.0 client must deserialize response-budgeted batch reply",
+                        );
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    let legacy_exits_nonzero = legacy_batch.items.iter().any(|item| match &item.outcome {
+                        Legacy8e9a681fCloseBatchOutcome::Failed(_)
+                        | Legacy8e9a681fCloseBatchOutcome::Unknown(_) => true,
+                        Legacy8e9a681fCloseBatchOutcome::Submitted(r) => {
+                            r.order_status != OrderStatus::Filled || r.filled_qty < r.quantity
+                        }
+                        Legacy8e9a681fCloseBatchOutcome::Flat => false,
+                    });
+                    assert!(
+                        legacy_exits_nonzero,
+                        "8e9a681f v7.0 CLI inspecting only visible items must exit non-zero"
+                    );
+                    assert!(legacy_batch.items.iter().any(|item| matches!(
+                        &item.outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
+                    )));
+
+                    let Reply::CommandResult { simulated, result } = reply else {
+                        panic!("expected CloseBatch CommandResult, got: {reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete(), "new CLI must exit non-zero");
+                    let summary = batch
+                        .summary
+                        .expect("response-budgeted close batch must carry truthful summary");
+                    assert_eq!(summary.total, 250);
+                    assert!(
+                        summary.submitted > 0 && summary.submitted < 250,
+                        "expected pre-submission frame budget to stop partway through 250 positions: {summary:?}"
+                    );
+                    assert_eq!(summary.filled, summary.submitted);
+                    assert_eq!(summary.incomplete, 0);
+                    assert_eq!(summary.unknown, 0);
+                    assert_eq!(summary.failed, 0);
+                    assert_eq!(summary.unsubmitted, 250 - summary.submitted);
+                    let real_items_count = batch
+                        .items
+                        .iter()
+                        .filter(|item| !is_truncation_indicator(item))
+                        .count();
+                    assert_eq!(real_items_count + batch.omitted, 250);
+                    if batch.omitted > 0 {
+                        assert!(batch.items.iter().any(|item| matches!(
+                            &item.outcome,
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                                    && err.message.contains("durably persisted at")
+                        )));
+                    }
+
+                    // ZERO submitted/unknown receipts may be omitted from the IPC reply!
+                    let kept_submitted: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Submitted(report) => Some((item.instrument, report)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        kept_submitted.len(),
+                        summary.submitted,
+                        "EVERY submitted order receipt must be present in the IPC reply (zero Tier 0 omission)"
+                    );
+                    for (idx, (_inst, report)) in kept_submitted.iter().enumerate() {
+                        assert_eq!(report.order_status, OrderStatus::Filled);
+                        assert_eq!(report.filled_qty, Quantity::from("1.00"));
+                        assert_eq!(report.venue_order_id.as_str(), (95_000 + idx).to_string());
+                        assert!(report.client_order_id.is_some());
+                    }
+
+                    // At least one visible Failed(close_response_budget_exceeded) unsubmitted row.
+                    let visible_unsubmitted: Vec<_> = batch
+                        .items
+                        .iter()
+                        .filter(|item| {
+                            matches!(
+                                &item.outcome,
+                                CloseBatchOutcome::Failed(err)
+                                    if err.code == CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
+                            )
+                        })
+                        .collect();
+                    assert!(
+                        !visible_unsubmitted.is_empty(),
+                        "must keep at least one visible unsubmitted row for legacy v7.0 CLI"
+                    );
+                    assert!(
+                        visible_unsubmitted
+                            .iter()
+                            .all(|item| item.outcome.is_unsubmitted())
+                    );
+
+                    // Confirm zero post-stop orders and zero automatic retries.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let submitted = venue_state.submitted_orders.lock().unwrap().clone();
+                    assert_eq!(
+                        submitted.len(),
+                        summary.submitted,
+                        "remaining positions must NEVER be submitted to venue and zero retries may occur"
+                    );
+                    for order in &submitted {
+                        assert_eq!(order["r"], true);
+                        assert_eq!(order["b"], false);
+                        assert_eq!(order["s"], "1");
+                    }
+
+                    // Verify `Reports::send` dropped the stream event due to 128-cap saturation,
+                    // while the confirmed durable JSONL journal on disk STILL recorded all 250 items
+                    // and every submitted order ID + filled quantity!
+                    assert!(
+                        reports_handle.dropped_count() > 0,
+                        "bounded 128-slot Reports queue should have dropped events while full"
+                    );
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("serve() must durably persist full CloseBatch journal on disk");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    assert_eq!(record.event, "close_batch_receipt");
+                    assert_eq!(record.environment, Environment::Testnet);
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(full_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
+                    assert_eq!(full_batch.omitted, 0);
+                    assert_eq!(full_batch.items.len(), 250);
+                    for (idx, item) in full_batch.items.iter().enumerate().take(summary.submitted) {
+                        let CloseBatchOutcome::Submitted(report) = &item.outcome else {
+                            panic!("expected persisted Submitted at index {idx}");
+                        };
+                        assert_eq!(report.venue_order_id.as_str(), (95_000 + idx).to_string());
+                        assert_eq!(report.filled_qty, Quantity::from("1.00"));
+                    }
+                }
+                CloseAllIpcScenario::ContendedJournalLockNonBlocking => {
+                    // Pre-create the close-batch journal and hold an exclusive OS file lock on it
+                    // BEFORE issuing `close all`. `velod` MUST offload persistence onto
+                    // `spawn_blocking` so concurrent IPC commands on the same `LocalSet` stay
+                    // responsive without stalling, AND `close all` must return cleanly within its
+                    // bounded persistence budget honestly reporting persistence timeout.
+                    let lock_holder = open_private_read_write(&close_journal_path).unwrap();
+                    lock_holder.lock().unwrap();
+
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let close_started = tokio::time::Instant::now();
+                    let mut close_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut close_client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    // Wait until BTC fills and POS000 hits `hold_eth_l2`, then wait slightly past
+                    // the 250ms close-batch deadline so `serve()` is actively waiting on the
+                    // contended journal lock inside `spawn_blocking` (650ms persistence budget).
+                    timeout(Duration::from_secs(5), venue_state.eth_l2_entered.notified())
+                        .await
+                        .expect("close all should reach POS000 quote fetch after closing BTC");
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+
+                    // Issue concurrent IPC requests on the SAME single-threaded `LocalSet` while
+                    // `close all` is waiting on the contended journal lock!
+                    let concurrent_started = tokio::time::Instant::now();
+                    let mut info_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut info_client,
+                        &IpcRequest::Control(ControlRequest::DaemonInfo),
+                    )
+                    .await
+                    .unwrap();
+                    let info_reply: Reply =
+                        timeout(Duration::from_millis(300), read_frame(&mut info_client))
+                            .await
+                            .expect("concurrent DaemonInfo must NOT stall behind contended journal lock")
+                            .unwrap()
+                            .unwrap();
+                    assert!(matches!(info_reply, Reply::DaemonInfo { .. }));
+
+                    let status_reply = timeout(
+                        Duration::from_millis(300),
+                        send_ipc_cmd(&endpoint, "query status"),
+                    )
+                    .await
+                    .expect("concurrent `query status` must NOT stall behind contended journal lock");
+                    assert!(matches!(status_reply, Reply::CommandResult { .. }));
+                    let concurrent_elapsed = concurrent_started.elapsed();
+                    let concurrent_finished_at = tokio::time::Instant::now();
+                    assert!(
+                        concurrent_elapsed < Duration::from_millis(300),
+                        "concurrent IPC requests should complete promptly without LocalSet stall, elapsed={concurrent_elapsed:?}"
+                    );
+
+                    // Now await the `close all` reply; it must finish promptly after its bounded
+                    // 650ms persistence timeout expires (well before any client timeout).
+                    let close_reply: Reply =
+                        timeout(Duration::from_secs(3), read_frame(&mut close_client))
+                            .await
+                            .expect("close all must return on time when journal lock is contended")
+                            .expect("bounded frame must decode")
+                            .expect("non-empty reply");
+                    let close_finished_at = tokio::time::Instant::now();
+                    let close_elapsed = close_started.elapsed();
+                    assert!(
+                        concurrent_finished_at < close_finished_at,
+                        "concurrent LocalSet IPC requests must finish BEFORE contended close-all persistence times out"
+                    );
+                    assert!(
+                        close_elapsed < Duration::from_secs(3),
+                        "close all must stay strictly bounded, elapsed={close_elapsed:?}"
+                    );
+
+                    // Release mock quote hold and OS file lock before assertions/teardown.
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+                    let _ = lock_holder.unlock();
+                    drop(lock_holder);
+
+                    let wire_bytes = serde_json::to_vec(&close_reply).unwrap();
+                    assert!(wire_bytes.len() <= MAX_FRAME_BYTES);
+                    let Reply::CommandResult { simulated, result } = close_reply else {
+                        panic!("expected CloseBatch CommandResult, got: {close_reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unsubmitted, 320);
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted receipt preserved at index 0");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+
+                    // Truncation indicator MUST honestly report persistence timeout/failure!
+                    let indicator = batch
+                        .items
+                        .iter()
+                        .find_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE =>
+                            {
+                                Some(err)
+                            }
+                            _ => None,
+                        })
+                        .expect("truncated batch must emit Failed(close_response_truncated)");
+                    assert!(
+                        indicator
+                            .message
+                            .contains("durable receipt persistence failed")
+                            && indicator.message.contains("timed out")
+                            && !indicator.message.contains("durably persisted at"),
+                        "contended lock timeout must honestly report failure, got: {:?}",
+                        indicator.message
+                    );
+                }
+                CloseAllIpcScenario::HungWriteBoundedShutdown => {
+                    // Trigger a `close all` whose durable journal write ENTERS the active
+                    // write/sync step (`write_hook`) and hangs indefinitely on `hook_release_rx`.
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let close_started = tokio::time::Instant::now();
+                    let mut close_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut close_client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    // Wait until the dedicated OS writer thread has genuinely ENTERED the active
+                    // write/sync step (distinct from pre-lock contention).
+                    tokio::task::spawn_blocking(move || {
+                        hook_entered_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("journal writer must enter active write/sync hook")
+                    })
+                    .await
+                    .unwrap();
+
+                    // (a) `close all` MUST return on time within budget honestly marking
+                    // persistence timed out / unconfirmed while preserving BTC's filled receipt
+                    // and legacy 8e9a681f v7.0 non-zero exit!
+                    let close_reply: Reply =
+                        timeout(Duration::from_secs(2), read_frame(&mut close_client))
+                            .await
+                            .expect("close all must return on time even when write/sync is hung")
+                            .expect("bounded frame must decode")
+                            .expect("non-empty reply");
+                    assert!(
+                        close_started.elapsed() < Duration::from_secs(2),
+                        "close all must stay strictly bounded, elapsed={:?}",
+                        close_started.elapsed()
+                    );
+
+                    // Release mock quote hold so server shutdown is clean, while keeping the
+                    // journal write/sync hook STILL HUNG!
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+
+                    let wire_bytes = serde_json::to_vec(&close_reply).unwrap();
+                    assert!(wire_bytes.len() <= MAX_FRAME_BYTES);
+                    let Reply::CommandResult { simulated, result } = close_reply else {
+                        panic!("expected CloseBatch CommandResult, got: {close_reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unsubmitted, 320);
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted receipt preserved at index 0");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    let indicator = batch
+                        .items
+                        .iter()
+                        .find_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE =>
+                            {
+                                Some(err)
+                            }
+                            _ => None,
+                        })
+                        .expect("truncated batch must emit Failed(close_response_truncated)");
+                    assert!(
+                        indicator
+                            .message
+                            .contains("durable receipt persistence failed")
+                            && indicator.message.contains("timed out")
+                            && !indicator.message.contains("durably persisted at"),
+                        "hung write/sync timeout must honestly report failure, got: {:?}",
+                        indicator.message
+                    );
+
+                    // Verify exact 8e9a681f v7.0 client schema deserializes & exits non-zero.
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        #[expect(dead_code)]
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(#[expect(dead_code)] nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).unwrap();
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    assert!(legacy_batch.items.iter().any(|item| matches!(
+                        &item.outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                    )));
+
+                    // (b) While the write/sync hook is STILL hung, concurrent IPC requests on the
+                    // same `LocalSet` MUST succeed promptly!
+                    let mut info_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut info_client,
+                        &IpcRequest::Control(ControlRequest::DaemonInfo),
+                    )
+                    .await
+                    .unwrap();
+                    let info_reply: Reply =
+                        timeout(Duration::from_millis(250), read_frame(&mut info_client))
+                            .await
+                            .expect("DaemonInfo must succeed promptly while write/sync is hung")
+                            .unwrap()
+                            .unwrap();
+                    assert!(matches!(info_reply, Reply::DaemonInfo { .. }));
+                }
+            }
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match scenario {
+                CloseAllIpcScenario::DeadlineBudget => {
+                    // The deliberately unanswered ETH submission remains unresolved at shutdown
+                    // (proving it was genuinely in-flight/unknown while SOL was never submitted).
+                    let err = hot_swap
+                        .shutdown_active_host()
+                        .await
+                        .expect_err("deliberately unanswered ETH close must be flagged at shutdown");
+                    assert!(
+                        err.to_string().contains("VELO-CLS-"),
+                        "expected unresolved ETH client order ID at shutdown, got: {err}"
+                    );
+                }
+                CloseAllIpcScenario::ClientDisconnect
+                | CloseAllIpcScenario::LargeBatch321Positions
+                | CloseAllIpcScenario::ResponseFrameBudget250Positions
+                | CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                | CloseAllIpcScenario::HungWriteBoundedShutdown => {
+                    hot_swap.shutdown_active_host().await.unwrap();
+                }
+            }
+            http_task.abort();
+            ws_task.abort();
+        }));
+
+        // (c) Mirror apps/velod/src/main.rs:782-786: drop(local), drop(runtime), reporter.finish(true)
+        // MUST complete promptly within the bounded shutdown window EVEN WHILE the write/sync hook
+        // is still blocked/hung (proving zero Tokio spawn_blocking runtime-drop hang)!
+        let shutdown_drop_started = std::time::Instant::now();
+        drop(local);
+        drop(rt);
+        if let Some(reporter) = reporter_for_finish {
+            reporter.finish(true).unwrap();
+        }
+        if scenario == CloseAllIpcScenario::HungWriteBoundedShutdown {
+            let shutdown_drop_elapsed = shutdown_drop_started.elapsed();
+            assert!(
+                shutdown_drop_elapsed < Duration::from_millis(500),
+                "daemon shutdown + drop(runtime) + reporter.finish must complete promptly within bounded shutdown window while write/sync is hung, elapsed={shutdown_drop_elapsed:?}"
+            );
+            // Release the test barrier now so the detached OS writer thread exits cleanly before
+            // `dir` is removed.
+            let _ = hook_release_tx.send(());
+            let _ = hook_exited_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn close_all_deadline_budget_returns_verifiable_submitted_unknown_and_unsubmitted_before_client_timeout()
+     {
+        run_close_all_ipc_scenario("close-all-budget", CloseAllIpcScenario::DeadlineBudget);
+    }
+
+    #[test]
+    fn close_all_client_disconnect_prevents_post_disconnect_order_submissions() {
+        run_close_all_ipc_scenario(
+            "close-all-disconnect",
+            CloseAllIpcScenario::ClientDisconnect,
+        );
+    }
+
+    #[test]
+    fn close_all_large_321_position_batch_fits_64kib_ipc_frame_and_preserves_filled_receipt() {
+        run_close_all_ipc_scenario(
+            "close-all-large-321",
+            CloseAllIpcScenario::LargeBatch321Positions,
+        );
+    }
+
+    #[test]
+    fn close_all_pre_submission_response_budget_stops_before_64kib_and_preserves_all_submitted_receipts()
+     {
+        run_close_all_ipc_scenario(
+            "close-all-resp-budget",
+            CloseAllIpcScenario::ResponseFrameBudget250Positions,
+        );
+    }
+
+    #[test]
+    fn close_all_contended_journal_lock_does_not_stall_localset_and_returns_bounded_receipt() {
+        run_close_all_ipc_scenario(
+            "close-all-contended-lock",
+            CloseAllIpcScenario::ContendedJournalLockNonBlocking,
+        );
+    }
+
+    #[test]
+    fn close_all_hung_in_progress_write_allows_prompt_daemon_shutdown_and_runtime_drop() {
+        run_close_all_ipc_scenario(
+            "close-all-hung-write",
+            CloseAllIpcScenario::HungWriteBoundedShutdown,
         );
     }
 }

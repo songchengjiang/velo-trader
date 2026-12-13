@@ -1365,9 +1365,7 @@ pub fn confirmed_trade(exchange: &ExchangeResult) -> bool {
                     ) && leg.error.is_none()
                 })
         }
-        ExchangeResult::CloseBatch(batch) => {
-            batch.omitted == 0 && batch.items.iter().all(|item| !item.outcome.is_incomplete())
-        }
+        ExchangeResult::CloseBatch(batch) => !batch.is_incomplete(),
         _ => true,
     }
 }

@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    DEFAULT_ORDER_RATE_LIMIT, INITIAL_RECONCILE_GRACE, LiveNodeContext, LiveNodeHost,
-    LiveNodeHostConfig, validate_order_rate_limit,
+    CLOSE_RECEIPT_WAIT, DEFAULT_ORDER_RATE_LIMIT, INITIAL_RECONCILE_GRACE, LiveNodeContext,
+    LiveNodeHost, LiveNodeHostConfig, validate_order_rate_limit,
 };
 
 /// Disposes the thread-local Nautilus `MessageBus` only when `LiveNodeBuilder::build()`
@@ -195,6 +195,8 @@ impl LiveNodeHost {
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
+            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            close_receipt_wait: CLOSE_RECEIPT_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
@@ -219,6 +221,17 @@ impl LiveNodeHost {
     /// returning the current durable in-progress report while continuing in the background.
     pub fn set_nuke_inline_wait(&mut self, wait: Duration) {
         self.ctx.nuke_inline_wait = wait;
+    }
+
+    /// Overrides the wall-clock deadline budget for `close all` batches before stopping further
+    /// submissions and returning verifiable per-position results.
+    pub fn set_close_batch_budget(&mut self, budget: Duration) {
+        self.ctx.close_batch_budget = budget;
+    }
+
+    /// Overrides the bounded wait for a terminal order event after a live close order is accepted.
+    pub fn set_close_receipt_wait(&mut self, wait: Duration) {
+        self.ctx.close_receipt_wait = wait;
     }
 
     /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
@@ -414,6 +427,8 @@ impl LiveNodeHost {
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
+            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            close_receipt_wait: CLOSE_RECEIPT_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
@@ -676,6 +691,8 @@ impl LiveNodeHost {
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
+            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+            close_receipt_wait: CLOSE_RECEIPT_WAIT,
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),

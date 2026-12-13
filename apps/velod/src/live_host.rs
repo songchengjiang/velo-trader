@@ -72,6 +72,7 @@ pub(crate) use reconciliation::{
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_RECEIPT_WAIT: Duration = Duration::from_secs(1);
 
 /// Bounded inline grace window that startup waits on initial account reconciliation before
 /// publishing degraded `WaitingForReconciliation` readiness (strictly below `local.rs`'s 20s
@@ -83,9 +84,9 @@ const ORDER_EVENT_PATTERN: &str = "events.order.*";
 
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
-struct CancelBatchSubscription(TypedHandler<OrderEventAny>);
+struct OrderEventSubscription(TypedHandler<OrderEventAny>);
 
-impl Drop for CancelBatchSubscription {
+impl Drop for OrderEventSubscription {
     fn drop(&mut self) {
         msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0);
     }
@@ -158,6 +159,8 @@ pub struct LiveNodeContext {
     initial_reconcile_grace: Duration,
     startup_deadline: Option<Instant>,
     nuke_inline_wait: Duration,
+    close_batch_budget: Duration,
+    close_receipt_wait: Duration,
     smart_order_manager:
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
     active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,

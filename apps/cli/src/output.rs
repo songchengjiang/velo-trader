@@ -7,12 +7,12 @@ use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Mo
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
-        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
-        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
-        NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, SmartOrderSummary,
-        TwapHistoryRow,
+        AccountConnectionStatus, AttachedProtectionState, CLOSE_RESPONSE_TRUNCATED_CODE,
+        CancelBatchResult, CancelBatchStatus, CloseBatchOutcome, CloseBatchResult, CommandResult,
+        DaemonExecutionMode, DaemonInfo, DbHealthSummary, ExchangeResult, InstrumentInfo,
+        MarketProduct, NukeReport, NukeStatusSummary, NukeTaskState, ProtectedEntryResult,
+        ProtectionKind, RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome,
+        ScaleResult, SmartOrderSummary, TwapHistoryRow, is_unsubmitted_close_error,
     },
     strategy::StrategyStatus,
 };
@@ -1038,6 +1038,36 @@ fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io:
 }
 
 fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::Result<()> {
+    let summary = batch.effective_summary();
+    let total = summary.total.max(batch.items.len() + batch.omitted);
+    let omitted = batch.omitted.max(total.saturating_sub(batch.items.len()));
+    if total > 0 && (batch.summary.is_some() || omitted > 0) {
+        table(
+            output,
+            "Close Summary",
+            [
+                "Total",
+                "Submitted",
+                "Filled",
+                "Incomplete",
+                "Unknown",
+                "Failed",
+                "Unsubmitted",
+                "Omitted",
+            ],
+            [[
+                total.to_string(),
+                summary.submitted.to_string(),
+                summary.filled.to_string(),
+                summary.incomplete.to_string(),
+                summary.unknown.to_string(),
+                summary.failed.to_string(),
+                summary.unsubmitted.to_string(),
+                omitted.to_string(),
+            ]],
+            "",
+        )?;
+    }
     table(
         output,
         "Close Results",
@@ -1057,6 +1087,12 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
                     ("INCOMPLETE", Some(order), None)
                 }
                 CloseBatchOutcome::Submitted(order) => ("SUBMITTED", Some(order), None),
+                CloseBatchOutcome::Failed(error) if is_unsubmitted_close_error(error) => {
+                    ("UNSUBMITTED", None, Some(error))
+                }
+                CloseBatchOutcome::Failed(error) if error.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    ("OMITTED", None, Some(error))
+                }
                 CloseBatchOutcome::Failed(error) => ("FAILED", None, Some(error)),
                 CloseBatchOutcome::Unknown(error) => ("UNKNOWN", None, Some(error)),
             };
@@ -1072,17 +1108,23 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
         }),
         "No open perpetual positions",
     )?;
-    if batch.omitted > 0 {
+    if omitted > 0 {
         writeln!(
             output,
-            "  {} additional results omitted. Run 'query positions' and 'query pending'.",
-            batch.omitted
+            "  {omitted} additional results omitted ({} submitted, {} unknown, {} failed, {} unsubmitted total). Run 'query positions' and 'query pending'.",
+            summary.submitted, summary.unknown, summary.failed, summary.unsubmitted,
         )?;
     }
-    if batch
-        .items
-        .iter()
-        .any(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+    if summary.submitted > 0
+        || summary.unknown > 0
+        || summary.unsubmitted > 0
+        || omitted > 0
+        || batch.items.iter().any(|item| {
+            matches!(
+                item.outcome,
+                CloseBatchOutcome::Submitted(_) | CloseBatchOutcome::Unknown(_)
+            ) || item.outcome.is_unsubmitted()
+        })
     {
         writeln!(
             output,
@@ -1942,6 +1984,7 @@ mod tests {
                 outcome: CloseBatchOutcome::Submitted(report.clone()),
             }],
             omitted: 0,
+            summary: None,
         });
         assert!(crate::incomplete_exchange(Some(&partial)).is_some());
 
@@ -1960,6 +2003,7 @@ mod tests {
                 },
             ],
             omitted: 2,
+            summary: None,
         });
         let mut output = Vec::new();
         write_exchange(&mut output, &batch).unwrap();
@@ -2843,6 +2887,160 @@ mod tests {
                 "Continuing in background; track task nuke-1700000009000-bg55aa11 with `query status`",
             ],
         ));
+    }
+
+    #[test]
+    fn close_batch_distinguishes_submitted_incomplete_unknown_and_unsubmitted() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let sol = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+        let filled = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            btc,
+            None,
+            VenueOrderId::new("90001"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            Quantity::from("0.010"),
+            Quantity::from("0.010"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let batch = ExchangeResult::CloseBatch(CloseBatchResult::from_items(vec![
+            CloseBatchItem {
+                instrument: btc,
+                outcome: CloseBatchOutcome::Submitted(filled),
+            },
+            CloseBatchItem {
+                instrument: eth,
+                outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                    "order_outcome_unknown",
+                    "Close order CLS-ETH timed out awaiting confirmation",
+                )),
+            },
+            CloseBatchItem {
+                instrument: sol,
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                    "Close batch deadline reached before submission; order was not submitted",
+                )),
+            },
+        ]));
+        let mut out = Vec::new();
+        write_exchange(&mut out, &batch).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "BTC-USD-PERP.HYPERLIQUID",
+                "SUBMITTED",
+                "90001",
+                "FILLED",
+                "0.010",
+                "0.010",
+                "-",
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "ETH-USD-PERP.HYPERLIQUID",
+                "UNKNOWN",
+                "-",
+                "-",
+                "-",
+                "-",
+                "order_outcome_unknown: Close order CLS-ETH timed out awaiting confirmation",
+            ]
+        ));
+        assert!(has_row(
+            &rendered,
+            &[
+                "SOL-USD-PERP.HYPERLIQUID",
+                "UNSUBMITTED",
+                "-",
+                "-",
+                "-",
+                "-",
+                "close_deadline_exceeded: Close batch deadline reached before submission; order was not submitted",
+            ]
+        ));
+        assert!(crate::incomplete_exchange(Some(&batch)).is_some());
+    }
+
+    #[test]
+    fn close_batch_renders_response_budget_unsubmitted_and_omitted_indicator_as_incomplete() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let sol = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+        let budget_batch = ExchangeResult::CloseBatch(CloseBatchResult::from_items(vec![
+            CloseBatchItem {
+                instrument: sol,
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    velo_command::protocol::CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+                    "Close batch IPC response frame budget reached before submission; order was not submitted",
+                )),
+            },
+        ]));
+        let mut out = Vec::new();
+        write_exchange(&mut out, &budget_batch).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "SOL-USD-PERP.HYPERLIQUID",
+                "UNSUBMITTED",
+                "-",
+                "-",
+                "-",
+                "-",
+                "close_response_budget_exceeded: Close batch IPC response frame budget reached before submission; order was not submitted",
+            ]
+        ));
+        assert!(crate::incomplete_exchange(Some(&budget_batch)).is_some());
+
+        let truncated_batch = ExchangeResult::CloseBatch(CloseBatchResult {
+            items: vec![CloseBatchItem {
+                instrument: btc,
+                outcome: CloseBatchOutcome::Failed(CommandError::new(
+                    velo_command::protocol::CLOSE_RESPONSE_TRUNCATED_CODE,
+                    "10 close receipts omitted from 64 KiB IPC frame; check velod output log for full order IDs",
+                )),
+            }],
+            omitted: 10,
+            summary: Some(velo_command::protocol::CloseBatchSummary {
+                total: 10,
+                flat: 0,
+                submitted: 10,
+                filled: 10,
+                incomplete: 0,
+                unknown: 0,
+                failed: 0,
+                unsubmitted: 0,
+            }),
+        });
+        let mut out = Vec::new();
+        write_exchange(&mut out, &truncated_batch).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(has_row(
+            &rendered,
+            &[
+                "BTC-USD-PERP.HYPERLIQUID",
+                "OMITTED",
+                "-",
+                "-",
+                "-",
+                "-",
+                "close_response_truncated: 10 close receipts omitted from 64 KiB IPC frame; check velod output log for full order IDs",
+            ]
+        ));
+        assert!(rendered.contains(
+            "10 additional results omitted (10 submitted, 0 unknown, 0 failed, 0 unsubmitted total)."
+        ));
+        assert!(crate::incomplete_exchange(Some(&truncated_batch)).is_some());
     }
 
     fn has_row(output: &str, cells: &[&str]) -> bool {

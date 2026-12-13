@@ -8,24 +8,29 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     io,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use rust_decimal::Decimal;
 use tokio::{
+    io::AsyncReadExt,
     sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
+#[cfg(test)]
+use velo_command::data_dir::open_private_read_write;
 use velo_command::{
     dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
-        AccountConnectionStatus, CancelBatchResult, CancelBatchStatus, CommandError, CommandResult,
-        ControlRequest, DaemonInfo, Environment, ExchangeResult, InstrumentPage, IpcRequest, Reply,
-        Request,
+        AccountConnectionStatus, CLOSE_RESPONSE_TRUNCATED_CODE, CancelBatchResult,
+        CancelBatchStatus, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CloseBatchSummary,
+        CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
+        InstrumentPage, IpcRequest, Reply, Request, is_unsubmitted_close_error,
     },
 };
 use velo_venues::{BookFeedMode, VenueCredentials};
@@ -47,6 +52,10 @@ const MAX_CONTROL_CONNECTIONS: usize = 8;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CANCEL_DETAILS: usize = 100;
 const MAX_CANCEL_MESSAGE_BYTES: usize = 400;
+const MAX_CLOSE_MESSAGE_BYTES: usize = 400;
+/// Total daemon budget for `close all` execution + durable receipt confirmation so the IPC reply
+/// stays strictly below the 40-second CLI `EXCHANGE_CLOSE_TIMEOUT` (leaving margin for `write_frame`).
+const CLOSE_BATCH_TOTAL_RESPONSE_BUDGET: Duration = Duration::from_secs(37);
 
 #[cfg(test)]
 mod tests;
@@ -1007,6 +1016,22 @@ async fn serve(
         return;
     };
 
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let (client_disconnected_tx, client_disconnected_rx) = watch::channel(false);
+    let disconnect_watcher = tokio::task::spawn_local(async move {
+        let mut byte = [0u8; 1];
+        loop {
+            match read_half.read(&mut byte).await {
+                Ok(0) | Err(_) => {
+                    let _ = client_disconnected_tx.send(true);
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let request_started = tokio::time::Instant::now();
     let mut reply = match dispatch_request(
         request,
         expected_execute_mode,
@@ -1018,6 +1043,7 @@ async fn serve(
         daemon_info,
         reports,
         &mut stop_accepting,
+        Some(client_disconnected_rx),
     )
     .await
     {
@@ -1025,12 +1051,30 @@ async fn serve(
         Err(error) => Reply::CommandError { error },
     };
 
+    disconnect_watcher.abort();
+    let _ = disconnect_watcher.await;
+
+    let is_close_batch = close_batch_mut(&mut reply).is_some();
+    let remaining_response_budget =
+        CLOSE_BATCH_TOTAL_RESPONSE_BUDGET.saturating_sub(request_started.elapsed());
+    let persist_budget = remaining_response_budget.min(reports.close_batch_persist_timeout());
+    let persist_outcome =
+        record_untruncated_close_report(&mut reply, environment, reports, persist_budget).await;
+    if let CloseBatchPersistOutcome::Failed(ref error) = persist_outcome {
+        eprintln!(
+            "velod [close_batch_journal_failed]: failed to durably persist un-truncated close batch receipt: {error}"
+        );
+    }
+
     if matches!(backend, LocalBackend::Live { .. }) {
         limit_cancel_batch_reply(&mut reply);
     }
+    limit_close_batch_reply_with_journal(&mut reply, persist_outcome.as_journal_status());
 
-    let sent = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-    reports.send(Report::Command(Box::new(reply)));
+    let sent = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
+    if !is_close_batch {
+        reports.send(Report::Command(Box::new(reply)));
+    }
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
         let reply = Reply::CommandError {
             error: CommandError::new(
@@ -1038,7 +1082,7 @@ async fn serve(
                 "The result exceeds the CLI response size limit. Check the velod output.",
             ),
         };
-        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
     }
 }
 
@@ -1195,6 +1239,373 @@ fn limit_cancel_batch_reply(reply: &mut Reply) {
     }
 }
 
+fn close_batch_mut(reply: &mut Reply) -> Option<&mut CloseBatchResult> {
+    match reply {
+        Reply::CommandResult {
+            result:
+                CommandResult {
+                    exchange: Some(ExchangeResult::CloseBatch(batch)),
+                    ..
+                },
+            ..
+        } => Some(batch),
+        _ => None,
+    }
+}
+
+fn close_batch_item_priority(item: &CloseBatchItem) -> u8 {
+    match &item.outcome {
+        CloseBatchOutcome::Submitted(_) | CloseBatchOutcome::Unknown(_) => 0,
+        CloseBatchOutcome::Failed(err) if is_unsubmitted_close_error(err) => 2,
+        CloseBatchOutcome::Failed(_) => 1,
+        CloseBatchOutcome::Flat => 3,
+    }
+}
+
+fn clip_close_item_message(item: &mut CloseBatchItem) {
+    let message = match &mut item.outcome {
+        CloseBatchOutcome::Failed(err) | CloseBatchOutcome::Unknown(err) => &mut err.message,
+        CloseBatchOutcome::Flat | CloseBatchOutcome::Submitted(_) => return,
+    };
+    if message.len() > MAX_CLOSE_MESSAGE_BYTES {
+        let end = message.floor_char_boundary(MAX_CLOSE_MESSAGE_BYTES - '…'.len_utf8());
+        message.truncate(end);
+        message.push('…');
+    }
+}
+
+fn ensure_close_batch_summary(reply: &mut Reply) {
+    if let Some(batch) = close_batch_mut(reply)
+        && batch.summary.is_none()
+    {
+        batch.summary = Some(CloseBatchSummary::from_items(&batch.items));
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, serde::Deserialize)]
+struct DurableCloseBatchRecord {
+    event: String,
+    environment: Environment,
+    recorded_at_ms: u64,
+    reply: Reply,
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[derive(Debug)]
+enum CloseBatchPersistOutcome {
+    NotCloseBatch,
+    Persisted(PathBuf),
+    Failed(io::Error),
+}
+
+enum CloseBatchJournalStatus<'a> {
+    Persisted(&'a Path),
+    Failed(&'a str),
+}
+
+impl CloseBatchPersistOutcome {
+    fn as_journal_status(&self) -> Option<CloseBatchJournalStatus<'_>> {
+        match self {
+            Self::NotCloseBatch => None,
+            Self::Persisted(path) => Some(CloseBatchJournalStatus::Persisted(path.as_path())),
+            Self::Failed(error) => Some(CloseBatchJournalStatus::Failed(match error.kind() {
+                io::ErrorKind::TimedOut => "timed out waiting for durable journal",
+                io::ErrorKind::WouldBlock => "durable journal write queue is full",
+                io::ErrorKind::BrokenPipe => "durable journal writer shutting down",
+                _ => "I/O error writing durable journal",
+            })),
+        }
+    }
+}
+
+/// Durably persists the full, un-truncated `CloseBatch` reply BEFORE 64 KiB IPC frame compaction
+/// on the dedicated `CloseBatchJournalWriter` OS thread (completely off both the single-threaded
+/// `LocalSet` AND Tokio's `spawn_blocking` pool so hung storage I/O never blocks trading/IPC or
+/// `drop(runtime)`), strictly bounded by `persist_budget` and independent of `Reports::send`.
+async fn record_untruncated_close_report(
+    reply: &mut Reply,
+    environment: Environment,
+    reports: &Reports,
+    persist_budget: Duration,
+) -> CloseBatchPersistOutcome {
+    if close_batch_mut(reply).is_none() {
+        return CloseBatchPersistOutcome::NotCloseBatch;
+    }
+    ensure_close_batch_summary(reply);
+
+    let full_json = match serde_json::to_value(&*reply) {
+        Ok(value) => value,
+        Err(error) => {
+            return CloseBatchPersistOutcome::Failed(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error,
+            ));
+        }
+    };
+
+    // Best-effort live visibility on the bounded stdout stream; durability NEVER depends on this.
+    reports.send(Report::Event(full_json.clone()));
+
+    let path = match reports.close_batch_journal_path(environment) {
+        Ok(path) => path,
+        Err(error) => return CloseBatchPersistOutcome::Failed(error),
+    };
+
+    let record = serde_json::json!({
+        "event": "close_batch_receipt",
+        "environment": environment,
+        "recorded_at_ms": unix_timestamp_ms(),
+        "reply": full_json,
+    });
+    let mut line = match serde_json::to_vec(&record) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return CloseBatchPersistOutcome::Failed(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error,
+            ));
+        }
+    };
+    line.push(b'\n');
+
+    match reports
+        .close_batch_journal_writer()
+        .persist(path, line, persist_budget)
+        .await
+    {
+        Ok(persisted_path) => CloseBatchPersistOutcome::Persisted(persisted_path),
+        Err(error) => CloseBatchPersistOutcome::Failed(error),
+    }
+}
+
+#[cfg(test)]
+fn limit_close_batch_reply(reply: &mut Reply) {
+    limit_close_batch_reply_with_journal(reply, None);
+}
+
+fn is_truncation_indicator(item: &CloseBatchItem) -> bool {
+    matches!(
+        &item.outcome,
+        CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+    )
+}
+
+fn pop_lowest_priority_non_sentinel(items: &mut Vec<CloseBatchItem>) -> Option<CloseBatchItem> {
+    let real_incomplete_count = items
+        .iter()
+        .filter(|item| item.outcome.is_incomplete() && !is_truncation_indicator(item))
+        .count();
+    let idx = if real_incomplete_count == 1 {
+        items
+            .iter()
+            .rposition(|item| !item.outcome.is_incomplete())
+            .or_else(|| {
+                items
+                    .iter()
+                    .rposition(|item| !is_truncation_indicator(item))
+            })
+    } else {
+        items
+            .iter()
+            .rposition(|item| !is_truncation_indicator(item))
+    }?;
+    Some(items.remove(idx))
+}
+
+fn format_truncation_indicator_message(
+    omitted_count: usize,
+    journal_status: Option<CloseBatchJournalStatus<'_>>,
+) -> String {
+    let mut message = match journal_status {
+        Some(CloseBatchJournalStatus::Persisted(path)) => format!(
+            "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at {}",
+            path.display()
+        ),
+        Some(CloseBatchJournalStatus::Failed(reason)) => format!(
+            "{omitted_count} close receipts omitted from 64 KiB IPC frame; durable receipt persistence failed ({reason}) — verify with 'query orders' and 'query positions'"
+        ),
+        None => format!(
+            "{omitted_count} close receipts omitted from 64 KiB IPC frame; durable receipt persistence failed — verify with 'query orders' and 'query positions'"
+        ),
+    };
+    if message.len() > MAX_CLOSE_MESSAGE_BYTES {
+        let end = message.floor_char_boundary(MAX_CLOSE_MESSAGE_BYTES - '…'.len_utf8());
+        message.truncate(end);
+        message.push('…');
+    }
+    message
+}
+
+fn limit_close_batch_reply_with_journal(
+    reply: &mut Reply,
+    journal_status: Option<CloseBatchJournalStatus<'_>>,
+) {
+    if close_batch_mut(reply).is_none() {
+        return;
+    }
+    ensure_close_batch_summary(reply);
+    if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
+        return;
+    }
+
+    let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+    let mut candidates = std::mem::take(&mut batch.items);
+    batch.omitted += candidates.len();
+
+    for item in &mut candidates {
+        clip_close_item_message(item);
+    }
+
+    // Preserve irreplaceable Submitted & Unknown receipts first, then Failed, then Unsubmitted,
+    // then Flat (stable sort preserves original order within each priority tier).
+    candidates.sort_by_key(close_batch_item_priority);
+
+    // Reserve the highest-priority incomplete item (if any) BEFORE packing Tier 0 `Filled` rows
+    // so `items` never becomes all-`Filled` on overflow (guaranteeing legacy v7.0 `8e9a681f`
+    // clients that inspect only visible `items` still exit non-zero).
+    let reserved_incomplete = candidates
+        .iter()
+        .position(|item| item.outcome.is_incomplete())
+        .map(|idx| candidates.remove(idx));
+
+    // Measure the actual JSON envelope (including `summary` and max-width `omitted`).
+    let Ok(envelope) = serde_json::to_vec(reply) else {
+        return;
+    };
+    let reserved_bytes = reserved_incomplete
+        .as_ref()
+        .and_then(|item| serde_json::to_vec(item).ok())
+        .map_or(0, |row| row.len());
+    let mut payload_bytes = envelope.len().saturating_add(reserved_bytes);
+    let has_reserved = reserved_incomplete.is_some();
+
+    let mut kept = Vec::new();
+    let mut first_omitted_instrument = None;
+    let mut tier0_full = false;
+    for item in candidates {
+        let priority = close_batch_item_priority(&item);
+        if tier0_full && priority > 0 {
+            if first_omitted_instrument.is_none() {
+                first_omitted_instrument = Some(item.instrument);
+            }
+            break;
+        }
+        let Ok(row) = serde_json::to_vec(&item) else {
+            continue;
+        };
+        let comma = usize::from(has_reserved || !kept.is_empty());
+        let next_size = payload_bytes + row.len() + comma;
+        if next_size <= MAX_FRAME_BYTES {
+            payload_bytes = next_size;
+            kept.push(item);
+        } else {
+            if first_omitted_instrument.is_none() {
+                first_omitted_instrument = Some(item.instrument);
+            }
+            if priority == 0 {
+                tier0_full = true;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if let Some(sentinel) = reserved_incomplete {
+        let sentinel_priority = close_batch_item_priority(&sentinel);
+        let insert_at = if sentinel_priority == 0 {
+            kept.iter()
+                .position(|item| close_batch_item_priority(item) > 0)
+                .unwrap_or(kept.len())
+        } else {
+            kept.iter()
+                .position(|item| close_batch_item_priority(item) >= sentinel_priority)
+                .unwrap_or(kept.len())
+        };
+        kept.insert(insert_at, sentinel);
+    }
+
+    let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+    let kept_real_count = kept.len();
+    batch.items = kept;
+    batch.omitted = batch.omitted.saturating_sub(kept_real_count);
+
+    // Whenever ANY items were omitted (`omitted > 0`), ALWAYS append a v7.0-compatible
+    // `Failed(close_response_truncated)` indicator row (without decrementing `omitted`) so BOTH
+    // mixed and pure-`Filled` overflows explicitly surface the confirmed durable journal recovery
+    // path OR explicit persistence failure/timeout, and guarantee legacy v7.0 non-zero exit.
+    if batch.omitted > 0 {
+        let indicator_instrument =
+            first_omitted_instrument.or_else(|| batch.items.last().map(|item| item.instrument));
+        if let Some(instrument) = indicator_instrument {
+            loop {
+                let omitted_count = close_batch_mut(reply)
+                    .expect("reply still contains the close batch")
+                    .omitted;
+                let indicator = CloseBatchItem {
+                    instrument,
+                    outcome: CloseBatchOutcome::Failed(CommandError::new(
+                        CLOSE_RESPONSE_TRUNCATED_CODE,
+                        format_truncation_indicator_message(
+                            omitted_count,
+                            journal_status.as_ref().map(|status| match status {
+                                CloseBatchJournalStatus::Persisted(p) => {
+                                    CloseBatchJournalStatus::Persisted(p)
+                                }
+                                CloseBatchJournalStatus::Failed(r) => {
+                                    CloseBatchJournalStatus::Failed(r)
+                                }
+                            }),
+                        ),
+                    )),
+                };
+                {
+                    let batch =
+                        close_batch_mut(reply).expect("reply still contains the close batch");
+                    batch.items.push(indicator);
+                }
+                if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
+                    break;
+                }
+                let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+                let _ = batch.items.pop();
+                if pop_lowest_priority_non_sentinel(&mut batch.items).is_none() {
+                    break;
+                }
+                batch.omitted += 1;
+            }
+        }
+    }
+
+    // Defensive cap: guarantee the serialized reply never exceeds MAX_FRAME_BYTES while
+    // preserving the truncation indicator and at least one real incomplete sentinel row if present.
+    while let Ok(encoded) = serde_json::to_vec(reply) {
+        if encoded.len() <= MAX_FRAME_BYTES {
+            break;
+        }
+        let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+        let Some(dropped) = pop_lowest_priority_non_sentinel(&mut batch.items) else {
+            let Some(last) = batch.items.pop() else {
+                break;
+            };
+            if !is_truncation_indicator(&last) {
+                batch.omitted += 1;
+            }
+            continue;
+        };
+        if !is_truncation_indicator(&dropped) {
+            batch.omitted += 1;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     request: Request,
@@ -1207,6 +1618,7 @@ async fn dispatch_request(
     daemon_info: &RefCell<DaemonInfo>,
     reports: &Reports,
     stop_accepting: &mut watch::Receiver<()>,
+    client_disconnected: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, CommandResult), CommandError> {
     let mut result = crate::command::compile_result(&request.expression)?;
 
@@ -1462,7 +1874,11 @@ async fn dispatch_request(
             }
             let res = slot
                 .ctx
-                .execute_manual_command(&result.command, explicit_or_session)
+                .execute_manual_command_with_cancel(
+                    &result.command,
+                    explicit_or_session,
+                    client_disconnected,
+                )
                 .await?;
             let simulated = environment == Environment::Paper;
             Ok((simulated, res))
@@ -1765,5 +2181,1086 @@ mod cancel_batch_tests {
             assert!(clipped.starts_with("venue rejected: ") && clipped.ends_with('…'));
             assert!(clipped.len() <= MAX_CANCEL_MESSAGE_BYTES);
         }
+    }
+
+    #[test]
+    fn close_batch_large_mixed_payload_fits_64kib_preserves_submitted_and_stays_v70_compatible() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE;
+
+        // Exact `8e9a681f` v7.0 client wire schema (NO `Unsubmitted` variant, NO `summary` field).
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult { result: Legacy8e9a681fCommandResult },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(CommandError),
+        }
+
+        let unsubmitted_item = |index: usize| CloseBatchItem {
+            instrument: InstrumentId::from(format!("POS{index:03}-USD-PERP.HYPERLIQUID").as_str()),
+            outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                "Close batch deadline reached before submission; order was not submitted",
+            )),
+        };
+
+        // Put 160 unsubmitted items BEFORE the Submitted/Unknown/Failed items and 160 AFTER
+        // so priority ordering is actively exercised!
+        let mut items = Vec::with_capacity(323);
+        for index in 0..160 {
+            items.push(unsubmitted_item(index));
+        }
+        let btc_report = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Some(ClientOrderId::from("VELO-CLS-BTC-FILLED")),
+            VenueOrderId::new("98001"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            Quantity::from("0.0100"),
+            Quantity::from("0.0100"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        items.push(CloseBatchItem {
+            instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            outcome: CloseBatchOutcome::Submitted(btc_report),
+        });
+        items.push(CloseBatchItem {
+            instrument: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+            outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                "order_outcome_unknown",
+                "Close order VELO-CLS-ETH-UNK timed out awaiting confirmation",
+            )),
+        });
+        items.push(CloseBatchItem {
+            instrument: InstrumentId::from("ARB-USD-PERP.HYPERLIQUID"),
+            outcome: CloseBatchOutcome::Failed(CommandError::new(
+                "risk_rate_limited",
+                "Order submit rate limit exceeded",
+            )),
+        });
+        for index in 160..320 {
+            items.push(unsubmitted_item(index));
+        }
+
+        let mut reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                    items,
+                ))),
+            },
+        };
+
+        let raw_len = serde_json::to_vec(&reply).unwrap().len();
+        assert!(
+            raw_len > MAX_FRAME_BYTES,
+            "test fixture must exceed 64 KiB before bounding (raw_len={raw_len})"
+        );
+
+        limit_close_batch_reply(&mut reply);
+        let bounded_json = serde_json::to_vec(&reply).unwrap();
+        assert!(
+            bounded_json.len() <= MAX_FRAME_BYTES,
+            "bounded close batch must fit within 64 KiB, got {}",
+            bounded_json.len()
+        );
+
+        let mut frame = Vec::new();
+        write_frame_sync(&mut frame, &reply)
+            .expect("bounded close batch must encode into a valid IPC frame");
+        let mut decoded: Reply = read_frame_sync(&mut frame.as_slice()).unwrap().unwrap();
+        let batch = close_batch_mut(&mut decoded).unwrap();
+
+        let summary = batch
+            .summary
+            .expect("bounded close batch must carry truthful summary counts");
+        assert_eq!(summary.total, 323);
+        assert_eq!(summary.submitted, 1);
+        assert_eq!(summary.filled, 1);
+        assert_eq!(summary.incomplete, 0);
+        assert_eq!(summary.unknown, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.unsubmitted, 320);
+        assert!(batch.omitted > 0);
+        let real_items: Vec<_> = batch
+            .items
+            .iter()
+            .filter(|item| !is_truncation_indicator(item))
+            .collect();
+        let truncation_indicators: Vec<_> = batch
+            .items
+            .iter()
+            .filter(|item| is_truncation_indicator(item))
+            .collect();
+        assert_eq!(truncation_indicators.len(), 1);
+        assert_eq!(real_items.len() + batch.omitted, 323);
+        assert!(batch.is_incomplete());
+
+        // Strict priority order: Submitted & Unknown first, then Failed, then Unsubmitted,
+        // followed by the truncation recovery/failure indicator.
+        assert_eq!(
+            real_items[0].instrument,
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+        );
+        match &real_items[0].outcome {
+            CloseBatchOutcome::Submitted(report) => {
+                assert_eq!(report.venue_order_id.as_str(), "98001");
+                assert_eq!(
+                    report.client_order_id.unwrap().as_str(),
+                    "VELO-CLS-BTC-FILLED"
+                );
+                assert_eq!(report.filled_qty, Quantity::from("0.0100"));
+            }
+            other => panic!("expected BTC Submitted at index 0, got {other:?}"),
+        }
+        assert_eq!(
+            real_items[1].instrument,
+            InstrumentId::from("ETH-USD-PERP.HYPERLIQUID")
+        );
+        assert!(matches!(
+            &real_items[1].outcome,
+            CloseBatchOutcome::Unknown(err) if err.message.contains("VELO-CLS-ETH-UNK")
+        ));
+        assert_eq!(
+            real_items[2].instrument,
+            InstrumentId::from("ARB-USD-PERP.HYPERLIQUID")
+        );
+        assert!(matches!(
+            &real_items[2].outcome,
+            CloseBatchOutcome::Failed(err) if err.code == "risk_rate_limited"
+        ));
+        assert!(
+            real_items[3..]
+                .iter()
+                .all(|item| item.outcome.is_unsubmitted()),
+            "remaining real items must be unsubmitted"
+        );
+
+        // Verify exact `8e9a681f` v7.0 client deserializes the bounded wire bytes cleanly!
+        let Legacy8e9a681fReply::CommandResult { result } = serde_json::from_slice(&bounded_json)
+            .expect("8e9a681f client must deserialize bounded large CloseBatch cleanly");
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy)) = result.exchange else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert_eq!(legacy.omitted, batch.omitted);
+        assert_eq!(legacy.items.len(), batch.items.len());
+        assert_eq!(
+            legacy.items[0].instrument,
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+        );
+        assert!(matches!(
+            &legacy.items[0].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Submitted(r)
+                if r.venue_order_id.as_str() == "98001" && r.filled_qty == Quantity::from("0.0100")
+        ));
+        assert!(matches!(
+            &legacy.items[1].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Unknown(err) if err.message.contains("VELO-CLS-ETH-UNK")
+        ));
+        assert!(
+            legacy.items[3..legacy.items.len() - 1].iter().all(|item| matches!(
+                &item.outcome,
+                Legacy8e9a681fCloseBatchOutcome::Failed(err) if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+            ))
+        );
+        assert!(matches!(
+            &legacy.items[legacy.items.len() - 1].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+        ));
+    }
+
+    #[test]
+    fn close_batch_overflowing_submitted_items_preserves_legacy_incomplete_exit_and_full_report() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE;
+
+        // Exact `8e9a681f` v7.0 wire schema + `main.rs:1265` legacy CLI incomplete check.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult { result: Legacy8e9a681fCommandResult },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            #[expect(dead_code)]
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(#[expect(dead_code)] CommandError),
+        }
+        let legacy_is_incomplete = |outcome: &Legacy8e9a681fCloseBatchOutcome| match outcome {
+            Legacy8e9a681fCloseBatchOutcome::Flat => false,
+            Legacy8e9a681fCloseBatchOutcome::Submitted(order) => {
+                order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+            }
+            Legacy8e9a681fCloseBatchOutcome::Failed(_)
+            | Legacy8e9a681fCloseBatchOutcome::Unknown(_) => true,
+        };
+
+        let mut items = Vec::with_capacity(350);
+        for index in 0..250 {
+            let sym = format!("SUB{index:03}-USD-PERP.HYPERLIQUID");
+            let report = OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from(sym.as_str()),
+                Some(ClientOrderId::from(
+                    format!("VELO-CLS-SUB-{index:03}").as_str(),
+                )),
+                VenueOrderId::new(format!("{}", 99_000 + index)),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                OrderStatus::Filled,
+                Quantity::from("0.0100"),
+                Quantity::from("0.0100"),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            );
+            items.push(CloseBatchItem {
+                instrument: InstrumentId::from(sym.as_str()),
+                outcome: CloseBatchOutcome::Submitted(report),
+            });
+        }
+        for index in 0..100 {
+            items.push(CloseBatchItem {
+                instrument: InstrumentId::from(
+                    format!("UNS{index:03}-USD-PERP.HYPERLIQUID").as_str(),
+                ),
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                    "Close batch deadline reached before submission; order was not submitted",
+                )),
+            });
+        }
+
+        let mut reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                    items,
+                ))),
+            },
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Saturate the bounded 128-slot `Reports` channel BEFORE calling
+        // `record_untruncated_close_report` so `Reports::send` is guaranteed to drop the event.
+        // Confirmed durable persistence MUST still write, flush, sync_data, and recover all 350 items!
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (reports, _report_rx) = Reports::capture_for_test_with_journal(journal_path.clone());
+        for i in 0..crate::reporting::TEST_LOG_CAPACITY {
+            reports.send(Report::Event(serde_json::json!({ "filler": i })));
+        }
+        assert_eq!(reports.dropped_count(), 0);
+
+        let persist_outcome = rt.block_on(record_untruncated_close_report(
+            &mut reply,
+            Environment::Testnet,
+            &reports,
+            Duration::from_secs(3),
+        ));
+        let CloseBatchPersistOutcome::Persisted(ref persisted) = persist_outcome else {
+            panic!(
+                "durable close-batch persistence must succeed even when Reports channel is 128/128 full, got: {persist_outcome:?}"
+            );
+        };
+        assert_eq!(persisted, &journal_path);
+        assert_eq!(
+            reports.dropped_count(),
+            1,
+            "Reports::send must have dropped the best-effort stream event due to full 128-cap queue"
+        );
+
+        limit_close_batch_reply_with_journal(&mut reply, persist_outcome.as_journal_status());
+        let wire = serde_json::to_vec(&reply).unwrap();
+        assert!(wire.len() <= MAX_FRAME_BYTES);
+        let mut frame = Vec::new();
+        write_frame_sync(&mut frame, &reply)
+            .expect("250-submitted + 100-unsubmitted batch must fit within 64 KiB IPC frame");
+        let mut decoded: Reply = read_frame_sync(&mut frame.as_slice()).unwrap().unwrap();
+        let batch = close_batch_mut(&mut decoded).unwrap();
+        let summary = batch.summary.unwrap();
+        assert_eq!(summary.total, 350);
+        assert_eq!(summary.submitted, 250);
+        assert_eq!(summary.filled, 250);
+        assert_eq!(summary.unsubmitted, 100);
+        assert!(batch.omitted >= 99);
+
+        // Exactly 1 reserved real `Unsubmitted` row AND 1 `Failed(close_response_truncated)`
+        // recovery indicator MUST remain alongside the kept `Submitted` rows so BOTH new CLI and
+        // legacy v7.0 clients exit non-zero AND operators receive the exact recovery journal path!
+        let kept_submitted = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+            .count();
+        let kept_unsubmitted = batch
+            .items
+            .iter()
+            .filter(|item| item.outcome.is_unsubmitted())
+            .count();
+        let truncation_indicators: Vec<&CommandError> = batch
+            .items
+            .iter()
+            .filter_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(kept_submitted > 50, "expected many kept Submitted receipts");
+        assert_eq!(
+            kept_unsubmitted, 1,
+            "must reserve exactly 1 real Unsubmitted sentinel when Tier 0 overflows"
+        );
+        assert_eq!(
+            truncation_indicators.len(),
+            1,
+            "mixed overflow must ALWAYS include the truncation recovery indicator row"
+        );
+        assert!(
+            truncation_indicators[0]
+                .message
+                .contains("durably persisted at")
+                && truncation_indicators[0]
+                    .message
+                    .contains("velod-testnet.close-batches.jsonl"),
+            "mixed overflow indicator must surface confirmed journal recovery path: {:?}",
+            truncation_indicators[0].message
+        );
+        assert_eq!(kept_submitted + kept_unsubmitted + batch.omitted, 350);
+        assert_eq!(kept_submitted + kept_unsubmitted + 1, batch.items.len());
+
+        // Exact `8e9a681f` v7.0 CLI check MUST evaluate incomplete -> non-zero exit!
+        let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+            serde_json::from_slice(&wire).unwrap();
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) = legacy_res.exchange
+        else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert_eq!(legacy_batch.omitted, batch.omitted);
+        assert!(
+            legacy_batch
+                .items
+                .iter()
+                .any(|item| legacy_is_incomplete(&item.outcome)),
+            "8e9a681f CLI MUST detect incomplete batch and exit non-zero"
+        );
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+        )));
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                    && err.message.contains("durably persisted at")
+        )));
+
+        // Reading back the durable JSONL journal from disk MUST recover ALL 350 items and ALL 250
+        // Submitted order IDs + filled quantities despite Reports channel saturation!
+        let raw_journal = std::fs::read_to_string(persisted).unwrap();
+        let lines: Vec<&str> = raw_journal.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record.event, "close_batch_receipt");
+        assert_eq!(record.environment, Environment::Testnet);
+        assert!(record.recorded_at_ms > 0);
+        let Reply::CommandResult { result, .. } = record.reply else {
+            panic!("expected persisted CommandResult");
+        };
+        let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+            panic!("expected persisted CloseBatch");
+        };
+        assert_eq!(persisted_batch.omitted, 0);
+        assert_eq!(
+            persisted_batch.items.len(),
+            350,
+            "durable journal must preserve all 350 items"
+        );
+        for (index, item) in persisted_batch.items.iter().enumerate().take(250) {
+            let CloseBatchOutcome::Submitted(report) = &item.outcome else {
+                panic!("expected persisted Submitted at {index}");
+            };
+            assert_eq!(
+                report.venue_order_id.as_str(),
+                format!("{}", 99_000 + index)
+            );
+            assert_eq!(
+                report.client_order_id.as_ref().map(|c| c.as_str()),
+                Some(format!("VELO-CLS-SUB-{index:03}").as_str())
+            );
+            assert_eq!(report.filled_qty, Quantity::from("0.0100"));
+        }
+
+        // Mixed overflow (250 Filled + 100 Unsubmitted) when durable persistence FAILS / TIMES OUT:
+        // must honestly report persistence failure (NEVER claim recovery) AND keep both new CLI
+        // and legacy 8e9a681f CLI exiting non-zero!
+        let mut timeout_reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(persisted_batch)),
+            },
+        };
+        let timeout_outcome = rt.block_on(record_untruncated_close_report(
+            &mut timeout_reply,
+            Environment::Testnet,
+            &reports,
+            Duration::ZERO,
+        ));
+        assert!(
+            matches!(
+                &timeout_outcome,
+                CloseBatchPersistOutcome::Failed(err) if err.kind() == io::ErrorKind::TimedOut
+            ),
+            "zero persistence budget must fail with TimedOut, got: {timeout_outcome:?}"
+        );
+        limit_close_batch_reply_with_journal(
+            &mut timeout_reply,
+            timeout_outcome.as_journal_status(),
+        );
+        let timeout_wire = serde_json::to_vec(&timeout_reply).unwrap();
+        assert!(timeout_wire.len() <= MAX_FRAME_BYTES);
+        let timeout_batch = close_batch_mut(&mut timeout_reply).unwrap();
+        assert!(timeout_batch.is_incomplete());
+        let timeout_indicator = timeout_batch
+            .items
+            .iter()
+            .find_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
+            })
+            .expect("mixed overflow on persistence timeout must emit truncation failure indicator");
+        assert!(
+            timeout_indicator
+                .message
+                .contains("durable receipt persistence failed")
+                && timeout_indicator.message.contains("timed out")
+                && !timeout_indicator.message.contains("durably persisted at"),
+            "mixed overflow on timeout must report failure, never claim recovery: {:?}",
+            timeout_indicator.message
+        );
+        let Legacy8e9a681fReply::CommandResult {
+            result: legacy_timeout_res,
+        } = serde_json::from_slice(&timeout_wire).unwrap();
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_timeout_batch)) =
+            legacy_timeout_res.exchange
+        else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert!(
+            legacy_timeout_batch
+                .items
+                .iter()
+                .any(|item| legacy_is_incomplete(&item.outcome)),
+            "8e9a681f CLI MUST exit non-zero on mixed overflow with persistence timeout"
+        );
+    }
+
+    #[test]
+    fn close_batch_pure_filled_overflow_appends_v70_truncation_sentinel_and_preserves_full_report()
+    {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult { result: Legacy8e9a681fCommandResult },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            #[expect(dead_code)]
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(#[expect(dead_code)] CommandError),
+        }
+
+        let mut items = Vec::with_capacity(250);
+        for index in 0..250 {
+            let sym = format!("FIL{index:03}-USD-PERP.HYPERLIQUID");
+            let report = OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from(sym.as_str()),
+                Some(ClientOrderId::from(
+                    format!("VELO-CLS-FIL-{index:03}").as_str(),
+                )),
+                VenueOrderId::new(format!("{}", 88_000 + index)),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                OrderStatus::Filled,
+                Quantity::from("0.0100"),
+                Quantity::from("0.0100"),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            );
+            items.push(CloseBatchItem {
+                instrument: InstrumentId::from(sym.as_str()),
+                outcome: CloseBatchOutcome::Submitted(report),
+            });
+        }
+
+        let mut reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                    items,
+                ))),
+            },
+        };
+
+        // Drop the `Reports` receiver BEFORE recording to simulate an exited/closed writer thread!
+        // Durable persistence MUST still succeed and preserve all 250 Filled order IDs on disk.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (reports, report_rx) = Reports::capture_for_test_with_journal(journal_path.clone());
+        drop(report_rx);
+        let persist_outcome = rt.block_on(record_untruncated_close_report(
+            &mut reply,
+            Environment::Testnet,
+            &reports,
+            Duration::from_secs(3),
+        ));
+        let CloseBatchPersistOutcome::Persisted(ref persisted) = persist_outcome else {
+            panic!(
+                "durable close-batch persistence must succeed even when Reports receiver is closed, got: {persist_outcome:?}"
+            );
+        };
+        assert_eq!(persisted, &journal_path);
+
+        limit_close_batch_reply_with_journal(&mut reply, persist_outcome.as_journal_status());
+        let wire = serde_json::to_vec(&reply).unwrap();
+        assert!(wire.len() <= MAX_FRAME_BYTES);
+        let mut frame = Vec::new();
+        write_frame_sync(&mut frame, &reply).expect("pure-filled overflow must fit 64 KiB frame");
+        let mut decoded: Reply = read_frame_sync(&mut frame.as_slice()).unwrap().unwrap();
+        let batch = close_batch_mut(&mut decoded).unwrap();
+        let summary = batch.summary.unwrap();
+        assert_eq!(summary.total, 250);
+        assert_eq!(summary.submitted, 250);
+        assert_eq!(summary.filled, 250);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.unsubmitted, 0);
+        assert!(batch.omitted > 0);
+        assert!(batch.is_incomplete());
+
+        let kept_real_filled = batch
+            .items
+            .iter()
+            .filter(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
+            .count();
+        let truncation_indicators: Vec<&CommandError> = batch
+            .items
+            .iter()
+            .filter_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(truncation_indicators.len(), 1);
+        assert!(
+            truncation_indicators[0]
+                .message
+                .contains("durably persisted at"),
+            "truncation indicator must reference confirmed durable journal: {:?}",
+            truncation_indicators[0].message
+        );
+        assert_eq!(kept_real_filled + batch.omitted, 250);
+
+        // Legacy 8e9a681f CLI MUST see the Failed(close_response_truncated) indicator and exit non-zero!
+        let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+            serde_json::from_slice(&wire).unwrap();
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) = legacy_res.exchange
+        else {
+            panic!("expected legacy CloseBatch");
+        };
+        assert_eq!(legacy_batch.omitted, batch.omitted);
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Submitted(order)
+                if order.order_status == OrderStatus::Filled
+                    && order.filled_qty == Quantity::from("0.0100")
+        )));
+        assert!(legacy_batch.items.iter().any(|item| matches!(
+            &item.outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+        )));
+
+        // Durable journal on disk preserves ALL 250 Filled order IDs even with closed Reports!
+        let raw_journal = std::fs::read_to_string(persisted).unwrap();
+        let lines: Vec<&str> = raw_journal.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+        let Reply::CommandResult { result, .. } = record.reply else {
+            panic!("expected persisted CommandResult");
+        };
+        let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+            panic!("expected persisted CloseBatch");
+        };
+        assert_eq!(persisted_batch.items.len(), 250);
+        let CloseBatchOutcome::Submitted(last_report) = &persisted_batch.items[249].outcome else {
+            panic!("expected persisted Submitted at index 249");
+        };
+        assert_eq!(last_report.venue_order_id.as_str(), "88249");
+        assert_eq!(
+            last_report.client_order_id.as_ref().map(|c| c.as_str()),
+            Some("VELO-CLS-FIL-249")
+        );
+    }
+
+    #[test]
+    fn close_batch_durable_persistence_reports_error_when_journal_path_unwritable() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+
+        let make_reply = || {
+            let items = (0..250)
+                .map(|index| {
+                    let sym = format!("ERR{index:03}-USD-PERP.HYPERLIQUID");
+                    let report = OrderStatusReport::new(
+                        AccountId::new("HYPERLIQUID-001"),
+                        InstrumentId::from(sym.as_str()),
+                        Some(ClientOrderId::from(
+                            format!("VELO-CLS-ERR-{index:03}").as_str(),
+                        )),
+                        VenueOrderId::new(format!("{}", 77_000 + index)),
+                        Some(OrderSide::Sell),
+                        OrderType::Market,
+                        TimeInForce::Ioc,
+                        OrderStatus::Filled,
+                        Quantity::from("0.0100"),
+                        Quantity::from("0.0100"),
+                        1.into(),
+                        2.into(),
+                        3.into(),
+                        None,
+                    );
+                    CloseBatchItem {
+                        instrument: InstrumentId::from(sym.as_str()),
+                        outcome: CloseBatchOutcome::Submitted(report),
+                    }
+                })
+                .collect();
+            Reply::CommandResult {
+                simulated: false,
+                result: CommandResult {
+                    command: velo_command::dsl::compile("close all").unwrap(),
+                    limit: None,
+                    quote: None,
+                    market_estimate: None,
+                    exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                        items,
+                    ))),
+                },
+            }
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Case 1: Target path is an existing directory (cannot be opened as a regular file).
+        let dir = tempfile::tempdir().unwrap();
+        let (dir_reports, _rx1) = Reports::capture_for_test_with_journal(dir.path().to_path_buf());
+        let mut reply_dir = make_reply();
+        let CloseBatchPersistOutcome::Failed(err) = rt.block_on(record_untruncated_close_report(
+            &mut reply_dir,
+            Environment::Testnet,
+            &dir_reports,
+            Duration::from_secs(3),
+        )) else {
+            panic!("pointing durable journal at a directory must return Failed");
+        };
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::IsADirectory
+            ),
+            "unexpected error kind for directory target: {err:?}"
+        );
+
+        // Case 2: Parent path is a regular file (cannot create directory beneath a file).
+        let blocker_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        let impossible_journal = blocker_file.join("close-batches.jsonl");
+        let (file_parent_reports, _rx2) =
+            Reports::capture_for_test_with_journal(impossible_journal);
+        let mut reply_parent = make_reply();
+        let parent_outcome = rt.block_on(record_untruncated_close_report(
+            &mut reply_parent,
+            Environment::Testnet,
+            &file_parent_reports,
+            Duration::from_secs(3),
+        ));
+        assert!(
+            matches!(parent_outcome, CloseBatchPersistOutcome::Failed(_)),
+            "unwritable parent path must return Failed rather than falsely claiming persistence"
+        );
+
+        // When durable persistence failed, truncation indicator must honestly state persistence
+        // failed instead of claiming receipts were persisted.
+        limit_close_batch_reply_with_journal(&mut reply_parent, parent_outcome.as_journal_status());
+        let batch = close_batch_mut(&mut reply_parent).unwrap();
+        let indicator = batch
+            .items
+            .iter()
+            .find_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
+            })
+            .expect("pure-filled overflow must still append v7.0 truncation indicator");
+        assert!(
+            indicator
+                .message
+                .contains("durable receipt persistence failed"),
+            "indicator must honestly report durable persistence failure: {:?}",
+            indicator.message
+        );
+    }
+
+    #[test]
+    fn close_batch_durable_journal_isolates_torn_unterminated_jsonl_tail() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+
+        // Pre-seed journal with a torn, unterminated partial line (simulating a prior crash).
+        std::fs::write(&journal_path, br#"{"torn":true,"partial":"#).unwrap();
+
+        let btc_report = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Some(ClientOrderId::from("VELO-CLS-TORN-BTC")),
+            VenueOrderId::new("99111"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            Quantity::from("0.2500"),
+            Quantity::from("0.2500"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let mut reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: velo_command::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                    vec![
+                        CloseBatchItem {
+                            instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                            outcome: CloseBatchOutcome::Submitted(btc_report),
+                        },
+                        CloseBatchItem {
+                            instrument: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+                            outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                                "order_outcome_unknown",
+                                "Close order VELO-CLS-TORN-ETH timed out",
+                            )),
+                        },
+                    ],
+                ))),
+            },
+        };
+
+        let (reports, _rx) = Reports::capture_for_test_with_journal(journal_path.clone());
+        let outcome = rt.block_on(record_untruncated_close_report(
+            &mut reply,
+            Environment::Testnet,
+            &reports,
+            Duration::from_secs(3),
+        ));
+        assert!(
+            matches!(outcome, CloseBatchPersistOutcome::Persisted(ref p) if p == &journal_path),
+            "expected durable persistence to isolate torn tail and succeed, got: {outcome:?}"
+        );
+
+        let raw = std::fs::read_to_string(&journal_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "torn prior line must be isolated on line 0 and new batch cleanly on line 1"
+        );
+        assert_eq!(lines[0], r#"{"torn":true,"partial":"#);
+        let record: DurableCloseBatchRecord = serde_json::from_str(lines[1])
+            .expect("newly persisted batch after torn tail must parse cleanly as JSONL");
+        let Reply::CommandResult { result, .. } = record.reply else {
+            panic!("expected CommandResult");
+        };
+        let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+            panic!("expected CloseBatch");
+        };
+        assert_eq!(batch.items.len(), 2);
+        let CloseBatchOutcome::Submitted(btc) = &batch.items[0].outcome else {
+            panic!("expected BTC Submitted");
+        };
+        assert_eq!(btc.venue_order_id.as_str(), "99111");
+        assert_eq!(
+            btc.client_order_id.as_ref().map(|c| c.as_str()),
+            Some("VELO-CLS-TORN-BTC")
+        );
+        assert_eq!(btc.filled_qty, Quantity::from("0.2500"));
+        assert!(matches!(
+            &batch.items[1].outcome,
+            CloseBatchOutcome::Unknown(err) if err.message.contains("VELO-CLS-TORN-ETH")
+        ));
+    }
+
+    #[test]
+    fn close_batch_journal_writer_rejects_expired_unstarted_write_before_touching_disk() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let writer = crate::reporting::CloseBatchJournalWriter::new();
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+
+        // Pause only the FIRST write inside its write/sync step so a second write sits unstarted
+        // in the queue until its deadline expires.
+        writer.set_write_hook(Arc::new(move |_| {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        }));
+
+        let first_line = b"{\"job\":1,\"venue_order_id\":\"99001\"}\n".to_vec();
+        let second_line = b"{\"job\":2,\"venue_order_id\":\"99002\"}\n".to_vec();
+
+        let first_rx = writer
+            .enqueue(
+                journal_path.clone(),
+                first_line,
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first job should enter write/sync hook");
+
+        // Enqueue second job whose deadline expires while the first job is still in flight.
+        let second_rx = writer
+            .enqueue(
+                journal_path.clone(),
+                second_line,
+                std::time::Instant::now() + Duration::from_millis(60),
+            )
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(120));
+        // Now release job 1; job 2 is already expired when dequeued and must NOT touch disk.
+        let _ = release_tx.send(());
+
+        let first_result = first_rx.blocking_recv().expect("job 1 reply channel");
+        assert!(first_result.is_ok(), "job 1 must succeed: {first_result:?}");
+
+        let second_result = second_rx.blocking_recv().expect("job 2 reply channel");
+        let err = second_result
+            .expect_err("expired unstarted job 2 must be rejected with TimedOut before writing");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "write hook must NEVER be invoked for expired unstarted job 2"
+        );
+
+        let contents = std::fs::read_to_string(&journal_path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "only job 1 may be written to disk");
+        assert!(lines[0].contains("99001"));
+        assert!(
+            !contents.contains("99002"),
+            "expired unstarted job 2 payload must NEVER be written to disk"
+        );
+
+        assert!(
+            writer.shutdown_bounded(Duration::from_secs(1)),
+            "writer should shut down cleanly once idle"
+        );
     }
 }

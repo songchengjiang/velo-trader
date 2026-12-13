@@ -18,7 +18,7 @@ use velo_command::protocol::{CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchStatus, Co
 use crate::intent_db::VeloIntentDatabase;
 
 use super::{
-    CancelBatchSubscription, LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_EVENT_PATTERN,
+    LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_EVENT_PATTERN, OrderEventSubscription,
     VENUE_QUERY_TIMEOUT,
 };
 
@@ -151,7 +151,7 @@ impl LiveNodeContext {
                 }
             });
             msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
-            let _subscription = CancelBatchSubscription(handler);
+            let _subscription = OrderEventSubscription(handler);
             let cancel_deadline =
                 deadline.min(tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT);
             for (inst_id, cancels) in cancels_by_instrument {

@@ -938,6 +938,11 @@ pub const CANCEL_BATCH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 /// in the background. Strictly below `NUKE_CLI_TIMEOUT` (70s) to leave IPC framing headroom.
 pub const NUKE_INLINE_WAIT: Duration = Duration::from_secs(55);
 
+/// Maximum wall-clock budget `velod` spends executing a `close all` batch before stopping
+/// further submissions and returning verifiable per-position results.
+/// Strictly below CLI `EXCHANGE_CLOSE_TIMEOUT` (40s) to leave IPC framing headroom.
+pub const CLOSE_BATCH_DEADLINE_BUDGET: Duration = Duration::from_secs(34);
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelBatchResult {
     pub canceled: usize,
@@ -966,11 +971,120 @@ pub enum CancelBatchStatus {
     NotSent,
 }
 
+/// Canonical error code indicating a `close all` leg was guaranteed not submitted because the
+/// batch deadline budget expired before submission.
+pub const CLOSE_UNSUBMITTED_DEADLINE_CODE: &str = "close_deadline_exceeded";
+
+/// Canonical error code indicating a `close all` leg was guaranteed not submitted because the
+/// requesting IPC client disconnected before submission.
+pub const CLOSE_UNSUBMITTED_DISCONNECTED_CODE: &str = "client_disconnected";
+
+/// Canonical error code indicating a `close all` leg was guaranteed not submitted because the
+/// 64 KiB IPC response frame budget for submitted receipts was reached before submission.
+pub const CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE: &str = "close_response_budget_exceeded";
+
+/// Canonical error code carried on a synthetic v7.0-compatible indicator row when a `CloseBatch`
+/// reply had to omit receipts to stay within the 64 KiB IPC frame cap and no other incomplete
+/// item was present.
+pub const CLOSE_RESPONSE_TRUNCATED_CODE: &str = "close_response_truncated";
+
+/// Returns `true` when `error` denotes a `close all` leg that was stopped before submission
+/// (guaranteed never sent to the venue).
+#[must_use]
+pub fn is_unsubmitted_close_error(error: &CommandError) -> bool {
+    matches!(
+        error.code.as_str(),
+        CLOSE_UNSUBMITTED_DEADLINE_CODE
+            | CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+            | CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE
+    )
+}
+
+/// Truthful per-category counts for an entire `close all` batch before any IPC frame truncation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CloseBatchSummary {
+    pub total: usize,
+    pub submitted: usize,
+    pub filled: usize,
+    pub incomplete: usize,
+    pub unknown: usize,
+    pub failed: usize,
+    pub unsubmitted: usize,
+    #[serde(default)]
+    pub flat: usize,
+}
+
+impl CloseBatchSummary {
+    /// Computes exact batch counts from the complete pre-truncation list of [`CloseBatchItem`]s.
+    #[must_use]
+    pub fn from_items(items: &[CloseBatchItem]) -> Self {
+        let mut summary = Self {
+            total: items.len(),
+            ..Self::default()
+        };
+        for item in items {
+            match &item.outcome {
+                CloseBatchOutcome::Flat => summary.flat += 1,
+                CloseBatchOutcome::Submitted(order) => {
+                    summary.submitted += 1;
+                    if is_incomplete_close_order(order) {
+                        summary.incomplete += 1;
+                    } else {
+                        summary.filled += 1;
+                    }
+                }
+                CloseBatchOutcome::Unknown(_) => summary.unknown += 1,
+                CloseBatchOutcome::Failed(error) if is_unsubmitted_close_error(error) => {
+                    summary.unsubmitted += 1;
+                }
+                CloseBatchOutcome::Failed(_) => summary.failed += 1,
+            }
+        }
+        summary
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CloseBatchResult {
     pub items: Vec<CloseBatchItem>,
     #[serde(default)]
     pub omitted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<CloseBatchSummary>,
+}
+
+impl CloseBatchResult {
+    /// Builds a [`CloseBatchResult`] carrying exact pre-truncation summary counts.
+    #[must_use]
+    pub fn from_items(items: Vec<CloseBatchItem>) -> Self {
+        let summary = CloseBatchSummary::from_items(&items);
+        Self {
+            items,
+            omitted: 0,
+            summary: Some(summary),
+        }
+    }
+
+    /// Returns the authoritative summary counts, falling back to counting `self.items` for
+    /// legacy `7.0` replies that omit the additive `summary` field.
+    #[must_use]
+    pub fn effective_summary(&self) -> CloseBatchSummary {
+        self.summary
+            .unwrap_or_else(|| CloseBatchSummary::from_items(&self.items))
+    }
+
+    /// Returns `true` when any position in the batch was omitted, unsubmitted, unknown, failed,
+    /// or submitted without a confirmed complete fill.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        let summary = self.effective_summary();
+        self.omitted > 0
+            || summary.incomplete > 0
+            || summary.unknown > 0
+            || summary.failed > 0
+            || summary.unsubmitted > 0
+            || self.items.iter().any(|item| item.outcome.is_incomplete())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -979,6 +1093,19 @@ pub struct CloseBatchItem {
     pub outcome: CloseBatchOutcome,
 }
 
+/// Returns `true` when a live close order receipt has not confirmed a complete fill for the
+/// requested close quantity.
+#[must_use]
+pub fn is_incomplete_close_order(order: &OrderStatusReport) -> bool {
+    order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
+}
+
+/// Outcome of a single position in a `close all` batch.
+///
+/// Preserves the exact IPC v7.0 wire enum variants (`flat`, `submitted`, `failed`, `unknown`).
+/// Deadline/disconnect-unsubmitted legs are encoded via [`CloseBatchOutcome::unsubmitted`] on
+/// `Failed` with a canonical unsubmitted error code so v7.0 clients deserialize the full batch
+/// without losing submitted or unknown receipts.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 #[expect(
@@ -993,12 +1120,28 @@ pub enum CloseBatchOutcome {
 }
 
 impl CloseBatchOutcome {
+    /// Constructs a v7.0 wire-compatible unsubmitted close outcome using the `Failed` wire
+    /// variant with a canonical unsubmitted error code.
+    #[must_use]
+    pub fn unsubmitted(error: CommandError) -> Self {
+        debug_assert!(
+            is_unsubmitted_close_error(&error),
+            "unsubmitted CloseBatchOutcome must carry a canonical unsubmitted error code: {error:?}"
+        );
+        Self::Failed(error)
+    }
+
+    /// Returns `true` when this outcome represents a target position guaranteed not submitted
+    /// because execution stopped due to deadline exhaustion or client disconnect.
+    #[must_use]
+    pub fn is_unsubmitted(&self) -> bool {
+        matches!(self, Self::Failed(error) if is_unsubmitted_close_error(error))
+    }
+
     pub fn is_incomplete(&self) -> bool {
         match self {
             Self::Flat => false,
-            Self::Submitted(order) => {
-                order.order_status != OrderStatus::Filled || order.filled_qty < order.quantity
-            }
+            Self::Submitted(order) => is_incomplete_close_order(order),
             Self::Failed(_) | Self::Unknown(_) => true,
         }
     }
@@ -1732,5 +1875,283 @@ mod tests {
             serde_json::from_str::<Legacy70IpcRequest>(&wire_str).is_err(),
             "legacy 7.0 IpcRequest must reject GuardedCommand before dispatch: {wire_str}"
         );
+    }
+
+    #[test]
+    fn close_order_incompleteness_and_unsubmitted_batch_outcome_round_trip() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, VenueOrderId},
+        };
+
+        let make_report = |status: OrderStatus, filled: &str| {
+            OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                Some(ClientOrderId::from("CLS-001")),
+                VenueOrderId::new("90001"),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                status,
+                Quantity::from("0.010"),
+                Quantity::from(filled),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            )
+        };
+
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Accepted,
+            "0.000"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::PartiallyFilled,
+            "0.004"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Canceled,
+            "0.004"
+        )));
+        assert!(is_incomplete_close_order(&make_report(
+            OrderStatus::Filled,
+            "0.004"
+        )));
+        assert!(!is_incomplete_close_order(&make_report(
+            OrderStatus::Filled,
+            "0.010"
+        )));
+
+        let unsubmitted = CloseBatchOutcome::unsubmitted(CommandError::new(
+            CLOSE_UNSUBMITTED_DEADLINE_CODE,
+            "Close batch deadline reached before submission; order was not submitted",
+        ));
+        assert!(unsubmitted.is_incomplete());
+        assert!(unsubmitted.is_unsubmitted());
+        let encoded = serde_json::to_value(&unsubmitted).unwrap();
+        assert_eq!(encoded["status"], "failed");
+        assert_eq!(encoded["data"]["code"], CLOSE_UNSUBMITTED_DEADLINE_CODE);
+        let decoded: CloseBatchOutcome = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.is_unsubmitted());
+        assert!(matches!(
+            decoded,
+            CloseBatchOutcome::Failed(ref err) if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+        ));
+
+        let budget_unsubmitted = CloseBatchOutcome::unsubmitted(CommandError::new(
+            CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
+            "Close batch IPC response frame budget reached before submission; order was not submitted",
+        ));
+        assert!(budget_unsubmitted.is_unsubmitted());
+        assert!(budget_unsubmitted.is_incomplete());
+        let budget_batch = CloseBatchResult::from_items(vec![CloseBatchItem {
+            instrument: InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
+            outcome: budget_unsubmitted,
+        }]);
+        assert_eq!(budget_batch.effective_summary().unsubmitted, 1);
+        assert_eq!(budget_batch.effective_summary().failed, 0);
+        assert!(budget_batch.is_incomplete());
+    }
+
+    #[test]
+    fn close_batch_wire_format_remains_v70_compatible_with_8e9a681f_clients() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, VenueOrderId},
+        };
+
+        // Exact `8e9a681f` (protocol v7.0) wire schema: NO `Unsubmitted` variant, NO `summary` field.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Legacy8e9a681fReply {
+            CommandResult {
+                simulated: bool,
+                result: Legacy8e9a681fCommandResult,
+            },
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct Legacy8e9a681fCommandResult {
+            exchange: Option<Legacy8e9a681fExchangeResult>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+        enum Legacy8e9a681fExchangeResult {
+            CloseBatch(Legacy8e9a681fCloseBatchResult),
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct Legacy8e9a681fCloseBatchResult {
+            items: Vec<Legacy8e9a681fCloseBatchItem>,
+            #[serde(default)]
+            omitted: usize,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct Legacy8e9a681fCloseBatchItem {
+            instrument: InstrumentId,
+            outcome: Legacy8e9a681fCloseBatchOutcome,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+        )]
+        enum Legacy8e9a681fCloseBatchOutcome {
+            Flat,
+            Submitted(OrderStatusReport),
+            Failed(CommandError),
+            Unknown(CommandError),
+        }
+
+        let make_report = |sym: &str, vid: &str, cid: &str, status: OrderStatus, filled: &str| {
+            OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                InstrumentId::from(sym),
+                Some(ClientOrderId::from(cid)),
+                VenueOrderId::new(vid),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                status,
+                Quantity::from("0.010"),
+                Quantity::from(filled),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            )
+        };
+
+        let mut batch = CloseBatchResult::from_items(vec![
+            CloseBatchItem {
+                instrument: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::Submitted(make_report(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                    "90001",
+                    "VELO-CLS-BTC",
+                    OrderStatus::Filled,
+                    "0.010",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::Submitted(make_report(
+                    "ETH-USD-PERP.HYPERLIQUID",
+                    "90002",
+                    "VELO-CLS-ETH",
+                    OrderStatus::Canceled,
+                    "0.004",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("ARB-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::Unknown(CommandError::new(
+                    "order_outcome_unknown",
+                    "Close order VELO-CLS-ARB timed out awaiting confirmation",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("DOGE-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::Failed(CommandError::new(
+                    "risk_rate_limited",
+                    "Order submit rate limit exceeded",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                    "Close batch deadline reached before submission; order was not submitted",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("AVAX-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::unsubmitted(CommandError::new(
+                    CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
+                    "Client disconnected before submission; order was not submitted",
+                )),
+            },
+            CloseBatchItem {
+                instrument: InstrumentId::from("OP-USD-PERP.HYPERLIQUID"),
+                outcome: CloseBatchOutcome::Flat,
+            },
+        ]);
+        // Simulate a truncated large batch carrying additive summary + omitted count.
+        batch.omitted = 120;
+        if let Some(summary) = &mut batch.summary {
+            summary.total += 120;
+            summary.unsubmitted += 120;
+        }
+        assert!(batch.is_incomplete());
+
+        let reply = Reply::CommandResult {
+            simulated: false,
+            result: CommandResult {
+                command: crate::dsl::compile("close all").unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(ExchangeResult::CloseBatch(batch)),
+            },
+        };
+
+        let wire = serde_json::to_vec(&reply).unwrap();
+        let Legacy8e9a681fReply::CommandResult { simulated, result } =
+            serde_json::from_slice(&wire)
+                .expect("8e9a681f v7.0 client must deserialize CloseBatch without unknown variant");
+        assert!(!simulated);
+        let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) = result.exchange else {
+            panic!("expected CloseBatch");
+        };
+        assert_eq!(legacy_batch.omitted, 120);
+        assert_eq!(legacy_batch.items.len(), 7);
+        assert_eq!(
+            legacy_batch.items[0].instrument,
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")
+        );
+        match &legacy_batch.items[0].outcome {
+            Legacy8e9a681fCloseBatchOutcome::Submitted(report) => {
+                assert_eq!(report.venue_order_id.as_str(), "90001");
+                assert_eq!(report.client_order_id.unwrap().as_str(), "VELO-CLS-BTC");
+                assert_eq!(report.filled_qty, Quantity::from("0.010"));
+            }
+            other => panic!("expected BTC Submitted, got {other:?}"),
+        }
+        match &legacy_batch.items[1].outcome {
+            Legacy8e9a681fCloseBatchOutcome::Submitted(report) => {
+                assert_eq!(report.venue_order_id.as_str(), "90002");
+                assert_eq!(report.order_status, OrderStatus::Canceled);
+                assert_eq!(report.filled_qty, Quantity::from("0.004"));
+            }
+            other => panic!("expected ETH Submitted partial, got {other:?}"),
+        }
+        match &legacy_batch.items[2].outcome {
+            Legacy8e9a681fCloseBatchOutcome::Unknown(err) => {
+                assert!(err.message.contains("VELO-CLS-ARB"));
+            }
+            other => panic!("expected ARB Unknown, got {other:?}"),
+        }
+        assert!(matches!(
+            &legacy_batch.items[3].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err) if err.code == "risk_rate_limited"
+        ));
+        assert!(matches!(
+            &legacy_batch.items[4].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err) if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
+        ));
+        assert!(matches!(
+            &legacy_batch.items[5].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Failed(err) if err.code == CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+        ));
+        assert!(matches!(
+            &legacy_batch.items[6].outcome,
+            Legacy8e9a681fCloseBatchOutcome::Flat
+        ));
     }
 }
