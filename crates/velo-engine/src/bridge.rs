@@ -490,6 +490,10 @@ pub enum BridgeMode {
         latency_ns: u64,
         /// Strict next-frame command buffer (flushed in Phase A of subsequent frames).
         next_frame_buffer: VecDeque<ScheduledCommand>,
+        /// Latency-delayed `CancelChild` actions scheduled when a strategy faults with an open
+        /// smart-order child under `latency_ns > 0` (flushed strictly on frame arrival without
+        /// re-enabling callbacks or submitting any new slices).
+        pending_fault_cancels: VecDeque<(u64, String, SmartOrderAction)>,
         /// Frame `k`'s book deltas cached during Phase A until Phase B (`on_quote`).
         pending_deltas: Option<Box<OrderBookDeltas>>,
         /// Execution events emitted during Phase A (or resting fills) awaiting Phase B delivery.
@@ -686,6 +690,7 @@ impl VeloStrategyBridge {
                 handler,
                 latency_ns: latency_ms.saturating_mul(1_000_000),
                 next_frame_buffer: VecDeque::new(),
+                pending_fault_cancels: VecDeque::new(),
                 pending_deltas: None,
                 pending_exec_events: Vec::new(),
                 pending_command_rejections: Vec::new(),
@@ -1474,6 +1479,46 @@ impl VeloStrategyBridge {
         }
     }
 
+    /// Flushes any latency-delayed post-fault smart-order `CancelChild` actions whose
+    /// `eligible_ts_ns <= current_ts_ns`, strictly without delivering callbacks or submitting new
+    /// child slices to the faulted strategy.
+    fn flush_pending_fault_cancels(&mut self, current_ts_ns: u64) {
+        let mut due = Vec::new();
+        if let BridgeMode::Backtest {
+            pending_fault_cancels,
+            ..
+        } = &mut self.mode
+        {
+            while let Some((eligible_ts_ns, _, _)) = pending_fault_cancels.front() {
+                if *eligible_ts_ns <= current_ts_ns {
+                    if let Some((_, parent_id, action)) = pending_fault_cancels.pop_front() {
+                        due.push((parent_id, action));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let ts_now = UnixNanos::from(current_ts_ns);
+        let now_ms = current_ts_ns / 1_000_000;
+        let quote_tick = DataActorNative::cache_rc(self)
+            .borrow()
+            .quote(&self.subscriptions.instrument_id)
+            .copied();
+        for (parent_id, action) in due {
+            self.execute_backtest_smart_order_actions(
+                &parent_id,
+                vec![action],
+                quote_tick,
+                ts_now,
+                now_ms,
+            );
+        }
+    }
+
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
@@ -1767,7 +1812,7 @@ impl VeloStrategyBridge {
             if let Some(filter) = &self.instance_filter {
                 filter.frozen.store(true, Ordering::Release);
             }
-            let smart_orders = match &mut self.mode {
+            let (smart_orders, latency_ns) = match &mut self.mode {
                 BridgeMode::Backtest {
                     faulted,
                     pending_deltas,
@@ -1775,6 +1820,7 @@ impl VeloStrategyBridge {
                     pending_command_rejections,
                     pending_smart_order_outcomes,
                     smart_orders,
+                    latency_ns,
                     ..
                 } => {
                     *faulted = true;
@@ -1782,9 +1828,9 @@ impl VeloStrategyBridge {
                     pending_exec_events.clear();
                     pending_command_rejections.clear();
                     pending_smart_order_outcomes.clear();
-                    smart_orders.clone()
+                    (smart_orders.clone(), *latency_ns)
                 }
-                BridgeMode::Live { .. } => None,
+                BridgeMode::Live { .. } => (None, 0),
             };
             // Discard all unsubmitted scheduled commands and immediately release their risk
             // reservations so a faulted strategy can neither fill later nor starve healthy peers.
@@ -1794,7 +1840,8 @@ impl VeloStrategyBridge {
                 .store(0, Ordering::Relaxed);
             // Immediately fence & cancel all active parent smart orders owned by this faulted
             // instance so between-slice parents release reservations immediately and resting open
-            // children submit cancellation and reconcile cleanly without advancing another slice.
+            // children submit cancellation (honoring simulated `latency_ns` when configured) and
+            // reconcile cleanly without advancing another slice.
             if let Some(so) = smart_orders {
                 let ts_now = if frame_ts_ns > 0 {
                     UnixNanos::from(frame_ts_ns)
@@ -1814,10 +1861,31 @@ impl VeloStrategyBridge {
                     &self.risk_gate,
                     now_ms,
                 );
-                for (parent_id, actions) in cancels {
-                    self.execute_backtest_smart_order_actions(
-                        &parent_id, actions, quote_tick, ts_now, now_ms,
-                    );
+                if latency_ns > 0 {
+                    let eligible_ts_ns = ts_now.as_u64().saturating_add(latency_ns);
+                    if let BridgeMode::Backtest {
+                        pending_fault_cancels,
+                        ..
+                    } = &mut self.mode
+                    {
+                        for (parent_id, actions) in cancels {
+                            for action in actions {
+                                if matches!(action, SmartOrderAction::CancelChild { .. }) {
+                                    pending_fault_cancels.push_back((
+                                        eligible_ts_ns,
+                                        parent_id.clone(),
+                                        action,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (parent_id, actions) in cancels {
+                        self.execute_backtest_smart_order_actions(
+                            &parent_id, actions, quote_tick, ts_now, now_ms,
+                        );
+                    }
                 }
             }
             return;
@@ -1969,12 +2037,14 @@ impl VeloStrategyBridge {
             BridgeMode::Backtest {
                 handler,
                 pending_deltas,
+                pending_fault_cancels,
                 frozen,
                 smart_orders,
                 ..
             } => {
                 *frozen = true;
                 *pending_deltas = None;
+                pending_fault_cancels.clear();
                 let _ = handler.take_startup_commands();
                 smart_orders.clone()
             }
@@ -2050,10 +2120,13 @@ impl DataActor for VeloStrategyBridge {
         let is_backtest = matches!(self.mode, BridgeMode::Backtest { .. });
 
         if let BridgeMode::Backtest {
-            next_frame_buffer, ..
-        } = &self.mode
+            next_frame_buffer,
+            pending_fault_cancels,
+            ..
+        } = &mut self.mode
         {
             // Final-frame guarantee: do NOT submit buffered commands when engine stops!
+            pending_fault_cancels.clear();
             self.telemetry
                 .pending_unsubmitted_commands
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
@@ -2108,14 +2181,19 @@ impl DataActor for VeloStrategyBridge {
             BridgeMode::Backtest {
                 faulted, frozen, ..
             } => {
-                if *faulted || *frozen {
+                let ts_ns = deltas.ts_event.as_u64();
+                let is_faulted = *faulted;
+                let is_frozen = *frozen;
+                if is_faulted && !is_frozen {
+                    self.flush_pending_fault_cancels(ts_ns);
+                }
+                if is_faulted || is_frozen {
                     return Ok(());
                 }
                 if !self.is_backtest_activated() {
                     return Ok(());
                 }
                 // Phase A: flush prior-frame commands against frame k's newly applied book!
-                let ts_ns = deltas.ts_event.as_u64();
                 self.flush_backtest_next_frame_buffer(ts_ns);
                 if let BridgeMode::Backtest { pending_deltas, .. } = &mut self.mode {
                     *pending_deltas = Some(Box::new(deltas.clone()));
@@ -2144,13 +2222,18 @@ impl DataActor for VeloStrategyBridge {
             BridgeMode::Backtest {
                 faulted, frozen, ..
             } => {
-                if *faulted || *frozen {
+                let ts_ns = quote.ts_event.as_u64();
+                let is_faulted = *faulted;
+                let is_frozen = *frozen;
+                if is_faulted && !is_frozen {
+                    self.flush_pending_fault_cancels(ts_ns);
+                }
+                if is_faulted || is_frozen {
                     return Ok(());
                 }
                 if !self.is_backtest_activated() {
                     return Ok(());
                 }
-                let ts_ns = quote.ts_event.as_u64();
                 let wants_deltas = self.subscriptions.book_deltas;
                 let wants_quotes = self.subscriptions.quotes;
 

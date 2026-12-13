@@ -1856,7 +1856,10 @@ impl LiveNodeContext {
             native_unconfirmed_count,
             account_configured: self.connection_gate.is_some(),
             execution_connected,
-            last_error: self.last_reconcile_error.borrow().clone(),
+            last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
+                self.smart_order_manager()
+                    .and_then(|mgr| mgr.last_deferred_recovery_error())
+            }),
             db: self.db_health(),
             nuke_task,
         }
@@ -2082,7 +2085,7 @@ impl LiveNodeContext {
                 if let Some(mgr) = self.smart_order_manager() {
                     mgr.on_resume();
                     if !self.risk_gate.account_reconcile_blocking() {
-                        mgr.complete_deferred_startup_recovery(self);
+                        let _ = mgr.complete_deferred_startup_recovery(self);
                     }
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
@@ -4494,7 +4497,7 @@ impl LiveNodeContext {
                 if !self.risk_gate.account_reconcile_blocking()
                     && let Some(mgr) = self.smart_order_manager()
                 {
-                    mgr.complete_deferred_startup_recovery(self);
+                    let _ = mgr.complete_deferred_startup_recovery(self);
                 }
                 Ok(())
             }

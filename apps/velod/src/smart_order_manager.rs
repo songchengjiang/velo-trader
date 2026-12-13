@@ -134,6 +134,9 @@ struct ManagerState {
     latest_quotes: HashMap<InstrumentId, QuoteTick>,
     last_persist_errors: HashMap<String, String>,
     next_persist_retry_at: Option<Instant>,
+    last_deferred_recovery_error: Option<String>,
+    deferred_recovery_error_count: u64,
+    next_deferred_recovery_retry_at: Option<Instant>,
     attached: Option<AttachedRuntime>,
 }
 
@@ -227,6 +230,9 @@ impl SmartOrderManager {
         st.latest_quotes.clear();
         st.last_persist_errors.clear();
         st.next_persist_retry_at = None;
+        st.last_deferred_recovery_error = None;
+        st.deferred_recovery_error_count = 0;
+        st.next_deferred_recovery_retry_at = None;
         st.attached = Some(AttachedRuntime {
             ctx: ctx.clone(),
             event_tx,
@@ -258,6 +264,9 @@ impl SmartOrderManager {
         st.latest_quotes.clear();
         st.last_persist_errors.clear();
         st.next_persist_retry_at = None;
+        st.last_deferred_recovery_error = None;
+        st.deferred_recovery_error_count = 0;
+        st.next_deferred_recovery_retry_at = None;
     }
 
     /// Shuts down the manager cleanly during daemon exit.
@@ -266,12 +275,35 @@ impl SmartOrderManager {
     }
 
     /// Returns `true` if any non-terminal smart-order parent (`Active`, `Paused`, or `Canceling`)
-    /// is currently managed, or any terminal parent still has a pending SQLite persistence retry.
+    /// is currently managed, or any terminal parent still has a pending SQLite persistence retry,
+    /// or deferred startup recovery is still retrying after a SQLite read failure.
     /// Used by UX-1 `disconnect` fail-closed guards.
     #[must_use]
     pub fn has_active_parents(&self) -> bool {
         let st = self.state.borrow();
-        st.parents.values().any(|p| p.status.is_active()) || !st.last_persist_errors.is_empty()
+        st.parents.values().any(|p| p.status.is_active())
+            || !st.last_persist_errors.is_empty()
+            || st.last_deferred_recovery_error.is_some()
+    }
+
+    /// Returns the most recent SQLite read failure observed during
+    /// [`Self::complete_deferred_startup_recovery`], if deferred recovery is still pending retry.
+    #[must_use]
+    pub fn last_deferred_recovery_error(&self) -> Option<String> {
+        self.state.borrow().last_deferred_recovery_error.clone()
+    }
+
+    /// Returns the total number of SQLite read failures observed during
+    /// [`Self::complete_deferred_startup_recovery`] since context attachment.
+    #[must_use]
+    pub fn deferred_recovery_error_count(&self) -> u64 {
+        self.state.borrow().deferred_recovery_error_count
+    }
+
+    /// Returns the number of smart-order parents still parked in `awaiting_startup_reconcile`.
+    #[must_use]
+    pub fn awaiting_startup_reconcile_count(&self) -> usize {
+        self.state.borrow().awaiting_startup_reconcile.len()
     }
 
     fn current_ctx(&self) -> Result<LiveNodeContext, CommandError> {
@@ -931,7 +963,8 @@ impl SmartOrderManager {
                         let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
                         let active_cid = ClientOrderId::from(active_cid_str.as_str());
                         if let Some(parent) = parents.get_mut(&parent_id) {
-                            parent.awaiting_cancel_confirm = true;
+                            parent.awaiting_cancel_confirm =
+                                inst_id.is_some() && !reject_paper_cancel;
                         }
                         children.entry(active_cid).or_insert_with(|| ChildTrack {
                             parent_id: parent_id.clone(),
@@ -1118,7 +1151,7 @@ impl SmartOrderManager {
                     let inst_id = current.instrument_id.parse::<InstrumentId>().ok();
                     let active_cid = ClientOrderId::from(active_cid_str.as_str());
                     let parent = st.parents.get_mut(parent_id).expect("parent checked above");
-                    parent.awaiting_cancel_confirm = true;
+                    parent.awaiting_cancel_confirm = inst_id.is_some();
                     st.children.entry(active_cid).or_insert_with(|| ChildTrack {
                         parent_id: parent_id.to_owned(),
                         allocated_notional: Decimal::ZERO,
@@ -1661,6 +1694,10 @@ impl SmartOrderManager {
                                 )
                             };
                             let _ = parent.halt(now_ms, reason);
+                            // No `CancelChild` was dispatched because the child is absent from
+                            // Cache; keep `awaiting_cancel_confirm = false` so late `OrderAccepted`
+                            // or later Cache population can dispatch a single `CancelChild`.
+                            parent.awaiting_cancel_confirm = false;
                         }
                     }
                 }
@@ -1813,6 +1850,16 @@ impl SmartOrderManager {
                             filled_notional: Decimal::ZERO,
                         },
                     );
+                } else if parent.status == SmartOrderStatus::Halted
+                    && let Some(active_cid_str) = parent.active_child_id.as_deref()
+                {
+                    children
+                        .entry(ClientOrderId::from(active_cid_str))
+                        .or_insert(ChildTrack {
+                            parent_id: parent_id.clone(),
+                            allocated_notional: Decimal::ZERO,
+                            filled_notional: Decimal::ZERO,
+                        });
                 }
                 parents.insert(parent_id.clone(), parent);
             }
@@ -1855,12 +1902,59 @@ impl SmartOrderManager {
     /// `awaiting_startup_reconcile` while transient startup account reconciliation was in flight.
     ///
     /// Invoked automatically by [`LiveNodeContext`] once account reconciliation succeeds cleanly
-    /// and clears `account_reconcile_blocking()`.
-    pub fn complete_deferred_startup_recovery(&self, ctx: &LiveNodeContext) {
+    /// and clears `account_reconcile_blocking()`, and retried automatically by the driver loop if
+    /// reading `order_intents` from SQLite fails transiently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if reading `order_intents` from SQLite fails. On error, all parked
+    /// parents remain in `awaiting_startup_reconcile`, all child tracking entries and restored risk
+    /// reservations remain intact, zero fake `Canceled` events are synthesized, and an automatic
+    /// driver retry is armed.
+    pub fn complete_deferred_startup_recovery(
+        &self,
+        ctx: &LiveNodeContext,
+    ) -> Result<(), CommandError> {
+        if self.state.borrow().awaiting_startup_reconcile.is_empty() {
+            let mut st = self.state.borrow_mut();
+            st.last_deferred_recovery_error = None;
+            st.next_deferred_recovery_retry_at = None;
+            return Ok(());
+        }
+
+        // Read `order_intents` strictly BEFORE draining `awaiting_startup_reconcile` so a SQLite
+        // read failure is NEVER mistaken for "no pending intent" (which would synthesize a fake
+        // `Canceled`, drop child tracking, and prematurely release restored closing reservations).
+        let pending_intent_cids: HashSet<ClientOrderId> = match ctx.intent_db.as_ref() {
+            Some(db) => match db.list_order_intents() {
+                Ok(rows) => rows.into_iter().map(|r| r.client_order_id).collect(),
+                Err(err) => {
+                    let msg = format!(
+                        "Failed to load pending order_intents during deferred smart-order startup recovery: {err}"
+                    );
+                    eprintln!("velod smart_order_manager: {msg}");
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.last_deferred_recovery_error = Some(msg.clone());
+                        st.deferred_recovery_error_count =
+                            st.deferred_recovery_error_count.saturating_add(1);
+                        st.next_deferred_recovery_retry_at =
+                            Some(Instant::now() + Duration::from_millis(ACTIVE_POLL_INTERVAL_MS));
+                    }
+                    self.wake_driver.notify_one();
+                    self.state_notify.notify_waiters();
+                    return Err(CommandError::new("algo_recovery_failed", msg));
+                }
+            },
+            None => HashSet::new(),
+        };
+
         let deferred_ids: Vec<String> = {
             let mut st = self.state.borrow_mut();
+            st.last_deferred_recovery_error = None;
+            st.next_deferred_recovery_retry_at = None;
             if st.awaiting_startup_reconcile.is_empty() {
-                return;
+                return Ok(());
             }
             st.awaiting_startup_reconcile.drain().collect()
         };
@@ -1876,12 +1970,6 @@ impl SmartOrderManager {
             || ctx.risk_gate.restored_reconcile_required()
             || active_nuke_latch;
         let reversible_operator_pause = settings.paused && !hard_account_halt;
-        let pending_intent_cids: HashSet<ClientOrderId> = ctx
-            .intent_db
-            .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
-            .map(|rows| rows.into_iter().map(|r| r.client_order_id).collect())
-            .unwrap_or_default();
 
         let mut active_to_subscribe = Vec::new();
         let mut active_to_step = Vec::new();
@@ -2018,6 +2106,10 @@ impl SmartOrderManager {
                                         "Halted after startup reconciliation: canceling child {active_cid_str} is still unconfirmed in order_intents"
                                     ),
                                 );
+                                // No `CancelChild` was dispatched (child is absent from Cache);
+                                // keep `awaiting_cancel_confirm = false` so late `OrderAccepted`
+                                // or later Cache population automatically dispatches one cancel.
+                                parent.awaiting_cancel_confirm = false;
                             } else {
                                 if let Some(track) =
                                     self.state.borrow_mut().children.remove(&active_cid)
@@ -2073,6 +2165,14 @@ impl SmartOrderManager {
                             },
                         );
                         cancels_to_redrive.push((parent_id.clone(), inst_id, active_cid_str));
+                    } else if let Some(active_cid_str) = parent.active_child_id.as_deref() {
+                        children
+                            .entry(ClientOrderId::from(active_cid_str))
+                            .or_insert(ChildTrack {
+                                parent_id: parent_id.clone(),
+                                allocated_notional: Decimal::ZERO,
+                                filled_notional: Decimal::ZERO,
+                            });
                     }
                     parents.insert(parent_id, parent);
                 }
@@ -2420,6 +2520,7 @@ impl SmartOrderManager {
         }
         self.wake_driver.notify_one();
         self.state_notify.notify_waiters();
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2607,7 +2708,8 @@ impl SmartOrderManager {
                 if transient_startup_reconcile {
                     // Snapshot reconciliation is still incomplete; keep this halted parent parked
                     // and its active child tracked until deferred recovery or a late order event
-                    // confirms terminal state.
+                    // confirms terminal state. No cancel has been dispatched yet.
+                    parent.awaiting_cancel_confirm = false;
                     let child_leaves = (parent.active_child_qty - parent.active_child_filled_qty)
                         .max(Decimal::ZERO);
                     let ref_px = parent
@@ -2688,6 +2790,11 @@ impl SmartOrderManager {
                         next_persist_retry_at,
                     );
                 } else {
+                    // Child is absent from Cache while still pending in `order_intents`, so NO
+                    // `CancelChild` was dispatched here; clear `awaiting_cancel_confirm` so late
+                    // `OrderAccepted` or later Cache population automatically dispatches one cancel
+                    // without requiring `CancelRejected`.
+                    parent.awaiting_cancel_confirm = false;
                     children.entry(active_cid).or_insert(ChildTrack {
                         parent_id: parent.parent_id.clone(),
                         allocated_notional: Decimal::ZERO,
@@ -2748,6 +2855,25 @@ impl SmartOrderManager {
         };
         ctx.deliver_strategy_smart_order_event(parent);
         persisted_terminal
+    }
+
+    fn retry_deferred_startup_recovery_if_due(&self) {
+        let due = {
+            let st = self.state.borrow();
+            !st.awaiting_startup_reconcile.is_empty()
+                && st
+                    .next_deferred_recovery_retry_at
+                    .is_some_and(|at| Instant::now() >= at)
+        };
+        if !due {
+            return;
+        }
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        if !ctx.risk_gate.account_reconcile_blocking() {
+            let _ = self.complete_deferred_startup_recovery(&ctx);
+        }
     }
 
     fn retry_pending_terminal_persists_if_due(&self) {
@@ -3186,6 +3312,7 @@ impl SmartOrderManager {
 
     fn tick_all_active(&self) {
         self.retry_pending_terminal_persists();
+        self.retry_deferred_startup_recovery_if_due();
         let now_ms = self.now_ms();
         let (active_ids, pending_cancel_redrives): (
             Vec<String>,
@@ -3215,12 +3342,12 @@ impl SmartOrderManager {
                     && let Some(ref ctx) = ctx
                 {
                     let active_cid = ClientOrderId::from(active_cid_str.as_str());
-                    let is_open_in_cache = ctx
+                    let is_reconcilable_in_cache = ctx
                         .cache
                         .borrow()
                         .order(&active_cid)
-                        .is_some_and(|o| o.is_open());
-                    if is_open_in_cache {
+                        .is_some_and(|o| o.is_open() || o.is_closed());
+                    if is_reconcilable_in_cache {
                         parent.awaiting_cancel_confirm = true;
                         pending_cancels.push((parent.parent_id.clone(), inst_id, active_cid_str));
                     }
@@ -3731,7 +3858,7 @@ impl SmartOrderManager {
                 });
             }
         }
-        let scheduled = earliest_ms.map(|target| {
+        let mut scheduled = earliest_ms.map(|target| {
             let delta = target.saturating_sub(now_ms).min(ACTIVE_POLL_INTERVAL_MS);
             Duration::from_millis(delta.max(1))
         });
@@ -3740,10 +3867,15 @@ impl SmartOrderManager {
                 || Duration::from_millis(ACTIVE_POLL_INTERVAL_MS),
                 |at| at.saturating_duration_since(Instant::now()),
             );
-            Some(scheduled.map_or(retry, |dur| dur.min(retry)))
-        } else {
-            scheduled
+            scheduled = Some(scheduled.map_or(retry, |dur| dur.min(retry)));
         }
+        if !st.awaiting_startup_reconcile.is_empty()
+            && let Some(retry_at) = st.next_deferred_recovery_retry_at
+        {
+            let retry = retry_at.saturating_duration_since(Instant::now());
+            scheduled = Some(scheduled.map_or(retry, |dur| dur.min(retry)));
+        }
+        scheduled
     }
 }
 
@@ -3761,7 +3893,7 @@ impl EmergencyStopParticipant for SmartOrderManager {
         };
 
         let ctx = self.state.borrow().attached.as_ref().map(|a| a.ctx.clone());
-        let mut children_to_cancel: Vec<ClientOrderId> = Vec::new();
+        let mut children_to_cancel: Vec<(String, ClientOrderId)> = Vec::new();
         let mut terminal_insts: Vec<InstrumentId> = Vec::new();
         {
             let mut st = self.state.borrow_mut();
@@ -3790,7 +3922,10 @@ impl EmergencyStopParticipant for SmartOrderManager {
 
                 let active_child = parent.halt(now_ms, "Halted by emergency stop (nuke)");
                 if let Some(cid_str) = active_child {
-                    children_to_cancel.push(ClientOrderId::from(cid_str.as_str()));
+                    children_to_cancel.push((
+                        parent.parent_id.clone(),
+                        ClientOrderId::from(cid_str.as_str()),
+                    ));
                     summary.canceled_pending_count += 1;
                 }
 
@@ -3816,13 +3951,28 @@ impl EmergencyStopParticipant for SmartOrderManager {
 
         // Best-effort cancel any live active children (manual or strategy-owned); NukeManager's
         // Canceling phase also authoritatively verifies and cancels all VELO-ALGO-* orders.
+        let mut undispatched_parents: Vec<String> = Vec::new();
         if let Some(ctx) = &ctx {
-            for cid in children_to_cancel {
+            for (parent_id, cid) in children_to_cancel {
                 let existing = ctx.cache.borrow().order(&cid).map(|o| (*o).clone());
-                if let Some(order) = existing
-                    && !order.is_closed()
-                {
-                    let _ = ctx.cancel_order_for_smart_order(&order);
+                let dispatched = match existing {
+                    Some(order) if !order.is_closed() => {
+                        ctx.cancel_order_for_smart_order(&order).is_ok()
+                    }
+                    _ => false,
+                };
+                if !dispatched {
+                    undispatched_parents.push(parent_id);
+                }
+            }
+        } else {
+            undispatched_parents.extend(children_to_cancel.into_iter().map(|(pid, _)| pid));
+        }
+        if !undispatched_parents.is_empty() {
+            let mut st = self.state.borrow_mut();
+            for pid in undispatched_parents {
+                if let Some(parent) = st.parents.get_mut(&pid) {
+                    parent.awaiting_cancel_confirm = false;
                 }
             }
         }
@@ -3852,8 +4002,10 @@ async fn run_driver_loop(
             break;
         };
 
-        // Run due terminal persistence retries unconditionally before checking timers/events.
+        // Run due terminal persistence & deferred recovery retries unconditionally before checking
+        // timers/events.
         mgr.retry_pending_terminal_persists_if_due();
+        mgr.retry_deferred_startup_recovery_if_due();
 
         // Maintain an absolute deadline across loop iterations so frequent bus/quote events can
         // NEVER push back or starve timer ticks or pending SQLite terminal persistence retries.
@@ -3913,6 +4065,7 @@ async fn run_driver_loop(
                         }
                     }
                     mgr.retry_pending_terminal_persists_if_due();
+                    mgr.retry_deferred_startup_recovery_if_due();
                     if let Some(dl) = timer_deadline
                         && Instant::now() >= dl
                     {
