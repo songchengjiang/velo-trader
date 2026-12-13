@@ -57,7 +57,7 @@ use velo_command::{
 use velo_engine_core::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
-        MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
+        MountedBacktestStrategy, MountedHandler,
     },
     backtest_strategy_core::answer_backtest_query,
     bridge::{
@@ -70,7 +70,8 @@ use velo_engine_core::{
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
 use velo_runner::{
-    in_process_ts::InProcessBacktestStepHandlerFactory, replay_source::ReplayBacktestSource,
+    in_process_ts::InProcessBacktestStepHandlerFactory,
+    replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
 };
 use velo_ts_runtime::RuntimeGuardConfig;
 
@@ -525,7 +526,7 @@ export default {
 
     let (staged, hash) = stage_strategy_file(&strat, None).unwrap();
     let initial_balance = Money::new(10_000.0, Currency::USDC());
-    let sim_venue = SimulatedVenueSpec::hyperliquid_default(initial_balance);
+    let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
     let venue = sim_venue.venue;
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
@@ -779,7 +780,7 @@ export default VeloStrategy({
     let bar_type: BarType = format!("{inst_id}-1-MINUTE-LAST-EXTERNAL").into();
 
     let mut sim_cfg =
-        SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+        hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
     sim_cfg.book_type = BookType::L1_MBP;
 
     let engine_cfg = BacktestEngineConfig::builder()
@@ -1197,7 +1198,7 @@ export default VeloStrategy({
     assert_eq!(subscriptions.bar_types, vec![bar_type]);
 
     let mut sim_cfg =
-        SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+        hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
     sim_cfg.book_type = BookType::L1_MBP;
     let engine_cfg = BacktestEngineConfig::builder()
         .trader_id(TraderId::from("TRADER-BT"))
@@ -1325,7 +1326,7 @@ export default VeloStrategy({
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
 
-    let sim_cfg = SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+    let sim_cfg = hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
     let engine_cfg = BacktestEngineConfig::builder()
         .trader_id(TraderId::from("TRADER-BT"))
         .load_state(false)

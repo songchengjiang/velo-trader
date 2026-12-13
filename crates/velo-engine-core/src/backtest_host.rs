@@ -4,7 +4,7 @@
 //!
 //! Architecture Decisions D1, D3 & Production Invariants #4, #5:
 //! - Completely replaces the legacy self-rolled `SimVenue`.
-//! - Uses `VenueRegistry::build_simulated_venue` (`BookType::L2_MBP`) — zero exchange coupling.
+//! - Consumes a host-injected [`SimulatedVenueSpec`] (`BookType::L2_MBP`) — zero exchange coupling.
 //! - Pre-mounts permanent `VeloManualDesk` (`VELO-MANUAL-001`) and all configured
 //!   `VeloStrategyBridge (BridgeMode::Backtest)` strategies BEFORE feeding any frames
 //!   (guaranteed zero missed frames, including Frame 0).
@@ -56,12 +56,6 @@ use velo_command::{
     },
 };
 
-/// Default simulated Hyperliquid maker fee (1.5 bps = `0.00015`).
-pub const DEFAULT_HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5);
-
-/// Default simulated Hyperliquid taker fee (5.0 bps = `0.00050`).
-pub const DEFAULT_HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4);
-
 /// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
 #[derive(Clone, Debug)]
 pub struct SimulatedVenueSpec {
@@ -74,25 +68,6 @@ pub struct SimulatedVenueSpec {
     pub default_leverage: Decimal,
     pub maker_fee: Decimal,
     pub taker_fee: Decimal,
-}
-
-impl SimulatedVenueSpec {
-    /// Builds the default Hyperliquid-compatible simulated venue specification for offline
-    /// backtests (`Netting` / `Margin` / `L2_MBP` / `USDC` / 1.5 bps maker / 5.0 bps taker).
-    #[must_use]
-    pub fn hyperliquid_default(initial_balance: Money) -> Self {
-        Self {
-            venue: Venue::new("HYPERLIQUID"),
-            oms_type: OmsType::Netting,
-            account_type: AccountType::Margin,
-            book_type: BookType::L2_MBP,
-            starting_balances: vec![initial_balance],
-            base_currency: Some(Currency::USDC()),
-            default_leverage: Decimal::ONE,
-            maker_fee: DEFAULT_HYPERLIQUID_MAKER_FEE,
-            taker_fee: DEFAULT_HYPERLIQUID_TAKER_FEE,
-        }
-    }
 }
 
 /// Chunked batch of historical Nautilus market-data items yielded by [`BacktestDataStream`].
@@ -4130,6 +4105,20 @@ mod return_stats_tests {
         }
     }
 
+    fn test_simulated_venue_spec(venue: Venue, initial_balance: Money) -> SimulatedVenueSpec {
+        SimulatedVenueSpec {
+            venue,
+            oms_type: OmsType::Netting,
+            account_type: AccountType::Margin,
+            book_type: BookType::L2_MBP,
+            starting_balances: vec![initial_balance],
+            base_currency: Some(Currency::USDC()),
+            default_leverage: Decimal::ONE,
+            maker_fee: Decimal::from_parts(15, 0, 0, false, 5),
+            taker_fee: Decimal::from_parts(5, 0, 0, false, 4),
+        }
+    }
+
     #[test]
     fn spawn_rejects_conflicting_starting_balance_before_starting_thread() {
         let venue = Venue::new("HYPERLIQUID");
@@ -4138,7 +4127,7 @@ mod return_stats_tests {
         // 1. Conflicting balance amount: 10_000 USDC in spec vs 100_000 USDC in cfg.
         let opened = Arc::new(AtomicBool::new(false));
         let res = BacktestHostHandle::spawn(
-            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC())),
+            test_simulated_venue_spec(venue, Money::new(10_000.0, Currency::USDC())),
             SpyDataSource {
                 instrument: inst.clone(),
                 opened: Arc::clone(&opened),
@@ -4161,7 +4150,7 @@ mod return_stats_tests {
         // 2. Empty starting_balances.
         let opened = Arc::new(AtomicBool::new(false));
         let mut empty_spec =
-            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+            test_simulated_venue_spec(venue, Money::new(10_000.0, Currency::USDC()));
         empty_spec.starting_balances.clear();
         let err = match BacktestHostHandle::spawn(
             empty_spec,
@@ -4183,7 +4172,7 @@ mod return_stats_tests {
         // 3. Multiple starting_balances entries.
         let opened = Arc::new(AtomicBool::new(false));
         let mut multi_spec =
-            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+            test_simulated_venue_spec(venue, Money::new(10_000.0, Currency::USDC()));
         multi_spec
             .starting_balances
             .push(Money::new(1.0, Currency::BTC()));
@@ -4207,7 +4196,7 @@ mod return_stats_tests {
         // 4. Conflicting starting_balance currency (USDT vs USDC).
         let opened = Arc::new(AtomicBool::new(false));
         let mut wrong_ccy_spec =
-            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDT()));
+            test_simulated_venue_spec(venue, Money::new(10_000.0, Currency::USDT()));
         wrong_ccy_spec.base_currency = Some(Currency::USDT());
         let err = match BacktestHostHandle::spawn(
             wrong_ccy_spec,
@@ -4229,7 +4218,7 @@ mod return_stats_tests {
         // 5. Conflicting base_currency (USDT vs USDC).
         let opened = Arc::new(AtomicBool::new(false));
         let mut wrong_base_spec =
-            SimulatedVenueSpec::hyperliquid_default(Money::new(10_000.0, Currency::USDC()));
+            test_simulated_venue_spec(venue, Money::new(10_000.0, Currency::USDC()));
         wrong_base_spec.base_currency = Some(Currency::USDT());
         let err = match BacktestHostHandle::spawn(
             wrong_base_spec,
@@ -4260,8 +4249,7 @@ mod return_stats_tests {
 
         // 1. SimulatedVenueSpec venue conflicts with BacktestRunConfig venue.
         let opened = Arc::new(AtomicBool::new(false));
-        let mut binance_spec = SimulatedVenueSpec::hyperliquid_default(balance);
-        binance_spec.venue = binance_venue;
+        let binance_spec = test_simulated_venue_spec(binance_venue, balance);
         let err = match BacktestHostHandle::spawn(
             binance_spec,
             SpyDataSource {
@@ -4279,7 +4267,7 @@ mod return_stats_tests {
         // 2. Data source instrument venue conflicts with configured venue.
         let opened = Arc::new(AtomicBool::new(false));
         let err = match BacktestHostHandle::spawn(
-            SimulatedVenueSpec::hyperliquid_default(balance),
+            test_simulated_venue_spec(hl_venue, balance),
             SpyDataSource {
                 instrument: binance_inst,
                 opened: Arc::clone(&opened),
@@ -4298,7 +4286,7 @@ mod return_stats_tests {
         // 3. Data source instrument settlement currency conflicts with initial balance currency.
         let opened = Arc::new(AtomicBool::new(false));
         let err = match BacktestHostHandle::spawn(
-            SimulatedVenueSpec::hyperliquid_default(balance),
+            test_simulated_venue_spec(hl_venue, balance),
             SpyDataSource {
                 instrument: usdt_hl_inst,
                 opened: Arc::clone(&opened),
@@ -4323,7 +4311,7 @@ mod return_stats_tests {
         let opened = Arc::new(AtomicBool::new(false));
 
         let handle = BacktestHostHandle::spawn(
-            SimulatedVenueSpec::hyperliquid_default(balance),
+            test_simulated_venue_spec(venue, balance),
             SpyDataSource {
                 instrument: inst,
                 opened: Arc::clone(&opened),

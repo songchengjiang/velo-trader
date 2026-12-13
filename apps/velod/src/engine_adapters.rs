@@ -18,10 +18,8 @@ use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
 use velo_storage::VeloIntentDatabase;
-use velo_venues::{
-    OrderGate, SimulatedVenueConfig, SimulatedVenueOptions, VenueRegistry, VenueTwapHistoryEntry,
-    VenueTwapStatus,
-};
+use velo_venues::{OrderGate, VenueRegistry, VenueTwapHistoryEntry, VenueTwapStatus};
+use velo_venues_core::{SimulatedVenueConfig, SimulatedVenueOptions};
 
 /// Converts an optional [`VeloIntentDatabase`] into an erased [`OrderIntentStore`] handle.
 #[must_use]
@@ -68,7 +66,7 @@ pub fn venue_twap_statuses(rows: &[VenueTwapHistoryEntry]) -> Vec<NativeTwapHist
         .collect()
 }
 
-/// Converts a [`velo_venues::SimulatedVenueConfig`] into a [`SimulatedVenueSpec`].
+/// Converts a [`velo_venues_core::SimulatedVenueConfig`] into a [`SimulatedVenueSpec`].
 #[must_use]
 pub fn simulated_venue_spec_from_venue_cfg(cfg: SimulatedVenueConfig) -> SimulatedVenueSpec {
     SimulatedVenueSpec {

@@ -31,15 +31,14 @@ use velo_command::{
 use velo_engine_core::{
     backtest_host::{
         BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, BacktestRunMode,
-        MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
-        validate_historical_instrument,
+        MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
-use velo_runner::replay_source::ReplayBacktestSource;
+use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::default_decoder_for_venue;
 
@@ -199,7 +198,8 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
         .map_err(|err| format!("Invalid --balance: {err}"))?;
 
-    let sim_venue = SimulatedVenueSpec::hyperliquid_default(initial_balance);
+    let sim_venue = hyperliquid_simulated_venue_spec(initial_balance)
+        .map_err(|err| format!("Failed to configure simulated venue: {err}"))?;
     let venue = sim_venue.venue;
     let decoder = default_decoder_for_venue(venue)
         .map_err(|err| format!("Failed to initialize historical decoder: {err}"))?;

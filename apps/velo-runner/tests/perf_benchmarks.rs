@@ -66,7 +66,7 @@ use velo_command::{
 use velo_engine_core::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
-        MountedBacktestStrategy, MountedHandler, SimulatedVenueSpec,
+        MountedBacktestStrategy, MountedHandler,
     },
     backtest_strategy_core::{
         BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
@@ -79,7 +79,7 @@ use velo_engine_core::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_runner::replay_source::ReplayBacktestSource;
+use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec};
 
 fn runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
@@ -1473,7 +1473,7 @@ export default VeloStrategy({
     // (c) `strategy_wire` v1 subprocess comparison on exact same 100k dataset & strategy
     let (staged, hash) = stage_strategy_file(&strategy_path, None).unwrap();
     let initial_balance = Money::new(100_000.0, Currency::USDC());
-    let sim_venue = SimulatedVenueSpec::hyperliquid_default(initial_balance);
+    let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
     let venue = sim_venue.venue;
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
