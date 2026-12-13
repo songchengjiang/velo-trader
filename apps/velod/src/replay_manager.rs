@@ -2,7 +2,7 @@
 //! ([`velod::backtest_host::BacktestHostHandle`]).
 //!
 //! Zero direct Hyperliquid coupling: resolves simulated venue configuration through
-//! [`velo_venues::VenueRegistry`] and historical decoders through [`velo_replay::default_decoder_for_venue`].
+//! [`velo_venues::VenueRegistry`] and injects decoders from [`velo_venues_core::default_decoder_for_venue`].
 //!
 //! Local `replay` operates strictly on local Parquet data with zero exchange connection or capital
 //! risk, so it does not require `--execute`.
@@ -31,6 +31,7 @@ use velo_command::{
 };
 use velo_replay::ReplayReader;
 use velo_venues::VenueRegistry;
+use velo_venues_core::default_decoder_for_venue;
 
 use velod::{
     backtest_host::{
@@ -81,7 +82,7 @@ impl ReplayJobManager {
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<Self> {
         let venue = registry.default_venue();
-        let decoder = velo_replay::default_decoder_for_venue(venue)?;
+        let decoder = default_decoder_for_venue(venue)?;
         let default_instrument = decoder.instrument().clone();
         let initial_balance = Money::from(DEFAULT_INITIAL_BALANCE_USDC);
         let risk_gate = Arc::new(RiskAdmissionGate::in_memory(
@@ -554,7 +555,7 @@ impl ReplayJobManager {
             .collect();
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let decoder = velo_replay::default_decoder_for_venue(self.venue)
+        let decoder = default_decoder_for_venue(self.venue)
             .map_err(|e| CommandError::new("replay_init_failed", e.to_string()))?;
         let run_cfg = BacktestRunConfig {
             job_id,

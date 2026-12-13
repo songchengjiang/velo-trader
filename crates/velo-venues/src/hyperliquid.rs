@@ -52,6 +52,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tokio::time::timeout;
+use velo_venues_core::build_hyperliquid_simulated_venue;
 
 use crate::{
     credentials::{VenueCredentials, VenueEnvironment},
@@ -90,9 +91,6 @@ const DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD: usize = 16;
 /// to a full bounded-concurrent HTTP `clearinghouseState` sweep.
 const ALL_DEXS_WS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(4);
 const VAULT_TOKEN_PREFIX: &str = "vntls:";
-const HYPERLIQUID_MAKER_FEE: Decimal = Decimal::from_parts(15, 0, 0, false, 5); // 0.00015 (1.5 bps)
-const HYPERLIQUID_TAKER_FEE: Decimal = Decimal::from_parts(5, 0, 0, false, 4); // 0.00050 (5.0 bps)
-
 /// Hyperliquid exchange plugin implementing [`VenuePlugin`].
 #[derive(Clone, Debug, Default)]
 pub struct HyperliquidPlugin;
@@ -232,23 +230,8 @@ impl VenuePlugin for HyperliquidPlugin {
         &self,
         opts: &SimulatedVenueOptions,
     ) -> VenueResult<SimulatedVenueConfig> {
-        if opts.default_leverage <= Decimal::ZERO {
-            return Err(VenueError::invalid_input(
-                "invalid_leverage",
-                "Simulated default leverage must be positive",
-            ));
-        }
-        Ok(SimulatedVenueConfig {
-            venue: *HYPERLIQUID_VENUE,
-            oms_type: OmsType::Netting,
-            account_type: AccountType::Margin,
-            book_type: opts.book_type,
-            starting_balances: opts.starting_balances.clone(),
-            base_currency: Some(Currency::USDC()),
-            default_leverage: opts.default_leverage,
-            maker_fee: HYPERLIQUID_MAKER_FEE,
-            taker_fee: HYPERLIQUID_TAKER_FEE,
-        })
+        build_hyperliquid_simulated_venue(opts)
+            .map_err(|error| VenueError::invalid_input("invalid_leverage", error.to_string()))
     }
 }
 

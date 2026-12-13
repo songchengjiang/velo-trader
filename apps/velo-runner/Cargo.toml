@@ -17,6 +17,7 @@ velo-engine.workspace = true
 velo-replay.workspace = true
 velo-ts-runtime.workspace = true
 velo-venues.workspace = true
+velo-venues-core.workspace = true
 
 [dev-dependencies]
 arrow-array = "60.2"

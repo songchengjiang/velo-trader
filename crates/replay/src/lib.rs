@@ -1,7 +1,7 @@
 //! Shared 3-layer historical market-data pipeline for both `--environment backtest` and
 //! `--environment replay`:
 //! - `reader`: streaming Parquet `ParquetRecordBatchReader` (`BATCH_SIZE = 1024`, `[from, to)`)
-//! - `decode`: pluggable `HistoricalDataDecoder` + `HyperliquidL2ParquetDecoder`
+//! - `decode`: re-exports the historical decoder contract from `velo-venues-core`
 //! - `batch`: streaming chunked `Data::Deltas` + `Data::Quote` producer for `BacktestEngine`
 
 pub mod batch;

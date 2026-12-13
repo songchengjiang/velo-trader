@@ -5,11 +5,9 @@ use std::{fmt::Debug, sync::Arc};
 use nautilus_hyperliquid::{velo::IntentPersistenceFence, websocket::OrderGate};
 use nautilus_live::node::LiveNodeBuilder;
 use nautilus_model::{
-    enums::{AccountType, BookType, OmsType},
+    enums::{AccountType, OmsType},
     identifiers::{AccountId, Venue},
-    types::{Currency, Money},
 };
-use rust_decimal::Decimal;
 
 use crate::{
     credentials::{AccountProfile, VenueCredentials, VenueEnvironment},
@@ -17,29 +15,7 @@ use crate::{
     extension::VenueExtension,
 };
 
-/// Venue-agnostic order book feed mode selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BookFeedMode {
-    /// Full snapshot L2 feed (e.g. Hyperliquid `l2Book`).
-    #[default]
-    Snapshot,
-    /// Compact incremental L2 feed (e.g. Hyperliquid `l2`).
-    Compact,
-}
-
-impl std::str::FromStr for BookFeedMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "l2Book" | "snapshot" | "Snapshot" => Ok(Self::Snapshot),
-            "l2" | "compact" | "Compact" => Ok(Self::Compact),
-            other => Err(format!(
-                "Invalid book feed '{other}'; expected 'l2Book' or 'l2'"
-            )),
-        }
-    }
-}
+pub use velo_venues_core::{BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions};
 
 /// Options controlling how a [`VenuePlugin`] registers live clients into a [`LiveNodeBuilder`].
 #[derive(Clone, Debug)]
@@ -104,38 +80,6 @@ impl Debug for VenueLiveRegistration {
             .field("has_market_gate", &self.market_gate.is_some())
             .finish_non_exhaustive()
     }
-}
-
-/// Options for configuring a simulated venue for `backtest`, `replay`, or `paper`.
-#[derive(Clone, Debug)]
-pub struct SimulatedVenueOptions {
-    pub starting_balances: Vec<Money>,
-    pub default_leverage: Decimal,
-    pub book_type: BookType,
-}
-
-impl Default for SimulatedVenueOptions {
-    fn default() -> Self {
-        Self {
-            starting_balances: vec![Money::new(100_000.0, Currency::USDC())],
-            default_leverage: Decimal::ONE,
-            book_type: BookType::L2_MBP,
-        }
-    }
-}
-
-/// Venue-consistent simulated exchange parameters shared by `BacktestEngine` and `paper`.
-#[derive(Clone, Debug)]
-pub struct SimulatedVenueConfig {
-    pub venue: Venue,
-    pub oms_type: OmsType,
-    pub account_type: AccountType,
-    pub book_type: BookType,
-    pub starting_balances: Vec<Money>,
-    pub base_currency: Option<Currency>,
-    pub default_leverage: Decimal,
-    pub maker_fee: Decimal,
-    pub taker_fee: Decimal,
 }
 
 /// Plugin contract implemented by each supported exchange adapter.

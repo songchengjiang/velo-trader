@@ -60,41 +60,10 @@ jobs:
       - name: Lint all workspace targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Check that the CLI and daemon do not depend on V8
+      - name: Check production dependency boundaries
         run: |
-          package_line='^([[:alnum:]_-]+) v[0-9]+\.[0-9]+\.[0-9]+([+-][[:alnum:].+-]+)?( \([^[:cntrl:]]+\))*$'
-          for package in velo-cli velod; do
-            tree=$(cargo tree --locked --edges normal -p "$package" --prefix none --color never) || {
-              cargo_status=$?
-              echo "::error::Cargo could not list normal dependencies for $package"
-              exit "$cargo_status"
-            }
-            if [[ -z $tree ]]; then
-              echo "::error::Empty dependency tree for $package"
-              exit 1
-            fi
-            root=''
-            while IFS= read -r line; do
-              line=${line%$'\r'}
-              if [[ ! $line =~ $package_line ]]; then
-                echo "::error::Malformed dependency tree for $package"
-                exit 1
-              fi
-              name=${BASH_REMATCH[1]}
-              if [[ -z $root ]]; then
-                root=$name
-                if [[ $root != "$package" ]]; then
-                  echo "::error::Expected dependency root $package, got $root"
-                  exit 1
-                fi
-              fi
-              if [[ $name == v8 ]]; then
-                echo "::error::Unexpected v8 dependency in $package"
-                exit 1
-              fi
-            done <<< "$tree"
-            echo "$package has no normal v8 dependency"
-          done
+          bash .github/scripts/test-production-dependencies.sh
+          bash .github/scripts/check-production-dependencies.sh
 
       - name: Build workspace binaries
         run: cargo build --locked --workspace --bins
@@ -112,7 +81,7 @@ jobs:
           # Let independent suites finish while preserving any failure as the step result.
           test_status=0
           cargo test --locked --offline --no-fail-fast \
-            -p smart-orders -p velo-command -p velo-replay -p velo-venues \
+            -p smart-orders -p velo-command -p velo-replay -p velo-venues -p velo-venues-core \
             -p velo-engine -p velo-ts-runtime -p velo-cli || test_status=$?
           cargo test --locked --offline --no-fail-fast -p velo-runner \
             --test headless_backtest --test strategy_wire_host || test_status=$?

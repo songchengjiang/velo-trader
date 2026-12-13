@@ -20,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 ustr.workspace = true
+velo-venues-core.workspace = true
 
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }

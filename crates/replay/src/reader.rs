@@ -1,54 +1,19 @@
 //! Layer 1: Streaming Parquet reader (`BATCH_SIZE = 1024`, `[from, to)` filter,
 //! non-decreasing timestamps, 1-based file `sequence`).
 
-use std::{fs::File, io, path::Path};
+use std::{fs::File, path::Path};
 
 use arrow_array::{
     Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Schema};
-use parquet::{
-    arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
-    errors::ParquetError,
-};
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use rust_decimal::Decimal;
-use thiserror::Error;
+
+pub use velo_venues_core::{Frame, Level, ReplayError};
 
 /// Number of Parquet rows decoded per Arrow `RecordBatch`.
 pub const BATCH_SIZE: usize = 1024;
-
-#[derive(Debug, Error)]
-pub enum ReplayError {
-    #[error("could not open replay input: {0}")]
-    Open(#[from] io::Error),
-    #[error("could not read replay Parquet: {0}")]
-    Parquet(#[from] ParquetError),
-    #[error("expected time int64 and levels list<list<struct<px string, sz string, n int32>>>")]
-    Schema,
-    #[error("could not decode replay batch: {0}")]
-    Batch(String),
-    #[error("--from must be less than or equal to --to")]
-    Window,
-    #[error("invalid replay row {sequence}: {reason}")]
-    Row { sequence: u64, reason: String },
-    #[error("invalid historical instrument configuration: {0}")]
-    Instrument(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Level {
-    pub px: Decimal,
-    pub sz: Decimal,
-    pub n: i32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
-    /// One-based file row. Equal timestamps retain their original row order.
-    pub sequence: u64,
-    pub time_ms: u64,
-    pub levels: [Vec<Level>; 2],
-}
 
 pub struct ReplayReader {
     reader: ParquetRecordBatchReader,

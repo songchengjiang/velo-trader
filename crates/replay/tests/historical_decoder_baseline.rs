@@ -1,0 +1,198 @@
+use std::{fmt::Write, fs::File, path::Path, sync::Arc};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use nautilus_model::data::Data;
+use parquet::arrow::ArrowWriter;
+use velo_replay::{
+    Frame, HistoricalDataDecoder, Level, ReplayError, ReplayReader, StreamingDataBatcher,
+    default_decoder_for_venue,
+};
+
+type FixtureLevel = (&'static str, &'static str, i32);
+type FixtureRow = (i64, &'static [FixtureLevel], &'static [FixtureLevel]);
+type RejectedFrame<'a> = (&'static str, u64, &'a [FixtureLevel], &'a [FixtureLevel]);
+
+const BIDS: &[FixtureLevel] = &[("42307.00", "0.01000", 2), ("42306.9", "0.00001", 1)];
+const ASKS: &[FixtureLevel] = &[("42310.0", "1.23456", 5), ("42310.1", "0.00002", 0)];
+const ROWS: &[FixtureRow] = &[
+    (999, BIDS, ASKS),
+    (1000, BIDS, ASKS),
+    (1000, &[("42308.5", "3.00000", 7)], ASKS),
+    (1001, BIDS, &[("42307.0", "4.00100", 3)]),
+    (1002, BIDS, ASKS),
+];
+
+fn write_fixture(path: &Path) {
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        16,
+    )));
+    let mut times = Vec::new();
+    for &(time, bids, asks) in ROWS {
+        times.push(time);
+        for side in [bids, asks] {
+            let sides = levels.values();
+            let entries = sides.values();
+            for &(px, sz, n) in side {
+                entries
+                    .field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                entries
+                    .field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value(sz);
+                entries
+                    .field_builder::<Int32Builder>(2)
+                    .unwrap()
+                    .append_value(n);
+                entries.append(true);
+            }
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn record_event(out: &mut String, event: Data) {
+    match event {
+        Data::BookDeltas(book) => {
+            writeln!(
+                out,
+                "book {} seq={} flags={} event={} init={} count={}",
+                book.instrument_id,
+                book.sequence,
+                book.flags,
+                book.ts_event,
+                book.ts_init,
+                book.deltas.len(),
+            )
+            .unwrap();
+            for delta in book.deltas {
+                let order = delta.order;
+                writeln!(
+                    out,
+                    "  {} {:?} {:?} px={} sz={} id={} seq={} flags={} event={} init={}",
+                    delta.instrument_id,
+                    delta.action,
+                    order.side,
+                    order.price,
+                    order.size,
+                    order.order_id,
+                    delta.sequence,
+                    delta.flags,
+                    delta.ts_event,
+                    delta.ts_init,
+                )
+                .unwrap();
+            }
+        }
+        Data::Quote(quote) => writeln!(
+            out,
+            "quote {} bid={}@{} ask={}@{} event={} init={}",
+            quote.instrument_id,
+            quote.bid_size,
+            quote.bid_price,
+            quote.ask_size,
+            quote.ask_price,
+            quote.ts_event,
+            quote.ts_init,
+        )
+        .unwrap(),
+        other => panic!("unexpected data in historical batch: {other:?}"),
+    }
+}
+
+fn levels(side: &[FixtureLevel]) -> Vec<Level> {
+    side.iter()
+        .map(|&(px, sz, n)| Level {
+            px: px.parse().unwrap(),
+            sz: sz.parse().unwrap(),
+            n,
+        })
+        .collect()
+}
+
+fn record_rejections(out: &mut String, decoder: &dyn HistoricalDataDecoder) {
+    let cases: &[RejectedFrame<'_>] = &[
+        ("missing bid", 1000, &[], ASKS),
+        ("missing ask", 1000, BIDS, &[]),
+        ("crossed", 1000, BIDS, &[("42306.9", "1.0", 1)]),
+        ("bid order", 1000, &[BIDS[1], BIDS[0]], ASKS),
+        ("ask order", 1000, BIDS, &[ASKS[1], ASKS[0]]),
+        ("duplicate price", 1000, &[BIDS[0], BIDS[0]], ASKS),
+        ("price precision", 1000, &[("42307.01", "1.0", 1)], ASKS),
+        ("size precision", 1000, &[("42307.0", "0.000001", 1)], ASKS),
+        ("zero size", 1000, &[("42307.0", "0", 1)], ASKS),
+        ("negative count", 1000, &[("42307.0", "1.0", -1)], ASKS),
+        ("timestamp overflow", 18_446_744_073_710, BIDS, ASKS),
+        (
+            "bbo price range",
+            1000,
+            &[("79228162514264337593543950335", "1", 1)],
+            ASKS,
+        ),
+        (
+            "deeper size range",
+            1000,
+            &[BIDS[0], ("42306.9", "79228162514264337593543950335", 1)],
+            ASKS,
+        ),
+    ];
+    for (label, time_ms, bids, asks) in cases.iter().copied() {
+        let error = decoder
+            .decode_frame(&Frame {
+                sequence: 7,
+                time_ms,
+                levels: [levels(bids), levels(asks)],
+            })
+            .unwrap_err();
+        assert!(matches!(error, ReplayError::Row { sequence: 7, .. }));
+        writeln!(out, "{label}: {error}").unwrap();
+    }
+}
+
+#[test]
+fn historical_parquet_matches_pre_split_decoder() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("l2.parquet");
+    write_fixture(&path);
+    let reader = ReplayReader::open(&path, 1000, 1002).unwrap();
+    let decoder = default_decoder_for_venue("HYPERLIQUID".into()).unwrap();
+    let mut batcher = StreamingDataBatcher::new(reader, decoder, 2);
+    let mut out = String::new();
+    while let Some(batch) = batcher.next_batch().unwrap() {
+        writeln!(
+            out,
+            "batch frames={} first_ms={} last_ms={} last_seq={}",
+            batch.frames, batch.first_time_ms, batch.last_time_ms, batch.last_sequence,
+        )
+        .unwrap();
+        for event in batch.data {
+            record_event(&mut out, event);
+        }
+    }
+    record_rejections(&mut out, batcher.decoder().as_ref());
+    // Captured using the original decoder at c12cff322274e85619ec1bd59c255b271b512281.
+    assert_eq!(
+        out,
+        include_str!("fixtures/historical_decoder_baseline.txt")
+    );
+}
