@@ -7,10 +7,11 @@
 use std::{
     cell::{Cell, RefCell},
     future::Future,
-    io,
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
@@ -21,6 +22,7 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
+    data_dir::open_private_read_write,
     dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
@@ -1047,15 +1049,28 @@ async fn serve(
     disconnect_watcher.abort();
     let _ = disconnect_watcher.await;
 
-    let recorded_untruncated = record_untruncated_close_report(&mut reply, reports);
+    let is_close_batch = close_batch_mut(&mut reply).is_some();
+    let persisted_close_journal = match record_untruncated_close_report(
+        &mut reply,
+        environment,
+        reports,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "velod [close_batch_journal_failed]: failed to durably persist un-truncated close batch receipt: {error}"
+            );
+            None
+        }
+    };
 
     if matches!(backend, LocalBackend::Live { .. }) {
         limit_cancel_batch_reply(&mut reply);
     }
-    limit_close_batch_reply(&mut reply);
+    limit_close_batch_reply_with_journal(&mut reply, persisted_close_journal.as_deref());
 
     let sent = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
-    if !recorded_untruncated {
+    if !is_close_batch {
         reports.send(Report::Command(Box::new(reply)));
     }
     if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
@@ -1265,23 +1280,114 @@ fn ensure_close_batch_summary(reply: &mut Reply) {
     }
 }
 
-/// Records the full, un-truncated `CloseBatch` reply to `velod`'s structured output log BEFORE
-/// 64 KiB IPC frame compaction so every `Submitted` and `Unknown` order ID remains recoverable.
-fn record_untruncated_close_report(reply: &mut Reply, reports: &Reports) -> bool {
-    if close_batch_mut(reply).is_none() {
-        return false;
-    }
-    ensure_close_batch_summary(reply);
-    match serde_json::to_value(&*reply) {
-        Ok(full_json) => {
-            reports.send(Report::Event(full_json));
-            true
-        }
-        Err(_) => false,
-    }
+#[cfg(test)]
+#[derive(Debug, serde::Deserialize)]
+struct DurableCloseBatchRecord {
+    event: String,
+    environment: Environment,
+    recorded_at_ms: u64,
+    reply: Reply,
 }
 
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+static CLOSE_BATCH_JOURNAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// Synchronously appends, flushes, and `sync_data()`s a full un-truncated `CloseBatch` receipt
+/// record to a private JSONL journal file. Returns `Ok(())` ONLY after disk sync confirms.
+fn persist_untruncated_close_batch_to(
+    path: &Path,
+    environment: Environment,
+    reply: &Reply,
+) -> io::Result<()> {
+    let record = serde_json::json!({
+        "event": "close_batch_receipt",
+        "environment": environment,
+        "recorded_at_ms": unix_timestamp_ms(),
+        "reply": reply,
+    });
+    let mut line = serde_json::to_vec(&record)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    line.push(b'\n');
+
+    let _guard = CLOSE_BATCH_JOURNAL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut file = open_private_read_write(path)?;
+    file.lock()?;
+    let write_result = (|| -> io::Result<()> {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&line)?;
+        file.flush()?;
+        file.sync_data()?;
+        Ok(())
+    })();
+    let _ = file.unlock();
+    write_result
+}
+
+/// Synchronously and durably persists the full, un-truncated `CloseBatch` reply BEFORE 64 KiB
+/// IPC frame compaction (and independently of the bounded best-effort `Reports` stream channel)
+/// so every `Submitted` and `Unknown` order ID remains durably recoverable even if `Reports` is
+/// full, the reporter thread has exited, the IPC frame is compacted, or the client disconnects.
+///
+/// Returns:
+/// - `Ok(None)` when `reply` is not a `CloseBatch`,
+/// - `Ok(Some(path))` ONLY after synchronous `write_all` + `flush` + `sync_data` succeeds,
+/// - `Err(error)` when durable persistence could not be confirmed.
+fn record_untruncated_close_report(
+    reply: &mut Reply,
+    environment: Environment,
+    reports: &Reports,
+) -> io::Result<Option<PathBuf>> {
+    if close_batch_mut(reply).is_none() {
+        return Ok(None);
+    }
+    ensure_close_batch_summary(reply);
+
+    // Best-effort live visibility on the bounded stdout stream; durability NEVER depends on this.
+    if let Ok(full_json) = serde_json::to_value(&*reply) {
+        reports.send(Report::Event(full_json));
+    }
+
+    let path = reports.close_batch_journal_path(environment)?;
+    persist_untruncated_close_batch_to(&path, environment, reply)?;
+    Ok(Some(path))
+}
+
+#[cfg(test)]
 fn limit_close_batch_reply(reply: &mut Reply) {
+    limit_close_batch_reply_with_journal(reply, None);
+}
+
+fn format_truncation_indicator_message(
+    omitted_count: usize,
+    journal_path: Option<&Path>,
+) -> String {
+    let mut message = match journal_path {
+        Some(path) => format!(
+            "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at {}",
+            path.display()
+        ),
+        None => format!(
+            "{omitted_count} close receipts omitted from 64 KiB IPC frame; durable receipt persistence failed — verify with 'query orders' and 'query positions'"
+        ),
+    };
+    if message.len() > MAX_CLOSE_MESSAGE_BYTES {
+        let end = message.floor_char_boundary(MAX_CLOSE_MESSAGE_BYTES - '…'.len_utf8());
+        message.truncate(end);
+        message.push('…');
+    }
+    message
+}
+
+fn limit_close_batch_reply_with_journal(reply: &mut Reply, journal_path: Option<&Path>) {
     if close_batch_mut(reply).is_none() {
         return;
     }
@@ -1387,9 +1493,7 @@ fn limit_close_batch_reply(reply: &mut Reply) {
                     instrument,
                     outcome: CloseBatchOutcome::Failed(CommandError::new(
                         CLOSE_RESPONSE_TRUNCATED_CODE,
-                        format!(
-                            "{omitted_count} close receipts omitted from 64 KiB IPC frame; check velod output log for full order IDs"
-                        ),
+                        format_truncation_indicator_message(omitted_count, journal_path),
                     )),
                 };
                 {
@@ -2346,11 +2450,31 @@ mod cancel_batch_tests {
             },
         };
 
-        // Record full un-truncated REPORT BEFORE compaction (exact serve() ordering).
-        let (reports, report_rx) = Reports::capture_for_test();
-        assert!(record_untruncated_close_report(&mut reply, &reports));
+        // Saturate the bounded 128-slot `Reports` channel BEFORE calling
+        // `record_untruncated_close_report` so `Reports::send` is guaranteed to drop the event.
+        // Confirmed durable persistence MUST still write, flush, sync_data, and recover all 350 items!
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (reports, _report_rx) = Reports::capture_for_test_with_journal(journal_path.clone());
+        for i in 0..crate::reporting::TEST_LOG_CAPACITY {
+            reports.send(Report::Event(serde_json::json!({ "filler": i })));
+        }
+        assert_eq!(reports.dropped_count(), 0);
 
-        limit_close_batch_reply(&mut reply);
+        let persisted = record_untruncated_close_report(&mut reply, Environment::Testnet, &reports)
+            .expect("durable close-batch persistence must succeed even when Reports channel is 128/128 full")
+            .expect("CloseBatch reply must return confirmed journal path");
+        assert_eq!(persisted, journal_path);
+        assert_eq!(
+            reports.dropped_count(),
+            1,
+            "Reports::send must have dropped the best-effort stream event due to full 128-cap queue"
+        );
+
+        limit_close_batch_reply_with_journal(&mut reply, Some(persisted.as_path()));
         let wire = serde_json::to_vec(&reply).unwrap();
         assert!(wire.len() <= MAX_FRAME_BYTES);
         let mut frame = Vec::new();
@@ -2406,28 +2530,40 @@ mod cancel_batch_tests {
                 if err.code == CLOSE_UNSUBMITTED_DEADLINE_CODE
         )));
 
-        // Full un-truncated REPORT recorded BEFORE compaction MUST preserve ALL 250 Submitted IDs!
-        let Report::Event(recorded) = report_rx.try_recv().expect("expected recorded report")
-        else {
-            panic!("expected Report::Event for un-truncated close batch");
+        // Reading back the durable JSONL journal from disk MUST recover ALL 350 items and ALL 250
+        // Submitted order IDs + filled quantities despite Reports channel saturation!
+        let raw_journal = std::fs::read_to_string(&persisted).unwrap();
+        let lines: Vec<&str> = raw_journal.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record.event, "close_batch_receipt");
+        assert_eq!(record.environment, Environment::Testnet);
+        assert!(record.recorded_at_ms > 0);
+        let Reply::CommandResult { result, .. } = record.reply else {
+            panic!("expected persisted CommandResult");
         };
-        let recorded_items = recorded["result"]["exchange"]["data"]["items"]
-            .as_array()
-            .expect("recorded items array");
+        let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+            panic!("expected persisted CloseBatch");
+        };
+        assert_eq!(persisted_batch.omitted, 0);
         assert_eq!(
-            recorded_items.len(),
+            persisted_batch.items.len(),
             350,
-            "un-truncated REPORT must preserve all 350 items"
+            "durable journal must preserve all 350 items"
         );
-        for (index, item) in recorded_items.iter().enumerate().take(250) {
+        for (index, item) in persisted_batch.items.iter().enumerate().take(250) {
+            let CloseBatchOutcome::Submitted(report) = &item.outcome else {
+                panic!("expected persisted Submitted at {index}");
+            };
             assert_eq!(
-                item["outcome"]["data"]["venue_order_id"],
+                report.venue_order_id.as_str(),
                 format!("{}", 99_000 + index)
             );
             assert_eq!(
-                item["outcome"]["data"]["client_order_id"],
-                format!("VELO-CLS-SUB-{index:03}")
+                report.client_order_id.as_ref().map(|c| c.as_str()),
+                Some(format!("VELO-CLS-SUB-{index:03}").as_str())
             );
+            assert_eq!(report.filled_qty, Quantity::from("0.0100"));
         }
     }
 
@@ -2520,10 +2656,23 @@ mod cancel_batch_tests {
             },
         };
 
-        let (reports, report_rx) = Reports::capture_for_test();
-        assert!(record_untruncated_close_report(&mut reply, &reports));
+        // Drop the `Reports` receiver BEFORE recording to simulate an exited/closed writer thread!
+        // Durable persistence MUST still succeed and preserve all 250 Filled order IDs on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (reports, report_rx) = Reports::capture_for_test_with_journal(journal_path.clone());
+        drop(report_rx);
+        let persisted = record_untruncated_close_report(&mut reply, Environment::Testnet, &reports)
+            .expect(
+                "durable close-batch persistence must succeed even when Reports receiver is closed",
+            )
+            .expect("CloseBatch reply must return confirmed journal path");
+        assert_eq!(persisted, journal_path);
 
-        limit_close_batch_reply(&mut reply);
+        limit_close_batch_reply_with_journal(&mut reply, Some(persisted.as_path()));
         let wire = serde_json::to_vec(&reply).unwrap();
         assert!(wire.len() <= MAX_FRAME_BYTES);
         let mut frame = Vec::new();
@@ -2544,17 +2693,24 @@ mod cancel_batch_tests {
             .iter()
             .filter(|item| matches!(item.outcome, CloseBatchOutcome::Submitted(_)))
             .count();
-        let truncation_indicators = batch
+        let truncation_indicators: Vec<&CommandError> = batch
             .items
             .iter()
-            .filter(|item| {
-                matches!(
-                    &item.outcome,
-                    CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
-                )
+            .filter_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
             })
-            .count();
-        assert_eq!(truncation_indicators, 1);
+            .collect();
+        assert_eq!(truncation_indicators.len(), 1);
+        assert!(
+            truncation_indicators[0]
+                .message
+                .contains("durably persisted at"),
+            "truncation indicator must reference confirmed durable journal: {:?}",
+            truncation_indicators[0].message
+        );
         assert_eq!(kept_real_filled + batch.omitted, 250);
 
         // Legacy 8e9a681f CLI MUST see the Failed(close_response_truncated) indicator and exit non-zero!
@@ -2577,18 +2733,133 @@ mod cancel_batch_tests {
                 if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
         )));
 
-        // Un-truncated REPORT preserves all 250 Filled order IDs!
-        let Report::Event(recorded) = report_rx.try_recv().expect("expected recorded report")
-        else {
-            panic!("expected Report::Event");
+        // Durable journal on disk preserves ALL 250 Filled order IDs even with closed Reports!
+        let raw_journal = std::fs::read_to_string(&persisted).unwrap();
+        let lines: Vec<&str> = raw_journal.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+        let Reply::CommandResult { result, .. } = record.reply else {
+            panic!("expected persisted CommandResult");
         };
-        let recorded_items = recorded["result"]["exchange"]["data"]["items"]
-            .as_array()
-            .unwrap();
-        assert_eq!(recorded_items.len(), 250);
+        let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+            panic!("expected persisted CloseBatch");
+        };
+        assert_eq!(persisted_batch.items.len(), 250);
+        let CloseBatchOutcome::Submitted(last_report) = &persisted_batch.items[249].outcome else {
+            panic!("expected persisted Submitted at index 249");
+        };
+        assert_eq!(last_report.venue_order_id.as_str(), "88249");
         assert_eq!(
-            recorded_items[249]["outcome"]["data"]["venue_order_id"],
-            "88249"
+            last_report.client_order_id.as_ref().map(|c| c.as_str()),
+            Some("VELO-CLS-FIL-249")
+        );
+    }
+
+    #[test]
+    fn close_batch_durable_persistence_reports_error_when_journal_path_unwritable() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+
+        let make_reply = || {
+            let items = (0..250)
+                .map(|index| {
+                    let sym = format!("ERR{index:03}-USD-PERP.HYPERLIQUID");
+                    let report = OrderStatusReport::new(
+                        AccountId::new("HYPERLIQUID-001"),
+                        InstrumentId::from(sym.as_str()),
+                        Some(ClientOrderId::from(
+                            format!("VELO-CLS-ERR-{index:03}").as_str(),
+                        )),
+                        VenueOrderId::new(format!("{}", 77_000 + index)),
+                        Some(OrderSide::Sell),
+                        OrderType::Market,
+                        TimeInForce::Ioc,
+                        OrderStatus::Filled,
+                        Quantity::from("0.0100"),
+                        Quantity::from("0.0100"),
+                        1.into(),
+                        2.into(),
+                        3.into(),
+                        None,
+                    );
+                    CloseBatchItem {
+                        instrument: InstrumentId::from(sym.as_str()),
+                        outcome: CloseBatchOutcome::Submitted(report),
+                    }
+                })
+                .collect();
+            Reply::CommandResult {
+                simulated: false,
+                result: CommandResult {
+                    command: velo_command::dsl::compile("close all").unwrap(),
+                    limit: None,
+                    quote: None,
+                    market_estimate: None,
+                    exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                        items,
+                    ))),
+                },
+            }
+        };
+
+        // Case 1: Target path is an existing directory (cannot be opened as a regular file).
+        let dir = tempfile::tempdir().unwrap();
+        let (dir_reports, _rx1) = Reports::capture_for_test_with_journal(dir.path().to_path_buf());
+        let mut reply_dir = make_reply();
+        let err =
+            record_untruncated_close_report(&mut reply_dir, Environment::Testnet, &dir_reports)
+                .expect_err("pointing durable journal at a directory must return Err");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::IsADirectory
+            ),
+            "unexpected error kind for directory target: {err:?}"
+        );
+
+        // Case 2: Parent path is a regular file (cannot create directory beneath a file).
+        let blocker_file = dir.path().join("not-a-dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        let impossible_journal = blocker_file.join("close-batches.jsonl");
+        let (file_parent_reports, _rx2) =
+            Reports::capture_for_test_with_journal(impossible_journal);
+        let mut reply_parent = make_reply();
+        assert!(
+            record_untruncated_close_report(
+                &mut reply_parent,
+                Environment::Testnet,
+                &file_parent_reports,
+            )
+            .is_err(),
+            "unwritable parent path must return Err rather than falsely claiming persistence"
+        );
+
+        // When durable persistence failed (journal_path = None), truncation indicator must
+        // honestly state persistence failed instead of claiming receipts were persisted.
+        limit_close_batch_reply_with_journal(&mut reply_parent, None);
+        let batch = close_batch_mut(&mut reply_parent).unwrap();
+        let indicator = batch
+            .items
+            .iter()
+            .find_map(|item| match &item.outcome {
+                CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                    Some(err)
+                }
+                _ => None,
+            })
+            .expect("pure-filled overflow must still append v7.0 truncation indicator");
+        assert!(
+            indicator
+                .message
+                .contains("durable receipt persistence failed"),
+            "indicator must honestly report durable persistence failure: {:?}",
+            indicator.message
         );
     }
 }

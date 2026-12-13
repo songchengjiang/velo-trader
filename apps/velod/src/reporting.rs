@@ -1,5 +1,6 @@
 use std::{
     io::{self, Write},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,10 +11,15 @@ use std::{
 };
 
 use serde::Serialize;
-use velo_command::protocol::Reply;
+use velo_command::{
+    data_dir::close_batch_journal_path,
+    protocol::{Environment, Reply},
+};
 use velod::ServiceStatus;
 
 const LOG_CAPACITY: usize = 128;
+#[cfg(test)]
+pub const TEST_LOG_CAPACITY: usize = LOG_CAPACITY;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub enum Report {
@@ -32,6 +38,7 @@ struct State {
 pub struct Reports {
     queue: SyncSender<Report>,
     state: Arc<State>,
+    close_batch_journal_override: Option<PathBuf>,
 }
 
 impl Reports {
@@ -41,11 +48,36 @@ impl Reports {
         }
     }
 
+    pub fn close_batch_journal_path(&self, environment: Environment) -> io::Result<PathBuf> {
+        if let Some(path) = &self.close_batch_journal_override {
+            return Ok(path.clone());
+        }
+        close_batch_journal_path(environment)
+    }
+
     #[cfg(test)]
-    pub fn capture_for_test() -> (Self, Receiver<Report>) {
+    pub fn with_close_batch_journal(mut self, path: PathBuf) -> Self {
+        self.close_batch_journal_override = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn capture_for_test_with_journal(path: PathBuf) -> (Self, Receiver<Report>) {
         let (queue, rx) = mpsc::sync_channel(LOG_CAPACITY);
         let state = Arc::new(State::default());
-        (Self { queue, state }, rx)
+        (
+            Self {
+                queue,
+                state,
+                close_batch_journal_override: Some(path),
+            },
+            rx,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn dropped_count(&self) -> usize {
+        self.state.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -66,7 +98,11 @@ impl Reporter {
                 let _ = done.send(drain(pending, &worker_state));
             })?;
         Ok(Self {
-            reports: Reports { queue, state },
+            reports: Reports {
+                queue,
+                state,
+                close_batch_journal_override: None,
+            },
             finished,
         })
     }

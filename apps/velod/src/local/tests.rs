@@ -5957,8 +5957,8 @@ mod hot_swap_tests {
         };
         use tokio_tungstenite::tungstenite::Message;
         use velo_command::protocol::{
-            CLOSE_UNSUBMITTED_DEADLINE_CODE, CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE,
-            CloseBatchOutcome,
+            CLOSE_UNSUBMITTED_DEADLINE_CODE, CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
+            CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE, CloseBatchOutcome,
         };
         use velo_venues::{VenueEnvironment, VenueLiveOptions};
         use velod::live_host::LiveNodeHostConfig;
@@ -6523,14 +6523,22 @@ mod hot_swap_tests {
             let ns = next_ns(ns_prefix);
             let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
-            let (reports, captured_reports_rx, _reporter_guard) = if response_budget_mode {
-                let (reports, rx) = Reports::capture_for_test();
+            let close_journal_path = dir
+                .path()
+                .join("logs")
+                .join("velod-testnet.close-batches.jsonl");
+            let (reports, _captured_reports_rx, _reporter_guard) = if response_budget_mode {
+                let (reports, rx) =
+                    Reports::capture_for_test_with_journal(close_journal_path.clone());
                 (reports, Some(rx), None)
             } else {
                 let reporter = Reporter::start().unwrap();
-                let reports = reporter.sender();
+                let reports = reporter
+                    .sender()
+                    .with_close_batch_journal(close_journal_path.clone());
                 (reports, None, Some(reporter))
             };
+            let reports_handle = reports.clone();
             let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
 
             let server = tokio::task::spawn_local({
@@ -6709,6 +6717,37 @@ mod hot_swap_tests {
                     assert_eq!(submitted[0]["a"], 0);
                     assert_eq!(submitted[0]["s"], "0.01");
                     assert_eq!(submitted[0]["r"], true);
+
+                    // Even though the client disconnected and could not receive the IPC reply,
+                    // serve() MUST have durably persisted the full CloseBatch receipt on disk.
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("client-disconnect close all must durably persist receipt journal");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
+                    assert_eq!(persisted_batch.items.len(), 3);
+                    let CloseBatchOutcome::Submitted(btc_report) = &persisted_batch.items[0].outcome
+                    else {
+                        panic!("expected persisted BTC Submitted receipt");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    assert!(matches!(
+                        &persisted_batch.items[1].outcome,
+                        CloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+                    ));
+                    assert!(matches!(
+                        &persisted_batch.items[2].outcome,
+                        CloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_UNSUBMITTED_DISCONNECTED_CODE
+                    ));
                 }
                 CloseAllIpcScenario::LargeBatch321Positions => {
                     // Hold POS000's l2Book quote past the 400ms daemon budget so BTC fills and
@@ -6865,8 +6904,36 @@ mod hot_swap_tests {
                     assert_eq!(submitted[0]["a"], 0);
                     assert_eq!(submitted[0]["s"], "0.01");
                     assert_eq!(submitted[0]["r"], true);
+
+                    // Durable JSONL journal on disk preserves all 321 un-truncated items.
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("large 321-position close all must durably persist receipt journal");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(persisted_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
+                    assert_eq!(persisted_batch.omitted, 0);
+                    assert_eq!(persisted_batch.items.len(), 321);
+                    let CloseBatchOutcome::Submitted(btc_report) = &persisted_batch.items[0].outcome
+                    else {
+                        panic!("expected persisted BTC Submitted receipt");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
                 }
                 CloseAllIpcScenario::ResponseFrameBudget250Positions => {
+                    // Fill the bounded 128-slot `Reports` channel completely BEFORE running
+                    // `close all` to prove durable persistence succeeds even when `Reports::send`
+                    // drops the stream event!
+                    for idx in 0..crate::reporting::TEST_LOG_CAPACITY {
+                        reports_handle.send(Report::Event(json!({ "filler": idx })));
+                    }
+
                     // 250 open positions whose full Filled receipts would exceed 64 KiB.
                     // Pre-submission response-frame budgeting in `close_all_positions` must stop
                     // submitting BEFORE exceeding 64 KiB so ZERO submitted/unknown receipts are
@@ -7044,22 +7111,35 @@ mod hot_swap_tests {
                         assert_eq!(order["s"], "1");
                     }
 
-                    // Verify full un-truncated REPORT was recorded before frame compaction.
-                    let rx = captured_reports_rx.expect("report capture must be active");
-                    let mut full_close_batch = None;
-                    while let Ok(report) = rx.try_recv() {
-                        if let Report::Event(val) = report
-                            && let Ok(Reply::CommandResult { result, .. }) =
-                                serde_json::from_value::<Reply>(val)
-                            && let Some(ExchangeResult::CloseBatch(b)) = result.exchange
-                        {
-                            full_close_batch = Some(b);
-                        }
-                    }
-                    let full_batch = full_close_batch
-                        .expect("serve() must record full un-truncated CloseBatch report");
+                    // Verify `Reports::send` dropped the stream event due to 128-cap saturation,
+                    // while the confirmed durable JSONL journal on disk STILL recorded all 250 items
+                    // and every submitted order ID + filled quantity!
+                    assert!(
+                        reports_handle.dropped_count() > 0,
+                        "bounded 128-slot Reports queue should have dropped events while full"
+                    );
+                    let raw_journal = std::fs::read_to_string(&close_journal_path)
+                        .expect("serve() must durably persist full CloseBatch journal on disk");
+                    let lines: Vec<&str> = raw_journal.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let record: DurableCloseBatchRecord = serde_json::from_str(lines[0]).unwrap();
+                    assert_eq!(record.event, "close_batch_receipt");
+                    assert_eq!(record.environment, Environment::Testnet);
+                    let Reply::CommandResult { result, .. } = record.reply else {
+                        panic!("expected persisted CommandResult");
+                    };
+                    let Some(ExchangeResult::CloseBatch(full_batch)) = result.exchange else {
+                        panic!("expected persisted CloseBatch");
+                    };
                     assert_eq!(full_batch.omitted, 0);
                     assert_eq!(full_batch.items.len(), 250);
+                    for (idx, item) in full_batch.items.iter().enumerate().take(summary.submitted) {
+                        let CloseBatchOutcome::Submitted(report) = &item.outcome else {
+                            panic!("expected persisted Submitted at index {idx}");
+                        };
+                        assert_eq!(report.venue_order_id.as_str(), (95_000 + idx).to_string());
+                        assert_eq!(report.filled_qty, Quantity::from("1.00"));
+                    }
                 }
             }
 

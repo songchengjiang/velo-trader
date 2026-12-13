@@ -219,6 +219,26 @@ pub fn daemon_log_path_in(
         .join(format!("velod-{environment}{suffix}.log")))
 }
 
+/// Returns `<velo_data_dir>/logs/velod-<env>[.<namespace_hash>].close-batches.jsonl`.
+pub fn close_batch_journal_path(environment: Environment) -> io::Result<PathBuf> {
+    let data_dir = velo_data_dir()?;
+    let namespace = current_ipc_namespace()?;
+    close_batch_journal_path_in(&data_dir, environment, namespace.as_deref())
+}
+
+/// Deterministic helper returning
+/// `<data_dir>/logs/velod-<env>[.<namespace_hash>].close-batches.jsonl`.
+pub fn close_batch_journal_path_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<PathBuf> {
+    let suffix = namespace_suffix(namespace)?;
+    Ok(data_dir
+        .join("logs")
+        .join(format!("velod-{environment}{suffix}.close-batches.jsonl")))
+}
+
 /// Returns `<velo_data_dir>/logs/.velod-<env>[.<namespace_hash>].lock`.
 pub fn daemon_lock_path(environment: Environment) -> io::Result<PathBuf> {
     let data_dir = velo_data_dir()?;
@@ -402,6 +422,19 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
         ensure_private_dir(parent)?;
     }
     open_verified_private_file(path, true)
+}
+
+/// Opens a private regular file for read+write/create (creating parent directories with `0o700`
+/// and applying `0o600` permissions via the open handle on Unix; rejecting symlinks and special
+/// files). Suitable for callers that also call `File::lock()` and `File::sync_data()` on Windows.
+pub fn open_private_read_write(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_private_dir(parent)?;
+    }
+    open_verified_private_file(path, false)
 }
 
 /// Ensures `path` exists as a private regular file with `0o600` permissions on Unix (applied via
@@ -596,6 +629,10 @@ mod tests {
             daemon_lock_path_in(root, Environment::Paper, None).unwrap(),
             root.join("logs").join(".velod-paper.lock")
         );
+        assert_eq!(
+            close_batch_journal_path_in(root, Environment::Testnet, None).unwrap(),
+            root.join("logs").join("velod-testnet.close-batches.jsonl")
+        );
 
         let upper_db = intent_db_path_in(root, Environment::Testnet, Some("Alpha")).unwrap();
         let lower_db = intent_db_path_in(root, Environment::Testnet, Some("alpha")).unwrap();
@@ -603,6 +640,10 @@ mod tests {
         let lower_log = daemon_log_path_in(root, Environment::Replay, Some("alpha")).unwrap();
         let upper_lock = daemon_lock_path_in(root, Environment::Replay, Some("Alpha")).unwrap();
         let lower_lock = daemon_lock_path_in(root, Environment::Replay, Some("alpha")).unwrap();
+        let upper_journal =
+            close_batch_journal_path_in(root, Environment::Testnet, Some("Alpha")).unwrap();
+        let lower_journal =
+            close_batch_journal_path_in(root, Environment::Testnet, Some("alpha")).unwrap();
 
         assert_ne!(
             upper_db.to_string_lossy().to_ascii_lowercase(),
@@ -616,6 +657,10 @@ mod tests {
             upper_lock.to_string_lossy().to_ascii_lowercase(),
             lower_lock.to_string_lossy().to_ascii_lowercase()
         );
+        assert_ne!(
+            upper_journal.to_string_lossy().to_ascii_lowercase(),
+            lower_journal.to_string_lossy().to_ascii_lowercase()
+        );
 
         let expected_hash = namespace_hash("Alpha").unwrap();
         assert_eq!(
@@ -628,9 +673,17 @@ mod tests {
             root.join("logs")
                 .join(format!("velod-replay.{expected_hash}.log"))
         );
+        assert_eq!(
+            upper_journal,
+            root.join("logs")
+                .join(format!("velod-testnet.{expected_hash}.close-batches.jsonl"))
+        );
 
         assert!(intent_db_path_in(root, Environment::Testnet, Some("../escape")).is_err());
         assert!(daemon_log_path_in(root, Environment::Paper, Some("bad.ns")).is_err());
+        assert!(
+            close_batch_journal_path_in(root, Environment::Testnet, Some("../escape")).is_err()
+        );
     }
 
     #[test]
