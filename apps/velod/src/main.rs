@@ -66,7 +66,7 @@ struct Args {
     #[arg(long)]
     offline: bool,
 
-    /// Preset in-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT), applied on `connect`. For 20ms+ live RTT, raising to ~64 slots avoids window saturation while staying below the venue 100-inflight cap.
+    /// Preset in-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT), applied on `velo start --connect`. For 20ms+ live RTT, raising to ~64 slots avoids window saturation while staying below the venue 100-inflight cap.
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
 
@@ -82,15 +82,15 @@ struct Args {
     #[arg(long, default_value = "l2Book")]
     book_feed: BookFeedMode,
 
-    /// Preset opening order notional limit in the market's quote currency, applied on `connect`.
+    /// Preset opening order notional limit in the market's quote currency, applied on `velo start --connect`.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_order_notional: Option<Decimal>,
 
-    /// Preset gross opening exposure limit per market, applied on `connect`.
+    /// Preset gross opening exposure limit per market, applied on `velo start --connect`.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_market_exposure: Option<Decimal>,
 
-    /// Clear the stored notional limits for the configured account when `connect` activates live trading.
+    /// Clear the stored notional limits for the configured account when `velo start --connect` activates live trading.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure"])]
     clear_risk_limits: bool,
 
@@ -134,9 +134,9 @@ fn infer_environment_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> O
 fn removed_execute_message(environment: Option<Environment>) -> String {
     let connect_hint = match environment {
         Some(env @ (Environment::Testnet | Environment::Mainnet)) => {
-            format!("`connect` (or `velo --environment {env} connect`)")
+            format!("`velo start --environment {env} --connect`")
         }
-        _ => "`connect` (or `velo --environment <env> connect`)".to_owned(),
+        _ => "`velo start --environment <testnet|mainnet> --connect`".to_owned(),
     };
     format!(
         "`--execute` has been removed. `testnet` and `mainnet` always start read-only by default; enable live trading with {connect_hint}."

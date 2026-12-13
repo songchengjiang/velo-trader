@@ -135,7 +135,7 @@ pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> Co
     };
     CommandError::new(
         code,
-        format!("Run `connect` (or `velo --environment {environment} connect`) to {action}"),
+        format!("Run `velo start --environment {environment} --connect` to {action}"),
     )
 }
 

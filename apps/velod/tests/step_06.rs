@@ -1482,7 +1482,7 @@ impl VelodChild {
         let connect_out = run_velo_cli(
             data_dir,
             namespace,
-            &["--environment", "testnet", "connect"],
+            &["start", "--environment", "testnet", "--connect", "-d"],
         );
         if !connect_out.status.success() {
             let _ = child.kill();
@@ -1492,7 +1492,7 @@ impl VelodChild {
                 .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
                 .unwrap_or_default();
             panic!(
-                "velo --environment testnet connect failed: stdout={} stderr={} velod_stderr:\n{stderr}",
+                "velo start --environment testnet --connect -d failed: stdout={} stderr={} velod_stderr:\n{stderr}",
                 String::from_utf8_lossy(&connect_out.stdout),
                 String::from_utf8_lossy(&connect_out.stderr),
             );

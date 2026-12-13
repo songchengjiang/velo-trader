@@ -22,6 +22,8 @@ exit
 
 回到系统终端后运行 `./target/debug/velo status --environment paper` 查看后台状态。用 `./target/debug/velo stop --environment paper` 停掉本次启动的后台服务。同一环境的会话共享服务，`exit` 只结束当前会话。`start` 加 `-d` 可只启动后台服务。
 
+四种环境都用 `velo start` 进入交互会话。省略 `start` 的旧启动方式会报错，例如 `velo --environment paper`。脚本仍可用 `velo --environment paper query instruments` 执行单条命令。若标准输入或输出重定向，`start` 在后台服务就绪后退出。
+
 ## 用公开行情练习模拟成交
 
 结束离线练习后，在系统终端运行 `./target/debug/velo start --environment paper`。此模式使用公开行情和模拟资金，可练习下单、撤单并查看成交。若同一环境仍在离线运行，先退出正在使用它的窗口并停止该环境，再重新启动。
@@ -41,13 +43,13 @@ query orders
 
 ## 运行示例策略
 
-先启动 `paper`，离线模式也可用。然后从仓库根目录在系统终端打开策略会话。
+从仓库根目录在系统终端打开策略会话。如果 `paper` 服务正以离线模式运行，请在命令中加上 `--offline`。
 
 ```sh
-./target/debug/velo --environment paper --workdir examples
+./target/debug/velo start --environment paper --workdir examples --instrument BTC
 ```
 
-`--workdir examples` 让 Velo 从 `examples/strategies/` 查找策略。仓库自带的 [observe_btc](examples/strategies/observe_btc.ts) 只记录行情。进入交互窗口后运行以下命令。
+`--workdir examples` 让 Velo 从 `examples/strategies/` 查找策略。`--instrument BTC` 设置会话的初始品种。仓库自带的 [observe_btc](examples/strategies/observe_btc.ts) 只记录行情。进入交互窗口后运行以下命令。
 
 ```text
 strat list
@@ -67,7 +69,7 @@ strat status
 
 换用自己的数据时，`--parquet` 指向 Velo 支持的历史 L2 盘口 Parquet 文件，`--strategy` 指向策略 `.ts` 文件。起止时间用 Unix 毫秒，包含起点，截止时间不计入。用 `./target/debug/velo backtest run --help` 查看其他选项。
 
-想边播边看时，在系统终端运行 `./target/debug/velo --environment replay`，然后在交互窗口输入以下命令。
+想边播边看时，在系统终端运行 `./target/debug/velo start --environment replay`，然后在交互窗口输入以下命令。
 
 ```text
 replay input "apps/cli/tests/fixtures/opt_l2.parquet" from 1704083260000 to 1704083290000 speed 1
@@ -79,8 +81,16 @@ replay status
 
 ## 查看测试网或主网行情
 
-在系统终端用 `./target/debug/velo --environment testnet` 打开 Hyperliquid 测试网。用 `--environment mainnet` 切到主网。两个环境首次启动时均为只读（`ro`），查看公开行情无需账户。重新打开窗口时会沿用该环境当前的连接状态，请先检查提示符。
+在系统终端用 `./target/debug/velo start --environment testnet` 打开 Hyperliquid 测试网。用 `--environment mainnet` 切到主网。新服务默认以只读（`ro`）模式启动，查看公开行情无需账户。重新打开窗口时会沿用该环境当前的连接状态，请先检查提示符。
 
 只在需要启用对应网络的账户查询和交易时配置凭据。启动服务的目录下，测试网用 `.env` 中的 `HYPERLIQUID_TESTNET_PK` 和 `HYPERLIQUID_ACCOUNT_ADDRESS`，主网用 `.env.mainnet` 中的 `HYPERLIQUID_PK` 和 `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`。分别填 API 钱包私钥和交易账户的公开地址，同名环境变量优先。保管好私钥，避免将它提交到仓库。
 
-在对应环境的交互窗口执行 `connect`，提示符显示 `LIVE` 后即可交易，主网委托会动用真实资金。先停止运行的策略和撤销仍在运行的算法单，再用 `disconnect` 切回只读。退出会话或停掉本地服务后，交易所已有的委托和持仓需要另行处理。
+启用交易时，从系统终端运行以下命令。主网用 `mainnet` 替换 `testnet`。
+
+```sh
+./target/debug/velo start --environment testnet --connect
+```
+
+`--connect` 复用同环境的服务，完成账户连接和对账后进入会话，提示符显示 `LIVE`。若服务已处于 `LIVE`，会沿用当前连接。服务正在切换时，启动会返回错误，可用 `velo status --environment <网络>` 查询状态。原来的 `connect` 命令已迁移到这个启动选项。`paper`、`replay` 和 `--offline` 均不支持 `--connect`。用 `--connect -d` 可在连接成功后直接返回系统终端。显式提供 `--instrument` 时，即使分离启动或重定向输入输出，Velo 也会在连接前核对品种。
+
+主网委托会动用真实资金。先停止运行的策略和撤销仍在运行的算法单，再用 `disconnect` 切回只读。退出会话或停掉本地服务后，交易所已有的委托和持仓需要另行处理。

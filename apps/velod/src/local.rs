@@ -284,6 +284,7 @@ impl LiveHotSwapController {
     async fn connect(
         &self,
         overrides: ConnectOverrides,
+        require_live: bool,
         supervisor: &Rc<VeloStrategySupervisor>,
         smart_orders: &Rc<SmartOrderManager>,
         command_permits: &Semaphore,
@@ -293,10 +294,7 @@ impl LiveHotSwapController {
     ) -> Result<AccountConnectionStatus, CommandError> {
         // 1. Single-flight transition guard BEFORE draining command permits (deadlock prevention).
         let Ok(_transition_guard) = self.transition_lock.try_lock() else {
-            return Err(CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            ));
+            return Err(transition_in_progress_error());
         };
 
         // 2. Idempotency check BEFORE touching the running host.
@@ -340,11 +338,26 @@ impl LiveHotSwapController {
             }
         }
 
+        // A client reusing a LIVE host must not initiate a new connection if a concurrent
+        // disconnect completed between its readiness probe and this locked confirmation.
+        if require_live {
+            return Err(CommandError::new(
+                "mode_changed_to_readonly",
+                format!(
+                    "The daemon is no longer LIVE. Run `velo start --environment {} --connect` again to enable live execution.",
+                    self.environment
+                ),
+            ));
+        }
+
         // 3. Fail-closed active strategy check BEFORE stopping read-only host.
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
-                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+                format!(
+                    "Active strategies are running; stop them with `strat stop *` before running `velo start --environment {} --connect`.",
+                    self.environment
+                ),
             ));
         }
 
@@ -431,7 +444,10 @@ impl LiveHotSwapController {
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
-                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+                format!(
+                    "Active strategies are running; stop them with `strat stop *` before running `velo start --environment {} --connect`.",
+                    self.environment
+                ),
             ));
         }
 
@@ -590,10 +606,7 @@ impl LiveHotSwapController {
     ) -> Result<AccountConnectionStatus, CommandError> {
         // 1. Single-flight transition guard BEFORE draining command permits.
         let Ok(_transition_guard) = self.transition_lock.try_lock() else {
-            return Err(CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            ));
+            return Err(transition_in_progress_error());
         };
 
         // 2. Idempotency & emergency nuke in-progress check BEFORE touching the running host.
@@ -942,8 +955,14 @@ async fn serve(
 
     let (request, expected_execute_mode) = match request {
         Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
-            let reply = Reply::DaemonInfo {
-                info: effective_daemon_info(daemon_info, backend),
+            let reply = if backend.is_transitioning() {
+                Reply::CommandError {
+                    error: transition_in_progress_error(),
+                }
+            } else {
+                Reply::DaemonInfo {
+                    info: effective_daemon_info(daemon_info, backend),
+                }
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
             return;
@@ -975,10 +994,7 @@ async fn serve(
     // remain guaranteed admission under full 32-command saturation or active hot-swap transitions.
     let Ok(_command_permit) = command_permits.try_acquire() else {
         let error = if backend.is_transitioning() {
-            CommandError::new(
-                "transition_in_progress",
-                "A connect/disconnect transition is already in progress; retry shortly",
-            )
+            transition_in_progress_error()
         } else {
             CommandError::new(
                 "too_many_requests",
@@ -1024,6 +1040,13 @@ async fn serve(
         };
         let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
     }
+}
+
+fn transition_in_progress_error() -> CommandError {
+    CommandError::new(
+        "transition_in_progress",
+        "A connect/disconnect transition is in progress; retry after it completes",
+    )
 }
 
 fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
@@ -1074,10 +1097,12 @@ fn mode_changed_to_live_error() -> CommandError {
     )
 }
 
-fn mode_changed_to_readonly_error() -> CommandError {
+fn mode_changed_to_readonly_error(environment: Environment) -> CommandError {
     CommandError::new(
         "mode_changed_to_readonly",
-        "Daemon mode changed to read-only in another session; prompt refreshed. Run `connect` to re-enable live execution.",
+        format!(
+            "Daemon mode changed to read-only in another session; prompt refreshed. Run `velo start --environment {environment} --connect` to re-enable live execution."
+        ),
     )
 }
 
@@ -1102,7 +1127,7 @@ fn check_stale_execute_mode(
                     return Err(mode_changed_to_live_error());
                 }
                 if expected_live && !slot.execute_enabled {
-                    return Err(mode_changed_to_readonly_error());
+                    return Err(mode_changed_to_readonly_error(environment));
                 }
             }
         }
@@ -1110,7 +1135,7 @@ fn check_stale_execute_mode(
         | LocalBackend::OfflinePaperFixture
         | LocalBackend::Historical(_) => {
             if expected_live {
-                return Err(mode_changed_to_readonly_error());
+                return Err(mode_changed_to_readonly_error(environment));
             }
         }
     }
@@ -1218,6 +1243,7 @@ async fn dispatch_request(
                                 clear_risk_limits: *clear_risk_limits,
                                 ws_action_inflight: *ws_action_inflight,
                             },
+                            expected_execute_mode == Some(true),
                             supervisor,
                             smart_orders,
                             command_permits,
@@ -1408,7 +1434,7 @@ async fn dispatch_request(
                     return Err(CommandError::new(
                         "live_node_unavailable",
                         format!(
-                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `velo start --environment {environment} --connect`."
                         ),
                     ));
                 }
@@ -1419,7 +1445,7 @@ async fn dispatch_request(
                     && matches!(environment, Environment::Testnet | Environment::Mainnet)
                     && !is_mode_guard_exempt_action(&result.command.action)
                 {
-                    return Err(mode_changed_to_readonly_error());
+                    return Err(mode_changed_to_readonly_error(environment));
                 }
                 return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
                     .await;
@@ -1446,7 +1472,7 @@ async fn dispatch_request(
                 && matches!(environment, Environment::Testnet | Environment::Mainnet)
                 && !is_mode_guard_exempt_action(&result.command.action)
             {
-                return Err(mode_changed_to_readonly_error());
+                return Err(mode_changed_to_readonly_error(environment));
             }
             let res = dispatch_offline(result, environment, explicit_or_session)?;
             Ok((true, res))
