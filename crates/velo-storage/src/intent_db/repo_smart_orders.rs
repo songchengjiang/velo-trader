@@ -97,6 +97,20 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Non-blocking WAL read-only snapshot variant of [`Self::load_active_smart_order_parents`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn load_active_smart_order_parents_readonly(
+        &self,
+    ) -> anyhow::Result<Vec<PersistedSmartOrderParent>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_load_active_smart_order_parents(&conn, self.inner.account_id),
+            None => self.load_active_smart_order_parents(),
+        }
+    }
+
     /// Loads up to `limit` most recently updated `smart_order_parents` rows for this account.
     ///
     /// # Errors

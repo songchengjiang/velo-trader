@@ -611,7 +611,14 @@ impl<'a> NukeManager<'a> {
     ///   respects that unlatch across restarts.
     pub async fn recover_on_startup(&self) -> Option<NukeReport> {
         let db = self.ctx.intent_db.as_ref()?;
-        let persisted = match db.load_latest_nuke_task() {
+        let load_latest = || {
+            if self.ctx.is_startup_intent_cleanup_in_flight() {
+                db.load_latest_nuke_task_readonly()
+            } else {
+                db.load_latest_nuke_task()
+            }
+        };
+        let persisted = match load_latest() {
             Ok(Some(task)) => task,
             Ok(None) => return None,
             Err(err) => {
@@ -624,11 +631,7 @@ impl<'a> NukeManager<'a> {
 
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
         // Re-check inside lock in case an IPC nuke ran before startup recovery acquired the lock.
-        let latest = db
-            .load_latest_nuke_task()
-            .ok()
-            .flatten()
-            .unwrap_or(persisted);
+        let latest = load_latest().ok().flatten().unwrap_or(persisted);
         let owner_epoch = self.ctx.owner_epoch();
         let expected_account = self.ctx.account_id.to_string();
 

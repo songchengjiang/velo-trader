@@ -70,6 +70,8 @@ pub(crate) use reconciliation::{
     compute_effective_reconcile_grace, count_clearinghouse_dexes,
     position_snapshot_timeout_for_dexes, position_snapshot_timeout_for_instruments,
 };
+#[doc(hidden)]
+pub use startup_intent_cleanup::StartupIntentCleanupDiagnostics;
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);

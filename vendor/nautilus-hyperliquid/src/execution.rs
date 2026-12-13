@@ -97,10 +97,10 @@ use crate::{
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     velo::{
-        HyperliquidExecutionGates, HyperliquidExecutionHandle, HyperliquidExecutionVeloConfig,
-        IntentPersistenceFence, PersistenceBarrier, TrailingStopResponseOutcome,
-        apply_close_position_semantics, build_trailing_stop_action, is_close_position_params,
-        parse_trailing_stop_response, requested_grouping,
+        ClampedOrderReportProvenance, HyperliquidExecutionGates, HyperliquidExecutionHandle,
+        HyperliquidExecutionVeloConfig, IntentPersistenceFence, PersistenceBarrier,
+        TrailingStopResponseOutcome, apply_close_position_semantics, build_trailing_stop_action,
+        is_close_position_params, parse_trailing_stop_response, requested_grouping,
     },
     websocket::{
         ExecutionReport, NautilusWsMessage, OrderGuard, SocketState, USER_STREAMS_ENDPOINT,
@@ -141,6 +141,8 @@ pub struct HyperliquidExecutionClient {
     velo_gates: HyperliquidExecutionGates,
     auto_open_recovery_on_connect: bool,
     intent_persistence_fence: Option<IntentPersistenceFence>,
+    clamped_order_reports:
+        Arc<dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidExecutionClient {
@@ -557,6 +559,7 @@ impl HyperliquidExecutionClient {
             .context("invalid Hyperliquid WebSocket action limit")?;
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
+        let clamped_order_reports = velo_config.handle_slot.clamped_order_reports_store();
         let resolved_address = http_client.get_account_address()?;
         velo_config.handle_slot.set(HyperliquidExecutionHandle {
             ws_client: ws_client.clone(),
@@ -597,6 +600,7 @@ impl HyperliquidExecutionClient {
             velo_gates,
             auto_open_recovery_on_connect: velo_config.auto_open_recovery_on_connect,
             intent_persistence_fence: velo_config.intent_persistence_fence,
+            clamped_order_reports,
         })
     }
 
@@ -795,6 +799,7 @@ impl HyperliquidExecutionClient {
             http_client: self.http_client.clone(),
             ws_client: self.ws_client.clone(),
             account_address: self.get_account_address()?,
+            clamped_order_reports: Arc::clone(&self.clamped_order_reports),
         })
     }
 
@@ -2493,6 +2498,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
         let dispatch_state = self.ws_dispatch_state.clone();
+        let clamped_order_reports = Arc::clone(&self.clamped_order_reports);
         let clock = self.clock;
 
         let recovery_context = self
@@ -2566,8 +2572,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             "Suppressing stale old-leg Canceled for {client_order_id}: modify in flight"
                         );
                     } else {
-                        clamp_reduce_only_report_to_fills(&http_client, &account_address, &mut report)
-                            .await;
+                        clamp_reduce_only_report_to_fills(
+                            &http_client,
+                            &account_address,
+                            &mut report,
+                            Some(&clamped_order_reports),
+                        )
+                        .await;
 
                         if let Some(context) = recovery_context {
                             recover_query_order_fills(
@@ -2923,7 +2934,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
             });
 
             if let Some(fill_totals) = &fill_totals {
-                clamp_filled_reports_to_fills(&mut historical_reports, fill_totals);
+                clamp_filled_reports_to_fills(
+                    &mut historical_reports,
+                    fill_totals,
+                    Some(&self.clamped_order_reports),
+                );
             }
             order_reports.extend(historical_reports);
         }
@@ -2962,6 +2977,8 @@ struct HyperliquidReportClient {
     http_client: HyperliquidHttpClient,
     ws_client: HyperliquidWebSocketClient,
     account_address: String,
+    clamped_order_reports:
+        Arc<dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidReportClient {
@@ -3051,7 +3068,13 @@ impl HyperliquidReportClient {
         }
 
         if let Some(report) = &mut report {
-            clamp_reduce_only_report_to_fills(&self.http_client, account_address, report).await;
+            clamp_reduce_only_report_to_fills(
+                &self.http_client,
+                account_address,
+                report,
+                Some(&self.clamped_order_reports),
+            )
+            .await;
         }
 
         if let Some(report) = &report {
@@ -3227,6 +3250,9 @@ async fn clamp_reduce_only_report_to_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
     report: &mut OrderStatusReport,
+    clamped_order_reports: Option<
+        &dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>,
+    >,
 ) {
     if !is_clampable_reduce_only_report(report) || !report.reduce_only {
         return;
@@ -3253,7 +3279,11 @@ async fn clamp_reduce_only_report_to_fills(
     match http_client.fill_reports_from_response(fills_response, Some(report.instrument_id)) {
         Ok(fill_sweep) if fill_sweep.complete => {
             let fill_totals = fill_totals_by_order(&fill_sweep.reports);
-            clamp_filled_reports_to_fills(std::slice::from_mut(report), &fill_totals);
+            clamp_filled_reports_to_fills(
+                std::slice::from_mut(report),
+                &fill_totals,
+                clamped_order_reports,
+            );
         }
         Ok(_) => log::debug!(
             "Fill history incomplete, keeping venue quantity for reduce-only order {venue_order_id}"
@@ -3285,6 +3315,9 @@ fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOr
 fn clamp_filled_reports_to_fills(
     reports: &mut [OrderStatusReport],
     fill_totals: &AHashMap<(InstrumentId, VenueOrderId), Decimal>,
+    clamped_order_reports: Option<
+        &dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>,
+    >,
 ) {
     for report in reports {
         if !is_clampable_reduce_only_report(report) {
@@ -3296,7 +3329,15 @@ fn clamp_filled_reports_to_fills(
             continue;
         };
 
-        if fill_total.is_zero() || fill_total >= report.filled_qty.as_decimal() {
+        let raw_filled_qty = report.filled_qty.as_decimal();
+        if fill_total.is_zero() || fill_total >= raw_filled_qty {
+            if let Some(clamped) = clamped_order_reports
+                && fill_total >= raw_filled_qty
+            {
+                clamped.remove_if(&(report.instrument_id, report.venue_order_id), |_, prev| {
+                    fill_total >= prev.raw_venue_filled_qty
+                });
+            }
             continue;
         }
 
@@ -3327,6 +3368,16 @@ fn clamp_filled_reports_to_fills(
             report.quantity,
             report.filled_qty,
         );
+        if let Some(clamped) = clamped_order_reports {
+            clamped.insert(
+                (report.instrument_id, report.venue_order_id),
+                ClampedOrderReportProvenance {
+                    raw_venue_quantity: report.quantity.as_decimal(),
+                    raw_venue_filled_qty: raw_filled_qty,
+                    clamped_filled_qty: filled_qty.as_decimal(),
+                },
+            );
+        }
         if report.order_status == OrderStatus::Filled {
             report.quantity = filled_qty;
         }

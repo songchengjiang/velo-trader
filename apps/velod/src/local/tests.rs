@@ -7593,4 +7593,710 @@ mod hot_swap_tests {
             CloseAllIpcScenario::HungWriteBoundedShutdown,
         );
     }
+
+    #[test]
+    fn hot_swap_slow_startup_intent_cleanup_connects_degraded_allows_safe_actions_and_promotes_to_ready()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::{SinkExt, StreamExt};
+        use nautilus_common::cache::database::CacheDatabaseAdapter;
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            identifiers::{
+                AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
+            },
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        use rusqlite::{Connection, OpenFlags};
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        use velo_command::protocol::RecoveryState;
+        use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions};
+        use velod::{
+            intent_db::{VeloIntentDatabase, deterministic_cloid_hex},
+            live_host::{LiveNodeHost, LiveNodeHostConfig},
+            risk_gate::ProposedRiskOrder,
+        };
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("slow_startup_cleanup_ipc.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+            let inst_id = InstrumentId::new(Symbol::from("BTC-USD-PERP"), Venue::from("HYPERLIQUID"));
+
+            // Seed one pre-crash persisted reduce-only IOC order intent in SQLite.
+            let cid = ClientOrderId::from("VELO-IPC-SLOW-CLEANUP-1");
+            let cloid = deterministic_cloid_hex(cid);
+            {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-SLOW-CLEANUP"),
+                    StrategyId::from("VELO-MANUAL-001"),
+                    inst_id,
+                    cid,
+                    OrderSide::Sell,
+                    Quantity::from("0.01000"),
+                    Price::from("49900.0"),
+                    TimeInForce::Ioc,
+                    None,
+                    false,
+                    true,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_000_000_000_000u64),
+                ));
+                db.add_order(&order, None).unwrap();
+                db.flush_writes().unwrap();
+                assert_eq!(db.list_order_intents().unwrap().len(), 1);
+            }
+
+            let order_submit_count = Arc::new(AtomicUsize::new(0));
+            let cloid_for_http = cloid.clone();
+            let submits_for_http = Arc::clone(&order_submit_count);
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let cloid = cloid_for_http.clone();
+                    let submits = Arc::clone(&submits_for_http);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req_line = String::from_utf8_lossy(&buf[..hend])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        if req_line.contains("/exchange") {
+                            submits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..buf.len().min(hend + content_len)])
+                                .unwrap_or(Value::Null);
+                        let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                        let resp = match req_type {
+                            "allPerpMetas" => json!([{
+                                "universe": [
+                                    { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                ]
+                            }]),
+                            "perpDexs" => json!([null]),
+                            "meta" => json!({
+                                "universe": [
+                                    { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                ]
+                            }),
+                            "spotMeta" => json!({
+                                "tokens": [{
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }],
+                                "universe": []
+                            }),
+                            "metaAndAssetCtxs" => json!([
+                                {
+                                    "universe": [
+                                        { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                    ]
+                                },
+                                [{
+                                    "funding": "0.0001",
+                                    "openInterest": "1000.0",
+                                    "prevDayPx": "50000.0",
+                                    "dayNtlVlm": "10000000.0",
+                                    "premium": "0.0001",
+                                    "oraclePx": "50000.0",
+                                    "markPx": "50000.0",
+                                    "midPx": "50000.0",
+                                    "impactPxs": ["49999.0", "50001.0"]
+                                }]
+                            ]),
+                            "l2Book" => json!({
+                                "coin": "BTC",
+                                "time": 1_700_000_000_000u64,
+                                "levels": [
+                                    [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
+                                    [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
+                                ]
+                            }),
+                            "clearinghouseState" => json!({
+                                "assetPositions": [{
+                                    "type": "oneWay",
+                                    "position": {
+                                        "coin": "BTC",
+                                        "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                        "entryPx": "50000.0",
+                                        "leverage": { "type": "cross", "value": 10 },
+                                        "liquidationPx": "25000.0",
+                                        "marginUsed": "500.0",
+                                        "maxLeverage": 50,
+                                        "positionValue": "1128.5",
+                                        "returnOnEquity": "0.0",
+                                        "szi": "0.02257",
+                                        "unrealizedPnl": "0.0"
+                                    }
+                                }],
+                                "crossMaintenanceMarginUsed": "0.0",
+                                "crossMarginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "marginSummary": {
+                                    "accountValue": "100000.0",
+                                    "totalMarginUsed": "0.0",
+                                    "totalNtlPos": "0.0",
+                                    "totalRawUsd": "100000.0"
+                                },
+                                "time": 1_700_000_000_000u64,
+                                "withdrawable": "100000.0"
+                            }),
+                            "frontendOpenOrders" | "openOrders" => json!([]),
+                            "historicalOrders" => json!([{
+                                "order": {
+                                    "coin": "BTC",
+                                    "side": "A",
+                                    "limitPx": "49900.0",
+                                    "sz": "0.00257",
+                                    "oid": 70001u64,
+                                    "timestamp": 1_700_000_000_500u64,
+                                    "origSz": "0.01000",
+                                    "cloid": cloid,
+                                    "orderType": "Limit",
+                                    "tif": "Ioc",
+                                    "reduceOnly": true,
+                                    "isTrigger": false,
+                                    "isPositionTpsl": false,
+                                    "triggerPx": "0.0",
+                                    "triggerCondition": "N/A",
+                                    "children": []
+                                },
+                                "status": "filled",
+                                "statusTimestamp": 1_700_000_000_600u64
+                            }]),
+                            "userFills" => json!([{
+                                "coin": "BTC",
+                                "px": "50000.0",
+                                "sz": "0.00743",
+                                "side": "A",
+                                "time": 1_700_000_000_550u64,
+                                "startPosition": "0.03000",
+                                "dir": "Close Long",
+                                "closedPnl": "0.0",
+                                "hash": "0xabc70001",
+                                "oid": 70001u64,
+                                "crossed": true,
+                                "fee": "0.18575",
+                                "tid": 97001u64,
+                                "feeToken": "USDC",
+                                "cloid": cloid
+                            }]),
+                            "spotClearinghouseState" => json!({ "balances": [] }),
+                            "userAbstraction" => json!("disabled"),
+                            "userFillsByTime" | "userFunding" | "twapHistory" => json!([]),
+                            "orderStatus" => json!({ "status": "unknownOid" }),
+                            _ => json!({}),
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            let submits_for_ws = Arc::clone(&order_submit_count);
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let submits = Arc::clone(&submits_for_ws);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = accept_async(stream).await else {
+                            return;
+                        };
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(text) = msg else {
+                                if let Message::Ping(p) = msg {
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                continue;
+                            };
+                            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                continue;
+                            };
+                            match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                "ping" => {
+                                    let _ = ws
+                                        .send(Message::Text(
+                                            json!({"channel": "pong"}).to_string().into(),
+                                        ))
+                                        .await;
+                                }
+                                "subscribe" => {
+                                    let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
+                                    let ack = json!({
+                                        "channel": "subscriptionResponse",
+                                        "data": { "method": "subscribe", "subscription": sub }
+                                    });
+                                    let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                }
+                                "post" => {
+                                    let action_type = val
+                                        .pointer("/request/payload/action/type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if action_type == "order" {
+                                        submits.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            });
+
+            struct SlowCleanupFactory {
+                registry: Arc<VenueRegistry>,
+                db_path: PathBuf,
+                http_url: String,
+                exchange_url: String,
+                ws_url: String,
+                initial_grace: Duration,
+                startup_timeout: Duration,
+                arm_barrier_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+                locked_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+                barrier_started: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+            }
+
+            impl LiveHostFactory for SlowCleanupFactory {
+                fn load_credentials(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<VenueCredentials, CommandError> {
+                    Ok(VenueCredentials {
+                        api_key: None,
+                        api_secret: "0x0000000000000000000000000000000000000000000000000000000000000001"
+                            .to_owned(),
+                        account_address: Some(
+                            "0x0000000000000000000000000000000000000001".to_owned(),
+                        ),
+                        vault_address: None,
+                    })
+                }
+
+                fn open_intent_db(
+                    &self,
+                    _environment: Environment,
+                ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+                    VeloIntentDatabase::open(&self.db_path, AccountId::from("HYPERLIQUID-001"))
+                        .map(Some)
+                        .map_err(|e| CommandError::new("db_error", e.to_string()))
+                }
+
+                fn build_host(
+                    &self,
+                    req: LiveHostBuildRequest,
+                ) -> Result<LiveNodeHost, CommandError> {
+                    let trader_id = TraderId::from("TRADER-SLOW-CLEANUP");
+                    let venue = Venue::from("HYPERLIQUID");
+                    let account_id = AccountId::from("HYPERLIQUID-001");
+                    if !req.connect_execution {
+                        return LiveNodeHost::build_offline_live_for_test(
+                            &self.registry,
+                            trader_id,
+                            venue,
+                            account_id,
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            false,
+                            Some(&req.max_order_submit_rate),
+                            Some(&req.max_order_modify_rate),
+                        )
+                        .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+                    }
+                    let cfg = LiveNodeHostConfig {
+                        trader_id,
+                        venue,
+                        venue_env: VenueEnvironment::Testnet,
+                        account_id,
+                        credentials: req.credentials,
+                        live_options: VenueLiveOptions {
+                            environment: VenueEnvironment::Testnet,
+                            account_id: Some(account_id),
+                            connect_execution: true,
+                            ws_action_limit: req.ws_action_inflight,
+                            book_feed: req.book_feed,
+                            base_url_http: Some(self.http_url.clone()),
+                            base_url_exchange: Some(self.exchange_url.clone()),
+                            base_url_ws: Some(self.ws_url.clone()),
+                            auto_open_recovery_on_connect: false,
+                            ..VenueLiveOptions::default()
+                        },
+                        intent_db_path: None,
+                        preopened_intent_db: req.preopened_intent_db,
+                        max_order_notional: req.max_order_notional,
+                        max_market_exposure: req.max_market_exposure,
+                        clear_risk_limits: req.clear_risk_limits,
+                        defer_risk_limit_commit: req.defer_risk_limit_commit,
+                        max_order_submit_rate: Some(req.max_order_submit_rate),
+                        max_order_modify_rate: Some(req.max_order_modify_rate),
+                    };
+                    let mut host = LiveNodeHost::build(&self.registry, cfg).map_err(|e| {
+                        CommandError::new("testnet_execution_init_failed", e.to_string())
+                    })?;
+                    host.set_initial_reconcile_grace(self.initial_grace);
+                    host.set_startup_deadline(req.startup_deadline);
+                    // Now that `VeloIntentDatabase::open()` (owner_epoch bump) and `build()` have
+                    // completed, arm the dedicated control thread's SQLite BEGIN IMMEDIATE lock so
+                    // WAL reads (`load_cache`, `list_order_intents_readonly`) proceed unimpeded
+                    // while startup cleanup's FIFO delete pauses past the 200ms foreground grace.
+                    if let Some(arm_tx) = self.arm_barrier_tx.lock().unwrap().take() {
+                        arm_tx.send(()).unwrap();
+                    }
+                    if let Some(locked_rx) = self.locked_rx.lock().unwrap().take() {
+                        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        *self.barrier_started.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                    Ok(host)
+                }
+
+                fn startup_timeout(&self) -> Duration {
+                    self.startup_timeout
+                }
+            }
+
+            let (arm_barrier_tx, arm_barrier_rx) = mpsc::channel();
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (released_tx, released_rx) = mpsc::channel();
+            let barrier_started = Arc::new(std::sync::Mutex::new(None));
+            let barrier_db_path = db_path.clone();
+            let barrier_thread = std::thread::spawn(move || {
+                if arm_barrier_rx.recv().is_err() {
+                    return;
+                }
+                let conn = Connection::open(&barrier_db_path).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                conn.execute_batch("ROLLBACK;").unwrap();
+                drop(conn);
+                let _ = released_tx.send(());
+            });
+
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+            let factory: Box<dyn LiveHostFactory> = Box::new(SlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: format!("http://{http_addr}/info"),
+                exchange_url: format!("http://{http_addr}/exchange"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(Some(arm_barrier_tx)),
+                locked_rx: std::sync::Mutex::new(Some(locked_rx)),
+                barrier_started: Arc::clone(&barrier_started),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("slow-cleanup-ipc");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Real IPC `connect` MUST succeed into connected WaitingForReconciliation (NOT roll back!).
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected slow-cleanup connect to succeed into degraded connected state");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection result");
+            };
+            assert!(conn.connected, "connect must succeed and stay live");
+            assert!(
+                query_info(&endpoint).await.execute_enabled,
+                "daemon must stay in live execute mode (must NOT roll back to read-only)"
+            );
+
+            // 2. Real IPC `query status` responds non-blockingly with WaitingForReconciliation & pending_count == 1.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(degraded)) = result.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(degraded.state, RecoveryState::WaitingForReconciliation);
+            assert_eq!(degraded.pending_count, 1);
+            assert!(degraded.last_error.is_some());
+
+            // 3. Emergency safe action (`cancel all for BTC`) succeeds immediately over IPC, and
+            //    `recovery_gate` + `risk_gate` admit reduce-only actions.
+            let Reply::CommandResult { .. } =
+                send_ipc_cmd(&endpoint, "cancel all for BTC").await
+            else {
+                panic!("emergency cancel must succeed while startup cleanup is pending");
+            };
+            {
+                let slot_guard = shared_state.borrow();
+                let LiveSlotState::Ready(slot) = &*slot_guard else {
+                    panic!("expected Ready live slot");
+                };
+                assert!(slot.ctx.recovery_gate.as_ref().unwrap().state().ready);
+                assert!(!slot.ctx.opening_gate.as_ref().unwrap().state().ready);
+                assert!(slot.ctx.risk_gate.startup_intent_cleanup_blocked());
+                let cache = slot.ctx.cache.borrow();
+                slot.ctx
+                    .risk_gate
+                    .admit_with_leg_count(
+                        &cache,
+                        &[ProposedRiskOrder {
+                            client_order_id: ClientOrderId::from("VELO-REDUCE-EMERGENCY"),
+                            instrument_id: inst_id,
+                            reduce_only: true,
+                            notional: Some(Decimal::from(100)),
+                        }],
+                        1,
+                    )
+                    .expect("reduce-only order must be admitted during slow startup cleanup");
+            }
+
+            // 4. Explicit opening order over real IPC is rejected with `reconciliation_required`
+            //    and ZERO orders are dispatched to the venue.
+            let Reply::CommandError { error: open_err } =
+                send_ipc_cmd(&endpoint, "limit buy 0.001 at 49000 for BTC").await
+            else {
+                panic!("opening order must be rejected while startup cleanup is blocked");
+            };
+            assert_eq!(open_err.code, "reconciliation_required", "{open_err}");
+            assert_eq!(order_submit_count.load(Ordering::SeqCst), 0);
+
+            // Confirm the barrier stayed well below SQLite's 5s busy_timeout (zero retries).
+            {
+                let slot_guard = shared_state.borrow();
+                let LiveSlotState::Ready(slot) = &*slot_guard else {
+                    panic!("expected Ready live slot");
+                };
+                let diag = slot.ctx.startup_intent_cleanup_diagnostics();
+                assert_eq!(diag.delete_attempts, 1);
+                assert_eq!(diag.delete_failures, 0);
+                assert!(diag.in_flight);
+            }
+            let hold_elapsed = barrier_started
+                .lock()
+                .unwrap()
+                .expect("barrier must have been armed")
+                .elapsed();
+            assert!(
+                hold_elapsed < Duration::from_secs(3),
+                "barrier hold exceeded 3s safety margin: {hold_elapsed:?}"
+            );
+
+            // 5. Release the SQLite barrier -> background continuation commits the VERY FIRST
+            //    delete and promotes status to Ready with pending_count == 0 and SQLite row gone!
+            release_tx.send(()).unwrap();
+            released_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            barrier_thread.join().unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && st.state == RecoveryState::Ready
+                        && st.pending_count == 0
+                        && st.last_error.is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("background startup cleanup did not promote status to Ready after barrier release");
+
+            {
+                let slot_guard = shared_state.borrow();
+                let LiveSlotState::Ready(slot) = &*slot_guard else {
+                    panic!("expected Ready live slot");
+                };
+                let diag = slot.ctx.startup_intent_cleanup_diagnostics();
+                assert_eq!(diag.delete_attempts, 1);
+                assert_eq!(diag.delete_failures, 0);
+                assert!(!diag.in_flight);
+                assert!(slot.ctx.opening_gate.as_ref().unwrap().state().ready);
+            }
+
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "query pending").await
+            else {
+                panic!("expected query pending ok");
+            };
+            let Some(ExchangeResult::PendingOrders(pending)) = result.exchange else {
+                panic!("expected PendingOrders");
+            };
+            assert_eq!(pending.total, 0);
+
+            let ro_conn =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let raw_count: i64 = ro_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM order_intents WHERE account_id = 'HYPERLIQUID-001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_count, 0);
+            let persisted_notional: Option<String> = ro_conn
+                .query_row(
+                    "SELECT max_order_notional FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(persisted_notional.as_deref(), Some("1000"));
+            assert_eq!(order_submit_count.load(Ordering::SeqCst), 0);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            http_task.abort();
+            ws_task.abort();
+        }));
+    }
 }

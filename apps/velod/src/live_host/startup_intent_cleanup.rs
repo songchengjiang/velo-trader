@@ -70,6 +70,7 @@ pub(crate) enum StartupIntentRetentionReason {
     AmbiguousCacheVenueOrderId,
     MismatchedFillAttribution,
     ConflictingFillReports,
+    ClampedVenueFilledQty,
     IncompleteOrMismatchedFills,
     IncompleteFilledOrder,
     MismatchedCacheFillEvent,
@@ -100,6 +101,7 @@ pub(crate) struct StartupIntentCleanupEvaluation {
 struct StartupReconciliationCapture {
     order_reports: Vec<OrderStatusReport>,
     fill_reports: Vec<FillReport>,
+    clamped_raw_filled_qty: HashMap<(InstrumentId, VenueOrderId), Decimal>,
     frozen: bool,
 }
 
@@ -125,6 +127,16 @@ impl Drop for StartupCaptureSubscriptions {
     }
 }
 
+/// Non-blocking snapshot of startup terminal `order_intents` cleanup progress and diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupIntentCleanupDiagnostics {
+    pub in_flight: bool,
+    pub delete_attempts: u64,
+    pub delete_failures: u64,
+    pub remaining_candidates: usize,
+    pub last_error: Option<String>,
+}
+
 /// Per-`LiveNodeContext` startup terminal `order_intents` cleanup state.
 #[derive(Default)]
 pub(crate) struct StartupIntentCleanupState {
@@ -132,7 +144,28 @@ pub(crate) struct StartupIntentCleanupState {
     snapshot_error: Option<String>,
     capture: Rc<RefCell<StartupReconciliationCapture>>,
     subscriptions: Option<StartupCaptureSubscriptions>,
+    in_flight: bool,
+    deferred_staged_risk_limit_commit: bool,
+    delete_attempts: u64,
+    delete_failures: u64,
     last_error: Option<String>,
+}
+
+struct CleanupInFlightGuard {
+    state: Rc<RefCell<StartupIntentCleanupState>>,
+}
+
+impl CleanupInFlightGuard {
+    fn enter(state: Rc<RefCell<StartupIntentCleanupState>>) -> Self {
+        state.borrow_mut().in_flight = true;
+        Self { state }
+    }
+}
+
+impl Drop for CleanupInFlightGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().in_flight = false;
+    }
 }
 
 /// Returns `true` only for authoritative venue terminal order statuses reconciled during startup.
@@ -155,6 +188,7 @@ pub(crate) fn evaluate_startup_terminal_order_intents(
     candidates: &[PersistedOrderIntent],
     raw_order_reports: &[OrderStatusReport],
     raw_fill_reports: &[FillReport],
+    clamped_raw_filled_qty: &HashMap<(InstrumentId, VenueOrderId), Decimal>,
     cache: &Cache,
 ) -> StartupIntentCleanupEvaluation {
     let mut evaluation = StartupIntentCleanupEvaluation::default();
@@ -194,6 +228,7 @@ pub(crate) fn evaluate_startup_terminal_order_intents(
             &cloid_counts,
             raw_order_reports,
             raw_fill_reports,
+            clamped_raw_filled_qty,
             cache,
             &cache_oid_owners,
         ) {
@@ -213,6 +248,7 @@ fn verify_single_candidate(
     cloid_counts: &HashMap<String, usize>,
     raw_order_reports: &[OrderStatusReport],
     raw_fill_reports: &[FillReport],
+    clamped_raw_filled_qty: &HashMap<(InstrumentId, VenueOrderId), Decimal>,
     cache: &Cache,
     cache_oid_owners: &HashMap<VenueOrderId, HashSet<ClientOrderId>>,
 ) -> Result<VerifiedStartupTerminalIntent, StartupIntentRetentionReason> {
@@ -351,6 +387,16 @@ fn verify_single_candidate(
         .values()
         .copied()
         .fold(Decimal::ZERO, |acc, q| acc + q);
+
+    // Fail closed if the venue adapter down-clamped a reduce-only Filled / remainder-canceled IOC
+    // report relative to the venue's raw `origSz - remainingSz` executed quantity and `userFills`
+    // does not prove that full raw executed quantity.
+    if let Some(&raw_venue_filled_qty) = clamped_raw_filled_qty.get(&(report.instrument_id, oid))
+        && reported_fills_qty != raw_venue_filled_qty
+    {
+        return Err(StartupIntentRetentionReason::ClampedVenueFilledQty);
+    }
+
     let report_filled_qty = report.filled_qty.as_decimal();
     let cached_filled_qty = cached_order.filled_qty().as_decimal();
 
@@ -431,6 +477,10 @@ impl LiveNodeContext {
 
         let mut state = self.startup_intent_cleanup.borrow_mut();
         state.subscriptions = None;
+        state.in_flight = false;
+        state.deferred_staged_risk_limit_commit = false;
+        state.delete_attempts = 0;
+        state.delete_failures = 0;
         state.last_error = None;
         state.snapshot_error = None;
         state.candidates.clear();
@@ -438,6 +488,7 @@ impl LiveNodeContext {
             let mut capture = state.capture.borrow_mut();
             capture.order_reports.clear();
             capture.fill_reports.clear();
+            capture.clamped_raw_filled_qty.clear();
             capture.frozen = false;
         }
 
@@ -505,11 +556,48 @@ impl LiveNodeContext {
         }
     }
 
+    /// Returns `true` while a per-row startup cleanup FIFO delete is actively awaiting SQLite commit.
+    #[must_use]
+    pub fn is_startup_intent_cleanup_in_flight(&self) -> bool {
+        self.startup_intent_cleanup.borrow().in_flight
+    }
+
+    /// Defers committing staged risk limits to SQLite until background startup intent cleanup
+    /// finishes committing, so `connect` never stalls on a write-locked SQLite writer while
+    /// `Ready` remains withheld until both cleanup and staged risk limits commit durably.
+    pub fn defer_staged_risk_limit_commit_until_cleanup(&self) {
+        self.startup_intent_cleanup
+            .borrow_mut()
+            .deferred_staged_risk_limit_commit = true;
+    }
+
+    /// Returns a pure in-memory diagnostic snapshot of startup terminal `order_intents` cleanup.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn startup_intent_cleanup_diagnostics(&self) -> StartupIntentCleanupDiagnostics {
+        let state = self.startup_intent_cleanup.borrow();
+        StartupIntentCleanupDiagnostics {
+            in_flight: state.in_flight,
+            delete_attempts: state.delete_attempts,
+            delete_failures: state.delete_failures,
+            remaining_candidates: state.candidates.len(),
+            last_error: state.last_error.clone(),
+        }
+    }
+
     /// Freezes the captured raw startup reconciliation reports and unsubscribes from `msgbus` so
     /// post-startup reports never enter the startup cleanup snapshot.
     pub(super) fn freeze_startup_reconciliation_capture(&self) {
+        let clamped_raw_filled_qty = self
+            .extension(None)
+            .map(|ext| ext.reconciliation_clamped_order_raw_filled_qty())
+            .unwrap_or_default();
         let mut state = self.startup_intent_cleanup.borrow_mut();
-        state.capture.borrow_mut().frozen = true;
+        {
+            let mut capture = state.capture.borrow_mut();
+            capture.clamped_raw_filled_qty = clamped_raw_filled_qty;
+            capture.frozen = true;
+        }
         state.subscriptions = None;
     }
 
@@ -537,7 +625,7 @@ impl LiveNodeContext {
                 .collect()
         };
 
-        let (snapshot_error, candidates, order_reports, fill_reports) = {
+        let (snapshot_error, candidates, order_reports, fill_reports, clamped_raw_filled_qty) = {
             let state = self.startup_intent_cleanup.borrow();
             let capture = state.capture.borrow();
             (
@@ -545,6 +633,7 @@ impl LiveNodeContext {
                 state.candidates.clone(),
                 capture.order_reports.clone(),
                 capture.fill_reports.clone(),
+                capture.clamped_raw_filled_qty.clone(),
             )
         };
 
@@ -565,6 +654,8 @@ impl LiveNodeContext {
         };
 
         if candidates.is_empty() {
+            self.commit_deferred_staged_risk_limits(&instrument_ids)
+                .await?;
             self.risk_gate.set_startup_intent_cleanup_blocked(false);
             self.risk_gate
                 .sync_to_risk_engine(&self.risk_engine, &instrument_ids);
@@ -579,6 +670,7 @@ impl LiveNodeContext {
                 &candidates,
                 &order_reports,
                 &fill_reports,
+                &clamped_raw_filled_qty,
                 &cache,
             )
         };
@@ -587,14 +679,18 @@ impl LiveNodeContext {
         for verified in evaluation.verified {
             let cid = verified.client_order_id;
             let db_for_write = db.clone();
-            let commit_result = tokio::task::spawn_blocking(move || {
-                db_for_write.remove_order_intent(&cid)?;
-                db_for_write.flush_writes()
-            })
-            .await;
+            self.startup_intent_cleanup.borrow_mut().delete_attempts += 1;
+            let commit_result = {
+                let _in_flight =
+                    CleanupInFlightGuard::enter(Rc::clone(&self.startup_intent_cleanup));
+                tokio::task::spawn_blocking(move || {
+                    db_for_write.remove_order_intent_committed(&cid)
+                })
+                .await
+            };
 
             match commit_result {
-                Ok(Ok(())) => {
+                Ok(Ok(_deleted)) => {
                     deleted_count += 1;
                     self.startup_intent_cleanup
                         .borrow_mut()
@@ -611,7 +707,11 @@ impl LiveNodeContext {
                     self.risk_gate
                         .sync_to_risk_engine(&self.risk_engine, &instrument_ids);
                     *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                    self.startup_intent_cleanup.borrow_mut().last_error = Some(msg.clone());
+                    {
+                        let mut state = self.startup_intent_cleanup.borrow_mut();
+                        state.delete_failures += 1;
+                        state.last_error = Some(msg.clone());
+                    }
                     return Err(msg);
                 }
                 Err(join_err) => {
@@ -624,13 +724,20 @@ impl LiveNodeContext {
                     self.risk_gate
                         .sync_to_risk_engine(&self.risk_engine, &instrument_ids);
                     *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                    self.startup_intent_cleanup.borrow_mut().last_error = Some(msg.clone());
+                    {
+                        let mut state = self.startup_intent_cleanup.borrow_mut();
+                        state.delete_failures += 1;
+                        state.last_error = Some(msg.clone());
+                    }
                     return Err(msg);
                 }
             }
         }
 
-        // All verified terminal rows committed cleanly; retained rows stay in SQLite fail-closed.
+        // All verified terminal rows committed cleanly; commit any staged risk limits deferred
+        // by degraded `connect` before lifting the startup cleanup latch.
+        self.commit_deferred_staged_risk_limits(&instrument_ids)
+            .await?;
         {
             let mut state = self.startup_intent_cleanup.borrow_mut();
             state.candidates.clear();
@@ -651,6 +758,54 @@ impl LiveNodeContext {
         Ok(deleted_count)
     }
 
+    async fn commit_deferred_staged_risk_limits(
+        &self,
+        instrument_ids: &[InstrumentId],
+    ) -> Result<(), String> {
+        let should_commit = self
+            .startup_intent_cleanup
+            .borrow()
+            .deferred_staged_risk_limit_commit;
+        if !should_commit {
+            return Ok(());
+        }
+        let risk_gate = self.risk_gate.clone();
+        let commit_res =
+            tokio::task::spawn_blocking(move || risk_gate.commit_staged_risk_limits()).await;
+        match commit_res {
+            Ok(Ok(())) => {
+                self.startup_intent_cleanup
+                    .borrow_mut()
+                    .deferred_staged_risk_limit_commit = false;
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let msg = format!(
+                    "Startup terminal order_intents cleanup failed committing staged risk limits: {err}"
+                );
+                eprintln!("velod live_host: {msg}");
+                self.risk_gate.set_startup_intent_cleanup_blocked(true);
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, instrument_ids);
+                *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                self.startup_intent_cleanup.borrow_mut().last_error = Some(msg.clone());
+                Err(msg)
+            }
+            Err(join_err) => {
+                let msg = format!(
+                    "Startup terminal order_intents cleanup staged risk-limit task failed: {join_err}"
+                );
+                eprintln!("velod live_host: {msg}");
+                self.risk_gate.set_startup_intent_cleanup_blocked(true);
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, instrument_ids);
+                *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
+                self.startup_intent_cleanup.borrow_mut().last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
     /// Test-only helper injecting a startup candidate + captured raw reports into this context
     /// so unit tests can exercise `cleanup_startup_terminal_order_intents()` deterministically.
     #[cfg(test)]
@@ -663,10 +818,14 @@ impl LiveNodeContext {
         let mut state = self.startup_intent_cleanup.borrow_mut();
         state.candidates = candidates;
         state.snapshot_error = None;
+        state.in_flight = false;
+        state.delete_attempts = 0;
+        state.delete_failures = 0;
         state.last_error = None;
         let mut cap = state.capture.borrow_mut();
         cap.order_reports = order_reports;
         cap.fill_reports = fill_reports;
+        cap.clamped_raw_filled_qty.clear();
         cap.frozen = true;
     }
 }
@@ -926,6 +1085,7 @@ mod tests {
             &[row],
             &order_reports,
             &fill_reports,
+            &HashMap::new(),
             &cache,
         );
         assert_eq!(eval.verified.len(), 1);
@@ -1017,6 +1177,7 @@ mod tests {
             &[open_row, missing_row],
             &order_reports,
             &[],
+            &HashMap::new(),
             &cache,
         );
         assert!(eval.verified.is_empty());
@@ -1183,6 +1344,7 @@ mod tests {
             &[bad_cloid_row, dup_row, oid_mismatch_row, bad_fill_row],
             &order_reports,
             &fill_reports,
+            &HashMap::new(),
             &cache,
         );
         assert!(eval.verified.is_empty());
@@ -1297,6 +1459,7 @@ mod tests {
             &[short_cache_row, inferred_row],
             &order_reports,
             &fill_reports,
+            &HashMap::new(),
             &cache,
         );
         assert!(eval.verified.is_empty());
@@ -1511,9 +1674,9 @@ mod tests {
 
             let opening_gate = OrderGate::new(OrderDenial::RiskPaused);
             opening_gate.open(opening_gate.state().generation);
-            host.ctx
-                .risk_gate
-                .register_opening_gate(opening_gate.clone());
+            host.ctx.risk_gate.register_opening_gate(
+                crate::engine_adapters::VenueOpeningGate::into_arc(opening_gate.clone()),
+            );
             host.ctx.risk_gate.set_startup_intent_cleanup_blocked(true);
             assert!(!opening_gate.state().ready);
 
@@ -1611,5 +1774,67 @@ mod tests {
 
             drop(host);
         }));
+    }
+
+    #[test]
+    fn verifier_retains_down_clamped_reduce_only_report_when_fills_below_raw_venue_executed() {
+        let account_id = test_account_id();
+        let mut order = make_reduce_only_ioc_order("VELO-S6-CLAMPED-1", "0.01000", "49900.0");
+        let row = persisted_row_for(&order, account_id);
+        let oid = VenueOrderId::from("60001");
+        // #27 normalization down-clamped report and Cache to the 0.00300 fill from userFills,
+        // while the venue's raw `origSz - sz` executed size was 0.00743.
+        apply_reconciled_partial_fill_canceled(
+            &mut order,
+            account_id,
+            oid,
+            "0.00300",
+            "fill-60001",
+        );
+
+        let mut cache = Cache::default();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache
+            .index_venue_order_id(&order.client_order_id(), &oid)
+            .unwrap();
+
+        let order_reports = vec![make_order_report(
+            account_id,
+            Some(order.client_order_id()),
+            oid,
+            OrderStatus::Canceled,
+            "0.01000",
+            "0.00300",
+        )];
+        let fill_reports = vec![make_fill_report(
+            account_id,
+            Some(order.client_order_id()),
+            oid,
+            "fill-60001",
+            "0.00300",
+        )];
+
+        let mut clamped_raw = HashMap::new();
+        clamped_raw.insert(
+            (test_instrument_id(), oid),
+            Decimal::from_str_exact("0.00743").unwrap(),
+        );
+
+        let eval = evaluate_startup_terminal_order_intents(
+            account_id,
+            &[row],
+            &order_reports,
+            &fill_reports,
+            &clamped_raw,
+            &cache,
+        );
+        assert!(eval.verified.is_empty());
+        assert_eq!(
+            eval.retained,
+            vec![(
+                order.client_order_id(),
+                StartupIntentRetentionReason::ClampedVenueFilledQty,
+            )]
+        );
     }
 }

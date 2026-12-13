@@ -750,6 +750,18 @@ impl VeloIntentDatabase {
         tx.send(cmd)
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer channel closed"))
     }
+
+    pub(super) fn open_readonly_snapshot_conn(&self) -> anyhow::Result<Option<Connection>> {
+        let Some(resolved) = self.inner.resolved_path.as_ref() else {
+            return Ok(None);
+        };
+        let conn = Connection::open_with_flags(
+            &resolved.canonical_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        Ok(Some(conn))
+    }
 }
 
 fn current_unix_ms() -> u64 {

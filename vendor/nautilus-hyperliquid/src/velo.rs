@@ -28,7 +28,7 @@ use dashmap::DashMap;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::Instrument,
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
@@ -497,9 +497,22 @@ fn parse_all_dexs_clearinghouse_state_envelope(
     Ok(parsed)
 }
 
+/// Provenance recorded whenever reduce-only fill normalization down-clamps a venue
+/// `OrderStatusReport` relative to the venue's raw `origSz - sz` executed quantity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClampedOrderReportProvenance {
+    pub raw_venue_quantity: Decimal,
+    pub raw_venue_filled_qty: Decimal,
+    pub clamped_filled_qty: Decimal,
+}
+
 /// Thread-safe slot populated with [`HyperliquidExecutionHandle`] when the execution client is built.
 #[derive(Clone, Debug, Default)]
-pub struct HyperliquidExecutionHandleSlot(Arc<RwLock<Option<HyperliquidExecutionHandle>>>);
+pub struct HyperliquidExecutionHandleSlot {
+    handle: Arc<RwLock<Option<HyperliquidExecutionHandle>>>,
+    clamped_order_reports:
+        Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
+}
 
 impl HyperliquidExecutionHandleSlot {
     /// Creates an empty slot.
@@ -510,13 +523,33 @@ impl HyperliquidExecutionHandleSlot {
 
     /// Stores the constructed handle in the slot.
     pub fn set(&self, handle: HyperliquidExecutionHandle) {
-        *self.0.write() = Some(handle);
+        *self.handle.write() = Some(handle);
     }
 
     /// Returns a cloned handle if the execution client has been constructed.
     #[must_use]
     pub fn get(&self) -> Option<HyperliquidExecutionHandle> {
-        self.0.read().clone()
+        self.handle.read().clone()
+    }
+
+    /// Returns the shared down-clamped order report provenance map populated during reconciliation.
+    #[must_use]
+    pub(crate) fn clamped_order_reports_store(
+        &self,
+    ) -> Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>> {
+        Arc::clone(&self.clamped_order_reports)
+    }
+
+    /// Returns a snapshot of all down-clamped reduce-only order reports recorded during
+    /// reconciliation (`(instrument_id, venue_order_id) -> ClampedOrderReportProvenance`).
+    #[must_use]
+    pub fn clamped_order_reports_snapshot(
+        &self,
+    ) -> HashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance> {
+        self.clamped_order_reports
+            .iter()
+            .map(|entry| (*entry.key(), *entry.value()))
+            .collect()
     }
 }
 

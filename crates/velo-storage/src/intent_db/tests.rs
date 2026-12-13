@@ -1746,3 +1746,114 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
         assert!(db.load_risk_settings().unwrap().paused);
     }
 }
+
+#[test]
+fn remove_order_intent_committed_direct_ack_cannot_be_stolen_by_concurrent_flush_writes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("delete_committed_race.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+
+    // 1. Strict FIFO ordering + idempotency on happy path: add_order followed immediately by
+    //    remove_order_intent_committed deletes the row (Ok(true)) and second call returns Ok(false).
+    let happy_cid = ClientOrderId::from("VELO-FIFO-DEL-HAPPY-1");
+    let happy_order = sample_limit_order(happy_cid.as_str());
+    db.add_order(&happy_order, None).unwrap();
+    assert!(db.remove_order_intent_committed(&happy_cid).unwrap());
+    assert!(!db.remove_order_intent_committed(&happy_cid).unwrap());
+    assert!(db.list_order_intents().unwrap().is_empty());
+
+    // 2. Seed target row and install a BEFORE DELETE trigger that aborts DELETE deterministically.
+    let target_cid = ClientOrderId::from("VELO-FIFO-DEL-RACE-1");
+    let target_order = sample_limit_order(target_cid.as_str());
+    db.add_order(&target_order, None).unwrap();
+    db.flush_writes().unwrap();
+    assert_eq!(db.list_order_intents().unwrap().len(), 1);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_committed_delete_race
+             BEFORE DELETE ON order_intents
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated_direct_delete_abort');
+             END;",
+        )
+        .unwrap();
+    }
+
+    // 3. Hold a brief BEGIN IMMEDIATE lock on a dedicated control thread so we can deterministically
+    //    enqueue DeleteOrderCommitted AND multiple racing SyncBarrier (flush_writes) calls right
+    //    behind it before releasing the lock.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = db_path.clone();
+    let lock_thread = std::thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("ROLLBACK;").unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let writes_before = db.write_count();
+    let db_del = db.clone();
+    let delete_thread =
+        std::thread::spawn(move || db_del.remove_order_intent_committed(&target_cid));
+
+    // Wait until DeleteOrderCommitted is enqueued and blocked on BEGIN IMMEDIATE in the writer.
+    let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+    while db.write_count() <= writes_before {
+        assert!(Instant::now() < enqueue_deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Spawn concurrent racing flush_writes() callers right behind DeleteOrderCommitted.
+    let mut flush_threads = Vec::new();
+    for _ in 0..3 {
+        let db_flush = db.clone();
+        flush_threads.push(std::thread::spawn(move || db_flush.flush_writes()));
+    }
+    // Give racing SyncBarriers a moment to enter the writer channel while BEGIN IMMEDIATE is held,
+    // and verify non-blocking read-only snapshot still works immediately while writer is blocked.
+    std::thread::sleep(Duration::from_millis(50));
+    let ro_rows = db.list_order_intents_readonly().unwrap();
+    assert_eq!(ro_rows.len(), 1);
+    assert_eq!(ro_rows[0].client_order_id, target_cid);
+
+    // Release the SQLite write lock so DeleteOrderCommitted executes and fails via trigger,
+    // immediately followed by the racing SyncBarriers.
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+
+    let delete_res = delete_thread.join().unwrap();
+    let err = delete_res.expect_err(
+        "DeleteOrderCommitted caller MUST receive its own SQLite error even when flush_writes races behind it",
+    );
+    assert_eq!(err.code(), "db_sqlite_error");
+    assert!(
+        err.to_string().contains("simulated_direct_delete_abort"),
+        "unexpected error: {err}"
+    );
+
+    for handle in flush_threads {
+        handle.join().unwrap().expect(
+            "concurrent flush_writes SyncBarrier must not steal DeleteOrderCommitted error",
+        );
+    }
+
+    // Row MUST remain intact in SQLite.
+    let remaining = db.list_order_intents().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_order_id, target_cid);
+    let ro_conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let raw_count: i64 = ro_conn
+        .query_row(
+            "SELECT COUNT(*) FROM order_intents WHERE account_id = ?1 AND client_order_id = ?2",
+            params![account_id.as_str(), target_cid.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_count, 1);
+}

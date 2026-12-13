@@ -257,7 +257,11 @@ impl LiveHotSwapController {
         };
         match wait_res {
             Ok(()) => {
-                if let Err(err) = ctx.risk_gate.commit_staged_risk_limits() {
+                if ctx.is_startup_intent_cleanup_in_flight()
+                    || ctx.risk_gate.startup_intent_cleanup_blocked()
+                {
+                    ctx.defer_staged_risk_limit_commit_until_cleanup();
+                } else if let Err(err) = ctx.risk_gate.commit_staged_risk_limits() {
                     smart_orders.detach_context();
                     drop(ctx);
                     let _ = hosted.stop_and_dispose().await;

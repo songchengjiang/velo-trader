@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 use velo_venues::derive_cloid_hex;
 
-use super::{VeloIntentDatabase, writer::DbCommand};
+use super::{IntentDbError, VeloIntentDatabase, writer::DbCommand};
 
 pub use velo_engine_core::AccountRiskSettings;
 
@@ -67,6 +67,21 @@ impl VeloIntentDatabase {
         self.send_cmd(DbCommand::ListOrderIntents { reply })?;
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Reads the latest committed `order_intents` snapshot via a non-blocking SQLite WAL read-only
+    /// connection so status inspection never stalls behind a lock-blocked FIFO writer.
+    ///
+    /// Falls back to [`Self::list_order_intents`] for `:memory:` databases.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn list_order_intents_readonly(&self) -> anyhow::Result<Vec<PersistedOrderIntent>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_order_intents(&conn, self.inner.account_id),
+            None => self.list_order_intents(),
+        }
     }
 
     /// Looks up a persisted pre-submission order intent by its 128-bit hex `cloid` (case-insensitive).
@@ -237,6 +252,18 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
+    /// Non-blocking WAL read-only snapshot variant of [`Self::pending_native_attempts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite query fails.
+    pub fn pending_native_attempts_readonly(&self) -> anyhow::Result<Vec<NativeOrderAttempt>> {
+        match self.open_readonly_snapshot_conn()? {
+            Some(conn) => query_pending_native_attempts(&conn, self.inner.account_id),
+            None => self.pending_native_attempts(),
+        }
+    }
+
     /// Returns all previously confirmed `venue_order_id`s from `native_order_attempts` so
     /// unknown-receipt TWAP correlation never falsely matches an already-claimed TWAP.
     ///
@@ -266,6 +293,42 @@ impl VeloIntentDatabase {
         })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Executes a single-row FIFO-ordered `DELETE FROM order_intents` transaction on the writer
+    /// thread and returns THAT transaction's direct SQLite commit acknowledgement (`Ok(true)` if a
+    /// row was deleted, `Ok(false)` if already absent).
+    ///
+    /// Unlike `remove_order_intent` + `flush_writes`, this never relies on the writer's shared
+    /// `pending_async_error` slot, so concurrent `flush_writes()` barriers can never steal or mask
+    /// this row's commit failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntentDbError::WriterStopped`] if the writer stopped or [`IntentDbError::Sqlite`]
+    /// if the SQLite delete transaction failed.
+    pub fn remove_order_intent_committed(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> Result<bool, IntentDbError> {
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::DeleteOrderCommitted {
+            seq,
+            client_order_id: *client_order_id,
+            reply,
+        })
+        .map_err(|_| IntentDbError::WriterStopped {
+            context: "remove_order_intent_committed",
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        let res = rx.recv().map_err(|_| IntentDbError::WriterStopped {
+            context: "remove_order_intent_committed",
+        })?;
+        res.map_err(|source| IntentDbError::Sqlite {
+            context: format!("failed to delete order_intent {client_order_id}"),
+            source,
+        })
     }
 
     fn load_orders_sync(&self) -> anyhow::Result<AHashMap<ClientOrderId, OrderAny>> {

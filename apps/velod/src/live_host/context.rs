@@ -406,15 +406,28 @@ impl LiveNodeContext {
             .connection_gate
             .as_ref()
             .is_some_and(|g| g.state().ready);
+        let cleanup_in_flight = self.is_startup_intent_cleanup_in_flight();
         let pending_count = self
             .intent_db
             .as_ref()
-            .and_then(|db| db.list_order_intents().ok())
+            .and_then(|db| {
+                if cleanup_in_flight {
+                    db.list_order_intents_readonly().ok()
+                } else {
+                    db.list_order_intents().ok()
+                }
+            })
             .map_or(0, |rows| rows.len() as u32);
         let native_unconfirmed_count = self
             .intent_db
             .as_ref()
-            .and_then(|db| db.pending_native_attempts().ok())
+            .and_then(|db| {
+                if cleanup_in_flight {
+                    db.pending_native_attempts_readonly().ok()
+                } else {
+                    db.pending_native_attempts().ok()
+                }
+            })
             .map_or(0, |rows| rows.len() as u32);
         let nuke_task = self
             .nuke_state
@@ -449,9 +462,13 @@ impl LiveNodeContext {
     pub fn try_pending_orders(&self) -> Result<PendingOrders, String> {
         let mut orders = Vec::new();
         if let Some(db) = &self.intent_db {
-            let intent_rows = db
-                .list_order_intents()
-                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+            let cleanup_in_flight = self.is_startup_intent_cleanup_in_flight();
+            let intent_rows = if cleanup_in_flight {
+                db.list_order_intents_readonly()
+            } else {
+                db.list_order_intents()
+            }
+            .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
             for row in intent_rows {
                 orders.push(PendingOrder {
                     request_id: row.client_order_id.to_string(),
@@ -460,9 +477,12 @@ impl LiveNodeContext {
                     intent: format!("{} {} {}", row.order_type, row.side, row.qty),
                 });
             }
-            let native_rows = db
-                .pending_native_attempts()
-                .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
+            let native_rows = if cleanup_in_flight {
+                db.pending_native_attempts_readonly()
+            } else {
+                db.pending_native_attempts()
+            }
+            .map_err(|e| format!("Failed to read native_order_attempts journal: {e}"))?;
             for row in native_rows {
                 orders.push(PendingOrder {
                     request_id: format!("TWAP-UNKNOWN-{}", row.sequence),

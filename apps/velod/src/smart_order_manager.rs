@@ -1513,7 +1513,13 @@ impl SmartOrderManager {
         let Some(db) = ctx.intent_db.clone() else {
             return Ok(());
         };
-        let rows = db.load_active_smart_order_parents().map_err(|err| {
+        let cleanup_in_flight = ctx.is_startup_intent_cleanup_in_flight();
+        let rows = if cleanup_in_flight {
+            db.load_active_smart_order_parents_readonly()
+        } else {
+            db.load_active_smart_order_parents()
+        }
+        .map_err(|err| {
             let _ = ctx.risk_gate.set_paused(true, Some(&ctx.risk_engine));
             eprintln!(
                 "velod smart_order_manager: failed to load active smart orders on startup: {err}"
@@ -1540,21 +1546,22 @@ impl SmartOrderManager {
         let transient_startup_reconcile =
             !hard_account_halt && ctx.risk_gate.account_reconcile_blocking();
 
-        let pending_intent_cids: HashSet<ClientOrderId> = db
-            .list_order_intents()
-            .map_err(|err| {
-                let _ = ctx.risk_gate.set_paused(true, Some(&ctx.risk_engine));
-                eprintln!(
-                    "velod smart_order_manager: failed to load order intents on startup: {err}"
-                );
-                CommandError::new(
-                    "algo_recovery_failed",
-                    format!("Failed to load order intents during smart-order recovery: {err}"),
-                )
-            })?
-            .into_iter()
-            .map(|row| row.client_order_id)
-            .collect();
+        let pending_intent_cids: HashSet<ClientOrderId> = if cleanup_in_flight {
+            db.list_order_intents_readonly()
+        } else {
+            db.list_order_intents()
+        }
+        .map_err(|err| {
+            let _ = ctx.risk_gate.set_paused(true, Some(&ctx.risk_engine));
+            eprintln!("velod smart_order_manager: failed to load order intents on startup: {err}");
+            CommandError::new(
+                "algo_recovery_failed",
+                format!("Failed to load order intents during smart-order recovery: {err}"),
+            )
+        })?
+        .into_iter()
+        .map(|row| row.client_order_id)
+        .collect();
 
         let mut active_to_subscribe = Vec::new();
         let mut active_to_step = Vec::new();

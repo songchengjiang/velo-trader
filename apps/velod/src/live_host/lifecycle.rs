@@ -120,34 +120,28 @@ fn spawn_ready_watcher(
                                 ready_ctx.risk_gate.set_twap_reconcile_required(true);
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
+                            } else if ready_ctx.risk_gate.startup_intent_cleanup_blocked()
+                                && ready_ctx.last_reconcile_error.borrow().is_none()
+                            {
+                                *ready_ctx.last_reconcile_error.borrow_mut() = Some(
+                                    "Startup terminal order_intents cleanup in progress".to_owned(),
+                                );
                             }
                         }
                         ready_ctx
                             .risk_gate
                             .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
 
-                        // Clean up startup-reloaded `order_intents` rows whose authoritative
-                        // terminal status AND fills were applied during startup reconciliation,
-                        // awaiting per-row FIFO SQLite commits BEFORE opening `recovery_gate` or
-                        // publishing readiness. Any write error fails closed (keeping
-                        // `opening_gate` closed and `RecoveryState::WaitingForReconciliation`).
-                        if ready_ctx.live_execution_enabled {
-                            let cleanup_cancelled = tokio::select! {
-                                biased;
-                                () = wait_watcher_cancel(&mut cancel_rx) => true,
-                                _ = ready_ctx.cleanup_startup_terminal_order_intents() => false,
-                            };
-                            if cleanup_cancelled {
-                                break;
-                            }
-                        }
-
-                        // Drive initial account reconciliation with a bounded inline grace window
-                        // strictly bounded inside `connect`'s remaining `startup_deadline`. Fast
-                        // snapshots return `Ready` immediately; slow snapshots (or near-deadline
-                        // baseline startups where `effective_grace == 0`) immediately park the
-                        // reconciliation future in the background and publish degraded
-                        // `WaitingForReconciliation` readiness so `connect` never rolls back.
+                        // Drive startup terminal `order_intents` cleanup AND initial account
+                        // reconciliation together inside a bounded inline grace window strictly
+                        // bounded inside `connect`'s remaining `startup_deadline`. Fast runs
+                        // commit cleanup and return `Ready` immediately; slow SQLite lock waits or
+                        // slow venue snapshots (or near-deadline startups where `effective_grace == 0`)
+                        // park the single-flight future in the background and publish degraded
+                        // `WaitingForReconciliation` readiness (`recovery_gate` open for emergency
+                        // cancel / reduce-only, while `startup_intent_cleanup_blocked` keeps
+                        // `opening_gate` closed, `RiskEngine::Reducing`, and `Ready` withheld) so
+                        // `connect` never rolls back to read-only.
                         let mut pending_reconcile = if ready_ctx.live_execution_enabled {
                             let grace = compute_effective_reconcile_grace(
                                 ready_ctx.initial_reconcile_grace,
