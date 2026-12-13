@@ -7,7 +7,12 @@ use arrow_array::{
     Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
 };
 use arrow_schema::{DataType, Schema};
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::{
+    ProjectionMask,
+    arrow_reader::{
+        ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    },
+};
 use rust_decimal::Decimal;
 
 pub use velo_venues_core::{Frame, Level, ReplayError};
@@ -17,6 +22,7 @@ pub const BATCH_SIZE: usize = 1024;
 
 pub struct ReplayReader {
     reader: ParquetRecordBatchReader,
+    tail_reader: Option<ParquetRecordBatchReaderBuilder<File>>,
     batch: Option<RecordBatch>,
     row: usize,
     sequence: u64,
@@ -31,13 +37,22 @@ impl ReplayReader {
         if from > to {
             return Err(ReplayError::Window);
         }
-        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-        if !has_book_schema(builder.schema()) {
+        let file = File::open(path)?;
+        let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
+        if !has_book_schema(metadata.schema()) {
             return Err(ReplayError::Schema);
         }
-        let reader = builder.with_batch_size(BATCH_SIZE).build()?;
+        let projection = ProjectionMask::columns(metadata.parquet_schema(), ["time"]);
+        let tail_reader =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(file.try_clone()?, metadata.clone())
+                .with_projection(projection)
+                .with_batch_size(BATCH_SIZE);
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+            .with_batch_size(BATCH_SIZE)
+            .build()?;
         Ok(Self {
             reader,
+            tail_reader: Some(tail_reader),
             batch: None,
             row: 0,
             sequence: 0,
@@ -55,6 +70,13 @@ impl ReplayReader {
                 .as_ref()
                 .is_none_or(|batch| self.row == batch.num_rows())
             {
+                // Once we've crossed the upper bound, any in-window timestamp would
+                // be a decrease. Check the remaining times without decoding book columns.
+                if self.previous_time.is_some_and(|time| time >= self.to)
+                    && let Some(tail_reader) = self.tail_reader.take()
+                {
+                    self.reader = tail_reader.with_offset(self.sequence as usize).build()?;
+                }
                 let Some(batch) = self.reader.next() else {
                     self.finished = true;
                     break;
@@ -83,12 +105,8 @@ impl ReplayReader {
                 return Err(invalid_row("time decreased"));
             }
             self.previous_time = Some(time);
-            if time < self.from {
+            if time < self.from || time >= self.to {
                 continue;
-            }
-            if time >= self.to {
-                self.finished = true;
-                break;
             }
             let sides = batch
                 .column_by_name("levels")
