@@ -2233,6 +2233,16 @@ impl SmartOrderManager {
         self.state_notify.notify_waiters();
     }
 
+    pub(crate) fn wake_driver_for_pending_resume(&self) {
+        self.wake_driver.notify_one();
+    }
+
+    fn complete_pending_resume_if_ready(&self) {
+        if let Ok(ctx) = self.current_ctx() {
+            let _ = ctx.complete_pending_resume_if_ready();
+        }
+    }
+
     /// Startup recovery invoked after live `connect` reaches `NodeState::Running`, startup
     /// reconciliation has populated `Cache`, and staged risk limits have been committed.
     ///
@@ -5616,6 +5626,14 @@ impl SmartOrderManager {
             let retry = retry_at.saturating_duration_since(Instant::now());
             scheduled = Some(scheduled.map_or(retry, |dur| dur.min(retry)));
         }
+        if st
+            .attached
+            .as_ref()
+            .is_some_and(|attached| attached.ctx.risk_gate.has_pending_resume())
+        {
+            let poll = Duration::from_millis(10);
+            scheduled = Some(scheduled.map_or(poll, |dur| dur.min(poll)));
+        }
         scheduled
     }
 }
@@ -5772,8 +5790,9 @@ async fn run_driver_loop(
             break;
         };
 
-        // Run due terminal persistence & deferred recovery retries unconditionally before checking
-        // timers/events.
+        // Run due terminal persistence, deferred recovery retries, and ready deferred resumes
+        // unconditionally before checking timers/events.
+        mgr.complete_pending_resume_if_ready();
         mgr.retry_pending_terminal_persists_if_due().await;
         mgr.retry_deferred_startup_recovery_if_due();
 
@@ -5812,6 +5831,7 @@ async fn run_driver_loop(
             } => {
                 timer_deadline = None;
                 if let Some(mgr) = mgr_weak.upgrade() {
+                    mgr.complete_pending_resume_if_ready();
                     mgr.tick_all_active().await;
                 } else {
                     break;
@@ -5834,6 +5854,7 @@ async fn run_driver_loop(
                             Err(_) => break,
                         }
                     }
+                    mgr.complete_pending_resume_if_ready();
                     mgr.retry_pending_terminal_persists_if_due().await;
                     mgr.retry_deferred_startup_recovery_if_due();
                     if let Some(dl) = timer_deadline
@@ -5849,6 +5870,7 @@ async fn run_driver_loop(
             () = wake_driver.notified() => {
                 timer_deadline = None;
                 if let Some(mgr) = mgr_weak.upgrade() {
+                    mgr.complete_pending_resume_if_ready();
                     mgr.tick_all_active().await;
                 } else {
                     break;

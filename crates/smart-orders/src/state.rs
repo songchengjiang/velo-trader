@@ -812,6 +812,15 @@ impl SmartOrderParent {
                             }
                         }
                     }
+                } else if self.status == SmartOrderStatus::Paused
+                    && self.kind == SmartOrderKind::Chase
+                {
+                    // Advance Chase slice index when a resting child closes while paused so a
+                    // subsequent `resume` never reuses a closed child's `ClientOrderId`.
+                    self.slice_index = self.slice_index.saturating_add(1);
+                    if let SmartOrderAlgoState::Chase { attempt, .. } = &mut self.algo {
+                        *attempt = 0;
+                    }
                 }
                 Vec::new()
             }
@@ -836,6 +845,13 @@ impl SmartOrderParent {
                     return Vec::new();
                 }
                 if self.status != SmartOrderStatus::Active {
+                    if self.status == SmartOrderStatus::Paused && self.kind == SmartOrderKind::Chase
+                    {
+                        self.slice_index = self.slice_index.saturating_add(1);
+                        if let SmartOrderAlgoState::Chase { attempt, .. } = &mut self.algo {
+                            *attempt = 0;
+                        }
+                    }
                     return Vec::new();
                 }
 
@@ -888,6 +904,13 @@ impl SmartOrderParent {
                     return Vec::new();
                 }
                 if self.status != SmartOrderStatus::Active {
+                    if self.status == SmartOrderStatus::Paused && self.kind == SmartOrderKind::Chase
+                    {
+                        self.slice_index = self.slice_index.saturating_add(1);
+                        if let SmartOrderAlgoState::Chase { attempt, .. } = &mut self.algo {
+                            *attempt = 0;
+                        }
+                    }
                     return Vec::new();
                 }
 

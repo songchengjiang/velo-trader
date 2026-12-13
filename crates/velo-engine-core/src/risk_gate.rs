@@ -69,10 +69,35 @@ pub struct RiskAdmissionGate {
 /// Outcome of applying a persisted `paused` transition in [`RiskAdmissionGate::finish_set_paused`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PauseApplyOutcome {
-    /// This transition's commit sequence won and was applied to the gate.
+    /// This transition's commit sequence won, was applied to the gate, and its side effects
+    /// (`on_halt` / `on_resume`) may run immediately.
     Applied,
-    /// A newer commit sequence had already been applied; this stale transition was discarded.
+    /// This `resume` (`paused == false`) transition won SQLite and is still the latest pause
+    /// control command, but opening is still blocked by an earlier in-flight `halt` latch (or
+    /// transient startup/restore block). Callers should arm deferred resume completion via
+    /// [`RiskAdmissionGate::arm_pending_resume`] instead of invoking `on_resume()` while opening
+    /// is blocked.
+    AppliedDeferred { issue_seq: u64, commit_seq: u64 },
+    /// A newer commit sequence (or a newer `halt` / `nuke` issued while this `resume` was in
+    /// flight) superseded this transition; callers must skip stale side effects.
     Superseded,
+}
+
+/// Result of arming a deferred `resume` via [`RiskAdmissionGate::arm_pending_resume`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingResumeArmOutcome {
+    /// Opening is already unblocked and this `resume` is still latest; run side effects now.
+    ReadyNow,
+    /// Deferred resume was armed and will become ready once the blocking latch clears.
+    Armed,
+    /// A newer `halt`, `nuke`, or newer pause commit already superseded this `resume`.
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingResume {
+    issue_seq: u64,
+    commit_seq: u64,
 }
 
 /// RAII transition handle returned by [`RiskAdmissionGate::prepare_set_paused`].
@@ -88,6 +113,7 @@ pub struct PreparedPauseTransition {
     store: Option<Arc<dyn RiskStateStore>>,
     paused: bool,
     halt_armed: bool,
+    issue_seq: u64,
 }
 
 impl PreparedPauseTransition {
@@ -273,9 +299,18 @@ struct RiskGateState {
     /// an out-of-order async reply from an earlier `resume`/`halt` can NEVER overwrite a newer
     /// SQLite-committed pause state.
     paused_commit_seq: u64,
+    /// Monotonic local sequence assigned in `prepare_set_paused` for every `halt` and `resume`
+    /// transition so deferred `resume` side effects can verify no newer `halt` arrived while
+    /// waiting for an earlier in-flight `halt` latch to unwind.
+    next_pause_issue_seq: u64,
+    /// Latest `issue_seq` assigned to any `halt` (`paused = true`) transition.
+    latest_halt_issue_seq: u64,
     /// Number of `halt` (`paused = true`) persistence transitions currently in flight; while
     /// non-zero, `opening_blocked_locked()` stays `true` fail-closed.
     in_flight_halts: usize,
+    /// Deferred winning `resume` awaiting release of an earlier in-flight `halt` latch (or
+    /// transient startup/restore block) before invoking `SmartOrderManager::on_resume()`.
+    pending_resume: Option<PendingResume>,
     /// Optional staged SQLite risk-limit mutation deferred until live host activation succeeds.
     pending_risk_limit_commit: Option<StagedRiskLimitMutation>,
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
@@ -569,6 +604,84 @@ impl RiskAdmissionGate {
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
 
+    fn resume_opening_blocked_locked(guard: &RiskGateState) -> bool {
+        guard.in_flight_halts > 0
+            || guard.restored_reconcile_required
+            || guard.startup_intent_cleanup_blocked
+    }
+
+    fn pending_resume_still_latest_locked(guard: &RiskGateState, pending: PendingResume) -> bool {
+        !guard.settings.paused
+            && guard.paused_commit_seq == pending.commit_seq
+            && pending.issue_seq > guard.latest_halt_issue_seq
+            && !guard.nuke_in_progress
+    }
+
+    /// Returns the latest monotonic local issue sequence assigned to any `halt` transition.
+    #[must_use]
+    pub fn latest_halt_issue_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .latest_halt_issue_seq
+    }
+
+    /// Arms a deferred winning `resume` keyed to `(issue_seq, commit_seq)` so callers can run
+    /// `on_resume()` once earlier in-flight `halt` latches (or transient startup/restore blocks)
+    /// clear, while re-verifying that this `resume` is still the latest pause control command.
+    #[must_use]
+    pub fn arm_pending_resume(&self, issue_seq: u64, commit_seq: u64) -> PendingResumeArmOutcome {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let candidate = PendingResume {
+            issue_seq,
+            commit_seq,
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, candidate) {
+            return PendingResumeArmOutcome::Superseded;
+        }
+        if !Self::resume_opening_blocked_locked(&guard) {
+            guard.pending_resume = None;
+            return PendingResumeArmOutcome::ReadyNow;
+        }
+        guard.pending_resume = Some(candidate);
+        PendingResumeArmOutcome::Armed
+    }
+
+    /// Returns `true` while a deferred winning `resume` is still armed and has not been
+    /// superseded by a newer `halt`, `nuke`, or newer pause commit.
+    #[must_use]
+    pub fn has_pending_resume(&self) -> bool {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(pending) = guard.pending_resume else {
+            return false;
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, pending) {
+            guard.pending_resume = None;
+            return false;
+        }
+        true
+    }
+
+    /// Consumes a deferred winning `resume` once opening is no longer blocked by any in-flight
+    /// `halt` latch (or transient startup/restore block) and verifies it is still the latest
+    /// pause control command.
+    #[must_use]
+    pub fn take_ready_pending_resume(&self) -> bool {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(pending) = guard.pending_resume else {
+            return false;
+        };
+        if !Self::pending_resume_still_latest_locked(&guard, pending) {
+            guard.pending_resume = None;
+            return false;
+        }
+        if Self::resume_opening_blocked_locked(&guard) {
+            return false;
+        }
+        guard.pending_resume = None;
+        true
+    }
+
     fn sync_opening_gates(&self, opening_blocked: bool) {
         let gates = self.opening_gates.lock().expect("opening gates poisoned");
         for gate in gates.iter() {
@@ -586,6 +699,9 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.nuke_in_progress = active;
+            if active {
+                guard.pending_resume = None;
+            }
             Self::opening_blocked_locked(&guard)
         };
         if opening_blocked {
@@ -767,13 +883,22 @@ impl RiskAdmissionGate {
             ));
         }
 
+        let issue_seq = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.next_pause_issue_seq = guard.next_pause_issue_seq.saturating_add(1);
+            let seq = guard.next_pause_issue_seq;
+            if paused {
+                guard.latest_halt_issue_seq = seq;
+                guard.in_flight_halts = guard.in_flight_halts.saturating_add(1);
+                // Any newer `halt` immediately invalidates any earlier deferred `resume`.
+                guard.pending_resume = None;
+            }
+            seq
+        };
+
         // Arm fail-closed in-flight halt latch and close gates BEFORE persisting so concurrent
         // openings (and concurrent earlier resumes) cannot reopen gates while halt is in flight.
         if paused {
-            {
-                let mut guard = self.state.lock().expect("risk gate state poisoned");
-                guard.in_flight_halts = guard.in_flight_halts.saturating_add(1);
-            }
             if let Some(engine) = risk_engine {
                 engine
                     .borrow_mut()
@@ -787,6 +912,7 @@ impl RiskAdmissionGate {
             store: self.store.clone(),
             paused,
             halt_armed: paused,
+            issue_seq,
         })
     }
 
@@ -834,21 +960,44 @@ impl RiskAdmissionGate {
     ) -> (RiskStatus, PauseApplyOutcome) {
         let (outcome, opening_blocked) = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
-            let outcome = if commit_seq == 0 {
+            let commit_won = if commit_seq == 0 {
                 guard.paused_commit_seq = guard.paused_commit_seq.saturating_add(1);
                 guard.settings.paused = transition.paused;
-                PauseApplyOutcome::Applied
+                true
             } else if commit_seq > guard.paused_commit_seq {
                 guard.paused_commit_seq = commit_seq;
                 guard.settings.paused = transition.paused;
-                PauseApplyOutcome::Applied
+                true
             } else {
-                PauseApplyOutcome::Superseded
+                false
             };
             if transition.halt_armed {
                 transition.halt_armed = false;
                 guard.in_flight_halts = guard.in_flight_halts.saturating_sub(1);
             }
+            let outcome = if !commit_won {
+                PauseApplyOutcome::Superseded
+            } else if transition.paused {
+                guard.pending_resume = None;
+                PauseApplyOutcome::Applied
+            } else {
+                let candidate = PendingResume {
+                    issue_seq: transition.issue_seq,
+                    commit_seq: guard.paused_commit_seq,
+                };
+                if !Self::pending_resume_still_latest_locked(&guard, candidate) {
+                    guard.pending_resume = None;
+                    PauseApplyOutcome::Superseded
+                } else if Self::resume_opening_blocked_locked(&guard) {
+                    PauseApplyOutcome::AppliedDeferred {
+                        issue_seq: candidate.issue_seq,
+                        commit_seq: candidate.commit_seq,
+                    }
+                } else {
+                    guard.pending_resume = None;
+                    PauseApplyOutcome::Applied
+                }
+            };
             (outcome, Self::opening_blocked_locked(&guard))
         };
 

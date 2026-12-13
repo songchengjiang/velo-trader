@@ -38,7 +38,7 @@ use velo_command::{
 use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
-    risk_gate::PauseApplyOutcome,
+    risk_gate::{PauseApplyOutcome, PendingResumeArmOutcome},
 };
 
 use super::{
@@ -98,6 +98,7 @@ impl LiveNodeContext {
                         "Cannot resume opening orders while an emergency nuke task is in progress.",
                     ));
                 }
+                let resume_started_halt_seq = self.risk_gate.latest_halt_issue_seq();
                 if self.live_execution_enabled
                     && self.is_running()
                     && self.risk_gate.account_reconcile_blocking()
@@ -111,15 +112,32 @@ impl LiveNodeContext {
                     ));
                 }
                 self.nuke_manager().record_explicit_resume().await?;
+                if self.risk_gate.latest_halt_issue_seq() > resume_started_halt_seq
+                    || self.is_nuke_in_progress()
+                {
+                    result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
+                    return Ok(result);
+                }
                 let (status, outcome) = self.set_risk_paused_async(false).await?;
-                if outcome == PauseApplyOutcome::Applied {
-                    self.nuke_state.sync_latched_flag(false);
-                    if let Some(mgr) = self.smart_order_manager() {
-                        mgr.on_resume();
-                        if !self.risk_gate.account_reconcile_blocking() {
-                            let _ = mgr.complete_deferred_startup_recovery(self);
-                        }
+                match outcome {
+                    PauseApplyOutcome::Applied => {
+                        self.apply_resume_side_effects();
                     }
+                    PauseApplyOutcome::AppliedDeferred {
+                        issue_seq,
+                        commit_seq,
+                    } => match self.risk_gate.arm_pending_resume(issue_seq, commit_seq) {
+                        PendingResumeArmOutcome::ReadyNow => {
+                            self.apply_resume_side_effects();
+                        }
+                        PendingResumeArmOutcome::Armed => {
+                            if let Some(mgr) = self.smart_order_manager() {
+                                mgr.wake_driver_for_pending_resume();
+                            }
+                        }
+                        PendingResumeArmOutcome::Superseded => {}
+                    },
+                    PauseApplyOutcome::Superseded => {}
                 }
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);

@@ -78,6 +78,7 @@ impl LiveNodeContext {
                 Err(e) => {
                     self.risk_gate
                         .abort_set_paused(transition, Some(&self.risk_engine));
+                    let _ = self.complete_pending_resume_if_ready();
                     return Err(CommandError::new("risk_unavailable", e.to_string()));
                 }
             };
@@ -101,15 +102,42 @@ impl LiveNodeContext {
                 Err(err) => {
                     self.risk_gate
                         .abort_set_paused(transition, Some(&self.risk_engine));
+                    let _ = self.complete_pending_resume_if_ready();
                     return Err(err);
                 }
             }
         } else {
             0
         };
-        Ok(self
-            .risk_gate
-            .finish_set_paused(transition, commit_seq, Some(&self.risk_engine)))
+        let (status, outcome) =
+            self.risk_gate
+                .finish_set_paused(transition, commit_seq, Some(&self.risk_engine));
+        if outcome == PauseApplyOutcome::Superseded {
+            let _ = self.complete_pending_resume_if_ready();
+        }
+        Ok((status, outcome))
+    }
+
+    pub(crate) fn apply_resume_side_effects(&self) {
+        self.risk_gate.sync_to_risk_engine(&self.risk_engine, &[]);
+        self.nuke_state.sync_latched_flag(false);
+        if let Some(mgr) = self.smart_order_manager() {
+            mgr.on_resume();
+            if !self.risk_gate.account_reconcile_blocking() {
+                let _ = mgr.complete_deferred_startup_recovery(self);
+            }
+        }
+    }
+
+    /// Completes any deferred winning `resume` once earlier in-flight `halt` latches (or
+    /// transient startup/restore blocks) have cleared and the `resume` is still the latest
+    /// pause control command.
+    pub(crate) fn complete_pending_resume_if_ready(&self) -> bool {
+        if !self.risk_gate.take_ready_pending_resume() {
+            return false;
+        }
+        self.apply_resume_side_effects();
+        true
     }
     /// Returns `true` when `LiveNode` has completed startup connect + reconciliation.
     #[must_use]

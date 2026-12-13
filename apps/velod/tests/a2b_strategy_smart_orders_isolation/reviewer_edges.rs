@@ -1497,3 +1497,308 @@ fn r4_pause_resume_reused_cid_stale_submit_task_cannot_steal_slot() {
         ws_task.abort();
     });
 }
+
+#[test]
+fn r5_resume_after_superseded_halt_completes_when_old_halt_latch_releases() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r5-resume-superseded-halt.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r5-resume-drain");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart-order parent");
+        };
+        let parent_id = parent.parent_id;
+        let current_parent = || {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.parent_id == parent_id)
+                .unwrap()
+        };
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let stored_status = || -> String {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [&parent_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let first_oid = state.open_orders.lock().unwrap()[0].oid;
+        let halt = parse_command("halt").unwrap();
+        let resume = parse_command("resume").unwrap();
+
+        // Pause the Chase parent and confirm its prior child order is canceled.
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        state.inject_cancel_by_oid(first_oid, 1_700_000_070_000);
+        wait_for(|| current_parent().active_child_id.is_none()).await;
+        assert_eq!(current_parent().status, "paused");
+        wait_for(|| stored_status() == "paused").await;
+
+        // Part A: Older `halt` commits while SQLite lock is released, newer `resume` commits and
+        // returns first, then older `halt` ack finishes (`Superseded`) -> opening gate opens,
+        // parent resumes to `active` in memory & SQLite, and mock venue receives a new child slice!
+        mgr.set_test_clock_ms(Some(105_000));
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old_halt = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut old_halt).is_pending());
+        assert!(ctx.risk_gate.is_paused_or_halting());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        let next_oid_a = state.next_oid.load(Ordering::SeqCst);
+        ctx.execute_manual_command(&resume, None).await.unwrap();
+        assert!(!ctx.risk_gate.settings().paused);
+        assert!(
+            !ctx.opening_gate.as_ref().unwrap().state().ready,
+            "opening gate stays fail-closed until older in-flight halt latch releases"
+        );
+        assert_eq!(current_parent().status, "paused");
+
+        old_halt.await.unwrap();
+        assert!(ctx.opening_gate.as_ref().unwrap().state().ready);
+        wait_for(|| state.next_oid.load(Ordering::SeqCst) > next_oid_a).await;
+        wait_for(|| stored_status() == "active").await;
+        assert_eq!(current_parent().status, "active");
+        assert!(
+            !state.open_orders.lock().unwrap().is_empty(),
+            "resumed Chase parent must place a new child slice on mock venue"
+        );
+
+        // Part B: Same interleaving, except older `halt` future is DROPPED before awaiting ->
+        // `PreparedPauseTransition::drop` releases the latch and `SmartOrderManager`'s driver
+        // fallback completes the deferred `resume` cleanly.
+        let second_oid = state.open_orders.lock().unwrap()[0].oid;
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        state.inject_cancel_by_oid(second_oid, 1_700_000_071_000);
+        wait_for(|| current_parent().active_child_id.is_none()).await;
+        wait_for(|| stored_status() == "paused").await;
+
+        mgr.set_test_clock_ms(Some(108_000));
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut dropped_halt = Box::pin(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut dropped_halt).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        let next_oid_b = state.next_oid.load(Ordering::SeqCst);
+        ctx.execute_manual_command(&resume, None).await.unwrap();
+        assert!(!ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        drop(dropped_halt);
+
+        wait_for(|| ctx.opening_gate.as_ref().unwrap().state().ready).await;
+        wait_for(|| state.next_oid.load(Ordering::SeqCst) > next_oid_b).await;
+        wait_for(|| stored_status() == "active").await;
+        assert_eq!(current_parent().status, "active");
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn r5_newer_halt_during_or_after_resume_keeps_parent_paused_with_zero_new_slices() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("r5-newer-halt-keeps-paused.sqlite");
+        let state = MockVenueState::new("50000", "50010");
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.set_test_clock_ms(Some(100_000));
+        mgr.attach_context(&ctx);
+        let instrument = ctx.resolve_instrument("BTC").unwrap();
+        let sid = StrategyId::from("VELO-STRAT-r5-newer-halt");
+        let _instance = attach_live_strategy_instance(&ctx, sid, instrument.id(), 1, true);
+
+        let submitted = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    target: "49000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &instrument,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::SmartOrder(parent)) = submitted.exchange else {
+            panic!("expected smart-order parent");
+        };
+        let parent_id = parent.parent_id;
+        let current_parent = || {
+            mgr.query_parents_for_strategy(sid, ctx.owner_epoch(), 1, None)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.parent_id == parent_id)
+                .unwrap()
+        };
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let stored_status = || -> String {
+            raw.query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [&parent_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
+        let first_oid = state.open_orders.lock().unwrap()[0].oid;
+        let halt = parse_command("halt").unwrap();
+        let resume = parse_command("resume").unwrap();
+
+        ctx.execute_manual_command(&halt, None).await.unwrap();
+        state.inject_cancel_by_oid(first_oid, 1_700_000_080_000);
+        wait_for(|| current_parent().active_child_id.is_none()).await;
+        wait_for(|| stored_status() == "paused").await;
+        assert_eq!(current_parent().status, "paused");
+
+        // Part A: `resume` defers behind `old_halt`, then a NEWER `halt` arrives BEFORE
+        // `old_halt` drains -> draining `old_halt` and completing `newer_halt` MUST keep opening
+        // blocked, parent `paused` in memory & SQLite, and emit 0 new child slices!
+        mgr.set_test_clock_ms(Some(105_000));
+        let oid_before_a = state.next_oid.load(Ordering::SeqCst);
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut old_halt = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut old_halt).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        ctx.execute_manual_command(&resume, None).await.unwrap();
+        assert!(!ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert!(ctx.risk_gate.has_pending_resume());
+
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut newer_halt_a = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut newer_halt_a).is_pending());
+        assert!(!ctx.risk_gate.has_pending_resume());
+
+        // Drain the earlier superseded `old_halt` while `newer_halt_a` is still in flight.
+        old_halt.await.unwrap();
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+
+        raw.execute_batch("ROLLBACK").unwrap();
+        newer_halt_a.await.unwrap();
+        mgr.set_test_clock_ms(Some(106_000));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_a);
+
+        // Part B: A NEWER `halt` arrives WHILE `resume` is still awaiting pre-pause checks
+        // (`record_explicit_resume().await`) -> stale `resume` MUST bail out without writing
+        // `paused=false`, keeping opening blocked, parent `paused` in memory & SQLite, and
+        // emitting 0 new child slices!
+        mgr.set_test_clock_ms(Some(108_000));
+        let oid_before_b = state.next_oid.load(Ordering::SeqCst);
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut in_flight_resume = std::pin::pin!(ctx.execute_manual_command(&resume, None));
+        assert!(futures::poll!(&mut in_flight_resume).is_pending());
+        let mut newer_halt_b = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut newer_halt_b).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        in_flight_resume.await.unwrap();
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert!(!ctx.risk_gate.has_pending_resume());
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+
+        newer_halt_b.await.unwrap();
+        mgr.set_test_clock_ms(Some(109_000));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_b);
+
+        // Part C: A NEWER `halt` arrives AFTER `resume` has ALREADY enqueued `paused=false` on the
+        // SQLite FIFO (blocked on DB lock) and BEFORE `resume` finishes `finish_set_paused`, then
+        // `resume` returns first -> MUST skip `on_resume()` and NOT arm a deferred resume, keeping
+        // opening blocked, parent `paused` in memory & SQLite, and emitting 0 new child slices!
+        let db = ctx.intent_db().unwrap().clone();
+        mgr.set_test_clock_ms(Some(111_000));
+        let oid_before_c = state.next_oid.load(Ordering::SeqCst);
+        let writes_before_c = db.write_count();
+        raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut enqueued_resume = std::pin::pin!(ctx.execute_manual_command(&resume, None));
+        timeout(WAIT, async {
+            while db.write_count() <= writes_before_c {
+                assert!(futures::poll!(&mut enqueued_resume).is_pending());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("resume did not enqueue paused=false onto FIFO");
+
+        let mut newer_halt_c = std::pin::pin!(ctx.execute_manual_command(&halt, None));
+        assert!(futures::poll!(&mut newer_halt_c).is_pending());
+        raw.execute_batch("ROLLBACK").unwrap();
+
+        enqueued_resume.await.unwrap();
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert!(!ctx.risk_gate.has_pending_resume());
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+
+        newer_halt_c.await.unwrap();
+        mgr.set_test_clock_ms(Some(112_000));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(ctx.risk_gate.settings().paused);
+        assert!(!ctx.opening_gate.as_ref().unwrap().state().ready);
+        assert_eq!(current_parent().status, "paused");
+        assert_eq!(stored_status(), "paused");
+        assert_eq!(state.next_oid.load(Ordering::SeqCst), oid_before_c);
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_task.abort();
+        ws_task.abort();
+    });
+}
