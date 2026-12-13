@@ -7,11 +7,11 @@
 use std::{
     cell::{Cell, RefCell},
     future::Future,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, TryLockError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
@@ -21,8 +21,9 @@ use tokio::{
     sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
+#[cfg(test)]
+use velo_command::data_dir::open_private_read_write;
 use velo_command::{
-    data_dir::open_private_read_write,
     dsl::{Action, CompiledCommand, StrategyCommand},
     ipc::{FrameError, LocalConnection, LocalListener, MAX_FRAME_BYTES, read_frame, write_frame},
     protocol::{
@@ -55,7 +56,6 @@ const MAX_CLOSE_MESSAGE_BYTES: usize = 400;
 /// Total daemon budget for `close all` execution + durable receipt confirmation so the IPC reply
 /// stays strictly below the 40-second CLI `EXCHANGE_CLOSE_TIMEOUT` (leaving margin for `write_frame`).
 const CLOSE_BATCH_TOTAL_RESPONSE_BUDGET: Duration = Duration::from_secs(37);
-const CLOSE_BATCH_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
 mod tests;
@@ -1299,8 +1299,6 @@ fn unix_timestamp_ms() -> u64 {
         })
 }
 
-static CLOSE_BATCH_JOURNAL_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Debug)]
 enum CloseBatchPersistOutcome {
     NotCloseBatch,
@@ -1320,82 +1318,18 @@ impl CloseBatchPersistOutcome {
             Self::Persisted(path) => Some(CloseBatchJournalStatus::Persisted(path.as_path())),
             Self::Failed(error) => Some(CloseBatchJournalStatus::Failed(match error.kind() {
                 io::ErrorKind::TimedOut => "timed out waiting for durable journal",
+                io::ErrorKind::WouldBlock => "durable journal write queue is full",
+                io::ErrorKind::BrokenPipe => "durable journal writer shutting down",
                 _ => "I/O error writing durable journal",
             })),
         }
     }
 }
 
-/// Runs on Tokio's blocking pool (off the single-threaded trading/IPC `LocalSet`).
-/// Polls both the process mutex and exclusive OS file lock non-blockingly up to `deadline`,
-/// isolates any torn/unterminated prior JSONL tail under the lock by prepending `\n`, and
-/// synchronously writes, flushes, and `sync_data()`s the full un-truncated `CloseBatch` line.
-fn persist_close_batch_line_to(path: &Path, line: &[u8], deadline: Instant) -> io::Result<()> {
-    let _guard = loop {
-        match CLOSE_BATCH_JOURNAL_LOCK.try_lock() {
-            Ok(guard) => break guard,
-            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for close batch journal mutex",
-                    ));
-                }
-                std::thread::sleep((deadline - now).min(CLOSE_BATCH_LOCK_POLL_INTERVAL));
-            }
-        }
-    };
-
-    let mut file = open_private_read_write(path)?;
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for exclusive lock on close batch journal",
-                    ));
-                }
-                std::thread::sleep((deadline - now).min(CLOSE_BATCH_LOCK_POLL_INTERVAL));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-
-    let write_result = (|| -> io::Result<()> {
-        let len = file.seek(SeekFrom::End(0))?;
-        let needs_leading_newline = if len > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last_byte = [0u8; 1];
-            file.read_exact(&mut last_byte)?;
-            last_byte[0] != b'\n'
-        } else {
-            false
-        };
-        file.seek(SeekFrom::End(0))?;
-        if needs_leading_newline {
-            let mut isolated = Vec::with_capacity(1 + line.len());
-            isolated.push(b'\n');
-            isolated.extend_from_slice(line);
-            file.write_all(&isolated)?;
-        } else {
-            file.write_all(line)?;
-        }
-        file.flush()?;
-        file.sync_data()?;
-        Ok(())
-    })();
-    let _ = file.unlock();
-    write_result
-}
-
 /// Durably persists the full, un-truncated `CloseBatch` reply BEFORE 64 KiB IPC frame compaction
-/// off the single-threaded `LocalSet` (via `tokio::task::spawn_blocking`), strictly bounded by
-/// `persist_budget` and completely independent of the bounded best-effort `Reports` channel.
+/// on the dedicated `CloseBatchJournalWriter` OS thread (completely off both the single-threaded
+/// `LocalSet` AND Tokio's `spawn_blocking` pool so hung storage I/O never blocks trading/IPC or
+/// `drop(runtime)`), strictly bounded by `persist_budget` and independent of `Reports::send`.
 async fn record_untruncated_close_report(
     reply: &mut Reply,
     environment: Environment,
@@ -1442,32 +1376,13 @@ async fn record_untruncated_close_report(
     };
     line.push(b'\n');
 
-    if persist_budget.is_zero() {
-        return CloseBatchPersistOutcome::Failed(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "close batch durable persistence budget exhausted before write",
-        ));
-    }
-
-    let deadline = Instant::now() + persist_budget;
-    let task = tokio::task::spawn_blocking(move || {
-        persist_close_batch_line_to(&path, &line, deadline)?;
-        Ok::<PathBuf, io::Error>(path)
-    });
-
-    match timeout(persist_budget, task).await {
-        Ok(Ok(Ok(path))) => CloseBatchPersistOutcome::Persisted(path),
-        Ok(Ok(Err(error))) => CloseBatchPersistOutcome::Failed(error),
-        Ok(Err(join_error)) => CloseBatchPersistOutcome::Failed(io::Error::other(format!(
-            "close batch persistence worker failed: {join_error}"
-        ))),
-        Err(_) => CloseBatchPersistOutcome::Failed(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "close batch durable persistence timed out after {}ms",
-                persist_budget.as_millis()
-            ),
-        )),
+    match reports
+        .close_batch_journal_writer()
+        .persist(path, line, persist_budget)
+        .await
+    {
+        Ok(persisted_path) => CloseBatchPersistOutcome::Persisted(persisted_path),
+        Err(error) => CloseBatchPersistOutcome::Failed(error),
     }
 }
 
@@ -3263,5 +3178,89 @@ mod cancel_batch_tests {
             &batch.items[1].outcome,
             CloseBatchOutcome::Unknown(err) if err.message.contains("VELO-CLS-TORN-ETH")
         ));
+    }
+
+    #[test]
+    fn close_batch_journal_writer_rejects_expired_unstarted_write_before_touching_disk() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let writer = crate::reporting::CloseBatchJournalWriter::new();
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+
+        // Pause only the FIRST write inside its write/sync step so a second write sits unstarted
+        // in the queue until its deadline expires.
+        writer.set_write_hook(Arc::new(move |_| {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        }));
+
+        let first_line = b"{\"job\":1,\"venue_order_id\":\"99001\"}\n".to_vec();
+        let second_line = b"{\"job\":2,\"venue_order_id\":\"99002\"}\n".to_vec();
+
+        let first_rx = writer
+            .enqueue(
+                journal_path.clone(),
+                first_line,
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first job should enter write/sync hook");
+
+        // Enqueue second job whose deadline expires while the first job is still in flight.
+        let second_rx = writer
+            .enqueue(
+                journal_path.clone(),
+                second_line,
+                std::time::Instant::now() + Duration::from_millis(60),
+            )
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(120));
+        // Now release job 1; job 2 is already expired when dequeued and must NOT touch disk.
+        let _ = release_tx.send(());
+
+        let first_result = first_rx.blocking_recv().expect("job 1 reply channel");
+        assert!(first_result.is_ok(), "job 1 must succeed: {first_result:?}");
+
+        let second_result = second_rx.blocking_recv().expect("job 2 reply channel");
+        let err = second_result
+            .expect_err("expired unstarted job 2 must be rejected with TimedOut before writing");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "write hook must NEVER be invoked for expired unstarted job 2"
+        );
+
+        let contents = std::fs::read_to_string(&journal_path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "only job 1 may be written to disk");
+        assert!(lines[0].contains("99001"));
+        assert!(
+            !contents.contains("99002"),
+            "expired unstarted job 2 payload must NEVER be written to disk"
+        );
+
+        assert!(
+            writer.shutdown_bounded(Duration::from_secs(1)),
+            "writer should shut down cleanly once idle"
+        );
     }
 }

@@ -5937,6 +5937,7 @@ mod hot_swap_tests {
         LargeBatch321Positions,
         ResponseFrameBudget250Positions,
         ContendedJournalLockNonBlocking,
+        HungWriteBoundedShutdown,
     }
 
     fn run_close_all_ipc_scenario(ns_prefix: &str, scenario: CloseAllIpcScenario) {
@@ -5967,15 +5968,23 @@ mod hot_swap_tests {
         let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
+        let close_journal_path = dir
+            .path()
+            .join("logs")
+            .join("velod-testnet.close-batches.jsonl");
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel::<()>();
+        let (hook_exited_tx, hook_exited_rx) = std::sync::mpsc::channel::<()>();
+        let mut reporter_for_finish: Option<Reporter> = None;
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let local = LocalSet::new();
         rt.block_on(local.run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join(format!("{ns_prefix}.sqlite3"));
-
             struct CloseAllMockVenue {
                 ch_delay_ms: AtomicU64,
                 l2_delay_ms: AtomicU64,
@@ -6007,6 +6016,7 @@ mod hot_swap_tests {
                 scenario,
                 CloseAllIpcScenario::LargeBatch321Positions
                     | CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                    | CloseAllIpcScenario::HungWriteBoundedShutdown
             );
             let response_budget_mode =
                 scenario == CloseAllIpcScenario::ResponseFrameBudget250Positions;
@@ -6477,7 +6487,8 @@ mod hot_swap_tests {
                 CloseAllIpcScenario::ClientDisconnect => Duration::from_secs(10),
                 CloseAllIpcScenario::LargeBatch321Positions => Duration::from_millis(400),
                 CloseAllIpcScenario::ResponseFrameBudget250Positions => Duration::from_secs(30),
-                CloseAllIpcScenario::ContendedJournalLockNonBlocking => Duration::from_millis(250),
+                CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                | CloseAllIpcScenario::HungWriteBoundedShutdown => Duration::from_millis(250),
             };
             let registry = Arc::new(VenueRegistry::with_defaults());
             let mut presets = default_presets();
@@ -6529,14 +6540,10 @@ mod hot_swap_tests {
             let ns = next_ns(ns_prefix);
             let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
-            let close_journal_path = dir
-                .path()
-                .join("logs")
-                .join("velod-testnet.close-batches.jsonl");
-            let (reports, _captured_reports_rx, _reporter_guard) = if response_budget_mode {
+            let (reports, _captured_reports_rx) = if response_budget_mode {
                 let (reports, rx) =
                     Reports::capture_for_test_with_journal(close_journal_path.clone());
-                (reports, Some(rx), None)
+                (reports, Some(rx))
             } else {
                 let reporter = Reporter::start().unwrap();
                 let mut reports = reporter
@@ -6544,8 +6551,19 @@ mod hot_swap_tests {
                     .with_close_batch_journal(close_journal_path.clone());
                 if scenario == CloseAllIpcScenario::ContendedJournalLockNonBlocking {
                     reports = reports.with_close_batch_persist_timeout(Duration::from_millis(650));
+                } else if scenario == CloseAllIpcScenario::HungWriteBoundedShutdown {
+                    let release_rx = Mutex::new(hook_release_rx);
+                    reports = reports
+                        .with_close_batch_persist_timeout(Duration::from_millis(120))
+                        .with_close_batch_shutdown_timeout(Duration::from_millis(80))
+                        .with_close_batch_write_hook(Arc::new(move |_| {
+                            let _ = hook_entered_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                            let _ = hook_exited_tx.send(());
+                        }));
                 }
-                (reports, None, Some(reporter))
+                reporter_for_finish = Some(reporter);
+                (reports, None)
             };
             let reports_handle = reports.clone();
             let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
@@ -7315,6 +7333,165 @@ mod hot_swap_tests {
                         indicator.message
                     );
                 }
+                CloseAllIpcScenario::HungWriteBoundedShutdown => {
+                    // Trigger a `close all` whose durable journal write ENTERS the active
+                    // write/sync step (`write_hook`) and hangs indefinitely on `hook_release_rx`.
+                    venue_state.hold_eth_l2.store(true, Ordering::SeqCst);
+                    let close_started = tokio::time::Instant::now();
+                    let mut close_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut close_client,
+                        &IpcRequest::Command(Request {
+                            expression: "close all".into(),
+                            instrument: None,
+                            workdir: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                    // Wait until the dedicated OS writer thread has genuinely ENTERED the active
+                    // write/sync step (distinct from pre-lock contention).
+                    tokio::task::spawn_blocking(move || {
+                        hook_entered_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("journal writer must enter active write/sync hook")
+                    })
+                    .await
+                    .unwrap();
+
+                    // (a) `close all` MUST return on time within budget honestly marking
+                    // persistence timed out / unconfirmed while preserving BTC's filled receipt
+                    // and legacy 8e9a681f v7.0 non-zero exit!
+                    let close_reply: Reply =
+                        timeout(Duration::from_secs(2), read_frame(&mut close_client))
+                            .await
+                            .expect("close all must return on time even when write/sync is hung")
+                            .expect("bounded frame must decode")
+                            .expect("non-empty reply");
+                    assert!(
+                        close_started.elapsed() < Duration::from_secs(2),
+                        "close all must stay strictly bounded, elapsed={:?}",
+                        close_started.elapsed()
+                    );
+
+                    // Release mock quote hold so server shutdown is clean, while keeping the
+                    // journal write/sync hook STILL HUNG!
+                    venue_state.hold_eth_l2.store(false, Ordering::SeqCst);
+                    venue_state.eth_l2_release.notify_waiters();
+
+                    let wire_bytes = serde_json::to_vec(&close_reply).unwrap();
+                    assert!(wire_bytes.len() <= MAX_FRAME_BYTES);
+                    let Reply::CommandResult { simulated, result } = close_reply else {
+                        panic!("expected CloseBatch CommandResult, got: {close_reply:?}");
+                    };
+                    assert!(!simulated);
+                    let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                        panic!("expected CloseBatch, got: {:?}", result.exchange);
+                    };
+                    assert!(batch.is_incomplete());
+                    assert!(batch.omitted > 0);
+                    let summary = batch.summary.expect("summary must be populated");
+                    assert_eq!(summary.total, 321);
+                    assert_eq!(summary.submitted, 1);
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.unsubmitted, 320);
+                    let CloseBatchOutcome::Submitted(ref btc_report) = batch.items[0].outcome else {
+                        panic!("expected BTC Submitted receipt preserved at index 0");
+                    };
+                    assert_eq!(btc_report.venue_order_id.as_str(), "95000");
+                    assert_eq!(btc_report.filled_qty, Quantity::from("0.0100"));
+                    let indicator = batch
+                        .items
+                        .iter()
+                        .find_map(|item| match &item.outcome {
+                            CloseBatchOutcome::Failed(err)
+                                if err.code == CLOSE_RESPONSE_TRUNCATED_CODE =>
+                            {
+                                Some(err)
+                            }
+                            _ => None,
+                        })
+                        .expect("truncated batch must emit Failed(close_response_truncated)");
+                    assert!(
+                        indicator
+                            .message
+                            .contains("durable receipt persistence failed")
+                            && indicator.message.contains("timed out")
+                            && !indicator.message.contains("durably persisted at"),
+                        "hung write/sync timeout must honestly report failure, got: {:?}",
+                        indicator.message
+                    );
+
+                    // Verify exact 8e9a681f v7.0 client schema deserializes & exits non-zero.
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "event", rename_all = "snake_case")]
+                    enum Legacy8e9a681fReply {
+                        CommandResult {
+                            result: Legacy8e9a681fCommandResult,
+                        },
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCommandResult {
+                        exchange: Option<Legacy8e9a681fExchangeResult>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                    enum Legacy8e9a681fExchangeResult {
+                        CloseBatch(Legacy8e9a681fCloseBatchResult),
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchResult {
+                        items: Vec<Legacy8e9a681fCloseBatchItem>,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    struct Legacy8e9a681fCloseBatchItem {
+                        #[expect(dead_code)]
+                        instrument: InstrumentId,
+                        outcome: Legacy8e9a681fCloseBatchOutcome,
+                    }
+                    #[derive(Debug, serde::Deserialize)]
+                    #[serde(tag = "status", content = "data", rename_all = "snake_case")]
+                    #[expect(
+                        clippy::large_enum_variant,
+                        reason = "Exact mirror of 8e9a681f v7.0 CloseBatchOutcome"
+                    )]
+                    enum Legacy8e9a681fCloseBatchOutcome {
+                        Flat,
+                        Submitted(#[expect(dead_code)] nautilus_model::reports::OrderStatusReport),
+                        Failed(CommandError),
+                        Unknown(#[expect(dead_code)] CommandError),
+                    }
+                    let Legacy8e9a681fReply::CommandResult { result: legacy_res } =
+                        serde_json::from_slice(&wire_bytes).unwrap();
+                    let Some(Legacy8e9a681fExchangeResult::CloseBatch(legacy_batch)) =
+                        legacy_res.exchange
+                    else {
+                        panic!("expected legacy CloseBatch");
+                    };
+                    assert!(legacy_batch.items.iter().any(|item| matches!(
+                        &item.outcome,
+                        Legacy8e9a681fCloseBatchOutcome::Failed(err)
+                            if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
+                    )));
+
+                    // (b) While the write/sync hook is STILL hung, concurrent IPC requests on the
+                    // same `LocalSet` MUST succeed promptly!
+                    let mut info_client = connect(&endpoint).await.unwrap();
+                    write_frame(
+                        &mut info_client,
+                        &IpcRequest::Control(ControlRequest::DaemonInfo),
+                    )
+                    .await
+                    .unwrap();
+                    let info_reply: Reply =
+                        timeout(Duration::from_millis(250), read_frame(&mut info_client))
+                            .await
+                            .expect("DaemonInfo must succeed promptly while write/sync is hung")
+                            .unwrap()
+                            .unwrap();
+                    assert!(matches!(info_reply, Reply::DaemonInfo { .. }));
+                }
             }
 
             send_shutdown(&endpoint).await;
@@ -7339,13 +7516,35 @@ mod hot_swap_tests {
                 CloseAllIpcScenario::ClientDisconnect
                 | CloseAllIpcScenario::LargeBatch321Positions
                 | CloseAllIpcScenario::ResponseFrameBudget250Positions
-                | CloseAllIpcScenario::ContendedJournalLockNonBlocking => {
+                | CloseAllIpcScenario::ContendedJournalLockNonBlocking
+                | CloseAllIpcScenario::HungWriteBoundedShutdown => {
                     hot_swap.shutdown_active_host().await.unwrap();
                 }
             }
             http_task.abort();
             ws_task.abort();
         }));
+
+        // (c) Mirror apps/velod/src/main.rs:782-786: drop(local), drop(runtime), reporter.finish(true)
+        // MUST complete promptly within the bounded shutdown window EVEN WHILE the write/sync hook
+        // is still blocked/hung (proving zero Tokio spawn_blocking runtime-drop hang)!
+        let shutdown_drop_started = std::time::Instant::now();
+        drop(local);
+        drop(rt);
+        if let Some(reporter) = reporter_for_finish {
+            reporter.finish(true).unwrap();
+        }
+        if scenario == CloseAllIpcScenario::HungWriteBoundedShutdown {
+            let shutdown_drop_elapsed = shutdown_drop_started.elapsed();
+            assert!(
+                shutdown_drop_elapsed < Duration::from_millis(500),
+                "daemon shutdown + drop(runtime) + reporter.finish must complete promptly within bounded shutdown window while write/sync is hung, elapsed={shutdown_drop_elapsed:?}"
+            );
+            // Release the test barrier now so the detached OS writer thread exits cleanly before
+            // `dir` is removed.
+            let _ = hook_release_tx.send(());
+            let _ = hook_exited_rx.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     #[test]
@@ -7384,6 +7583,14 @@ mod hot_swap_tests {
         run_close_all_ipc_scenario(
             "close-all-contended-lock",
             CloseAllIpcScenario::ContendedJournalLockNonBlocking,
+        );
+    }
+
+    #[test]
+    fn close_all_hung_in_progress_write_allows_prompt_daemon_shutdown_and_runtime_drop() {
+        run_close_all_ipc_scenario(
+            "close-all-hung-write",
+            CloseAllIpcScenario::HungWriteBoundedShutdown,
         );
     }
 }
