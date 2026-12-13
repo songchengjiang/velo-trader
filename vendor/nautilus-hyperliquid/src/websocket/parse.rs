@@ -50,6 +50,7 @@ use crate::{
         HyperliquidOpenInterest, HyperliquidPublicTrade, HyperliquidTwapHistory,
         HyperliquidTwapSliceFill,
     },
+    http::parse::UNFILLED_REMAINDER_CANCELED_REASON,
 };
 
 fn parse_price(
@@ -351,7 +352,7 @@ pub fn parse_ws_order_status_report(
         .order
         .tif
         .map_or(TimeInForce::Gtc, hyperliquid_time_in_force_to_nautilus);
-    let order_status = match order.status {
+    let venue_status = match order.status {
         HyperliquidOrderStatus::ScheduledCancel => OrderStatus::PendingCancel,
         status => OrderStatus::from(status),
     };
@@ -360,6 +361,20 @@ pub fn parse_ws_order_status_report(
     let orig_qty = parse_quantity(order.order.orig_sz, instrument, "order.orig_sz")?;
     let remaining_qty = parse_quantity(order.order.sz, instrument, "order.sz")?;
     let filled_qty = orig_qty - orig_qty.min(remaining_qty);
+    // As in REST history, a terminal `filled` update with size left over means the
+    // venue canceled the remainder. Dispatch parks this cancel until the actual
+    // trades have arrived, including when the marker precedes multiple fills.
+    // A zero-delta marker (sz == origSz) carries no reliable fill count. Do
+    // not cancel on that alone, since real trades may still be in flight.
+    let remainder_canceled = time_in_force == TimeInForce::Ioc
+        && venue_status == OrderStatus::Filled
+        && !filled_qty.is_zero()
+        && filled_qty < orig_qty;
+    let order_status = if remainder_canceled {
+        OrderStatus::Canceled
+    } else {
+        venue_status
+    };
 
     let price = parse_price(order.order.limit_px, instrument, "order.limitPx")?;
 
@@ -397,9 +412,14 @@ pub fn parse_ws_order_status_report(
 
     if let Some(reason) = order.status.rejection_reason() {
         report = report.with_cancel_reason(reason.to_string());
+    } else if remainder_canceled {
+        report = report.with_cancel_reason(UNFILLED_REMAINDER_CANCELED_REASON.to_string());
     }
 
-    report = report.with_price(price);
+    // The IOC limit is not an execution price. Never infer a trade from it.
+    if !remainder_canceled {
+        report = report.with_price(price);
+    }
 
     if is_conditional && let Some(trigger_px) = order.order.trigger_px {
         let trigger_price = parse_price(trigger_px, instrument, "order.triggerPx")?;

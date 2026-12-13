@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
@@ -9,7 +11,10 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
 };
 use tokio::time::timeout;
-use velo_command::protocol::CommandError;
+use velo_command::{
+    dsl::MarginMode,
+    protocol::{CommandError, PositionDetails},
+};
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, order_to_status_report, venue_err_to_cmd};
 
@@ -86,6 +91,62 @@ impl LiveNodeContext {
                 account.base_currency(),
             )
         }))
+    }
+
+    /// A live read and a manual close must agree on the account, scope and source of truth.
+    /// Never substitute the local fill ledger for a failed clearinghouse query.
+    pub(super) async fn query_venue_positions(
+        &self,
+        instrument: Option<&InstrumentAny>,
+    ) -> Result<Vec<PositionDetails>, CommandError> {
+        let venue = instrument.map_or(self.primary_venue, |inst| inst.id().venue);
+        let ext = self.require_extension(venue)?;
+        let instruments = match instrument {
+            Some(inst) => vec![inst.clone()],
+            None => self
+                .cache
+                .borrow()
+                .instruments(&venue, None)
+                .into_iter()
+                .cloned()
+                .collect(),
+        };
+        let details = timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_position_details(instrument, &instruments),
+        )
+        .await
+        .map_err(|_| CommandError::new("exchange_query_timeout", "Position query timed out"))?
+        .map_err(venue_err_to_cmd)?;
+
+        let mut seen = HashSet::new();
+        details
+            .into_iter()
+            .map(|d| {
+                let id = d.position.instrument_id;
+                if d.position.account_id != self.account_id
+                    || id.venue != venue
+                    || instrument.is_some_and(|inst| inst.id() != id)
+                    || !seen.insert(id)
+                {
+                    return Err(CommandError::new(
+                        "invalid_snapshot",
+                        format!("Unexpected or duplicate position for {id}"),
+                    ));
+                }
+                Ok(PositionDetails {
+                    position: d.position,
+                    mark_price: d.mark_price,
+                    unrealized_pnl: d.unrealized_pnl,
+                    margin_used: d.margin_used,
+                    leverage: d.leverage,
+                    mode: d.mode.map(|m| match m {
+                        velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
+                        velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
+                    }),
+                })
+            })
+            .collect()
     }
 
     pub(super) fn query_positions_from_cache(

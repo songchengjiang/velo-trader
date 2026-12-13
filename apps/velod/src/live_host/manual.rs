@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
 use futures_util::future::join_all;
 use nautilus_common::{
@@ -14,6 +14,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
+    reports::OrderStatusReport,
 };
 use rust_decimal::Decimal;
 use tokio::{
@@ -25,9 +26,9 @@ use velo_command::{
     dsl::{Action, CompiledCommand, MarginMode},
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
-        CancelResult, CloseBatchResult, CommandError, CommandResult, ExchangeResult,
-        FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment, MarginSettings,
-        MarginSettingsChange, PositionDetails, TwapHistoryRow,
+        CancelResult, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError,
+        CommandResult, ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage,
+        MarginAdjustment, MarginSettings, MarginSettingsChange, TwapHistoryRow,
     },
 };
 
@@ -37,8 +38,8 @@ use crate::{
 };
 
 use super::{
-    CancelBatchSubscription, LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_ACK_TIMEOUT,
-    ORDER_EVENT_PATTERN, VENUE_QUERY_TIMEOUT, ack_to_exchange_result, amendment_total_quantity,
+    LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_ACK_TIMEOUT, ORDER_EVENT_PATTERN,
+    OrderEventSubscription, VENUE_QUERY_TIMEOUT, ack_to_exchange_result, amendment_total_quantity,
     denial_reason_to_cmd, instrument_to_info, venue_err_to_cmd,
 };
 
@@ -213,47 +214,15 @@ impl LiveNodeContext {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
                             .transpose()?;
-                        if let Some(ext) = self.extension(inst.as_ref().map(|i| i.id().venue)) {
-                            let all_insts: Vec<InstrumentAny> = {
-                                let cache = self.cache.borrow();
-                                cache
-                                    .instruments(&self.primary_venue, None)
-                                    .into_iter()
-                                    .cloned()
-                                    .collect()
-                            };
-                            if let Ok(Ok(details)) = timeout(
-                                VENUE_QUERY_TIMEOUT,
-                                ext.query_position_details(inst.as_ref(), &all_insts),
+                        result.exchange = Some(if self.live_execution_enabled {
+                            ExchangeResult::PositionDetails(
+                                self.query_venue_positions(inst.as_ref()).await?,
                             )
-                            .await
-                            {
-                                result.exchange = Some(ExchangeResult::PositionDetails(
-                                    details
-                                        .into_iter()
-                                        .map(|d| PositionDetails {
-                                            position: d.position,
-                                            mark_price: d.mark_price,
-                                            unrealized_pnl: d.unrealized_pnl,
-                                            margin_used: d.margin_used,
-                                            leverage: d.leverage,
-                                            mode: d.mode.map(|m| match m {
-                                                velo_venues::VenueMarginMode::Cross => {
-                                                    MarginMode::Cross
-                                                }
-                                                velo_venues::VenueMarginMode::Isolated => {
-                                                    MarginMode::Isolated
-                                                }
-                                            }),
-                                        })
-                                        .collect(),
-                                ));
-                                return Ok(result);
-                            }
-                        }
-                        let positions =
-                            self.query_positions_from_cache(inst.as_ref().map(Instrument::id));
-                        result.exchange = Some(ExchangeResult::Positions(positions));
+                        } else {
+                            ExchangeResult::Positions(
+                                self.query_positions_from_cache(inst.as_ref().map(Instrument::id)),
+                            )
+                        });
                     }
                     "orders" => {
                         let inst = effective_inst
@@ -551,13 +520,10 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Action::CloseAll => {
-                let instrument_id = instrument_query
-                    .map(|symbol| {
-                        self.resolve_instrument(symbol)
-                            .map(|instrument| instrument.id())
-                    })
+                let inst = instrument_query
+                    .map(|q| self.resolve_instrument(q))
                     .transpose()?;
-                let batch = self.close_all_positions(instrument_id).await?;
+                let batch = self.close_all_positions(inst.as_ref()).await?;
                 result.exchange = Some(ExchangeResult::CloseBatch(batch));
                 return Ok(result);
             }
@@ -581,13 +547,23 @@ impl LiveNodeContext {
             None => self.query_quote(&inst).await.ok(),
         };
 
-        let (avail_balance, open_pos) = {
-            let cache = self.cache.borrow();
-            let balance = cache
-                .account(&self.account_id)
-                .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = cache
+        let avail_balance = self
+            .cache
+            .borrow()
+            .account(&self.account_id)
+            .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
+            .map(|m| m.as_decimal());
+        let live_close =
+            self.live_execution_enabled && matches!(command.action, Action::Close { .. });
+        let open_pos = if live_close {
+            self.close_targets(Some(&inst))
+                .await?
+                .into_iter()
+                .next()
+                .map(|(_, side, qty)| (side, qty))
+        } else {
+            self.cache
+                .borrow()
                 .positions_open(None, Some(&inst.id()), None, None, None)
                 .into_iter()
                 .find(|p| !p.quantity.is_zero())
@@ -597,8 +573,7 @@ impl LiveNodeContext {
                         _ => OrderSide::Buy,
                     };
                     (side, p.quantity.as_decimal().abs())
-                });
-            (balance, pos)
+                })
         };
 
         let plan_ctx = PlanContext {
@@ -619,6 +594,14 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
+                if live_close
+                    && open_pos.is_some_and(|(_, qty)| order.quantity().as_decimal() > qty)
+                {
+                    return Err(CommandError::new(
+                        "invalid_input",
+                        "Close quantity exceeds the current venue position",
+                    ));
+                }
                 self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
                 let rx = self.submit_via_manual_desk(order, params)?;
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
@@ -635,7 +618,11 @@ impl LiveNodeContext {
                             "Order acknowledgment channel closed",
                         )
                     })?;
-                result.exchange = Some(ack_to_exchange_result(ack)?);
+                result.exchange = Some(if live_close {
+                    ExchangeResult::Order(self.close_receipt(ack).await?)
+                } else {
+                    ack_to_exchange_result(ack)?
+                });
             }
             PlannedSubmission::List {
                 orders,
@@ -880,7 +867,7 @@ impl LiveNodeContext {
             }
         });
         msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
-        let _subscription = CancelBatchSubscription(handler);
+        let _subscription = OrderEventSubscription(handler);
         let deadline = tokio::time::Instant::now() + CANCEL_BATCH_CONFIRM_TIMEOUT;
         for (inst_id, cancels) in cancels_by_instrument {
             for chunk in cancels.chunks(MAX_NATIVE_CANCEL_ORDERS) {
@@ -1011,28 +998,116 @@ impl LiveNodeContext {
         }
     }
 
+    async fn close_targets(
+        &self,
+        instrument: Option<&InstrumentAny>,
+    ) -> Result<Vec<(InstrumentAny, OrderSide, Decimal)>, CommandError> {
+        let positions = if self.live_execution_enabled {
+            self.query_venue_positions(instrument)
+                .await?
+                .into_iter()
+                .map(|d| d.position)
+                .collect()
+        } else {
+            self.query_positions_from_cache(instrument.map(Instrument::id))
+        };
+        let cache = self.cache.borrow();
+        positions
+            .into_iter()
+            .filter(|p| !p.quantity.is_zero())
+            .map(|p| {
+                let inst = cache.instrument(&p.instrument_id).ok_or_else(|| {
+                    CommandError::new(
+                        "unknown_instrument",
+                        format!("No instrument for position {}", p.instrument_id),
+                    )
+                })?;
+                let side = match p.position_side {
+                    PositionSide::Short => OrderSide::Sell,
+                    PositionSide::Long => OrderSide::Buy,
+                    _ => {
+                        return Err(CommandError::new(
+                            "invalid_snapshot",
+                            format!("Invalid position side for {}", p.instrument_id),
+                        ));
+                    }
+                };
+                Ok((inst.clone(), side, p.quantity.as_decimal().abs()))
+            })
+            .collect()
+    }
+
+    // The manual desk acknowledges an order once, often at Accepted. An IOC may already
+    // have filled by the time this task resumes, or the fills may follow in another frame.
+    async fn close_receipt(&self, ack: ManualOrderAck) -> Result<OrderStatusReport, CommandError> {
+        let (cid, report) = match ack {
+            ManualOrderAck::Accepted {
+                client_order_id,
+                report,
+                ..
+            }
+            | ManualOrderAck::Filled {
+                client_order_id,
+                report,
+                ..
+            }
+            | ManualOrderAck::Canceled {
+                client_order_id,
+                report,
+                ..
+            } => (client_order_id, report),
+            ManualOrderAck::Denied { reason, .. } => return Err(denial_reason_to_cmd(&reason)),
+            ManualOrderAck::Rejected { reason, .. } => {
+                return Err(CommandError::new("order_rejected", reason));
+            }
+        };
+        let current = || {
+            self.cache
+                .borrow()
+                .order(&cid)
+                .and_then(|order| super::order_to_status_report(&order, self.account_id))
+        };
+        if let Some(done) = &report
+            && (done.order_status.is_closed() || !self.live_execution_enabled)
+        {
+            return Ok(done.clone());
+        }
+        if self.live_execution_enabled {
+            if let Some(done) = current().filter(|r| r.order_status.is_closed()) {
+                return Ok(done);
+            }
+            let (tx, rx) = oneshot::channel();
+            let tx = RefCell::new(Some(tx));
+            let cache = Rc::clone(&self.cache);
+            let handler = TypedHandler::from(move |event: &OrderEventAny| {
+                if event.client_order_id() == cid
+                    && cache
+                        .borrow()
+                        .order(&cid)
+                        .is_some_and(|order| order.is_closed())
+                    && let Some(tx) = tx.borrow_mut().take()
+                {
+                    let _ = tx.send(());
+                }
+            });
+            msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+            let _subscription = OrderEventSubscription(handler);
+            // Bounded wait only. A missing terminal event must never imply a fill or trigger a retry.
+            let _ = timeout(Duration::from_secs(1), rx).await;
+        }
+        current().or(report).ok_or_else(|| {
+            CommandError::new(
+                "order_outcome_unknown",
+                format!("Missing close order report for {cid}"),
+            )
+        })
+    }
+
     async fn close_all_positions(
         &self,
-        instrument_id: Option<InstrumentId>,
+        instrument: Option<&InstrumentAny>,
     ) -> Result<CloseBatchResult, CommandError> {
-        let open_positions: Vec<(InstrumentAny, OrderSide, Decimal)> = {
-            let cache = self.cache.borrow();
-            cache
-                .positions_open(None, instrument_id.as_ref(), None, None, None)
-                .into_iter()
-                .filter_map(|p| {
-                    if p.quantity.is_zero() {
-                        return None;
-                    }
-                    let inst = cache.instrument(&p.instrument_id)?.clone();
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    Some((inst, side, p.quantity.as_decimal().abs()))
-                })
-                .collect()
-        };
+        let open_positions = self.close_targets(instrument).await?;
 
         let mut items = Vec::new();
         for (inst, pos_side, size) in open_positions {
@@ -1069,89 +1144,46 @@ impl LiveNodeContext {
                         self.risk_gate.admit_with_leg_count(&cache, &risk, 1)
                     };
                     if let Err(err) = gate_result {
-                        items.push(velo_command::protocol::CloseBatchItem {
+                        items.push(CloseBatchItem {
                             instrument: inst.id(),
-                            outcome: velo_command::protocol::CloseBatchOutcome::Failed(err),
+                            outcome: CloseBatchOutcome::Failed(err),
                         });
                         continue;
                     }
-                    match self.submit_via_manual_desk(order, params) {
+                    let outcome = match self.submit_via_manual_desk(order, params) {
                         Ok(rx) => match timeout(ORDER_ACK_TIMEOUT, rx).await {
-                            Ok(Ok(
-                                ManualOrderAck::Accepted {
-                                    report: Some(r), ..
+                            Ok(Ok(ack)) => match self.close_receipt(ack).await {
+                                Ok(report) => CloseBatchOutcome::Submitted(report),
+                                Err(e) if e.code == "order_outcome_unknown" => {
+                                    CloseBatchOutcome::Unknown(e)
                                 }
-                                | ManualOrderAck::Filled {
-                                    report: Some(r), ..
-                                }
-                                | ManualOrderAck::Canceled {
-                                    report: Some(r), ..
-                                },
-                            )) => {
-                                items.push(velo_command::protocol::CloseBatchItem {
-                                    instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Submitted(
-                                        r,
-                                    ),
-                                });
-                            }
-                            Ok(Ok(
-                                ManualOrderAck::Accepted { report: None, .. }
-                                | ManualOrderAck::Filled { report: None, .. },
-                            )) => {
-                                items.push(velo_command::protocol::CloseBatchItem {
-                                    instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Flat,
-                                });
-                            }
-                            Ok(Ok(ManualOrderAck::Denied { reason, .. })) => {
-                                items.push(velo_command::protocol::CloseBatchItem {
-                                    instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Failed(
-                                        denial_reason_to_cmd(&reason),
-                                    ),
-                                });
-                            }
-                            Ok(Ok(ManualOrderAck::Rejected { reason, .. })) => {
-                                items.push(velo_command::protocol::CloseBatchItem {
-                                    instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Failed(
-                                        CommandError::new("order_rejected", reason),
-                                    ),
-                                });
-                            }
-                            _ => {
-                                items.push(velo_command::protocol::CloseBatchItem {
-                                    instrument: inst.id(),
-                                    outcome: velo_command::protocol::CloseBatchOutcome::Unknown(
-                                        CommandError::new(
-                                            "order_outcome_unknown",
-                                            "Close order timed out awaiting confirmation",
-                                        ),
-                                    ),
-                                });
-                            }
+                                Err(e) => CloseBatchOutcome::Failed(e),
+                            },
+                            _ => CloseBatchOutcome::Unknown(CommandError::new(
+                                "order_outcome_unknown",
+                                "Close order timed out awaiting confirmation",
+                            )),
                         },
-                        Err(e) => {
-                            items.push(velo_command::protocol::CloseBatchItem {
-                                instrument: inst.id(),
-                                outcome: velo_command::protocol::CloseBatchOutcome::Failed(e),
-                            });
-                        }
-                    }
+                        Err(e) => CloseBatchOutcome::Failed(e),
+                    };
+                    items.push(CloseBatchItem {
+                        instrument: inst.id(),
+                        outcome,
+                    });
                 }
                 Ok(_) => {
-                    items.push(velo_command::protocol::CloseBatchItem {
+                    items.push(CloseBatchItem {
                         instrument: inst.id(),
-                        outcome: velo_command::protocol::CloseBatchOutcome::Failed(
-                            CommandError::new("internal", "Unexpected close plan shape"),
-                        ),
+                        outcome: CloseBatchOutcome::Failed(CommandError::new(
+                            "internal",
+                            "Unexpected close plan shape",
+                        )),
                     });
                 }
                 Err(e) => {
-                    items.push(velo_command::protocol::CloseBatchItem {
+                    items.push(CloseBatchItem {
                         instrument: inst.id(),
-                        outcome: velo_command::protocol::CloseBatchOutcome::Failed(e),
+                        outcome: CloseBatchOutcome::Failed(e),
                     });
                 }
             }

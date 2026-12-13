@@ -83,9 +83,9 @@ const ORDER_EVENT_PATTERN: &str = "events.order.*";
 
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
-struct CancelBatchSubscription(TypedHandler<OrderEventAny>);
+struct OrderEventSubscription(TypedHandler<OrderEventAny>);
 
-impl Drop for CancelBatchSubscription {
+impl Drop for OrderEventSubscription {
     fn drop(&mut self) {
         msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0);
     }

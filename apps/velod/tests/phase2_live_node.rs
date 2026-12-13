@@ -1124,9 +1124,13 @@ async fn spawn_mock_ws_server(
                                             if let Some(ref c) = cloid {
                                                 cancel_order_obj["cloid"] = json!(c);
                                             }
+                                            // Hyperliquid can mark a partially executed
+                                            // reduce-only IOC as filled with a nonzero sz.
+                                            let status =
+                                                if o["r"] == true { "filled" } else { "canceled" };
                                             updates.push(json!({
                                                 "order": cancel_order_obj,
-                                                "status": "canceled",
+                                                "status": status,
                                                 "statusTimestamp": 1_700_000_000_001u64
                                             }));
                                             continue;
@@ -3379,6 +3383,213 @@ fn normal_tpsl_waits_for_all_children_persisted_and_fences_child_dispatch_on_par
                 "ALL 3 bracket intents (parent + SL + TP) must be committed in SQLite BEFORE mock venue receives parent or children"
             );
 
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn live_manual_closes_use_fresh_venue_positions_and_never_fall_back_to_stale_cache() {
+    use velo_command::protocol::CloseBatchOutcome;
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        state.btc_sz_decimals.store(5, Ordering::SeqCst);
+        state.enable_hip3_dex.store(true, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.01330".to_owned();
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let db_path = dir.path().join("manual_close.sqlite3");
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let cached_qty: Decimal = ctx
+                .cache
+                .borrow()
+                .positions_open(None, Some(&btc.id()), None, None, None)
+                .into_iter()
+                .map(|p| p.quantity.as_decimal())
+                .sum();
+            assert_eq!(cached_qty, Decimal::new(1330, 5));
+
+            // Only the venue knows that 0.01282 BTC was already closed.
+            let close_all = parse_command("close all").unwrap();
+            let close = parse_command("close").unwrap();
+            ctx.resolve_instrument("xyz:TSLA").unwrap();
+            for scope in [Some("BTC"), None] {
+                // A scoped BTC close must ignore an open position on another DEX.
+                *state.hip3_position_szi.lock().unwrap() =
+                    if scope.is_some() { "2" } else { "0" }.to_owned();
+                *state.position_szi.lock().unwrap() = "0.00048".to_owned();
+                let result = ctx.execute_manual_command(&close_all, scope).await.unwrap();
+                let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                    panic!("expected close batch, got: {result:?}");
+                };
+                assert_eq!(batch.items.len(), 1);
+                let CloseBatchOutcome::Submitted(report) = &batch.items[0].outcome else {
+                    panic!("expected a submitted close, got: {batch:?}");
+                };
+                assert_eq!(report.instrument_id, btc.id());
+                assert_eq!(report.quantity, Quantity::from("0.00048"));
+                assert_eq!(report.order_status, OrderStatus::Filled);
+                assert_eq!(report.filled_qty, report.quantity);
+                assert!(!batch.items[0].outcome.is_incomplete());
+
+                // A second close must not sell the remaining *cached* quantity.
+                *state.position_szi.lock().unwrap() = "0".to_owned();
+                let retry = ctx.execute_manual_command(&close_all, scope).await.unwrap();
+                let Some(ExchangeResult::CloseBatch(empty)) = retry.exchange else {
+                    panic!("expected flat close batch, got: {retry:?}");
+                };
+                assert!(empty.items.is_empty());
+            }
+            let flat = ctx
+                .execute_manual_command(&close, Some("BTC"))
+                .await
+                .unwrap_err();
+            assert_eq!(flat.code, "no_open_position");
+
+            // Both direct and percentage closes must size off a new snapshot.
+            *state.position_szi.lock().unwrap() = "0.00096".to_owned();
+            let half = parse_command("close 50%").unwrap();
+            ctx.execute_manual_command(&half, Some("BTC"))
+                .await
+                .unwrap();
+            *state.position_szi.lock().unwrap() = "0.00048".to_owned();
+            let oversized = parse_command("close 0.01330").unwrap();
+            let err = ctx
+                .execute_manual_command(&oversized, Some("BTC"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+            ctx.execute_manual_command(&close, Some("BTC"))
+                .await
+                .unwrap();
+
+            // A venue short overrides the stale long in the local ledger.
+            *state.position_szi.lock().unwrap() = "-0.00048".to_owned();
+            ctx.execute_manual_command(&close, Some("BTC"))
+                .await
+                .unwrap();
+
+            // A malformed clearinghouse snapshot must not be treated as flat or replaced
+            // with local positions, even for a read-only query.
+            *state.position_szi.lock().unwrap() = "invalid".to_owned();
+            let query = parse_command("query positions").unwrap();
+            for (command, scope) in [
+                (&query, Some("BTC")),
+                (&query, None),
+                (&close, Some("BTC")),
+                (&close_all, Some("BTC")),
+                (&close_all, None),
+            ] {
+                ctx.execute_manual_command(command, scope)
+                    .await
+                    .expect_err("invalid live snapshot must fail closed");
+            }
+
+            let orders: Vec<_> = state
+                .actions()
+                .into_iter()
+                .filter(|action| action["type"] == "order")
+                .collect();
+            assert_eq!(
+                orders.len(),
+                5,
+                "unexpected retry or missing close: {orders:?}"
+            );
+            for (index, action) in orders.into_iter().enumerate() {
+                let wire_orders = action["orders"].as_array().unwrap();
+                assert_eq!(wire_orders.len(), 1);
+                let order = &wire_orders[0];
+                assert_eq!(order["a"], 0, "only BTC should be closed");
+                assert_eq!(order["s"], "0.00048");
+                assert_eq!(order["b"], index == 4, "sell longs and buy back shorts");
+                assert_eq!(order["r"], true, "must be reduce-only");
+                assert_eq!(order["t"]["limit"]["tif"], "Ioc");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_task.abort();
+        ws_task.abort();
+    });
+}
+
+#[test]
+fn live_manual_close_all_reconciles_a_filled_ioc_marker_with_a_canceled_remainder() {
+    use velo_command::protocol::CloseBatchOutcome;
+
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        state.btc_sz_decimals.store(5, Ordering::SeqCst);
+        *state.position_szi.lock().unwrap() = "0.01330".to_owned();
+        // The position can shrink between the authoritative snapshot and execution.
+        *state.partial_fill_ioc_qty.lock().unwrap() = Some("0.00048".to_owned());
+        let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+        let db_path = dir.path().join("manual_partial_ioc.sqlite3");
+        let cfg = make_live_config(http_addr, ws_addr, db_path, None, None);
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let close_all = parse_command("close all").unwrap();
+            let result = ctx
+                .execute_manual_command(&close_all, Some("BTC"))
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CloseBatch(batch)) = result.exchange else {
+                panic!("expected close batch, got: {result:?}");
+            };
+            assert_eq!(batch.items.len(), 1);
+            let CloseBatchOutcome::Submitted(report) = &batch.items[0].outcome else {
+                panic!("expected close receipt, got: {batch:?}");
+            };
+            assert!(batch.items[0].outcome.is_incomplete());
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.quantity, Quantity::from("0.01330"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00048"));
+
+            let orders = parse_command("query orders for BTC").unwrap();
+            let result = ctx.execute_manual_command(&orders, None).await.unwrap();
+            let Some(ExchangeResult::Orders(open)) = result.exchange else {
+                panic!("expected open orders, got: {result:?}");
+            };
+            assert!(open.is_empty(), "terminal IOC still open: {open:?}");
+
+            let fills = parse_command("query fills for BTC").unwrap();
+            let result = ctx.execute_manual_command(&fills, None).await.unwrap();
+            let Some(ExchangeResult::Fills(fills)) = result.exchange else {
+                panic!("expected fills, got: {result:?}");
+            };
+            let mut matching = fills
+                .iter()
+                .filter(|fill| fill.venue_order_id == report.venue_order_id);
+            assert_eq!(matching.next().unwrap().last_qty, Quantity::from("0.00048"));
+            assert!(
+                matching.next().is_none(),
+                "must not infer a fill for the remainder"
+            );
+            assert_eq!(
+                state.next_oid.load(Ordering::SeqCst),
+                90_001,
+                "must not automatically retry"
+            );
             Ok(())
         })
         .await

@@ -27,7 +27,6 @@ use ahash::AHashMap;
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::fifo::FifoCache,
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::get_exec_event_sender,
     messages::execution::{
@@ -90,8 +89,9 @@ use crate::{
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
             HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
-            HyperliquidOrderStatusEntry, SpotClearinghouseState,
+            HyperliquidExchangeOrderStatus, HyperliquidExchangePlaceOrderRequest,
+            HyperliquidExchangeResponse, HyperliquidExchangeResponseData, HyperliquidExchangeTpSl,
+            HyperliquidFills, HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
         parse::{UNFILLED_REMAINDER_CANCELED_REASON, derive_outcome_settlements},
     },
@@ -106,8 +106,8 @@ use crate::{
         ExecutionReport, NautilusWsMessage, OrderGuard, SocketState, USER_STREAMS_ENDPOINT,
         client::{HyperliquidWebSocketClient, PostRequestError},
         dispatch::{
-            CorrectiveReduce, DispatchOutcome, WsDispatchState, dispatch_order_event,
-            dispatch_order_fill, promote_replacement_from_query, venue_oid,
+            CorrectiveReduce, DispatchOutcome, IOC_POST_REMAINDER, WsDispatchState,
+            dispatch_order_event, dispatch_order_fill, promote_replacement_from_query, venue_oid,
         },
     },
 };
@@ -1469,6 +1469,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 Ok(response) => {
                     if let Some(reason) = extract_inner_error(&response) {
                         rejection_route.emit_once(&order, &reason, clock.get_time_ns(), &cloid_hex);
+                    } else {
+                        rejection_route.queue_ioc_remainders(
+                            std::slice::from_ref(&order),
+                            std::slice::from_ref(&cloid_hex),
+                            &response,
+                            clock.get_time_ns(),
+                        );
                     }
                 }
                 Err(CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) => {
@@ -3371,18 +3378,6 @@ impl HyperliquidExecutionClient {
             .map_err(|e| anyhow::anyhow!("Hyperliquid session task admission is closed: {e}"))?;
 
         self.session_tasks.spawn(async move {
-            // Cloids for external / untracked orders that reach a terminal
-            // state: we evict their mapping immediately so long-running
-            // sessions do not leak. Tracked orders clear their own cloid
-            // mapping from the dispatch `cleanup_terminal` path below.
-            //
-            // For a tracked order that hits a status-only `FILLED` marker
-            // without an accompanying fill, we defer the cloid cleanup until
-            // the matching `FillReport` arrives so partial fills do not lose
-            // their `client_order_id` link. The bounded FIFO cache keeps
-            // orphaned entries from growing unbounded.
-            let mut pending_filled_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
-
             // Venue time of the latest delivered report (the stream start before any), so a
             // stalled stream cannot push the recovery window past events lost after it.
             let mut ts_last_report = ts_start;
@@ -3406,7 +3401,7 @@ impl HyperliquidExecutionClient {
                 match event {
                     Some(msg) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
-                            for report in reports {
+                            for mut report in reports {
                                 let instrument_id = match &report {
                                     ExecutionReport::Fill(report) => report.instrument_id,
                                     ExecutionReport::Order(report) => report.instrument_id,
@@ -3416,7 +3411,26 @@ impl HyperliquidExecutionClient {
                                     continue;
                                 }
 
-                                ts_last_report = ts_last_report.max(ts_venue(&report));
+                                // orderUpdates can omit TIF and reduceOnly, or
+                                // carry a clipped origSz. Recover the submitted
+                                // IOC terms before evaluating bracket terminals.
+                                if let ExecutionReport::Order(update) = &mut report
+                                    && update.order_status == OrderStatus::Filled
+                                    && !update.filled_qty.is_zero()
+                                    && let Some(cid) = update.client_order_id
+                                    && let Some(ctx) = dispatch_state.lookup_context(&cid)
+                                    && ctx.time_in_force == TimeInForce::Ioc
+                                    && ctx.is_reduce_only
+                                    && update.filled_qty < ctx.quantity
+                                {
+                                    update.order_status = OrderStatus::Canceled;
+                                    update.cancel_reason = Some(UNFILLED_REMAINDER_CANCELED_REASON.to_string());
+                                    update.price = None;
+                                }
+
+                                if let Some(ts) = ts_venue(&report) {
+                                    ts_last_report = ts_last_report.max(ts);
+                                }
 
                                 let staged_parent_fill = match &report {
                                     ExecutionReport::Fill(report) => report.client_order_id,
@@ -3498,7 +3512,6 @@ impl HyperliquidExecutionClient {
                                     &emitter,
                                     &ws_client,
                                     &http_client,
-                                    &mut pending_filled_cloids,
                                     clock.get_time_ns(),
                                 );
 
@@ -3813,10 +3826,17 @@ async fn next_execution_event(
     event
 }
 
-fn ts_venue(report: &ExecutionReport) -> UnixNanos {
+fn ts_venue(report: &ExecutionReport) -> Option<UnixNanos> {
     match report {
-        ExecutionReport::Order(report) => report.ts_last,
-        ExecutionReport::Fill(report) => report.ts_event,
+        // A post acknowledgment has only a local receipt time. Advancing
+        // the recovery cursor here could skip fills on a stalled private stream.
+        ExecutionReport::Order(report)
+            if report.cancel_reason.as_deref() == Some(IOC_POST_REMAINDER) =>
+        {
+            None
+        }
+        ExecutionReport::Order(report) => Some(report.ts_last),
+        ExecutionReport::Fill(report) => Some(report.ts_event),
     }
 }
 
@@ -4958,6 +4978,7 @@ async fn post_order_batch(
             let ts = clock.get_time_ns();
 
             if inner_errors.len() == orders.len() {
+                rejection_route.queue_ioc_remainders(&orders, &cloid_hexes, &response, ts);
                 for ((order, cloid_hex), error) in orders
                     .iter()
                     .zip(cloid_hexes.iter())
@@ -5243,6 +5264,111 @@ struct PostRejectionRoute {
 }
 
 impl PostRejectionRoute {
+    // A reduce-only IOC may be clipped to the live position. The order stream
+    // can still report the entire requested size as filled. Only the atomic
+    // response's totalSz tells us how much the separate trade stream owes us.
+    // Queue a cancel for the remainder on the normal dispatch loop, which
+    // waits for that exact quantity of real trades and deduplicates replays.
+    fn queue_ioc_remainders(
+        &self,
+        orders: &[OrderAny],
+        cloids: &[Ustr],
+        response: &HyperliquidExchangeResponse,
+        ts: UnixNanos,
+    ) {
+        let reduce_ioc =
+            |order: &OrderAny| order.is_reduce_only() && order.time_in_force() == TimeInForce::Ioc;
+        if !orders.iter().any(reduce_ioc) || !response.is_ok() {
+            return;
+        }
+        let HyperliquidExchangeResponse::Status { response, .. } = response else {
+            return;
+        };
+        let Ok(HyperliquidExchangeResponseData::Order { data }) =
+            serde_json::from_value(response.clone())
+        else {
+            return;
+        };
+        if data.statuses.len() != orders.len() || cloids.len() != orders.len() {
+            return;
+        }
+        let mut oids = ahash::AHashSet::new();
+        for status in &data.statuses {
+            let oid = match status {
+                HyperliquidExchangeOrderStatus::Filled { filled } => filled.oid,
+                HyperliquidExchangeOrderStatus::Resting { resting } => resting.oid,
+                _ => continue,
+            };
+            if oid == 0 || !oids.insert(oid) {
+                return;
+            }
+        }
+        for (idx, (order, status)) in orders.iter().zip(data.statuses).enumerate() {
+            let HyperliquidExchangeOrderStatus::Filled { filled } = status else {
+                continue;
+            };
+            let quantity = order.quantity();
+            if !reduce_ioc(order)
+                || filled.total_sz <= Decimal::ZERO
+                || filled.total_sz >= quantity.as_decimal()
+            {
+                continue;
+            }
+            let Ok(total) = Quantity::from_decimal_dp(filled.total_sz, quantity.precision) else {
+                continue;
+            };
+            let cid = order.client_order_id();
+            let oid = VenueOrderId::from(filled.oid.to_string());
+            // The venue may omit CLOID. Check it when present, and always
+            // require the request's original binding to still be active.
+            let cloid = &cloids[idx];
+            let echoed = &response["data"]["statuses"][idx]["filled"]["cloid"];
+            if total.as_decimal() != filled.total_sz
+                || (!echoed.is_null()
+                    && !echoed
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(cloid.as_str())))
+                || self.ws_client.get_cloid_mapping(cloid) != Some(cid)
+                || self.dispatch_state.lookup_context(&cid).is_none_or(|ctx| {
+                    ctx.identity != OrderContext::from(order).identity
+                        || ctx.quantity != quantity
+                        || !ctx.is_reduce_only
+                        || ctx.time_in_force != TimeInForce::Ioc
+                })
+                || self
+                    .dispatch_state
+                    .cached_venue_order_id(&cid)
+                    .is_some_and(|id| id != oid)
+            {
+                continue;
+            }
+            let cancel = OrderStatusReport::new(
+                self.emitter.account_id(),
+                order.instrument_id(),
+                Some(cid),
+                oid,
+                order.order_side().into(),
+                order.order_type(),
+                order.time_in_force(),
+                OrderStatus::Canceled,
+                quantity,
+                total,
+                ts,
+                ts,
+                ts,
+                None,
+            )
+            .with_reduce_only(true)
+            .with_cancel_reason(IOC_POST_REMAINDER.to_string());
+            // A confirmed execution supersedes any rejection buffered while
+            // awaiting this POST. Do not let it evict the mapping before fills.
+            if self.dispatch_state.resolve_submission(&cid).is_some() {
+                log::warn!("Ignoring conflicting early rejection for confirmed IOC {cid} ({oid})");
+            }
+            self.dispatch_state.release_cancel(&cid, cancel);
+        }
+    }
+
     fn new(
         emitter: &ExecutionEventEmitter,
         ws_client: &HyperliquidWebSocketClient,
@@ -5410,7 +5536,6 @@ fn handle_execution_report(
     emitter: &ExecutionEventEmitter,
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
-    pending_filled_cloids: &mut FifoCache<ClientOrderId, 10_000>,
     ts_init: UnixNanos,
 ) -> (bool, Option<(ClientOrderId, CorrectiveReduce)>) {
     match report {
@@ -5450,9 +5575,7 @@ fn handle_execution_report(
             {
                 match outcome {
                     DispatchOutcome::Skip => {}
-                    DispatchOutcome::Tracked if is_filled_marker => {
-                        pending_filled_cloids.add(id);
-                    }
+                    DispatchOutcome::Tracked if is_filled_marker => {}
                     DispatchOutcome::Tracked | DispatchOutcome::External => {
                         remove_cloid_mapping_for_client_order_id(
                             ws_client,
@@ -5486,18 +5609,12 @@ fn handle_execution_report(
                 emitter.send_fill_report(fill_report);
             }
 
-            // An ordinary fill completes the order when dispatch reaches the submitted size.
-            // A reduce-only fill can complete at a smaller size after a venue FILLED marker.
+            // A status marker can precede any number of fills. Keep the CLOID
+            // until the original size fills or a confirmed remainder is canceled.
             if let Some(id) = client_order_id
-                && (outcome == DispatchOutcome::Tracked
-                    && dispatch_state.filled_orders.contains(&id)
-                    || pending_filled_cloids.contains(&id)
-                        && dispatch_state.buffered_fill_count(&id) == 0
-                        && dispatch_state
-                            .lookup_context(&id)
-                            .is_some_and(|ctx| ctx.is_reduce_only))
+                && outcome == DispatchOutcome::Tracked
+                && dispatch_state.filled_orders.contains(&id)
             {
-                pending_filled_cloids.remove(&id);
                 remove_cloid_mapping_for_client_order_id(
                     ws_client,
                     http_client,
@@ -5678,7 +5795,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        CancelEntry, ExecutionClient, ExecutionClientCore, ExecutionReport, FifoCache,
+        CancelEntry, ExecutionClient, ExecutionClientCore, ExecutionReport,
         HyperliquidExecutionClient, HyperliquidExecutionClientConfig, HyperliquidHttpClient,
         HyperliquidWebSocketClient, PostRejectionRoute, StagedBracketChild, StagedBracketState,
         WsDispatchState, attach_known_client_order_id, build_ouo_resize_request,
@@ -6789,7 +6906,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-SKIP");
         state.register_context(test_context(cid));
@@ -6805,7 +6921,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -6828,7 +6943,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
         let cid = ClientOrderId::from("O-HER-BRACKET");
         state.register_context(test_context(cid));
         match status {
@@ -6848,7 +6962,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -6882,7 +6995,6 @@ mod tests {
             .cache_instrument(&create_instrument_from_def(&defs[0], UnixNanos::default()).unwrap());
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::new("O-CLOSED-REPLACEMENT");
         let original = VenueOrderId::new("100");
         let replacement = VenueOrderId::new((100 + modifies).to_string());
@@ -7021,7 +7133,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
             terminal_skipped.push(skipped);
@@ -7077,7 +7188,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
             assert!(skipped);
@@ -7093,7 +7203,6 @@ mod tests {
         let http_client = make_http_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::new("O-CLOSED-FILL");
         let mut order = limit_order_with_flags(cid.as_str(), false, false);
         state.register_context(OrderContext::from(&order));
@@ -7146,7 +7255,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
             assert!(!skipped);
@@ -7187,7 +7295,6 @@ mod tests {
         let http_client = make_http_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::new("O-CLOSED-LATE-FILL");
         let mut order = limit_order_with_flags(cid.as_str(), false, false);
         state.register_context(OrderContext::from(&order));
@@ -7218,7 +7325,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
             assert!(corrective.is_none());
@@ -7246,7 +7352,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
         }
@@ -7274,7 +7379,6 @@ mod tests {
         let http_client = make_http_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::new("O-CLOSED-STOP");
         let mut order = stop_order(
             cid.as_str(),
@@ -7340,7 +7444,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
             assert!(corrective.is_none());
@@ -7391,7 +7494,6 @@ mod tests {
         let http_client = make_http_client();
         let (emitter, mut rx) = test_emitter();
         let state = Arc::new(WsDispatchState::new());
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::new("O-PARTIAL-REJECTION");
         let order = limit_order_with_flags(cid.as_str(), false, false);
         let context = OrderContext::from(&order);
@@ -7480,7 +7582,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
         }
@@ -7523,7 +7624,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
         }
@@ -7546,7 +7646,6 @@ mod tests {
                     &emitter,
                     &ws_client,
                     &http_client,
-                    &mut pending_cloids,
                     UnixNanos::default(),
                 );
             }
@@ -7560,7 +7659,6 @@ mod tests {
             &emitter,
             &ws_client,
             &http_client,
-            &mut pending_cloids,
             UnixNanos::default(),
         );
         assert!(skipped);
@@ -7574,7 +7672,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
         }
@@ -7830,8 +7927,6 @@ mod tests {
             rejection.filled_qty = Quantity::from("0.00002");
         }
 
-        let mut pending_cloids = FifoCache::new();
-
         let (skipped, _) = if report_has_fills {
             handle_execution_report(
                 ExecutionReport::Order(rejection),
@@ -7839,7 +7934,6 @@ mod tests {
                 &emitter,
                 &ws_client,
                 &http_client,
-                &mut pending_cloids,
                 UnixNanos::default(),
             )
         } else {
@@ -7926,7 +8020,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-CANCEL");
         state.register_context(test_context(cid));
@@ -7942,7 +8035,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -7976,7 +8068,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = Arc::new(WsDispatchState::new());
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-WS-REJ");
         state.register_context(test_context(cid));
@@ -7990,7 +8081,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8035,7 +8125,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = Arc::new(WsDispatchState::new());
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-POST-REJ");
         let cloid = cloid_for("O-HER-POST-REJ");
@@ -8081,7 +8170,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8091,12 +8179,11 @@ mod tests {
     #[rstest]
     fn test_handle_execution_report_filled_marker_then_fill_evicts_on_fill() {
         // The status-only FILLED marker defers the cloid eviction to the
-        // pending cache; the matching FillReport emits OrderFilled and then
+        // fill path. The matching FillReport emits OrderFilled and then
         // evicts the cloid mapping as part of the deferred-cleanup path.
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-FILL");
         state.register_context(test_context(cid));
@@ -8112,7 +8199,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8129,7 +8215,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8145,15 +8230,22 @@ mod tests {
     #[rstest]
     #[case::marker_before_split_fills(true)]
     #[case::marker_after_split_fills(false)]
-    fn test_handle_execution_report_split_fill_identity(#[case] marker_first: bool) {
+    fn test_handle_execution_report_split_fill_identity(
+        #[case] marker_first: bool,
+        #[values(false, true)] reduce_only: bool,
+    ) {
         let ws_client = make_ws_client();
         let http = make_http_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids = FifoCache::new();
         let cid = ClientOrderId::from("O-PROBE-1");
         let cloid = cloid_for(cid.as_str());
-        state.register_context(test_context(cid));
+        let mut context = test_context(cid);
+        if reduce_only {
+            context.is_reduce_only = true;
+            context.time_in_force = TimeInForce::Ioc;
+        }
+        state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::from("111"));
         ws_client.cache_cloid_mapping(cloid, cid);
@@ -8163,14 +8255,13 @@ mod tests {
         );
         let marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
 
-        let mut deliver = |report| {
+        let deliver = |report| {
             handle_execution_report(
                 report,
                 &state,
                 &emitter,
                 &ws_client,
                 &http,
-                &mut pending_cloids,
                 UnixNanos::default(),
             );
         };
@@ -8227,7 +8318,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-BUF");
         state.register_context(test_context(cid));
@@ -8248,10 +8338,8 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
-        assert!(pending_cloids.contains(&cid));
         assert_eq!(
             ws_client.get_cloid_mapping(&cloid_for("O-HER-BUF")),
             Some(cid)
@@ -8264,7 +8352,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8279,10 +8366,6 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Filled(_))
         ));
         assert_eq!(state.buffered_fill_count(&cid), 0);
-        assert!(
-            !pending_cloids.contains(&cid),
-            "deferred cleanup must complete once the promoting fill lands",
-        );
         assert_eq!(
             ws_client.get_cloid_mapping(&cloid_for("O-HER-BUF")),
             None,
@@ -8297,7 +8380,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-CR-QTY");
         let target_total = Quantity::from("0.00020");
@@ -8324,7 +8406,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8362,7 +8443,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-CR-EXT");
         state.register_context(test_context(cid));
@@ -8384,7 +8464,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8422,7 +8501,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-4154");
         let target_total = Quantity::from("1.000");
@@ -8452,7 +8530,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8489,7 +8566,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-FILL-CORR");
         let target_total = Quantity::from("1.000");
@@ -8517,7 +8593,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8547,7 +8622,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-4154-NOFILL");
         let target_total = Quantity::from("1.000");
@@ -8572,7 +8646,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8591,7 +8664,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-4154-BUF");
         let target_total = Quantity::from("1.000");
@@ -8625,7 +8697,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8643,7 +8714,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-4154-EXACT");
         let target_total = Quantity::from("1.000");
@@ -8669,7 +8739,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8685,7 +8754,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-4154-CHAIN");
         let target_total = Quantity::from("1.000");
@@ -8714,7 +8782,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8734,7 +8801,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-EXT");
         ws_client.cache_cloid_mapping(cloid_for("O-HER-EXT"), cid);
@@ -8746,7 +8812,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8764,7 +8829,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, _rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-OPEN");
         state.register_context(test_context(cid));
@@ -8777,7 +8841,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -8795,7 +8858,6 @@ mod tests {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
-        let mut pending_cloids: FifoCache<ClientOrderId, 10_000> = FifoCache::new();
 
         let cid = ClientOrderId::from("O-HER-ACC");
         state.register_context(test_context(cid));
@@ -8808,7 +8870,6 @@ mod tests {
             &emitter,
             &ws_client,
             &make_http_client(),
-            &mut pending_cloids,
             UnixNanos::default(),
         );
 
@@ -9438,13 +9499,16 @@ mod tests {
         fill.ts_init = UnixNanos::from(9_000);
 
         assert_eq!(
-            ts_venue(&ExecutionReport::Order(order)),
-            UnixNanos::from(1_000)
+            ts_venue(&ExecutionReport::Order(order.clone())),
+            Some(UnixNanos::from(1_000))
         );
         assert_eq!(
             ts_venue(&ExecutionReport::Fill(fill)),
-            UnixNanos::from(2_000)
+            Some(UnixNanos::from(2_000))
         );
+        order.order_status = OrderStatus::Canceled;
+        order.cancel_reason = Some(super::IOC_POST_REMAINDER.to_string());
+        assert_eq!(ts_venue(&ExecutionReport::Order(order)), None);
     }
 
     #[rstest]

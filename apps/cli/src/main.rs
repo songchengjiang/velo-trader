@@ -37,10 +37,10 @@ use velo_command::{
 const PAPER_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const EXCHANGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const EXCHANGE_PROTECTION_TIMEOUT: Duration = Duration::from_secs(32);
-const EXCHANGE_CLOSE_ALL_TIMEOUT: Duration = Duration::from_secs(40);
+const EXCHANGE_CLOSE_TIMEOUT: Duration = Duration::from_secs(40);
 const ACCOUNT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
 const NUKE_CLI_TIMEOUT: Duration =
-    Duration::from_secs(STRATEGY_STOP_TIMEOUT.as_secs() + EXCHANGE_CLOSE_ALL_TIMEOUT.as_secs());
+    Duration::from_secs(STRATEGY_STOP_TIMEOUT.as_secs() + EXCHANGE_CLOSE_TIMEOUT.as_secs());
 const INCOMPLETE_INPUT: &str = "incomplete_input";
 const CLEAR_SELECTION_HELP: &str = "  use --clear     Return to account-level queries";
 const ALIAS_SAVE_HELP: &str = "  alias <name> <command>  Save a local command alias";
@@ -1224,7 +1224,8 @@ fn command_timeout(environment: Environment, expression: &str) -> Duration {
     let mut words = expression.split_whitespace();
     match words.next() {
         Some("protect") => EXCHANGE_PROTECTION_TIMEOUT,
-        Some("close") if words.next() == Some("all") => EXCHANGE_CLOSE_ALL_TIMEOUT,
+        // Live closes need a position snapshot, a quote and the exchange acknowledgment.
+        Some("close") => EXCHANGE_CLOSE_TIMEOUT,
         Some("buy" | "sell" | "market" | "limit")
             if words.any(|word| {
                 matches!(word, "sl" | "tp") || word.starts_with("sl(") || word.starts_with("tp(")
@@ -1647,8 +1648,8 @@ mod tests {
     }
 
     #[test]
-    fn exchange_close_all_has_time_to_process_multiple_markets() {
-        for expression in ["close all", "close all for BTC"] {
+    fn exchange_closes_allow_time_for_the_position_snapshot_and_execution() {
+        for expression in ["close", "close 50%", "close all", "close all for BTC"] {
             assert_eq!(
                 command_timeout(Environment::Paper, expression),
                 PAPER_COMMAND_TIMEOUT,
@@ -1656,7 +1657,7 @@ mod tests {
             for environment in [Environment::Testnet, Environment::Mainnet] {
                 assert_eq!(
                     command_timeout(environment, expression),
-                    EXCHANGE_CLOSE_ALL_TIMEOUT,
+                    EXCHANGE_CLOSE_TIMEOUT,
                 );
             }
         }

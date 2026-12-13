@@ -101,6 +101,10 @@ use crate::{
 
 pub const DEDUP_CAPACITY: usize = 10_000;
 
+// An atomic IOC submit response carries the actual filled total. A concurrent
+// order update can count the venue's reduce-only size clip as another fill.
+pub(crate) const IOC_POST_REMAINDER: &str = "IOC remainder canceled on submission";
+
 /// Maximum in-flight modify intents tracked per order. Rapid repricing rarely
 /// queues more than one or two unacknowledged modifies at once; the cap bounds
 /// memory if replacement acks stall. On overflow the oldest intent is evicted.
@@ -623,7 +627,11 @@ impl WsDispatchState {
         true
     }
 
-    fn release_cancel(&self, client_order_id: &ClientOrderId, report: OrderStatusReport) {
+    pub(crate) fn release_cancel(
+        &self,
+        client_order_id: &ClientOrderId,
+        report: OrderStatusReport,
+    ) {
         log::debug!(
             "Releasing held terminal report for {} on {client_order_id}: status={:?}",
             report.venue_order_id,
@@ -1397,6 +1405,19 @@ fn handle_canceled(
         // Check and park atomically so a late partial/final fill cannot arrive after
         // `OrderCanceled` is emitted and tracking context is removed.
         let mut pending = state.pending_rejections.lock();
+        if let Some(existing) = pending.get(&client_order_id)
+            && existing.venue_order_id == venue_order_id
+        {
+            // For clipped reduce-only IOCs, totalSz supersedes origSz - sz,
+            // regardless of which stream reaches us first. Recheck the actual
+            // trades below in case they arrived before the submit response.
+            if existing.cancel_reason.as_deref() == Some(IOC_POST_REMAINDER) {
+                return DispatchOutcome::Skip;
+            }
+            if report.cancel_reason.as_deref() == Some(IOC_POST_REMAINDER) {
+                pending.remove(&client_order_id);
+            }
+        }
         if !report.filled_qty.is_zero()
             && filled_qty_for_venue(state, client_order_id, venue_order_id) < report.filled_qty
         {

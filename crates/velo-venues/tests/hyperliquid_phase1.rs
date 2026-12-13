@@ -523,6 +523,24 @@ fn make_limit_order(
     price: &str,
     reduce_only: bool,
 ) -> OrderAny {
+    make_limit_order_with_tif(
+        client_order_id,
+        side,
+        qty,
+        price,
+        reduce_only,
+        TimeInForce::Gtc,
+    )
+}
+
+fn make_limit_order_with_tif(
+    client_order_id: &str,
+    side: OrderSide,
+    qty: &str,
+    price: &str,
+    reduce_only: bool,
+    tif: TimeInForce,
+) -> OrderAny {
     OrderAny::Limit(LimitOrder::new(
         TraderId::from("TRADER-001"),
         StrategyId::from("VELO-MANUAL-001"),
@@ -531,7 +549,7 @@ fn make_limit_order(
         side,
         Quantity::from(qty),
         Price::from(price),
-        TimeInForce::Gtc,
+        tif,
         None,
         false,
         reduce_only,
@@ -1858,6 +1876,177 @@ async fn query_open_orders_single_dex_timeout_fails_closed() {
     );
 
     let _ = h.client.disconnect().await;
+}
+
+#[test]
+fn reduce_only_ioc_remainder_requires_terminal_status_and_positive_fill_evidence() {
+    use nautilus_hyperliquid::websocket::{
+        messages::WsOrderData, parse::parse_ws_order_status_report,
+    };
+    use nautilus_model::enums::OrderStatus;
+
+    let mut meta = btc_perp_meta();
+    meta.universe[0].sz_decimals = 5;
+    let defs = parse_perp_instruments(&meta, 0).unwrap();
+    let btc = create_instrument_from_def(&defs[0], UnixNanos::from(1)).unwrap();
+    for (tif, status, remaining, expected) in [
+        ("Ioc", "filled", "0.01282", OrderStatus::Canceled),
+        ("Ioc", "filled", "0.01330", OrderStatus::Filled),
+        ("Ioc", "filled", "0", OrderStatus::Filled),
+        ("Ioc", "open", "0.01282", OrderStatus::Accepted),
+        ("Gtc", "filled", "0.01282", OrderStatus::Filled),
+    ] {
+        let marker: WsOrderData = serde_json::from_value(json!({
+            "order":{"coin":"BTC","side":"A","oid":70003,"tif":tif,"reduceOnly":true,
+                "origSz":"0.01330","sz":remaining,"limitPx":"47000",
+                "timestamp":1700000000000_u64},
+            "status":status,"statusTimestamp":1700000000001_u64
+        }))
+        .unwrap();
+        let report = parse_ws_order_status_report(
+            &marker,
+            &btc,
+            AccountId::from("HYPERLIQUID-001"),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        assert_eq!(report.order_status, expected);
+        if expected == OrderStatus::Canceled {
+            assert_eq!(report.quantity, Quantity::from("0.01330"));
+            assert_eq!(report.filled_qty, Quantity::from("0.00048"));
+            assert_eq!(report.price, None);
+            assert_eq!(
+                report.cancel_reason.as_deref(),
+                Some("Unfilled remainder canceled")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reduce_only_ioc_uses_actual_split_fills_before_canceling_clipped_remainder() {
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    // The first leg reports no remaining size, the second reports an implied
+    // fill of 0.009. Both actually fill only 0.005, across two separate frames.
+    let (step_tx, mut step_rx) = mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        for (oid, remaining, post_first) in [
+            (70_001, "0", true),
+            (70_002, "0.001", false),
+            (70_003, "0.005", true),
+        ] {
+            let post = next_ws_post(&mut socket).await;
+            let wire = &post["request"]["payload"]["action"]["orders"][0];
+            let cloid = wire["c"].as_str().unwrap();
+            assert_eq!(wire["r"], true);
+            assert_eq!(wire["t"]["limit"]["tif"], "Ioc");
+            let mut filled = json!({"totalSz":"0.005","avgPx":"50000","oid":oid});
+            if oid == 70_002 {
+                filled["cloid"] = json!(cloid);
+            } else if oid == 70_003 {
+                // The wrong CLOID must not end the order after its first fill.
+                // The actual marker alone accounts for both fills here.
+                filled["cloid"] = json!("0x0000000000000000000000000000ffff");
+                filled["totalSz"] = json!("0.002");
+            }
+            let ack = json!({"type":"order","data":{"statuses":[{"filled":filled}]}});
+            if post_first {
+                send_post_ok(&mut socket, &post["id"], ack.clone()).await;
+            }
+            let marker = json!({"channel":"orderUpdates","data":[{
+                "order":{"coin":"BTC","side":"A","oid":oid,"cloid":cloid,
+                    "origSz":"0.010","sz":remaining,"limitPx":"49900",
+                    "timestamp":1700000000000_u64},
+                "status":"filled","statusTimestamp":1700000000001_u64
+            }]});
+            socket
+                .send(Message::Text(marker.to_string().into()))
+                .await
+                .unwrap();
+            for (idx, size) in ["0.002", "0.003"].into_iter().enumerate() {
+                let tid = oid * 2 + idx;
+                let event = json!({"channel":"userEvents","data":{"fills":[{
+                    "coin":"BTC","side":"A","oid":oid,"cloid":cloid,"px":"50000",
+                    "sz":size,"time":1700000000001_u64,"startPosition":"0.005",
+                    "dir":"Close Long","closedPnl":"0","hash":format!("0x{tid:064x}"),
+                    "crossed":true,"fee":"0.001","feeToken":"USDC","tid":tid
+                }]}});
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+                // Don't even decode the next frame until dispatch has emitted
+                // the previous trade. This catches premature CLOID eviction.
+                step_rx.recv().await.unwrap();
+            }
+            if !post_first {
+                send_post_ok(&mut socket, &post["id"], ack).await;
+            }
+        }
+        let _ = step_rx.recv().await;
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true).await;
+    for name in ["IOC-POST-FIRST", "IOC-POST-LAST", "IOC-MISMATCH"] {
+        let order = make_limit_order_with_tif(
+            name,
+            OrderSide::Sell,
+            "0.010",
+            "49900",
+            true,
+            TimeInForce::Ioc,
+        );
+        let cid = order.client_order_id();
+        h.cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        h.client
+            .submit_order(SubmitOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                cid,
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+        assert!(matches!(
+            next_order_event(&mut h.exec_rx).await,
+            OrderEventAny::Submitted(_)
+        ));
+        assert!(matches!(
+            next_order_event(&mut h.exec_rx).await,
+            OrderEventAny::Accepted(_)
+        ));
+        for size in ["0.002", "0.003"] {
+            let event = next_order_event(&mut h.exec_rx).await;
+            let OrderEventAny::Filled(fill) = event else {
+                panic!("expected a real fill for {cid}, got {event:?}");
+            };
+            assert_eq!(fill.client_order_id, cid);
+            assert_eq!(fill.last_qty, Quantity::from(size));
+            assert_eq!(fill.last_px, Price::from("50000"));
+            step_tx.send(()).await.unwrap();
+        }
+        assert!(matches!(
+            next_order_event(&mut h.exec_rx).await,
+            OrderEventAny::Canceled(cancel) if cancel.client_order_id == cid
+        ));
+    }
+    let _ = h.client.disconnect().await;
+    drop(step_tx);
+    server.await.unwrap();
 }
 
 #[test]
