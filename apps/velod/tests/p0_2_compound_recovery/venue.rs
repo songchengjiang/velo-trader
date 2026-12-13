@@ -1,0 +1,782 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{broadcast, watch},
+    task::{JoinHandle, JoinSet},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+use super::process::until;
+
+pub const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn decimal(value: &Value) -> Decimal {
+    Decimal::from_str_exact(value.as_str().expect("wire decimal")).unwrap()
+}
+
+#[derive(Clone, Debug)]
+pub struct Order {
+    pub oid: u64,
+    pub cloid: String,
+    pub quantity: Decimal,
+    pub remaining: Decimal,
+    pub price: Decimal,
+    pub side: &'static str,
+    pub reduce_only: bool,
+    pub tif: String,
+    pub status: &'static str,
+    time: u64,
+}
+
+impl Order {
+    fn wire(&self) -> Value {
+        json!({
+            "coin": "BTC", "side": self.side, "limitPx": self.price.to_string(),
+            "sz": self.remaining.to_string(), "oid": self.oid, "timestamp": self.time,
+            "origSz": self.quantity.to_string(), "cloid": self.cloid, "orderType": "Limit",
+            "tif": self.tif, "isTrigger": false, "isPositionTpsl": false,
+            "reduceOnly": self.reduce_only, "triggerPx": "0.0", "triggerCondition": "N/A",
+            "children": []
+        })
+    }
+
+    fn update(&self) -> Value {
+        json!({"order": self.wire(), "status": self.status, "statusTimestamp": now_ms()})
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Counts {
+    pub order_attempts: usize,
+    pub accepted_cloids: usize,
+    pub cancel_attempts: usize,
+    pub twap_attempts: usize,
+    pub twap_cancels: usize,
+    pub snapshot_reads: usize,
+    pub recovery_position_holds: usize,
+    pub fill_subscriptions: usize,
+    pub candle_subscriptions: usize,
+}
+
+struct Ledger {
+    journal: File,
+    counts: Counts,
+    orders: BTreeMap<u64, Order>,
+    historical_sample: Vec<Value>,
+    fills: BTreeMap<u64, Value>,
+    twaps: Vec<Value>,
+    signed_qty: Decimal,
+    lose_order_replies: usize,
+    hold_cancels: bool,
+    twap_history_seen: bool,
+    block_position_details: bool,
+    next_ioc_fill: Option<Decimal>,
+}
+
+impl Ledger {
+    fn record(&mut self, row: Value) {
+        serde_json::to_writer(&mut self.journal, &row).expect("write venue ledger");
+        self.journal.write_all(b"\n").unwrap();
+        self.journal.sync_data().unwrap();
+    }
+
+    fn fill(&mut self, oid: u64, tid: u64, quantity: Decimal) -> Value {
+        if let Some(fill) = self.fills.get(&tid) {
+            assert_eq!(fill["oid"], oid);
+            assert_eq!(decimal(&fill["sz"]), quantity);
+            return fill.clone();
+        }
+        let order = self.orders.get_mut(&oid).expect("venue fill order");
+        assert!(quantity > Decimal::ZERO && quantity <= order.remaining);
+        order.remaining -= quantity;
+        let start = self.signed_qty;
+        if order.side == "B" {
+            self.signed_qty += quantity;
+        } else {
+            self.signed_qty -= quantity;
+        }
+        let dir = match (order.side, start.is_sign_negative(), start.is_zero()) {
+            ("B", true, false) => "Close Short",
+            ("A", false, false) => "Close Long",
+            ("B", _, _) => "Open Long",
+            _ => "Open Short",
+        };
+        let time = self
+            .fills
+            .values()
+            .filter_map(|fill| fill["time"].as_u64())
+            .max()
+            .map_or_else(now_ms, |previous| now_ms().max(previous + 1));
+        let fill = json!({
+            "coin": "BTC", "px": order.price.to_string(), "sz": quantity.to_string(),
+            "side": order.side, "time": time, "startPosition": start.to_string(),
+            "dir": dir, "closedPnl": "0.0", "hash": format!("0x{tid:064x}"),
+            "oid": oid, "crossed": true, "fee": "0.0", "tid": tid,
+            "feeToken": "USDC", "cloid": order.cloid
+        });
+        self.fills.insert(tid, fill.clone());
+        self.record(json!({"event": "fill", "data": fill}));
+        fill
+    }
+
+    fn terminal(&mut self, oid: u64, status: &'static str) -> Value {
+        let order = self.orders.get_mut(&oid).expect("terminal order");
+        order.status = status;
+        let update = order.update();
+        self.record(json!({"event": "terminal", "data": update}));
+        update
+    }
+
+    fn action(&mut self, action: &Value) -> Option<Value> {
+        let kind = action["type"].as_str().expect("wire action type");
+        let mut statuses = Vec::new();
+        let response_type = match kind {
+            "order" => {
+                for leg in action["orders"].as_array().unwrap() {
+                    self.counts.order_attempts += 1;
+                    let cloid = leg["c"].as_str().expect("daemon order has cloid");
+                    self.record(json!({"event": "order_attempt", "cloid": cloid}));
+                    if let Some(order) = self.orders.values().find(|o| o.cloid == cloid) {
+                        statuses.push(json!({"resting": {"oid": order.oid, "cloid": cloid}}));
+                        continue;
+                    }
+                    assert_eq!(leg["a"], 0, "fixture only lists BTC");
+                    let oid = 10_000 + self.orders.len() as u64;
+                    let quantity = decimal(&leg["s"]);
+                    let order = Order {
+                        oid,
+                        cloid: cloid.to_owned(),
+                        quantity,
+                        remaining: quantity,
+                        price: decimal(&leg["p"]),
+                        side: if leg["b"] == true { "B" } else { "A" },
+                        reduce_only: leg["r"] == true,
+                        tif: leg
+                            .pointer("/t/limit/tif")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Gtc")
+                            .to_owned(),
+                        status: "open",
+                        time: now_ms(),
+                    };
+                    let is_ioc = order.tif == "Ioc";
+                    self.record(json!({"event": "accepted", "order": order.wire()}));
+                    self.counts.accepted_cloids += 1;
+                    self.orders.insert(oid, order);
+                    if is_ioc {
+                        let filled = self.next_ioc_fill.take().unwrap_or(quantity);
+                        let fill = self.fill(oid, oid + 100_000, filled);
+                        self.terminal(
+                            oid,
+                            if filled == quantity {
+                                "filled"
+                            } else {
+                                "canceled"
+                            },
+                        );
+                        statuses.push(json!({"filled": {"oid": oid, "cloid": cloid, "totalSz": filled.to_string(), "avgPx": fill["px"]}}));
+                    } else {
+                        statuses.push(json!({"resting": {"oid": oid, "cloid": cloid}}));
+                    }
+                }
+                if self.lose_order_replies > 0 {
+                    self.lose_order_replies -= 1;
+                    return None;
+                }
+                "order"
+            }
+            "cancel" | "cancelByCloid" => {
+                for cancel in action["cancels"].as_array().unwrap() {
+                    self.counts.cancel_attempts += 1;
+                    self.record(json!({"event": "cancel_attempt", "oid": cancel["o"], "cloid": cancel["cloid"]}));
+                    if self.hold_cancels {
+                        continue;
+                    }
+                    let order = self
+                        .orders
+                        .values()
+                        .find(|o| cancel["o"] == o.oid || cancel["cloid"] == o.cloid);
+                    if let Some(oid) = order.map(|o| o.oid) {
+                        self.terminal(oid, "canceled");
+                        statuses.push(json!("success"));
+                    } else {
+                        statuses.push(json!({"error": "order not found"}));
+                    }
+                }
+                if self.hold_cancels {
+                    return None;
+                }
+                "cancel"
+            }
+            "twapOrder" | "twapPlace" => {
+                self.counts.twap_attempts += 1;
+                self.record(json!({"event": "twap_attempt"}));
+                return None;
+            }
+            "twapCancel" => {
+                self.counts.twap_cancels += 1;
+                self.record(json!({"event": "twap_cancel_attempt"}));
+                return Some(json!({"status": "err", "response": "ambiguous fixture TWAP"}));
+            }
+            "updateLeverage" => "default",
+            _ => return Some(json!({"status": "err", "response": "unsupported fixture action"})),
+        };
+        Some(
+            json!({"status": "ok", "response": {"type": response_type, "data": {"statuses": statuses}}}),
+        )
+    }
+
+    fn info(&mut self, request: &Value) -> Value {
+        let meta = json!({
+            "universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false}],
+            "marginTables": [], "collateralToken": 0
+        });
+        let spot = json!({
+            "tokens": [{"name": "USDC", "index": 0, "szDecimals": 8, "weiDecimals": 8,
+                "tokenId": "0x00000000000000000000000000000000", "isCanonical": true}],
+            "universe": []
+        });
+        match request["type"].as_str().unwrap_or_default() {
+            "allPerpMetas" => json!([meta]),
+            "perpDexs" => json!([null]),
+            "meta" => meta,
+            "spotMeta" => spot,
+            "outcomeMeta" => json!({"outcomes": [], "questions": []}),
+            "metaAndAssetCtxs" => json!([meta, [{
+                "funding": "0", "openInterest": "1", "prevDayPx": "50000.0", "dayNtlVlm": "100",
+                "premium": "0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0",
+                "impactPxs": ["49999.0", "50001.0"]
+            }]]),
+            "spotMetaAndAssetCtxs" => json!([spot, []]),
+            "allMids" => json!({"BTC": "50000.0"}),
+            "l2Book" => book(now_ms()),
+            "clearinghouseState" if self.block_position_details => {
+                json!({"error": "force daemon cache position query"})
+            }
+            "clearinghouseState" => account(self.signed_qty),
+            "spotClearinghouseState" => json!({"balances": []}),
+            "userAbstraction" => json!("disabled"),
+            "openOrders" | "frontendOpenOrders" => json!(
+                self.orders
+                    .values()
+                    .filter(|order| order.status == "open")
+                    .map(Order::wire)
+                    .collect::<Vec<_>>()
+            ),
+            "orderStatus" => {
+                let target = &request["oid"];
+                match self
+                    .orders
+                    .values()
+                    .find(|o| *target == o.oid || *target == o.cloid)
+                {
+                    Some(order) => json!({"status": "order", "order": order.update()}),
+                    None => json!({"status": "unknownOid"}),
+                }
+            }
+            "historicalOrders" => {
+                let history: Vec<_> = self
+                    .orders
+                    .values()
+                    .map(Order::update)
+                    .chain(self.historical_sample.iter().cloned())
+                    .collect();
+                json!(history)
+            }
+            "userFills" | "userFillsByTime" => json!(self.fills.values().collect::<Vec<_>>()),
+            "userFunding" => json!([]),
+            "twapHistory" => {
+                self.twap_history_seen = true;
+                json!(self.twaps)
+            }
+            "activeAssetData" => json!({
+                "user": ACCOUNT, "coin": "BTC", "leverage": {"type": "cross", "value": 5},
+                "maxTradeSzs": ["10.0", "10.0"], "availableToTrade": ["100000.0", "100000.0"], "markPx": "50000.0"
+            }),
+            _ => json!({}),
+        }
+    }
+}
+
+fn book(time: u64) -> Value {
+    json!({"coin": "BTC", "time": time, "levels": [
+        [{"px": "49999.0", "sz": "2.0", "n": 1}],
+        [{"px": "50001.0", "sz": "2.0", "n": 1}]
+    ]})
+}
+
+fn account(quantity: Decimal) -> Value {
+    let positions = if quantity.is_zero() {
+        vec![]
+    } else {
+        vec![json!({
+            "type": "oneWay", "position": {
+                "coin": "BTC", "cumFunding": {"allTime": "0", "sinceChange": "0", "sinceOpen": "0"},
+                "entryPx": "50000.0", "leverage": {"type": "cross", "value": 5},
+                "liquidationPx": "25000.0", "marginUsed": "500.0", "maxLeverage": 50,
+                "positionValue": (quantity.abs() * Decimal::from(50_000)).to_string(),
+                "returnOnEquity": "0", "szi": quantity.to_string(), "unrealizedPnl": "0"
+            }
+        })]
+    };
+    let margin = json!({"accountValue": "100000.0", "totalMarginUsed": "0", "totalNtlPos": "0", "totalRawUsd": "100000.0"});
+    json!({"assetPositions": positions, "crossMaintenanceMarginUsed": "0", "crossMarginSummary": margin,
+        "marginSummary": margin, "time": now_ms(), "withdrawable": "100000.0"})
+}
+
+#[derive(Clone)]
+enum Push {
+    Feed(&'static str, Vec<Value>),
+    Disconnect,
+}
+
+pub struct Venue {
+    http: SocketAddr,
+    ws: SocketAddr,
+    ledger: Arc<Mutex<Ledger>>,
+    snapshot_hold: watch::Sender<bool>,
+    position_hold: watch::Sender<bool>,
+    push: broadcast::Sender<Push>,
+    tasks: [JoinHandle<()>; 2],
+}
+
+impl Venue {
+    pub async fn new(root: &Path) -> Self {
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ws = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let ws_addr = ws.local_addr().unwrap();
+        let journal = File::create_new(root.join("venue-ledger.jsonl")).unwrap();
+        let ledger = Arc::new(Mutex::new(Ledger {
+            journal,
+            counts: Counts::default(),
+            orders: BTreeMap::new(),
+            historical_sample: vec![],
+            fills: BTreeMap::new(),
+            twaps: vec![],
+            signed_qty: Decimal::ZERO,
+            lose_order_replies: 0,
+            hold_cancels: false,
+            twap_history_seen: false,
+            block_position_details: false,
+            next_ioc_fill: None,
+        }));
+        let (snapshot_hold, snapshots) = watch::channel(false);
+        let (position_hold, positions) = watch::channel(false);
+        let (push, _) = broadcast::channel(32);
+        let tasks = [
+            tokio::spawn(http_server(http, Arc::clone(&ledger), snapshots, positions)),
+            tokio::spawn(ws_server(ws, Arc::clone(&ledger), push.clone())),
+        ];
+        Self {
+            http: http_addr,
+            ws: ws_addr,
+            ledger,
+            snapshot_hold,
+            position_hold,
+            push,
+            tasks,
+        }
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://{}/info", self.http)
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://{}/ws", self.ws)
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.ledger.lock().unwrap().counts.clone()
+    }
+
+    pub async fn wait_count(
+        &self,
+        description: &str,
+        predicate: impl Fn(&Counts) -> bool,
+    ) -> Counts {
+        until(description, || async {
+            let counts = self.counts();
+            predicate(&counts).then_some(counts)
+        })
+        .await
+    }
+
+    pub fn orders(&self) -> Vec<Order> {
+        self.ledger
+            .lock()
+            .unwrap()
+            .orders
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn lose_next_order_reply(&self) {
+        self.ledger.lock().unwrap().lose_order_replies += 1;
+    }
+
+    pub fn hold_cancels(&self, hold: bool) {
+        self.ledger.lock().unwrap().hold_cancels = hold;
+    }
+
+    pub fn hold_snapshot(&self, hold: bool) {
+        self.snapshot_hold.send_replace(hold);
+    }
+
+    pub fn hold_position_snapshot(&self, hold: bool) {
+        if hold {
+            self.ledger.lock().unwrap().twap_history_seen = false;
+        }
+        self.position_hold.send_replace(hold);
+    }
+
+    pub fn block_position_details(&self, block: bool) {
+        self.ledger.lock().unwrap().block_position_details = block;
+    }
+
+    pub fn seed_external_order(&self, cloid: &str) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let quantity = Decimal::new(1, 2);
+        let order = Order {
+            oid: 9000,
+            cloid: cloid.to_owned(),
+            quantity,
+            remaining: quantity,
+            price: Decimal::from(49_000),
+            side: "B",
+            reduce_only: false,
+            tif: "Gtc".to_owned(),
+            status: "open",
+            time: now_ms(),
+        };
+        ledger.record(json!({"event": "external_order", "data": order.wire()}));
+        assert!(ledger.orders.insert(order.oid, order).is_none());
+    }
+
+    pub fn seed_position(&self, quantity: Decimal) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.signed_qty = quantity;
+        ledger.record(json!({"event": "external_position", "quantity": quantity.to_string()}));
+    }
+
+    pub fn partial_next_ioc(&self, quantity: Decimal) {
+        self.ledger.lock().unwrap().next_ioc_fill = Some(quantity);
+    }
+
+    pub fn book_fill(&self, oid: u64, tid: u64, quantity: Decimal) -> Value {
+        self.ledger.lock().unwrap().fill(oid, tid, quantity)
+    }
+
+    pub fn fill_ids(&self) -> BTreeSet<u64> {
+        self.ledger.lock().unwrap().fills.keys().copied().collect()
+    }
+
+    pub fn fill_key(&self, id: u64) -> (u64, Decimal, u64) {
+        let ledger = self.ledger.lock().unwrap();
+        let fill = &ledger.fills[&id];
+        (
+            fill["oid"].as_u64().unwrap(),
+            decimal(&fill["sz"]),
+            fill["time"].as_u64().unwrap(),
+        )
+    }
+
+    pub fn fills(&self, fills: Vec<Value>) {
+        self.push("userEvents", vec![json!({"fills": fills})]);
+    }
+
+    pub fn terminal(&self, oid: u64) {
+        let update = self.ledger.lock().unwrap().terminal(oid, "canceled");
+        self.push("orderUpdates", vec![json!([update])]);
+    }
+
+    pub fn order_update(&self, oid: u64) {
+        let row = self.ledger.lock().unwrap().orders[&oid].update();
+        self.push("orderUpdates", vec![json!([row])]);
+    }
+
+    pub fn seed_pr27_ioc_sample(&self) -> Vec<(u64, Decimal)> {
+        // The sanitized #27 order sizes and 36 independent fills. Rebase the timestamps so
+        // future test runs still include the rows in the reconciliation window.
+        let cases = [
+            ("0.02939", 743, 11, "Limit"),
+            ("0.01023", 5_471, 11, "Limit"),
+            ("0.06494", 7_413, 13, "Limit"),
+            ("0.05000", 1_234, 1, "Stop Market"),
+        ];
+        let mut ledger = self.ledger.lock().unwrap();
+        let base = now_ms() - 1_000;
+        let mut expected = Vec::new();
+        for (index, (leaves, units, chunks, kind)) in cases.into_iter().enumerate() {
+            let index = index as u64;
+            let oid = 665_690_001 + index;
+            let timestamp = base + index * 100;
+            let mut order = json!({
+                "coin": "BTC", "side": "A", "limitPx": "41625.0", "sz": "1.0", "oid": oid,
+                "timestamp": timestamp, "triggerCondition": "N/A", "isTrigger": false,
+                "triggerPx": "0.0", "children": [], "isPositionTpsl": kind == "Stop Market",
+                "reduceOnly": true, "orderType": kind, "origSz": "1.0", "tif": "Ioc",
+                "cloid": format!("0x{oid:032x}")
+            });
+            if kind == "Limit" {
+                ledger
+                    .historical_sample
+                    .push(json!({"order": order, "status": "open", "statusTimestamp": timestamp}));
+            }
+            order["sz"] = json!(leaves);
+            let history =
+                json!({"order": order, "status": "filled", "statusTimestamp": timestamp + 50});
+            ledger.record(json!({"event": "ioc_history", "data": history}));
+            ledger.historical_sample.push(history);
+            for chunk in 0..chunks {
+                let tid = 10_001 + index * 100 + chunk;
+                let size = Decimal::new(
+                    (units / chunks + u64::from(chunk < units % chunks)) as i64,
+                    5,
+                );
+                let row = json!({
+                    "coin": "BTC", "px": "48460.0", "sz": size.to_string(), "side": "A",
+                    "time": timestamp + chunk + 1, "startPosition": "0.2", "dir": "Close Long",
+                    "closedPnl": "0.0", "hash": format!("0x{tid:064x}"), "oid": oid,
+                    "crossed": true, "fee": "0.001", "tid": tid, "feeToken": "USDC"
+                });
+                ledger.record(json!({"event": "ioc_fill", "data": row}));
+                ledger.fills.insert(tid, row);
+            }
+            expected.push((oid, Decimal::new(units as i64, 5)));
+        }
+        expected
+    }
+
+    pub fn add_ambiguous_twaps(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        for id in [31001, 31002] {
+            let row = json!({"twapId": id, "time": now_ms(), "status": {"status": "activated"},
+                "state": {"coin": "BTC", "user": ACCOUNT, "side": "B", "sz": "0.01000", "executedSz": "0",
+                    "executedNtl": "0", "minutes": 15, "reduceOnly": false, "randomize": false, "timestamp": now_ms()}});
+            ledger.record(json!({"event": "external_twap", "data": row}));
+            ledger.twaps.push(row);
+        }
+    }
+
+    pub fn push(&self, feed: &'static str, payloads: Vec<Value>) {
+        assert!(
+            self.push.send(Push::Feed(feed, payloads)).is_ok(),
+            "no websocket clients for {feed}"
+        );
+    }
+
+    pub fn disconnect_execution(&self) {
+        assert!(self.push.send(Push::Disconnect).is_ok());
+    }
+}
+
+impl Drop for Venue {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        if let Ok(ledger) = self.ledger.lock() {
+            eprintln!("final simulated venue counts: {:?}", ledger.counts);
+        }
+    }
+}
+
+async fn request(stream: &mut TcpStream) -> Option<(String, Value)> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 2048];
+    let end = loop {
+        let count = stream.read(&mut buffer).await.ok()?;
+        if count == 0 || bytes.len() > 64 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let mut headers = std::str::from_utf8(&bytes[..end]).ok()?.lines();
+    let path = headers.next()?.split_ascii_whitespace().nth(1)?.to_owned();
+    let size: usize = headers
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then_some(value.trim())
+        })?
+        .parse()
+        .ok()?;
+    if size > 64 * 1024 {
+        return None;
+    }
+    let present = bytes.len() - end;
+    if present < size {
+        bytes.resize(end + size, 0);
+        stream.read_exact(&mut bytes[end + present..]).await.ok()?;
+    }
+    let body = serde_json::from_slice(&bytes[end..end + size]).ok()?;
+    Some((path, body))
+}
+
+async fn http_server(
+    listener: TcpListener,
+    ledger: Arc<Mutex<Ledger>>,
+    snapshots: watch::Receiver<bool>,
+    positions: watch::Receiver<bool>,
+) {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            accept = listener.accept() => {
+                let Ok((mut stream, peer)) = accept else { break };
+                assert!(peer.ip().is_loopback());
+                let ledger = Arc::clone(&ledger);
+                let mut gate = snapshots.clone();
+                let mut position_gate = positions.clone();
+                tasks.spawn(async move {
+                    let Some((path, body)) = request(&mut stream).await else { return };
+                    let response = match path.as_str() {
+                        "/info" => {
+                            if matches!(body["type"].as_str(), Some("openOrders" | "frontendOpenOrders")) {
+                                ledger.lock().unwrap().counts.snapshot_reads += 1;
+                                if gate.wait_for(|hold| !hold).await.is_err() { return }
+                            }
+                            if body["type"] == "clearinghouseState" && *position_gate.borrow() {
+                                let after_twap_history = {
+                                    let mut ledger = ledger.lock().unwrap();
+                                    if ledger.twap_history_seen { ledger.counts.recovery_position_holds += 1; }
+                                    ledger.twap_history_seen
+                                };
+                                if after_twap_history && position_gate.wait_for(|hold| !hold).await.is_err() { return }
+                            }
+                            Some(ledger.lock().unwrap().info(&body))
+                        }
+                        "/exchange" => ledger.lock().unwrap().action(&body["action"]),
+                        _ => Some(json!({"error": "unsupported fixture endpoint"})),
+                    };
+                    let Some(response) = response else { return };
+                    let body = serde_json::to_vec(&response).unwrap();
+                    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    if stream.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&body).await;
+                    }
+                });
+            }
+            task = tasks.join_next(), if !tasks.is_empty() => task.unwrap().unwrap(),
+        }
+    }
+}
+
+async fn ws_server(
+    listener: TcpListener,
+    ledger: Arc<Mutex<Ledger>>,
+    push: broadcast::Sender<Push>,
+) {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            accept = listener.accept() => {
+                let Ok((stream, peer)) = accept else { break };
+                assert!(peer.ip().is_loopback());
+                tasks.spawn(ws_client(stream, Arc::clone(&ledger), push.subscribe()));
+            }
+            task = tasks.join_next(), if !tasks.is_empty() => task.unwrap().unwrap(),
+        }
+    }
+}
+
+async fn ws_client(
+    stream: TcpStream,
+    ledger: Arc<Mutex<Ledger>>,
+    mut push: broadcast::Receiver<Push>,
+) {
+    let Ok(mut ws) = accept_async(stream).await else {
+        return;
+    };
+    let mut subscriptions = BTreeSet::new();
+    loop {
+        let frames = tokio::select! {
+            message = ws.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(body) = serde_json::from_str::<Value>(&text) else { continue };
+                    match body["method"].as_str() {
+                        Some("ping") => vec![json!({"channel": "pong"})],
+                        Some("subscribe" | "unsubscribe") => {
+                            let sub = &body["subscription"];
+                            let feed = sub["type"].as_str().unwrap_or_default();
+                            let subscribe = body["method"] == "subscribe";
+                            if subscribe { subscriptions.insert(feed.to_owned()); } else { subscriptions.remove(feed); }
+                            let mut frames = vec![json!({"channel": "subscriptionResponse", "data": {"method": body["method"], "subscription": sub}})];
+                            if subscribe {
+                                match feed {
+                                    "bbo" => frames.push(json!({"channel": "bbo", "data": {"coin": "BTC", "time": now_ms(), "bbo": [
+                                        {"px": "49999.0", "sz": "2.0", "n": 1}, {"px": "50001.0", "sz": "2.0", "n": 1}
+                                    ]}})),
+                                    "l2Book" => frames.push(json!({"channel": "l2Book", "data": book(now_ms())})),
+                                    "userEvents" => ledger.lock().unwrap().counts.fill_subscriptions += 1,
+                                    "candle" => ledger.lock().unwrap().counts.candle_subscriptions += 1,
+                                    _ => {}
+                                }
+                            }
+                            frames
+                        }
+                        Some("post") => {
+                            let response = if body["request"]["type"] == "info" {
+                                let payload = ledger.lock().unwrap().info(&body["request"]["payload"]);
+                                Some(json!({"type": "info", "payload": payload}))
+                            } else {
+                                ledger.lock().unwrap().action(&body["request"]["payload"]["action"])
+                                    .map(|payload| json!({"type": "action", "payload": payload}))
+                            };
+                            response.into_iter().map(|response| json!({"channel": "post", "data": {"id": body["id"], "response": response}})).collect()
+                        }
+                        _ => vec![],
+                    }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    if ws.send(Message::Pong(payload)).await.is_err() { break }
+                    continue;
+                }
+                Some(Ok(Message::Pong(_))) => continue,
+                _ => break,
+            },
+            message = push.recv() => match message {
+                Ok(Push::Feed(feed, payloads)) if subscriptions.contains(feed) =>
+                    payloads.into_iter().map(|data| json!({"channel": feed, "data": data})).collect(),
+                Ok(Push::Disconnect) if subscriptions.contains("userEvents") => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        };
+        for frame in frames {
+            if ws
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
