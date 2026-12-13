@@ -46,10 +46,7 @@ use velo_venues::{
     VenueLiveOptions, VenueLiveRegistration, VenuePlugin, VenueRegistry, VenueResult,
 };
 use velod::{
-    backtest_host::{
-        BacktestHostHandle, BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy,
-        MountedHandler,
-    },
+    backtest_host::{BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy, MountedHandler},
     bridge::{
         BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeSubscriptions,
         BridgeTelemetry, BufferedStrategyCommand,
@@ -343,7 +340,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         RiskAdmissionGate::in_memory(Some(Decimal::from(10_000)), Some(Decimal::from(22_000)));
     let telemetry = BridgeTelemetry::default();
 
-    let mut handle = BacktestHostHandle::spawn(
+    let mut handle = velod::engine_adapters::spawn_backtest_host(
         &registry,
         decoder,
         BacktestRunConfig {
@@ -554,7 +551,7 @@ fn run_drawdown_fixture(
         orders_on_frame,
         frame_idx: 0,
     };
-    let mut handle = BacktestHostHandle::spawn(
+    let mut handle = velod::engine_adapters::spawn_backtest_host(
         registry,
         decoder,
         BacktestRunConfig {
@@ -610,7 +607,7 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let registry = VenueRegistry::with_defaults();
 
-    let mut handle = BacktestHostHandle::spawn(
+    let mut handle = velod::engine_adapters::spawn_backtest_host(
         &registry,
         decoder,
         BacktestRunConfig {
@@ -788,7 +785,7 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
         filled_count: Arc::clone(&filled_count),
     };
 
-    let mut handle = BacktestHostHandle::spawn(
+    let mut handle = velod::engine_adapters::spawn_backtest_host(
         &registry,
         decoder,
         BacktestRunConfig {

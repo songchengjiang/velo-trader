@@ -1,4 +1,5 @@
 use super::*;
+use velo_engine_core::smart_order_planner::parent_to_summary;
 use velod::nuke_manager::EmergencyStopParticipant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,11 +184,8 @@ fn check_edge(edge: Edge) {
         assert!(drain_updates(&mut rx, parent_id).is_empty());
 
         if matches!(edge, Edge::OutsideHistory | Edge::ReadUnavailable) {
-            let expected = velo_engine::smart_order_planner::parent_to_summary(&previous);
-            assert_eq!(
-                velo_engine::smart_order_planner::parent_to_summary(&committed_parent()),
-                expected
-            );
+            let expected = parent_to_summary(&previous);
+            assert_eq!(parent_to_summary(&committed_parent()), expected);
             if edge == Edge::ReadUnavailable {
                 raw.execute_batch(
                     "ALTER TABLE smart_order_parents RENAME TO smart_order_parents_fixture_parked;",
@@ -280,12 +278,7 @@ fn check_edge(edge: Edge) {
         assert_eq!(state.cancel_request_count.load(Ordering::SeqCst), cancels);
         let events = drain_updates(&mut rx, parent_id);
         if matches!(edge, Edge::OutsideHistory | Edge::ReadUnavailable) {
-            assert_eq!(
-                events,
-                [velo_engine::smart_order_planner::parent_to_summary(
-                    &committed
-                )]
-            );
+            assert_eq!(events, [parent_to_summary(&committed)]);
             assert_eq!(committed.filled_qty, dec("0.02"));
         } else {
             assert!(events.is_empty());

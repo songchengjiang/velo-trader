@@ -65,9 +65,12 @@ check_tree() {
 }
 
 live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
+storage_adapters='velo-storage rusqlite'
 # Guard the HTTP and WebSocket implementations reached through the exchange adapter as well.
 network_adapters='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
 check_tree velo-cli v8
 check_tree velod v8
 check_tree velo-replay "$live_adapters"
 check_tree velo-venues-core "$live_adapters $network_adapters"
+check_tree velo-engine-core "$live_adapters $storage_adapters velo-replay"
+check_tree velo-runner "$live_adapters $storage_adapters"

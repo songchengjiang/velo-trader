@@ -264,7 +264,8 @@ impl LiveNodeContext {
                 let mut active_twap_ids = Vec::new();
                 match timeout(pre_budget, ext.query_twap_history(&inst, Some(usize::MAX))).await {
                     Ok(Ok(rows)) => {
-                        self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
+                        self.risk_gate.apply_native_twap_history_statuses(&statuses);
                         self.prune_terminal_strategy_native_twaps(&rows);
                         for twap_id in twap_ids {
                             if !is_terminal(&rows, twap_id) {
@@ -355,7 +356,8 @@ impl LiveNodeContext {
                     .await
                     {
                         Ok(Ok(rows)) => {
-                            self.risk_gate.apply_native_twap_history_statuses(&rows);
+                            let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
+                            self.risk_gate.apply_native_twap_history_statuses(&statuses);
                             self.prune_terminal_strategy_native_twaps(&rows);
                             for twap_id in cancel_requested {
                                 if is_terminal(&rows, twap_id) {

@@ -402,7 +402,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_a,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                ctx.intent_db.clone(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
                 tel_a.clone(),
             );
 
@@ -422,7 +422,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_b,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                ctx.intent_db.clone(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
                 tel_b.clone(),
             );
 
@@ -442,7 +442,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_e,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                ctx.intent_db.clone(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
                 tel_e.clone(),
             );
 

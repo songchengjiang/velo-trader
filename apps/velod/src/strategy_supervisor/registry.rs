@@ -23,7 +23,7 @@ use velo_command::{
         StrategyState, StrategyStatus,
     },
 };
-use velo_engine::backtest_strategy_core::bounded_message;
+use velo_engine_core::backtest_strategy_core::bounded_message;
 use velod::bridge::BridgeTelemetry;
 
 use crate::{

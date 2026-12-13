@@ -1936,7 +1936,7 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             ))
             .unwrap();
@@ -2700,7 +2700,7 @@ fn batch_order_list_sends_single_ws_action_with_persistence_and_partial_rejectio
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             );
             ctx.attach_strategy(bridge).unwrap();
@@ -2915,7 +2915,7 @@ fn batch_market_orders_apply_independent_per_leg_slippage_caps_on_wire() {
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             );
             ctx.attach_strategy(bridge).unwrap();
@@ -3056,7 +3056,7 @@ fn mixed_single_and_batch_submissions_share_per_leg_submit_rate_limit() {
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             );
             ctx.attach_strategy(bridge).unwrap();
@@ -3971,7 +3971,7 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
-                        ctx.intent_db(),
+                        velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                         BridgeTelemetry::default(),
                     );
                     ctx.attach_strategy(bridge).unwrap();
@@ -4894,7 +4894,7 @@ fn batch_ioc_partial_fill_canceled_remainder_is_not_reported_filled_and_blocks_a
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             );
             ctx.attach_strategy(bridge).unwrap();
@@ -5535,7 +5535,7 @@ fn batch_buy_market_and_trigger_market_signed_prices_never_exceed_risk_budget() 
                 exec_tx,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate(),
-                ctx.intent_db(),
+                velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                 BridgeTelemetry::default(),
             );
             ctx.attach_strategy(bridge).unwrap();

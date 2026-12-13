@@ -53,7 +53,7 @@ use velo_command::{
     data_dir::{backups_dir_in, intent_db_path_in, pre_migration_backup_prefix},
     protocol::Environment,
 };
-use velo_engine::{
+use velo_storage::{
     MIGRATIONS, VeloIntentDatabase, intent_db::deterministic_cloid_hex, migration_checksum,
 };
 
@@ -2245,22 +2245,91 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
         );
     }
 
-    // 1b. Three-binary dependency isolation directly verified from workspace `Cargo.lock`.
+    // 1b. Dependency boundary isolation directly verified from workspace `Cargo.lock`.
     let cli_deps = cargo_lock_transitive_deps("velo-cli");
     assert!(
-        !cli_deps.contains("v8") && !cli_deps.contains("velo-engine"),
-        "velo-cli must have zero transitive v8 or velo-engine deps"
+        !cli_deps.contains("v8")
+            && !cli_deps.contains("velo-engine-core")
+            && !cli_deps.contains("velo-storage"),
+        "velo-cli must have zero transitive v8, velo-engine-core, or velo-storage deps"
     );
     let velod_deps = cargo_lock_transitive_deps("velod");
     assert!(
         !velod_deps.contains("v8") && !velod_deps.contains("velo-ts-runtime"),
         "velod must have zero transitive v8 or velo-ts-runtime deps"
     );
+    let engine_core_deps = cargo_lock_transitive_deps("velo-engine-core");
+    assert!(
+        !engine_core_deps.contains("rusqlite")
+            && !engine_core_deps.contains("nautilus-live")
+            && !engine_core_deps.contains("nautilus-network")
+            && !engine_core_deps.contains("nautilus-hyperliquid")
+            && !engine_core_deps.contains("velo-storage"),
+        "velo-engine-core must have zero rusqlite, nautilus-live/network/hyperliquid, or velo-storage deps"
+    );
     let runner_deps = cargo_lock_transitive_deps("velo-runner");
     assert!(
-        runner_deps.contains("velo-ts-runtime") && runner_deps.contains("v8"),
-        "velo-runner must carry velo-ts-runtime and v8"
+        runner_deps.contains("velo-ts-runtime")
+            && runner_deps.contains("v8")
+            && runner_deps.contains("velo-engine-core")
+            && !runner_deps.contains("rusqlite")
+            && !runner_deps.contains("velo-storage")
+            && !runner_deps.contains("velo-venues"),
+        "velo-runner must carry velo-ts-runtime, v8, and velo-engine-core with zero rusqlite, velo-storage, or velo-venues deps"
     );
+
+    // 1c. Order param constants, backtest default chunk size, and market-order limit-price
+    //     derivation parity between `velo-engine-core`, `velo-replay`, and `velo-venues`.
+    assert_eq!(
+        velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES,
+        2_048
+    );
+    assert_eq!(
+        velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES,
+        velo_replay::DEFAULT_CHUNK_FRAMES
+    );
+    assert_eq!(
+        velo_engine_core::params::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS,
+        velo_venues::DEFAULT_MARKET_ORDER_SLIPPAGE_BPS
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_CLOSE_POSITION,
+        velo_venues::PARAMS_CLOSE_POSITION
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_GROUPING,
+        velo_venues::PARAMS_GROUPING
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_ORDER_SLIPPAGE_BPS,
+        velo_venues::PARAMS_ORDER_SLIPPAGE_BPS
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_ORDER_LIMIT_PRICE_CAP,
+        velo_venues::PARAMS_ORDER_LIMIT_PRICE_CAP
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_TRAILING_RETRACEMENT_PCT,
+        velo_venues::PARAMS_TRAILING_RETRACEMENT_PCT
+    );
+    assert_eq!(
+        velo_engine_core::params::PARAMS_TRAILING_RETRACEMENT_PX,
+        velo_venues::PARAMS_TRAILING_RETRACEMENT_PX
+    );
+    for &(ref_px, is_buy, decimals, bps) in &[
+        ("50000", true, 1u8, 50u32),
+        ("50000", false, 1u8, 50u32),
+        ("123.456", true, 3u8, 15u32),
+        ("0.001234", true, 6u8, 100u32),
+        ("99999.9", true, 2u8, 10_000u32),
+    ] {
+        let px = Decimal::from_str_exact(ref_px).unwrap();
+        assert_eq!(
+            velo_engine_core::params::derive_market_order_limit_price(px, is_buy, decimals, bps),
+            velo_venues::derive_market_order_limit_price(px, is_buy, decimals, bps),
+            "derive_market_order_limit_price mismatch for ({ref_px}, {is_buy}, {decimals}, {bps})"
+        );
+    }
 
     // 2. Removed `--execute` fails closed on `velo start --execute` (testnet & mainnet)
     //    and `velod --execute` with clear guidance pointing to DSL `connect`.
@@ -3860,8 +3929,8 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
                 60_000,
             )
             .expect("build LocalTwap parent");
-            let row = velo_engine::smart_order_planner::parent_to_persisted(&parent)
-                .expect("serialize smart order parent");
+            let row =
+                velo_storage::parent_to_persisted(&parent).expect("serialize smart order parent");
             db.upsert_smart_order_parent(&row).unwrap();
             db.flush_writes().unwrap();
             db.backup_to(&backup_path).expect("take online backup");

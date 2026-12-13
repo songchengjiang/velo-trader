@@ -4,7 +4,7 @@
 //! dedicated OS thread:
 //! - `InProcessChannel` implements `StrategyHostChannel` by directly borrowing
 //!   `Rc<RefCell<Cache>>` (**zero `unsafe`**) and delegating to
-//!   `velo_engine::backtest_strategy_core::answer_backtest_query`.
+//!   `velo_engine_core::backtest_strategy_core::answer_backtest_query`.
 //! - `InProcessBacktestStepHandlerFactory` performs a single V8 initialization directly on
 //!   the engine thread (`build_on_engine_thread_with_stop_flag`), eliminating double V8 startup.
 //! - `InProcessBacktestStepHandler` composes `BacktestStrategyCore`, `StrategyRuntime` with
@@ -37,7 +37,7 @@ use velo_command::{
     },
     strategy_wire::build_bar_type_table,
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_host::SharedReplaySmartOrders,
     backtest_strategy_core::{
         BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,

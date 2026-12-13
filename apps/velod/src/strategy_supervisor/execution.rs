@@ -16,7 +16,7 @@ use velo_command::{
     },
     strategy::{StrategyQuery, StrategyTrade},
 };
-use velo_engine::backtest_strategy_core::{
+use velo_engine_core::backtest_strategy_core::{
     confirmed_trade, instrument_to_info, normalize_strategy_data, order_to_status_report,
     validate_order_id, validate_query_range,
 };

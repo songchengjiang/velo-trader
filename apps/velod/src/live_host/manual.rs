@@ -338,7 +338,8 @@ impl LiveNodeContext {
                                     )
                                 })?
                                 .map_err(venue_err_to_cmd)?;
-                        self.risk_gate.apply_native_twap_history_statuses(&rows);
+                        let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
+                        self.risk_gate.apply_native_twap_history_statuses(&statuses);
                         self.prune_terminal_strategy_native_twaps(&rows);
                         if self.risk_gate.has_position_sync_targets(inst.id()) {
                             self.sync_terminal_twap_positions(&inst).await;

@@ -2,8 +2,42 @@ use std::sync::{atomic::Ordering, mpsc};
 
 use nautilus_model::identifiers::AccountId;
 use rusqlite::{Connection, params};
+use smart_orders::SmartOrderParent;
+use velo_command::protocol::CommandError;
 
 use super::{VeloIntentDatabase, writer::DbCommand};
+
+/// Maps a [`SmartOrderParent`] to its SQLite [`PersistedSmartOrderParent`] row.
+///
+/// # Errors
+///
+/// Returns an error if serializing `parent` into JSON fails.
+pub fn parent_to_persisted(
+    parent: &SmartOrderParent,
+) -> Result<PersistedSmartOrderParent, CommandError> {
+    let state_json = serde_json::to_string(parent)
+        .map_err(|e| CommandError::new("algo_persist_failed", e.to_string()))?;
+    Ok(PersistedSmartOrderParent {
+        parent_id: parent.parent_id.clone(),
+        account_id: parent.account_id.clone(),
+        instrument_id: parent.instrument_id.clone(),
+        kind: parent.kind.as_str().to_owned(),
+        side: parent.side.to_string(),
+        reduce_only: parent.reduce_only,
+        status: parent.status.as_str().to_owned(),
+        total_qty: parent.total_qty.to_string(),
+        filled_qty: parent.filled_qty.to_string(),
+        remaining_qty: parent.remaining_qty.to_string(),
+        price_bound: parent.price_bound.map(|p| p.to_string()),
+        deadline_ms: parent.deadline_ms,
+        owner_epoch: parent.owner_epoch,
+        run_epoch: parent.run_epoch,
+        seed: parent.seed,
+        state_json,
+        created_at_ms: parent.created_at_ms,
+        updated_at_ms: parent.updated_at_ms,
+    })
+}
 
 /// Persisted local smart-order parent row (`smart_order_parents`).
 #[derive(Clone, Debug, PartialEq, Eq)]

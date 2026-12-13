@@ -27,13 +27,7 @@ use velo_venues::derive_cloid_hex;
 
 use super::{VeloIntentDatabase, writer::DbCommand};
 
-/// Persisted account-level risk limits and pause flag (`account_risk_settings`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AccountRiskSettings {
-    pub paused: bool,
-    pub max_order_notional: Option<Decimal>,
-    pub max_market_exposure: Option<Decimal>,
-}
+pub use velo_engine_core::AccountRiskSettings;
 
 /// Persisted native venue extension attempt (`native_order_attempts`), e.g. native TWAP.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -63,7 +63,7 @@ use velo_command::{
         encode_token_hex,
     },
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_host::{
         BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
         MountedBacktestStrategy, MountedHandler,
@@ -79,7 +79,7 @@ use velo_engine::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_venues::VenueRegistry;
+use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec};
 
 fn runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
@@ -1472,8 +1472,9 @@ export default VeloStrategy({
 
     // (c) `strategy_wire` v1 subprocess comparison on exact same 100k dataset & strategy
     let (staged, hash) = stage_strategy_file(&strategy_path, None).unwrap();
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
+    let initial_balance = Money::new(100_000.0, Currency::USDC());
+    let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
+    let venue = sim_venue.venue;
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
@@ -1507,8 +1508,8 @@ export default VeloStrategy({
         status_tx,
     );
     let mut sub_handle = BacktestHostHandle::spawn(
-        &registry,
-        decoder,
+        sim_venue,
+        ReplayBacktestSource::new(decoder),
         BacktestRunConfig {
             job_id: 1,
             trader_id: TraderId::from("TRADER-BENCH-SUB"),
@@ -1516,7 +1517,7 @@ export default VeloStrategy({
             parquet_path: parquet_path.clone(),
             from_ms: T0 as u64,
             to_ms: t_end as u64,
-            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            initial_balance,
             latency_ms: 0,
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
@@ -1529,7 +1530,7 @@ export default VeloStrategy({
                     handler: Box::new(sub_handler),
                 },
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velo_engine::bridge::MountActivationGate::committed(),
+                activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
             }],
         },
     )

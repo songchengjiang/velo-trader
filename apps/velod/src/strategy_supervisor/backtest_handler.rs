@@ -33,7 +33,7 @@ use velo_command::{
         AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, build_bar_type_table,
     },
 };
-use velo_engine::{
+use velo_engine_core::{
     backtest_strategy_core::{
         BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,
         bounded_message,
@@ -90,7 +90,9 @@ fn answer_subprocess_replay_query(
 ) -> StrategyQueryResult {
     if !smart_orders_negotiated && query.requires_smart_orders_capability() {
         return StrategyQueryResult::Error {
-            error: velo_engine::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+            error:
+                velo_engine_core::backtest_strategy_core::unsupported_smart_orders_capability_error(
+                ),
         };
     }
     let res = with_thread_replay_smart_orders(|thread_so| {
