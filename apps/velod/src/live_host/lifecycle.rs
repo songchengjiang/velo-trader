@@ -109,6 +109,7 @@ fn spawn_ready_watcher(
                         // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
                         // remain available as soon as `recovery_gate` opens.
                         if ready_ctx.live_execution_enabled {
+                            ready_ctx.freeze_startup_reconciliation_capture();
                             let needs_blocking_reconcile = ready_ctx
                                 .risk_gate
                                 .settings()
@@ -124,6 +125,22 @@ fn spawn_ready_watcher(
                         ready_ctx
                             .risk_gate
                             .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
+
+                        // Clean up startup-reloaded `order_intents` rows whose authoritative
+                        // terminal status AND fills were applied during startup reconciliation,
+                        // awaiting per-row FIFO SQLite commits BEFORE opening `recovery_gate` or
+                        // publishing readiness. Any write error fails closed (keeping
+                        // `opening_gate` closed and `RecoveryState::WaitingForReconciliation`).
+                        if ready_ctx.live_execution_enabled {
+                            let cleanup_cancelled = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                _ = ready_ctx.cleanup_startup_terminal_order_intents() => false,
+                            };
+                            if cleanup_cancelled {
+                                break;
+                            }
+                        }
 
                         // Drive initial account reconciliation with a bounded inline grace window
                         // strictly bounded inside `connect`'s remaining `startup_deadline`. Fast
@@ -260,6 +277,7 @@ fn spawn_ready_watcher(
                 }
             }
         }
+        ready_ctx.detach_startup_reconciliation_capture();
     }))
 }
 
@@ -464,6 +482,7 @@ impl LiveNodeHost {
         mut self,
         unexpected_exit: Option<tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>>,
     ) -> (LiveNodeContext, HostedLiveNode) {
+        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
         let nuke_state = Rc::clone(&self.ctx.nuke_state);
@@ -532,6 +551,7 @@ impl LiveNodeHost {
         F: FnOnce(LiveNodeContext) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
+        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
         let stop_handle = self.ctx.node_handle.clone();

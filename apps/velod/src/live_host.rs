@@ -18,6 +18,7 @@ mod lifecycle;
 mod manual;
 mod queries;
 mod reconciliation;
+mod startup_intent_cleanup;
 mod strategy;
 #[cfg(test)]
 mod tests;
@@ -165,6 +166,7 @@ pub struct LiveNodeContext {
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
     active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
     order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
+    startup_intent_cleanup: Rc<RefCell<startup_intent_cleanup::StartupIntentCleanupState>>,
 }
 
 /// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict

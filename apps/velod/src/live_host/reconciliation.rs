@@ -428,6 +428,7 @@ impl LiveNodeContext {
         let _guard = self.reconcile_lock.lock().await;
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
+            && !self.risk_gate.startup_intent_cleanup_blocked()
         {
             return Ok(());
         }
@@ -440,6 +441,7 @@ impl LiveNodeContext {
         };
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
+            && !self.risk_gate.startup_intent_cleanup_blocked()
         {
             return Ok(());
         }
@@ -458,6 +460,14 @@ impl LiveNodeContext {
                 .map(Instrument::id)
                 .collect()
         };
+        if self.risk_gate.startup_intent_cleanup_blocked()
+            && let Err(err) = self.cleanup_startup_terminal_order_intents().await
+        {
+            self.risk_gate
+                .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
+            *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+            return Err(err);
+        }
         match self
             .reconcile_startup_native_twaps(&all_instrument_ids)
             .await

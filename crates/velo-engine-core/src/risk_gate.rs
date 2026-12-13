@@ -241,6 +241,10 @@ struct RiskGateState {
     /// Set when the live intent DB was restored from backup (`db_meta.restored_requires_reconcile = 1`);
     /// blocks new opening orders fail-closed until startup reconciliation completes cleanly.
     restored_reconcile_required: bool,
+    /// Set while startup cleanup of authoritatively terminal persisted `order_intents` is pending
+    /// or failed; blocks new opening orders fail-closed (closing venue `opening_gate` and keeping
+    /// `RiskEngine` in `TradingState::Reducing`) while preserving safe cancel and reduce-only flow.
+    startup_intent_cleanup_blocked: bool,
     /// Set while a crash-recoverable `nuke` task is actively running (or loaded in an in-progress
     /// state on startup); prevents `resume` from unpausing mid-nuke.
     nuke_in_progress: bool,
@@ -486,6 +490,7 @@ impl RiskAdmissionGate {
     fn opening_blocked_locked(guard: &RiskGateState) -> bool {
         guard.settings.paused
             || guard.restored_reconcile_required
+            || guard.startup_intent_cleanup_blocked
             || guard.nuke_in_progress
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
@@ -537,6 +542,27 @@ impl RiskAdmissionGate {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.restored_reconcile_required = required;
+            Self::opening_blocked_locked(&guard)
+        };
+        self.sync_opening_gates(opening_blocked);
+    }
+
+    /// Returns `true` when startup cleanup of authoritatively terminal persisted `order_intents`
+    /// is still pending or failed fail-closed.
+    #[must_use]
+    pub fn startup_intent_cleanup_blocked(&self) -> bool {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .startup_intent_cleanup_blocked
+    }
+
+    /// Arms or clears the fail-closed startup terminal `order_intents` cleanup latch,
+    /// immediately syncing all registered venue `opening_gate`s.
+    pub fn set_startup_intent_cleanup_blocked(&self, blocked: bool) {
+        let opening_blocked = {
+            let mut guard = self.state.lock().expect("risk gate state poisoned");
+            guard.startup_intent_cleanup_blocked = blocked;
             Self::opening_blocked_locked(&guard)
         };
         self.sync_opening_gates(opening_blocked);
@@ -787,6 +813,12 @@ impl RiskAdmissionGate {
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
             ));
         }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
+            ));
+        }
         if let Some(limit) = guard.settings.max_market_exposure {
             if guard.twap_reconcile_required {
                 return Err(CommandError::new(
@@ -899,6 +931,12 @@ impl RiskAdmissionGate {
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
             ));
         }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
+            ));
+        }
         if let Some(limit) = guard.settings.max_market_exposure {
             if guard.twap_reconcile_required {
                 return Err(CommandError::new(
@@ -993,6 +1031,12 @@ impl RiskAdmissionGate {
             return Err(CommandError::new(
                 "reconciliation_required",
                 "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+            ));
+        }
+        if guard.startup_intent_cleanup_blocked {
+            return Err(CommandError::new(
+                "reconciliation_required",
+                "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
             ));
         }
         if let Some(limit) = guard.settings.max_order_notional
@@ -1522,6 +1566,7 @@ impl RiskAdmissionGate {
     pub fn account_reconcile_blocking(&self) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
         guard.restored_reconcile_required
+            || guard.startup_intent_cleanup_blocked
             || (guard.twap_reconcile_required && guard.settings.max_market_exposure.is_some())
     }
 
@@ -1714,6 +1759,12 @@ impl RiskAdmissionGate {
                 return Err(CommandError::new(
                     "reconciliation_required",
                     "Database was restored from backup; opening orders are blocked until startup reconciliation completes.",
+                ));
+            }
+            if guard.startup_intent_cleanup_blocked {
+                return Err(CommandError::new(
+                    "reconciliation_required",
+                    "Startup terminal order-intent cleanup has not completed; opening orders are blocked fail-closed.",
                 ));
             }
 
