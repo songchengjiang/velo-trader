@@ -5578,12 +5578,71 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
 mod tests {
     use std::{collections::HashMap, io::Write as _, time::Instant as StdInstant};
 
+    use futures_util::FutureExt as _;
+    use nautilus_model::data::Bar;
     use velo_command::{
         ipc::connect_sync,
         strategy_wire::{SyncWireReader, SyncWireWriter, decode_token_hex},
     };
 
     use super::*;
+
+    #[test]
+    fn live_market_feed_prioritizes_bars_and_keeps_each_open_input_readable() {
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let bar = Bar::new(
+            BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
+            Price::from("50000.0"),
+            Price::from("50001.0"),
+            Price::from("49999.0"),
+            Price::from("50000.0"),
+            Quantity::from("0.001"),
+            60_000_000_000u64.into(),
+            60_000_000_000u64.into(),
+        );
+        let quote = offline_paper_fixture_default_quote(instrument);
+
+        for close_bars_first in [true, false] {
+            let (market_tx, market_rx) = mpsc::channel(1);
+            let (bar_tx, bar_rx) = mpsc::channel(1);
+            let mut feed = MarketFeedStream::Live {
+                market_rx,
+                market_closed: false,
+                bar_rx: Some(bar_rx),
+            };
+            market_tx.try_send(BridgeMarketEvent::Quote(quote)).unwrap();
+            bar_tx.try_send(bar).unwrap();
+
+            assert!(matches!(
+                feed.next_market().now_or_never(),
+                Some(Some(BridgeMarketEvent::Bar(actual))) if actual == bar
+            ));
+
+            if close_bars_first {
+                drop(bar_tx);
+                assert!(matches!(
+                    feed.next_market().now_or_never(),
+                    Some(Some(BridgeMarketEvent::Quote(actual))) if actual == quote
+                ));
+                assert!(feed.next_market().now_or_never().is_none());
+                drop(market_tx);
+            } else {
+                drop(market_tx);
+                assert!(matches!(
+                    feed.next_market().now_or_never(),
+                    Some(Some(BridgeMarketEvent::Quote(actual))) if actual == quote
+                ));
+                assert!(feed.next_market().now_or_never().is_none());
+                bar_tx.try_send(bar).unwrap();
+                assert!(matches!(
+                    feed.next_market().now_or_never(),
+                    Some(Some(BridgeMarketEvent::Bar(actual))) if actual == bar
+                ));
+                drop(bar_tx);
+            }
+            assert!(matches!(feed.next_market().now_or_never(), Some(None)));
+        }
+    }
 
     #[test]
     fn host_env_whitelist_preserves_xdg_runtime_dir_on_unix_and_drops_secrets() {

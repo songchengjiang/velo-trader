@@ -125,5 +125,18 @@ jobs:
             --test step_01 --test step_02 --test step_03 --test step_06 --test step_10 \
             --test t1_1_smart_orders --test t1_2_strategy_controls \
             --test pr4_single_entry_daemon --test live_shutdown_regression \
+            --test candle_burst_observability \
             -- --test-threads=1 || test_status=$?
+          # Run the two startup IOC reconciliation fixtures from the live-node suite.
+          cargo test --locked --offline --no-fail-fast -p velod \
+            --test phase2_live_node -- --test-threads=1 --exact \
+            startup_reconcile_closes_terminal_reduce_only_ioc_with_remainder_and_preserves_fills \
+            startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_closed \
+            || test_status=$?
+          cargo test --locked --offline --no-fail-fast -p velod \
+            --test phase4_e2e_backtest_replay_paper -- --test-threads=1 --exact \
+            e2e_paper_amend_only_matches_available_quote_liquidity \
+            e2e_historical_input_rejects_invalid_parquet_without_replacing_valid_input \
+            e2e_replay_can_pause_and_stop_with_extremely_slow_speed \
+            || test_status=$?
           exit "$test_status"
