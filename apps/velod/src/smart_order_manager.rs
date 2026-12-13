@@ -48,6 +48,7 @@ use velo_command::{
 use velo_engine::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
     order_planner::PlanContext,
+    risk_gate::ParentChildValuation,
     smart_order_planner::{
         PlannedSmartOrder, build_child_order, build_smart_order_parent, parent_to_persisted,
         parent_to_summary, quote_tick_to_market_quote,
@@ -172,36 +173,37 @@ fn remove_awaiting_startup_reconcile_fields(
     removed
 }
 
-fn live_quote_price(
-    latest_quotes: &HashMap<InstrumentId, QuoteTick>,
-    ctx: &LiveNodeContext,
-    inst_id: InstrumentId,
-    side: OrderSide,
-) -> Option<Decimal> {
-    latest_quotes
-        .get(&inst_id)
-        .copied()
-        .or_else(|| ctx.cache.borrow().quote(&inst_id).copied())
-        .map(|q| match side {
-            OrderSide::Buy => q.ask_price.as_decimal(),
-            OrderSide::Sell => q.bid_price.as_decimal(),
-        })
-        .filter(|p| *p > Decimal::ZERO)
+fn child_valuation_from_price(
+    known_px: Option<Decimal>,
+    leaves_qty: Decimal,
+) -> ParentChildValuation {
+    let qty = leaves_qty.max(Decimal::ZERO);
+    match known_px.filter(|p| *p > Decimal::ZERO) {
+        Some(px) => ParentChildValuation::FixedNotional(qty * px),
+        None => ParentChildValuation::UnpricedQty(qty),
+    }
 }
 
-fn pending_child_notional(parent: &SmartOrderParent, live_quote_px: Option<Decimal>) -> Decimal {
+fn valuation_fixed_notional(valuation: ParentChildValuation) -> Decimal {
+    match valuation {
+        ParentChildValuation::FixedNotional(notional) => notional,
+        ParentChildValuation::UnpricedQty(_) => Decimal::ZERO,
+    }
+}
+
+fn pending_child_valuation(parent: &SmartOrderParent) -> Option<ParentChildValuation> {
     if parent.reduce_only {
-        return Decimal::ZERO;
+        return None;
     }
     let child_leaves =
         (parent.active_child_qty - parent.active_child_filled_qty).max(Decimal::ZERO);
-    let ref_px = parent
-        .active_child_price
-        .or(parent.price_bound)
-        .or(live_quote_px)
-        .filter(|p| *p > Decimal::ZERO)
-        .unwrap_or(Decimal::ONE);
-    child_leaves * ref_px
+    if child_leaves <= Decimal::ZERO {
+        return None;
+    }
+    Some(child_valuation_from_price(
+        parent.active_child_price.or(parent.price_bound),
+        child_leaves,
+    ))
 }
 
 /// Single-threaded `LocalSet` manager for `Chase`, `Swarm`, and `LocalTwap` parent orders.
@@ -1657,9 +1659,15 @@ impl SmartOrderManager {
 
             // 2. Reconcile any in-flight active child order (including offline partial fills)
             //    against Cache & order_intents so we NEVER double-submit an already-dispatched slice!
-            let mut recovered_open_child: Option<(ClientOrderId, Decimal, Decimal)> = None;
+            let mut recovered_open_child: Option<(
+                ClientOrderId,
+                Decimal,
+                Decimal,
+                ParentChildValuation,
+            )> = None;
             let mut recovered_open_cid_str: Option<String> = None;
-            let mut deferred_missing_child: Option<(ClientOrderId, Decimal)> = None;
+            let mut deferred_missing_child: Option<(ClientOrderId, Option<ParentChildValuation>)> =
+                None;
             let mut open_order_px: Option<Decimal> = None;
             if let Some(active_cid_str) = parent.active_child_id.clone() {
                 let active_cid = ClientOrderId::from(active_cid_str.as_str());
@@ -1724,12 +1732,17 @@ impl SmartOrderManager {
                             }
                             recovered_open_cid_str = Some(active_cid_str.clone());
                             open_order_px = px.filter(|p| *p > Decimal::ZERO);
-                            let open_ref_px = open_order_px
+                            let open_known_px = open_order_px
                                 .or(parent.active_child_price)
                                 .or(parent.price_bound)
+                                .filter(|p| *p > Decimal::ZERO);
+                            let open_ref_px = open_known_px
                                 .or(live_quote_px)
                                 .filter(|p| *p > Decimal::ZERO);
+                            let open_valuation =
+                                child_valuation_from_price(open_known_px, leaves_qty);
                             if !parent.reduce_only
+                                && !transient_startup_reconcile
                                 && settings.max_market_exposure.is_some()
                                 && open_ref_px.is_none()
                             {
@@ -1739,10 +1752,22 @@ impl SmartOrderManager {
                                         "Halted on startup: missing authoritative price for open child {active_cid_str} under max_market_exposure"
                                     ),
                                 );
+                                if leaves_qty > Decimal::ZERO {
+                                    ctx.risk_gate.restore_closing_parent_child(
+                                        &parent.parent_id,
+                                        inst_id,
+                                        active_cid,
+                                        open_valuation,
+                                    );
+                                }
                             } else if leaves_qty > Decimal::ZERO {
                                 let px_for_notional = open_ref_px.unwrap_or(Decimal::ONE);
-                                recovered_open_child =
-                                    Some((active_cid, leaves_qty, leaves_qty * px_for_notional));
+                                recovered_open_child = Some((
+                                    active_cid,
+                                    leaves_qty,
+                                    leaves_qty * px_for_notional,
+                                    open_valuation,
+                                ));
                             }
                         }
                     }
@@ -1755,19 +1780,8 @@ impl SmartOrderManager {
                             // `st.children` so deferred startup recovery AND late order events
                             // reconcile it cleanly without prematurely halting it.
                             parent.awaiting_cancel_confirm = false;
-                            let pending_notional = pending_child_notional(&parent, live_quote_px);
-                            if !parent.reduce_only
-                                && (parent.is_strategy_owned()
-                                    || parent.status == SmartOrderStatus::Canceling)
-                            {
-                                ctx.risk_gate.restore_closing_parent_child(
-                                    &parent.parent_id,
-                                    inst_id,
-                                    active_cid,
-                                    pending_notional,
-                                );
-                            }
-                            deferred_missing_child = Some((active_cid, pending_notional));
+                            let pending_val = pending_child_valuation(&parent);
+                            deferred_missing_child = Some((active_cid, pending_val));
                         } else if parent.status == SmartOrderStatus::Canceling
                             && !pending_intent_cids.contains(&active_cid)
                         {
@@ -1853,19 +1867,72 @@ impl SmartOrderManager {
 
             // 4. Restore remaining opening budget in RiskAdmissionGate without double-counting an
             //    already-open Cache child or consuming submit rate-limit tokens.
-            //    For `Canceling` parents (including cancel-interrupted strategy parents), ONLY
-            //    restore the open child's closing reservation so it releases strictly once when
-            //    the open child reaches terminal state!
-            if !defer_opening_restore
+            //    - When parked in `awaiting_startup_reconcile` (`defer_opening_restore`), install a
+            //      conservative temporary reservation for EVERY non-`reduce_only` parent (manual
+            //      `Active`/`Paused`, `Canceling`, and strategy-owned alike) so exposure stays
+            //      enforced even if deferred SQLite recovery transiently fails after account `Ready`.
+            //    - For `Canceling` parents (including cancel-interrupted strategy parents), ONLY
+            //      restore the open child's closing reservation so it releases strictly once when
+            //      the open child reaches terminal state!
+            if defer_opening_restore && parent.status.is_active() && !parent.reduce_only {
+                let deferred_active =
+                    !parent.is_strategy_owned() && parent.status != SmartOrderStatus::Canceling;
+                // Only pre-reserve a child in `RiskAdmissionGate` while parked when the child is
+                // absent from `Cache` (`deferred_missing_child`) or open in `Cache` without a
+                // fixed order/bound price (`UnpricedQty`). A priced limit child already open in
+                // `Cache` is already counted directly by `observed_market_exposure(&ctx.cache)`.
+                let child_arg = deferred_missing_child
+                    .and_then(|(cid, val)| val.map(|v| (cid, v)))
+                    .or_else(|| {
+                        recovered_open_child.and_then(|(cid, _, _, val)| {
+                            matches!(val, ParentChildValuation::UnpricedQty(_))
+                                .then_some((cid, val))
+                        })
+                    });
+                let child_leaves = if let Some((_, leaves, _, _)) = recovered_open_child {
+                    leaves
+                } else if deferred_missing_child.is_some() {
+                    (parent.active_child_qty - parent.active_child_filled_qty).max(Decimal::ZERO)
+                } else {
+                    Decimal::ZERO
+                };
+                let unallocated_qty = (parent.remaining_qty - child_leaves).max(Decimal::ZERO);
+                let (unalloc_fixed, unalloc_unpriced) =
+                    if deferred_active && unallocated_qty > Decimal::ZERO {
+                        match open_order_px
+                            .or(parent.active_child_price)
+                            .or(parent.price_bound)
+                            .filter(|p| *p > Decimal::ZERO)
+                        {
+                            Some(px) => (unallocated_qty * px, Decimal::ZERO),
+                            None => (Decimal::ZERO, unallocated_qty),
+                        }
+                    } else {
+                        (Decimal::ZERO, Decimal::ZERO)
+                    };
+                if unalloc_fixed > Decimal::ZERO
+                    || unalloc_unpriced > Decimal::ZERO
+                    || child_arg.is_some()
+                {
+                    ctx.risk_gate.restore_deferred_parent_reservation(
+                        &parent.parent_id,
+                        inst_id,
+                        deferred_active,
+                        unalloc_fixed,
+                        unalloc_unpriced,
+                        child_arg,
+                    );
+                }
+            } else if !defer_opening_restore
                 && parent.status == SmartOrderStatus::Canceling
                 && !parent.reduce_only
             {
-                if let Some((open_cid, _, open_notional)) = recovered_open_child {
+                if let Some((open_cid, _, _, open_valuation)) = recovered_open_child {
                     ctx.risk_gate.restore_closing_parent_child(
                         &parent.parent_id,
                         inst_id,
                         open_cid,
-                        open_notional,
+                        open_valuation,
                     );
                 }
             } else if !defer_opening_restore
@@ -1874,7 +1941,7 @@ impl SmartOrderManager {
                 && parent.remaining_qty > Decimal::ZERO
             {
                 let open_leaves_qty =
-                    recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _)| leaves);
+                    recovered_open_child.map_or(Decimal::ZERO, |(_, leaves, _, _)| leaves);
                 let unallocated_qty = (parent.remaining_qty - open_leaves_qty).max(Decimal::ZERO);
                 let authoritative_px = open_order_px
                     .or(parent.active_child_price)
@@ -1891,7 +1958,7 @@ impl SmartOrderManager {
                     let effective_ref_px = authoritative_px.unwrap_or(Decimal::ONE);
                     let unallocated_notional = unallocated_qty * effective_ref_px;
                     let open_child_arg =
-                        recovered_open_child.map(|(cid, _, notional)| (cid, notional));
+                        recovered_open_child.map(|(cid, _, notional, _)| (cid, notional));
                     if unallocated_notional > Decimal::ZERO || open_child_arg.is_some() {
                         let restore_res = {
                             let cache = ctx.cache.borrow();
@@ -1912,6 +1979,14 @@ impl SmartOrderManager {
                                     err.message
                                 ),
                             );
+                            if let Some((open_cid, _, _, open_valuation)) = recovered_open_child {
+                                ctx.risk_gate.restore_closing_parent_child(
+                                    &parent.parent_id,
+                                    inst_id,
+                                    open_cid,
+                                    open_valuation,
+                                );
+                            }
                         }
                     }
                 }
@@ -1953,17 +2028,33 @@ impl SmartOrderManager {
                 if defer_opening_restore && parent.status.is_active() {
                     awaiting_startup_reconcile.insert(parent_id.clone());
                 }
-                let has_deferred_closing_reservation = !parent.reduce_only
-                    && deferred_missing_child.is_some()
-                    && (parent.is_strategy_owned() || parent.status == SmartOrderStatus::Canceling);
+                let has_deferred_child_reservation = !parent.reduce_only
+                    && parent.status.is_active()
+                    && (deferred_missing_child.is_some_and(|(_, val)| val.is_some())
+                        || recovered_open_child.is_some_and(|(_, _, _, val)| {
+                            matches!(val, ParentChildValuation::UnpricedQty(_))
+                        }));
                 let open_child_entry = recovered_open_child
-                    .map(|(cid, _, notional)| (cid, notional))
+                    .map(|(cid, _, notional, val)| {
+                        (
+                            cid,
+                            if defer_opening_restore {
+                                valuation_fixed_notional(val)
+                            } else {
+                                notional
+                            },
+                        )
+                    })
                     .or_else(|| {
                         recovered_open_cid_str
                             .as_deref()
                             .map(|cid_str| (ClientOrderId::from(cid_str), Decimal::ZERO))
                     })
-                    .or(deferred_missing_child);
+                    .or_else(|| {
+                        deferred_missing_child.map(|(cid, val)| {
+                            (cid, val.map_or(Decimal::ZERO, valuation_fixed_notional))
+                        })
+                    });
                 if let Some((open_cid, open_notional)) = open_child_entry
                     && (parent.status.is_active() || redrive_cancel_cid.is_some())
                 {
@@ -1972,8 +2063,8 @@ impl SmartOrderManager {
                         ChildTrack {
                             parent_id: parent_id.clone(),
                             allocated_notional: if parent.reduce_only
-                                || (!parent.status.is_active() && !has_deferred_closing_reservation)
-                                || (defer_opening_restore && !has_deferred_closing_reservation)
+                                || (!parent.status.is_active() && !has_deferred_child_reservation)
+                                || (defer_opening_restore && !has_deferred_child_reservation)
                             {
                                 Decimal::ZERO
                             } else {
@@ -2216,18 +2307,17 @@ impl SmartOrderManager {
                                 );
                             }
                             parent.awaiting_cancel_confirm = true;
-                            let ref_px = px
-                                .or(parent.active_child_price)
-                                .or(parent.price_bound)
-                                .filter(|p| *p > Decimal::ZERO)
-                                .unwrap_or(Decimal::ONE);
-                            let open_notional = leaves_qty * ref_px;
-                            if !parent.reduce_only {
+                            let open_valuation = child_valuation_from_price(
+                                px.or(parent.active_child_price).or(parent.price_bound),
+                                leaves_qty,
+                            );
+                            let open_notional = valuation_fixed_notional(open_valuation);
+                            if !parent.reduce_only && leaves_qty > Decimal::ZERO {
                                 ctx.risk_gate.restore_closing_parent_child(
                                     &parent.parent_id,
                                     inst_id,
                                     active_cid,
-                                    open_notional,
+                                    open_valuation,
                                 );
                             }
                             redrive_cid = Some((active_cid, active_cid_str, open_notional));
@@ -2244,22 +2334,18 @@ impl SmartOrderManager {
                                 // keep `awaiting_cancel_confirm = false` so late `OrderAccepted`
                                 // or later Cache population automatically dispatches one cancel.
                                 parent.awaiting_cancel_confirm = false;
-                                let live_quote_px = live_quote_price(
-                                    &self.state.borrow().latest_quotes,
-                                    ctx,
-                                    inst_id,
-                                    parent.side,
-                                );
                                 let pending_notional =
-                                    pending_child_notional(&parent, live_quote_px);
-                                if !parent.reduce_only {
-                                    ctx.risk_gate.restore_closing_parent_child(
-                                        &parent.parent_id,
-                                        inst_id,
-                                        active_cid,
-                                        pending_notional,
-                                    );
-                                }
+                                    if let Some(valuation) = pending_child_valuation(&parent) {
+                                        ctx.risk_gate.restore_closing_parent_child(
+                                            &parent.parent_id,
+                                            inst_id,
+                                            active_cid,
+                                            valuation,
+                                        );
+                                        valuation_fixed_notional(valuation)
+                                    } else {
+                                        Decimal::ZERO
+                                    };
                                 pending_missing_notional = Some(pending_notional);
                             } else {
                                 if let Some(track) =
@@ -2490,7 +2576,16 @@ impl SmartOrderManager {
                                 reason: None,
                             },
                         };
-                        self.state.borrow_mut().children.remove(&active_cid);
+                        if let Some(track) = self.state.borrow_mut().children.remove(&active_cid) {
+                            let unfilled = (track.allocated_notional - track.filled_notional)
+                                .max(Decimal::ZERO);
+                            ctx.risk_gate.settle_parent_child(
+                                &parent_id,
+                                &active_cid,
+                                track.filled_notional,
+                                unfilled,
+                            );
+                        }
                         parent.reconcile_recovered_child_event(ev, now_ms);
                     }
                     Some((_, false, filled_qty, leaves_qty, px)) => {
@@ -2813,22 +2908,21 @@ impl SmartOrderManager {
                     );
                 }
                 parent.awaiting_cancel_confirm = true;
-                let ref_px = px
-                    .or(parent.active_child_price)
-                    .or(parent.price_bound)
-                    .filter(|p| *p > Decimal::ZERO)
-                    .unwrap_or(Decimal::ONE);
+                let open_valuation = child_valuation_from_price(
+                    px.or(parent.active_child_price).or(parent.price_bound),
+                    leaves_qty,
+                );
                 let open_notional = if parent.reduce_only {
                     Decimal::ZERO
                 } else {
-                    leaves_qty * ref_px
+                    valuation_fixed_notional(open_valuation)
                 };
-                if !parent.reduce_only {
+                if !parent.reduce_only && leaves_qty > Decimal::ZERO {
                     ctx.risk_gate.restore_closing_parent_child(
                         &parent.parent_id,
                         inst_id,
                         active_cid,
-                        open_notional,
+                        open_valuation,
                     );
                 }
                 let parent_id = parent.parent_id.clone();
@@ -2865,21 +2959,18 @@ impl SmartOrderManager {
                     // and its active child tracked until deferred recovery or a late order event
                     // confirms terminal state. No cancel has been dispatched yet.
                     parent.awaiting_cancel_confirm = false;
-                    let live_quote_px = live_quote_price(
-                        &self.state.borrow().latest_quotes,
-                        ctx,
-                        inst_id,
-                        parent.side,
-                    );
-                    let pending_notional = pending_child_notional(&parent, live_quote_px);
-                    if !parent.reduce_only {
+                    let pending_notional = if let Some(valuation) = pending_child_valuation(&parent)
+                    {
                         ctx.risk_gate.restore_closing_parent_child(
                             &parent.parent_id,
                             inst_id,
                             active_cid,
-                            pending_notional,
+                            valuation,
                         );
-                    }
+                        valuation_fixed_notional(valuation)
+                    } else {
+                        Decimal::ZERO
+                    };
                     let mut st = self.state.borrow_mut();
                     let ManagerState {
                         parents,
@@ -2913,7 +3004,6 @@ impl SmartOrderManager {
                 let ManagerState {
                     parents,
                     children,
-                    latest_quotes,
                     last_persist_errors,
                     next_persist_retry_at,
                     ..
@@ -2951,16 +3041,18 @@ impl SmartOrderManager {
                     // `RiskAdmissionGate` so the unconfirmed in-flight child counts against
                     // `max_market_exposure` and settles strictly once on terminal confirmation.
                     parent.awaiting_cancel_confirm = false;
-                    let live_quote_px = live_quote_price(latest_quotes, ctx, inst_id, parent.side);
-                    let pending_notional = pending_child_notional(&parent, live_quote_px);
-                    if !parent.reduce_only {
+                    let pending_notional = if let Some(valuation) = pending_child_valuation(&parent)
+                    {
                         ctx.risk_gate.restore_closing_parent_child(
                             &parent.parent_id,
                             inst_id,
                             active_cid,
-                            pending_notional,
+                            valuation,
                         );
-                    }
+                        valuation_fixed_notional(valuation)
+                    } else {
+                        Decimal::ZERO
+                    };
                     let track = children.entry(active_cid).or_insert(ChildTrack {
                         parent_id: parent.parent_id.clone(),
                         allocated_notional: pending_notional,
@@ -3232,6 +3324,16 @@ impl SmartOrderManager {
                         (cum, closed)
                     }
                 };
+                if !is_closed {
+                    let remaining_leaves = (parent_child_qty
+                        - cum_filled_qty.max(parent_child_filled))
+                    .max(Decimal::ZERO);
+                    ctx.risk_gate.update_parent_child_unpriced_leaves(
+                        &parent_id,
+                        &cid,
+                        remaining_leaves,
+                    );
+                }
                 Some((
                     ChildOrderEvent::Filled {
                         client_order_id: cid.to_string(),
