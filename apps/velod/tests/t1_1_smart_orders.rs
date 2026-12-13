@@ -50,7 +50,7 @@ use velo_engine::{
 };
 use velo_venues::{VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry};
 use velod::{
-    live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost, LiveNodeHostConfig},
+    live_host::{LIVE_NODE_TEST_LOCK, LiveNodeContext, LiveNodeHost, LiveNodeHostConfig},
     smart_order_manager::SmartOrderManager,
 };
 
@@ -3549,6 +3549,56 @@ fn mock_live_recovery_cancels_open_child_of_persisted_halted_parent_and_clears_a
     });
 }
 
+async fn assert_expiry_write_rejected(
+    ctx: &LiveNodeContext,
+    mgr: &SmartOrderManager,
+    raw_conn: &rusqlite::Connection,
+    parent_id: &str,
+    injected_error: &str,
+) {
+    let committed_status = || {
+        raw_conn
+            .query_row(
+                "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                [parent_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(committed_status(), "active");
+    let fence = ctx.intent_db.as_ref().unwrap().persistence_fence();
+    let mut seq = fence.current_seq() + 1;
+    mgr.set_test_clock_ms(Some(102_500));
+    // This TWAP is the only parent due to expire. Wait for the writer's rejection
+    // from the expiry-only trigger before performing either read.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Err(error) = fence.wait_persisted(seq).await
+                && error.contains(injected_error)
+            {
+                break;
+            }
+            seq += 1;
+        }
+    })
+    .await
+    .expect("SQLite did not reject the TWAP expiry update");
+    assert_eq!(committed_status(), "active");
+    let visible = mgr
+        .query_parents(Some("BTC"))
+        .unwrap()
+        .into_iter()
+        .find(|parent| parent.parent_id == parent_id)
+        .expect("query must still include the TWAP");
+    eprintln!(
+        "rejected TWAP expiry: SQLite=active, query={}",
+        visible.status
+    );
+    assert_eq!(visible.status, "active");
+    assert_eq!(visible.filled_qty, dec("0.005"));
+    assert!(mgr.has_active_parents());
+}
+
 #[test]
 fn live_background_tick_retries_terminal_persist_and_releases_budget_without_cancel_algo() {
     let _guard = LIVE_NODE_TEST_LOCK
@@ -3663,23 +3713,14 @@ fn live_background_tick_retries_terminal_persist_and_releases_budget_without_can
                 )
                 .unwrap();
 
-            mgr.set_test_clock_ms(Some(102_500));
-            timeout(Duration::from_secs(3), async {
-                loop {
-                    let p = mgr
-                        .query_parents(Some("BTC"))
-                        .unwrap()
-                        .into_iter()
-                        .find(|a| a.parent_id == twap_id)
-                        .unwrap();
-                    if p.status == "expired" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
-            })
-            .await
-            .expect("LocalTwap did not expire past deadline");
+            assert_expiry_write_rejected(
+                &ctx,
+                &mgr,
+                &raw_conn,
+                &twap_id,
+                "injected_expired_persist_fail",
+            )
+            .await;
 
             // While SQLite is unwritable, parent reservation MUST remain pinned (~$250), blocking
             // an unrelated $200 opening order ($250 pos + $250 reserved + $200 new > $600)!
@@ -3727,6 +3768,12 @@ fn live_background_tick_retries_terminal_persist_and_releases_budget_without_can
             })
             .await
             .expect("background tick did not retry terminal SQLite persist and release budget");
+            assert!(
+                mgr.query_parents(Some("BTC"))
+                    .unwrap()
+                    .iter()
+                    .any(|parent| { parent.parent_id == twap_id && parent.status == "expired" })
+            );
 
             // Now the unrelated $200 opening order ($250 pos + $0 reserved + $160 <= $600) SUCCEEDS!
             let ok_chase = ctx
@@ -4071,23 +4118,14 @@ fn live_continuous_10ms_quote_stream_does_not_starve_terminal_persist_retry() {
                 )
                 .unwrap();
 
-            mgr.set_test_clock_ms(Some(102_500));
-            timeout(Duration::from_secs(3), async {
-                loop {
-                    let p = mgr
-                        .query_parents(Some("BTC"))
-                        .unwrap()
-                        .into_iter()
-                        .find(|a| a.parent_id == twap_id)
-                        .unwrap();
-                    if p.status == "expired" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
-            })
-            .await
-            .expect("LocalTwap did not expire");
+            assert_expiry_write_rejected(
+                &ctx,
+                &mgr,
+                &raw_conn,
+                &twap_id,
+                "injected_starve_expired_fail",
+            )
+            .await;
 
             let reserved_with_pending = ctx
                 .risk_gate
@@ -4158,6 +4196,12 @@ fn live_continuous_10ms_quote_stream_does_not_starve_terminal_persist_retry() {
             })
             .await
             .expect("continuous quote stream starved terminal SQLite persistence retry");
+            assert!(
+                mgr.query_parents(Some("BTC"))
+                    .unwrap()
+                    .iter()
+                    .any(|parent| { parent.parent_id == twap_id && parent.status == "expired" })
+            );
 
             // Confirm quotes were actively flowing the entire time recovery occurred!
             assert!(
@@ -4462,38 +4506,40 @@ fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resu
                 let mgr = Rc::new(SmartOrderManager::new());
                 mgr.set_test_clock_ms(Some(115_000));
                 mgr.attach_context(&ctx);
+                let db = ctx.intent_db.as_ref().unwrap();
+                let fence = db.persistence_fence();
+                let halt_seq = fence.current_seq() + 1;
                 mgr.recover_from_db().await.unwrap();
 
-                // Parent is Halted in memory, retry is armed (`has_active_parents() == true`),
-                // and SQLite still holds `active` while writes fail!
-                let mem_parent = mgr
-                    .query_parents(Some("BTC"))
-                    .unwrap()
-                    .into_iter()
-                    .find(|a| a.parent_id == tid)
-                    .unwrap();
-                assert_eq!(mem_parent.status, "halted");
-                assert!(
-                    mem_parent
-                        .last_error
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("risk reservation rejected"),
-                    "expected risk reservation rejection, got {:?}",
-                    mem_parent.last_error
-                );
+                // Recovery attempted one write for this parent and received the trigger error.
+                assert_eq!(fence.current_seq(), halt_seq);
+                let rejected = fence.wait_persisted(halt_seq).await.unwrap_err();
+                assert!(rejected.contains("injected_rec_halt_fail"), "{rejected}");
+                let committed_status = || {
+                    raw_conn
+                        .query_row(
+                            "SELECT status FROM smart_order_parents WHERE parent_id = ?1",
+                            [&tid],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .unwrap()
+                };
+                let visible_parent = || {
+                    mgr.query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|parent| parent.parent_id == tid)
+                        .expect("query must still include the recovered TWAP")
+                };
+                assert_eq!(committed_status(), "active");
+                let visible = visible_parent();
+                eprintln!("rejected recovery halt: SQLite=active, query={}", visible.status);
+                assert_eq!(visible.status, "active");
+                assert!(visible.last_error.is_none());
                 assert!(
                     mgr.has_active_parents(),
                     "failed terminal halt write during recover_from_db must arm retry and keep has_active_parents() true"
                 );
-                let db = ctx.intent_db.as_ref().unwrap();
-                let row_during_fault = db
-                    .load_smart_order_parents(10)
-                    .unwrap()
-                    .into_iter()
-                    .find(|r| r.parent_id == tid)
-                    .unwrap();
-                assert_eq!(row_during_fault.status, "active");
 
                 // Restore SQLite writability WITHOUT any child event or `cancel algo` ->
                 // background driver MUST automatically persist `halted` and clear retry state!
@@ -4503,13 +4549,7 @@ fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resu
 
                 timeout(Duration::from_secs(3), async {
                     loop {
-                        let db_status = db
-                            .load_smart_order_parents(10)
-                            .unwrap()
-                            .into_iter()
-                            .find(|r| r.parent_id == tid)
-                            .map(|r| r.status);
-                        if db_status.as_deref() == Some("halted")
+                        if committed_status() == "halted"
                             && db.load_active_smart_order_parents().unwrap().is_empty()
                             && !mgr.has_active_parents()
                         {
@@ -4520,6 +4560,17 @@ fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resu
                 })
                 .await
                 .expect("driver loop did not automatically persist Halted recovery row after DB recovery");
+                let halted = visible_parent();
+                assert_eq!(halted.status, "halted");
+                assert!(
+                    halted
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("risk reservation rejected"),
+                    "expected risk reservation rejection, got {:?}",
+                    halted.last_error
+                );
 
                 mgr.shutdown().await;
                 Ok(())
