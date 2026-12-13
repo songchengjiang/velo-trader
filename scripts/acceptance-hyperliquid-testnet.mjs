@@ -178,10 +178,10 @@ export class Session {
       await this.wait(0, (row) => row.event === "process_ready",
         75_000, `${this.network.name} read-only startup`);
       const connectStart = this.records.length;
-      const { result, exitCode } = await this.command("connect", false, 45_000);
-      assert.equal(exitCode, 0, `${this.network.name} connect: CLI reported failure`);
-      assert.equal(result.exchange?.kind, "account_connection", `${this.network.name} connect: unexpected response`);
-      assert.equal(result.exchange?.data?.connected, true, `${this.network.name} connect: execution did not activate`);
+      const { stdout } = await exec(this.binary("velo"), [
+        "start", "--environment", this.network.name, "--connect", "-d",
+      ], { cwd: this.cwd, env: this.cliEnv, windowsHide: true, timeout: 50_000 });
+      assert.match(stdout, /\bmode=LIVE\b/, `${this.network.name} --connect did not activate execution`);
       await this.wait(connectStart, (row) => row.event === `${this.network.name}_execution_ready`,
         75_000, `${this.network.name} execution activation`);
     } catch (error) {
@@ -1521,9 +1521,9 @@ async function verifyEvidence() {
 if (isMainModule) {
   if (args.help || (!args.execute && !args["verify-evidence"])) {
     console.log(
-      "Phase 1 Hyperliquid Online Regression Runner (UX-1 `connect` hot-swap + isolated SQLite v3 state)\n" +
+      "Phase 1 Hyperliquid Online Regression Runner (live connection + isolated SQLite v3 state)\n" +
       "Note: `velod` starts read-only by default (no `--execute` flag on `velo`/`velod`); this runner\n" +
-      "activates live execution via DSL `connect` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
+      "activates live execution via `velo start --connect -d` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
       "Usage:\n" +
       "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
       "[--case all|lifecycle|twap|protection|risk] [--protection-wait-seconds <1..900>]\n" +

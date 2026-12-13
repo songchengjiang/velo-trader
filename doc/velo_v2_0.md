@@ -187,7 +187,7 @@ registerCommand({
 3. **一键多核无头回测、参数寻优与历史演练：**
    * **无头并行回测（已落地）**：`velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [--json]`（别名 `velo bt run ...`）直接透传至无状态 `velo-runner run`，在进程内通过 V8 + Nautilus `BacktestEngine` 全速执行，零 IPC、零 Daemon、跑完即退释放全部内存，天然支持脚本/寻优多核多进程完全并行化（原交互式回测模式与交互式 `backtest` DSL 已移除）。同一时刻先交付已可见数据，再经 `NextFrameCommandBuffer` 在下一帧或设定 `--latency-ms` 延迟之后撮合。
    * **参数寻优（规划扩展）**：`velo opt hl_grid @fast=5..30:5 @slow=50..200:25 --metric sharpe` 将基于无头多进程 `velo-runner run` 按时间划分训练与样本外验证区间。报告记录数据清单与缺口、品种规则、引擎及策略版本、参数、费用模型、时钟与随机种子。候选参数经纸面复验和用户确认后按版本提交到实盘。
-   * **交互倍速回放（已落地）**：`velo --environment replay` 自动托管单例 `velod`（免 `--execute`，零实盘签名权限），通过 `replay input/account/start/pause/resume/stop` 节流回放并支持隔离 `velo-runner` 子进程策略与手工演练。同一份输入重放两次，订单、成交、持仓及摘要须一致。
+   * **交互倍速回放（已落地）**：`velo start --environment replay` 自动托管单例 `velod`（免 `--execute`，零实盘签名权限），通过 `replay input/account/start/pause/resume/stop` 节流回放并支持隔离 `velo-runner` 子进程策略与手工演练。同一份输入重放两次，订单、成交、持仓及摘要须一致。
 
 ### 3.4 多屏快捷键、硬件外设与防误触机制
 

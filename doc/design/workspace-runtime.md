@@ -36,8 +36,8 @@ Tauri Rust 宿主负责连接 `velod`、管理会话和显示可信确认界面�
 M9 覆盖**单入口 `velo` 托管生命周期**（`apps/cli/src/daemon.rs`）、**统一数据目录**（`crates/velo-command/src/data_dir.rs`）以及 `apps/velod` 的单线程 `tokio::task::LocalSet` 托管运行（Task A：`LiveNode::run_with_mode(NodeRunMode::Hosted)`，`DISPATCHES_PER_YIELD = 64` 防止高频行情饿死同线程 IPC；Task B：`LocalListener` IPC + `VeloStrategySupervisor` + `Controller`；Task C：优雅停机协调器，依次停止策略、关闭 IPC、停止 `LiveNode` 并排空在途事件与落盘）、独立线程 `BacktestHost`（`replay_manager.rs`）、极简 SQLite WAL 存储（`crates/velo-engine/src/intent_db.rs`）与非阻塞 JSON 报告线程（`reporting.rs`）。密钥仅经 `CredentialsStore` 加载并在调试输出脱敏，交易签名由 M2 在当前执行域完成。
 
 - **单入口 `velo` 与多客户端共享单例 `velod`**：
-  - 对 `paper`/`replay`/`testnet`/`mainnet`，`velo` 执行“先连后启”：优先连接同环境 `velod`；未运行时拉起同目录后台 detached 单例 `velod`（`testnet`/`mainnet` 严格以公开只读模式启动，绝不隐式开启 `--execute`；本地 `replay` 免 `--execute`），并以 `DaemonInfo` 应用层探活（上限 25s，覆盖 `LiveNode` 20s 启动窗口；同时检查 `child.try_wait()` 快速输出失败日志）。第 2..N 个 `velo` 直接附着到同一 `velod`（最多 32 并发客户端），共享风控、`halt`、策略与 `replay` 状态，各自保留独立 `use <symbol>` 选品；关闭任一 `velo` 不影响后台 `velod` 与其他窗口。
-  - 顶层控制子命令：`velo start [velod 参数]`（发现已运行实例的 `execute_enabled`/`offline`/`book_feed` 不一致时拒绝覆盖并提示先 `velo stop`）、`velo stop [--environment <env>]`（默认 `paper`，发送 `Shutdown` 并在释放 permit 后等待端点彻底释放上限 35s）、`velo status [--environment <env>]`、`velo backtest run ...` / `velo bt run ...`（透传至 `velo-runner run`）。
+  - 对 `paper`/`replay`/`testnet`/`mainnet`，`velo start` 和单次 DSL 命令执行“先连后启”：优先连接同环境 `velod`；未运行时拉起同目录后台 detached 单例 `velod`（新 `testnet`/`mainnet` 服务以公开只读模式启动），并以 `DaemonInfo` 应用层探活（上限 25s，覆盖 `LiveNode` 20s 启动窗口；同时检查 `child.try_wait()` 快速输出失败日志）。第 2..N 个 `velo` 直接附着到同一 `velod`（最多 32 并发客户端），共享风控、`halt`、策略与 `replay` 状态，各自保留独立 `use <symbol>` 选品；关闭任一 `velo` 不影响后台 `velod` 与其他窗口。
+  - 顶层控制子命令：`velo start [选项]`（启动或附着到同环境的守护进程，终端中进入交互。`--connect` 等待账户连接和启动对账，`-d` 只执行启动步骤。服务设置不兼容时提示先 `velo stop`）、`velo stop [--environment <env>]`（默认 `paper`，发送 `Shutdown` 并在释放 permit 后等待端点彻底释放上限 35s）、`velo status [--environment <env>]`、`velo backtest run ...` / `velo bt run ...`（透传至 `velo-runner run`）。
   - **外置托管兼容**：`velod` 保持零新增用户 CLI 参数，继续支持 systemd、云主机或 Tauri 桌面直接托管；若已有外置 `velod` 监听同一端点，`velo` 直接附着而不重复拉起。
 - **统一持久化数据目录 `<velo_data_dir>`**：
   - 优先读取 `VELO_DATA_DIR`，未设置时默认 Unix `~/.velo`（目录 `0o700`、文件 `0o600`）或 Windows `%LOCALAPPDATA%\velo`。
@@ -47,7 +47,7 @@ M9 覆盖**单入口 `velo` 托管生命周期**（`apps/cli/src/daemon.rs`）�
 
 | 生命周期 | 处理方式 |
 | --- | --- |
-| 启动 | 校验 CLI 参数（`--environment`、`--execute`/`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、风控限额）与环境变量；绑定当前用户隔离的 IPC 端点（操作系统保证单实例互斥）；实盘核查旧 `cwd` Intent DB 防丢单保护；装配 `LiveNodeHost` 或 `ReplayJobManager`；等待引擎就绪与启动对账（实盘模式执行 CLOID 未决单恢复与原生 TWAP / HIP-3 全清算所仓位同步），随后输出 `process_ready`（及实盘就绪事件）并开放 IPC 受理 |
+| 启动 | 校验 CLI 参数（`--environment`、`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、风控限额）与环境变量；绑定当前用户隔离的 IPC 端点（操作系统保证单实例互斥）；实盘核查旧 `cwd` Intent DB 防丢单保护；装配 `LiveNodeHost` 或 `ReplayJobManager`；等待引擎就绪与启动对账（实盘模式执行 CLOID 未决单恢复与原生 TWAP / HIP-3 全清算所仓位同步），随后输出 `process_ready`（及实盘就绪事件）并开放 IPC 受理 |
 | 停机 | 收到 `velo stop`（IPC `Shutdown` 先回 `ShutdownAck` 并立即释放连接 permit 防信号量死锁）、中断信号或 `--shutdown-on-stdin-eof` 时进入 Task C 排空：依次停止所有 `velo-runner` 策略子进程、关闭 IPC 监听并等待在途请求结束、调用 `LiveNodeHandle::stop()` 排空引擎事件、冲刷 `VeloIntentDatabase` 后台写入与 WAL checkpoint 后正常退出 |
 | 升级与还原 | 保持 `velo`、`velod` 与 `velo-runner` 同版本构建（CLI IPC v7.0 + `strategy_wire` v1）。备份与还原操作前排空在途写操作；后续多客户端与云端交接阶段（M10）还原旧备份时生成新执行代次、撤销旧会话并重新对账 |
 

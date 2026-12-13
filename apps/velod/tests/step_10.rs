@@ -13,14 +13,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1055,10 +1054,6 @@ impl TestEnv {
         );
         (out.status.code(), stdout, stderr)
     }
-
-    fn spawn_interactive(&self, args: &[&str]) -> InteractiveCli {
-        InteractiveCli::spawn(self, args)
-    }
 }
 
 impl Drop for TestEnv {
@@ -1125,120 +1120,6 @@ impl Drop for TestEnv {
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-        }
-    }
-}
-
-/// Interactive `velo` REPL subprocess with line-buffered stdout/stderr readers and RAII kill guard.
-struct InteractiveCli {
-    child: Child,
-    stdout: Receiver<String>,
-    stderr: Receiver<String>,
-}
-
-impl InteractiveCli {
-    fn spawn(env: &TestEnv, args: &[&str]) -> Self {
-        let mut child = env
-            .velo_cmd()
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn interactive velo");
-        let stdout = child.stdout.take().expect("interactive stdout");
-        let stderr = child.stderr.take().expect("interactive stderr");
-        let (out_tx, out_rx) = mpsc::channel();
-        let (err_tx, err_rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if out_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if err_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            child,
-            stdout: out_rx,
-            stderr: err_rx,
-        }
-    }
-
-    fn send(&mut self, line: &str) {
-        let stdin = self.child.stdin.as_mut().expect("interactive stdin open");
-        writeln!(stdin, "{line}").expect("write line to interactive velo");
-        stdin.flush().expect("flush interactive velo stdin");
-    }
-
-    fn wait_stdout_contains(&self, needle: &str) -> String {
-        let deadline = Instant::now() + WAIT;
-        let mut seen = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.stdout.recv_timeout(remaining) {
-                Ok(line) => {
-                    seen.push(line.clone());
-                    if line.contains(needle) {
-                        // Drain briefly any trailing lines of the same table output.
-                        let settle = Instant::now() + Duration::from_millis(80);
-                        while let Some(rem) = settle.checked_duration_since(Instant::now()) {
-                            match self.stdout.recv_timeout(rem) {
-                                Ok(extra) => seen.push(extra),
-                                Err(_) => break,
-                            }
-                        }
-                        return seen.join("\n");
-                    }
-                }
-                Err(err) => {
-                    let mut errs = Vec::new();
-                    while let Ok(e) = self.stderr.try_recv() {
-                        errs.push(e);
-                    }
-                    panic!(
-                        "timed out waiting for interactive stdout containing {needle:?} ({err})\nstdout:\n{}\nstderr:\n{}",
-                        seen.join("\n"),
-                        errs.join("\n")
-                    );
-                }
-            }
-        }
-    }
-
-    fn drain_stdout(&self) {
-        while self.stdout.try_recv().is_ok() {}
-    }
-
-    fn close(mut self) -> std::process::ExitStatus {
-        self.send("exit");
-        drop(self.child.stdin.take());
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("poll interactive velo") {
-                return status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "interactive velo did not exit cleanly"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for InteractiveCli {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
     }
 }
@@ -2332,13 +2213,13 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
     }
 
     // 2. Removed `--execute` fails closed on `velo start --execute` (testnet & mainnet)
-    //    and `velod --execute` with clear guidance pointing to DSL `connect`.
+    //    and `velod --execute` with clear guidance pointing to `velo start --connect`.
     for target_env in ["testnet", "mainnet"] {
         let (_, _, velo_exec_err) =
             env.run_velo_err(&["start", "--environment", target_env, "--execute"]);
         assert!(
-            velo_exec_err.contains("connect"),
-            "velo start --environment {target_env} --execute must point to DSL `connect`, got:\n{velo_exec_err}"
+            velo_exec_err.contains(&format!("velo start --environment {target_env} --connect")),
+            "velo start --environment {target_env} --execute must point to `--connect`, got:\n{velo_exec_err}"
         );
     }
 
@@ -2354,8 +2235,8 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
     );
     let velod_exec_err = String::from_utf8_lossy(&velod_exec.stderr);
     assert!(
-        velod_exec_err.contains("connect"),
-        "velod --execute must point to DSL `connect`, got:\n{velod_exec_err}"
+        velod_exec_err.contains("velo start --environment testnet --connect"),
+        "velod --execute must point to `--connect`, got:\n{velod_exec_err}"
     );
 
     // 2b. Mainnet read-only default verified safely offline (zero external network traffic).
@@ -2375,10 +2256,11 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
                 && has_kv_row(&m_status, "Offline", "true"),
             "mainnet status must report read-only offline:\n{m_status}"
         );
-        let (_, _, conn_err) = mainnet_env.run_velo_err(&["--environment", "mainnet", "connect"]);
+        let (_, _, conn_err) =
+            mainnet_env.run_velo_err(&["start", "--environment", "mainnet", "--connect", "-d"]);
         assert!(
-            conn_err.contains("offline_mode_unsupported"),
-            "mainnet --offline `connect` must fail closed:\n{conn_err}"
+            conn_err.contains("--offline") && conn_err.contains("incompatible settings"),
+            "`--connect` must fail closed when the mainnet service is offline:\n{conn_err}"
         );
         for blocked in [
             "query orders for BTC",
@@ -2432,7 +2314,10 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
     );
     let dsl_help = env.run_velo_ok(&["help"]);
     assert!(
-        dsl_help.contains("connect") && dsl_help.contains("chase") && dsl_help.contains("nuke"),
+        dsl_help.contains("--connect")
+            && dsl_help.contains("disconnect")
+            && dsl_help.contains("chase")
+            && dsl_help.contains("nuke"),
         "velo help must list DSL commands:\n{dsl_help}"
     );
 
@@ -2502,25 +2387,21 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
         "velo status must report healthy simulated mode:\n{status_out}"
     );
 
-    // 2. Primary interactive CLI session executes `use BTC`, `query quote`, `limit buy 0.010 at 50000`,
-    //    `amend`, `cancel`, `buy` (market) + `protect` + `close`, plus local smart orders.
-    let mut primary = env.spawn_interactive(&["--environment", "paper"]);
-    primary.send("use BTC");
-    let use_out = primary.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    // 2. Use independent one-shot CLI processes against the same offline paper daemon.
+    let run_btc = |command: &str| {
+        env.run_velo_ok(&["--environment", "paper", "--instrument", "BTC", command])
+    };
+    let use_out = run_btc("query instrument");
     assert!(use_out.contains("BTC-USD-PERP.HYPERLIQUID"), "{use_out}");
 
-    primary.drain_stdout();
-    primary.send("query quote");
-    let quote_out = primary.wait_stdout_contains("50000");
+    let quote_out = run_btc("query quote");
     assert!(
         quote_out.contains("50000") && quote_out.contains("50001"),
         "expected BTC 50000/50001 quote:\n{quote_out}"
     );
 
     // Submit resting limit buy 0.010 at 50000 (at bid, below 50001 ask).
-    primary.drain_stdout();
-    primary.send("limit buy 0.010 at 50000");
-    let limit_out = primary.wait_stdout_contains("Order Receipt");
+    let limit_out = run_btc("limit buy 0.010 at 50000");
     let limit_oid = extract_kv(&limit_out, "Order ID")
         .unwrap_or_else(|| panic!("missing Order ID in:\n{limit_out}"));
     let limit_cid = extract_kv(&limit_out, "Client Order ID")
@@ -2534,9 +2415,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     );
 
     // Amend resting limit order to 49500 and confirm visibility in second CLI, then cancel.
-    primary.drain_stdout();
-    primary.send(&format!("amend {limit_oid} at 49500"));
-    let amend_out = primary.wait_stdout_contains("49500");
+    let amend_out = run_btc(&format!("amend {limit_oid} at 49500"));
     assert!(amend_out.contains("49500"), "{amend_out}");
     let cli2_amended = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
     assert!(
@@ -2544,9 +2423,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
         "second CLI must see amended price 49500:\n{cli2_amended}"
     );
 
-    primary.drain_stdout();
-    primary.send(&format!("cancel {limit_oid}"));
-    let _ = primary.wait_stdout_contains("CANCELED");
+    let _ = run_btc(&format!("cancel {limit_oid}"));
     let cli2_empty_orders = env.run_velo_ok(&["--environment", "paper", "query orders for BTC"]);
     assert!(
         cli2_empty_orders.contains("No open orders"),
@@ -2554,9 +2431,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     );
 
     // Market buy 0.010 + protect + close.
-    primary.drain_stdout();
-    primary.send("buy 0.010");
-    let mkt_out = primary.wait_stdout_contains("Order Receipt");
+    let mkt_out = run_btc("buy 0.010");
     let mkt_oid = extract_kv(&mkt_out, "Order ID")
         .unwrap_or_else(|| panic!("missing market Order ID:\n{mkt_out}"));
     let mkt_cid = extract_kv(&mkt_out, "Client Order ID")
@@ -2577,9 +2452,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
         "second CLI must observe market buy fill for {mkt_oid}:\n{cli2_fills}"
     );
 
-    primary.drain_stdout();
-    primary.send("protect sl 48000 tp 52000");
-    let prot_out = primary.wait_stdout_contains("52000.0");
+    let prot_out = run_btc("protect sl 48000 tp 52000");
     assert!(
         prot_out.contains("STOP_MARKET")
             && prot_out.contains("MARKET_IF_TOUCHED")
@@ -2594,12 +2467,8 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     );
 
     // Cancel protection orders & close position cleanly.
-    primary.drain_stdout();
-    primary.send("cancel all");
-    let _ = primary.wait_stdout_contains("Cancel");
-    primary.drain_stdout();
-    primary.send("close");
-    let _ = primary.wait_stdout_contains("Order Receipt");
+    let _ = run_btc("cancel all");
+    let _ = run_btc("close");
 
     let cli2_pos_flat = env.run_velo_ok(&["--environment", "paper", "query positions for BTC"]);
     assert!(
@@ -2608,9 +2477,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     );
 
     // 3. Local smart orders: swarm, local twap, passive chase + `query algos` + `cancel algo`.
-    primary.drain_stdout();
-    primary.send("swarm buy 0.006 into 3 irregular seed 42 over 0");
-    let swarm_out = primary.wait_stdout_contains("Parent ID");
+    let swarm_out = run_btc("swarm buy 0.006 into 3 irregular seed 42 over 0");
     let swarm_id = extract_kv(&swarm_out, "Parent ID")
         .unwrap_or_else(|| panic!("missing swarm Parent ID:\n{swarm_out}"));
 
@@ -2620,9 +2487,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
         (status.as_deref() == Some("completed")).then_some(out)
     });
 
-    primary.drain_stdout();
-    primary.send("twap buy 0.004 into 2 over 0.2");
-    let twap_out = primary.wait_stdout_contains("Parent ID");
+    let twap_out = run_btc("twap buy 0.004 into 2 over 0.2");
     let twap_id = extract_kv(&twap_out, "Parent ID")
         .unwrap_or_else(|| panic!("missing local twap Parent ID:\n{twap_out}"));
 
@@ -2632,9 +2497,7 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
         (status.as_deref() == Some("completed")).then_some(out)
     });
 
-    primary.drain_stdout();
-    primary.send("chase buy 0.010 to 40000");
-    let chase_out = primary.wait_stdout_contains("Parent ID");
+    let chase_out = run_btc("chase buy 0.010 to 40000");
     let chase_id = extract_kv(&chase_out, "Parent ID")
         .unwrap_or_else(|| panic!("missing chase Parent ID:\n{chase_out}"));
 
@@ -2653,18 +2516,14 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     );
 
     // Cancel chase via CLI, then verify halt blocks opening orders while permitting queries/cancels/reduce-only.
-    primary.drain_stdout();
-    primary.send(&format!("cancel algo {chase_id}"));
-    let cancel_algo_out = primary.wait_stdout_contains("canceled");
+    let cancel_algo_out = run_btc(&format!("cancel algo {chase_id}"));
     assert!(
         has_kv_row(&cancel_algo_out, "Status", "canceled"),
         "chase must transition to canceled:\n{cancel_algo_out}"
     );
 
     // Halt while holding the 0.010 BTC position from swarm (0.006) + twap (0.004).
-    primary.drain_stdout();
-    primary.send("halt");
-    let halt_out = primary.wait_stdout_contains("Trading Pause");
+    let halt_out = run_btc("halt");
     assert!(has_kv_row(&halt_out, "Trading Pause", "On"), "{halt_out}");
 
     // Opening order MUST be rejected while halted.
@@ -2684,14 +2543,10 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
     let cli2_halted_bal = env.run_velo_ok(&["--environment", "paper", "query balance"]);
     assert!(cli2_halted_bal.contains("USDC"), "{cli2_halted_bal}");
 
-    primary.drain_stdout();
-    primary.send("close");
-    let _ = primary.wait_stdout_contains("Order Receipt");
+    let _ = run_btc("close");
 
     // Resume restores opening orders.
-    primary.drain_stdout();
-    primary.send("resume");
-    let resume_out = primary.wait_stdout_contains("Trading Pause");
+    let resume_out = run_btc("resume");
     assert!(
         has_kv_row(&resume_out, "Trading Pause", "Off"),
         "{resume_out}"
@@ -2746,10 +2601,6 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
             && final_algos.contains(&chase_id),
         "{final_algos}"
     );
-
-    // Close primary interactive CLI and cleanly stop daemon.
-    let exit_status = primary.close();
-    assert!(exit_status.success(), "primary CLI exit: {exit_status}");
 
     let first_paper_pid = extract_kv(&status_out, "PID").expect("initial paper PID");
     let stop_out = env.run_velo_ok(&["stop", "--environment", "paper"]);
@@ -3476,11 +3327,11 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
         mock_state.actions()
     );
 
-    // 4. Run real `velo --environment testnet connect`:
+    // 4. Run real `velo start --environment testnet --connect -d`:
     //    transparent v2 -> v3 migration + verified pre-migration online backup + DB health visibility.
-    let connect_out = env.run_velo_ok(&["--environment", "testnet", "connect"]);
+    let connect_out = env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
     assert!(
-        has_kv_row(&connect_out, "Mode", "LIVE") && has_kv_row(&connect_out, "State", "Connected"),
+        connect_out.contains("mode=LIVE"),
         "connect must activate LIVE mode:\n{connect_out}"
     );
 
@@ -3563,8 +3414,11 @@ fn scenario_4_sqlite_v2_to_v3_migration_readonly_live_and_connect_disconnect() {
     env.run_velo_ok(&["stop", "--environment", "testnet"]);
     let mid_stopped = env.run_velo_ok(&["status", "--environment", "testnet"]);
     assert!(mid_stopped.contains("not running"), "{mid_stopped}");
-    env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
-    env.run_velo_ok(&["--environment", "testnet", "connect"]);
+    let cold_connect = env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
+    assert!(
+        cold_connect.contains("started velod (testnet)") && cold_connect.contains("mode=LIVE"),
+        "cold start must wait for the daemon and activate execution:\n{cold_connect}"
+    );
     let restarted_status = env.run_velo_ok(&["status", "--environment", "testnet"]);
     assert!(
         has_kv_row(&restarted_status, "Execution", "LIVE")
@@ -3660,7 +3514,7 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             .with_env("HYPERLIQUID_ACCOUNT_ADDRESS", TEST_ACCOUNT_ADDR);
 
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
-        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+        env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
 
         // Wait for quote readiness, then place resting Velo limit order + passive chase smart order.
         let _ = env.run_velo_ok(&[
@@ -3814,7 +3668,7 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
         );
 
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
-        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+        env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
 
         let risk_after_restart = env.run_velo_ok(&["--environment", "testnet", "query risk"]);
         assert!(
@@ -3950,7 +3804,7 @@ fn scenario_5_nuke_all_external_protection_latch_persistence_and_restore_epoch_g
             .store(100, Ordering::SeqCst);
 
         env.run_velo_ok(&["start", "--environment", "testnet", "-d"]);
-        env.run_velo_ok(&["--environment", "testnet", "connect"]);
+        env.run_velo_ok(&["start", "--environment", "testnet", "--connect", "-d"]);
 
         let status_after_restore = env.run_velo_ok(&["status", "--environment", "testnet"]);
         assert!(

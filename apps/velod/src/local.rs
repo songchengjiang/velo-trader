@@ -344,7 +344,10 @@ impl LiveHotSwapController {
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
-                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+                format!(
+                    "Active strategies are running; stop them with `strat stop *` before running `velo start --environment {} --connect`.",
+                    self.environment
+                ),
             ));
         }
 
@@ -431,7 +434,10 @@ impl LiveHotSwapController {
         if supervisor.has_active_runs().await {
             return Err(CommandError::new(
                 "active_strategies_present",
-                "Active strategies are running; stop them with `strat stop *` before running `connect`.",
+                format!(
+                    "Active strategies are running; stop them with `strat stop *` before running `velo start --environment {} --connect`.",
+                    self.environment
+                ),
             ));
         }
 
@@ -1074,10 +1080,12 @@ fn mode_changed_to_live_error() -> CommandError {
     )
 }
 
-fn mode_changed_to_readonly_error() -> CommandError {
+fn mode_changed_to_readonly_error(environment: Environment) -> CommandError {
     CommandError::new(
         "mode_changed_to_readonly",
-        "Daemon mode changed to read-only in another session; prompt refreshed. Run `connect` to re-enable live execution.",
+        format!(
+            "Daemon mode changed to read-only in another session; prompt refreshed. Run `velo start --environment {environment} --connect` to re-enable live execution."
+        ),
     )
 }
 
@@ -1102,7 +1110,7 @@ fn check_stale_execute_mode(
                     return Err(mode_changed_to_live_error());
                 }
                 if expected_live && !slot.execute_enabled {
-                    return Err(mode_changed_to_readonly_error());
+                    return Err(mode_changed_to_readonly_error(environment));
                 }
             }
         }
@@ -1110,7 +1118,7 @@ fn check_stale_execute_mode(
         | LocalBackend::OfflinePaperFixture
         | LocalBackend::Historical(_) => {
             if expected_live {
-                return Err(mode_changed_to_readonly_error());
+                return Err(mode_changed_to_readonly_error(environment));
             }
         }
     }
@@ -1408,7 +1416,7 @@ async fn dispatch_request(
                     return Err(CommandError::new(
                         "live_node_unavailable",
                         format!(
-                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
+                            "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `velo start --environment {environment} --connect`."
                         ),
                     ));
                 }
@@ -1419,7 +1427,7 @@ async fn dispatch_request(
                     && matches!(environment, Environment::Testnet | Environment::Mainnet)
                     && !is_mode_guard_exempt_action(&result.command.action)
                 {
-                    return Err(mode_changed_to_readonly_error());
+                    return Err(mode_changed_to_readonly_error(environment));
                 }
                 return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
                     .await;
@@ -1446,7 +1454,7 @@ async fn dispatch_request(
                 && matches!(environment, Environment::Testnet | Environment::Mainnet)
                 && !is_mode_guard_exempt_action(&result.command.action)
             {
-                return Err(mode_changed_to_readonly_error());
+                return Err(mode_changed_to_readonly_error(environment));
             }
             let res = dispatch_offline(result, environment, explicit_or_session)?;
             Ok((true, res))

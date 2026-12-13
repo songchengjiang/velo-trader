@@ -8,13 +8,12 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
@@ -118,86 +117,6 @@ fn query_daemon_info_blocking(environment: Environment, namespace: &str) -> Opti
         })
 }
 
-struct InteractiveCli {
-    child: Child,
-    stdout: Receiver<String>,
-}
-
-impl InteractiveCli {
-    fn spawn(namespace: &str, data_dir: &Path, args: &[&str]) -> Self {
-        let mut child = velo_cmd(namespace, data_dir)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn interactive velo");
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { child, stdout: rx }
-    }
-
-    fn send(&mut self, line: &str) {
-        let stdin = self.child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-    }
-
-    fn wait_stdout_contains(&self, needle: &str) -> String {
-        let deadline = Instant::now() + WAIT;
-        let mut seen = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.stdout.recv_timeout(remaining) {
-                Ok(line) => {
-                    seen.push(line.clone());
-                    if line.contains(needle) {
-                        return seen.join("\n");
-                    }
-                }
-                Err(err) => panic!(
-                    "timed out waiting for stdout containing {needle:?} ({err}); saw:\n{}",
-                    seen.join("\n")
-                ),
-            }
-        }
-    }
-
-    fn close(mut self) -> (std::process::ExitStatus, String) {
-        self.send("exit");
-        drop(self.child.stdin.take());
-        let deadline = Instant::now() + WAIT;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "interactive velo did not exit");
-            thread::sleep(Duration::from_millis(10));
-        };
-        let mut stderr = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr);
-        }
-        (status, stderr)
-    }
-}
-
-impl Drop for InteractiveCli {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 #[test]
 fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
     let data_dir = TempDir::new().unwrap();
@@ -252,43 +171,39 @@ fn auto_start_replay_multi_client_sharing_and_stop_restart_without_race() {
         expected_log.display()
     );
 
-    // 2nd & 3rd concurrent velo sessions attach to the same singleton velod with independent `use`.
-    let mut cli2 = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "replay"]);
-    let mut cli3 = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "replay"]);
-
-    cli2.send("use btc");
-    cli2.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
-    cli2.send("query instrument");
-    cli2.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
-
-    // Client 3 does NOT inherit client 2's instrument selection.
-    cli3.send("query instrument");
-    cli3.send("replay status");
-    cli3.wait_stdout_contains("Replay idle");
-
-    // Client 3 sets and clears its own selection without disturbing client 2.
-    cli3.send("use btc");
-    cli3.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
-    cli3.send("use --clear");
-    cli3.wait_stdout_contains("use --clear");
-
-    // Closing client 2 leaves velod and client 3 completely unaffected.
-    let (cli2_status, cli2_stderr) = cli2.close();
-    assert!(cli2_status.success(), "{cli2_stderr}");
-    assert_eq!(
-        query_daemon_info_blocking(Environment::Replay, &ns)
-            .unwrap()
-            .pid,
-        info.pid
+    // Two explicit starts with redirected stdio attach to the same singleton and return.
+    for args in [
+        &["start", "--environment", "replay", "--instrument", "BTC"][..],
+        &["start", "--environment", "replay", "-d"],
+    ] {
+        let attached = run_velo(&ns, data_dir.path(), args);
+        let stdout = String::from_utf8_lossy(&attached.stdout);
+        assert!(attached.status.success(), "{attached:?}");
+        assert!(
+            stdout.contains("is already running") && stdout.contains(&format!("pid={}", info.pid)),
+            "{stdout}"
+        );
+    }
+    let instrument = run_velo(
+        &ns,
+        data_dir.path(),
+        &[
+            "--environment",
+            "replay",
+            "--instrument",
+            "BTC",
+            "query instrument",
+        ],
     );
-
-    cli3.send("replay status");
-    cli3.wait_stdout_contains("Replay idle");
-    let (_cli3_status, cli3_stderr) = cli3.close();
-    assert!(
-        cli3_stderr.contains("instrument_required"),
-        "expected client 3 without `use` to receive instrument_required: {cli3_stderr}"
+    assert!(instrument.status.success(), "{instrument:?}");
+    assert!(String::from_utf8_lossy(&instrument.stdout).contains("BTC-USD-PERP.HYPERLIQUID"));
+    let unselected = run_velo(
+        &ns,
+        data_dir.path(),
+        &["--environment", "replay", "query instrument"],
     );
+    assert!(!unselected.status.success(), "{unselected:?}");
+    assert!(String::from_utf8_lossy(&unselected.stderr).contains("instrument_required"));
 
     // `velo status` reports the same singleton PID.
     let status_running = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
@@ -449,48 +364,34 @@ export default {
     assert_eq!(replay_info.max_order_submit_rate, None);
     assert_eq!(replay_info.max_order_modify_rate, None);
 
-    // Two concurrent interactive paper clients share risk pause state & strategy list.
-    let mut cli_a = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "paper"]);
-    let mut cli_b = InteractiveCli::spawn(&ns, data_dir.path(), &["--environment", "paper"]);
+    // Distinct one-shot clients share risk pause and running strategies.
+    let run_paper = |command: &str| {
+        let output = run_velo(&ns, data_dir.path(), &["--environment", "paper", command]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_paper("halt");
+    let paused = run_paper("query risk");
+    assert!(
+        paused.contains("Trading Pause") && paused.contains("On"),
+        "{paused}"
+    );
+    run_paper("resume");
+    let resumed = run_paper("query risk");
+    assert!(
+        resumed.contains("Trading Pause") && resumed.contains("Off"),
+        "{resumed}"
+    );
 
-    cli_a.send("halt");
-    cli_a.wait_stdout_contains("Trading Pause");
-    cli_b.send("query risk");
-    let risk_b = cli_b.wait_stdout_contains("On");
-    assert!(risk_b.contains("Trading Pause"), "{risk_b}");
-
-    cli_b.send("resume");
-    cli_b.wait_stdout_contains("Off");
-    cli_a.send("query risk");
-    cli_a.wait_stdout_contains("Off");
-
-    // Client A starts a strategy -> Client B immediately observes it in `strat status`.
-    cli_a.send("strat start observe_btc for btc");
-    cli_a.wait_stdout_contains("observe_btc");
-    cli_b.send("strat status");
-    cli_b.wait_stdout_contains("observe_btc");
-
-    // Independent local `use` + REPL does NOT intercept `stop` as daemon stop.
-    cli_a.send("use btc");
-    cli_a.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
-    cli_a.send("stop");
-    // Daemon must still be running after typing `stop` inside REPL!
-    cli_b.send("query instruments");
-    cli_b.wait_stdout_contains("BTC-USD-PERP.HYPERLIQUID");
+    run_paper("strat start observe_btc for btc");
+    let strategies = run_paper("strat status");
+    assert!(strategies.contains("observe_btc"), "{strategies}");
     assert_eq!(
         query_daemon_info_blocking(Environment::Paper, &ns)
             .unwrap()
             .pid,
         paper_info.pid
     );
-
-    let (_status_a, stderr_a) = cli_a.close();
-    assert!(
-        stderr_a.contains("incomplete_input") || stderr_a.contains("unknown_action"),
-        "expected REPL `stop` to be treated as DSL, got: {stderr_a}"
-    );
-    let (status_b, stderr_b) = cli_b.close();
-    assert!(status_b.success(), "{stderr_b}");
 
     // `velo stop` without `--environment` defaults to paper and must NOT touch replay.
     let stop_default = run_velo(&ns, data_dir.path(), &["stop"]);
@@ -924,11 +825,11 @@ fn log_rotation_fast_crash_diagnosis_and_legacy_cwd_db_guard() {
         (vec!["start", "--execute"], "connect"),
         (
             vec!["start", "--environment", "testnet", "--execute"],
-            "velo --environment testnet connect",
+            "velo start --environment testnet --connect",
         ),
         (
             vec!["--environment", "mainnet", "--execute", "start"],
-            "velo --environment mainnet connect",
+            "velo start --environment mainnet --connect",
         ),
     ] {
         let out = run_velo(&fail_ns, data_dir.path(), &argv);
