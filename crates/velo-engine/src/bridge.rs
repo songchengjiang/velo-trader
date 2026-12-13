@@ -251,6 +251,11 @@ pub trait BacktestStepHandler: 'static {
     fn smart_orders_negotiated(&self) -> bool {
         true
     }
+
+    /// Returns `true` when this strategy instance is currently paused via `strat pause`.
+    fn is_paused(&self) -> bool {
+        false
+    }
 }
 
 /// Single-init factory constructed on the caller's thread (`Send`) and invoked once on
@@ -1038,7 +1043,7 @@ impl VeloStrategyBridge {
         }
     }
 
-    fn emit_smart_order_summary_event(&mut self, summary: SmartOrderSummary) {
+    pub(crate) fn emit_smart_order_summary_event(&mut self, summary: SmartOrderSummary) {
         if !self.smart_orders_negotiated() {
             return;
         }
@@ -1052,6 +1057,26 @@ impl VeloStrategyBridge {
                 parent: summary,
             },
         )));
+    }
+
+    /// Returns `true` when this backtest/replay bridge is frozen, faulted, or paused via `strat pause`.
+    #[must_use]
+    pub fn is_backtest_paused(&self) -> bool {
+        match &self.mode {
+            BridgeMode::Backtest {
+                handler,
+                frozen,
+                faulted,
+                ..
+            } => *frozen || *faulted || handler.is_paused(),
+            BridgeMode::Live { .. } => false,
+        }
+    }
+
+    /// Returns `(owner_epoch, run_epoch)` for this backtest/replay strategy instance.
+    #[must_use]
+    pub fn backtest_instance_epochs(&self) -> (u64, u64) {
+        self.current_instance_epochs()
     }
 
     fn execute_backtest_smart_order_actions(
@@ -1083,12 +1108,17 @@ impl VeloStrategyBridge {
                     reduce_only,
                     ..
                 } => {
-                    let is_frozen = matches!(&self.mode, BridgeMode::Backtest { frozen: true, .. })
-                        || self
-                            .instance_filter
-                            .as_ref()
-                            .is_some_and(|f| f.frozen.load(Ordering::Acquire));
-                    if is_frozen {
+                    let is_paused_or_frozen =
+                        matches!(&self.mode, BridgeMode::Backtest { frozen: true, .. })
+                            || matches!(
+                                &self.mode,
+                                BridgeMode::Backtest { handler, .. } if handler.is_paused()
+                            )
+                            || self
+                                .instance_filter
+                                .as_ref()
+                                .is_some_and(|f| f.frozen.load(Ordering::Acquire));
+                    if is_paused_or_frozen {
                         smart_orders.borrow_mut().rollback_strategy_submit_on_pause(
                             parent_id,
                             client_order_id,
@@ -1263,20 +1293,30 @@ impl VeloStrategyBridge {
     }
 
     fn tick_backtest_smart_orders(&mut self, ts_now: UnixNanos, quote_tick: Option<QuoteTick>) {
-        let smart_orders = match &self.mode {
+        let (smart_orders, is_paused) = match &self.mode {
             BridgeMode::Backtest {
+                handler,
                 smart_orders,
                 faulted: false,
                 frozen: false,
                 ..
-            } => smart_orders.clone(),
-            _ => None,
+            } => (smart_orders.clone(), handler.is_paused()),
+            _ => (None, false),
         };
         let Some(smart_orders) = smart_orders else {
             return;
         };
         let now_ms = ts_now.as_u64() / 1_000_000;
         let (owner_epoch, run_epoch) = self.current_instance_epochs();
+        if is_paused {
+            smart_orders.borrow_mut().pause_strategy_parents(
+                self.strategy_id,
+                owner_epoch,
+                run_epoch,
+                now_ms,
+            );
+            return;
+        }
         let quote_tick = quote_tick.or_else(|| {
             DataActorNative::cache_rc(self)
                 .borrow()
@@ -1391,10 +1431,7 @@ impl VeloStrategyBridge {
         if !self.is_backtest_activated() {
             return;
         }
-        if matches!(
-            &self.mode,
-            BridgeMode::Backtest { faulted: true, .. } | BridgeMode::Backtest { frozen: true, .. }
-        ) {
+        if self.is_backtest_paused() {
             return;
         }
         self.drain_committed_startup_commands();

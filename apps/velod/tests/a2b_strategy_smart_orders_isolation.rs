@@ -1215,6 +1215,7 @@ fn partial_fill_and_late_fill_after_cancel_request_releases_reservation_strictly
         let cancel_req = mgr
             .cancel_strategy_parents_for_stop_or_handover(
                 alpha_id,
+                None,
                 tokio::time::Instant::now() + Duration::from_millis(120),
                 false,
                 false,
@@ -1318,6 +1319,7 @@ fn partial_fill_and_late_fill_after_cancel_request_releases_reservation_strictly
         let _ = mgr
             .cancel_strategy_parents_for_stop_or_handover(
                 beta_id,
+                None,
                 tokio::time::Instant::now() + Duration::from_millis(120),
                 false,
                 false,
@@ -1775,6 +1777,7 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
         let _ = mgr
             .cancel_strategy_parents_for_stop_or_handover(
                 same_sid,
+                Some((ctx.owner_epoch(), 1)),
                 tokio::time::Instant::now() + Duration::from_millis(120),
                 false,
                 false,
@@ -2123,6 +2126,15 @@ export default {
     ctx.log("start");
   },
   on_smart_order_event(ctx: any, ev: any) {
+    if (typeof ev.parent.seed === "bigint") {
+      throw new Error(`BigInt seed leaked in on_smart_order_event: ${ev.parent.parent_id}`);
+    }
+    JSON.stringify(ev);
+    JSON.stringify(ev.parent);
+    const matching = ctx.query.algos().find((a: any) => a.parent_id === ev.parent.parent_id);
+    if (matching && ev.parent.seed !== matching.seed) {
+      throw new Error(`seed mismatch: event=${typeof ev.parent.seed}:${ev.parent.seed} vs algos=${typeof matching.seed}:${matching.seed}`);
+    }
     ctx.log(`so:${ev.parent.kind}:${ev.parent.status}:filled=${ev.parent.filled_qty}`);
   },
   on_order_event(ctx: any, ev: any) {
@@ -2356,4 +2368,883 @@ export default {
         rp_status2.pointer("/result/exchange/data/summary"),
         "Replay summary MUST be 100% identical across fixed-seed runs"
     );
+}
+
+#[test]
+fn live_pause_resume_strategy_smart_orders_reschedules_and_respects_global_risk_gate() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("pause_resume_live.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+
+        let sid = StrategyId::from("VELO-STRAT-pause-resume-live");
+        let owner_epoch = ctx.owner_epoch();
+        let (frozen, _rx) = attach_live_strategy_instance(&ctx, sid, inst_id, 1, true);
+
+        // Open a small long position via a 1-slice Swarm and fill it on the mock venue so we can
+        // also submit a reduce_only Chase alongside the opening LocalTwap.
+        let _ = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Swarm {
+                    side: OrderSide::Buy,
+                    amount: "0.02".into(),
+                    slices: 1,
+                    irregular: false,
+                    seed: Some(77),
+                    duration_ms: Some(0),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap();
+        let opener_order = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("opening Swarm slice resting on mock venue");
+        state.inject_fill_by_oid(opener_order.oid, dec("0.02"), 1_700_000_000_100);
+        // Wait for opening slice fill to establish a long position in Cache.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let has_pos = !ctx
+                    .cache
+                    .borrow()
+                    .positions_open(None, Some(&inst_id), Some(&sid), None, None)
+                    .is_empty();
+                if has_pos {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("long position opened in Cache");
+
+        // 1. Submit an opening LocalTwap (4 slices over 10s) and a reduce_only Chase (resting above bid).
+        let ExchangeResult::SmartOrder(twap) = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::LocalTwap {
+                    side: OrderSide::Buy,
+                    amount: "0.04".into(),
+                    slices: 4,
+                    duration_ms: Some(10_000),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        else {
+            panic!("expected SmartOrder for LocalTwap");
+        };
+
+        // Wait for LocalTwap slice 0 to land on mock venue and inject its fill so LocalTwap is
+        // Active between slices (`slice_index == 1`, `active_child_id == None`).
+        let twap_slice0 = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("LocalTwap slice 0 on mock venue");
+        state.inject_fill_by_oid(twap_slice0.oid, dec("0.01"), 1_700_000_000_200);
+
+        let ExchangeResult::SmartOrder(reduce_chase) = ctx
+            .execute_strategy_trade_with_epoch(
+                sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Sell,
+                    amount: "0.01".into(),
+                    target: "51000".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: true,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        else {
+            panic!("expected SmartOrder for reduce_only Chase");
+        };
+
+        // Wait until LocalTwap slice 0 completes (between slices) and Chase child is resting.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let all = mgr.query_parents(None).unwrap();
+                let t = all.iter().find(|p| p.parent_id == twap.parent_id).unwrap();
+                let c = all
+                    .iter()
+                    .find(|p| p.parent_id == reduce_chase.parent_id)
+                    .unwrap();
+                if t.slice_index >= 1 && t.active_child_id.is_none() && c.active_child_id.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("LocalTwap slice 0 settled and reduce_only Chase resting");
+
+        let slice_before_pause = mgr
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == twap.parent_id)
+            .unwrap()
+            .slice_index;
+
+        // 2. Simulate `velo strat pause`: freeze + pause_strategy_parents.
+        frozen.store(true, Ordering::Release);
+        mgr.pause_strategy_parents(sid, owner_epoch, 1);
+
+        let all_paused = mgr.query_parents(None).unwrap();
+        let twap_paused = all_paused
+            .iter()
+            .find(|p| p.parent_id == twap.parent_id)
+            .unwrap();
+        let chase_paused = all_paused
+            .iter()
+            .find(|p| p.parent_id == reduce_chase.parent_id)
+            .unwrap();
+        assert_eq!(twap_paused.status, "paused", "opening LocalTwap must pause");
+        assert_eq!(
+            chase_paused.status, "paused",
+            "reduce_only Chase must pause on strat pause"
+        );
+
+        // 3. Activate global risk_gate pause, then simulate `velo strat resume`:
+        //    - reduce_only parent MUST resume cleanly,
+        //    - non-reduce_only LocalTwap MUST stay `paused` while global kill/pause is active!
+        let _ = ctx.risk_gate.set_paused(true, None);
+        frozen.store(false, Ordering::Release);
+        mgr.resume_strategy_parents(sid, owner_epoch, 1);
+
+        let after_global_guarded_resume = mgr.query_parents(None).unwrap();
+        let twap_still_paused = after_global_guarded_resume
+            .iter()
+            .find(|p| p.parent_id == twap.parent_id)
+            .unwrap();
+        let chase_resumed = after_global_guarded_resume
+            .iter()
+            .find(|p| p.parent_id == reduce_chase.parent_id)
+            .unwrap();
+        assert_eq!(
+            twap_still_paused.status, "paused",
+            "non-reduce_only strategy parent MUST NOT resume while global risk_gate is paused"
+        );
+        assert_eq!(
+            twap_still_paused.slice_index, slice_before_pause,
+            "zero slices may fire while globally paused"
+        );
+        assert_eq!(
+            chase_resumed.status, "active",
+            "reduce_only strategy parent should resume cleanly on strat resume"
+        );
+
+        // 4. Clear global risk_gate pause, then resume strategy parents -> LocalTwap resumes
+        //    to `active`, reschedules forward cleanly (NOT stranded in `paused`, and does NOT
+        //    burst-fire all remaining slices instantaneously!).
+        let _ = ctx.risk_gate.set_paused(false, None);
+        mgr.resume_strategy_parents(sid, owner_epoch, 1);
+
+        let twap_resumed = mgr
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == twap.parent_id)
+            .unwrap();
+        assert_eq!(
+            twap_resumed.status, "active",
+            "LocalTwap must cleanly resume from paused instead of staying stranded"
+        );
+        assert!(
+            twap_resumed.slice_index <= slice_before_pause + 1,
+            "LocalTwap must reschedule forward without burst-firing overdue slices: before={slice_before_pause}, after={}",
+            twap_resumed.slice_index
+        );
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn live_handover_between_slices_count_and_delayed_old_epoch_teardown_isolation() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("handover_count_teardown.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
+        let (ctx, mut hosted) = host.spawn_hosted(None);
+        hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+
+        let mgr = Rc::new(SmartOrderManager::new());
+        mgr.attach_context(&ctx);
+        let inst = ctx.resolve_instrument("BTC").unwrap();
+        let inst_id = inst.id();
+        let owner_epoch = ctx.owner_epoch();
+
+        // --- Part A: Handover with active LocalTwap between slices returns canceled_orders == 1 (not 2) ---
+        let twap_sid = StrategyId::from("VELO-STRAT-handover-count");
+        let (twap_frozen, _twap_rx) =
+            attach_live_strategy_instance(&ctx, twap_sid, inst_id, 1, true);
+        let ExchangeResult::SmartOrder(twap) = ctx
+            .execute_strategy_trade_with_epoch(
+                twap_sid,
+                1,
+                &StrategyTrade::LocalTwap {
+                    side: OrderSide::Buy,
+                    amount: "0.03".into(),
+                    slices: 3,
+                    duration_ms: Some(60_000),
+                    limit_price: None,
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        else {
+            panic!("expected SmartOrder");
+        };
+
+        // Wait for LocalTwap slice 0 to land on mock venue, inject its fill, and confirm parent is
+        // Active between slices (`active_child_id == None`).
+        let twap_slice0 = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(o) = state.open_orders.lock().unwrap().first().cloned() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("LocalTwap slice 0 resting on mock venue");
+        state.inject_fill_by_oid(twap_slice0.oid, dec("0.01"), 1_700_000_000_500);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == twap.parent_id)
+                    .unwrap();
+                if p.status == "active" && p.slice_index >= 1 && p.active_child_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("LocalTwap between slices");
+
+        twap_frozen.store(true, Ordering::Release);
+        mgr.fence_strategy_parents(twap_sid, owner_epoch, 1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let canceled = ctx
+            .cancel_strategy_orders_for_handover(twap_sid, Some(inst_id), deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            canceled, 1,
+            "Handover canceling 1 active LocalTwap between slices must report 1 (not double-counted 2)"
+        );
+        let final_twap = mgr
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == twap.parent_id)
+            .unwrap();
+        assert_eq!(final_twap.status, "canceled");
+        assert!(!ctx.risk_gate.has_parent_algo_reservation(&twap.parent_id));
+        assert_eq!(ctx.risk_gate.parent_algo_release_count(&twap.parent_id), 1);
+
+        // --- Part B: Delayed teardown of (same_sid, old_epoch=1) after (same_sid, new_epoch=2) registered ---
+        let same_sid = StrategyId::from("VELO-STRAT-delayed-teardown");
+        let (_frozen_old, _rx_old) =
+            attach_live_strategy_instance(&ctx, same_sid, inst_id, 1, true);
+        let ExchangeResult::SmartOrder(p_old) = ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                1,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "49900".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        else {
+            panic!("expected old Chase parent");
+        };
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == p_old.parent_id)
+                    .unwrap();
+                if p.active_child_id.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("old epoch child resting");
+
+        // Replacement epoch 2 registers under the exact same StrategyId (replacing the active slot)
+        // and submits its own Chase parent.
+        let _ = ctx.remove_strategy(&same_sid);
+        let (_frozen_new, _rx_new) =
+            attach_live_strategy_instance(&ctx, same_sid, inst_id, 2, true);
+        let ExchangeResult::SmartOrder(p_new) = ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                2,
+                &StrategyTrade::Chase {
+                    side: OrderSide::Buy,
+                    amount: "0.01".into(),
+                    target: "49910".into(),
+                    duration_ms: Some(60_000),
+                    repeg_threshold_ticks: Some(10),
+                    reduce_only: false,
+                },
+                &inst,
+            )
+            .await
+            .unwrap()
+            .exchange
+            .unwrap()
+        else {
+            panic!("expected new Chase parent");
+        };
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == p_new.parent_id)
+                    .unwrap();
+                if p.active_child_id.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("new epoch child resting");
+
+        // Now run delayed teardown for the OLD epoch `(same_sid, owner_epoch, 1)`:
+        mgr.fence_strategy_parents(same_sid, owner_epoch, 1);
+        let old_canceled = mgr
+            .cancel_strategy_parents_for_stop_or_handover(
+                same_sid,
+                Some((owner_epoch, 1)),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            old_canceled, 1,
+            "only the old epoch's parent may be canceled"
+        );
+
+        let removed = ctx.unregister_strategy_instance(same_sid, owner_epoch, 1);
+        assert!(
+            !removed,
+            "delayed unregister of old epoch MUST return false so detach_live does not remove replacement bridge"
+        );
+        assert!(
+            ctx.is_strategy_instance_active_unfrozen(same_sid, owner_epoch, 2),
+            "replacement epoch 2 must remain active and unfrozen"
+        );
+
+        let all_after = mgr.query_parents(None).unwrap();
+        let old_after = all_after
+            .iter()
+            .find(|p| p.parent_id == p_old.parent_id)
+            .unwrap();
+        let new_after = all_after
+            .iter()
+            .find(|p| p.parent_id == p_new.parent_id)
+            .unwrap();
+        assert_eq!(old_after.status, "canceled");
+        assert_eq!(
+            new_after.status, "active",
+            "delayed teardown of old epoch MUST NOT cancel replacement epoch's smart order"
+        );
+        assert!(
+            new_after.active_child_id.is_some(),
+            "replacement epoch's child order must remain active"
+        );
+        assert!(
+            !state.open_orders.lock().unwrap().is_empty(),
+            "replacement epoch's open child must still rest on venue"
+        );
+
+        mgr.shutdown().await;
+        hosted.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn replay_strat_pause_resume_gates_smart_orders_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let strat_dir = tmp.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+    fs::create_dir_all(tmp.path().join("indicators")).unwrap();
+
+    let parquet_path = tmp.path().join("btc_pause_resume.parquet");
+    let base_ms: i64 = 1_700_000_000_000;
+    let frame_count: i64 = 40;
+    let end_ms: i64 = base_ms + (frame_count - 1) * 500;
+    let frames: Vec<(i64, &str, &str)> = (0..frame_count)
+        .map(|i| (base_ms + i * 500, "50000.0", "50010.0"))
+        .collect();
+    write_replay_l2_parquet(&parquet_path, &frames);
+
+    fs::write(
+        strat_dir.join("pause_twap_strat.ts"),
+        r#"
+let started = false;
+export default {
+  on_smart_order_event(ctx: any, ev: any) {
+    if (typeof ev.parent.seed === "bigint") {
+      throw new Error("seed must not be BigInt");
+    }
+    JSON.stringify(ev);
+    JSON.stringify(ev.parent);
+    const matched = ctx.query.algos().find((a: any) => a.parent_id === ev.parent.parent_id);
+    if (matched && ev.parent.seed !== matched.seed) {
+      throw new Error("seed mismatch with ctx.query.algos()");
+    }
+    ctx.log(`so:${ev.parent.status}:slice=${ev.parent.slice_index}`);
+  },
+  on_quote(ctx: any) {
+    if (!started) {
+      started = true;
+      ctx.trade.localTwap({
+        side: "buy",
+        amount: "0.04",
+        slices: 4,
+        duration_ms: 12000,
+      });
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let quoted_pq = parquet_path.to_str().unwrap().replace('\\', "/");
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], tmp.path());
+    daemon.cli(&format!(
+        "replay input \"{quoted_pq}\" from {base_ms} to {end_ms} speed 8"
+    ));
+    daemon.cli("strat start pause_twap_strat for btc");
+    daemon.cli("replay start");
+
+    // 1. Wait until LocalTwap is active with slice 0 submitted/filled.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let algos = daemon.cli("query algos");
+        if let Some(arr) = algos
+            .pointer("/result/exchange/data")
+            .and_then(Value::as_array)
+            && let Some(p) = arr.first()
+            && p.get("slice_index").and_then(Value::as_u64).unwrap_or(0) >= 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "LocalTwap slice 0 did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. Pause replay briefly to take a clean baseline, then `strat pause`.
+    daemon.cli("replay pause");
+    daemon.cli("strat pause pause_twap_strat");
+
+    let algos_paused = daemon.cli("query algos");
+    let p_paused = algos_paused
+        .pointer("/result/exchange/data/0")
+        .expect("paused algo present");
+    assert_eq!(
+        p_paused.get("status").and_then(Value::as_str),
+        Some("paused"),
+        "Replay `strat pause` must transition active parent to paused: {algos_paused}"
+    );
+    let slice_at_pause = p_paused.get("slice_index").and_then(Value::as_u64).unwrap();
+    let filled_at_pause = p_paused
+        .get("filled_qty")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    let time_at_pause = daemon
+        .cli("replay status")
+        .pointer("/result/exchange/data/time_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(base_ms);
+
+    // 3. Resume replay while strategy remains PAUSED and advance past >= 1 slice interval (4.5s+).
+    daemon.cli("replay resume");
+    let advance_deadline = Instant::now() + WAIT;
+    loop {
+        let st = daemon.cli("replay status");
+        let cur_ms = st
+            .pointer("/result/exchange/data/time_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(base_ms);
+        if cur_ms >= time_at_pause + 5_000 {
+            break;
+        }
+        assert!(
+            Instant::now() < advance_deadline,
+            "Replay did not advance past slice interval while strategy paused: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    daemon.cli("replay pause");
+
+    let algos_still_paused = daemon.cli("query algos");
+    let p_still = algos_still_paused
+        .pointer("/result/exchange/data/0")
+        .expect("still paused algo");
+    assert_eq!(
+        p_still.get("status").and_then(Value::as_str),
+        Some("paused"),
+        "Parent must remain paused while strategy is paused: {algos_still_paused}"
+    );
+    assert_eq!(
+        p_still.get("slice_index").and_then(Value::as_u64).unwrap(),
+        slice_at_pause,
+        "Zero new opening child slices may submit while Replay strategy is paused: {algos_still_paused}"
+    );
+    assert_eq!(
+        p_still.get("filled_qty").and_then(Value::as_str).unwrap(),
+        filled_at_pause,
+        "Zero new fills may occur from paused LocalTwap: {algos_still_paused}"
+    );
+
+    // 4. `strat resume` transitions parent back to active and remaining slices complete cleanly.
+    daemon.cli("strat resume pause_twap_strat");
+    let algos_resumed = daemon.cli("query algos");
+    assert_eq!(
+        algos_resumed
+            .pointer("/result/exchange/data/0/status")
+            .and_then(Value::as_str),
+        Some("active"),
+        "Replay `strat resume` must transition paused parent back to active: {algos_resumed}"
+    );
+
+    daemon.cli("replay resume");
+    let finish_deadline = Instant::now() + WAIT;
+    loop {
+        let st = daemon.cli("replay status");
+        if st
+            .pointer("/result/exchange/data/state")
+            .and_then(Value::as_str)
+            == Some("completed")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < finish_deadline,
+            "Replay did not complete: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let algos_final = daemon.cli("query algos");
+    let p_final = algos_final
+        .pointer("/result/exchange/data/0")
+        .expect("final algo");
+    assert!(
+        p_final.get("slice_index").and_then(Value::as_u64).unwrap() > slice_at_pause,
+        "Resumed LocalTwap must continue dispatching slices after strat resume: {algos_final}"
+    );
+    assert_eq!(
+        p_final.get("status").and_then(Value::as_str),
+        Some("completed"),
+        "Resumed LocalTwap must reach completed cleanly: {algos_final}"
+    );
+}
+
+#[test]
+fn replay_detach_and_handover_between_slices_settle_and_refresh_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let strat_dir = tmp.path().join("strategies");
+    fs::create_dir_all(&strat_dir).unwrap();
+    fs::create_dir_all(tmp.path().join("indicators")).unwrap();
+
+    let parquet_path = tmp.path().join("btc_detach_handover.parquet");
+    let base_ms: i64 = 1_700_000_000_000;
+    let frame_count: i64 = 40;
+    let end_ms: i64 = base_ms + (frame_count - 1) * 500;
+    let frames: Vec<(i64, &str, &str)> = (0..frame_count)
+        .map(|i| (base_ms + i * 500, "50000.0", "50010.0"))
+        .collect();
+    write_replay_l2_parquet(&parquet_path, &frames);
+
+    // Strategy A: places a resting Chase child (target 49500 < ask 50010 so child rests open).
+    fs::write(
+        strat_dir.join("chase_stop_strat.ts"),
+        r#"
+let placed = false;
+export default {
+  on_quote(ctx: any) {
+    if (!placed) {
+      placed = true;
+      ctx.trade.chase({
+        side: "buy",
+        amount: "0.02",
+        target: "49500",
+        duration_ms: 30000,
+      });
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    // Strategy B: places a LocalTwap whose slice 0 fills immediately, leaving parent Active between slices (`open_before.is_empty()`).
+    fs::write(
+        strat_dir.join("twap_src_strat.ts"),
+        r#"
+let placed = false;
+export default {
+  on_quote(ctx: any) {
+    if (!placed) {
+      placed = true;
+      ctx.trade.localTwap({
+        side: "buy",
+        amount: "0.03",
+        slices: 3,
+        duration_ms: 15000,
+      });
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        strat_dir.join("twap_dst_strat.ts"),
+        r#"
+export default {
+  on_start(ctx: any) {
+    ctx.log("dst_started");
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let quoted_pq = parquet_path.to_str().unwrap().replace('\\', "/");
+
+    // --- Part A: Replay `strat stop` while paused/idle between chunks settles child, exits `canceling`, releases reservation & refreshes snapshot ---
+    {
+        let daemon = E2eDaemon::spawn(
+            Environment::Replay,
+            &["--max-market-exposure", "1500"],
+            tmp.path(),
+        );
+        daemon.cli(&format!(
+            "replay input \"{quoted_pq}\" from {base_ms} to {end_ms} speed 5"
+        ));
+        daemon.cli("strat start chase_stop_strat for btc");
+        daemon.cli("replay start");
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let algos = daemon.cli("query algos");
+            let orders = daemon.cli("query orders");
+            let has_active_chase = algos
+                .pointer("/result/exchange/data/0/active_child_id")
+                .and_then(Value::as_str)
+                .is_some();
+            let has_open_order = orders
+                .pointer("/result/exchange/data")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if has_active_chase && has_open_order {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Chase resting child did not appear: algos={algos}, orders={orders}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Pause replay so it is idle between chunks, then `strat stop`!
+        daemon.cli("replay pause");
+        daemon.cli("strat stop chase_stop_strat");
+
+        // Immediately (WITHOUT resuming Replay!) verify Cache orders, algo status, and snapshot refreshed!
+        let orders_after = daemon.cli("query orders");
+        let open_after = orders_after
+            .pointer("/result/exchange/data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            open_after.is_empty(),
+            "Replay `strat stop` while paused must settle child cancellation in Cache: {orders_after}"
+        );
+
+        let algos_after = daemon.cli("query algos");
+        let p_after = algos_after
+            .pointer("/result/exchange/data/0")
+            .expect("chase algo in snapshot");
+        assert_eq!(
+            p_after.get("status").and_then(Value::as_str),
+            Some("canceled"),
+            "Parent must exit `canceling` and reach terminal `canceled` immediately: {algos_after}"
+        );
+        assert!(
+            p_after.get("active_child_id").is_none()
+                || p_after.get("active_child_id") == Some(&Value::Null),
+            "active_child_id must be cleared after settle: {algos_after}"
+        );
+
+        // Prove the $1000 Chase parent risk reservation was released: with max-market-exposure=1500,
+        // a new $980 order succeeds ONLY because the prior $1000 reservation was released!
+        let probe_order = daemon.cli("limit buy 0.02 at 49000 for btc");
+        assert!(
+            probe_order.pointer("/result/exchange").is_some(),
+            "Manual order must pass risk check after DetachStrategy released Chase reservation: {probe_order}"
+        );
+    }
+
+    // --- Part B: Replay `handover` with active LocalTwap between slices (`open_before.is_empty()`) ---
+    {
+        let daemon = E2eDaemon::spawn(
+            Environment::Replay,
+            &["--max-market-exposure", "2000"],
+            tmp.path(),
+        );
+        daemon.cli(&format!(
+            "replay input \"{quoted_pq}\" from {base_ms} to {end_ms} speed 5"
+        ));
+        let start_out = daemon.cli("strat start twap_src_strat for btc");
+        let src_run_id = start_out
+            .pointer("/result/exchange/data/0/run_id")
+            .and_then(Value::as_str)
+            .expect("src_run_id")
+            .to_owned();
+        daemon.cli("replay start");
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let algos = daemon.cli("query algos");
+            let orders = daemon.cli("query orders");
+            let p = algos.pointer("/result/exchange/data/0");
+            let between_slices = p.is_some_and(|p| {
+                p.get("status").and_then(Value::as_str) == Some("active")
+                    && p.get("slice_index").and_then(Value::as_u64).unwrap_or(0) >= 1
+                    && (p.get("active_child_id").is_none()
+                        || p.get("active_child_id") == Some(&Value::Null))
+            });
+            let no_open = orders
+                .pointer("/result/exchange/data")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.is_empty());
+            if between_slices && no_open {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "LocalTwap did not reach between-slices state: algos={algos}, orders={orders}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Pause replay while `open_before` is empty and LocalTwap parent is Active between slices.
+        daemon.cli("replay pause");
+        let ho_out = daemon.cli(&format!("handover {src_run_id} to twap_dst_strat"));
+        let canceled_orders = ho_out
+            .pointer("/result/exchange/data/canceled_orders")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(
+            canceled_orders, 1,
+            "Replay handover with active LocalTwap between slices (open_before empty) must report canceled_orders == 1: {ho_out}"
+        );
+
+        // Immediately (WITHOUT resuming Replay!) verify snapshot refreshed to `canceled` and risk released!
+        let algos_after = daemon.cli("query algos");
+        assert_eq!(
+            algos_after
+                .pointer("/result/exchange/data/0/status")
+                .and_then(Value::as_str),
+            Some("canceled"),
+            "Replay snapshot must refresh to `canceled` even when open_before was empty: {algos_after}"
+        );
+        // Prove the remaining ~$1000 LocalTwap reservation was released: filled ~$500 + new ~$980 = $1480 <= $2000
+        // (would fail with $2480 > $2000 if parent reservation leaked!).
+        let probe_order = daemon.cli("limit buy 0.02 at 49000 for btc");
+        assert!(
+            probe_order.pointer("/result/exchange").is_some(),
+            "Manual order must pass risk check after between-slices handover released LocalTwap reservation: {probe_order}"
+        );
+    }
 }

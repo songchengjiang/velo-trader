@@ -1567,17 +1567,23 @@ impl LiveNodeContext {
 
     /// Unregisters a strategy instance only if the slot still holds the matching `(owner_epoch, run_epoch)`
     /// (preventing a stale instance teardown from unregistering a same-name replacement).
+    ///
+    /// Returns `true` if the matching instance was removed, or `false` if the slot was already
+    /// empty or held by a different `(owner_epoch, run_epoch)`.
     pub fn unregister_strategy_instance(
         &self,
         strategy_id: StrategyId,
         owner_epoch: u64,
         run_epoch: u64,
-    ) {
+    ) -> bool {
         let mut map = self.active_strategy_instances.borrow_mut();
         if map.get(&strategy_id).is_some_and(|inst| {
             inst.identity.owner_epoch == owner_epoch && inst.identity.run_epoch == run_epoch
         }) {
             map.remove(&strategy_id);
+            true
+        } else {
+            false
         }
     }
 
@@ -1671,7 +1677,7 @@ impl LiveNodeContext {
                     None,
                 )
                 .into_iter()
-                .find(|p| !p.quantity.is_zero())
+                .find(|p| !p.quantity.is_zero() && order.would_reduce_only(p.side, p.quantity))
                 .map(|p| p.id)
         } else {
             None
@@ -3863,6 +3869,7 @@ impl LiveNodeContext {
             canceled_count += mgr
                 .cancel_strategy_parents_for_stop_or_handover(
                     strategy_id,
+                    None,
                     deadline,
                     true,
                     reject_paper_cancel,

@@ -1451,7 +1451,7 @@ impl VeloStrategySupervisor {
             .map(|slot| slot.ctx.owner_epoch())
             .unwrap_or(1);
         fence_live_smart_orders(&self.backend, strategy_id, owner_epoch, run_epoch);
-        cancel_live_smart_orders_on_stop(&self.backend, strategy_id).await;
+        cancel_live_smart_orders_on_stop(&self.backend, strategy_id, owner_epoch, run_epoch).await;
         detach_live(&self.backend, true, strategy_id, owner_epoch, run_epoch);
         let mut runs = self.runs.lock().await;
         runs.entries
@@ -2094,6 +2094,7 @@ impl VeloStrategySupervisor {
                         match control {
                             Control::Lifecycle { action: ControlAction::Pause, reply } if cur == StrategyState::Running => {
                                 paused_ctrl.store(true, Ordering::Release);
+                                let _ = jobs_ctrl.pause_strategy(strategy_id).await;
                                 status_ctrl.send_modify(|s| s.state = StrategyState::Paused);
                                 let _ = reply.send(Ok(status_ctrl.borrow().clone()));
                             }
@@ -2112,6 +2113,7 @@ impl VeloStrategySupervisor {
                                     )));
                                 } else {
                                     paused_ctrl.store(false, Ordering::Release);
+                                    let _ = jobs_ctrl.resume_strategy(strategy_id).await;
                                     status_ctrl.send_modify(|s| s.state = StrategyState::Running);
                                     let _ = reply.send(Ok(status_ctrl.borrow().clone()));
                                 }
@@ -2663,7 +2665,8 @@ async fn supervise_async(
         StartupOutcome::Stop(reply) => {
             frozen_flag.store(true, Ordering::Release);
             fence_live_smart_orders(&backend, strategy_id, live_owner_epoch, run_epoch);
-            cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+            cancel_live_smart_orders_on_stop(&backend, strategy_id, live_owner_epoch, run_epoch)
+                .await;
             detach_live(
                 &backend,
                 attached_live_strategy,
@@ -2678,7 +2681,8 @@ async fn supervise_async(
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
         frozen_flag.store(true, Ordering::Release);
         fence_live_smart_orders(&backend, strategy_id, host.owner_epoch, host.run_epoch);
-        cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+        cancel_live_smart_orders_on_stop(&backend, strategy_id, host.owner_epoch, host.run_epoch)
+            .await;
         detach_live(
             &backend,
             attached_live_strategy,
@@ -2715,6 +2719,12 @@ async fn supervise_async(
                             let next = match action {
                                 ControlAction::Pause if state == StrategyState::Running => {
                                     frozen_flag.store(true, Ordering::Release);
+                                    pause_live_smart_orders(
+                                        &backend,
+                                        strategy_id,
+                                        host.owner_epoch,
+                                        host.run_epoch,
+                                    );
                                     for pending in &mut host.pending_trades {
                                         if pending.trade.is_ok() {
                                             pending.trade = Err(error("strategy_paused", "Strategy paused before trade dispatch"));
@@ -2737,6 +2747,12 @@ async fn supervise_async(
                                     }
                                     frozen_flag.store(false, Ordering::Release);
                                     feed.on_resume();
+                                    resume_live_smart_orders(
+                                        &backend,
+                                        strategy_id,
+                                        host.owner_epoch,
+                                        host.run_epoch,
+                                    );
                                     StrategyState::Running
                                 }
                                 ControlAction::Stop => {
@@ -2975,7 +2991,13 @@ async fn supervise_async(
     let reply = match loop_result {
         Ok(r) => r,
         Err(e) => {
-            cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+            cancel_live_smart_orders_on_stop(
+                &backend,
+                strategy_id,
+                host.owner_epoch,
+                host.run_epoch,
+            )
+            .await;
             detach_live(
                 &backend,
                 attached_live_strategy,
@@ -2989,7 +3011,7 @@ async fn supervise_async(
     };
 
     let (stop_logs, stopped) = host.stop(strategy_id, in_flight).await;
-    cancel_live_smart_orders_on_stop(&backend, strategy_id).await;
+    cancel_live_smart_orders_on_stop(&backend, strategy_id, host.owner_epoch, host.run_epoch).await;
     detach_live(
         &backend,
         attached_live_strategy,
@@ -3001,6 +3023,32 @@ async fn supervise_async(
         apply_bridge_drops(current, &telemetry);
     });
     stop_outcome(reply, stopped)
+}
+
+fn pause_live_smart_orders(
+    backend: &SupervisorBackend,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+) {
+    if let Ok(slot) = backend.live_slot()
+        && let Some(mgr) = slot.ctx.smart_order_manager()
+    {
+        mgr.pause_strategy_parents(strategy_id, owner_epoch, run_epoch);
+    }
+}
+
+fn resume_live_smart_orders(
+    backend: &SupervisorBackend,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+) {
+    if let Ok(slot) = backend.live_slot()
+        && let Some(mgr) = slot.ctx.smart_order_manager()
+    {
+        mgr.resume_strategy_parents(strategy_id, owner_epoch, run_epoch);
+    }
 }
 
 fn fence_live_smart_orders(
@@ -3018,13 +3066,24 @@ fn fence_live_smart_orders(
     }
 }
 
-async fn cancel_live_smart_orders_on_stop(backend: &SupervisorBackend, strategy_id: StrategyId) {
+async fn cancel_live_smart_orders_on_stop(
+    backend: &SupervisorBackend,
+    strategy_id: StrategyId,
+    owner_epoch: u64,
+    run_epoch: u64,
+) {
     if let Ok(slot) = backend.live_slot()
         && let Some(mgr) = slot.ctx.smart_order_manager()
     {
         let deadline = Instant::now() + Duration::from_secs(5);
         let _ = mgr
-            .cancel_strategy_parents_for_stop_or_handover(strategy_id, deadline, false, false)
+            .cancel_strategy_parents_for_stop_or_handover(
+                strategy_id,
+                Some((owner_epoch, run_epoch)),
+                deadline,
+                false,
+                false,
+            )
             .await;
     }
 }
@@ -3036,9 +3095,12 @@ fn detach_live(
     owner_epoch: u64,
     run_epoch: u64,
 ) {
-    if attached && let Ok(slot) = backend.live_slot() {
-        slot.ctx
-            .unregister_strategy_instance(strategy_id, owner_epoch, run_epoch);
+    if attached
+        && let Ok(slot) = backend.live_slot()
+        && slot
+            .ctx
+            .unregister_strategy_instance(strategy_id, owner_epoch, run_epoch)
+    {
         let _ = slot.ctx.remove_strategy(&strategy_id);
     }
 }
@@ -4912,6 +4974,10 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
 
     fn smart_orders_negotiated(&self) -> bool {
         self.smart_orders_negotiated
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     fn attach_replay_smart_orders(

@@ -114,6 +114,27 @@
     freeze(event);
   }
 
+  function normalizeBigInts(value) {
+    if (typeof value === "bigint") {
+      return integerString(value);
+    }
+    if (value === null || typeof value !== "object") {
+      return value;
+    }
+    if (isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        value[i] = normalizeBigInts(value[i]);
+      }
+      return value;
+    }
+    const ks = keys(value);
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      value[k] = normalizeBigInts(value[k]);
+    }
+    return value;
+  }
+
   function freezeBookDeltas(event) {
     event.sequence = integerString(event.sequence);
     for (let i = 0; i < event.deltas.length; i++) {
@@ -814,6 +835,7 @@
           if (!isFrozen(event)) {
             if (name === "on_smart_order_event") {
               if (event.parent != null && typeof event.parent === "object") {
+                normalizeBigInts(event.parent);
                 freeze(event.parent);
               }
               freeze(event);

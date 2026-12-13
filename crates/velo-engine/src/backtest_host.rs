@@ -395,6 +395,14 @@ pub enum BacktestControl {
         strategy_id: StrategyId,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
+    PauseStrategy {
+        strategy_id: StrategyId,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    ResumeStrategy {
+        strategy_id: StrategyId,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
     CancelStrategyOrders {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
@@ -680,6 +688,30 @@ impl BacktestHostHandle {
             .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
     }
 
+    pub async fn pause_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::PauseStrategy {
+                strategy_id,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
+    pub async fn resume_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(BacktestControl::ResumeStrategy {
+                strategy_id,
+                reply: tx,
+            })
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
+        rx.await
+            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
+    }
+
     pub async fn execute_manual_command(
         &self,
         command: CompiledCommand,
@@ -929,6 +961,8 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                         )));
                     }
                     BacktestControl::PollStrategyControls { reply, .. }
+                    | BacktestControl::PauseStrategy { reply, .. }
+                    | BacktestControl::ResumeStrategy { reply, .. }
                     | BacktestControl::DetachStrategy { reply, .. } => {
                         let _ = reply.send(Err(CommandError::new(
                             "unsupported_in_backtest",
@@ -1117,6 +1151,86 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                 )));
                             }
                         }
+                        BacktestControl::PauseStrategy { strategy_id, reply } => {
+                            let mut paused_any = false;
+                            if let Some(bridge) =
+                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                            {
+                                let (owner_epoch, run_epoch) = bridge.backtest_instance_epochs();
+                                let now_ms = if ran_any_chunk {
+                                    engine.kernel().clock.borrow().timestamp_ns().as_u64()
+                                        / 1_000_000
+                                } else {
+                                    last_time_ms.unwrap_or(cfg.from_ms)
+                                };
+                                let paused =
+                                    replay_smart_orders.borrow_mut().pause_strategy_parents(
+                                        strategy_id,
+                                        owner_epoch,
+                                        run_epoch,
+                                        now_ms,
+                                    );
+                                paused_any = !paused.is_empty();
+                            }
+                            if paused_any {
+                                let live_snap = capture_snapshot(
+                                    &engine,
+                                    venue,
+                                    &instrument,
+                                    cfg.initial_balance,
+                                    first_time_ms,
+                                    last_time_ms,
+                                    total_frames,
+                                    max_drawdown.get(),
+                                    &telemetries,
+                                    replay_smart_orders.borrow().summaries(),
+                                );
+                                *snapshot.lock().unwrap() = live_snap;
+                            }
+                            let _ = reply.send(Ok(()));
+                        }
+                        BacktestControl::ResumeStrategy { strategy_id, reply } => {
+                            let mut resumed_any = false;
+                            if let Some(mut bridge) =
+                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
+                            {
+                                let (owner_epoch, run_epoch) = bridge.backtest_instance_epochs();
+                                let now_ms = if ran_any_chunk {
+                                    engine.kernel().clock.borrow().timestamp_ns().as_u64()
+                                        / 1_000_000
+                                } else {
+                                    last_time_ms.unwrap_or(cfg.from_ms)
+                                };
+                                let summaries =
+                                    replay_smart_orders.borrow_mut().resume_strategy_parents(
+                                        strategy_id,
+                                        owner_epoch,
+                                        run_epoch,
+                                        now_ms,
+                                        &cfg.risk_gate,
+                                    );
+                                resumed_any = !summaries.is_empty();
+                                for summary in summaries {
+                                    bridge.emit_smart_order_summary_event(summary);
+                                }
+                            }
+                            if resumed_any {
+                                let live_snap = capture_snapshot(
+                                    &engine,
+                                    venue,
+                                    &instrument,
+                                    cfg.initial_balance,
+                                    first_time_ms,
+                                    last_time_ms,
+                                    total_frames,
+                                    max_drawdown.get(),
+                                    &telemetries,
+                                    replay_smart_orders.borrow().summaries(),
+                                );
+                                *snapshot.lock().unwrap() = live_snap;
+                            }
+                            let _ = reply.send(Ok(()));
+                        }
                         BacktestControl::CancelStrategyOrders {
                             strategy_id,
                             instrument_id,
@@ -1126,6 +1240,9 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             if let Some(mut bridge) =
                                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
                             {
+                                let active_smart_before = replay_smart_orders
+                                    .borrow()
+                                    .active_strategy_parent_count(strategy_id);
                                 // Unconditionally freeze bridge & discard buffered next-frame
                                 // commands + risk reservations BEFORE checking open orders (even
                                 // when `open_before` is empty).
@@ -1145,88 +1262,106 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                                         .map(|o| o.client_order_id())
                                         .collect()
                                 };
-                                if !open_before.is_empty() {
-                                    let cancel_err =
-                                        bridge.cancel_backtest_orders(&open_before).err();
-                                    drop(bridge);
-                                    if let Some(err) = cancel_err {
-                                        res = Err(CommandError::new(
-                                            "handover_cancel_failed",
-                                            err.to_string(),
-                                        ));
-                                    } else {
-                                        if ran_any_chunk {
-                                            let ts_now =
-                                                engine.kernel().clock.borrow().timestamp_ns();
-                                            let alert_res = {
-                                                engine
-                                                    .kernel()
-                                                    .clock
-                                                    .borrow_mut()
-                                                    .set_time_alert_ns(
-                                                        "velo-handover-cancel-settle",
-                                                        ts_now,
-                                                        Some(nautilus_common::timer::TimeEventCallback::from(
-                                                            |_| {},
-                                                        )),
-                                                        Some(true),
-                                                    )
-                                            };
-                                            let settle_res = alert_res.and_then(|()| {
-                                                engine.run(Some(ts_now), Some(ts_now), None, true)
-                                            });
-                                            if let Err(err) = settle_res {
-                                                res = Err(CommandError::new(
-                                                    "handover_cancel_failed",
-                                                    format!(
-                                                        "Failed to settle replay cancellation: {err}"
+                                let direct_open_before = {
+                                    let so = replay_smart_orders.borrow();
+                                    open_before
+                                        .iter()
+                                        .filter(|cid| !so.is_tracked_child(cid))
+                                        .count()
+                                };
+                                let cancel_err = if !open_before.is_empty() {
+                                    bridge.cancel_backtest_orders(&open_before).err()
+                                } else {
+                                    None
+                                };
+                                drop(bridge);
+
+                                if let Some(err) = cancel_err {
+                                    res = Err(CommandError::new(
+                                        "handover_cancel_failed",
+                                        err.to_string(),
+                                    ));
+                                } else {
+                                    if ran_any_chunk
+                                        && (!open_before.is_empty() || active_smart_before > 0)
+                                    {
+                                        let ts_now = engine.kernel().clock.borrow().timestamp_ns();
+                                        let alert_res = {
+                                            engine.kernel().clock.borrow_mut().set_time_alert_ns(
+                                                "velo-handover-cancel-settle",
+                                                ts_now,
+                                                Some(
+                                                    nautilus_common::timer::TimeEventCallback::from(
+                                                        |_| {},
                                                     ),
-                                                ));
-                                            } else {
-                                                let live_snap = capture_snapshot(
-                                                    &engine,
-                                                    venue,
-                                                    &instrument,
-                                                    cfg.initial_balance,
-                                                    first_time_ms,
-                                                    last_time_ms,
-                                                    total_frames,
-                                                    max_drawdown.get(),
-                                                    &telemetries,
-                                                    replay_smart_orders.borrow().summaries(),
-                                                );
-                                                *snapshot.lock().unwrap() = live_snap;
-                                            }
+                                                ),
+                                                Some(true),
+                                            )
+                                        };
+                                        let settle_res = alert_res.and_then(|()| {
+                                            engine.run(Some(ts_now), Some(ts_now), None, true)
+                                        });
+                                        if let Err(err) = settle_res {
+                                            res = Err(CommandError::new(
+                                                "handover_cancel_failed",
+                                                format!(
+                                                    "Failed to settle replay cancellation: {err}"
+                                                ),
+                                            ));
                                         }
-                                        if res.is_ok() {
-                                            let still_open: Vec<String> = {
-                                                let cache = engine.kernel().cache.borrow();
-                                                cache
-                                                    .orders_open(
-                                                        None,
-                                                        Some(&instrument_id),
-                                                        Some(&strategy_id),
-                                                        None,
-                                                        None,
-                                                    )
-                                                    .into_iter()
-                                                    .map(|o| o.client_order_id().to_string())
-                                                    .collect()
-                                            };
-                                            let active_smart = replay_smart_orders
-                                                .borrow()
-                                                .has_active_strategy_parents(strategy_id);
-                                            if still_open.is_empty() && !active_smart {
-                                                res = Ok(open_before.len());
+                                    }
+                                    if res.is_ok() {
+                                        let live_snap = capture_snapshot(
+                                            &engine,
+                                            venue,
+                                            &instrument,
+                                            cfg.initial_balance,
+                                            first_time_ms,
+                                            last_time_ms,
+                                            total_frames,
+                                            max_drawdown.get(),
+                                            &telemetries,
+                                            replay_smart_orders.borrow().summaries(),
+                                        );
+                                        *snapshot.lock().unwrap() = live_snap;
+
+                                        let still_open: Vec<String> = {
+                                            let cache = engine.kernel().cache.borrow();
+                                            cache
+                                                .orders_open(
+                                                    None,
+                                                    Some(&instrument_id),
+                                                    Some(&strategy_id),
+                                                    None,
+                                                    None,
+                                                )
+                                                .into_iter()
+                                                .map(|o| o.client_order_id().to_string())
+                                                .collect()
+                                        };
+                                        let active_smart_after = replay_smart_orders
+                                            .borrow()
+                                            .active_strategy_parent_count(strategy_id);
+                                        let active_smart = replay_smart_orders
+                                            .borrow()
+                                            .has_active_strategy_parents(strategy_id);
+                                        if still_open.is_empty() && !active_smart {
+                                            let canceled_parents = active_smart_before
+                                                .saturating_sub(active_smart_after);
+                                            res = Ok(direct_open_before + canceled_parents);
+                                        } else {
+                                            let detail = if still_open.is_empty() {
+                                                "active smart orders remain".to_owned()
                                             } else {
-                                                res = Err(CommandError::new(
-                                                    "handover_unresolved_orders",
-                                                    format!(
-                                                        "Handover held: unresolved open orders remain: [{}]",
-                                                        still_open.join(", ")
-                                                    ),
-                                                ));
-                                            }
+                                                format!(
+                                                    "unresolved open orders remain: [{}]",
+                                                    still_open.join(", ")
+                                                )
+                                            };
+                                            res = Err(CommandError::new(
+                                                "handover_unresolved_orders",
+                                                format!("Handover held: {detail}"),
+                                            ));
                                         }
                                     }
                                 }
@@ -1239,11 +1374,31 @@ fn run_engine_thread<D: HistoricalDataDecoder>(
                             let _ = reply.send(res);
                         }
                         BacktestControl::DetachStrategy { strategy_id, reply } => {
+                            let mut detached = false;
                             if let Some(mut bridge) =
                                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
                             {
                                 bridge.freeze_and_discard_buffered_for_handover();
                                 bridge.detach_backtest();
+                                detached = true;
+                            }
+                            if detached {
+                                if ran_any_chunk {
+                                    settle_replay_at_current_ts(&mut engine);
+                                }
+                                let live_snap = capture_snapshot(
+                                    &engine,
+                                    venue,
+                                    &instrument,
+                                    cfg.initial_balance,
+                                    first_time_ms,
+                                    last_time_ms,
+                                    total_frames,
+                                    max_drawdown.get(),
+                                    &telemetries,
+                                    replay_smart_orders.borrow().summaries(),
+                                );
+                                *snapshot.lock().unwrap() = live_snap;
                             }
                             mounted_strategy_ids.retain(|id| *id != strategy_id);
                             let _ = reply.send(Ok(()));
@@ -1902,11 +2057,24 @@ impl ReplaySmartOrders {
 
     #[must_use]
     pub fn has_active_strategy_parents(&self, strategy_id: StrategyId) -> bool {
+        self.active_strategy_parent_count(strategy_id) > 0
+    }
+
+    #[must_use]
+    pub fn active_strategy_parent_count(&self, strategy_id: StrategyId) -> usize {
         let sid = strategy_id.as_str();
-        self.parents.values().any(|p| {
-            p.owner_strategy_id.as_deref() == Some(sid)
-                && (p.status.is_active() || p.active_child_id.is_some())
-        })
+        self.parents
+            .values()
+            .filter(|p| {
+                p.owner_strategy_id.as_deref() == Some(sid)
+                    && (p.status.is_active() || p.active_child_id.is_some())
+            })
+            .count()
+    }
+
+    #[must_use]
+    pub fn is_tracked_child(&self, cid: &ClientOrderId) -> bool {
+        self.children.contains_key(cid)
     }
 
     /// Creates and reserves a strategy-owned parent smart order under the event clock `now_ms`.
@@ -2366,6 +2534,69 @@ impl ReplaySmartOrders {
         cancels
     }
 
+    /// Pauses all active smart-order parents owned by `(strategy_id, owner_epoch, run_epoch)`.
+    pub fn pause_strategy_parents(
+        &mut self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        now_ms: u64,
+    ) -> Vec<SmartOrderSummary> {
+        let sid = strategy_id.as_str();
+        let mut paused = Vec::new();
+        for parent in self.parents.values_mut() {
+            if parent.owner_strategy_id.as_deref() == Some(sid)
+                && parent.owner_epoch == owner_epoch
+                && parent.run_epoch == run_epoch
+                && parent.pause(now_ms)
+            {
+                paused.push(parent_to_summary(parent));
+            }
+        }
+        paused
+    }
+
+    /// Resumes paused smart-order parents owned by `(strategy_id, owner_epoch, run_epoch)`,
+    /// respecting the global `risk_gate.settings().paused` gate for non-`reduce_only` parents
+    /// and rescheduling `LocalTwap` forward with zero burst catch-up.
+    pub fn resume_strategy_parents(
+        &mut self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+        now_ms: u64,
+        risk_gate: &RiskAdmissionGate,
+    ) -> Vec<SmartOrderSummary> {
+        let sid = strategy_id.as_str();
+        let global_paused = risk_gate.settings().paused;
+        let mut to_release = Vec::new();
+        let mut resumed = Vec::new();
+        for parent in self.parents.values_mut() {
+            if parent.owner_strategy_id.as_deref() != Some(sid)
+                || parent.owner_epoch != owner_epoch
+                || parent.run_epoch != run_epoch
+            {
+                continue;
+            }
+            if !parent.reduce_only && global_paused {
+                continue;
+            }
+            if parent.resume(now_ms) {
+                if parent.status.is_terminal()
+                    && parent.active_child_id.is_none()
+                    && !parent.reduce_only
+                {
+                    to_release.push(parent.parent_id.clone());
+                }
+                resumed.push(parent_to_summary(parent));
+            }
+        }
+        for parent_id in to_release {
+            self.release_reserved_parent(risk_gate, &parent_id);
+        }
+        resumed
+    }
+
     fn pause_opening(&mut self, now_ms: u64) {
         for parent in self.parents.values_mut() {
             if !parent.reduce_only {
@@ -2377,7 +2608,23 @@ impl ReplaySmartOrders {
     fn resume_paused(&mut self, now_ms: u64, risk_gate: &RiskAdmissionGate) {
         let mut to_release = Vec::new();
         for parent in self.parents.values_mut() {
-            if parent.resume(now_ms) && parent.status.is_terminal() && !parent.reduce_only {
+            if let Some(owner_sid) = parent.owner_strategy_id.as_deref() {
+                let key = Ustr::from(owner_sid);
+                let active_and_unpaused = try_get_actor_unchecked::<VeloStrategyBridge>(&key)
+                    .is_some_and(|bridge| {
+                        !bridge.is_backtest_paused()
+                            && bridge.backtest_instance_epochs()
+                                == (parent.owner_epoch, parent.run_epoch)
+                    });
+                if !active_and_unpaused {
+                    continue;
+                }
+            }
+            if parent.resume(now_ms)
+                && parent.status.is_terminal()
+                && parent.active_child_id.is_none()
+                && !parent.reduce_only
+            {
                 to_release.push(parent.parent_id.clone());
             }
         }

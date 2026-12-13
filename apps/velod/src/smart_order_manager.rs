@@ -736,8 +736,135 @@ impl SmartOrderManager {
         }
     }
 
-    /// Fences all smart-order parents owned by `strategy_id`, requests cooperative cancel on
-    /// active parents, dispatches child cancellations, and waits up to `deadline` for child
+    /// Synchronously pauses all active smart-order parents owned by
+    /// `(strategy_id, owner_epoch, run_epoch)` when `velo strat pause` runs.
+    pub fn pause_strategy_parents(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let owner_sid = strategy_id.as_str();
+        {
+            let mut st = self.state.borrow_mut();
+            let ManagerState {
+                parents,
+                last_persist_errors,
+                next_persist_retry_at,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if parent.owner_strategy_id.as_deref() == Some(owner_sid)
+                    && parent.owner_epoch == owner_epoch
+                    && parent.run_epoch == run_epoch
+                    && parent.pause(now_ms)
+                {
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                }
+            }
+        }
+        self.state_notify.notify_waiters();
+    }
+
+    /// Resumes paused smart-order parents owned by `(strategy_id, owner_epoch, run_epoch)` when
+    /// `velo strat resume` runs, strictly respecting global `risk_gate.settings().paused`, nuke,
+    /// and post-restore reconciliation gates for non-`reduce_only` parents, rescheduling
+    /// `LocalTwap` forward with zero burst catch-up, and waking the driver.
+    pub fn resume_strategy_parents(
+        &self,
+        strategy_id: StrategyId,
+        owner_epoch: u64,
+        run_epoch: u64,
+    ) {
+        let Ok(ctx) = self.current_ctx() else {
+            return;
+        };
+        if !ctx.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch) {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let owner_sid = strategy_id.as_str();
+        let global_opening_paused = ctx.risk_gate.settings().paused
+            || ctx.is_nuke_in_progress()
+            || ctx.risk_gate.restored_reconcile_required();
+        let mut resumed_ids = Vec::new();
+        let mut resumed_insts = Vec::new();
+        let mut terminal_insts = Vec::new();
+        {
+            let mut st = self.state.borrow_mut();
+            if st
+                .fenced_instances
+                .contains(&(owner_sid.to_owned(), owner_epoch, run_epoch))
+            {
+                return;
+            }
+            let ManagerState {
+                parents,
+                awaiting_startup_reconcile,
+                last_persist_errors,
+                next_persist_retry_at,
+                ..
+            } = &mut *st;
+            for parent in parents.values_mut() {
+                if parent.owner_strategy_id.as_deref() != Some(owner_sid)
+                    || parent.owner_epoch != owner_epoch
+                    || parent.run_epoch != run_epoch
+                {
+                    continue;
+                }
+                if !parent.reduce_only && global_opening_paused {
+                    continue;
+                }
+                let is_deferred_startup = awaiting_startup_reconcile.contains(&parent.parent_id);
+                if parent.resume(now_ms) {
+                    self.finalize_parent_after_transition(
+                        &ctx,
+                        parent,
+                        last_persist_errors,
+                        next_persist_retry_at,
+                    );
+                    if parent.status == SmartOrderStatus::Active {
+                        if !is_deferred_startup {
+                            if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                                resumed_insts.push(inst_id);
+                            }
+                            resumed_ids.push(parent.parent_id.clone());
+                        }
+                    } else if parent.status.is_terminal() {
+                        awaiting_startup_reconcile.remove(&parent.parent_id);
+                        if let Ok(inst_id) = parent.instrument_id.parse::<InstrumentId>() {
+                            terminal_insts.push(inst_id);
+                        }
+                    }
+                }
+            }
+        }
+        for inst_id in resumed_insts {
+            self.ensure_quote_subscription(inst_id);
+        }
+        for id in resumed_ids {
+            self.step_single_parent(&id, now_ms);
+        }
+        for inst_id in terminal_insts {
+            self.maybe_unpin_unused_quotes(inst_id);
+        }
+        self.wake_driver.notify_one();
+        self.state_notify.notify_waiters();
+    }
+
+    /// Fences all smart-order parents owned by `strategy_id` (optionally scoped to a specific
+    /// `(owner_epoch, run_epoch)` so delayed teardown of a stale epoch never cancels or fences a
+    /// replacement instance registered under the same `StrategyId`), requests cooperative cancel
+    /// on active parents, dispatches child cancellations, and waits up to `deadline` for child
     /// terminal confirmation.
     ///
     /// Reservations are NEVER released early on timeout: if a child cancel times out, the parent
@@ -746,6 +873,7 @@ impl SmartOrderManager {
     pub async fn cancel_strategy_parents_for_stop_or_handover(
         &self,
         strategy_id: StrategyId,
+        epoch_scope: Option<(u64, u64)>,
         deadline: Instant,
         fail_on_unresolved: bool,
         reject_paper_cancel: bool,
@@ -757,7 +885,6 @@ impl SmartOrderManager {
         let mut actions_to_dispatch: Vec<(String, InstrumentId, Vec<SmartOrderAction>)> =
             Vec::new();
         let mut target_parent_ids: Vec<String> = Vec::new();
-        let mut canceled_count = 0usize;
 
         {
             let mut st = self.state.borrow_mut();
@@ -771,9 +898,17 @@ impl SmartOrderManager {
                 ..
             } = &mut *st;
 
+            if let Some((oe, re)) = epoch_scope {
+                fenced_instances.insert((owner_sid.to_owned(), oe, re));
+            }
+
             let matching_ids: Vec<String> = parents
                 .values()
-                .filter(|p| p.owner_strategy_id.as_deref() == Some(owner_sid))
+                .filter(|p| {
+                    p.owner_strategy_id.as_deref() == Some(owner_sid)
+                        && epoch_scope
+                            .is_none_or(|(oe, re)| p.owner_epoch == oe && p.run_epoch == re)
+                })
                 .map(|p| p.parent_id.clone())
                 .collect();
 
@@ -844,9 +979,6 @@ impl SmartOrderManager {
                         ctx.risk_gate.release_parent_algo(&parent_id);
                     }
                 }
-                if terminal {
-                    canceled_count += 1;
-                }
                 if !actions.is_empty()
                     && let Some(inst_id) = inst_id
                 {
@@ -915,10 +1047,9 @@ impl SmartOrderManager {
             ));
         }
 
-        Ok(canceled_count
-            + target_parent_ids
-                .len()
-                .saturating_sub(unresolved_parents.len()))
+        Ok(target_parent_ids
+            .len()
+            .saturating_sub(unresolved_parents.len()))
     }
 
     /// Lists known smart-order parents (in-memory plus persisted history in live mode), optionally
@@ -1152,17 +1283,22 @@ impl SmartOrderManager {
             let ManagerState {
                 parents,
                 awaiting_startup_reconcile,
+                fenced_instances,
                 last_persist_errors,
                 next_persist_retry_at,
                 ..
             } = &mut *st;
             for parent in parents.values_mut() {
                 if let Some(owner_sid) = parent.owner_strategy_id.as_deref()
-                    && !ctx.is_strategy_instance_active_unfrozen(
+                    && (fenced_instances.contains(&(
+                        owner_sid.to_owned(),
+                        parent.owner_epoch,
+                        parent.run_epoch,
+                    )) || !ctx.is_strategy_instance_active_unfrozen(
                         StrategyId::from(owner_sid),
                         parent.owner_epoch,
                         parent.run_epoch,
-                    )
+                    ))
                 {
                     continue;
                 }
