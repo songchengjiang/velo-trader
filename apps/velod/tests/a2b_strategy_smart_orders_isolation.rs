@@ -6254,3 +6254,861 @@ fn deferred_startup_recovery_preserves_state_on_sqlite_pending_intents_read_erro
         ws_h.abort();
     });
 }
+
+#[test]
+fn deferred_recovery_error_clears_when_awaiting_reconcile_empties_via_late_ws_terminal_event() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp
+            .path()
+            .join("deferred_recovery_err_clears_on_late_ws_terminal.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        // --- Run 1: Persist a `Canceling` parent with a resting child ---
+        let (p_cancel_id, cid_cancel_str, oid_cancel, order_cancel) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+
+            let cmd_cancel = parse_command("chase buy 0.02 to 49890 for BTC").unwrap();
+            let p_cancel = mgr.submit_command(&cmd_cancel, Some("BTC")).await.unwrap();
+
+            let (cid_str, oid, ord) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let all = mgr.query_parents(None).unwrap();
+                    let pc = all
+                        .iter()
+                        .find(|p| p.parent_id == p_cancel.parent_id)
+                        .unwrap();
+                    if let Some(cc) = pc.active_child_id.as_deref() {
+                        let cid_c = nautilus_model::identifiers::ClientOrderId::from(cc);
+                        let cache = ctx.cache.borrow();
+                        if let Some(oc) = cache.order(&cid_c)
+                            && let Some(vc) = nautilus_model::orders::Order::venue_order_id(&*oc)
+                        {
+                            return (
+                                cc.to_owned(),
+                                vc.as_str().parse::<u64>().unwrap(),
+                                (*oc).clone(),
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("child resting in Cache with venue_order_id");
+
+            state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(120),
+                mgr.cancel_parent(&p_cancel.parent_id),
+            )
+            .await;
+
+            let db = ctx.intent_db().unwrap();
+            let cid_c = nautilus_model::identifiers::ClientOrderId::from(cid_str.as_str());
+            db.remove_order_intent(&cid_c).unwrap();
+
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (p_cancel.parent_id, cid_str, oid, ord)
+        };
+
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+
+        // --- Run 2: Restart under slow snapshot with Cache miss + pending intent ---
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(true, Ordering::SeqCst);
+
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        let cid_cancel = nautilus_model::identifiers::ClientOrderId::from(cid_cancel_str.as_str());
+        assert!(ctx2.cache.borrow().order(&cid_cancel).is_none());
+        assert!(ctx2.risk_gate.account_reconcile_blocking());
+
+        {
+            use nautilus_common::cache::database::CacheDatabaseAdapter;
+            use nautilus_model::{events::OrderEventAny, orders::OrderAny};
+            let db2 = ctx2.intent_db().unwrap();
+            let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                order_cancel.init_event().clone(),
+            )])
+            .unwrap();
+            db2.add_order(&intent_order, None).unwrap();
+        }
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+        // Inject SQLite `order_intents` read error BEFORE slow snapshot completes!
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch("ALTER TABLE order_intents RENAME TO order_intents_hidden;")
+                .unwrap();
+        }
+
+        // Release slow snapshot -> `complete_deferred_startup_recovery` records the SQLite error.
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if !ctx2.risk_gate.account_reconcile_blocking()
+                    && mgr2.deferred_recovery_error_count() >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deferred startup recovery must record the SQLite read error");
+
+        assert!(mgr2.last_deferred_recovery_error().is_some());
+        assert!(ctx2.recovery_status().last_error.is_some());
+        assert!(mgr2.has_active_parents());
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+        // STILL inside the `order_intents` read-error window (do NOT restore the table yet!):
+        // terminate the sole parked parent via late terminal WS `OrderCanceled` event.
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_cancel, None, None, false)
+            .unwrap();
+        state.inject_cancel_by_oid(oid_cancel, 1_700_000_060_000);
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let pc = mgr2
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.parent_id == p_cancel_id)
+                    .unwrap();
+                if pc.status == "canceled" && pc.active_child_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("late terminal WS cancel must settle the parked parent cleanly");
+
+        // As soon as `awaiting_startup_reconcile` becomes empty (even while `order_intents` is
+        // still broken!), the latched deferred recovery error and retry state MUST clear!
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 0);
+        assert!(
+            mgr2.last_deferred_recovery_error().is_none(),
+            "last_deferred_recovery_error must clear when awaiting_startup_reconcile becomes empty"
+        );
+        assert!(
+            ctx2.recovery_status().last_error.is_none(),
+            "RecoveryStatus.last_error must clear when awaiting_startup_reconcile becomes empty"
+        );
+        assert!(
+            !mgr2.has_active_parents(),
+            "has_active_parents must become false once the last parked parent terminates"
+        );
+        assert!(
+            mgr2.next_driver_sleep_duration().is_none(),
+            "driver must park idle once awaiting_startup_reconcile is empty"
+        );
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&p_cancel_id));
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_cancel_id), 1);
+
+        // Restore table before teardown for clean DB hygiene.
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch("ALTER TABLE order_intents_hidden RENAME TO order_intents;")
+                .unwrap();
+        }
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn fast_snapshot_cache_miss_without_pending_intent_settles_cleanly_without_busypoll() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp
+            .path()
+            .join("fast_snapshot_cache_miss_no_pending_intent.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        // --- Run 1: Persist `Canceling`, manual `Active`, and manual `Paused` parents ---
+        let (p_cancel_id, cid_cancel_str, p_active_id, cid_active_str, p_paused_id, cid_paused_str) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+
+            let cmd_cancel = parse_command("chase buy 0.02 to 49890 for BTC").unwrap();
+            let p_cancel = mgr.submit_command(&cmd_cancel, Some("BTC")).await.unwrap();
+
+            let cmd_paused = parse_command("chase buy 0.02 to 49880 for BTC").unwrap();
+            let p_paused = mgr.submit_command(&cmd_paused, Some("BTC")).await.unwrap();
+
+            let (cid_c, cid_p) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let all = mgr.query_parents(None).unwrap();
+                    let pc = all
+                        .iter()
+                        .find(|p| p.parent_id == p_cancel.parent_id)
+                        .unwrap();
+                    let pp = all
+                        .iter()
+                        .find(|p| p.parent_id == p_paused.parent_id)
+                        .unwrap();
+                    if let (Some(cc), Some(cp)) =
+                        (pc.active_child_id.as_deref(), pp.active_child_id.as_deref())
+                    {
+                        let cache = ctx.cache.borrow();
+                        if cache
+                            .order(&nautilus_model::identifiers::ClientOrderId::from(cc))
+                            .is_some()
+                            && cache
+                                .order(&nautilus_model::identifiers::ClientOrderId::from(cp))
+                                .is_some()
+                        {
+                            return (cc.to_owned(), cp.to_owned());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("initial two children resting in Cache");
+
+            // Pause existing opening parents (`p_paused` stays `Paused`), then submit `p_active`
+            // so all 3 distinct non-terminal states (`Canceling`, `Active`, `Paused`) persist.
+            mgr.on_halt();
+
+            let cmd_active = parse_command("chase buy 0.02 to 49870 for BTC").unwrap();
+            let p_active = mgr.submit_command(&cmd_active, Some("BTC")).await.unwrap();
+
+            let cid_a = timeout(Duration::from_secs(5), async {
+                loop {
+                    let pa = mgr
+                        .query_parents(None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p.parent_id == p_active.parent_id)
+                        .unwrap();
+                    if let Some(ca) = pa.active_child_id.as_deref()
+                        && ctx
+                            .cache
+                            .borrow()
+                            .order(&nautilus_model::identifiers::ClientOrderId::from(ca))
+                            .is_some()
+                    {
+                        return ca.to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("p_active child resting in Cache");
+
+            // Transition `p_cancel` -> `Canceling` with active child still open.
+            state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(120),
+                mgr.cancel_parent(&p_cancel.parent_id),
+            )
+            .await;
+
+            // Verify exact persisted statuses prior to restart.
+            let all = mgr.query_parents(None).unwrap();
+            assert_eq!(
+                all.iter()
+                    .find(|p| p.parent_id == p_cancel.parent_id)
+                    .unwrap()
+                    .status,
+                "canceling"
+            );
+            assert_eq!(
+                all.iter()
+                    .find(|p| p.parent_id == p_active.parent_id)
+                    .unwrap()
+                    .status,
+                "active"
+            );
+            assert_eq!(
+                all.iter()
+                    .find(|p| p.parent_id == p_paused.parent_id)
+                    .unwrap()
+                    .status,
+                "paused"
+            );
+
+            // Clear all pending intents AND venue open orders so on restart `cache_order == None`
+            // and `!pending_intent_cids.contains(&active_cid)` for all 3 parents.
+            let db = ctx.intent_db().unwrap();
+            for cid_str in [&cid_c, &cid_a, &cid_p] {
+                let cid = nautilus_model::identifiers::ClientOrderId::from(cid_str.as_str());
+                db.remove_order_intent(&cid).unwrap();
+            }
+            state.open_orders.lock().unwrap().clear();
+
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (
+                p_cancel.parent_id,
+                cid_c,
+                p_active.parent_id,
+                cid_a,
+                p_paused.parent_id,
+                cid_p,
+            )
+        };
+
+        let oid_count_before_restart = state.next_oid.load(Ordering::SeqCst);
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(false, Ordering::SeqCst);
+
+        // --- Run 2: Fast-snapshot restart (`!transient_startup_reconcile`) ---
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if !ctx2.risk_gate.account_reconcile_blocking() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fast snapshot reconciliation must complete before recover_from_db");
+
+        for cid_str in [&cid_cancel_str, &cid_active_str, &cid_paused_str] {
+            let cid = nautilus_model::identifiers::ClientOrderId::from(cid_str.as_str());
+            assert!(ctx2.cache.borrow().order(&cid).is_none());
+        }
+        assert!(
+            ctx2.intent_db()
+                .unwrap()
+                .list_order_intents()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        // 1. Persisted `Canceling` parent -> terminal `canceled` with `active_child_id == None`.
+        // 2. Persisted manual `Active` & `Paused` parents -> terminal `halted` with `active_child_id == None`.
+        let all = mgr2.query_parents(None).unwrap();
+        let pc = all.iter().find(|p| p.parent_id == p_cancel_id).unwrap();
+        let pa = all.iter().find(|p| p.parent_id == p_active_id).unwrap();
+        let pp = all.iter().find(|p| p.parent_id == p_paused_id).unwrap();
+        assert_eq!(pc.status, "canceled", "{pc:?}");
+        assert!(pc.active_child_id.is_none(), "{pc:?}");
+        assert_eq!(pa.status, "halted", "{pa:?}");
+        assert!(pa.active_child_id.is_none(), "{pa:?}");
+        assert_eq!(pp.status, "halted", "{pp:?}");
+        assert!(pp.active_child_id.is_none(), "{pp:?}");
+
+        // Verify SQLite rows are clean (no stale `active_child_id`).
+        let persisted_rows = ctx2
+            .intent_db()
+            .unwrap()
+            .load_smart_order_parents(20)
+            .unwrap();
+        for (pid, expected_status) in [
+            (&p_cancel_id, SmartOrderStatus::Canceled),
+            (&p_active_id, SmartOrderStatus::Halted),
+            (&p_paused_id, SmartOrderStatus::Halted),
+        ] {
+            let row = persisted_rows
+                .iter()
+                .find(|r| r.parent_id == *pid)
+                .expect("persisted row present");
+            let parsed: SmartOrderParent = serde_json::from_str(&row.state_json).unwrap();
+            assert_eq!(parsed.status, expected_status, "{parsed:?}");
+            assert!(parsed.active_child_id.is_none(), "{parsed:?}");
+        }
+
+        // Zero leftover `ChildTrack` and driver MUST NOT 25ms busy-poll!
+        assert_eq!(
+            mgr2.tracked_children_count(),
+            0,
+            "zero ChildTrack entries should remain after fast-snapshot cache miss without pending intent"
+        );
+        assert!(
+            mgr2.next_driver_sleep_duration().is_none(),
+            "next_driver_sleep must be None (no 25ms busy-poll), got {:?}",
+            mgr2.next_driver_sleep_duration()
+        );
+        assert!(!mgr2.has_active_parents());
+        assert_eq!(
+            state.next_oid.load(Ordering::SeqCst),
+            oid_count_before_restart,
+            "zero new child orders may be emitted"
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn slow_snapshot_manual_active_missing_child_with_pending_intent_restores_closing_exposure() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp
+            .path()
+            .join("slow_snapshot_manual_active_pending_intent_exposure.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        // --- Run 1: Persist manual `Active` non-reduce_only parent (`0.02 @ 49900 = 998`) ---
+        let (p_id, cid_str, order_resting, inst_id) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst_id = ctx.resolve_instrument("BTC").unwrap().id();
+
+            let cmd = parse_command("chase buy 0.02 to 49900 for BTC").unwrap();
+            let p = mgr.submit_command(&cmd, Some("BTC")).await.unwrap();
+
+            let (cid_str, ord) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let cur = mgr
+                        .query_parents(None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|x| x.parent_id == p.parent_id)
+                        .unwrap();
+                    if let Some(c) = cur.active_child_id.as_deref() {
+                        let cid = nautilus_model::identifiers::ClientOrderId::from(c);
+                        let cache = ctx.cache.borrow();
+                        if let Some(o) = cache.order(&cid)
+                            && nautilus_model::orders::Order::venue_order_id(&*o).is_some()
+                        {
+                            return (c.to_owned(), (*o).clone());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("manual Active child resting in Cache");
+
+            let db = ctx.intent_db().unwrap();
+            db.remove_order_intent(&nautilus_model::identifiers::ClientOrderId::from(
+                cid_str.as_str(),
+            ))
+            .unwrap();
+
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (p.parent_id, cid_str, ord, inst_id)
+        };
+
+        // --- Run 2: Slow snapshot -> `Ready` while child stays absent from Cache + present in order_intents ---
+        state.twap_seen.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(true, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(true, Ordering::SeqCst);
+
+        // max_market_exposure = 1500: with 998 reserved for the unconfirmed child, a new $600 order
+        // MUST be rejected before `OrderAccepted`/Cache hydration!
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("1500")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        let cid = nautilus_model::identifiers::ClientOrderId::from(cid_str.as_str());
+        assert!(ctx2.cache.borrow().order(&cid).is_none());
+        assert!(ctx2.risk_gate.account_reconcile_blocking());
+
+        {
+            use nautilus_common::cache::database::CacheDatabaseAdapter;
+            use nautilus_model::{events::OrderEventAny, orders::OrderAny};
+            let db2 = ctx2.intent_db().unwrap();
+            let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                order_resting.init_event().clone(),
+            )])
+            .unwrap();
+            db2.add_order(&intent_order, None).unwrap();
+        }
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+        assert_eq!(mgr2.awaiting_startup_reconcile_count(), 1);
+
+        // Release slow snapshot (`Ready`) while `hide_open_orders_until_release` stays `true` so
+        // the child remains absent from Cache when `complete_deferred_startup_recovery` runs.
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state.release_ch.notify_waiters();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if !ctx2.risk_gate.account_reconcile_blocking()
+                    && mgr2.awaiting_startup_reconcile_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deferred startup recovery must complete on Ready");
+
+        // BEFORE OrderAccepted / Cache hydration: closing exposure MUST be reserved!
+        let cur = mgr2
+            .query_parents(None)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.parent_id == p_id)
+            .unwrap();
+        assert_eq!(cur.status, "halted", "{cur:?}");
+        assert_eq!(cur.active_child_id.as_deref(), Some(cid_str.as_str()));
+        assert!(
+            ctx2.risk_gate.has_parent_algo_reservation(&p_id),
+            "closing parent reservation must be restored for manual Active missing child with pending intent"
+        );
+        let reserved = ctx2
+            .risk_gate
+            .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id);
+        assert_eq!(
+            reserved,
+            dec("998"),
+            "exact closing notional (0.02 * 49900 = 998) must be reserved before Cache hydration"
+        );
+        assert_eq!(ctx2.risk_gate.parent_algo_release_count(&p_id), 0);
+
+        // Verify `max_market_exposure` (1500) rejects a new $600 opening smart order (`998 + 600 > 1500`)!
+        let cmd_excess = parse_command("chase buy 0.012 to 50000 for BTC").unwrap();
+        let excess_err = mgr2
+            .submit_command(&cmd_excess, Some("BTC"))
+            .await
+            .expect_err(
+                "new $600 opening order must be rejected while $998 closing child is unconfirmed",
+            );
+        assert!(
+            excess_err.message.to_lowercase().contains("exposure")
+                || excess_err.code.contains("risk"),
+            "expected risk/exposure rejection, got {excess_err:?}"
+        );
+
+        // Hydrate Cache -> driver auto-cancels -> confirm cancel -> strictly single release!
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_resting, None, None, false)
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if state.cancel_request_count.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("driver must dispatch CancelChild once child populates Cache");
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let p = mgr2
+                    .query_parents(None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|x| x.parent_id == p_id)
+                    .unwrap();
+                if p.status == "halted" && p.active_child_id.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("halted parent must settle cleanly after cancel confirmation");
+
+        assert!(!ctx2.risk_gate.has_parent_algo_reservation(&p_id));
+        assert_eq!(
+            ctx2.risk_gate
+                .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            ctx2.risk_gate.parent_algo_release_count(&p_id),
+            1,
+            "closing reservation must release strictly once on terminal settlement"
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
+
+#[test]
+fn fast_snapshot_missing_child_with_pending_intent_restores_closing_exposure() {
+    run_isolated_local_test(|| async {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp
+            .path()
+            .join("fast_snapshot_missing_child_pending_intent_exposure.db");
+        let state = MockVenueState::new("50000.0", "50010.0");
+        let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
+
+        // --- Run 1: Persist manual `Active` (`0.02 @ 49900 = 998`) and `Canceling` (`0.01 @ 49800 = 498`) ---
+        let (
+            inst_id,
+            (p_manual_id, cid_manual_str, order_manual),
+            (p_cancel_id, cid_cancel_str, order_cancel),
+        ) = {
+            let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("20000")));
+            let (ctx, mut hosted) = host.spawn_hosted(None);
+            hosted.wait_until_ready(&ctx, WAIT).await.unwrap();
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst_id = ctx.resolve_instrument("BTC").unwrap().id();
+
+            let cmd_manual = parse_command("chase buy 0.02 to 49900 for BTC").unwrap();
+            let p_manual = mgr.submit_command(&cmd_manual, Some("BTC")).await.unwrap();
+
+            let cmd_cancel = parse_command("chase buy 0.01 to 49800 for BTC").unwrap();
+            let p_cancel = mgr.submit_command(&cmd_cancel, Some("BTC")).await.unwrap();
+
+            let (cm_str, om_ord, cc_str, oc_ord) = timeout(Duration::from_secs(5), async {
+                loop {
+                    let all = mgr.query_parents(None).unwrap();
+                    let pm = all
+                        .iter()
+                        .find(|p| p.parent_id == p_manual.parent_id)
+                        .unwrap();
+                    let pc = all
+                        .iter()
+                        .find(|p| p.parent_id == p_cancel.parent_id)
+                        .unwrap();
+                    if let (Some(cm), Some(cc)) =
+                        (pm.active_child_id.as_deref(), pc.active_child_id.as_deref())
+                    {
+                        let cache = ctx.cache.borrow();
+                        let cid_m = nautilus_model::identifiers::ClientOrderId::from(cm);
+                        let cid_c = nautilus_model::identifiers::ClientOrderId::from(cc);
+                        if let (Some(om), Some(oc)) = (cache.order(&cid_m), cache.order(&cid_c))
+                            && nautilus_model::orders::Order::venue_order_id(&*om).is_some()
+                            && nautilus_model::orders::Order::venue_order_id(&*oc).is_some()
+                        {
+                            return (cm.to_owned(), (*om).clone(), cc.to_owned(), (*oc).clone());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("both children resting in Cache");
+
+            state.suppress_cancel_confirm.store(true, Ordering::SeqCst);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(120),
+                mgr.cancel_parent(&p_cancel.parent_id),
+            )
+            .await;
+
+            let db = ctx.intent_db().unwrap();
+            db.remove_order_intent(&nautilus_model::identifiers::ClientOrderId::from(
+                cm_str.as_str(),
+            ))
+            .unwrap();
+            db.remove_order_intent(&nautilus_model::identifiers::ClientOrderId::from(
+                cc_str.as_str(),
+            ))
+            .unwrap();
+
+            mgr.shutdown().await;
+            hosted.stop_and_dispose().await.unwrap();
+            (
+                inst_id,
+                (p_manual.parent_id, cm_str, om_ord),
+                (p_cancel.parent_id, cc_str, oc_ord),
+            )
+        };
+
+        // --- Run 2: Fast-snapshot (`!transient_startup_reconcile`) with Cache misses + pending intents ---
+        state.suppress_cancel_confirm.store(false, Ordering::SeqCst);
+        state.hold_post_twap_ch.store(false, Ordering::SeqCst);
+        state
+            .hide_open_orders_until_release
+            .store(true, Ordering::SeqCst);
+
+        // max_market_exposure = 1800: with 998 + 498 = 1496 reserved, a $400 order MUST be rejected!
+        let host2 = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("1800")));
+        let (ctx2, mut hosted2) = host2.spawn_hosted(None);
+        hosted2.wait_until_ready(&ctx2, WAIT).await.unwrap();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if !ctx2.risk_gate.account_reconcile_blocking() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fast snapshot must finish before recover_from_db");
+
+        let cid_manual = nautilus_model::identifiers::ClientOrderId::from(cid_manual_str.as_str());
+        let cid_cancel = nautilus_model::identifiers::ClientOrderId::from(cid_cancel_str.as_str());
+        assert!(ctx2.cache.borrow().order(&cid_manual).is_none());
+        assert!(ctx2.cache.borrow().order(&cid_cancel).is_none());
+
+        {
+            use nautilus_common::cache::database::CacheDatabaseAdapter;
+            use nautilus_model::{events::OrderEventAny, orders::OrderAny};
+            let db2 = ctx2.intent_db().unwrap();
+            for ord in [&order_manual, &order_cancel] {
+                let intent_order = OrderAny::from_events(vec![OrderEventAny::Initialized(
+                    ord.init_event().clone(),
+                )])
+                .unwrap();
+                db2.add_order(&intent_order, None).unwrap();
+            }
+        }
+
+        let mgr2 = Rc::new(SmartOrderManager::new());
+        mgr2.attach_context(&ctx2);
+        mgr2.recover_from_db().await.unwrap();
+
+        // Immediately after fast-snapshot `recover_from_db` (before Cache hydration):
+        for (pid, expected_cid) in [
+            (&p_manual_id, cid_manual_str.as_str()),
+            (&p_cancel_id, cid_cancel_str.as_str()),
+        ] {
+            let cur = mgr2
+                .query_parents(None)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.parent_id == *pid)
+                .unwrap();
+            assert_eq!(cur.status, "halted", "{cur:?}");
+            assert_eq!(
+                cur.active_child_id.as_deref(),
+                Some(expected_cid),
+                "{cur:?}"
+            );
+            assert!(
+                ctx2.risk_gate.has_parent_algo_reservation(pid),
+                "closing reservation must be restored on fast-snapshot missing child with pending intent for {pid}"
+            );
+            assert_eq!(ctx2.risk_gate.parent_algo_release_count(pid), 0);
+        }
+        assert_eq!(
+            ctx2.risk_gate
+                .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+            dec("1496"),
+            "total closing notional (998 + 498 = 1496) must be reserved"
+        );
+
+        let cmd_excess = parse_command("chase buy 0.008 to 50000 for BTC").unwrap();
+        let excess_err = mgr2
+            .submit_command(&cmd_excess, Some("BTC"))
+            .await
+            .expect_err(
+                "new $400 opening order must be rejected while $1496 closing exposure is reserved",
+            );
+        assert!(
+            excess_err.message.to_lowercase().contains("exposure")
+                || excess_err.code.contains("risk"),
+            "expected risk/exposure rejection, got {excess_err:?}"
+        );
+
+        // Populate Cache -> driver auto-cancels both -> confirm cancels -> strictly single release!
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_manual, None, None, false)
+            .unwrap();
+        ctx2.cache
+            .borrow_mut()
+            .add_order(order_cancel, None, None, false)
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if state.cancel_request_count.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("driver must dispatch CancelChild for both recovered parents");
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let all = mgr2.query_parents(None).unwrap();
+                let pm = all.iter().find(|p| p.parent_id == p_manual_id).unwrap();
+                let pc = all.iter().find(|p| p.parent_id == p_cancel_id).unwrap();
+                if pm.status == "halted"
+                    && pm.active_child_id.is_none()
+                    && pc.status == "halted"
+                    && pc.active_child_id.is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both parents must settle cleanly after cancel confirmations");
+
+        for pid in [&p_manual_id, &p_cancel_id] {
+            assert!(!ctx2.risk_gate.has_parent_algo_reservation(pid));
+            assert_eq!(
+                ctx2.risk_gate.parent_algo_release_count(pid),
+                1,
+                "closing reservation must release strictly once for {pid}"
+            );
+        }
+        assert_eq!(
+            ctx2.risk_gate
+                .parent_algo_reserved_exposure(&ctx2.cache.borrow(), inst_id),
+            Decimal::ZERO
+        );
+
+        mgr2.shutdown().await;
+        hosted2.stop_and_dispose().await.unwrap();
+        http_h.abort();
+        ws_h.abort();
+    });
+}
