@@ -14,10 +14,10 @@ use std::{
 };
 
 use nautilus_model::{
-    enums::OrderStatus,
+    enums::{OrderSide, OrderStatus},
     identifiers::{AccountId, ClientOrderId, TradeId},
     orders::{Order, OrderAny},
-    reports::{OrderStatusReport, PositionStatusReport},
+    reports::{FillReport, OrderStatusReport},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rust_decimal::Decimal;
@@ -32,10 +32,12 @@ use velo_command::{
 use velo_storage::{CURRENT_SCHEMA_VERSION, VeloIntentDatabase, deterministic_cloid_hex};
 
 use process::{Case, Daemon, until};
-use venue::{Venue, now_ms};
+use venue::{POSITION_SNAPSHOT_FAULT, Venue, now_ms};
 
 const BUY: &str = "limit buy 0.01000 at 49000 for BTC";
 const EXTERNAL_CLOID: &str = "0x0000000000000000000000000000f001";
+const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
+const ACCOUNT_ID: &str = "HYPERLIQUID-001";
 
 fn quantity(raw: &str) -> Decimal {
     Decimal::from_str_exact(raw).unwrap()
@@ -103,6 +105,13 @@ async fn exchange(daemon: &Daemon, expression: &str) -> ExchangeResult {
         .expect("exchange result")
 }
 
+async fn cached_fills(daemon: &Daemon) -> Vec<FillReport> {
+    let ExchangeResult::Fills(fills) = exchange(daemon, "query fills for BTC").await else {
+        panic!("fills reply")
+    };
+    fills
+}
+
 async fn assert_fills(
     daemon: &Daemon,
     venue: &Venue,
@@ -114,9 +123,7 @@ async fn assert_fills(
     let mut expected: Vec<_> = expected_ids.iter().map(|&id| venue.fill_key(id)).collect();
     expected.sort_unstable();
     let (keys, unique_ids, total, count) = until("reconciled independent fills", || async {
-        let ExchangeResult::Fills(fills) = exchange(daemon, "query fills for BTC").await else {
-            panic!("fills reply")
-        };
+        let fills = cached_fills(daemon).await;
         // Nautilus may synthesize position reconciliation events. The loopback venue uses
         // numeric order IDs, so only its independent fills belong in this assertion.
         let venue_fills: Vec<_> = fills
@@ -183,7 +190,7 @@ async fn s1_same_transaction_fill_identity_survives_http_then_ws_replay() {
             .iter()
             .any(|row| row["event"] == "fill_snapshot" && row["fill_ids"] == json!([211, 212]))
     );
-    assert_position(&after, &venue, "0.004").await;
+    assert_positions(&after, &venue, "0", "0.004").await;
     let sentinel = venue.book_fill(order.oid, 213, quantity("0.001"));
     venue.fills(vec![second, first, sentinel]);
     let after_replay = assert_fills(&after, &venue, &[211, 212, 213], "0.005").await;
@@ -193,29 +200,57 @@ async fn s1_same_transaction_fill_identity_survives_http_then_ws_replay() {
         from_http.len(),
         after_replay.len()
     );
-    assert_position(&after, &venue, "0.005").await;
+    assert_positions(&after, &venue, "0", "0.005").await;
     after.crash();
     assert_sends(&venue, 1, 1);
 }
 
-async fn cached_positions(daemon: &Daemon, venue: &Venue) -> Vec<PositionStatusReport> {
-    venue.block_position_details(true);
-    let result = exchange(daemon, "query positions for BTC").await;
-    venue.block_position_details(false);
-    let ExchangeResult::Positions(positions) = result else {
-        panic!("daemon position cache reply: {result:?}")
-    };
-    positions
-}
+async fn assert_positions(daemon: &Daemon, venue: &Venue, seed: &str, expected: &str) {
+    let fills = cached_fills(daemon).await;
+    let mut local_net = quantity(seed);
+    for fill in fills
+        .iter()
+        .filter(|fill| fill.venue_order_id.as_str().parse::<u64>().is_ok())
+    {
+        assert_eq!(fill.account_id.as_str(), ACCOUNT_ID);
+        assert_eq!(fill.instrument_id.to_string(), BTC);
+        let qty = fill.last_qty.as_decimal();
+        local_net += match fill.order_side {
+            OrderSide::Buy => qty,
+            OrderSide::Sell => -qty,
+        };
+    }
+    assert_eq!(
+        local_net,
+        quantity(expected),
+        "signed daemon fill book plus seed"
+    );
 
-async fn assert_position(daemon: &Daemon, venue: &Venue, expected: &str) {
-    let positions = cached_positions(daemon, venue).await;
+    // Live position queries read the independent clearinghouse. They do not expose
+    // the daemon's per-strategy cache. Query only after the local fill barrier.
+    let trace_start = venue.trace().len();
+    let result = exchange(daemon, "query positions for BTC").await;
+    let ExchangeResult::PositionDetails(positions) = result else {
+        panic!("authoritative position reply: {result:?}")
+    };
     assert_eq!(
         positions.len(),
         1,
-        "expected a single BTC position: {positions:?}"
+        "expected a single venue BTC position: {positions:?}"
     );
-    assert_eq!(positions[0].signed_decimal_qty, quantity(expected));
+    let position = &positions[0].position;
+    assert_eq!(position.account_id.as_str(), ACCOUNT_ID);
+    assert_eq!(position.instrument_id.to_string(), BTC);
+    assert_eq!(position.signed_decimal_qty, quantity(expected));
+    assert!(venue.trace()[trace_start..].iter().any(|row| {
+        row["event"] == "position_snapshot"
+            && row["market"] == "BTC"
+            && row["quantity"].as_str().map(quantity) == Some(quantity(expected))
+    }));
+    eprintln!(
+        "BTC position evidence: daemon signed fills plus seed={local_net}, venue snapshot={}",
+        position.signed_decimal_qty
+    );
 }
 
 fn assert_sends(venue: &Venue, expected_attempts: usize, expected_cloids: usize) {
@@ -340,7 +375,7 @@ async fn s1_durable_unsent_and_lost_ack_then_two_restarts_and_ws_reconnect() {
     let fill2 = venue.book_fill(accepted.oid, 202, quantity("0.00200"));
     venue.fills(vec![fill2.clone(), fill1.clone(), fill2, fill1]);
     assert_fills(&third, &venue, &[201, 202], "0.00500").await;
-    assert_position(&third, &venue, "0.00500").await;
+    assert_positions(&third, &venue, "0", "0.00500").await;
     assert_eq!(venue.fill_ids(), BTreeSet::from([201, 202]));
     third.crash();
     assert_eq!(ioc_intent(&path, unsent_cloid), Some(unsent_intent));
@@ -387,6 +422,10 @@ async fn staged_handover(
         .await;
     let parent = only_parent(daemon).await;
     assert_eq!(parent.status, "active");
+    assert_eq!(
+        parent.owner_strategy_id.as_deref(),
+        Some(source.run_id.as_str())
+    );
     let child = venue.orders().remove(0);
     let active_child_id = parent
         .active_child_id
@@ -523,7 +562,7 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
     venue.fills(vec![late.clone(), first, late]);
     venue.terminal(child.oid);
     assert_fills(&daemon, &venue, &[310, 311, 312], "0.011").await;
-    assert_position(&daemon, &venue, "0.011").await;
+    assert_positions(&daemon, &venue, "0", "0.011").await;
     assert_sends(&venue, 2, 2);
     venue.quote("49990", "50010");
     until(
@@ -583,28 +622,50 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         .collect();
     assert_eq!(fills.len(), 1, "unexpected fill callback: {fills:?}");
     assert_fills(&daemon, &venue, &[310, 311, 312, 313], "0.012").await;
-    let positions = cached_positions(&daemon, &venue).await;
-    assert_eq!(positions.len(), 2, "each run owns its position identity");
-    for (run, amount) in [(&source.run_id, "0.011"), (&target.run_id, "0.001")] {
-        let report = positions
-            .iter()
-            .find(|position| {
-                position
-                    .venue_position_id
-                    .is_some_and(|id| id.as_str().ends_with(run.as_str()))
-            })
-            .expect("position tied to the actual strategy run");
-        assert_eq!(report.signed_decimal_qty, quantity(amount));
-        let position_id = report.venue_position_id.unwrap();
-        let marker = format!("target-position:{position_id}:");
-        assert_eq!(
-            delivered
-                .recent_logs
-                .iter()
-                .any(|log| log.starts_with(&marker)),
-            run == &target.run_id,
-            "after target execution barrier, only its owned position callback may be delivered"
-        );
+    assert_positions(&daemon, &venue, "0", "0.012").await;
+    let position_callbacks: Vec<_> = delivered
+        .recent_logs
+        .iter()
+        .filter_map(|log| log.strip_prefix("target-position:"))
+        .collect();
+    let [position] = position_callbacks.as_slice() else {
+        panic!("expected only the target's own position callback: {position_callbacks:?}")
+    };
+    let (position_id, event) = position.split_once(':').expect("position event identity");
+    let (signed_qty, owner) = event
+        .split_once(':')
+        .expect("position event quantity and owner");
+    assert!(position_id.ends_with(&target.run_id));
+    assert_eq!(quantity(signed_qty), quantity("0.001"));
+    assert_eq!(owner, target.run_id);
+    let mut execution_book = cached_fills(&daemon).await;
+    let target_report = cached_order(&daemon, &new_order.oid.to_string())
+        .await
+        .unwrap();
+    let source_cid = parent.active_child_id.as_deref().unwrap();
+    for (order, cid, expected_count, expected_qty) in [
+        (&child, source_cid, 3, "0.011"),
+        (
+            &new_order,
+            target_report.client_order_id.as_ref().unwrap().as_str(),
+            1,
+            "0.001",
+        ),
+    ] {
+        assert_eq!(deterministic_cloid_hex(cid.into()), order.cloid);
+        let mut count = 0;
+        let mut total = Decimal::ZERO;
+        execution_book.retain(|report| {
+            if report.venue_order_id.as_str() != order.oid.to_string() {
+                return true;
+            }
+            assert_eq!(report.client_order_id.unwrap().as_str(), cid);
+            assert_eq!(report.order_side, OrderSide::Buy);
+            count += 1;
+            total += report.last_qty.as_decimal();
+            false
+        });
+        assert_eq!((count, total), (expected_count, quantity(expected_qty)));
     }
     let source_parent = format!("target-smart-order:{}:", parent.parent_id);
     assert!(
@@ -746,7 +807,7 @@ async fn s2_strategy_stop_fences_in_flight_cancel_and_late_fills() {
     venue.fills(vec![fill3.clone(), fill1, fill3]);
     venue.terminal(order.oid);
     assert_fills(&daemon, &venue, &[301, 302, 303], "0.01100").await;
-    assert_position(&daemon, &venue, "0.01100").await;
+    assert_positions(&daemon, &venue, "0", "0.01100").await;
     let old_status = format!("strat status {}", run.run_id);
     assert!(
         runs(&daemon, &old_status).await.is_empty(),
@@ -1006,7 +1067,19 @@ async fn s4_waiting_snapshot_rejects_open_and_allows_safety_action_and_late_fill
     venue.hold_cancels(false);
     ready(&after).await;
     assert_fills(&after, &venue, &[401], "0.00200").await;
-    assert_position(&after, &venue, "0.00200").await;
+    assert_positions(&after, &venue, "0", "0.00200").await;
+    let trace_start = venue.trace().len();
+    venue.block_position_details(true);
+    let refused = after.command("query positions for BTC").await;
+    venue.block_position_details(false);
+    let error = refused.expect_err("live position query must propagate a snapshot failure");
+    assert_eq!(error.code, "venue_snapshot_invalid");
+    assert!(error.message.contains(POSITION_SNAPSHOT_FAULT));
+    assert!(
+        venue.trace()[trace_start..]
+            .iter()
+            .any(|row| row["event"] == "position_snapshot_fault")
+    );
     assert_sends(&venue, 1, 1);
     after.crash();
 }
@@ -1428,7 +1501,7 @@ async fn recover_ioc(
         closed.venue_order_id, closed.order_status, closed.filled_qty
     );
     let fills = assert_fills(&after, venue, &[order.oid + 100_000], "0.00743").await;
-    assert_position(&after, venue, "0.02257").await;
+    assert_positions(&after, venue, "0.03000", "0.02257").await;
     eprintln!(
         "IOC {stage} realized executions={}, net BTC=0.02257",
         fills.len()
@@ -1773,7 +1846,7 @@ async fn restored_old_backup_books_late_fill_without_resubmission() {
     let fill = venue.book_fill(order.oid, 501, quantity("0.00200"));
     venue.fills(vec![fill.clone(), fill]);
     assert_fills(&after, &venue, &[501], "0.00200").await;
-    assert_position(&after, &venue, "0.00200").await;
+    assert_positions(&after, &venue, "0", "0.00200").await;
     assert!(
         intents(&path).is_empty(),
         "stale backup must not claim the orphan intent"

@@ -22,6 +22,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use super::process::until;
 
 pub const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
+pub const POSITION_SNAPSHOT_FAULT: &str = "fixture position snapshot unavailable";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,6 +88,7 @@ struct Ledger {
     fills: BTreeMap<u64, Value>,
     twaps: Vec<Value>,
     signed_qty: Decimal,
+    avg_entry_px: Decimal,
     lose_order_replies: usize,
     hold_cancels: bool,
     twap_history_seen: bool,
@@ -125,6 +127,15 @@ impl Ledger {
             self.signed_qty += quantity;
         } else {
             self.signed_qty -= quantity;
+        }
+        if self.signed_qty.is_zero() {
+            self.avg_entry_px = Decimal::ZERO;
+        } else if start.is_zero() || start.is_sign_negative() != self.signed_qty.is_sign_negative()
+        {
+            self.avg_entry_px = order.price;
+        } else if self.signed_qty.abs() > start.abs() {
+            self.avg_entry_px =
+                (start.abs() * self.avg_entry_px + quantity * order.price) / self.signed_qty.abs();
         }
         let dir = match (order.side, start.is_sign_negative(), start.is_zero()) {
             ("B", true, false) => "Close Short",
@@ -306,10 +317,22 @@ impl Ledger {
             "spotMetaAndAssetCtxs" => json!([spot, []]),
             "allMids" => json!({"BTC": "50000.0"}),
             "l2Book" => book(now_ms()),
-            "clearinghouseState" if self.block_position_details => {
-                json!({"error": "force daemon cache position query"})
+            "clearinghouseState" => {
+                if !request["user"]
+                    .as_str()
+                    .is_some_and(|user| user.eq_ignore_ascii_case(ACCOUNT))
+                    || request["dex"].as_str().is_some_and(|dex| !dex.is_empty())
+                {
+                    return json!({"error": "unknown fixture clearinghouse or account"});
+                }
+                if self.block_position_details {
+                    self.record(json!({"event": "position_snapshot_fault"}));
+                    return json!({"error": POSITION_SNAPSHOT_FAULT});
+                }
+                self.record(json!({"event": "position_snapshot", "market": "BTC",
+                    "quantity": self.signed_qty.to_string()}));
+                account(self.signed_qty, self.avg_entry_px)
             }
-            "clearinghouseState" => account(self.signed_qty),
             "spotClearinghouseState" => json!({"balances": []}),
             "userAbstraction" => json!("disabled"),
             "openOrders" | "frontendOpenOrders" => json!(
@@ -371,14 +394,14 @@ fn book(time: u64) -> Value {
     ]})
 }
 
-fn account(quantity: Decimal) -> Value {
+fn account(quantity: Decimal, avg_entry_px: Decimal) -> Value {
     let positions = if quantity.is_zero() {
         vec![]
     } else {
         vec![json!({
             "type": "oneWay", "position": {
                 "coin": "BTC", "cumFunding": {"allTime": "0", "sinceChange": "0", "sinceOpen": "0"},
-                "entryPx": "50000.0", "leverage": {"type": "cross", "value": 5},
+                "entryPx": avg_entry_px.round_dp(5).to_string(), "leverage": {"type": "cross", "value": 5},
                 "liquidationPx": "25000.0", "marginUsed": "500.0", "maxLeverage": 50,
                 "positionValue": (quantity.abs() * Decimal::from(50_000)).to_string(),
                 "returnOnEquity": "0", "szi": quantity.to_string(), "unrealizedPnl": "0"
@@ -425,6 +448,7 @@ impl Venue {
             fills: BTreeMap::new(),
             twaps: vec![],
             signed_qty: Decimal::ZERO,
+            avg_entry_px: Decimal::ZERO,
             lose_order_replies: 0,
             hold_cancels: false,
             twap_history_seen: false,
@@ -539,6 +563,7 @@ impl Venue {
     pub fn seed_position(&self, quantity: Decimal) {
         let mut ledger = self.ledger.lock().unwrap();
         ledger.signed_qty = quantity;
+        ledger.avg_entry_px = Decimal::from(50_000);
         ledger.record(json!({"event": "external_position", "quantity": quantity.to_string()}));
     }
 
