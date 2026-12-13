@@ -322,7 +322,7 @@ impl<'a> NukeManager<'a> {
         }
     }
 
-    fn build_initial_report(
+    async fn build_initial_report(
         &self,
         force_close_all: bool,
         instrument_scope: Option<InstrumentId>,
@@ -332,7 +332,7 @@ impl<'a> NukeManager<'a> {
         let task_id = format!("nuke-{now}-{short_id}");
 
         let mut initial_failures = Vec::new();
-        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index() {
+        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index().await {
             Ok(idx) => idx,
             Err(err) => {
                 push_unique(&mut initial_failures, err);
@@ -368,10 +368,21 @@ impl<'a> NukeManager<'a> {
         }
     }
 
-    fn ensure_no_unresolved_recovery(&self) -> Result<(), CommandError> {
+    async fn ensure_no_unresolved_recovery(&self) -> Result<(), CommandError> {
         let detached = self.ctx.nuke_state.detached_failure();
-        if let Some(db) = &self.ctx.intent_db {
-            match db.load_latest_nuke_task() {
+        if let Some(db) = self.ctx.intent_db.clone() {
+            let load_res = {
+                let _guard = self.ctx.enter_blocking_db_op();
+                tokio::task::spawn_blocking(move || db.load_latest_nuke_task())
+                    .await
+                    .map_err(|err| {
+                        CommandError::new(
+                            "nuke_persist_failed",
+                            format!("nuke recovery check task failed: {err}"),
+                        )
+                    })?
+            };
+            match load_res {
                 Ok(Some(existing)) if existing.state.is_in_progress() => {
                     let detail = detached
                         .as_deref()
@@ -435,14 +446,14 @@ impl<'a> NukeManager<'a> {
         let Ok(owned_lock) = Arc::clone(&self.ctx.nuke_state.run_lock).try_lock_owned() else {
             return Err(self.nuke_in_progress_error());
         };
-        self.ctx
-            .risk_gate
-            .set_paused(true, Some(&self.ctx.risk_engine))?;
-        self.ensure_no_unresolved_recovery()?;
+        self.ctx.set_risk_paused_async(true).await?;
+        self.ensure_no_unresolved_recovery().await?;
         let in_progress = OwnedInProgressGuard::enter(self.ctx.clone());
 
-        let mut report = self.build_initial_report(force_close_all, instrument_scope);
-        self.persist_report(&mut report)?;
+        let mut report = self
+            .build_initial_report(force_close_all, instrument_scope)
+            .await;
+        self.persist_report(&mut report).await?;
         self.ctx.nuke_state.clear_detached_failure();
         self.ctx.nuke_state.set_latest_report(report.clone());
 
@@ -493,13 +504,13 @@ impl<'a> NukeManager<'a> {
         instrument_scope: Option<InstrumentId>,
     ) -> Result<NukeReport, CommandError> {
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
-        self.ctx
-            .risk_gate
-            .set_paused(true, Some(&self.ctx.risk_engine))?;
-        self.ensure_no_unresolved_recovery()?;
+        self.ctx.set_risk_paused_async(true).await?;
+        self.ensure_no_unresolved_recovery().await?;
         let _in_progress = InProgressGuard::enter(self.ctx);
-        let mut report = self.build_initial_report(force_close_all, instrument_scope);
-        self.persist_report(&mut report)?;
+        let mut report = self
+            .build_initial_report(force_close_all, instrument_scope)
+            .await;
+        self.persist_report(&mut report).await?;
         self.ctx.nuke_state.clear_detached_failure();
         self.run_task(report, instrument_scope, false).await
     }
@@ -532,8 +543,19 @@ impl<'a> NukeManager<'a> {
         }
 
         let expected_account = self.ctx.account_id.to_string();
-        let latest_report = if let Some(db) = &self.ctx.intent_db {
-            match db.load_latest_nuke_task() {
+        let latest_report = if let Some(db) = self.ctx.intent_db.clone() {
+            let load_res = {
+                let _guard = self.ctx.enter_blocking_db_op();
+                tokio::task::spawn_blocking(move || db.load_latest_nuke_task())
+                    .await
+                    .map_err(|err| {
+                        CommandError::new(
+                            "nuke_persist_failed",
+                            format!("nuke resume load task failed: {err}"),
+                        )
+                    })?
+            };
+            match load_res {
                 Ok(Some(task)) => {
                     if task.state.is_in_progress() {
                         if let Some(reason) = self.ctx.nuke_state.detached_failure() {
@@ -588,7 +610,7 @@ impl<'a> NukeManager<'a> {
             }
             if report.latched {
                 report.latched = false;
-                self.persist_report(&mut report)?;
+                self.persist_report(&mut report).await?;
             } else {
                 self.ctx.nuke_state.sync_latched_flag(false);
             }
@@ -610,28 +632,35 @@ impl<'a> NukeManager<'a> {
     ///   auto-closing. If an operator already explicitly ran `resume` (`latched == false`),
     ///   respects that unlatch across restarts.
     pub async fn recover_on_startup(&self) -> Option<NukeReport> {
-        let db = self.ctx.intent_db.as_ref()?;
-        let load_latest = || {
-            if self.ctx.is_startup_intent_cleanup_in_flight() {
+        let db = self.ctx.intent_db.clone()?;
+        let persisted = {
+            let res = if self.ctx.is_blocking_db_op_in_flight() {
                 db.load_latest_nuke_task_readonly()
             } else {
                 db.load_latest_nuke_task()
-            }
-        };
-        let persisted = match load_latest() {
-            Ok(Some(task)) => task,
-            Ok(None) => return None,
-            Err(err) => {
-                eprintln!(
-                    "velod nuke_manager: failed to load persisted nuke task on startup: {err}"
-                );
-                return None;
+            };
+            match res {
+                Ok(Some(task)) => task,
+                Ok(None) => return None,
+                Err(err) => {
+                    eprintln!(
+                        "velod nuke_manager: failed to load persisted nuke task on startup: {err}"
+                    );
+                    return None;
+                }
             }
         };
 
         let _lock = self.ctx.nuke_state.run_lock.lock().await;
         // Re-check inside lock in case an IPC nuke ran before startup recovery acquired the lock.
-        let latest = load_latest().ok().flatten().unwrap_or(persisted);
+        let latest = {
+            let res = if self.ctx.is_blocking_db_op_in_flight() {
+                db.load_latest_nuke_task_readonly()
+            } else {
+                db.load_latest_nuke_task()
+            };
+            res.ok().flatten().unwrap_or(persisted)
+        };
         let owner_epoch = self.ctx.owner_epoch();
         let expected_account = self.ctx.account_id.to_string();
 
@@ -643,17 +672,14 @@ impl<'a> NukeManager<'a> {
                 Err(reason) => {
                     // Fail closed into HaltedForManualReview WITHOUT dispatching any cancel or
                     // close orders (never expanding a corrupted/missing report to account-wide!).
-                    let _ = self
-                        .ctx
-                        .risk_gate
-                        .set_paused(true, Some(&self.ctx.risk_engine));
+                    let _ = self.ctx.set_risk_paused_async(true).await;
                     let mut halted = fallback_terminal_report(
                         &latest,
                         owner_epoch,
                         NukeTaskState::HaltedForManualReview,
                         reason,
                     );
-                    let _ = self.persist_report(&mut halted);
+                    let _ = self.persist_report(&mut halted).await;
                     return Some(halted);
                 }
             };
@@ -667,10 +693,7 @@ impl<'a> NukeManager<'a> {
                         Ok(final_report) => Some(final_report),
                         Err(err) => {
                             eprintln!("velod nuke_manager: crash-recovery resume failed: {err}");
-                            let _ = self
-                                .ctx
-                                .risk_gate
-                                .set_paused(true, Some(&self.ctx.risk_engine));
+                            let _ = self.ctx.set_risk_paused_async(true).await;
                             self.ctx.nuke_state.record_detached_failure(&err);
                             self.ctx.nuke_state.latest_report()
                         }
@@ -679,15 +702,12 @@ impl<'a> NukeManager<'a> {
                 Err(reason) => {
                     // Fail closed into HaltedForManualReview rather than expanding a corrupted
                     // single-instrument scope to the entire account.
-                    let _ = self
-                        .ctx
-                        .risk_gate
-                        .set_paused(true, Some(&self.ctx.risk_engine));
+                    let _ = self.ctx.set_risk_paused_async(true).await;
                     push_unique(&mut report.failure_reasons, reason);
                     report.state = NukeTaskState::HaltedForManualReview;
                     report.latched = true;
                     report.verified_at_ms = None;
-                    let _ = self.persist_report(&mut report);
+                    let _ = self.persist_report(&mut report).await;
                     Some(report)
                 }
             }
@@ -698,10 +718,7 @@ impl<'a> NukeManager<'a> {
             };
             if latest.requires_startup_latch() {
                 // Preserve fail-closed latch across restarts without auto-closing.
-                let _ = self
-                    .ctx
-                    .risk_gate
-                    .set_paused(true, Some(&self.ctx.risk_engine));
+                let _ = self.ctx.set_risk_paused_async(true).await;
                 report.latched = true;
                 *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
                 Some(report)
@@ -722,13 +739,11 @@ impl<'a> NukeManager<'a> {
         is_crash_recovery: bool,
     ) -> Result<NukeReport, CommandError> {
         // Phase 1: Latched (fail-closed BEFORE any participant freeze, cancel, or reduce action).
-        self.ctx
-            .risk_gate
-            .set_paused(true, Some(&self.ctx.risk_engine))?;
+        self.ctx.set_risk_paused_async(true).await?;
         report.latched = true;
         report.owner_epoch = self.ctx.owner_epoch();
         if report.state == NukeTaskState::Latched {
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
         }
 
         // Phase 2: FreezingParticipants (always re-freeze on resume in case a restarted daemon
@@ -738,7 +753,7 @@ impl<'a> NukeManager<'a> {
             NukeTaskState::Latched | NukeTaskState::FreezingParticipants
         ) {
             report.state = NukeTaskState::FreezingParticipants;
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
         }
         let participants = self.ctx.nuke_state.live_participants();
         for participant in participants {
@@ -752,10 +767,10 @@ impl<'a> NukeManager<'a> {
             }
             upsert_participant_summary(&mut report.frozen_participants, summary);
         }
-        self.persist_report(&mut report)?;
+        self.persist_report(&mut report).await?;
 
         // Phase 3: Canceling (idempotent on resume: inspects any still-open orders).
-        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index() {
+        let (velo_cids, velo_cloids) = match self.try_load_velo_intent_index().await {
             Ok(idx) => idx,
             Err(err) => {
                 push_unique(&mut report.failure_reasons, err);
@@ -781,11 +796,11 @@ impl<'a> NukeManager<'a> {
             );
             if should_transition_canceling {
                 report.state = NukeTaskState::Canceling;
-                self.persist_report(&mut report)?;
+                self.persist_report(&mut report).await?;
             }
             self.execute_canceling_phase(&mut report, instrument_scope, &velo_cids, &velo_cloids)
                 .await;
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
         }
 
         // Phase 4: ReconcilingFills + Conservative External/Attribution Guard.
@@ -794,7 +809,7 @@ impl<'a> NukeManager<'a> {
             NukeTaskState::Canceling | NukeTaskState::ReconcilingFills
         ) {
             report.state = NukeTaskState::ReconcilingFills;
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
         }
         tokio::task::yield_now().await;
         self.reconcile_fills_into_report(&mut report, instrument_scope, &velo_cids, &velo_cloids);
@@ -819,18 +834,20 @@ impl<'a> NukeManager<'a> {
         };
 
         if !report.force_close_all {
-            let conservative_halt = self.evaluate_conservative_guard(
-                &mut report,
-                instrument_scope,
-                &velo_cids,
-                &velo_cloids,
-                venue_snapshot.as_ref(),
-            );
+            let conservative_halt = self
+                .evaluate_conservative_guard(
+                    &mut report,
+                    instrument_scope,
+                    &velo_cids,
+                    &velo_cloids,
+                    venue_snapshot.as_ref(),
+                )
+                .await;
             if conservative_halt {
                 report.state = NukeTaskState::HaltedForManualReview;
                 report.latched = true;
                 report.verified_at_ms = None;
-                self.persist_report(&mut report)?;
+                self.persist_report(&mut report).await?;
                 return Ok(report);
             }
             if !is_crash_recovery {
@@ -845,7 +862,7 @@ impl<'a> NukeManager<'a> {
                     report.attributed_positions.keys().cloned().collect();
             }
         }
-        self.persist_report(&mut report)?;
+        self.persist_report(&mut report).await?;
 
         // Phase 5: Reducing (price-protected reduce-only close of exact post-cancel net positions).
         if matches!(
@@ -853,18 +870,18 @@ impl<'a> NukeManager<'a> {
             NukeTaskState::ReconcilingFills | NukeTaskState::Reducing
         ) {
             report.state = NukeTaskState::Reducing;
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
             self.execute_reducing_phase(&mut report, instrument_scope, venue_snapshot.as_ref())
                 .await;
-            self.persist_report(&mut report)?;
+            self.persist_report(&mut report).await?;
         }
 
         // Phase 6: Verifying (strict zero-open-order, zero-pending, zero-residual check).
         report.state = NukeTaskState::Verifying;
-        self.persist_report(&mut report)?;
+        self.persist_report(&mut report).await?;
         self.execute_verifying_phase(&mut report, instrument_scope, &velo_cids, &velo_cloids)
             .await;
-        self.persist_report(&mut report)?;
+        self.persist_report(&mut report).await?;
 
         Ok(report)
     }
@@ -1258,19 +1275,35 @@ impl<'a> NukeManager<'a> {
                 .await
             {
                 Some(Ok(twaps)) => {
-                    let known_ids: HashSet<String> = match self.ctx.intent_db.as_ref() {
-                        Some(db) => match db.known_native_venue_order_ids() {
-                            Ok(ids) => ids,
-                            Err(err) => {
-                                push_unique(
-                                    &mut report.failure_reasons,
-                                    format!(
-                                        "Failed to read native_order_attempts journal during canceling: {err}"
-                                    ),
-                                );
-                                HashSet::new()
+                    let known_ids: HashSet<String> = match self.ctx.intent_db.clone() {
+                        Some(db) => {
+                            let _guard = self.ctx.enter_blocking_db_op();
+                            match tokio::task::spawn_blocking(move || {
+                                db.known_native_venue_order_ids()
+                            })
+                            .await
+                            {
+                                Ok(Ok(ids)) => ids,
+                                Ok(Err(err)) => {
+                                    push_unique(
+                                        &mut report.failure_reasons,
+                                        format!(
+                                            "Failed to read native_order_attempts journal during canceling: {err}"
+                                        ),
+                                    );
+                                    HashSet::new()
+                                }
+                                Err(join_err) => {
+                                    push_unique(
+                                        &mut report.failure_reasons,
+                                        format!(
+                                            "Failed to read native_order_attempts journal during canceling (task failed): {join_err}"
+                                        ),
+                                    );
+                                    HashSet::new()
+                                }
                             }
-                        },
+                        }
                         None => HashSet::new(),
                     };
 
@@ -1472,7 +1505,7 @@ impl<'a> NukeManager<'a> {
     /// Returns `true` when external open orders, unattributed/external positions, or unknown
     /// pending native intents require halting in `HaltedForManualReview` without sending blind
     /// account-wide close orders.
-    fn evaluate_conservative_guard(
+    async fn evaluate_conservative_guard(
         &self,
         report: &mut NukeReport,
         instrument_scope: Option<InstrumentId>,
@@ -1574,7 +1607,7 @@ impl<'a> NukeManager<'a> {
         // Check unconfirmed native attempts (OutcomeUnknown TWAPs), scoped cleanly while
         // retaining account-wide unknown intents (`instrument == None`) fail-closed and
         // failing closed on any journal read error.
-        let scoped_pending = match self.ctx.try_pending_orders() {
+        let scoped_pending = match self.ctx.try_pending_orders_async().await {
             Ok(pending) => filter_pending_intents_for_scope(pending.orders, instrument_scope),
             Err(err) => {
                 should_halt = true;
@@ -1853,7 +1886,7 @@ impl<'a> NukeManager<'a> {
                 );
             }
             report.close_attempts.push(attempt);
-            let _ = self.persist_report(report);
+            let _ = self.persist_report(report).await;
         }
     }
 
@@ -2062,13 +2095,28 @@ impl<'a> NukeManager<'a> {
         velo_cloids: &HashSet<String>,
     ) {
         tokio::task::yield_now().await;
-        if let Some(db) = &self.ctx.intent_db
-            && let Err(err) = db.flush_writes()
-        {
-            push_unique(
-                &mut report.failure_reasons,
-                format!("Verification failed: intent journal flush failed: {err}"),
-            );
+        if let Some(db) = self.ctx.intent_db.clone() {
+            let flush_res = {
+                let _guard = self.ctx.enter_blocking_db_op();
+                tokio::task::spawn_blocking(move || db.flush_writes()).await
+            };
+            match flush_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!("Verification failed: intent journal flush failed: {err}"),
+                    );
+                }
+                Err(join_err) => {
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!(
+                            "Verification failed: intent journal flush task failed: {join_err}"
+                        ),
+                    );
+                }
+            }
         }
 
         // 1. Verify fail-closed latch is still active.
@@ -2305,9 +2353,14 @@ impl<'a> NukeManager<'a> {
         // 4. Clean up any `order_intents` rows that Nautilus Cache has positively confirmed
         //    terminal (`is_closed()`), then flush and inspect remaining pending intents.
         //    ANY SQLite read or flush error fails closed (preventing CompletedLatched).
-        if let Some(db) = &self.ctx.intent_db {
-            match db.list_order_intents() {
-                Ok(rows) => {
+        if let Some(db) = self.ctx.intent_db.clone() {
+            let list_res = {
+                let _guard = self.ctx.enter_blocking_db_op();
+                let db_for_read = db.clone();
+                tokio::task::spawn_blocking(move || db_for_read.list_order_intents()).await
+            };
+            match list_res {
+                Ok(Ok(rows)) => {
                     let closed_cids: Vec<ClientOrderId> = {
                         let cache = self.ctx.cache.borrow();
                         rows.into_iter()
@@ -2330,26 +2383,48 @@ impl<'a> NukeManager<'a> {
                                 );
                             }
                         }
-                        if let Err(err) = db.flush_writes() {
-                            push_unique(
-                                &mut report.failure_reasons,
-                                format!(
-                                    "Verification failed: intent journal flush after cleanup failed: {err}"
-                                ),
-                            );
+                        let flush_res = {
+                            let _guard = self.ctx.enter_blocking_db_op();
+                            let db_for_flush = db.clone();
+                            tokio::task::spawn_blocking(move || db_for_flush.flush_writes()).await
+                        };
+                        match flush_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Verification failed: intent journal flush after cleanup failed: {err}"
+                                    ),
+                                );
+                            }
+                            Err(join_err) => {
+                                push_unique(
+                                    &mut report.failure_reasons,
+                                    format!(
+                                        "Verification failed: intent journal flush task after cleanup failed: {join_err}"
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     push_unique(
                         &mut report.failure_reasons,
                         format!("Verification failed: failed to read order_intents journal: {err}"),
                     );
                 }
+                Err(join_err) => {
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!("Verification failed: order_intents read task failed: {join_err}"),
+                    );
+                }
             }
         }
 
-        let scoped_pending = match self.ctx.try_pending_orders() {
+        let scoped_pending = match self.ctx.try_pending_orders_async().await {
             Ok(pending) => filter_pending_intents_for_scope(pending.orders, instrument_scope),
             Err(err) => {
                 push_unique(
@@ -2475,15 +2550,21 @@ impl<'a> NukeManager<'a> {
         }
     }
 
-    fn try_load_velo_intent_index(
+    async fn try_load_velo_intent_index(
         &self,
     ) -> Result<(HashSet<ClientOrderId>, HashSet<String>), String> {
         let mut cids = HashSet::new();
         let mut cloids = HashSet::new();
-        if let Some(db) = &self.ctx.intent_db {
-            let rows = db
-                .list_order_intents()
-                .map_err(|e| format!("Failed to read order_intents journal: {e}"))?;
+        if let Some(db) = self.ctx.intent_db.clone() {
+            let rows = {
+                let _guard = self.ctx.enter_blocking_db_op();
+                tokio::task::spawn_blocking(move || db.list_order_intents())
+                    .await
+                    .map_err(|e| {
+                        format!("Failed to read order_intents journal (task failed): {e}")
+                    })?
+                    .map_err(|e| format!("Failed to read order_intents journal: {e}"))?
+            };
             for row in rows {
                 // Treat persisted intents in Velo's manual (`VELO-`) and Nautilus strategy
                 // (`O-`) namespaces as provably Velo-owned; external venue OIDs (`777001`) or
@@ -2523,9 +2604,9 @@ impl<'a> NukeManager<'a> {
         attributed
     }
 
-    fn persist_report(&self, report: &mut NukeReport) -> Result<(), CommandError> {
+    async fn persist_report(&self, report: &mut NukeReport) -> Result<(), CommandError> {
         report.updated_at_ms = now_ms();
-        if let Some(db) = &self.ctx.intent_db {
+        if let Some(db) = self.ctx.intent_db.clone() {
             let report_json = serde_json::to_string(report)
                 .map_err(|e| CommandError::new("nuke_persist_failed", e.to_string()))?;
             let row = PersistedNukeTask {
@@ -2537,7 +2618,15 @@ impl<'a> NukeManager<'a> {
                 updated_at_ms: report.updated_at_ms,
                 report_json: Some(report_json),
             };
-            db.upsert_nuke_task(&row)
+            let _guard = self.ctx.enter_blocking_db_op();
+            tokio::task::spawn_blocking(move || db.upsert_nuke_task(&row))
+                .await
+                .map_err(|e| {
+                    CommandError::new(
+                        "nuke_persist_failed",
+                        format!("nuke report persistence task failed: {e}"),
+                    )
+                })?
                 .map_err(|e| CommandError::new("nuke_persist_failed", e.to_string()))?;
         }
         *self.ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());

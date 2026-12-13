@@ -669,17 +669,19 @@ impl RiskAdmissionGate {
         }
     }
 
-    /// Halts or resumes opening orders (`halt` / `resume`), persisting when DB-backed,
-    /// flipping all venue `opening_gate`s, and updating `RiskEngine::set_trading_state`.
+    /// Validates and prepares a `paused` state transition before persisting to SQLite.
+    ///
+    /// When `paused == true`, immediately closes all registered venue `opening_gate`s fail-closed
+    /// before any blocking store write so concurrent opening orders are blocked at once.
     ///
     /// # Errors
     ///
-    /// Returns a [`CommandError`] if persisting `paused` to SQLite fails.
-    pub fn set_paused(
+    /// Returns [`CommandError`] (`nuke_in_progress`) if attempting to unpause while an emergency
+    /// `nuke` task is actively executing.
+    pub fn prepare_set_paused(
         &self,
         paused: bool,
-        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
-    ) -> Result<RiskStatus, CommandError> {
+    ) -> Result<Option<Arc<dyn RiskStateStore>>, CommandError> {
         if !paused && self.is_nuke_in_progress() {
             return Err(CommandError::new(
                 "nuke_in_progress",
@@ -699,12 +701,16 @@ impl RiskAdmissionGate {
             }
         }
 
-        if let Some(store) = &self.store {
-            store
-                .set_risk_paused(paused)
-                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
-        }
+        Ok(self.store.clone())
+    }
 
+    /// Completes a `paused` state transition in memory after any durable store write succeeded,
+    /// synchronizing `RiskEngine` and all venue `opening_gate`s.
+    pub fn finish_set_paused(
+        &self,
+        paused: bool,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) -> RiskStatus {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             guard.settings.paused = paused;
@@ -721,7 +727,26 @@ impl RiskAdmissionGate {
 
         self.sync_opening_gates(opening_blocked);
 
-        Ok(self.status())
+        self.status()
+    }
+
+    /// Halts or resumes opening orders (`halt` / `resume`), persisting when DB-backed,
+    /// flipping all venue `opening_gate`s, and updating `RiskEngine::set_trading_state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CommandError`] if persisting `paused` to SQLite fails.
+    pub fn set_paused(
+        &self,
+        paused: bool,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+    ) -> Result<RiskStatus, CommandError> {
+        if let Some(store) = self.prepare_set_paused(paused)? {
+            store
+                .set_risk_paused(paused)
+                .map_err(|e| CommandError::new("risk_unavailable", e.to_string()))?;
+        }
+        Ok(self.finish_set_paused(paused, risk_engine))
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.

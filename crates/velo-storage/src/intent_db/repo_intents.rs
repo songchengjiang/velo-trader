@@ -116,7 +116,8 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Updates persisted `max_order_notional` and/or `max_market_exposure` for this account.
+    /// Atomically updates persisted `max_order_notional` and/or `max_market_exposure` for this
+    /// account inside the FIFO writer thread without touching `paused` on conflict.
     ///
     /// # Errors
     ///
@@ -126,50 +127,44 @@ impl VeloIntentDatabase {
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        if let Some(limit) = max_order_notional {
-            current.max_order_notional = Some(limit);
-        }
-        if let Some(limit) = max_market_exposure {
-            current.max_market_exposure = Some(limit);
-        }
-        self.save_risk_settings(&current)?;
-        Ok(current)
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ConfigureRiskLimits {
+            seq,
+            max_order_notional,
+            max_market_exposure,
+            reply,
+        })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Clears stored notional limits while preserving the `paused` flag.
+    /// Atomically clears stored notional limits inside the FIFO writer thread without touching
+    /// `paused` on conflict.
     ///
     /// # Errors
     ///
     /// Returns an error if the SQLite write fails.
     pub fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        current.max_order_notional = None;
-        current.max_market_exposure = None;
-        self.save_risk_settings(&current)?;
-        Ok(current)
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::ClearRiskLimits { seq, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Persists the `paused` flag (`halt` / `resume`) for this account.
+    /// Atomically persists the `paused` flag (`halt` / `resume`) inside the FIFO writer thread
+    /// without touching limit columns on conflict.
     ///
     /// # Errors
     ///
     /// Returns an error if the SQLite write fails.
     pub fn set_risk_paused(&self, paused: bool) -> anyhow::Result<AccountRiskSettings> {
-        let mut current = self.load_risk_settings()?;
-        current.paused = paused;
-        self.save_risk_settings(&current)?;
-        Ok(current)
-    }
-
-    fn save_risk_settings(&self, settings: &AccountRiskSettings) -> anyhow::Result<()> {
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::SaveRiskSettings {
-            seq,
-            settings: settings.clone(),
-            reply,
-        })?;
+        self.send_cmd(DbCommand::SetRiskPaused { seq, paused, reply })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?

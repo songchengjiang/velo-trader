@@ -24,6 +24,10 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::intent_db::{PersistedOrderIntent, deterministic_cloid_hex};
@@ -146,6 +150,7 @@ pub(crate) struct StartupIntentCleanupState {
     subscriptions: Option<StartupCaptureSubscriptions>,
     in_flight: bool,
     deferred_staged_risk_limit_commit: bool,
+    deferred_risk_presets_consumed: Option<Arc<AtomicBool>>,
     delete_attempts: u64,
     delete_failures: u64,
     last_error: Option<String>,
@@ -479,6 +484,7 @@ impl LiveNodeContext {
         state.subscriptions = None;
         state.in_flight = false;
         state.deferred_staged_risk_limit_commit = false;
+        state.deferred_risk_presets_consumed = None;
         state.delete_attempts = 0;
         state.delete_failures = 0;
         state.last_error = None;
@@ -565,10 +571,17 @@ impl LiveNodeContext {
     /// Defers committing staged risk limits to SQLite until background startup intent cleanup
     /// finishes committing, so `connect` never stalls on a write-locked SQLite writer while
     /// `Ready` remains withheld until both cleanup and staged risk limits commit durably.
-    pub fn defer_staged_risk_limit_commit_until_cleanup(&self) {
-        self.startup_intent_cleanup
-            .borrow_mut()
-            .deferred_staged_risk_limit_commit = true;
+    ///
+    /// If `presets_consumed` is provided, it is set to `true` ONLY AFTER SQLite persistence
+    /// commits with `Ok(())` so a `disconnect` cancelling the watcher before commit leaves
+    /// one-shot startup presets unconsumed for the next `connect`.
+    pub fn defer_staged_risk_limit_commit_until_cleanup(
+        &self,
+        presets_consumed: Option<Arc<AtomicBool>>,
+    ) {
+        let mut state = self.startup_intent_cleanup.borrow_mut();
+        state.deferred_staged_risk_limit_commit = true;
+        state.deferred_risk_presets_consumed = presets_consumed;
     }
 
     /// Returns a pure in-memory diagnostic snapshot of startup terminal `order_intents` cleanup.
@@ -762,21 +775,33 @@ impl LiveNodeContext {
         &self,
         instrument_ids: &[InstrumentId],
     ) -> Result<(), String> {
-        let should_commit = self
-            .startup_intent_cleanup
-            .borrow()
-            .deferred_staged_risk_limit_commit;
+        let (should_commit, presets_consumed) = {
+            let state = self.startup_intent_cleanup.borrow();
+            (
+                state.deferred_staged_risk_limit_commit,
+                state.deferred_risk_presets_consumed.clone(),
+            )
+        };
         if !should_commit {
             return Ok(());
         }
         let risk_gate = self.risk_gate.clone();
-        let commit_res =
-            tokio::task::spawn_blocking(move || risk_gate.commit_staged_risk_limits()).await;
+        let commit_res = {
+            let _guard = self.enter_blocking_db_op();
+            tokio::task::spawn_blocking(move || {
+                risk_gate.commit_staged_risk_limits()?;
+                if let Some(flag) = presets_consumed {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+        };
         match commit_res {
             Ok(Ok(())) => {
-                self.startup_intent_cleanup
-                    .borrow_mut()
-                    .deferred_staged_risk_limit_commit = false;
+                let mut state = self.startup_intent_cleanup.borrow_mut();
+                state.deferred_staged_risk_limit_commit = false;
+                state.deferred_risk_presets_consumed = None;
                 Ok(())
             }
             Ok(Err(err)) => {

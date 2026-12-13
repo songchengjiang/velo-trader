@@ -10,6 +10,7 @@ use nautilus_model::{
     orders::{Order, OrderAny},
 };
 use rusqlite::{Connection, TransactionBehavior, params};
+use rust_decimal::Decimal;
 use velo_venues::IntentPersistenceWriter;
 
 use super::{
@@ -58,10 +59,20 @@ pub(super) enum DbCommand {
     SyncBarrier {
         reply: SyncSender<anyhow::Result<()>>,
     },
-    SaveRiskSettings {
+    ConfigureRiskLimits {
         seq: u64,
-        settings: AccountRiskSettings,
-        reply: SyncSender<anyhow::Result<()>>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
+    },
+    ClearRiskLimits {
+        seq: u64,
+        reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
+    },
+    SetRiskPaused {
+        seq: u64,
+        paused: bool,
+        reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
     },
     RecordNativeAttempt {
         seq: u64,
@@ -512,30 +523,93 @@ fn execute_single_cmd(
             };
             let _ = reply.send(res);
         }
-        DbCommand::SaveRiskSettings {
+        DbCommand::ConfigureRiskLimits {
             seq,
-            settings,
+            max_order_notional,
+            max_market_exposure,
             reply,
         } => {
-            let res = conn
-                .execute(
+            let res: anyhow::Result<AccountRiskSettings> = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
                     "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
-                     VALUES (?1, ?2, ?3, ?4)
+                     VALUES (?1, ?2, ?3, 0)
                      ON CONFLICT(account_id) DO UPDATE SET
-                        max_order_notional = excluded.max_order_notional,
-                        max_market_exposure = excluded.max_market_exposure,
-                        paused = excluded.paused",
+                        max_order_notional = COALESCE(excluded.max_order_notional, account_risk_settings.max_order_notional),
+                        max_market_exposure = COALESCE(excluded.max_market_exposure, account_risk_settings.max_market_exposure)",
                     params![
                         account_id.as_str(),
-                        settings.max_order_notional.map(|d| d.normalize().to_string()),
-                        settings.max_market_exposure.map(|d| d.normalize().to_string()),
-                        i64::from(settings.paused),
+                        max_order_notional.map(|d| d.normalize().to_string()),
+                        max_market_exposure.map(|d| d.normalize().to_string()),
                     ],
-                )
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
+                )?;
+                let updated = query_load_risk_settings(&tx, account_id)?;
+                tx.commit()?;
+                Ok(updated)
+            })();
             match &res {
-                Ok(()) => {
+                Ok(_) => {
+                    health.writable.store(true, Ordering::Release);
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ClearRiskLimits { seq, reply } => {
+            let res: anyhow::Result<AccountRiskSettings> = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+                     VALUES (?1, NULL, NULL, 0)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                        max_order_notional = NULL,
+                        max_market_exposure = NULL",
+                    params![account_id.as_str()],
+                )?;
+                let updated = query_load_risk_settings(&tx, account_id)?;
+                tx.commit()?;
+                Ok(updated)
+            })();
+            match &res {
+                Ok(_) => {
+                    health.writable.store(true, Ordering::Release);
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::SetRiskPaused { seq, paused, reply } => {
+            let res: anyhow::Result<AccountRiskSettings> = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
+                     VALUES (?1, NULL, NULL, ?2)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                        paused = excluded.paused",
+                    params![account_id.as_str(), i64::from(paused)],
+                )?;
+                let updated = query_load_risk_settings(&tx, account_id)?;
+                tx.commit()?;
+                Ok(updated)
+            })();
+            match &res {
+                Ok(_) => {
                     health.writable.store(true, Ordering::Release);
                     committed_write_count.fetch_add(1, Ordering::AcqRel);
                     fence_writer.mark_committed(seq);

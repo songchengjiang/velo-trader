@@ -8299,4 +8299,2089 @@ mod hot_swap_tests {
             ws_task.abort();
         }));
     }
+
+    #[derive(Clone)]
+    struct MockRestingVenueOrder {
+        coin: String,
+        side: String,
+        limit_px: String,
+        sz: String,
+        oid: u64,
+        cloid: String,
+    }
+
+    struct SlowCleanupMockVenue {
+        http_url: String,
+        exchange_url: String,
+        ws_url: String,
+        open_orders: Arc<std::sync::Mutex<Vec<MockRestingVenueOrder>>>,
+        cancel_request_count: Arc<AtomicUsize>,
+        twap_submit_count: Arc<AtomicUsize>,
+        http_task: tokio::task::JoinHandle<()>,
+        ws_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SlowCleanupMockVenue {
+        async fn start(
+            terminal_cloid: String,
+            initial_open_orders: Vec<MockRestingVenueOrder>,
+            position_szi: &'static str,
+        ) -> Self {
+            use futures_util::{SinkExt, StreamExt};
+            use serde_json::{Value, json};
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use tokio::{
+                io::{AsyncReadExt, AsyncWriteExt},
+                net::TcpListener,
+            };
+            use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+            let open_orders = Arc::new(std::sync::Mutex::new(initial_open_orders));
+            let order_submit_count = Arc::new(AtomicUsize::new(0));
+            let cancel_request_count = Arc::new(AtomicUsize::new(0));
+            let twap_submit_count = Arc::new(AtomicUsize::new(0));
+            let next_twap_id = Arc::new(AtomicU64::new(90_001));
+            let ws_clients: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+
+            let open_orders_http = Arc::clone(&open_orders);
+            let submits_http = Arc::clone(&order_submit_count);
+            let cancels_http = Arc::clone(&cancel_request_count);
+            let twaps_http = Arc::clone(&twap_submit_count);
+            let next_twap_http = Arc::clone(&next_twap_id);
+            let ws_clients_http = Arc::clone(&ws_clients);
+            let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_addr = http_listener.local_addr().unwrap();
+            let http_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = http_listener.accept().await {
+                    let cloid = terminal_cloid.clone();
+                    let open_orders = Arc::clone(&open_orders_http);
+                    let submits = Arc::clone(&submits_http);
+                    let cancels = Arc::clone(&cancels_http);
+                    let twaps = Arc::clone(&twaps_http);
+                    let next_twap = Arc::clone(&next_twap_http);
+                    let ws_clients = Arc::clone(&ws_clients_http);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(4096);
+                        let mut tmp = [0u8; 2048];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut tmp).await {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(hend) = header_end
+                                && buf.len() >= hend + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(hend) = header_end else {
+                            return;
+                        };
+                        let req_line = String::from_utf8_lossy(&buf[..hend])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        let req: Value =
+                            serde_json::from_slice(&buf[hend..buf.len().min(hend + content_len)])
+                                .unwrap_or(Value::Null);
+                        let resp = if req_line.contains("/exchange") {
+                            let action = req.get("action").cloned().unwrap_or(Value::Null);
+                            let action_type =
+                                action.get("type").and_then(Value::as_str).unwrap_or("");
+                            match action_type {
+                                "order" => {
+                                    submits.fetch_add(1, Ordering::SeqCst);
+                                    json!({
+                                        "status": "ok",
+                                        "response": { "type": "order", "data": { "statuses": [] } }
+                                    })
+                                }
+                                "cancel" | "cancelByCloid" => {
+                                    let mut orders = open_orders.lock().unwrap();
+                                    let mut statuses = Vec::new();
+                                    let mut updates = Vec::new();
+                                    if let Some(list) = action["cancels"].as_array() {
+                                        for c in list {
+                                            cancels.fetch_add(1, Ordering::SeqCst);
+                                            let idx = orders.iter().position(|o| {
+                                                c["o"].as_u64() == Some(o.oid)
+                                                    || c["cloid"].as_str() == Some(o.cloid.as_str())
+                                            });
+                                            if let Some(idx) = idx {
+                                                let canceled = orders.remove(idx);
+                                                statuses.push(json!("success"));
+                                                updates.push(json!({
+                                                    "order": {
+                                                        "coin": canceled.coin,
+                                                        "side": canceled.side,
+                                                        "limitPx": canceled.limit_px,
+                                                        "sz": canceled.sz,
+                                                        "oid": canceled.oid,
+                                                        "cloid": canceled.cloid,
+                                                        "origSz": canceled.sz,
+                                                        "timestamp": 1_700_000_000_000u64
+                                                    },
+                                                    "status": "canceled",
+                                                    "statusTimestamp": 1_700_000_000_900u64
+                                                }));
+                                            } else {
+                                                statuses
+                                                    .push(json!({ "error": "order not found" }));
+                                            }
+                                        }
+                                    }
+                                    drop(orders);
+                                    if !updates.is_empty() {
+                                        let push = json!({
+                                            "channel": "orderUpdates",
+                                            "data": updates
+                                        })
+                                        .to_string();
+                                        let mut clients = ws_clients.lock().unwrap();
+                                        clients.retain(|tx| tx.send(push.clone()).is_ok());
+                                    }
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "cancel",
+                                            "data": { "statuses": statuses }
+                                        }
+                                    })
+                                }
+                                "twapOrder" => {
+                                    twaps.fetch_add(1, Ordering::SeqCst);
+                                    let tid = next_twap.fetch_add(1, Ordering::SeqCst);
+                                    json!({
+                                        "status": "ok",
+                                        "response": {
+                                            "type": "twapOrder",
+                                            "data": {
+                                                "status": {
+                                                    "running": { "twapId": tid }
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                                _ => json!({ "status": "ok", "response": { "type": "default" } }),
+                            }
+                        } else {
+                            let req_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                            match req_type {
+                                "allPerpMetas" => json!([{
+                                    "universe": [
+                                        { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                    ]
+                                }]),
+                                "perpDexs" => json!([null]),
+                                "meta" => json!({
+                                    "universe": [
+                                        { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                    ]
+                                }),
+                                "spotMeta" => json!({
+                                    "tokens": [{
+                                        "name": "USDC",
+                                        "szDecimals": 8,
+                                        "weiDecimals": 8,
+                                        "index": 0,
+                                        "tokenId": "0x00000000000000000000000000000000",
+                                        "isCanonical": true
+                                    }],
+                                    "universe": []
+                                }),
+                                "metaAndAssetCtxs" => json!([
+                                    {
+                                        "universe": [
+                                            { "name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false }
+                                        ]
+                                    },
+                                    [{
+                                        "funding": "0.0001",
+                                        "openInterest": "1000.0",
+                                        "prevDayPx": "50000.0",
+                                        "dayNtlVlm": "10000000.0",
+                                        "premium": "0.0001",
+                                        "oraclePx": "50000.0",
+                                        "markPx": "50000.0",
+                                        "midPx": "50000.0",
+                                        "impactPxs": ["49999.0", "50001.0"]
+                                    }]
+                                ]),
+                                "l2Book" => json!({
+                                    "coin": "BTC",
+                                    "time": 1_700_000_000_000u64,
+                                    "levels": [
+                                        [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
+                                        [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
+                                    ]
+                                }),
+                                "clearinghouseState" => {
+                                    let asset_positions = if position_szi == "0.0" {
+                                        json!([])
+                                    } else {
+                                        json!([{
+                                            "type": "oneWay",
+                                            "position": {
+                                                "coin": "BTC",
+                                                "cumFunding": { "allTime": "0.0", "sinceChange": "0.0", "sinceOpen": "0.0" },
+                                                "entryPx": "50000.0",
+                                                "leverage": { "type": "cross", "value": 10 },
+                                                "liquidationPx": "25000.0",
+                                                "marginUsed": "500.0",
+                                                "maxLeverage": 50,
+                                                "positionValue": "1128.5",
+                                                "returnOnEquity": "0.0",
+                                                "szi": position_szi,
+                                                "unrealizedPnl": "0.0"
+                                            }
+                                        }])
+                                    };
+                                    json!({
+                                        "assetPositions": asset_positions,
+                                        "crossMaintenanceMarginUsed": "0.0",
+                                        "crossMarginSummary": {
+                                            "accountValue": "100000.0",
+                                            "totalMarginUsed": "0.0",
+                                            "totalNtlPos": "0.0",
+                                            "totalRawUsd": "100000.0"
+                                        },
+                                        "marginSummary": {
+                                            "accountValue": "100000.0",
+                                            "totalMarginUsed": "0.0",
+                                            "totalNtlPos": "0.0",
+                                            "totalRawUsd": "100000.0"
+                                        },
+                                        "time": 1_700_000_000_000u64,
+                                        "withdrawable": "100000.0"
+                                    })
+                                }
+                                "frontendOpenOrders" | "openOrders" => {
+                                    let orders = open_orders.lock().unwrap();
+                                    let rows: Vec<Value> = orders
+                                        .iter()
+                                        .map(|o| {
+                                            json!({
+                                                "coin": o.coin,
+                                                "side": o.side,
+                                                "limitPx": o.limit_px,
+                                                "sz": o.sz,
+                                                "oid": o.oid,
+                                                "timestamp": 1_700_000_000_200u64,
+                                                "origSz": o.sz,
+                                                "cloid": o.cloid,
+                                                "orderType": "Limit",
+                                                "tif": "Gtc",
+                                                "reduceOnly": false,
+                                                "isTrigger": false,
+                                                "isPositionTpsl": false,
+                                                "triggerPx": "0.0",
+                                                "triggerCondition": "N/A",
+                                                "children": []
+                                            })
+                                        })
+                                        .collect();
+                                    Value::Array(rows)
+                                }
+                                "historicalOrders" => json!([{
+                                    "order": {
+                                        "coin": "BTC",
+                                        "side": "A",
+                                        "limitPx": "49900.0",
+                                        "sz": "0.00257",
+                                        "oid": 70001u64,
+                                        "timestamp": 1_700_000_000_500u64,
+                                        "origSz": "0.01000",
+                                        "cloid": cloid,
+                                        "orderType": "Limit",
+                                        "tif": "Ioc",
+                                        "reduceOnly": true,
+                                        "isTrigger": false,
+                                        "isPositionTpsl": false,
+                                        "triggerPx": "0.0",
+                                        "triggerCondition": "N/A",
+                                        "children": []
+                                    },
+                                    "status": "filled",
+                                    "statusTimestamp": 1_700_000_000_600u64
+                                }]),
+                                "userFills" => json!([{
+                                    "coin": "BTC",
+                                    "px": "50000.0",
+                                    "sz": "0.00743",
+                                    "side": "A",
+                                    "time": 1_700_000_000_550u64,
+                                    "startPosition": "0.03000",
+                                    "dir": "Close Long",
+                                    "closedPnl": "0.0",
+                                    "hash": "0xabc70001",
+                                    "oid": 70001u64,
+                                    "crossed": true,
+                                    "fee": "0.18575",
+                                    "tid": 97001u64,
+                                    "feeToken": "USDC",
+                                    "cloid": cloid
+                                }]),
+                                "spotClearinghouseState" => json!({ "balances": [] }),
+                                "userAbstraction" => json!("disabled"),
+                                "userFillsByTime" | "userFunding" | "twapHistory" => json!([]),
+                                "orderStatus" => json!({ "status": "unknownOid" }),
+                                _ => json!({}),
+                            }
+                        };
+                        let body = serde_json::to_vec(&resp).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            let open_orders_ws = Arc::clone(&open_orders);
+            let submits_ws = Arc::clone(&order_submit_count);
+            let cancels_ws = Arc::clone(&cancel_request_count);
+            let twaps_ws = Arc::clone(&twap_submit_count);
+            let next_twap_ws = Arc::clone(&next_twap_id);
+            let ws_clients_ws = Arc::clone(&ws_clients);
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_addr = ws_listener.local_addr().unwrap();
+            let ws_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let open_orders = Arc::clone(&open_orders_ws);
+                    let submits = Arc::clone(&submits_ws);
+                    let cancels = Arc::clone(&cancels_ws);
+                    let twaps = Arc::clone(&twaps_ws);
+                    let next_twap = Arc::clone(&next_twap_ws);
+                    let ws_clients = Arc::clone(&ws_clients_ws);
+                    tokio::spawn(async move {
+                        let Ok(ws) = accept_async(stream).await else {
+                            return;
+                        };
+                        let (mut sink, mut stream) = ws.split();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                        ws_clients.lock().unwrap().push(tx.clone());
+                        let writer = tokio::spawn(async move {
+                            while let Some(text) = rx.recv().await {
+                                if sink.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        while let Some(Ok(msg)) = stream.next().await {
+                            let Message::Text(text) = msg else {
+                                continue;
+                            };
+                            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                                continue;
+                            };
+                            match val.get("method").and_then(Value::as_str).unwrap_or("") {
+                                "ping" => {
+                                    let _ = tx.send(json!({"channel": "pong"}).to_string());
+                                }
+                                "subscribe" => {
+                                    let sub =
+                                        val.get("subscription").cloned().unwrap_or(Value::Null);
+                                    let ack = json!({
+                                        "channel": "subscriptionResponse",
+                                        "data": { "method": "subscribe", "subscription": sub }
+                                    });
+                                    let _ = tx.send(ack.to_string());
+                                }
+                                "post" => {
+                                    let req_id = val["id"].as_u64().unwrap_or(1);
+                                    let action = val
+                                        .pointer("/request/payload/action")
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    let action_type =
+                                        action.get("type").and_then(Value::as_str).unwrap_or("");
+                                    let mut ws_pushes: Vec<Value> = Vec::new();
+                                    let response_payload = match action_type {
+                                        "order" => {
+                                            submits.fetch_add(1, Ordering::SeqCst);
+                                            json!({
+                                                "status": "ok",
+                                                "response": { "type": "order", "data": { "statuses": [] } }
+                                            })
+                                        }
+                                        "cancel" | "cancelByCloid" => {
+                                            let mut orders = open_orders.lock().unwrap();
+                                            let mut statuses = Vec::new();
+                                            let mut updates = Vec::new();
+                                            if let Some(list) = action["cancels"].as_array() {
+                                                for c in list {
+                                                    cancels.fetch_add(1, Ordering::SeqCst);
+                                                    let idx = orders.iter().position(|o| {
+                                                        c["o"].as_u64() == Some(o.oid)
+                                                            || c["cloid"].as_str()
+                                                                == Some(o.cloid.as_str())
+                                                    });
+                                                    if let Some(idx) = idx {
+                                                        let canceled = orders.remove(idx);
+                                                        statuses.push(json!("success"));
+                                                        updates.push(json!({
+                                                            "order": {
+                                                                "coin": canceled.coin,
+                                                                "side": canceled.side,
+                                                                "limitPx": canceled.limit_px,
+                                                                "sz": canceled.sz,
+                                                                "oid": canceled.oid,
+                                                                "cloid": canceled.cloid,
+                                                                "origSz": canceled.sz,
+                                                                "timestamp": 1_700_000_000_000u64
+                                                            },
+                                                            "status": "canceled",
+                                                            "statusTimestamp": 1_700_000_000_900u64
+                                                        }));
+                                                    } else {
+                                                        statuses.push(
+                                                            json!({ "error": "order not found" }),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if !updates.is_empty() {
+                                                ws_pushes.push(json!({
+                                                    "channel": "orderUpdates",
+                                                    "data": updates
+                                                }));
+                                            }
+                                            json!({
+                                                "status": "ok",
+                                                "response": {
+                                                    "type": "cancel",
+                                                    "data": { "statuses": statuses }
+                                                }
+                                            })
+                                        }
+                                        "twapOrder" => {
+                                            twaps.fetch_add(1, Ordering::SeqCst);
+                                            let tid = next_twap.fetch_add(1, Ordering::SeqCst);
+                                            json!({
+                                                "status": "ok",
+                                                "response": {
+                                                    "type": "twapOrder",
+                                                    "data": {
+                                                        "status": {
+                                                            "running": { "twapId": tid }
+                                                        }
+                                                    }
+                                                }
+                                            })
+                                        }
+                                        _ => json!({
+                                            "status": "ok",
+                                            "response": { "type": "default" }
+                                        }),
+                                    };
+                                    let post_resp = json!({
+                                        "channel": "post",
+                                        "data": {
+                                            "id": req_id,
+                                            "response": {
+                                                "type": "action",
+                                                "payload": response_payload
+                                            }
+                                        }
+                                    });
+                                    let _ = tx.send(post_resp.to_string());
+                                    for push in ws_pushes {
+                                        let s = push.to_string();
+                                        let mut clients = ws_clients.lock().unwrap();
+                                        clients.retain(|c| c.send(s.clone()).is_ok());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        writer.abort();
+                    });
+                }
+            });
+
+            Self {
+                http_url: format!("http://{http_addr}/info"),
+                exchange_url: format!("http://{http_addr}/exchange"),
+                ws_url: format!("ws://{ws_addr}/ws"),
+                open_orders,
+                cancel_request_count,
+                twap_submit_count,
+                http_task,
+                ws_task,
+            }
+        }
+
+        fn abort(&self) {
+            self.http_task.abort();
+            self.ws_task.abort();
+        }
+    }
+
+    struct SqliteWriteLockBarrier {
+        arm_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        locked_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_tx: Option<std::sync::mpsc::Sender<()>>,
+        released_rx: Option<std::sync::mpsc::Receiver<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SqliteWriteLockBarrier {
+        fn spawn(db_path: PathBuf) -> Self {
+            use rusqlite::Connection;
+            use std::sync::mpsc;
+
+            let (arm_tx, arm_rx) = mpsc::channel();
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (released_tx, released_rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                if arm_rx.recv().is_err() {
+                    return;
+                }
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                let _ = conn.execute_batch("ROLLBACK;");
+                drop(conn);
+                let _ = released_tx.send(());
+            });
+            Self {
+                arm_tx: std::sync::Mutex::new(Some(arm_tx)),
+                locked_rx: std::sync::Mutex::new(Some(locked_rx)),
+                release_tx: Some(release_tx),
+                released_rx: Some(released_rx),
+                thread: Some(thread),
+            }
+        }
+
+        fn release(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.released_rx.take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for SqliteWriteLockBarrier {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    struct ConfigurableSlowCleanupFactory {
+        registry: Arc<VenueRegistry>,
+        db_path: PathBuf,
+        http_url: String,
+        exchange_url: String,
+        ws_url: String,
+        initial_grace: Duration,
+        startup_timeout: Duration,
+        arm_barrier_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        locked_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl LiveHostFactory for ConfigurableSlowCleanupFactory {
+        fn load_credentials(
+            &self,
+            _environment: Environment,
+        ) -> Result<VenueCredentials, CommandError> {
+            Ok(VenueCredentials {
+                api_key: None,
+                api_secret: "0x0000000000000000000000000000000000000000000000000000000000000001"
+                    .to_owned(),
+                account_address: Some("0x0000000000000000000000000000000000000001".to_owned()),
+                vault_address: None,
+            })
+        }
+
+        fn open_intent_db(
+            &self,
+            _environment: Environment,
+        ) -> Result<Option<VeloIntentDatabase>, CommandError> {
+            VeloIntentDatabase::open(&self.db_path, AccountId::from("HYPERLIQUID-001"))
+                .map(Some)
+                .map_err(|e| CommandError::new("db_error", e.to_string()))
+        }
+
+        fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
+            use nautilus_model::identifiers::{AccountId, TraderId, Venue};
+            use velo_venues::{VenueEnvironment, VenueLiveOptions};
+            use velod::live_host::{LiveNodeHost, LiveNodeHostConfig};
+
+            let trader_id = TraderId::from("TRADER-SLOW-CLEANUP");
+            let venue = Venue::from("HYPERLIQUID");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+            if !req.connect_execution {
+                return LiveNodeHost::build_offline_live_for_test(
+                    &self.registry,
+                    trader_id,
+                    venue,
+                    account_id,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    Some(&req.max_order_submit_rate),
+                    Some(&req.max_order_modify_rate),
+                )
+                .map_err(|e| CommandError::new("readonly_build_failed", e.to_string()));
+            }
+            let cfg = LiveNodeHostConfig {
+                trader_id,
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id,
+                credentials: req.credentials,
+                live_options: VenueLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    account_id: Some(account_id),
+                    connect_execution: true,
+                    ws_action_limit: req.ws_action_inflight,
+                    book_feed: req.book_feed,
+                    base_url_http: Some(self.http_url.clone()),
+                    base_url_exchange: Some(self.exchange_url.clone()),
+                    base_url_ws: Some(self.ws_url.clone()),
+                    auto_open_recovery_on_connect: false,
+                    ..VenueLiveOptions::default()
+                },
+                intent_db_path: None,
+                preopened_intent_db: req.preopened_intent_db,
+                max_order_notional: req.max_order_notional,
+                max_market_exposure: req.max_market_exposure,
+                clear_risk_limits: req.clear_risk_limits,
+                defer_risk_limit_commit: req.defer_risk_limit_commit,
+                max_order_submit_rate: Some(req.max_order_submit_rate),
+                max_order_modify_rate: Some(req.max_order_modify_rate),
+            };
+            let mut host = LiveNodeHost::build(&self.registry, cfg)
+                .map_err(|e| CommandError::new("testnet_execution_init_failed", e.to_string()))?;
+            host.set_initial_reconcile_grace(self.initial_grace);
+            host.set_startup_deadline(req.startup_deadline);
+            if let Some(arm_tx) = self.arm_barrier_tx.lock().unwrap().take() {
+                arm_tx.send(()).unwrap();
+            }
+            if let Some(locked_rx) = self.locked_rx.lock().unwrap().take() {
+                locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(host)
+        }
+
+        fn startup_timeout(&self) -> Duration {
+            self.startup_timeout
+        }
+    }
+
+    fn seed_terminal_ioc_intent(db: &VeloIntentDatabase, cid_str: &str) -> String {
+        use nautilus_common::cache::database::CacheDatabaseAdapter;
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue},
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        use velod::intent_db::deterministic_cloid_hex;
+
+        let cid = ClientOrderId::from(cid_str);
+        let inst_id = InstrumentId::new(Symbol::from("BTC-USD-PERP"), Venue::from("HYPERLIQUID"));
+        let order = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-SLOW-CLEANUP"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            cid,
+            OrderSide::Sell,
+            Quantity::from("0.01000"),
+            Price::from("49900.0"),
+            TimeInForce::Ioc,
+            None,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000u64),
+        ));
+        db.add_order(&order, None).unwrap();
+        db.flush_writes().unwrap();
+        deterministic_cloid_hex(cid)
+    }
+
+    /// Fix 1 loopback/IPC regression test: when degraded startup cleanup defers committing
+    /// startup risk presets and an operator runs real IPC `halt` concurrently while the SQLite
+    /// write lock is held, BOTH `paused == true` AND the newly applied risk limits are preserved
+    /// in SQLite right after `halt` AND after a full daemon restart.
+    #[test]
+    fn degraded_connect_halt_and_deferred_risk_preset_preserve_both_across_restart() {
+        use nautilus_model::identifiers::AccountId;
+        use rusqlite::{Connection, OpenFlags};
+        use velo_command::protocol::RecoveryState;
+        use velod::intent_db::VeloIntentDatabase;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("halt_vs_deferred_preset.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+
+            let cloid = {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                seed_terminal_ioc_intent(&db, "VELO-IPC-HALT-RACE-1")
+            };
+
+            let venue = SlowCleanupMockVenue::start(cloid, Vec::new(), "0.02257").await;
+            let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let mut presets = default_presets();
+            presets.max_order_notional = Some(Decimal::from(1250));
+            presets.max_market_exposure = Some(Decimal::from(6500));
+
+            let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("halt-vs-deferred-preset-1");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Degraded IPC `connect` succeeds while SQLite write lock blocks cleanup + preset commit.
+            let Reply::CommandResult { result, .. } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected degraded connect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            // 2. Send real IPC `halt` concurrently while deferred startup risk preset commit is queued
+            //    behind the locked SQLite write; verify control-plane IPC remains responsive.
+            let halt_endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let halt_task =
+                tokio::task::spawn_local(async move { send_ipc_cmd(&halt_endpoint, "halt").await });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let Reply::CommandResult { result: st_res, .. } =
+                send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("query status must remain responsive while halt awaits DB lock");
+            };
+            let Some(ExchangeResult::RecoveryStatus(st)) = st_res.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(st.state, RecoveryState::WaitingForReconciliation);
+
+            // 3. Release SQLite write lock -> both `halt` and deferred preset commit complete!
+            barrier.release();
+
+            let Reply::CommandResult {
+                result: halt_res, ..
+            } = timeout(Duration::from_secs(5), halt_task)
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected halt ok");
+            };
+            let Some(ExchangeResult::RiskStatus(halt_risk)) = halt_res.exchange else {
+                panic!("expected RiskStatus from halt");
+            };
+            assert!(halt_risk.paused);
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && st.state == RecoveryState::Ready
+                        && st.pending_count == 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("cleanup + deferred risk preset did not finish");
+
+            // 4. Verify BOTH `paused == true` AND applied risk limits directly in SQLite right now!
+            {
+                let ro_conn =
+                    Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                let (notional, exposure, paused_col): (Option<String>, Option<String>, i64) =
+                    ro_conn
+                        .query_row(
+                            "SELECT max_order_notional, max_market_exposure, paused
+                             FROM account_risk_settings
+                             WHERE account_id = 'HYPERLIQUID-001'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .unwrap();
+                assert_eq!(
+                    paused_col, 1,
+                    "deferred risk preset MUST NOT clobber paused=true"
+                );
+                assert_eq!(notional.as_deref(), Some("1250"));
+                assert_eq!(exposure.as_deref(), Some("6500"));
+            }
+
+            // Shut down first daemon completely.
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+
+            // 5. Full daemon restart with NO startup risk presets -> connect + query risk MUST load
+            //    BOTH `paused == true` AND `(1250, 6500)` from SQLite!
+            let mut restart_presets = default_presets();
+            restart_presets.max_order_notional = None;
+            restart_presets.max_market_exposure = None;
+            let factory2: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(None),
+                locked_rx: std::sync::Mutex::new(None),
+            });
+            let (exit_tx2, exit_rx2) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host2 = factory2
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: restart_presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: restart_presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: restart_presets.max_order_modify_rate.clone(),
+                    book_feed: restart_presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx2, mut ro_hosted2) = ro_host2.spawn_hosted(Some(exit_tx2.clone()));
+            ro_hosted2
+                .wait_until_ready(&ro_ctx2, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted2.arm_unexpected_exit();
+
+            let shared_state2 = new_shared_live_state(ro_ctx2, false, None);
+            let hot_swap2 = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                restart_presets.clone(),
+                factory2,
+                Rc::clone(&shared_state2),
+                ro_hosted2,
+                Some(exit_tx2),
+            ));
+            let ns2 = next_ns("halt-vs-deferred-preset-2");
+            let endpoint2 = Endpoint::with_namespace(Environment::Testnet, &ns2).unwrap();
+            let mut listener2 = LocalListener::bind(&endpoint2).unwrap();
+            let reporter2 = Reporter::start().unwrap();
+            let reports2 = reporter2.sender();
+            let daemon_info2 = initial_daemon_info(Environment::Testnet, &restart_presets);
+            let server2 = tokio::task::spawn_local({
+                let shared_state2 = Rc::clone(&shared_state2);
+                let hot_swap2 = Rc::clone(&hot_swap2);
+                let backend2 = LocalBackend::Live {
+                    state: Rc::clone(&shared_state2),
+                    hot_swap: Some(Rc::clone(&hot_swap2)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener2,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend2,
+                        reports2,
+                        daemon_info2,
+                        Some(exit_rx2),
+                    )
+                    .await
+                }
+            });
+
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint2, "connect").await else {
+                panic!("restart connect failed");
+            };
+            let Reply::CommandResult {
+                result: risk_res, ..
+            } = send_ipc_cmd(&endpoint2, "query risk").await
+            else {
+                panic!("restart query risk failed");
+            };
+            let Some(ExchangeResult::RiskStatus(restarted_risk)) = risk_res.exchange else {
+                panic!("expected RiskStatus");
+            };
+            assert!(
+                restarted_risk.paused,
+                "paused=true MUST survive full daemon restart"
+            );
+            assert_eq!(restarted_risk.max_order_notional, Some(Decimal::from(1250)));
+            assert_eq!(
+                restarted_risk.max_market_exposure,
+                Some(Decimal::from(6500))
+            );
+
+            send_shutdown(&endpoint2).await;
+            timeout(Duration::from_secs(5), server2)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap2.shutdown_active_host().await.unwrap();
+            venue.abort();
+        }));
+    }
+
+    /// Fix 2 regression test 1: with BOTH an existing in-flight `nuke` task AND an active smart
+    /// order parent persisted during a slow startup delete, real IPC `connect` completes into
+    /// degraded `WaitingForReconciliation` and control-plane IPC (`query status` / `query recovery`
+    /// / `query risk` / `query pending`) stays 100% responsive while the SQLite lock is held.
+    #[test]
+    fn degraded_connect_with_inflight_nuke_and_active_smart_parent_keeps_ipc_responsive() {
+        use nautilus_model::{enums::OrderSide, identifiers::AccountId};
+        use rusqlite::{Connection, OpenFlags};
+        use smart_orders::{SmartOrderKind, SmartOrderParams, SmartOrderParent, SmartOrderStatus};
+        use velo_command::protocol::{NukeReport, NukeScope, NukeTaskState, RecoveryState};
+        use velod::intent_db::{PersistedNukeTask, VeloIntentDatabase, parent_to_persisted};
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("inflight_nuke_smart_slow_cleanup.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+
+            let cloid = {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-NUKE-SLOW-1");
+                let owner_epoch = db.owner_epoch();
+                let nuke_report = NukeReport {
+                    task_id: "nuke-inflight-slow-1".into(),
+                    account_id: account_id.to_string(),
+                    state: NukeTaskState::Canceling,
+                    force_close_all: false,
+                    latched: true,
+                    owner_epoch,
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_100,
+                    verified_at_ms: None,
+                    scope: NukeScope::All,
+                    instrument_scope: None,
+                    attributed_instruments: vec![],
+                    attributed_positions: std::collections::BTreeMap::new(),
+                    frozen_participants: vec![],
+                    canceled_orders: vec![],
+                    reconciled_fills: vec![],
+                    close_attempts: vec![],
+                    external_orders_untouched: vec![],
+                    residual_positions: vec![],
+                    pending_intents: vec![],
+                    failure_reasons: vec![],
+                };
+                db.upsert_nuke_task(&PersistedNukeTask {
+                    task_id: nuke_report.task_id.clone(),
+                    account_id: account_id.to_string(),
+                    state: NukeTaskState::Canceling,
+                    force_close_all: false,
+                    created_at_ms: nuke_report.created_at_ms,
+                    updated_at_ms: nuke_report.updated_at_ms,
+                    report_json: Some(serde_json::to_string(&nuke_report).unwrap()),
+                })
+                .unwrap();
+                let smart_parent = SmartOrderParent::new_chase(
+                    SmartOrderParams {
+                        parent_id: "ALGO-INFLIGHT-SLOW-1".into(),
+                        account_id: account_id.to_string(),
+                        instrument_id: "BTC-USD-PERP.HYPERLIQUID".into(),
+                        side: OrderSide::Buy,
+                        reduce_only: false,
+                        total_qty: Decimal::from_str_exact("0.01").unwrap(),
+                        size_increment: Decimal::from_str_exact("0.00001").unwrap(),
+                        price_increment: Decimal::from_str_exact("0.1").unwrap(),
+                        price_bound: None,
+                        deadline_ms: None,
+                        owner_epoch,
+                        run_epoch: 0,
+                        seed: 1,
+                        now_ms: 1_700_000_000_000,
+                    },
+                    1,
+                )
+                .unwrap();
+                assert_eq!(smart_parent.kind, SmartOrderKind::Chase);
+                assert_eq!(smart_parent.status, SmartOrderStatus::Active);
+                db.upsert_smart_order_parent(&parent_to_persisted(&smart_parent).unwrap())
+                    .unwrap();
+                cloid
+            };
+
+            let venue = SlowCleanupMockVenue::start(cloid, Vec::new(), "0.0").await;
+            let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+
+            let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("inflight-nuke-slow-cleanup");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Real IPC `connect` MUST succeed promptly while SQLite lock is held (must NOT
+            //    starve on `LocalSet` behind in-flight nuke's `set_paused(true)` or smart parent!).
+            let Reply::CommandResult { result, .. } =
+                timeout(Duration::from_secs(4), send_ipc_cmd(&endpoint, "connect"))
+                    .await
+                    .expect("connect must not block LocalSet behind in-flight nuke + SQLite lock")
+            else {
+                panic!("expected connect ok into degraded state");
+            };
+            let Some(ExchangeResult::AccountConnection(conn)) = result.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn.connected);
+
+            // 2. Control-plane IPC (`query status`, `query recovery`, `query risk`, `query pending`)
+            //    MUST all respond immediately while SQLite write lock is held.
+            let Reply::CommandResult { result: st_res, .. } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query status"),
+            )
+            .await
+            .expect("query status must stay responsive") else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(st)) = st_res.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(st.state, RecoveryState::WaitingForReconciliation);
+            assert!(
+                st.nuke_task
+                    .as_ref()
+                    .is_some_and(|n| n.state.is_in_progress()),
+                "expected active nuke task status while locked, got {:?}",
+                st.nuke_task
+            );
+
+            let Reply::CommandResult { .. } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query recovery"),
+            )
+            .await
+            .expect("query recovery must stay responsive") else {
+                panic!("expected query recovery ok");
+            };
+            let Reply::CommandResult { .. } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query risk"),
+            )
+            .await
+            .expect("query risk must stay responsive") else {
+                panic!("expected query risk ok");
+            };
+            let Reply::CommandResult { .. } = timeout(
+                Duration::from_secs(2),
+                send_ipc_cmd(&endpoint, "query pending"),
+            )
+            .await
+            .expect("query pending must stay responsive") else {
+                panic!("expected query pending ok");
+            };
+
+            // 3. Release SQLite lock -> both startup cleanup and resumed in-flight nuke finish!
+            barrier.release();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && st.state == RecoveryState::Ready
+                        && st.pending_count == 0
+                        && st
+                            .nuke_task
+                            .as_ref()
+                            .is_some_and(|n| n.state == NukeTaskState::CompletedLatched)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("expected startup cleanup and resumed nuke to complete cleanly");
+
+            let ro_conn =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let raw_intents: i64 = ro_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM order_intents WHERE account_id = 'HYPERLIQUID-001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_intents, 0);
+            let paused_col: i64 = ro_conn
+                .query_row(
+                    "SELECT paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(paused_col, 1);
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            venue.abort();
+        }));
+    }
+
+    /// Fix 2 regression test 2: with a real resting open order on the mock venue while the
+    /// SQLite write lock is held during slow startup cleanup, real IPC `cancel all for BTC`
+    /// actually cancels the resting order on the venue and clears it from both venue and Cache.
+    #[test]
+    fn degraded_connect_cancel_all_actually_cancels_resting_venue_order_while_db_locked() {
+        use nautilus_common::cache::database::CacheDatabaseAdapter;
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            identifiers::{
+                AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
+            },
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        use std::sync::atomic::Ordering;
+        use velo_command::protocol::RecoveryState;
+        use velod::intent_db::{VeloIntentDatabase, deterministic_cloid_hex};
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("nonempty_cancel_slow_cleanup.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+            let inst_id =
+                InstrumentId::new(Symbol::from("BTC-USD-PERP"), Venue::from("HYPERLIQUID"));
+
+            let resting_cid = ClientOrderId::from("VELO-RESTING-OPEN-1");
+            let resting_cloid = deterministic_cloid_hex(resting_cid);
+            let terminal_cloid = {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let terminal_cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-CANCEL-SLOW-TERM-1");
+                let resting_order = OrderAny::Limit(LimitOrder::new(
+                    TraderId::from("TRADER-SLOW-CLEANUP"),
+                    StrategyId::from("VELO-MANUAL-001"),
+                    inst_id,
+                    resting_cid,
+                    OrderSide::Buy,
+                    Quantity::from("0.00200"),
+                    Price::from("45000.0"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1_700_000_000_200_000_000u64),
+                ));
+                db.add_order(&resting_order, None).unwrap();
+                db.flush_writes().unwrap();
+                terminal_cloid
+            };
+
+            let venue = SlowCleanupMockVenue::start(
+                terminal_cloid,
+                vec![MockRestingVenueOrder {
+                    coin: "BTC".into(),
+                    side: "B".into(),
+                    limit_px: "45000.0".into(),
+                    sz: "0.00200".into(),
+                    oid: 888_001,
+                    cloid: resting_cloid,
+                }],
+                "0.02257",
+            )
+            .await;
+            let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let presets = default_presets();
+
+            let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("nonempty-cancel-slow-cleanup");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Degraded `connect` succeeds while SQLite write lock is held.
+            let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                panic!("expected degraded connect ok");
+            };
+            let Reply::CommandResult {
+                result: orders_before,
+                ..
+            } = send_ipc_cmd(&endpoint, "query orders for BTC").await
+            else {
+                panic!("expected query orders ok");
+            };
+            let Some(ExchangeResult::Orders(open_before)) = orders_before.exchange else {
+                panic!("expected Orders");
+            };
+            assert_eq!(
+                open_before.len(),
+                1,
+                "expected 1 resting open order reconciled before cancel"
+            );
+
+            // 2. While SQLite write lock is STILL held, real IPC `cancel all for BTC` MUST reach
+            //    the venue, cancel the resting order, and clear it from both venue and Cache!
+            let Reply::CommandResult {
+                result: cancel_res, ..
+            } = send_ipc_cmd(&endpoint, "cancel all for BTC").await
+            else {
+                panic!("expected cancel all ok while SQLite lock is held");
+            };
+            let Some(ExchangeResult::CancelBatch(batch)) = cancel_res.exchange else {
+                panic!("expected CancelBatch");
+            };
+            assert_eq!(
+                batch.canceled, 1,
+                "expected 1 resting order canceled: {batch:?}"
+            );
+            assert_eq!(batch.rejected, 0);
+            assert_eq!(batch.unknown, 0);
+            assert_eq!(
+                venue.cancel_request_count.load(Ordering::SeqCst),
+                1,
+                "mock venue MUST receive real cancel request"
+            );
+            assert!(
+                venue.open_orders.lock().unwrap().is_empty(),
+                "mock venue open orders MUST be cleared"
+            );
+
+            let Reply::CommandResult {
+                result: orders_after,
+                ..
+            } = send_ipc_cmd(&endpoint, "query orders for BTC").await
+            else {
+                panic!("expected query orders ok");
+            };
+            let Some(ExchangeResult::Orders(open_after)) = orders_after.exchange else {
+                panic!("expected Orders");
+            };
+            assert!(open_after.is_empty(), "Cache open orders MUST be cleared");
+
+            // 3. Release SQLite write lock -> startup cleanup finishes and promotes to Ready.
+            barrier.release();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let Reply::CommandResult { result, .. } =
+                        send_ipc_cmd(&endpoint, "query status").await
+                    else {
+                        panic!("expected query status ok");
+                    };
+                    if let Some(ExchangeResult::RecoveryStatus(st)) = result.exchange
+                        && st.state == RecoveryState::Ready
+                        && st.pending_count == 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("expected Ready after barrier release");
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            venue.abort();
+        }));
+    }
+
+    /// Fix 2 regression test 3: submitting a real reduce-only native TWAP (`record_native_attempt`)
+    /// while the SQLite write lock is held keeps control-plane IPC responsive, emits 0 venue
+    /// submits while locked (strict persist-before-send), submits to the venue ONLY AFTER DB
+    /// commit succeeds once the lock is released, and returns an explicit `journal_error` with 0
+    /// venue submits when DB commit fails.
+    #[test]
+    fn degraded_connect_reduce_only_native_twap_preserves_persist_before_send_and_ipc_responsiveness()
+     {
+        use nautilus_model::identifiers::AccountId;
+        use rusqlite::{Connection, OpenFlags};
+        use std::sync::atomic::Ordering;
+        use velo_command::protocol::RecoveryState;
+        use velod::intent_db::VeloIntentDatabase;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(
+            local.run_until(async {
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join("reduce_only_twap_slow_cleanup.sqlite3");
+                let account_id = AccountId::from("HYPERLIQUID-001");
+
+                let cloid = {
+                    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                    seed_terminal_ioc_intent(&db, "VELO-IPC-TWAP-SLOW-1")
+                };
+
+                let venue = SlowCleanupMockVenue::start(cloid, Vec::new(), "0.02257").await;
+                let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+                let registry = Arc::new(VenueRegistry::with_defaults());
+                let presets = default_presets();
+
+                let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                    registry: Arc::clone(&registry),
+                    db_path: db_path.clone(),
+                    http_url: venue.http_url.clone(),
+                    exchange_url: venue.exchange_url.clone(),
+                    ws_url: venue.ws_url.clone(),
+                    initial_grace: Duration::from_millis(200),
+                    startup_timeout: Duration::from_secs(10),
+                    arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                    locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+                });
+
+                let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+                let ro_host = factory
+                    .build_host(LiveHostBuildRequest {
+                        environment: Environment::Testnet,
+                        connect_execution: false,
+                        credentials: None,
+                        preopened_intent_db: None,
+                        ws_action_inflight: presets.ws_action_inflight,
+                        max_order_notional: None,
+                        max_market_exposure: None,
+                        clear_risk_limits: false,
+                        defer_risk_limit_commit: false,
+                        max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                        max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                        book_feed: presets.book_feed,
+                        startup_deadline: None,
+                    })
+                    .unwrap();
+                let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+                ro_hosted
+                    .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                ro_hosted.arm_unexpected_exit();
+
+                let shared_state = new_shared_live_state(ro_ctx, false, None);
+                let hot_swap = Rc::new(LiveHotSwapController::new(
+                    Environment::Testnet,
+                    presets.clone(),
+                    factory,
+                    Rc::clone(&shared_state),
+                    ro_hosted,
+                    Some(exit_tx),
+                ));
+
+                let ns = next_ns("reduce-only-twap-slow-cleanup");
+                let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+                let mut listener = LocalListener::bind(&endpoint).unwrap();
+                let reporter = Reporter::start().unwrap();
+                let reports = reporter.sender();
+                let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+                let server = tokio::task::spawn_local({
+                    let shared_state = Rc::clone(&shared_state);
+                    let hot_swap = Rc::clone(&hot_swap);
+                    let backend = LocalBackend::Live {
+                        state: Rc::clone(&shared_state),
+                        hot_swap: Some(Rc::clone(&hot_swap)),
+                    };
+                    async move {
+                        run_with_node_exit(
+                            &mut listener,
+                            Environment::Testnet,
+                            std::future::pending(),
+                            backend,
+                            reports,
+                            daemon_info,
+                            Some(exit_rx),
+                        )
+                        .await
+                    }
+                });
+
+                // 1. Degraded `connect` while SQLite write lock is held.
+                let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "connect").await else {
+                    panic!("expected degraded connect ok");
+                };
+
+                // 2. Submit real reduce-only native TWAP requiring DB persistence (`record_native_attempt`)
+                //    while the SQLite write lock is held.
+                let twap_endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+                let twap_task = tokio::task::spawn_local(async move {
+                    send_ipc_cmd(&twap_endpoint, "twap sell 0.01 over 5 reduce for BTC").await
+                });
+
+                // Give the TWAP handler time to reach `record_native_attempt` in `spawn_blocking`.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+
+                // Control-plane IPC MUST remain responsive while reduce-only TWAP awaits DB commit.
+                let Reply::CommandResult { result: st_res, .. } = timeout(
+                    Duration::from_secs(2),
+                    send_ipc_cmd(&endpoint, "query status"),
+                )
+                .await
+                .expect(
+                    "query status must remain responsive while reduce-only TWAP awaits DB commit",
+                ) else {
+                    panic!("expected query status ok");
+                };
+                let Some(ExchangeResult::RecoveryStatus(st)) = st_res.exchange else {
+                    panic!("expected RecoveryStatus");
+                };
+                assert_eq!(st.state, RecoveryState::WaitingForReconciliation);
+
+                let Reply::CommandResult { .. } = timeout(
+                    Duration::from_secs(2),
+                    send_ipc_cmd(&endpoint, "query pending"),
+                )
+                .await
+                .expect(
+                    "query pending must remain responsive while reduce-only TWAP awaits DB commit",
+                ) else {
+                    panic!("expected query pending ok");
+                };
+
+                // Strict persist-before-send: ZERO venue TWAP submits while SQLite write lock is held!
+                assert_eq!(
+                    venue.twap_submit_count.load(Ordering::SeqCst),
+                    0,
+                    "venue MUST receive 0 TWAP submits before SQLite commit succeeds"
+                );
+                assert!(
+                    !twap_task.is_finished(),
+                    "reduce-only TWAP MUST still be awaiting SQLite commit while lock is held"
+                );
+
+                // 3. Release SQLite write lock -> DB commit succeeds -> venue TWAP submit executes!
+                barrier.release();
+
+                let Reply::CommandResult {
+                    result: twap_res, ..
+                } = timeout(Duration::from_secs(5), twap_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("expected reduce-only native TWAP to succeed after DB lock release");
+                };
+                let Some(ExchangeResult::TwapPlaced(placed)) = twap_res.exchange else {
+                    panic!("expected TwapPlaced");
+                };
+                assert!(placed.reduce_only);
+                assert_eq!(placed.twap_id, 90_001);
+                assert_eq!(venue.twap_submit_count.load(Ordering::SeqCst), 1);
+
+                // Verify durable native_order_attempts row was committed & resolved with twap_id.
+                {
+                    let ro_conn =
+                        Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .unwrap();
+                    let resolved_id: Option<String> = ro_conn
+                        .query_row(
+                            "SELECT venue_order_id FROM native_order_attempts
+                         WHERE account_id = 'HYPERLIQUID-001'
+                         ORDER BY sequence DESC LIMIT 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(resolved_id.as_deref(), Some("90001"));
+                }
+
+                // 4. DB commit failure check: abort INSERT on `native_order_attempts` and verify the
+                //    reduce-only TWAP returns an explicit `journal_error` with 0 additional venue submits!
+                {
+                    let conn = Connection::open(&db_path).unwrap();
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_native_attempt_insert
+                     BEFORE INSERT ON native_order_attempts
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected_native_attempt_failure');
+                     END;",
+                    )
+                    .unwrap();
+                }
+
+                let Reply::CommandError { error: fail_err } =
+                    send_ipc_cmd(&endpoint, "twap sell 0.01 over 5 reduce for BTC").await
+                else {
+                    panic!("DB commit failure MUST return explicit CommandError");
+                };
+                assert_eq!(fail_err.code, "journal_error", "{fail_err}");
+                assert!(
+                    fail_err.message.contains("injected_native_attempt_failure"),
+                    "unexpected error message: {fail_err}"
+                );
+                assert_eq!(
+                    venue.twap_submit_count.load(Ordering::SeqCst),
+                    1,
+                    "failed DB commit MUST result in 0 additional venue submits"
+                );
+
+                send_shutdown(&endpoint).await;
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                hot_swap.shutdown_active_host().await.unwrap();
+                venue.abort();
+            }),
+        );
+    }
+
+    /// Fix 3 regression test: hold SQLite write lock -> degraded IPC `connect` with startup risk
+    /// preset -> `disconnect` BEFORE delete/preset commits -> release SQLite write lock -> IPC
+    /// `connect` again -> verify BOTH the first observed `Ready` (`query risk` / `query status`)
+    /// AND an independent SQLite read have the startup risk preset applied!
+    #[test]
+    fn degraded_connect_disconnect_before_preset_commit_applies_startup_preset_on_next_connect() {
+        use nautilus_model::identifiers::AccountId;
+        use rusqlite::{Connection, OpenFlags};
+        use velo_command::protocol::RecoveryState;
+        use velod::intent_db::VeloIntentDatabase;
+
+        let _guard = velod::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("disconnect_before_preset_commit.sqlite3");
+            let account_id = AccountId::from("HYPERLIQUID-001");
+
+            // Seed existing old cap (`250`) + terminal order_intent row.
+            let cloid = {
+                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                db.configure_risk_limits(Some(Decimal::from(250)), None)
+                    .unwrap();
+                seed_terminal_ioc_intent(&db, "VELO-IPC-DISCONNECT-PRESET-1")
+            };
+
+            let venue = SlowCleanupMockVenue::start(cloid, Vec::new(), "0.02257").await;
+            let mut barrier = SqliteWriteLockBarrier::spawn(db_path.clone());
+            let registry = Arc::new(VenueRegistry::with_defaults());
+            let mut presets = default_presets();
+            presets.max_order_notional = Some(Decimal::from(1000));
+            presets.max_market_exposure = Some(Decimal::from(5000));
+
+            let factory: Box<dyn LiveHostFactory> = Box::new(ConfigurableSlowCleanupFactory {
+                registry: Arc::clone(&registry),
+                db_path: db_path.clone(),
+                http_url: venue.http_url.clone(),
+                exchange_url: venue.exchange_url.clone(),
+                ws_url: venue.ws_url.clone(),
+                initial_grace: Duration::from_millis(200),
+                startup_timeout: Duration::from_secs(10),
+                arm_barrier_tx: std::sync::Mutex::new(barrier.arm_tx.lock().unwrap().take()),
+                locked_rx: std::sync::Mutex::new(barrier.locked_rx.lock().unwrap().take()),
+            });
+
+            let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ro_host = factory
+                .build_host(LiveHostBuildRequest {
+                    environment: Environment::Testnet,
+                    connect_execution: false,
+                    credentials: None,
+                    preopened_intent_db: None,
+                    ws_action_inflight: presets.ws_action_inflight,
+                    max_order_notional: None,
+                    max_market_exposure: None,
+                    clear_risk_limits: false,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: presets.max_order_submit_rate.clone(),
+                    max_order_modify_rate: presets.max_order_modify_rate.clone(),
+                    book_feed: presets.book_feed,
+                    startup_deadline: None,
+                })
+                .unwrap();
+            let (ro_ctx, mut ro_hosted) = ro_host.spawn_hosted(Some(exit_tx.clone()));
+            ro_hosted
+                .wait_until_ready(&ro_ctx, Duration::from_secs(5))
+                .await
+                .unwrap();
+            ro_hosted.arm_unexpected_exit();
+
+            let shared_state = new_shared_live_state(ro_ctx, false, None);
+            let hot_swap = Rc::new(LiveHotSwapController::new(
+                Environment::Testnet,
+                presets.clone(),
+                factory,
+                Rc::clone(&shared_state),
+                ro_hosted,
+                Some(exit_tx),
+            ));
+
+            let ns = next_ns("disconnect-before-preset-commit");
+            let endpoint = Endpoint::with_namespace(Environment::Testnet, &ns).unwrap();
+            let mut listener = LocalListener::bind(&endpoint).unwrap();
+            let reporter = Reporter::start().unwrap();
+            let reports = reporter.sender();
+            let daemon_info = initial_daemon_info(Environment::Testnet, &presets);
+
+            let server = tokio::task::spawn_local({
+                let shared_state = Rc::clone(&shared_state);
+                let hot_swap = Rc::clone(&hot_swap);
+                let backend = LocalBackend::Live {
+                    state: Rc::clone(&shared_state),
+                    hot_swap: Some(Rc::clone(&hot_swap)),
+                };
+                async move {
+                    run_with_node_exit(
+                        &mut listener,
+                        Environment::Testnet,
+                        std::future::pending(),
+                        backend,
+                        reports,
+                        daemon_info,
+                        Some(exit_rx),
+                    )
+                    .await
+                }
+            });
+
+            // 1. Degraded IPC `connect` with startup risk presets while SQLite write lock is held.
+            let Reply::CommandResult {
+                result: conn1_res, ..
+            } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected degraded connect ok");
+            };
+            let Some(ExchangeResult::AccountConnection(conn1)) = conn1_res.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn1.connected);
+
+            let Reply::CommandResult {
+                result: st1_res, ..
+            } = send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(st1)) = st1_res.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(st1.state, RecoveryState::WaitingForReconciliation);
+
+            // 2. Run `disconnect` BEFORE delete/preset commits (SQLite write lock is STILL held!).
+            let Reply::CommandResult {
+                result: disc_res, ..
+            } = send_ipc_cmd(&endpoint, "disconnect").await
+            else {
+                panic!("expected disconnect ok while cleanup was still blocked");
+            };
+            let Some(ExchangeResult::AccountConnection(disc)) = disc_res.exchange else {
+                panic!("expected AccountConnection from disconnect");
+            };
+            assert!(!disc.connected);
+
+            // SQLite MUST still hold the old `250 / NULL` limits (preset never committed!).
+            {
+                let ro_conn =
+                    Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                let (notional, exposure): (Option<String>, Option<String>) = ro_conn
+                    .query_row(
+                        "SELECT max_order_notional, max_market_exposure
+                         FROM account_risk_settings
+                         WHERE account_id = 'HYPERLIQUID-001'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(notional.as_deref(), Some("250"));
+                assert_eq!(exposure, None);
+            }
+
+            // 3. Release SQLite write lock and run IPC `connect` again (NO inline overrides!).
+            barrier.release();
+
+            let Reply::CommandResult {
+                result: conn2_res, ..
+            } = send_ipc_cmd(&endpoint, "connect").await
+            else {
+                panic!("expected second connect ok after barrier release");
+            };
+            let Some(ExchangeResult::AccountConnection(conn2)) = conn2_res.exchange else {
+                panic!("expected AccountConnection");
+            };
+            assert!(conn2.connected);
+            assert_eq!(conn2.max_order_notional, Some(Decimal::from(1000)));
+            assert_eq!(conn2.max_market_exposure, Some(Decimal::from(5000)));
+
+            // 4. Verify BOTH the first observed `Ready` (`query status` / `query risk`) AND an
+            //    independent SQLite read have the one-shot startup risk preset applied!
+            let Reply::CommandResult {
+                result: st2_res, ..
+            } = send_ipc_cmd(&endpoint, "query status").await
+            else {
+                panic!("expected query status ok");
+            };
+            let Some(ExchangeResult::RecoveryStatus(st2)) = st2_res.exchange else {
+                panic!("expected RecoveryStatus");
+            };
+            assert_eq!(st2.state, RecoveryState::Ready);
+            assert_eq!(st2.pending_count, 0);
+
+            let Reply::CommandResult {
+                result: risk2_res, ..
+            } = send_ipc_cmd(&endpoint, "query risk").await
+            else {
+                panic!("expected query risk ok");
+            };
+            let Some(ExchangeResult::RiskStatus(risk2)) = risk2_res.exchange else {
+                panic!("expected RiskStatus");
+            };
+            assert_eq!(risk2.max_order_notional, Some(Decimal::from(1000)));
+            assert_eq!(risk2.max_market_exposure, Some(Decimal::from(5000)));
+
+            let ro_conn =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let (persisted_notional, persisted_exposure): (Option<String>, Option<String>) =
+                ro_conn
+                    .query_row(
+                        "SELECT max_order_notional, max_market_exposure
+                         FROM account_risk_settings
+                         WHERE account_id = 'HYPERLIQUID-001'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+            assert_eq!(persisted_notional.as_deref(), Some("1000"));
+            assert_eq!(persisted_exposure.as_deref(), Some("5000"));
+
+            send_shutdown(&endpoint).await;
+            timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            hot_swap.shutdown_active_host().await.unwrap();
+            venue.abort();
+        }));
+    }
 }

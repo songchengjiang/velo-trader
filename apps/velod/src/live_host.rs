@@ -169,6 +169,7 @@ pub struct LiveNodeContext {
     active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
     order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
     startup_intent_cleanup: Rc<RefCell<startup_intent_cleanup::StartupIntentCleanupState>>,
+    blocking_db_ops_in_flight: Rc<std::cell::Cell<usize>>,
 }
 
 /// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict

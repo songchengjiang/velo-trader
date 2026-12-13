@@ -201,6 +201,7 @@ impl LiveNodeHost {
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
             startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
+            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })
@@ -434,6 +435,7 @@ impl LiveNodeHost {
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
             startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
+            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })
@@ -699,6 +701,7 @@ impl LiveNodeHost {
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
             startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
+            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })
