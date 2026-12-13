@@ -2468,19 +2468,27 @@ impl LiveNodeContext {
         })
     }
 
-    /// Reads quote from `Cache` with zero latency if subscribed; falls back to `VenueExtension::query_quote`
-    /// and caches the fresh quote in memory so `RiskEngine` and execution adapters have a reference price.
+    /// Reads a cached quote when present, otherwise fetches and caches a venue snapshot
+    /// so `RiskEngine` and execution adapters have a reference price.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
         if let Some(quote) = self.cache.borrow().quote(&instrument.id()).copied() {
             return Ok(quote);
         }
-        let ext = self.require_extension(instrument.id().venue)?;
-        let quote = timeout(VENUE_QUERY_TIMEOUT, ext.query_quote(instrument))
-            .await
-            .map_err(|_| CommandError::new("market_data_unavailable", "Quote query timed out"))?
-            .map_err(venue_err_to_cmd)?;
+        let quote = self.query_venue_quote(instrument).await?;
         let _ = self.cache.borrow_mut().add_quote(quote);
         Ok(quote)
+    }
+
+    /// Requests a one-shot quote snapshot directly from the venue.
+    pub async fn query_venue_quote(
+        &self,
+        instrument: &InstrumentAny,
+    ) -> Result<QuoteTick, CommandError> {
+        let ext = self.require_extension(instrument.id().venue)?;
+        timeout(VENUE_QUERY_TIMEOUT, ext.query_quote(instrument))
+            .await
+            .map_err(|_| CommandError::new("market_data_unavailable", "Quote query timed out"))?
+            .map_err(venue_err_to_cmd)
     }
 
     fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
