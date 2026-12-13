@@ -53,7 +53,7 @@
 - **ADR-6 · `velo` 单一入口、多客户端共享单例 `velod` 与统一数据目录**：
   - 本地用户日常只需操作 `velo` 一个命令。
   - 对 `paper` / `replay` / `testnet` / `mainnet`：`velo` 采用 **“先连后启、单环境单例”** 模型——优先连接同环境 `velod`；仅在未运行时于后台拉起唯一的 detached `velod`；多个 `velo` 窗口并发附着到同一个 `velod`（最多 32 并发客户端），关闭任意 `velo` 窗口均不影响后台 `velod` 与其他客户端。
-  - **执行权限红线**：本地 `replay` 无交易所连接与资金风险，PR 3 移除其 `--execute` 前置拦截（保留 `--execute` 参数兼容不报错）；`testnet`/`mainnet` 自动拉起严格保持公开只读模式，**绝不隐式开启 `--execute`**，实盘下单必须显式执行 `velo start --environment <env> --execute [...]`。
+  - **执行权限红线**：本地 `replay` 无交易所连接与资金风险，`testnet`/`mainnet` 的新服务默认以公开只读模式启动，实盘交易通过 `velo start --environment <testnet|mainnet> --connect` 显式启用。
   - **统一持久化数据目录**：定义 `<velo_data_dir>`（优先 `VELO_DATA_DIR`，默认 Unix `~/.velo` / Windows `%LOCALAPPDATA%\velo`），统一收口实盘 Intent DB（含旧 `cwd` 库防丢单保护）与后台日志（支持按 `VELO_IPC_NAMESPACE` 隔离与 10 MiB 启动轮转）。
   - 对 `backtest`：彻底移除交互式 `velo --environment backtest` 与交互式 `backtest` DSL，仅通过 `velo backtest run ...`（别名 `velo bt run ...`）透传至无头 `velo-runner run ...` 支持多核多进程完全并行化。
 
@@ -287,7 +287,7 @@ flowchart LR
   - `apps/cli`：移除 `watch_backtest` 与 `--environment backtest` 交互分支。
   - `apps/velod`：移除所有 `backtest` 相关逻辑，**不新增任何用户 CLI 参数**；`apps/velod/src/backtest_manager.rs` 精简为专注 `replay` 的 `replay_manager.rs`（保留 `ReplayCommand`、`pause`/`resume`/`stop`、手工单与 `replay` 独立子进程策略挂载）。
 - **移除本地 `replay` 的 `--execute` 拦截**：
-  - 在 `replay_manager.rs` 移除 `require_replay_execute` 拦截（`replay` 仅读取本地 Parquet 做模拟撮合，无任何交易所连接或资金风险；`velod --environment replay --execute` 仍兼容接受但不强制），从而让 `velo --environment replay` 的“先连后启”天然可用，同时严格保持 `testnet`/`mainnet` 必须显式 `--execute` 的实盘安全红线。
+  - 在 `replay_manager.rs` 移除 `require_replay_execute` 拦截（`replay` 仅读取本地 Parquet 做模拟撮合），通过 `velo start --environment replay` 启动。`testnet`/`mainnet` 通过 `--connect` 显式启用交易。
 
 ### 5.4 `velo` 单一入口、多客户端共享单例 `velod` 与数据目录收口（本次必改）
 
@@ -295,14 +295,14 @@ flowchart LR
 
 | 场景 | 用户操作 | `velo` 内部行为 | 进程形态与多客户端语义 |
 | --- | --- | --- | --- |
-| Paper / Replay / 公开查行情 | `velo` / `velo --environment replay` / `velo --environment mainnet` | **先连后启**：优先连接 `Endpoint::for_environment(env)`；仅当未运行时自动在后台拉起同目录 **detached 单例 `velod`**（`testnet`/`mainnet` 严格只启公开只读模式，**绝不隐式开启 `--execute`**） | **单环境单例常驻**：第 2..N 个 `velo` 直接附着到同一个 `velod`（最多 32 并发连接）；关闭任意 `velo` 窗口均不影响后台 `velod` 和其他窗口 |
-| 实盘/定制服务启停与状态 | `velo start --environment testnet --execute [...]` / `velo stop [--environment <env>]` / `velo status [--environment <env>]` | 显式校验并后台拉起单例 `velod`；若同环境已有不兼容模式在运行，**绝不静默杀进程**，明确提示先 `velo stop`；`velo stop` 经同用户 IPC 触发优雅停机并等待端点释放 | 所有后续 `velo --environment testnet` 窗口自动共享附着到该实盘 `velod`（共享风控、仓位与策略；各自保留独立 `use <symbol>` 选品） |
+| Paper / Replay / 公开查行情 | `velo start` / `velo start --environment replay` / `velo start --environment mainnet` | **先连后启**：优先连接 `Endpoint::for_environment(env)`；仅当未运行时自动在后台拉起同目录 **detached 单例 `velod`**（新 `testnet`/`mainnet` 服务默认只读） | **单环境单例常驻**：第 2..N 个 `velo` 直接附着到同一个 `velod`（最多 32 并发连接）；关闭任意 `velo` 窗口均不影响后台 `velod` 和其他窗口 |
+| 实盘/定制服务启停与状态 | `velo start --environment testnet --connect [...]` / `velo stop [--environment <env>]` / `velo status [--environment <env>]` | 显式校验并后台拉起单例 `velod`；若同环境已有不兼容模式在运行，**绝不静默杀进程**，明确提示先 `velo stop`；`velo stop` 经同用户 IPC 触发优雅停机并等待端点释放 | 所有后续 `velo start --environment testnet` 窗口自动共享附着到该实盘 `velod`（共享风控、仓位与策略；各自保留独立 `use <symbol>` 选品） |
 | 离线回测 / 参数寻优 | `velo backtest run ...`（别名 `velo bt run ...`） | 透传至同目录无头 `velo-runner run ...` 并原样返回退出码与输出 | 完全无状态、跑完即退、零 IPC/Daemon，天然支持脚本/CI N 核全并行 |
 
 **关键实现约束**：
 1. **CLI 控制子命令与 DSL 消歧（仅命令行顶层生效，不进交互 REPL）**：
    - `apps/cli` 保留 4 个顶层控制子命令，其余参数继续按 DSL 透传给 `velod`：
-     1. `velo start`：完整透传 `velod` 全部运行参数——`--environment`、`--execute`、`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、`--max-order-notional`、`--max-market-exposure`、`--clear-risk-limits`；
+     1. `velo start`：支持会话选项 `--instrument`、`--workdir`，用 `--connect` 启用交易。服务选项包括 `--environment`、`--offline`、`--ws-action-inflight`、`--max-order-submit-rate`、`--max-order-modify-rate`、`--book-feed`、`--max-order-notional`、`--max-market-exposure`、`--clear-risk-limits`；
      2. `velo stop [--environment <env>]`（默认 `paper`，绝不误停其他环境）；
      3. `velo status [--environment <env>]`；
      4. `velo backtest run ...` / `velo bt run ...`（透传至 `velo-runner run ...`）。
@@ -312,7 +312,7 @@ flowchart LR
    - 两个 `velo` 并发同时冷启动时，未抢到独占 IPC 端点的次 `velod` 立即退出，对应 `velo` 重试探测并自动附着到胜出的同一个 `velod`。
 3. **应用层就绪探活、冲突检测与防死锁 `Shutdown` 协议**：
    - 在 `crates/velo-command/src/protocol.rs` 向后兼容扩展本地同用户控制请求 `DaemonInfo` 与 `Shutdown`（保持既有 `{ expression, instrument, workdir }` 客户端 JSON 请求零破坏）。
-   - `DaemonInfo` 至少返回：`pid`、`environment`、`execute_enabled`、`offline`、`book_feed`、`log_path`（及风控/速率摘要）。`velo start` 发现已运行 `velod` 的 `execute_enabled`、`offline` 或 `book_feed` 与本次请求不一致时，拒绝覆盖并提示先 `velo stop --environment <env>`。
+   - `DaemonInfo` 至少返回：`pid`、`environment`、`execute_enabled`、`offline`、`book_feed`、`log_path`（及风控/速率摘要）。`velo start` 检查已运行服务的离线状态与显式指定的盘口源和风控预设。设置不兼容时提示先 `velo stop --environment <env>`。
    - **应用层就绪探测**：`velo` 拉起后台 `velod` 后，以短退避（25ms → 100ms，**上限 25s**，覆盖 `LiveNode` 的 20s `wait_until_running` 预算）轮询发送 `DaemonInfo` 请求（而非仅做 `connect()`，避免 `velod` 提前 bind 尚未进入 `local::run()` 导致的假阳与首命令超时），每轮同步检查 `child.try_wait()`，异常退出立即读取日志末尾报错返回。
    - **防信号量自锁的 `Shutdown` 流程**：`apps/velod/src/local.rs` 收到 `Shutdown` 后，先触发停机信号、立即回发 `ShutdownAck` 并**立刻退出 `serve()` 释放当前连接 semaphore permit**（避免阻塞 `available.acquire_many(MAX_CONNECTIONS)` 造成死锁），随后由既有 Task C 完成优雅停机（停 TS 策略 → 关 IPC 使已附着客户端收到清晰断连提示 → `LiveNodeHandle::stop()` → 排空 SQLite WAL）。`velo stop` 收到 Ack 后轮询确认端点真正释放（**上限 35s**，覆盖 30s 策略停机预算）再退出，彻底消除 `velo stop && velo start` 竞态。
 4. **统一持久化数据目录、Intent DB 防丢单保护与日志轮转**：
@@ -378,7 +378,7 @@ flowchart LR
     - 实现顶层控制命令 `velo start`（完整参数透传 + `DaemonInfo` 冲突保护）、`velo stop`（默认 `paper`，等待端点释放上限 35s）、`velo status`。
 - **必补测试**：
   1. **1 个 `velod` + 多 `velo` 并发共享测试**：第 1 个 `velo` 自动拉起 `paper` / `replay` 后台 `velod`；第 2、3 个 `velo` 直接附着到同一 `velod`（验证 PID 相同、跨窗口共享风控限额/策略列表/`replay` 状态、各自 `use <symbol>` 独立）；关闭第 1 个 `velo` 后其余 `velo` 与后台 `velod` 正常工作；执行 `velo stop` 后优雅退出、清理 socket/WAL，且紧接着 `velo start` 无端点竞争失败。
-  2. **安全、冲突与竞态测试**：`velo --environment mainnet query quote` 自动拉起只读 `velod`（绝不开启 `--execute`）；已有只读/不同 `book_feed` 的 `velod` 时执行 `velo start --environment testnet --execute` 报清晰冲突提示而不静默杀进程；两个 `velo` 并发冷启动不会产生双 `velod`；`Shutdown` 在并发连接下零死锁。
+  2. **安全、冲突与竞态测试**：`velo --environment mainnet query quote` 自动拉起只读 `velod`；`velo start --environment testnet --connect` 可连接已有只读服务，显式指定不兼容的 `--book-feed` 时提示配置冲突；两个 `velo` 并发冷启动不会产生双 `velod`；`Shutdown` 在并发连接下零死锁。
   3. **数据目录与启动失败诊断测试**：验证 Intent DB 落盘 `<velo_data_dir>/state/` 与旧 `cwd` 库防丢单报错、按 `VELO_IPC_NAMESPACE` 隔离日志与 DB、超 10 MiB 日志轮转，以及配置错误时快速读日志报错不卡满 25s。
 
 ### PR 5：全链路性能基准压测与全仓文档同步

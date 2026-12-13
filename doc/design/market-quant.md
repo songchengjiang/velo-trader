@@ -42,7 +42,7 @@ Velo 在命令行完整覆盖 Hyperliquid 市场目录查询、四类行情订�
 - 彻底取代早期自研 `SimVenue`，运行在独立 OS 线程（独占线程本地 `ACTOR_REGISTRY` 与 `MessageBus`），通过 `VenueRegistry::build_simulated_venue` 配置 `BookType::L2_MBP`、`OmsType::Netting`、`AccountType::Margin` 与 1.5 bps Maker / 5.0 bps Taker 费率模型（默认起始余额 `10000 USDC`）。
 - 共享同一核心引擎服务两种边界清晰的历史运行形态：
   - **无头全速并行回测（`velo backtest run` / `velo bt run` → `velo-runner run`，`BacktestRunMode::Batch { chunk_frames }`）**：完全无状态、零 IPC、独立于 `velod`，在进程内直接用 V8 驱动 `BacktestEngine`（支持多 `--strategy` 共享 `RiskAdmissionGate`、风控限额与固定 `--json` 输出 `{ status, summary, strategies }`），跑完即退释放全部内存，天然支持 N 核 N 进程完全并行化（原交互式 `Environment::Backtest` 与 `backtest input/account/start/stop/status` DSL 已在 `strategy-runtime-v2` 中移除）。
-  - **倍速交互回放（`velod --environment replay` / `apps/velod/src/replay_manager.rs`，`BacktestRunMode::Replay { speed }`）**：按倍速节流的单帧流式回放，由 `velo --environment replay` 自动托管单例 `velod`（免 `--execute`），支持 `pause`/`resume`/`stop`、交互式手工委托与隔离 `velo-runner` 子进程策略挂载，保持与线上运行形态一致。
+  - **倍速交互回放（`velod --environment replay` / `apps/velod/src/replay_manager.rs`，`BacktestRunMode::Replay { speed }`）**：按倍速节流的单帧流式回放，由 `velo start --environment replay` 自动托管单例 `velod`（免 `--execute`），支持 `pause`/`resume`/`stop`、交互式手工委托与隔离 `velo-runner` 子进程策略挂载，保持与线上运行形态一致。
 - **两阶段帧边界 + `NextFrameCommandBuffer` 确定性撮合协议**：
   - **Phase A（`on_book_deltas`）**：将上一帧（或满足可选 `latency_ms` 延迟）缓存的指令提交给刚应用完帧 `k` L2 盘口的 `SimulatedExchange` 撮合，并缓存 `deltas_k`；
   - **Phase B（`on_quote`）**：向 TS 策略同步交付 Phase A 的订单/仓位事件与 `deltas_k`、`quote_k`，并在 `on_quote`/`on_trade`/`on_bar` 全部回调统一透传只读 `&Cache`（保证进程内与子进程模式 100% 差分一致），将帧 `k` 新产生的指令写入 `NextFrameCommandBuffer`（并在 `RiskAdmissionGate` 预占敞口）留待帧 `k+1` 撮合；

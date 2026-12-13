@@ -953,7 +953,7 @@ mod hot_swap_tests {
             .unwrap()
     }
 
-    async fn query_info(endpoint: &Endpoint) -> DaemonInfo {
+    async fn query_info_reply(endpoint: &Endpoint) -> Reply {
         let mut client = connect(endpoint).await.unwrap();
         write_frame(
             &mut client,
@@ -961,11 +961,15 @@ mod hot_swap_tests {
         )
         .await
         .unwrap();
-        let reply = timeout(Duration::from_secs(5), read_frame::<_, Reply>(&mut client))
+        timeout(Duration::from_secs(5), read_frame::<_, Reply>(&mut client))
             .await
             .unwrap()
             .unwrap()
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn query_info(endpoint: &Endpoint) -> DaemonInfo {
+        let reply = query_info_reply(endpoint).await;
         let Reply::DaemonInfo { info } = reply else {
             panic!("expected DaemonInfo, got {reply:?}");
         };
@@ -1434,6 +1438,13 @@ mod hot_swap_tests {
             assert!(!info2.execute_enabled);
             assert!(info2.db_health.is_none());
 
+            let stale_confirmation = send_ipc_cmd_with_mode(&endpoint, "connect", Some(true)).await;
+            let Reply::CommandError { error } = stale_confirmation else {
+                panic!("stale LIVE confirmation must not reconnect, got {stale_confirmation:?}");
+            };
+            assert_eq!(error.code, "mode_changed_to_readonly");
+            assert!(!query_info(&endpoint).await.execute_enabled);
+
             // Verify DbFileLock is 100% released immediately after disconnect!
             {
                 let check_db = VeloIntentDatabase::open(&db_path, venue_acct)
@@ -1688,8 +1699,11 @@ mod hot_swap_tests {
             let c2 = tokio::task::spawn_local(async move { send_ipc_cmd(&ep2, "connect").await });
 
             // DaemonInfo remains responsive during the in-flight transition.
-            let mid_info = query_info(&ep_info).await;
-            assert!(!mid_info.execute_enabled);
+            let mid_reply = query_info_reply(&ep_info).await;
+            assert!(
+                matches!(mid_reply, Reply::CommandError { ref error } if error.code == "transition_in_progress"),
+                "DaemonInfo must describe the in-flight transition, got {mid_reply:?}"
+            );
 
             let r2 = c2.await.unwrap();
             let Reply::CommandError { error: e2 } = r2 else {
