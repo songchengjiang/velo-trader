@@ -89,6 +89,9 @@ use velod::{
     smart_order_manager::SmartOrderManager,
 };
 
+#[path = "a2b_strategy_smart_orders_isolation/terminal_publication.rs"]
+mod terminal_publication;
+
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const TEST_ACCOUNT_ADDR: &str = "0x0000000000000000000000000000000000000001";
 const WAIT: Duration = Duration::from_secs(20);
