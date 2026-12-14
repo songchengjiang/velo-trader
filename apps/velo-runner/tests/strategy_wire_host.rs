@@ -96,6 +96,8 @@ export default VeloStrategy({
             cmd.env(name, val);
         }
     }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let mut child = cmd.spawn().unwrap();
 
     let mut conn = timeout(Duration::from_secs(3), listener.accept())
@@ -364,52 +366,6 @@ export default {
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-    // Helper to spawn real `velo-runner` strategy-host and perform handshake.
-    async fn spawn_runner(
-        strategy_path: &std::path::Path,
-        ns_suffix: &str,
-    ) -> (
-        Command,
-        tokio::process::Child,
-        AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
-        AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
-    ) {
-        let ep = Endpoint::with_namespace(
-            velo_command::protocol::Environment::Paper,
-            &format!("wire-cap-{ns_suffix}-{}", std::process::id()),
-        )
-        .unwrap();
-        let mut listener = LocalListener::bind(&ep).unwrap();
-        let token = [0x5Au8; WIRE_TOKEN_BYTES];
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-runner"));
-        cmd.env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
-            .env(STRATEGY_ENDPOINT_ENV, ep.name())
-            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
-            .env(STRATEGY_SOURCE_ENV, strategy_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = cmd.spawn().unwrap();
-        let mut conn = timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .expect("accept timeout")
-            .unwrap();
-        let mut got = [0u8; WIRE_TOKEN_BYTES];
-        conn.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, token);
-        let version = if ns_suffix == "legacy-host" { 1 } else { 2 };
-        tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x56, version])
-            .await
-            .unwrap();
-        let (rh, wh) = tokio::io::split(conn);
-        (
-            cmd,
-            child,
-            AsyncWireReader::new(rh),
-            AsyncWireWriter::new(wh),
-        )
-    }
-
     let (_, mut old, mut old_reader, _old_writer) =
         spawn_runner(&strategy_path, "legacy-host").await;
     assert!(
@@ -571,5 +527,132 @@ export default {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+// Helper to spawn real `velo-runner` strategy-host and perform handshake.
+async fn spawn_runner(
+    strategy_path: &std::path::Path,
+    ns_suffix: &str,
+) -> (
+    Command,
+    tokio::process::Child,
+    AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
+    AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
+) {
+    let ep = Endpoint::with_namespace(
+        velo_command::protocol::Environment::Paper,
+        &format!("wire-cap-{ns_suffix}-{}", std::process::id()),
+    )
+    .unwrap();
+    let mut listener = LocalListener::bind(&ep).unwrap();
+    let token = [0x5Au8; WIRE_TOKEN_BYTES];
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-runner"));
+    cmd.env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+        .env(STRATEGY_ENDPOINT_ENV, ep.name())
+        .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+        .env(STRATEGY_SOURCE_ENV, strategy_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let child = cmd.kill_on_drop(true).spawn().unwrap();
+    let mut conn = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept timeout")
+        .unwrap();
+    let mut got = [0u8; WIRE_TOKEN_BYTES];
+    conn.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, token);
+    let version = if ns_suffix == "legacy-host" { 1 } else { 2 };
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x56, version])
+        .await
+        .unwrap();
+    let (rh, wh) = tokio::io::split(conn);
+    (
+        cmd,
+        child,
+        AsyncWireReader::new(rh),
+        AsyncWireWriter::new(wh),
+    )
+}
+
+#[tokio::test]
+async fn subprocess_ignores_previous_session_receipt_when_id_is_reused() {
+    use tokio::io::AsyncWriteExt as _;
+    use velo_command::{
+        strategy::StrategyTradeResult,
+        strategy_wire::{Session, encode_request_frame},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("restart.ts");
+    fs::write(
+        &path,
+        r#"export default {
+        on_start(ctx) {
+            ctx.trade.market({side:"BUY", amount:"1"}).then(n => ctx.log("receipt:"+n));
+        }
+    }"#,
+    )
+    .unwrap();
+    let mut old_frame = Vec::new();
+    for session_id in [1, 2] {
+        let (_, mut child, mut reader, mut writer) =
+            spawn_runner(&path, &format!("restart-{session_id}")).await;
+        assert!(matches!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Ready { .. })
+        ));
+        let mut session = Session::all("BTC-USD-PERP.HYPERLIQUID".into());
+        session.session_id = session_id;
+        writer
+            .write_request(&WireRequest::Start {
+                session,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: vec![],
+                initial_params: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Trade { id: 1, .. })
+        ));
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: vec![] })
+        );
+        let result = |n: i32| WireRequest::TradeResult {
+            id: 1,
+            result: StrategyTradeResult::Ok {
+                data: n.into(),
+                dependency_succeeded: true,
+            },
+        };
+        if session_id == 1 {
+            encode_request_frame(&mut old_frame, &result(42), writer.context_mut()).unwrap();
+            child.kill().await.unwrap();
+            continue;
+        }
+        // Simulate a delayed old frame just before the current settlement.
+        let mut valid = Vec::new();
+        encode_request_frame(&mut valid, &result(43), writer.context_mut()).unwrap();
+        let mut pipe = writer.into_inner();
+        pipe.write_all(&old_frame).await.unwrap();
+        pipe.write_all(&valid).await.unwrap();
+        pipe.flush().await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), reader.read_reply())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(WireReply::Completed {
+                logs: vec!["receipt:43".to_owned()]
+            })
+        );
+        drop(pipe);
+        child.kill().await.unwrap();
     }
 }

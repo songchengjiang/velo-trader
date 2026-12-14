@@ -478,7 +478,9 @@ pub enum WireError {
     UnknownMessageType(u8),
     #[error("strategy_wire invalid flags 0x{flags:02x} for message type 0x{msg_type:02x}")]
     InvalidFlags { msg_type: u8, flags: u8 },
-    #[error("strategy_wire received compact market frame before Start bound instrument_id")]
+    #[error("strategy_wire result belongs to another session or table")]
+    StaleResult,
+    #[error("strategy_wire received session frame before Start")]
     NotBound,
     #[error("strategy_wire instrument mismatch: expected {expected}, got {actual}")]
     InstrumentMismatch {
@@ -517,12 +519,14 @@ struct WireStartPayload {
 
 #[derive(Serialize, Deserialize)]
 struct WireQueryResultPayload {
+    stamp: [u8; 8],
     id: u32,
     result: StrategyQueryResult,
 }
 
 #[derive(Serialize, Deserialize)]
 struct WireTradeResultPayload {
+    stamp: [u8; 8],
     id: u32,
     result: StrategyTradeResult,
 }
@@ -685,7 +689,9 @@ pub fn encode_request_frame(
             (TYPE_EXECUTION, FLAG_MSGPACK)
         }
         WireRequest::QueryResult { id, result } => {
+            context.session()?;
             let payload = WireQueryResultPayload {
+                stamp: context.stamp,
                 id: *id,
                 result: result.clone(),
             };
@@ -693,7 +699,9 @@ pub fn encode_request_frame(
             (TYPE_QUERY_RESULT, FLAG_MSGPACK)
         }
         WireRequest::TradeResult { id, result } => {
+            context.session()?;
             let payload = WireTradeResultPayload {
+                stamp: context.stamp,
                 id: *id,
                 result: result.clone(),
             };
@@ -969,7 +977,11 @@ pub fn decode_request_payload(
         }
         TYPE_QUERY_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            context.session()?;
             let parsed: WireQueryResultPayload = decode_msgpack_exact(payload)?;
+            if parsed.stamp != context.stamp {
+                return Err(WireError::StaleResult);
+            }
             Ok(WireRequest::QueryResult {
                 id: parsed.id,
                 result: parsed.result,
@@ -977,7 +989,11 @@ pub fn decode_request_payload(
         }
         TYPE_TRADE_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            context.session()?;
             let parsed: WireTradeResultPayload = decode_msgpack_exact(payload)?;
+            if parsed.stamp != context.stamp {
+                return Err(WireError::StaleResult);
+            }
             Ok(WireRequest::TradeResult {
                 id: parsed.id,
                 result: parsed.result,
@@ -2500,6 +2516,7 @@ mod tests {
         }
 
         let mut ctx = WireContext::default();
+        ctx.install(Session::all(btc_id()), vec![]).unwrap();
         let query_results = vec![
             StrategyQueryResult::Ok {
                 data: json!({
@@ -3280,6 +3297,48 @@ mod tests {
                 .unwrap(),
             exec_req
         );
+    }
+
+    #[test]
+    fn both_result_types_require_the_request_session_even_when_ids_repeat() {
+        let bind = |number| {
+            let mut ctx = WireContext::default();
+            let mut session = Session::all(btc_id());
+            session.session_id = number;
+            ctx.install(session, vec![]).unwrap();
+            ctx
+        };
+        let mut old = bind(1);
+        let mut current = bind(2);
+        for req in [
+            WireRequest::TradeResult {
+                id: 1,
+                result: StrategyTradeResult::Ok {
+                    data: json!(42),
+                    dependency_succeeded: true,
+                },
+            },
+            WireRequest::QueryResult {
+                id: 1,
+                result: StrategyQueryResult::Ok { data: json!(42) },
+            },
+        ] {
+            let mut raw = Vec::new();
+            assert!(matches!(
+                encode_request_frame(&mut raw, &req, &mut WireContext::default()),
+                Err(WireError::NotBound)
+            ));
+            encode_request_frame(&mut raw, &req, &mut old).unwrap();
+            let decode = |buf: &[u8], ctx: &mut WireContext| {
+                decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], ctx)
+            };
+            assert!(matches!(
+                decode(&raw, &mut current),
+                Err(WireError::StaleResult)
+            ));
+            encode_request_frame(&mut raw, &req, &mut current).unwrap();
+            assert_eq!(decode(&raw, &mut current).unwrap(), req);
+        }
     }
 
     #[test]

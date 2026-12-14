@@ -1538,11 +1538,24 @@ impl StrategyRuntime {
         res
     }
 
+    fn active_session_id(&mut self) -> Option<u64> {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow()
+            .try_borrow::<Session>()
+            .map(|s| s.session_id)
+    }
+
     pub async fn complete_trade(
         &mut self,
+        session_id: u64,
         id: u32,
         result: &StrategyTradeResult,
     ) -> Result<Vec<String>, String> {
+        if self.active_session_id() != Some(session_id) {
+            return Err("Trade result outside the active session".into());
+        }
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
@@ -2435,6 +2448,7 @@ mod tests {
                 "Invalid strategy trade option: amount",
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let accepted = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "accepted" }),
             dependency_succeeded: true,
@@ -2444,16 +2458,22 @@ mod tests {
         };
         let inactive = "Strategy trades require the current callback context";
         assert_eq!(
-            runtime.complete_trade(1, &accepted).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 1, &accepted)
+                .await
+                .unwrap(),
             ["received accepted", inactive, "receipt chain done"]
         );
         assert_eq!(
-            runtime.complete_trade(2, &rejected).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 2, &rejected)
+                .await
+                .unwrap(),
             ["test_trade_rejected"]
         );
         assert!(
             runtime
-                .complete_trade(3, &rejected)
+                .complete_trade(session_id, 3, &rejected)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2468,7 +2488,10 @@ mod tests {
             dependency_succeeded: true,
         };
         assert_eq!(
-            runtime.complete_trade(9, &canceled).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 9, &canceled)
+                .await
+                .unwrap(),
             ["cancel canceled", inactive]
         );
     }
@@ -2549,6 +2572,7 @@ mod tests {
                 "strategy_trade_dependency_failed"
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let accepted = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "accepted" }),
             dependency_succeeded: true,
@@ -2560,10 +2584,19 @@ mod tests {
             data: serde_json::json!({ "status": "partial" }),
             dependency_succeeded: false,
         };
-        runtime.complete_trade(1, &accepted).await.unwrap();
-        runtime.complete_trade(2, &rejected).await.unwrap();
+        runtime
+            .complete_trade(session_id, 1, &accepted)
+            .await
+            .unwrap();
+        runtime
+            .complete_trade(session_id, 2, &rejected)
+            .await
+            .unwrap();
         assert_eq!(
-            runtime.complete_trade(4, &partial).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 4, &partial)
+                .await
+                .unwrap(),
             ["group receipt partial"]
         );
         assert_eq!(
@@ -2642,6 +2675,7 @@ mod tests {
                 "Unknown strategy batch order option: bad",
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let partial = StrategyTradeResult::Ok {
             data: serde_json::json!({
                 "simulated": false,
@@ -2655,7 +2689,10 @@ mod tests {
             dependency_succeeded: false,
         };
         assert_eq!(
-            runtime.complete_trade(1, &partial).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 1, &partial)
+                .await
+                .unwrap(),
             ["batch:1/1"]
         );
     }

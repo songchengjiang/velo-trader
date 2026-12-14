@@ -66,13 +66,18 @@ Quote, trade and book payloads begin with a little-endian u16 instrument
 index. Bar payloads begin with a little-endian u16 bar type index. All four
 end with the first eight bytes of SHA-256 over the named MessagePack encoding
 of the session and bar table. This stamp detects stale routing information.
+TradeResult and QueryResult carry the same stamp in their named payloads.
+The runner discards stale results before resolving any promise or query.
+An in-process trade queue carries the originating session ID into settlement.
 The local process channel provides authentication. Control messages keep
 their account or instance scope.
 
 Only single-symbol strategies may omit a trade target. A batch carries one
 canonical target for every leg. Use `ctx.trade.cancelAll({ instrument: "target" })`
 for a tradable role or `ctx.trade.cancelAll({ all_owned: true })` for the
-instance. A missing scope is an error in every session.
+instance. A missing scope is an error in every session. The bridge routes
+individual cancellations by client order ID, checking the submitting strategy
+and, when mounted with epochs, the exact owner and run stamps.
 
 Indicator inputs resolve at Start. Bar continuity uses the full bar type
 and event time. Queue drops invalidate the affected feed before its next

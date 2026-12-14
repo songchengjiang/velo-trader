@@ -63,7 +63,14 @@ impl WireChannel {
     }
 
     fn receive(&mut self) -> Result<Option<WireRequest>, WireError> {
-        self.reader.read_request()
+        // A stale completion is fully framed. Discard it without touching
+        // this session's pending query or trade promise.
+        loop {
+            match self.reader.read_request() {
+                Err(WireError::StaleResult) => continue,
+                request => return request,
+            }
+        }
     }
 
     fn send(&mut self, reply: &WireReply) -> Result<(), WireError> {
@@ -232,8 +239,9 @@ async fn run_loop(
                         instrument_id,
                         source,
                     } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
-                    WireRequest::TradeResult { id, result } if bound.is_some() => {
-                        runtime.complete_trade(id, &result).await
+                    WireRequest::TradeResult { id, result } => {
+                        let session = connection.borrow().reader.context().session()?.session_id;
+                        runtime.complete_trade(session, id, &result).await
                     }
                     WireRequest::FinishStop if stopping => Ok(Vec::new()),
                     _ if stopping => {
