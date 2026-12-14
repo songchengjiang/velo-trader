@@ -1622,6 +1622,20 @@ async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
     // reconnect overlap before querying a different order, without a POST
     // reply, so the HTTP cancellation itself is parked and later released.
     tokio::time::sleep(Duration::from_secs(32)).await;
+    // Refresh only the market-data cache after the gap. A live close checks
+    // the cached quote's age, independently of the private execution stream.
+    let refresh = now_ms();
+    daemon.command("query quote").await.unwrap();
+    let quote = venue
+        .trace()
+        .into_iter()
+        .rev()
+        .find(|row| row["event"] == "btc_quote")
+        .unwrap();
+    let quoted_at = quote["time"].as_u64().unwrap();
+    assert!(quoted_at >= refresh);
+    assert_eq!(quote["bid"], "49999.0");
+    assert_eq!(quote["ask"], "50001.0");
     assert_fills(&daemon, &venue, &[], "0").await;
     venue.lose_next_order_reply();
     venue.partial_next_ioc(quantity("0.00500"));
@@ -1633,7 +1647,10 @@ async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
     let ioc = venue.orders().pop().unwrap();
     let tid = ioc.oid + 100_000;
     assert_eq!(closed.venue_order_id.as_str(), ioc.oid.to_string());
-    assert!(venue.fill_key(tid).2 > venue.fill_key(180_000).2 + 30_000);
+    let missed_at = venue.fill_key(180_000).2;
+    let closed_at = venue.fill_key(tid).2;
+    assert!(closed_at > missed_at + 30_000);
+    eprintln!("missed={missed_at} refreshed quote={quoted_at} close={closed_at}");
     let initial = assert_fills(&daemon, &venue, &[tid], "0.00500").await;
 
     let reads = || {

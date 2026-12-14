@@ -345,6 +345,12 @@ impl Ledger {
             "l2Book" => {
                 let mut snapshot = book(now_ms());
                 snapshot["coin"] = request["coin"].clone();
+                if snapshot["coin"] == "BTC" {
+                    self.record(json!({
+                        "event": "btc_quote", "time": snapshot["time"],
+                        "bid": snapshot["levels"][0][0]["px"], "ask": snapshot["levels"][1][0]["px"]
+                    }));
+                }
                 snapshot
             }
             "clearinghouseState" => {
