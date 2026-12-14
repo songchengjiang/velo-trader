@@ -94,6 +94,8 @@ struct Ledger {
     twap_history_seen: bool,
     block_position_details: bool,
     next_ioc_fill: Option<Decimal>,
+    split_ioc: bool,
+    hide_fills: bool,
 }
 
 impl Ledger {
@@ -163,7 +165,7 @@ impl Ledger {
             "coin": "BTC", "px": order.price.to_string(), "sz": quantity.to_string(),
             "side": order.side, "time": time, "startPosition": start.to_string(),
             "dir": dir, "closedPnl": "0.0", "hash": hash,
-            "oid": oid, "crossed": true, "fee": "0.0", "tid": wire_tid,
+            "oid": oid, "crossed": true, "fee": if self.split_ioc {"0.00123"} else {"0.0"}, "tid": wire_tid,
             "feeToken": "USDC", "cloid": order.cloid
         });
         self.fills.insert(tid, fill.clone());
@@ -232,7 +234,13 @@ impl Ledger {
                     self.orders.insert(oid, order);
                     if is_ioc {
                         let filled = self.next_ioc_fill.take().unwrap_or(quantity);
-                        let fill = self.fill(oid, oid + 100_000, filled);
+                        let fill = if self.split_ioc {
+                            let half = filled / Decimal::TWO;
+                            self.fill(oid, oid + 100_000, half);
+                            self.fill(oid, oid + 100_001, half)
+                        } else {
+                            self.fill(oid, oid + 100_000, filled)
+                        };
                         self.terminal(
                             oid,
                             if filled == quantity {
@@ -367,6 +375,10 @@ impl Ledger {
                 self.record_ioc_snapshot("historicalOrders", &history);
                 json!(history)
             }
+            "userFills" | "userFillsByTime" if self.hide_fills => {
+                self.record(json!({"event":"fills_unavailable"}));
+                json!([])
+            }
             "userFills" | "userFillsByTime" => {
                 if !self.fills.is_empty() {
                     self.record(json!({"event": "fill_snapshot", "feed": request["type"], "fill_ids": self.fills.keys().collect::<Vec<_>>()}));
@@ -454,6 +466,8 @@ impl Venue {
             twap_history_seen: false,
             block_position_details: false,
             next_ioc_fill: None,
+            split_ioc: false,
+            hide_fills: false,
         }));
         let (snapshot_hold, snapshots) = watch::channel(false);
         let (position_hold, positions) = watch::channel(false);
@@ -569,6 +583,16 @@ impl Venue {
 
     pub fn partial_next_ioc(&self, quantity: Decimal) {
         self.ledger.lock().unwrap().next_ioc_fill = Some(quantity);
+    }
+
+    pub fn split_ioc_without_fill_history(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.split_ioc = true;
+        ledger.hide_fills = true;
+    }
+
+    pub fn restore_fill_history(&self) {
+        self.ledger.lock().unwrap().hide_fills = false;
     }
 
     pub fn hold_ioc_ack(&self, hold: bool) {

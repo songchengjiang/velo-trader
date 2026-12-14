@@ -2514,15 +2514,21 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 query_order_recovery_context(&order, venue_order_id, &dispatch_state)
             });
 
+        // Keep the original binding across both HTTP reads. A racing WS terminal
+        // must not turn this query into an untracked status-only reconciliation.
+        let close_ioc = dispatch_state
+            .lookup_context(&client_order_id)
+            .filter(|ctx| ctx.is_reduce_only && ctx.time_in_force == TimeInForce::Ioc);
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
             // resolves to the live replacement rather than a stale cached oid.
             // Request errors here are logged, not propagated, so a transient
             // frontendOpenOrders failure does not abort the whole query.
-            match http_client
+            let open = match http_client
                 .request_order_status_report_by_client_order_id(&account_address, &client_order_id)
                 .await
             {
+                Ok(Some(report)) if close_ioc.is_some() && !report.filled_qty.is_zero() => Some(report),
                 Ok(Some(report)) => {
                     promote_replacement_from_query(
                         &report,
@@ -2534,15 +2540,18 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     emitter.send_order_status_report(report);
                     return Ok(());
                 }
-                Ok(None) => {}
+                Ok(None) => None,
                 Err(e) => {
                     log::warn!(
                         "Failed to query order status for {client_order_id}: {e}; falling back to oid lookup"
                     );
+                    None
                 }
-            }
+            };
 
-            let result = if let Some(venue_order_id) = venue_order_id {
+            let result = if open.is_some() {
+                Ok(open)
+            } else if let Some(venue_order_id) = venue_order_id {
                 let oid: u64 = match venue_order_id.as_str().parse() {
                     Ok(oid) => oid,
                     Err(e) => {
@@ -2563,6 +2572,19 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             match result {
                 Ok(Some(mut report)) => {
+                    if let Some(context) = close_ioc
+                        && !report.filled_qty.is_zero()
+                    {
+                        return recover_close_ioc(
+                            &http_client,
+                            &account_address,
+                            report,
+                            &context,
+                            venue_order_id,
+                            &dispatch_state,
+                        ).await;
+                    }
+
                     if is_inflight_modify_old_leg_cancel(
                         &dispatch_state,
                         &client_order_id,
@@ -3834,6 +3856,11 @@ async fn next_execution_event(
     // Follow-up history is built here, against the dispatch state it replays into
     let mut event = tokio::select! {
         event = ws_client.next_event() => event,
+        fills = dispatch_state.recv_query_fills() => {
+            Some(NautilusWsMessage::ExecutionReports(
+                fills.into_iter().map(ExecutionReport::Fill).collect(),
+            ))
+        }
         released = dispatch_state.recv_released_cancels() => {
             Some(NautilusWsMessage::ExecutionReports(
                 released.into_iter().map(ExecutionReport::Order).collect(),
@@ -4271,6 +4298,58 @@ fn query_order_recovery_context(
     Some(context)
 }
 
+// A status total has neither trade IDs nor execution prices. Never pass it
+// alone to the engine, which can infer a fill from a canceled limit report.
+// Replay the actual trades on the same consumer as WS and reconnect history.
+async fn recover_close_ioc(
+    http_client: &HyperliquidHttpClient,
+    account_address: &str,
+    mut report: OrderStatusReport,
+    context: &OrderContext,
+    venue_order_id: Option<VenueOrderId>,
+    state: &WsDispatchState,
+) -> anyhow::Result<()> {
+    let cid = context.identity.client_order_id;
+    let cloid = http_client
+        .cached_client_order_id_cloid(&cid)
+        .unwrap_or_else(|| Cloid::from_client_order_id(cid));
+    let still_bound = |report: &OrderStatusReport| {
+        state.lookup_context(&cid) == Some(*context)
+            && !is_binding_changed(state, &cid, venue_order_id, report)
+            && !state.has_pending_modify(&cid)
+    };
+    if !still_bound(&report)
+        || report.instrument_id != context.identity.instrument_id
+        || report.order_side != Some(context.identity.order_side)
+        || report.quantity > context.quantity
+        || report
+            .client_order_id
+            .is_some_and(|id| id != cid && id.as_str() != cloid.to_hex())
+    {
+        return Ok(());
+    }
+
+    report.client_order_id = Some(cid);
+    // A clipped order can report origSz - sz greater than the POST total.
+    if let Some((oid, total)) = state.ioc_post_total(&cid) {
+        if oid != report.venue_order_id {
+            return Ok(());
+        }
+        report.filled_qty = total;
+    }
+    if report.order_status == OrderStatus::Canceled {
+        // Park the terminal even if the trade read fails. A later WS fill
+        // can then complete the order without a second status update.
+        state.release_cancel(&cid, report.clone());
+    }
+    let fills =
+        collect_query_order_fills(http_client, account_address, &report, context, cloid).await?;
+    if still_bound(&report) {
+        state.queue_query_fills(fills);
+    }
+    Ok(())
+}
+
 async fn recover_query_order_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
@@ -4446,10 +4525,14 @@ fn validate_query_order_fills(
         unique.insert(fill.trade_id, fill);
     }
 
-    if filled_qty != report.filled_qty.as_decimal() || filled_qty != context.quantity.as_decimal() {
+    let partial_ioc = context.is_reduce_only && context.time_in_force == TimeInForce::Ioc;
+    if filled_qty != report.filled_qty.as_decimal()
+        || filled_qty > context.quantity.as_decimal()
+        || (!partial_ioc && filled_qty != context.quantity.as_decimal())
+    {
         anyhow::bail!(
             "incomplete fills for venue order {venue_order_id}: expected {}, recovered {filled_qty}",
-            context.quantity,
+            report.filled_qty,
         );
     }
 

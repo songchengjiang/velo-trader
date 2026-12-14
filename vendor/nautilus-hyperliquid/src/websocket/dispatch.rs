@@ -253,6 +253,8 @@ pub struct WsDispatchState {
     /// Corrective reduce queued by the cancel-replace promotion, keyed by
     /// client order id. Drained by the WS loop.
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
+    query_fills: Mutex<Vec<FillReport>>,
+    query_fill_notify: tokio::sync::Notify,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
     clearing: AtomicBool,
@@ -277,6 +279,8 @@ impl Default for WsDispatchState {
             order_filled_qty_by_venue: Mutex::new(AHashMap::new()),
             pending_rejections: Mutex::new(AHashMap::new()),
             pending_corrective: DashMap::new(),
+            query_fills: Mutex::new(Vec::new()),
+            query_fill_notify: tokio::sync::Notify::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
             clearing: AtomicBool::new(false),
@@ -625,6 +629,29 @@ impl WsDispatchState {
 
         chain.held_cancel = Some(report.clone());
         true
+    }
+
+    pub(crate) fn ioc_post_total(&self, cid: &ClientOrderId) -> Option<(VenueOrderId, Quantity)> {
+        self.pending_rejections
+            .lock()
+            .get(cid)
+            .filter(|r| r.cancel_reason.as_deref() == Some(IOC_POST_REMAINDER))
+            .map(|r| (r.venue_order_id, r.filled_qty))
+    }
+
+    pub(crate) fn queue_query_fills(&self, fills: Vec<FillReport>) {
+        self.query_fills.lock().extend(fills);
+        self.query_fill_notify.notify_one();
+    }
+
+    pub(crate) async fn recv_query_fills(&self) -> Vec<FillReport> {
+        loop {
+            let fills = std::mem::take(&mut *self.query_fills.lock());
+            if !fills.is_empty() {
+                return fills;
+            }
+            self.query_fill_notify.notified().await;
+        }
     }
 
     pub(crate) fn release_cancel(
