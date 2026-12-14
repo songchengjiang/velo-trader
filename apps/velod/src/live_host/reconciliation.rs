@@ -3,7 +3,11 @@ use std::{
     time::Duration,
 };
 
-use nautilus_core::Params;
+use nautilus_common::{
+    cache::Cache,
+    msgbus::{self, switchboard, typed_handler::TypedHandler},
+};
+use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -14,10 +18,14 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
-use velo_command::protocol::{CommandError, RecoveryStatus, TwapCancelResult, TwapPlacedResult};
-use velo_engine_core::risk_gate::{OpeningPriceCheck, extract_opening_price_checks};
+use velo_command::protocol::{
+    CommandError, NATIVE_TWAP_PRICE_NOTICE, RecoveryStatus, TwapCancelResult, TwapPlacedResult,
+};
+use velo_engine_core::risk_gate::{
+    NativeTwap, OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks,
+};
 use velo_storage::{deterministic_cloid_hex, persisted_to_parent};
-use velo_venues::VenueTwapParams;
+use velo_venues::{OrderDenial, OrderGate, OrderGuard, VenueTwapParams};
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, venue_err_to_cmd};
 
@@ -82,6 +90,48 @@ pub(crate) fn position_snapshot_timeout_for_dexes(dex_count: usize) -> Duration 
 
 pub(crate) fn position_snapshot_timeout_for_instruments(instruments: &[InstrumentAny]) -> Duration {
     super::position_snapshot_timeout_for_dexes(super::count_clearinghouse_dexes(instruments))
+}
+
+/// Invalidate the queued request on a bad quote, even if a tight quote follows it.
+/// The local message bus owns the callback and only the thread-safe gate crosses to the writer.
+struct NativeTwapBookWatch {
+    topic: String,
+    handler: TypedHandler<QuoteTick>,
+    gate: OrderGate,
+}
+
+impl NativeTwapBookWatch {
+    fn subscribe(instrument_id: InstrumentId, risk: RiskAdmissionGate) -> Self {
+        let gate = OrderGate::new(OrderDenial::BookInvalidated);
+        gate.open(gate.state().generation);
+        let update_gate = gate.clone();
+        let handler = TypedHandler::from(move |quote: &QuoteTick| {
+            let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+            let book = OrderBookFreshness::healthy(Some(*quote), now);
+            if risk.check_native_twap_book(instrument_id, &book).is_err() {
+                update_gate.close();
+            }
+        });
+        let topic = switchboard::get_quotes_topic(instrument_id).to_string();
+        msgbus::subscribe_quotes(topic.as_str().into(), handler.clone(), None);
+        Self {
+            topic,
+            handler,
+            gate,
+        }
+    }
+}
+
+impl Drop for NativeTwapBookWatch {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_quotes(self.topic.as_str().into(), &self.handler);
+    }
+}
+
+pub(super) fn native_twap_diagnostic(mut err: CommandError) -> CommandError {
+    err.message.push(' ');
+    err.message.push_str(NATIVE_TWAP_PRICE_NOTICE);
+    err
 }
 
 impl LiveNodeContext {
@@ -230,7 +280,7 @@ impl LiveNodeContext {
         twap_cid: ClientOrderId,
         attempt_seq: Option<i64>,
         qty: Quantity,
-        ref_px: nautilus_model::types::Price,
+        exposure_price: Option<Decimal>,
         reduce_only: bool,
         reason: &str,
     ) -> Result<(), String> {
@@ -268,16 +318,14 @@ impl LiveNodeContext {
                 // `OutcomeUnknown` pending reconciliation and keep exposure reserved.
                 if !reduce_only {
                     let unknown_cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str());
-                    if unknown_cid != twap_cid {
-                        self.risk_gate.release(&twap_cid);
-                    }
-                    self.risk_gate.mark_native_twap_unknown(
+                    self.risk_gate.mark_reserved_native_twap_unknown(
+                        twap_cid,
                         crate::risk_gate::UnknownNativeTwapInput {
                             cid: unknown_cid,
                             attempt_seq: Some(seq),
                             instrument_id: inst.id(),
                             qty: Some(qty.as_decimal()),
-                            fallback_ref_px: ref_px.as_decimal(),
+                            fallback_ref_px: exposure_price.expect("opening TWAP has a valuation"),
                         },
                     );
                 }
@@ -302,42 +350,23 @@ impl LiveNodeContext {
     ) -> Result<TwapPlacedResult, CommandError> {
         let ext = self.require_extension(inst.id().venue)?;
         let quote = self.query_quote(inst).await.ok();
-        let ref_px_opt = quote.map(|q| match side {
-            OrderSide::Buy => q.ask_price,
-            _ => q.bid_price,
-        });
-        let mut ref_px = ref_px_opt.unwrap_or_else(|| inst.price_increment());
-
-        // Check risk, fresh two-sided orderbook / wide-spread price protection, and per-leg
-        // submit rate limit BEFORE recording a native recovery attempt so denied TWAPs never
-        // leave stale unconfirmed rows in `query recovery`. Opening native TWAPs MUST NOT bypass
-        // quote freshness or wide-spread checks via a fallback price (confirmed non-reversing
-        // `reduce_only` TWAPs remain exempt inside `check_opening_price_protection`).
-        // Note: current Velo native `twapOrder` requests do not carry a limit price field and
-        // cannot prove enforcement of the user-configured adverse deviation cap.
         let twap_cid =
             ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
-        let proposed = crate::risk_gate::ProposedRiskOrder {
+        let twap = NativeTwap {
             client_order_id: twap_cid,
-            instrument_id: inst.id(),
-            reduce_only,
-            notional: ref_px_opt.map(|px| (qty.as_decimal() * px.as_decimal()).normalize()),
-        };
-        let price_check = OpeningPriceCheck {
             instrument_id: inst.id(),
             side,
             quantity: qty.as_decimal(),
-            worst_exec_price: ref_px_opt.map_or(Decimal::ZERO, |px| px.as_decimal()),
             reduce_only,
         };
-        self.admit_core_with_reconcile(
-            inst,
-            &[proposed],
-            Some(std::slice::from_ref(&price_check)),
-            quote,
-            1,
-        )
-        .await?;
+        // Only native twapOrder lacks a limit-price field. Quote prices value exposure only.
+        let admitted = self
+            .admit_core_with_reconcile(inst, !reduce_only, |cache| {
+                let book = self.order_book_freshness(inst.id(), quote);
+                self.risk_gate.admit_native_twap(cache, &twap, &book)
+            })
+            .await?;
+        let mut exposure_price = admitted.map(|v| v.exposure_price);
 
         // Persist native attempt before dispatch for crash recovery, offloaded onto
         // `spawn_blocking` so the single-threaded `LocalSet` stays responsive while strictly
@@ -383,39 +412,30 @@ impl LiveNodeContext {
         // the quote freshness budget or while spread/connection/exposure changes. Re-validate
         // strictly BEFORE calling the venue so stale/wide/disconnected/over-limit opening TWAPs
         // perform ZERO venue sends and cleanly resolve their persisted native attempt row.
-        let pre_send_freshness = if self
-            .connection_gate
-            .as_ref()
-            .is_some_and(|g| !g.state().ready)
-        {
-            Err(CommandError::new(
-                "execution_disconnected",
-                "Execution client is disconnected; refusing order submission.",
-            ))
-        } else {
-            let post_quote = self.cache.borrow().quote(&inst.id()).copied().or(quote);
-            let post_ref_px_opt = post_quote.map(|q| match side {
-                OrderSide::Buy => q.ask_price,
-                _ => q.bid_price,
-            });
-            if let Some(px) = post_ref_px_opt {
-                ref_px = px;
-            }
-            let post_book = self.order_book_freshness(inst.id(), post_quote);
+        let checked_at = Instant::now();
+        let pre_send = self.check_execution_connection().and_then(|()| {
             let cache = self.cache.borrow();
-            self.risk_gate.recheck_native_twap_pre_send(
-                &cache,
-                twap_cid,
-                inst.id(),
-                side,
-                qty.as_decimal(),
-                post_ref_px_opt.map(|px| px.as_decimal()),
-                reduce_only,
-                &post_book,
-            )
-        };
-        let remaining_freshness = match pre_send_freshness {
-            Ok(remaining) => remaining,
+            let book = self.order_book_freshness(inst.id(), cache.quote(&inst.id()).copied());
+            let Some(valuation) = self
+                .risk_gate
+                .recheck_native_twap_pre_send(&cache, &twap, &book)?
+            else {
+                return Ok(None);
+            };
+            exposure_price = Some(valuation.exposure_price);
+            let watch = NativeTwapBookWatch::subscribe(inst.id(), self.risk_gate.clone());
+            let deadline = checked_at
+                .checked_add(valuation.remaining_freshness)
+                .unwrap_or(checked_at);
+            let gates = std::iter::once(watch.gate.clone()).chain(self.market_gate.clone());
+            let guard = OrderGuard::acquire(gates)
+                .and_then(|g| g.with_pre_send_deadline(deadline, OrderDenial::QuoteStale))
+                .map_err(|err| venue_err_to_cmd(err.into()))?;
+            Ok(Some((watch, guard)))
+        });
+        let (_book_watch, pre_send_guard) = match pre_send {
+            Ok(Some((watch, guard))) => (Some(watch), Some(guard)),
+            Ok(None) => (None, None),
             Err(err) => {
                 let reason = format!("pre_send_rejected:{}:{}", err.code, err.message);
                 if let Err(journal_err) = self
@@ -424,7 +444,7 @@ impl LiveNodeContext {
                         twap_cid,
                         attempt_seq,
                         qty,
-                        ref_px,
+                        exposure_price,
                         reduce_only,
                         &reason,
                     )
@@ -443,7 +463,7 @@ impl LiveNodeContext {
         };
 
         match ext
-            .submit_native_twap_with_pre_send_deadline(
+            .submit_native_twap_with_pre_send_guard(
                 inst,
                 VenueTwapParams {
                     side,
@@ -452,7 +472,7 @@ impl LiveNodeContext {
                     reduce_only,
                     randomize,
                 },
-                remaining_freshness,
+                pre_send_guard,
             )
             .await
         {
@@ -474,7 +494,7 @@ impl LiveNodeContext {
                         twap_id,
                         inst.id(),
                         qty.as_decimal(),
-                        ref_px.as_decimal(),
+                        exposure_price.expect("opening TWAP has a valuation"),
                     );
                 }
                 if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
@@ -486,6 +506,7 @@ impl LiveNodeContext {
                     .await;
                 }
                 Ok(TwapPlacedResult {
+                    price_protection: NATIVE_TWAP_PRICE_NOTICE.into(),
                     twap_id,
                     instrument: inst.id(),
                     side,
@@ -504,16 +525,15 @@ impl LiveNodeContext {
                         let unknown_cid = attempt_seq
                             .map(|seq| ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str()))
                             .unwrap_or(twap_cid);
-                        if unknown_cid != twap_cid {
-                            self.risk_gate.release(&twap_cid);
-                        }
-                        self.risk_gate.mark_native_twap_unknown(
+                        self.risk_gate.mark_reserved_native_twap_unknown(
+                            twap_cid,
                             crate::risk_gate::UnknownNativeTwapInput {
                                 cid: unknown_cid,
                                 attempt_seq,
                                 instrument_id: inst.id(),
                                 qty: Some(qty.as_decimal()),
-                                fallback_ref_px: ref_px.as_decimal(),
+                                fallback_ref_px: exposure_price
+                                    .expect("opening TWAP has a valuation"),
                             },
                         );
                     }
@@ -526,7 +546,7 @@ impl LiveNodeContext {
                             twap_cid,
                             attempt_seq,
                             qty,
-                            ref_px,
+                            exposure_price,
                             reduce_only,
                             &reason,
                         )
@@ -584,8 +604,7 @@ impl LiveNodeContext {
         }
     }
 
-    /// Shared optimistic admission across manual, native TWAP, and TS strategy single/batch paths
-    /// with uniform opening adverse-direction price protection & wide-spread guard.
+    /// Manual and strategy orders with execution prices must pass both price and spread checks.
     pub(super) async fn admit_with_price_guard_and_reconcile(
         &self,
         inst: &InstrumentAny,
@@ -596,18 +615,15 @@ impl LiveNodeContext {
         leg_count: usize,
     ) -> Result<(), CommandError> {
         let price_checks = extract_opening_price_checks(orders, params, inst, quote);
-        self.admit_core_with_reconcile(inst, risk, Some(&price_checks), quote, leg_count)
-            .await
+        self.admit_core_with_reconcile(inst, risk.iter().any(|r| !r.reduce_only), |cache| {
+            let book = self.order_book_freshness(inst.id(), quote);
+            self.risk_gate
+                .admit_with_price_guard(cache, risk, &price_checks, &book, leg_count)
+        })
+        .await
     }
 
-    async fn admit_core_with_reconcile(
-        &self,
-        inst: &InstrumentAny,
-        risk: &[crate::risk_gate::ProposedRiskOrder],
-        price_checks: Option<&[OpeningPriceCheck]>,
-        quote: Option<QuoteTick>,
-        leg_count: usize,
-    ) -> Result<(), CommandError> {
+    fn check_execution_connection(&self) -> Result<(), CommandError> {
         if self
             .connection_gate
             .as_ref()
@@ -618,23 +634,25 @@ impl LiveNodeContext {
                 "Execution client is disconnected; refusing order submission.",
             ));
         }
+        Ok(())
+    }
+
+    async fn admit_core_with_reconcile<T>(
+        &self,
+        inst: &InstrumentAny,
+        opening: bool,
+        admit: impl Fn(&Cache) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
         let try_admit = || {
-            let cache = self.cache.borrow();
-            match price_checks {
-                Some(checks) => {
-                    let book = self.order_book_freshness(inst.id(), quote);
-                    self.risk_gate
-                        .admit_with_price_guard(&cache, risk, checks, &book, leg_count)
-                }
-                None => self.risk_gate.admit_with_leg_count(&cache, risk, leg_count),
-            }
+            self.check_execution_connection()?;
+            admit(&self.cache.borrow())
         };
         let first_attempt = try_admit();
         match first_attempt {
-            Ok(()) => Ok(()),
+            Ok(result) => Ok(result),
             Err(err)
                 if err.code == "reconciliation_required"
-                    && risk.iter().any(|r| !r.reduce_only)
+                    && opening
                     && self.live_execution_enabled =>
             {
                 // Reachable on-demand account-wide recovery retry when no reconciliation sweep is
@@ -645,7 +663,7 @@ impl LiveNodeContext {
             }
             Err(err)
                 if (err.code == "risk_market_limit" || err.code == "risk_account_limit")
-                    && risk.iter().any(|r| !r.reduce_only)
+                    && opening
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
             {
                 if self.risk_gate.needs_account_twap_reconcile() {

@@ -40,7 +40,7 @@ use nautilus_hyperliquid::{
         parse_frontend_position_tpsl_orders,
     },
     websocket::{
-        OrderDenial, OrderGate, messages::WsTwapHistoryData, parse::parse_ws_twap_history_row,
+        OrderGate, OrderGuard, messages::WsTwapHistoryData, parse::parse_ws_twap_history_row,
     },
 };
 use nautilus_live::node::{LiveNodeBuilder, config::RoutingConfig};
@@ -473,15 +473,15 @@ impl VenueExtension for HyperliquidExtension {
         instrument: &InstrumentAny,
         params: VenueTwapParams,
     ) -> VenueResult<u64> {
-        self.submit_native_twap_with_pre_send_deadline(instrument, params, None)
+        self.submit_native_twap_with_pre_send_guard(instrument, params, None)
             .await
     }
 
-    async fn submit_native_twap_with_pre_send_deadline(
+    async fn submit_native_twap_with_pre_send_guard(
         &self,
         instrument: &InstrumentAny,
         params: VenueTwapParams,
-        pre_send_deadline: Option<Duration>,
+        pre_send_guard: Option<OrderGuard>,
     ) -> VenueResult<u64> {
         if !matches!(
             instrument,
@@ -509,6 +509,7 @@ impl VenueExtension for HyperliquidExtension {
         let (is_buy, size) = native_order_size(instrument, params.side, params.quantity)?;
         let handle = self.require_exec_handle()?;
         let asset = Self::asset_index(&handle, instrument)?;
+        // a/b/s/r/m/t only. Hyperliquid twapOrder has no limit-price field.
         let action = HyperliquidExchangeAction::TwapPlace {
             twap: HyperliquidExchangeTwapRequest {
                 asset,
@@ -519,15 +520,9 @@ impl VenueExtension for HyperliquidExtension {
                 randomize: params.randomize,
             },
         };
-        let ws_deadline = pre_send_deadline.map(|remaining| {
-            let instant = tokio::time::Instant::now()
-                .checked_add(remaining)
-                .unwrap_or_else(tokio::time::Instant::now);
-            (instant, OrderDenial::QuoteStale)
-        });
         let response = post_native_action_response(
             handle
-                .post_extension_action_with_pre_send_deadline(&action, ws_deadline)
+                .post_extension_action_with_pre_send_guard(&action, pre_send_guard)
                 .await,
             "twapOrder",
             "twap_order_rejected",

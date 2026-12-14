@@ -506,7 +506,8 @@ impl LiveNodeContext {
                         command.reduce_only,
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(super::reconciliation::native_twap_diagnostic)?;
                 result.exchange = Some(ExchangeResult::TwapPlaced(placed));
                 return Ok(result);
             }

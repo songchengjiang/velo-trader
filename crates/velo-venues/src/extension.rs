@@ -3,7 +3,7 @@
 use std::{collections::HashSet, fmt::Debug, num::NonZeroU32};
 
 use async_trait::async_trait;
-use nautilus_hyperliquid::websocket::OrderGate;
+use nautilus_hyperliquid::websocket::{OrderGate, OrderGuard};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -93,15 +93,18 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
-    /// Places a venue-native TWAP order with an optional pre-send freshness deadline enforced up to
+    /// Places a venue-native TWAP order with an book guard and absolute freshness deadline enforced up to
     /// the last rejectable point before transmitting on the wire (without shortening the
     /// post-dispatch venue receipt timeout).
-    async fn submit_native_twap_with_pre_send_deadline(
+    async fn submit_native_twap_with_pre_send_guard(
         &self,
         instrument: &InstrumentAny,
         params: VenueTwapParams,
-        _pre_send_deadline: Option<std::time::Duration>,
+        pre_send_guard: Option<OrderGuard>,
     ) -> VenueResult<u64> {
+        if let Some(guard) = pre_send_guard {
+            guard.check()?;
+        }
         self.submit_native_twap(instrument, params).await
     }
 

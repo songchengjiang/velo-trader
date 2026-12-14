@@ -127,7 +127,9 @@ pub struct StartArgs {
     #[arg(long, conflicts_with = "offline")]
     pub max_account_exposure: Option<String>,
 
-    /// Override opening adverse-direction price protection in basis points (default 500, range 1..=9999).
+    /// Cap adverse opening prices in basis points (default 500, range 1..=9999).
+    /// Hyperliquid native twapOrder has no limit-price field, so max_adverse_price_bps
+    /// does not apply. Use LocalTwap (twap ... into <slices>) for per-slice protection.
     #[arg(long, conflicts_with = "offline")]
     pub max_adverse_price_bps: Option<String>,
 

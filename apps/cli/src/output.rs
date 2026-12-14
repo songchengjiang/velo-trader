@@ -358,7 +358,15 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             if let Some(bps) = status.max_spread_bps {
                 rows.push(field("Max Spread (bps)", bps));
             }
-            table(output, "Trading Risk", ["Field", "Value"], rows, "")
+            table(output, "Trading Risk", ["Field", "Value"], rows, "")?;
+            if status.max_adverse_price_bps.is_some() {
+                writeln!(
+                    output,
+                    "  {}",
+                    velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE
+                )?;
+            }
+            Ok(())
         }
         ExchangeResult::PendingOrders(pending) => {
             let title = format!(
@@ -517,22 +525,25 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::CancelBatch(batch) => write_cancel_batch(output, batch),
         ExchangeResult::CloseBatch(batch) => write_close_batch(output, batch),
         ExchangeResult::Nuke(report) => write_nuke_report(output, report),
-        ExchangeResult::TwapPlaced(receipt) => table(
-            output,
-            "TWAP Order Receipt",
-            ["Field", "Value"],
-            [
-                field("TWAP ID", receipt.twap_id),
-                field("Instrument", receipt.instrument),
-                field("Side", receipt.side),
-                field("Quantity", receipt.quantity),
-                field("Minutes", receipt.minutes),
-                field("Randomize", receipt.randomize),
-                field("Reduce Only", receipt.reduce_only),
-                field("Status", "RUNNING"),
-            ],
-            "",
-        ),
+        ExchangeResult::TwapPlaced(receipt) => {
+            table(
+                output,
+                "TWAP Order Receipt",
+                ["Field", "Value"],
+                [
+                    field("TWAP ID", receipt.twap_id),
+                    field("Instrument", receipt.instrument),
+                    field("Side", receipt.side),
+                    field("Quantity", receipt.quantity),
+                    field("Minutes", receipt.minutes),
+                    field("Randomize", receipt.randomize),
+                    field("Reduce Only", receipt.reduce_only),
+                    field("Status", "RUNNING"),
+                ],
+                "",
+            )?;
+            writeln!(output, "  {}", receipt.price_protection)
+        }
         ExchangeResult::TwapHistory(history) => write_twap_history(output, history),
         ExchangeResult::TwapCancel(receipt) => table(
             output,
@@ -2254,6 +2265,7 @@ mod tests {
         let quantity = Quantity::from("0.010");
         let mut output = Vec::new();
         let twap = ExchangeResult::TwapPlaced(TwapPlacedResult {
+            price_protection: velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE.into(),
             instrument,
             side: OrderSide::Buy,
             quantity,
@@ -2268,6 +2280,7 @@ mod tests {
         assert!(has_row(&rendered, &["Minutes", "15"]));
         assert!(has_row(&rendered, &["Randomize", "true"]));
         assert!(has_row(&rendered, &["Status", "RUNNING"]));
+        assert!(rendered.contains(velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE));
 
         for (percent, distance, activation_price, expected_retracement, expected_activation) in [
             (Some("1.25".parse().unwrap()), None, None, "1.25%", "-"),

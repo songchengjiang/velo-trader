@@ -180,7 +180,8 @@ pub fn lossy_log_path(path: &OsStr) -> Option<String> {
 /// Default Nautilus-format order submission/modification rate limit (`<limit>/<HH:MM:SS>`).
 pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
 
-/// Default opening adverse-direction price deviation limit in basis points (500 bps = 5%).
+/// Default adverse price cap for priced opening orders and local slices (500 bps = 5%).
+/// Hyperliquid native TWAP has no execution-price field and is exempt.
 pub const DEFAULT_MAX_ADVERSE_PRICE_BPS: u32 = 500;
 
 /// Default abnormal wide-spread rejection threshold in basis points (200 bps = 2%).
@@ -980,8 +981,17 @@ pub struct TwapCancelResult {
     pub twap_id: u64,
 }
 
+/// Shared by native receipts and submission diagnostics for manual and strategy clients.
+pub const NATIVE_TWAP_PRICE_NOTICE: &str = "Hyperliquid native twapOrder has no limit-price field. max_adverse_price_bps does not apply. Use LocalTwap for per-slice adverse-price protection.";
+
+fn native_twap_price_notice() -> String {
+    NATIVE_TWAP_PRICE_NOTICE.to_owned()
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct TwapPlacedResult {
+    #[serde(default = "native_twap_price_notice")]
+    pub price_protection: String,
     pub instrument: InstrumentId,
     pub side: OrderSide,
     pub quantity: Quantity,

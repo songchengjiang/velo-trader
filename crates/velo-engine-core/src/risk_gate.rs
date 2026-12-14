@@ -91,6 +91,30 @@ pub struct OpeningPriceCheck {
     pub reduce_only: bool,
 }
 
+/// Hyperliquid native `twapOrder` has no execution price. Only this request type
+/// uses book and spread protection without a `max_adverse_price_bps` comparison.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTwap {
+    pub client_order_id: ClientOrderId,
+    pub instrument_id: InstrumentId,
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub reduce_only: bool,
+}
+
+/// The side of the book used to value exposure is not an execution bound.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTwapValuation {
+    pub exposure_price: Decimal,
+    pub remaining_freshness: Duration,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeTwapPhase {
+    Admission,
+    PreSend,
+}
+
 /// Fresh two-sided orderbook and feed health snapshot required for opening price protection.
 ///
 /// Missing quotes, single-sided quotes, crossed/inverted books, stale quotes, disconnected feeds,
@@ -1980,83 +2004,132 @@ impl RiskAdmissionGate {
         )
     }
 
-    /// Re-validates an already-admitted native TWAP reservation (`client_order_id`) after SQLite
-    /// persistence commits and strictly before venue dispatch:
-    /// - Re-validates fresh two-sided orderbook quote (`ts_event` age, feed connected, sequence
-    ///   recovered, `max_spread_bps`, zero `mark_price` fallback), keeping confirmed non-reversing
-    ///   `reduce_only` TWAPs exempt against the latest `Cache`.
-    /// - Re-checks opening latches and per-order / market / account exposure for THAT same
-    ///   reservation without double-counting `client_order_id` or double-deducting the submit
-    ///   rate limiter, refreshing `reservations[client_order_id]` with the latest quote notional.
-    /// - Returns the remaining quote freshness lifetime (`Some(Duration)`) so the WebSocket
-    ///   dispatch layer enforces it up to the final pre-socket check.
-    ///
-    /// Note: current Velo native `twapOrder` requests do not carry a limit price field and cannot
-    /// prove enforcement of the user-configured adverse deviation cap.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CommandError`] if the orderbook became stale/wide/missing/crossed/disconnected,
-    /// an opening latch engaged while blocked on SQLite, or market/account exposure would exceed
-    /// configured limits.
-    #[allow(clippy::too_many_arguments)]
+    /// Reserves an opening native TWAP and charges exactly one submit token.
+    /// A verified pure reduction requires no book valuation.
+    pub fn admit_native_twap(
+        &self,
+        cache: &Cache,
+        twap: &NativeTwap,
+        book: &OrderBookFreshness,
+    ) -> Result<Option<NativeTwapValuation>, CommandError> {
+        self.check_native_twap(cache, twap, book, NativeTwapPhase::Admission)
+    }
+
+    /// After journaling, revalue the same reservation against the latest book, latches
+    /// and limits. Never charge another submit token or count this reservation twice.
     pub fn recheck_native_twap_pre_send(
         &self,
         cache: &Cache,
-        client_order_id: ClientOrderId,
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        quantity: Decimal,
-        ref_price: Option<Decimal>,
-        reduce_only: bool,
+        twap: &NativeTwap,
         book: &OrderBookFreshness,
-    ) -> Result<Option<Duration>, CommandError> {
+    ) -> Result<Option<NativeTwapValuation>, CommandError> {
+        self.check_native_twap(cache, twap, book, NativeTwapPhase::PreSend)
+    }
+
+    /// Revalidate incoming book updates while an opening native TWAP is queued.
+    pub fn check_native_twap_book(
+        &self,
+        instrument_id: InstrumentId,
+        book: &OrderBookFreshness,
+    ) -> Result<(), CommandError> {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        validate_opening_book_locked(&guard, instrument_id, book).map(|_| ())
+    }
+
+    fn check_native_twap(
+        &self,
+        cache: &Cache,
+        twap: &NativeTwap,
+        book: &OrderBookFreshness,
+        phase: NativeTwapPhase,
+    ) -> Result<Option<NativeTwapValuation>, CommandError> {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        let settings = guard.config.settings.clone();
-        let confirmed_reduce = reduce_only
-            && is_confirmed_non_reversing_reduce_only(cache, instrument_id, side, quantity, None);
-        let price_check = OpeningPriceCheck {
+        let NativeTwap {
+            client_order_id,
             instrument_id,
             side,
             quantity,
-            worst_exec_price: ref_price.unwrap_or(Decimal::ZERO),
             reduce_only,
+        } = *twap;
+        if !reduce_only {
+            Self::check_opening_latches_locked(&guard)?;
+            let reservation = guard.reservations.get(&client_order_id);
+            let valid = match phase {
+                NativeTwapPhase::Admission => reservation.is_none(),
+                NativeTwapPhase::PreSend => reservation.is_some_and(|(id, _)| *id == instrument_id),
+            };
+            if !valid {
+                return Err(CommandError::new(
+                    "risk_unavailable",
+                    "Unexpected native TWAP reservation state",
+                ));
+            }
+        }
+
+        let valuation = if reduce_only
+            && is_confirmed_non_reversing_reduce_only(cache, instrument_id, side, quantity, None)
+        {
+            None
+        } else {
+            let (quote, remaining_freshness) =
+                validate_opening_book_locked(&guard, instrument_id, book)?;
+            let exposure_price = match side {
+                OrderSide::Buy => quote.ask_price,
+                OrderSide::Sell => quote.bid_price,
+            }
+            .as_decimal();
+            Some(NativeTwapValuation {
+                exposure_price,
+                remaining_freshness,
+            })
         };
-        validate_opening_price_protection_locked(
-            &guard,
-            &settings,
-            cache,
-            &price_check,
-            book,
-            None,
-        )?;
-        if confirmed_reduce {
-            return Ok(None);
+
+        let notional = if reduce_only {
+            None
+        } else {
+            let price = valuation
+                .expect("opening TWAP requires a validated book")
+                .exposure_price;
+            let notional = quantity
+                .checked_mul(price)
+                .filter(|n| *n > Decimal::ZERO)
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "risk_price_unbounded",
+                        "Invalid native TWAP exposure valuation",
+                    )
+                })?
+                .normalize();
+            Self::check_native_twap_exposure(
+                &guard,
+                cache,
+                instrument_id,
+                client_order_id,
+                notional,
+            )?;
+            Some(notional)
+        };
+        if phase == NativeTwapPhase::Admission
+            && let Some(limiter) = guard.submit_rate_limiter.as_mut()
+        {
+            limiter.try_acquire(1, Instant::now())?;
         }
-
-        let remaining_freshness = guard.price_freshness_budget.and_then(|budget| {
-            let quote = book.quote?;
-            let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
-            let age_ns = book.now_ns.saturating_sub(quote.ts_event.as_u64());
-            Some(Duration::from_nanos(budget_ns.saturating_sub(age_ns)))
-        });
-
-        if reduce_only {
-            return Ok(remaining_freshness);
+        if let Some(notional) = notional {
+            guard
+                .reservations
+                .insert(client_order_id, (instrument_id, notional));
         }
+        Ok(valuation)
+    }
 
-        Self::check_opening_latches_locked(&guard)?;
-
-        let new_notional = ref_price
-            .map(|px| (quantity * px).normalize())
-            .filter(|n| *n > Decimal::ZERO)
-            .ok_or_else(|| {
-                CommandError::new(
-                    "risk_price_unbounded",
-                    "Opening native TWAP notional must be positive",
-                )
-            })?;
-
+    fn check_native_twap_exposure(
+        guard: &RiskGateState,
+        cache: &Cache,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        new_notional: Decimal,
+    ) -> Result<(), CommandError> {
+        let settings = &guard.config.settings;
         if let Some(limit) = settings.max_order_notional
             && new_notional > limit
         {
@@ -2066,7 +2139,7 @@ impl RiskAdmissionGate {
             ));
         }
 
-        if Self::has_any_exposure_limit(&settings) && guard.twap_reconcile_required {
+        if Self::has_any_exposure_limit(settings) && guard.twap_reconcile_required {
             return Err(CommandError::new(
                 "risk_market_limit",
                 "Unable to verify active native TWAP exposure from venue; refusing opening native TWAP until TWAP history reconciles",
@@ -2077,7 +2150,7 @@ impl RiskAdmissionGate {
             let (observed, mut active_cids) = observed_market_exposure(cache, instrument_id);
             active_cids.insert(client_order_id);
             let reserved =
-                compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id, None)?;
+                compute_total_reserved_exposure(guard, cache, &active_cids, instrument_id, None)?;
             let total = observed
                 .checked_add(reserved)
                 .and_then(|v| v.checked_add(new_notional))
@@ -2096,7 +2169,7 @@ impl RiskAdmissionGate {
             let (observed, mut active_cids) = observed_account_exposure(cache)?;
             active_cids.insert(client_order_id);
             let reserved =
-                compute_total_account_reserved_exposure(&guard, cache, &active_cids, None)?;
+                compute_total_account_reserved_exposure(guard, cache, &active_cids, None)?;
             let total = observed
                 .checked_add(reserved)
                 .and_then(|v| v.checked_add(new_notional))
@@ -2113,10 +2186,7 @@ impl RiskAdmissionGate {
             }
         }
 
-        guard
-            .reservations
-            .insert(client_order_id, (instrument_id, new_notional));
-        Ok(remaining_freshness)
+        Ok(())
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.
@@ -2887,8 +2957,17 @@ impl RiskAdmissionGate {
     /// [`Self::bind_unknown_native_twap`] or confirms non-acceptance via
     /// [`Self::dismiss_unknown_native_twap`].
     pub fn mark_native_twap_unknown(&self, input: UnknownNativeTwapInput) {
+        self.mark_reserved_native_twap_unknown(input.cid, input);
+    }
+
+    /// Atomically transfer a temporary reservation to its durable unknown-attempt key.
+    pub fn mark_reserved_native_twap_unknown(
+        &self,
+        reserved_cid: ClientOrderId,
+        input: UnknownNativeTwapInput,
+    ) {
         let mut guard = self.state.lock().expect("risk gate state poisoned");
-        guard.reservations.remove(&input.cid);
+        guard.reservations.remove(&reserved_cid);
         let _ = input.attempt_seq;
         guard.unknown_twaps.insert(
             input.cid,
@@ -3370,92 +3449,9 @@ fn validate_opening_price_protection_locked(
         return Ok(());
     }
 
-    let Some(budget) = guard.price_freshness_budget.filter(|d| !d.is_zero()) else {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            "Opening price protection requires a configured quote freshness budget (reason=freshness_budget_unconfigured)",
-        ));
-    };
-
-    if !book.feed_connected {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            "Orderbook feed is disconnected; refusing opening order fail-closed (reason=feed_disconnected)",
-        ));
-    }
-    if !book.sequence_recovered {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            "Orderbook sequence is not recovered; refusing opening order fail-closed (reason=sequence_unrecovered)",
-        ));
-    }
-
-    let Some(quote) = book.quote else {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            "Missing fresh two-sided orderbook quote; refusing mark_price fallback (reason=missing_quote)",
-        ));
-    };
-
+    let (quote, _) = validate_opening_book_locked(guard, order.instrument_id, book)?;
     let best_bid = quote.bid_price.as_decimal();
     let best_ask = quote.ask_price.as_decimal();
-    let bid_size = quote.bid_size.as_decimal();
-    let ask_size = quote.ask_size.as_decimal();
-    if best_bid <= Decimal::ZERO
-        || best_ask <= Decimal::ZERO
-        || bid_size <= Decimal::ZERO
-        || ask_size <= Decimal::ZERO
-    {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            format!(
-                "Incomplete two-sided orderbook quote bid={best_bid} ask={best_ask} (reason=missing_book_side)"
-            ),
-        ));
-    }
-    if best_bid >= best_ask {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            format!(
-                "Crossed or inverted orderbook quote bid={best_bid} ask={best_ask} (reason=crossed_book)"
-            ),
-        ));
-    }
-
-    let quote_ts_ns = quote.ts_event.as_u64();
-    let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
-    let age_ns = book.now_ns.saturating_sub(quote_ts_ns);
-    if quote_ts_ns == 0 || age_ns > budget_ns {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            format!(
-                "Orderbook quote is stale (age_ms={} budget_ms={} reason=stale_quote)",
-                age_ns / 1_000_000,
-                budget.as_millis()
-            ),
-        ));
-    }
-
-    // Exact division-free Decimal arithmetic (zero floating-point drift):
-    // spread / mid > max_spread_bps / 10_000  <=>  (ask - bid) * 20_000 > max_spread_bps * (bid + ask)
-    let max_spread_bps = settings.effective_max_spread_bps();
-    let spread = best_ask - best_bid;
-    let two_mid = best_bid + best_ask;
-    let spread_lhs = spread
-        .checked_mul(Decimal::from(20_000u32))
-        .ok_or_else(|| CommandError::new("risk_price_guard", "Spread arithmetic overflow"))?;
-    let spread_rhs = Decimal::from(max_spread_bps)
-        .checked_mul(two_mid)
-        .ok_or_else(|| CommandError::new("risk_price_guard", "Spread arithmetic overflow"))?;
-    if spread_lhs > spread_rhs {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            format!(
-                "Orderbook spread exceeds {max_spread_bps} bps (bid={best_bid} ask={best_ask} default={DEFAULT_MAX_SPREAD_BPS} reason=wide_spread)"
-            ),
-        ));
-    }
-
     if order.worst_exec_price <= Decimal::ZERO {
         return Err(CommandError::new(
             "risk_price_guard",
@@ -3509,6 +3505,101 @@ fn validate_opening_price_protection_locked(
     }
 
     Ok(())
+}
+
+/// Common to all opening orders, including venue-native TWAPs. No mark-price fallback.
+fn validate_opening_book_locked(
+    guard: &RiskGateState,
+    instrument_id: InstrumentId,
+    book: &OrderBookFreshness,
+) -> Result<(QuoteTick, Duration), CommandError> {
+    let Some(budget) = guard.price_freshness_budget.filter(|d| !d.is_zero()) else {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            "Opening price protection requires a configured quote freshness budget (reason=freshness_budget_unconfigured)",
+        ));
+    };
+
+    if !book.feed_connected {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            "Orderbook feed is disconnected; refusing opening order fail-closed (reason=feed_disconnected)",
+        ));
+    }
+    if !book.sequence_recovered {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            "Orderbook sequence is not recovered; refusing opening order fail-closed (reason=sequence_unrecovered)",
+        ));
+    }
+
+    let Some(quote) = book.quote.filter(|q| q.instrument_id == instrument_id) else {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            "Missing fresh two-sided orderbook quote; refusing mark_price fallback (reason=missing_quote)",
+        ));
+    };
+
+    let best_bid = quote.bid_price.as_decimal();
+    let best_ask = quote.ask_price.as_decimal();
+    let bid_size = quote.bid_size.as_decimal();
+    let ask_size = quote.ask_size.as_decimal();
+    if best_bid <= Decimal::ZERO
+        || best_ask <= Decimal::ZERO
+        || bid_size <= Decimal::ZERO
+        || ask_size <= Decimal::ZERO
+    {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            format!(
+                "Incomplete two-sided orderbook quote bid={best_bid} ask={best_ask} (reason=missing_book_side)"
+            ),
+        ));
+    }
+    if best_bid >= best_ask {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            format!(
+                "Crossed or inverted orderbook quote bid={best_bid} ask={best_ask} (reason=crossed_book)"
+            ),
+        ));
+    }
+
+    let quote_ts_ns = quote.ts_event.as_u64();
+    let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+    let age_ns = book.now_ns.saturating_sub(quote_ts_ns);
+    if quote_ts_ns == 0 || age_ns > budget_ns {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            format!(
+                "Orderbook quote is stale (age_ms={} budget_ms={} reason=stale_quote)",
+                age_ns / 1_000_000,
+                budget.as_millis()
+            ),
+        ));
+    }
+
+    // Exact division-free Decimal arithmetic (zero floating-point drift):
+    // spread / mid > max_spread_bps / 10_000  <=>  (ask - bid) * 20_000 > max_spread_bps * (bid + ask)
+    let max_spread_bps = guard.config.settings.effective_max_spread_bps();
+    let spread = best_ask - best_bid;
+    let two_mid = best_bid + best_ask;
+    let spread_lhs = spread
+        .checked_mul(Decimal::from(20_000u32))
+        .ok_or_else(|| CommandError::new("risk_price_guard", "Spread arithmetic overflow"))?;
+    let spread_rhs = Decimal::from(max_spread_bps)
+        .checked_mul(two_mid)
+        .ok_or_else(|| CommandError::new("risk_price_guard", "Spread arithmetic overflow"))?;
+    if spread_lhs > spread_rhs {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            format!(
+                "Orderbook spread exceeds {max_spread_bps} bps (bid={best_bid} ask={best_ask} default={DEFAULT_MAX_SPREAD_BPS} reason=wide_spread)"
+            ),
+        ));
+    }
+
+    Ok((quote, Duration::from_nanos(budget_ns - age_ns)))
 }
 
 fn observed_signed_position_qty(cache: &Cache, instrument_id: InstrumentId) -> Decimal {
@@ -6244,93 +6335,132 @@ mod tests {
         let mut cache = Cache::default();
         cache.add_instrument(btc.clone()).unwrap();
         let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+            max_adverse_price_bps: Some(1),
+            max_spread_bps: Some(2),
             max_market_exposure: Some(Decimal::from(600)),
             max_account_exposure: Some(Decimal::from(600)),
             ..AccountRiskSettings::default()
         });
-        gate.set_order_submit_rate("1/00:00:01").unwrap();
-        let now_ns = 1_700_000_000_000_000_000u64;
-        let fresh_quote = QuoteTick::new(
-            btc.id(),
-            Price::from("49999.0"),
-            Price::from("50001.0"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(now_ns - 2_000_000_000),
-            UnixNanos::from(now_ns),
-        );
-        let fresh_book = OrderBookFreshness {
-            quote: Some(fresh_quote),
-            now_ns,
-            feed_connected: true,
-            sequence_recovered: true,
+        gate.set_order_submit_rate("1/00:01:00").unwrap();
+        let now = 1_700_000_000_000_000_000u64;
+        let book = |bid, ask| {
+            OrderBookFreshness::healthy(
+                Some(make_quote(btc.id(), bid, ask, now - 2_000_000_000)),
+                now,
+            )
         };
-        let cid = ClientOrderId::from("TWAP-R2-RECHECK");
-        let proposed = ProposedRiskOrder {
-            client_order_id: cid,
-            instrument_id: btc.id(),
-            reduce_only: false,
-            notional: Some(Decimal::from(500)),
-        };
-        let check = OpeningPriceCheck {
+        let fresh = book("49999.0", "50001.0");
+        let twap = NativeTwap {
+            client_order_id: ClientOrderId::from("TWAP-R2-RECHECK"),
             instrument_id: btc.id(),
             side: OrderSide::Buy,
             quantity: Decimal::new(1, 2),
-            worst_exec_price: Decimal::from(50_001),
             reduce_only: false,
         };
-        gate.admit_with_price_guard(&cache, &[proposed], &[check], &fresh_book, 1)
-            .expect("initial admission should succeed and spend the single 1/s rate-limit slot");
 
-        // Re-check 1s later with a still-fresh quote MUST NOT double-count `cid`'s own 500
-        // reservation against the 600 limit and MUST NOT fail the 1/s rate limit.
-        let later_fresh_book = OrderBookFreshness {
-            quote: Some(fresh_quote),
-            now_ns: now_ns + 1_000_000_000,
-            feed_connected: true,
-            sequence_recovered: true,
+        let bad_books = [
+            (OrderBookFreshness::healthy(None, now), "missing_quote"),
+            (book("0.0", "50001.0"), "missing_book_side"),
+            (book("50002.0", "50001.0"), "crossed_book"),
+            (book("49990.0", "50010.0"), "wide_spread"),
+            (
+                OrderBookFreshness {
+                    now_ns: now + 9_000_000_000,
+                    ..fresh
+                },
+                "stale_quote",
+            ),
+            (
+                OrderBookFreshness {
+                    feed_connected: false,
+                    ..fresh
+                },
+                "feed_disconnected",
+            ),
+            (
+                OrderBookFreshness {
+                    sequence_recovered: false,
+                    ..fresh
+                },
+                "sequence_unrecovered",
+            ),
+        ];
+        for (invalid, reason) in bad_books {
+            let err = gate.admit_native_twap(&cache, &twap, &invalid).unwrap_err();
+            assert!(has_tag(&err.message, &format!("reason={reason}")), "{err}");
+        }
+        let admitted = gate
+            .admit_native_twap(&cache, &twap, &fresh)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.exposure_price, Decimal::from(50_001));
+        for (invalid, reason) in bad_books {
+            let err = gate
+                .recheck_native_twap_pre_send(&cache, &twap, &invalid)
+                .unwrap_err();
+            assert!(has_tag(&err.message, &format!("reason={reason}")), "{err}");
+        }
+
+        // A large move on a tight book changes exposure, never an invented execution cap.
+        let moved = OrderBookFreshness {
+            now_ns: now + 1_000_000_000,
+            ..book("59999.0", "60000.0")
         };
-        let remaining = gate
-            .recheck_native_twap_pre_send(
-                &cache,
-                cid,
-                btc.id(),
-                OrderSide::Buy,
-                Decimal::new(1, 2),
-                Some(Decimal::from(50_001)),
-                false,
-                &later_fresh_book,
-            )
-            .expect("pre-send recheck must not double-count limits or rate limit");
-        assert!(
-            remaining.is_some_and(|d| d >= Duration::from_secs(6) && d <= Duration::from_secs(8)),
-            "expected ~7s remaining quote freshness, got {remaining:?}"
+        for _ in 0..2 {
+            let valuation = gate
+                .recheck_native_twap_pre_send(&cache, &twap, &moved)
+                .unwrap()
+                .unwrap();
+            assert_eq!(valuation.remaining_freshness, Duration::from_secs(7));
+            assert_eq!(valuation.exposure_price, Decimal::from(60_000));
+        }
+        assert_eq!(
+            gate.check_submit_rate_limit(1).unwrap_err().code,
+            "order_denied"
+        );
+        let expensive = book("60000.0", "60001.0");
+        assert_eq!(
+            gate.recheck_native_twap_pre_send(&cache, &twap, &expensive)
+                .unwrap_err()
+                .code,
+            "risk_market_limit"
+        );
+        assert_eq!(
+            gate.state.lock().unwrap().reservations[&twap.client_order_id].1,
+            Decimal::from(600)
         );
 
-        // Once the quote ages past 10s, pre-send recheck MUST reject with reason=stale_quote.
-        let stale_book = OrderBookFreshness {
-            quote: Some(fresh_quote),
-            now_ns: now_ns + 9_000_000_000,
-            feed_connected: true,
-            sequence_recovered: true,
-        };
-        let err = gate
-            .recheck_native_twap_pre_send(
-                &cache,
-                cid,
-                btc.id(),
-                OrderSide::Buy,
-                Decimal::new(1, 2),
-                Some(Decimal::from(50_001)),
-                false,
-                &stale_book,
-            )
-            .unwrap_err();
-        assert_eq!(err.code, "risk_price_guard");
-        assert!(
-            err.message.contains("reason=stale_quote"),
-            "{}",
-            err.message
+        let eth = make_perp_instrument("ETH-USD-PERP");
+        cache.add_instrument(eth.clone()).unwrap();
+        gate.reserve(ClientOrderId::from("OTHER"), eth.id(), Decimal::ONE);
+        assert_eq!(
+            gate.recheck_native_twap_pre_send(&cache, &twap, &moved)
+                .unwrap_err()
+                .code,
+            "risk_account_limit"
+        );
+        gate.set_nuke_in_progress(true);
+        assert_eq!(
+            gate.recheck_native_twap_pre_send(&cache, &twap, &fresh)
+                .unwrap_err()
+                .code,
+            "nuke_in_progress"
+        );
+        gate.set_nuke_in_progress(false);
+        gate.set_paused(true, None).unwrap();
+        assert_eq!(
+            gate.recheck_native_twap_pre_send(&cache, &twap, &fresh)
+                .unwrap_err()
+                .code,
+            "risk_paused"
+        );
+        gate.set_paused(false, None).unwrap();
+        gate.apply_authoritative_orphan_open_orders(1);
+        assert_eq!(
+            gate.recheck_native_twap_pre_send(&cache, &twap, &fresh)
+                .unwrap_err()
+                .code,
+            "reconciliation_required"
         );
     }
 }

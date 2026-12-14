@@ -124,7 +124,14 @@ impl LiveNodeContext {
                 open_position_qty: open_pos,
                 ts_init: get_atomic_clock_realtime().get_time_ns(),
             },
-        )?;
+        )
+        .map_err(|err| {
+            if matches!(trade, StrategyTrade::Twap { .. }) {
+                super::reconciliation::native_twap_diagnostic(err)
+            } else {
+                err
+            }
+        })?;
 
         let mut result = StrategyTradeExecution::default();
         match planned {
@@ -287,7 +294,8 @@ impl LiveNodeContext {
                         reduce_only,
                         Some(strategy_id),
                     )
-                    .await?;
+                    .await
+                    .map_err(super::reconciliation::native_twap_diagnostic)?;
                 result.exchange = Some(ExchangeResult::TwapPlaced(placed));
             }
             PlannedStrategyTrade::CancelNativeTwap { twap_id } => {

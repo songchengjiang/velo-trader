@@ -744,6 +744,25 @@ fn protect_actions_roundtrip_with_and_without_a_position_percentage() {
 }
 
 #[test]
+fn native_twap_help_and_strategy_sdk_explain_execution_price_limits() {
+    let help = help_for_expression("twap").unwrap();
+    let sdk = include_str!("../../../../packages/strategy-sdk/index.ts");
+    for text in [
+        help.description,
+        sdk,
+        crate::protocol::NATIVE_TWAP_PRICE_NOTICE,
+    ] {
+        assert!(text.contains("twapOrder has no limit-price field"));
+        assert!(text.contains("max_adverse_price_bps does not apply"));
+        assert!(text.contains("LocalTwap"));
+        assert!(text.contains("per-slice adverse-price protection"));
+    }
+    assert!(help.description.contains("into <slices>"));
+    assert!(sdk.contains("ctx.trade.localTwap"));
+    assert!(sdk.contains("readonly price_protection: string"));
+}
+
+#[test]
 fn incomplete_order_expressions_have_contextual_help() {
     for (expression, command) in [
         ("cancel", "cancel"),

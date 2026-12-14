@@ -525,7 +525,13 @@ impl OrderPlanner {
                     }
                     qty
                 } else {
-                    let ref_price = reference_market_price(ctx, *side)?;
+                    // Size from the book only. Native admission validates both sides and age.
+                    let ref_price = quote_side_price(ctx, *side).ok_or_else(|| {
+                        CommandError::new(
+                            "risk_price_guard",
+                            "Native TWAP sizing requires an orderbook quote (reason=missing_quote)",
+                        )
+                    })?;
                     resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?
                 };
                 Ok(PlannedStrategyTrade::NativeTwap {
@@ -1915,15 +1921,18 @@ fn reference_mid_price(ctx: &PlanContext<'_>) -> Option<Price> {
     })
 }
 
+fn quote_side_price(ctx: &PlanContext<'_>, side: OrderSide) -> Option<Price> {
+    let quote = ctx.quote?;
+    let price = match side {
+        OrderSide::Buy => quote.ask_price,
+        OrderSide::Sell => quote.bid_price,
+    };
+    price.is_positive().then_some(price)
+}
+
 fn reference_market_price(ctx: &PlanContext<'_>, side: OrderSide) -> Result<Price, CommandError> {
-    if let Some(q) = ctx.quote {
-        let px = match side {
-            OrderSide::Buy => q.ask_price,
-            _ => q.bid_price,
-        };
-        if px.is_positive() {
-            return Ok(px);
-        }
+    if let Some(price) = quote_side_price(ctx, side) {
+        return Ok(price);
     }
     if let Some(mark) = ctx.mark_price
         && mark.is_positive()
@@ -2325,6 +2334,31 @@ mod tests {
                 .build()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn native_twap_sizing_refuses_a_mark_only_reference() {
+        let inst = test_btc_perp();
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-TEST"),
+            strategy_id: StrategyId::from("STRAT-TEST"),
+            instrument: &inst,
+            quote: None,
+            mark_price: Some(Price::from("50000.00")),
+            available_quote_balance: Some(Decimal::from(100_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(10u64),
+        };
+        let trade = StrategyTrade::Twap {
+            side: OrderSide::Buy,
+            amount: "500$".into(),
+            minutes: 5,
+            randomize: false,
+            reduce_only: false,
+        };
+        let err = OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap_err();
+        assert_eq!(err.code, "risk_price_guard");
+        assert!(err.message.contains("reason=missing_quote"));
     }
 
     #[test]

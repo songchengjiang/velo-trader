@@ -159,7 +159,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Twap.as_str(),
         syntax: "twap <buy|sell> <amount> over <minutes> [randomize] [reduce] [for <symbol>] | twap <buy|sell> <amount> into <slices> [over <seconds>] [limit <price>] [reduce] [for <symbol>]",
-        description: "Submit a native exchange TWAP for 5 to 10080 minutes (`over <minutes>`), or a local restart-safe TWAP scheduler (`into <slices> [over <seconds>]`).",
+        description: "Use `over <minutes>` for a native TWAP (5 to 10080 minutes). Hyperliquid native twapOrder has no limit-price field. max_adverse_price_bps does not apply. Opening submissions still require a fresh two-sided book within max_spread_bps. Use LocalTwap (`into <slices> [over <seconds>]`) for per-slice adverse-price protection.",
         examples: &[
             "twap buy 150$ over 15",
             "twap buy 25% over 15",
@@ -211,7 +211,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     CommandHelp {
         name: ActionKind::Connect.as_str(),
         syntax: "connect [max-notional <amount>] [max-exposure <amount>] [max-account-exposure <amount>] [max-adverse-bps <bps>] [max-spread-bps <bps>] [clear-risk-limits] [ws-inflight <1..=100>]",
-        description: "Enable live Hyperliquid execution on the active testnet or mainnet daemon, opening the intent database and reconciling account state. Inline options override startup presets.",
+        description: "Enable live Hyperliquid execution on the active testnet or mainnet daemon, opening the intent database and reconciling account state. Inline options override startup presets. max-adverse-bps excludes Hyperliquid native twapOrder, which has no limit-price field. Use LocalTwap for per-slice protection.",
         examples: &[
             "connect",
             "connect max-notional 1000 max-exposure 5000 max-account-exposure 10000",

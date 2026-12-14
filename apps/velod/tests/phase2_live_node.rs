@@ -62,6 +62,9 @@ use velod::{
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
+#[path = "phase2_live_node/native_twap.rs"]
+mod native_twap;
+
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[derive(Clone, Debug)]
@@ -78,6 +81,10 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    l2_override: Mutex<Option<Value>>,
+    hold_twap_reply: AtomicBool,
+    twap_received: Notify,
+    release_twap: Notify,
     omit_submit_reply: AtomicBool,
     unanswered_submit: Notify,
     hold_cancel_reply: AtomicBool,
@@ -140,6 +147,10 @@ impl MockVenueState {
     fn new() -> Arc<Self> {
         let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
+            l2_override: Mutex::new(None),
+            hold_twap_reply: AtomicBool::new(false),
+            twap_received: Notify::new(),
+            release_twap: Notify::new(),
             omit_submit_reply: AtomicBool::new(false),
             unanswered_submit: Notify::new(),
             hold_cancel_reply: AtomicBool::new(false),
@@ -662,32 +673,37 @@ async fn spawn_mock_http_server(
                             Value::Array(rows)
                         }
                     }
-                    "l2Book" => {
-                        let coin = req_json
-                            .get("coin")
-                            .and_then(Value::as_str)
-                            .unwrap_or("BTC");
-                        let (bid, ask) = if coin == "ETH" {
-                            ("2999.0", "3001.0")
-                        } else if coin == "xyz:TSLA" {
-                            ("199.9", "200.1")
-                        } else if coin.starts_with("hip") {
-                            ("99.9", "100.1")
-                        } else {
-                            ("49999.0", "50001.0")
-                        };
-                        json!({
-                            "coin": coin,
-                            "time": std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as u64,
-                            "levels": [
-                                [{ "px": bid, "sz": "2.0", "n": 1 }],
-                                [{ "px": ask, "sz": "2.0", "n": 1 }]
-                            ]
-                        })
-                    }
+                    "l2Book" => state
+                        .l2_override
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let coin = req_json
+                                .get("coin")
+                                .and_then(Value::as_str)
+                                .unwrap_or("BTC");
+                            let (bid, ask) = if coin == "ETH" {
+                                ("2999.0", "3001.0")
+                            } else if coin == "xyz:TSLA" {
+                                ("199.9", "200.1")
+                            } else if coin.starts_with("hip") {
+                                ("99.9", "100.1")
+                            } else {
+                                ("49999.0", "50001.0")
+                            };
+                            json!({
+                                "coin": coin,
+                                "time": std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_millis() as u64,
+                                "levels": [
+                                    [{ "px": bid, "sz": "2.0", "n": 1 }],
+                                    [{ "px": ask, "sz": "2.0", "n": 1 }]
+                                ]
+                            })
+                        }),
                     "activeAssetData" => {
                         let coin = req_json
                             .get("coin")
@@ -1332,6 +1348,10 @@ async fn spawn_mock_ws_server(
                                     })
                                 }
                                 "twapOrder" => {
+                                    if state.hold_twap_reply.swap(false, Ordering::SeqCst) {
+                                        state.twap_received.notify_one();
+                                        state.release_twap.notified().await;
+                                    }
                                     if state
                                         .fail_next_twap_order_ambiguous
                                         .swap(false, Ordering::SeqCst)

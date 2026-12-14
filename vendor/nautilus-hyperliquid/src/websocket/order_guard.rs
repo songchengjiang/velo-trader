@@ -23,6 +23,10 @@ pub enum OrderDenial {
         "Orderbook quote became stale before dispatch (reason=stale_quote). The order was not sent."
     )]
     QuoteStale,
+    #[error(
+        "Orderbook failed validation before dispatch (reason=book_invalidated). The order was not sent."
+    )]
+    BookInvalidated,
 }
 
 impl OrderDenial {
@@ -34,7 +38,7 @@ impl OrderDenial {
             Self::RiskPaused => "risk_paused",
             Self::PostQueueFull => "execution_queue_full",
             Self::PostQueueTimeout => "execution_queue_timeout",
-            Self::QuoteStale => "risk_price_guard",
+            Self::QuoteStale | Self::BookInvalidated => "risk_price_guard",
         }
     }
 }
@@ -96,7 +100,7 @@ pub struct OrderGuard {
 }
 
 impl OrderGuard {
-    pub(super) fn extend(&mut self, other: &Self) {
+    pub(crate) fn extend(&mut self, other: &Self) {
         self.gates.extend(other.gates.iter().cloned());
         if let Some((other_deadline, other_denial)) = other.pre_send_deadline {
             self.pre_send_deadline = match self.pre_send_deadline {
