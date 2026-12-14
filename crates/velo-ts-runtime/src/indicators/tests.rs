@@ -341,6 +341,11 @@ fn book_holes_inside_and_between_batches_block_only_that_book_until_snapshot() {
         assert_eq!(output["count"], count);
         assert_eq!(output["initialized"], true);
     };
+    let first_increment = updates(&[9]);
+    let input = Input::BookDeltas(&first_increment);
+    assert!(indicators.waiting_for_snapshot(input));
+    indicators.update(input).unwrap();
+    assert!(indicators.get(left).unwrap().is_none());
     for id in [btc(), eth] {
         indicators
             .update(Input::BookDeltas(&snapshot(id, 10)))

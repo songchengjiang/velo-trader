@@ -744,7 +744,9 @@
         validateInteger(query.to_ms, "query to_ms");
         if (apply(arrayIncludes, ["instrument", "quote", "leverage", "twap", "funding"], [query.kind])) {
           const name = query.instrument;
-          const id = name === undefined && routing.single ? routing.table[0] : routing.roles[name] ?? name;
+          const id = name === undefined && routing.single
+            ? routing.table[0]
+            : typeof name === "string" && (routing.roles[name] ?? name);
           let canonical;
           for (let i = 0; i < routing.table.length; i++) {
             const candidate = routing.table[i];

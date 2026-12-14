@@ -1391,6 +1391,62 @@ fn book_frame(inst_id: nautilus_model::identifiers::InstrumentId, ts: u64, seq: 
 }
 
 #[test]
+fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indicator_only.ts");
+    fs::write(
+        &path,
+        r#"
+        import { Indicators } from "@velo/strategy-sdk";
+        export default {
+            indicators: { avg: Indicators.ema({period:2,input:"bar",timeframe:"1m"}) },
+            on_quote(ctx) {ctx.log("ema:"+ctx.indicators.avg.read()?.value)}
+        };
+    "#,
+    )
+    .unwrap();
+    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let id = instrument.id();
+    let bt: BarType = format!("{id}-1-MINUTE-LAST-EXTERNAL").into();
+    let (tx, rx) = initial_status("indicator", "probe", id, hash);
+    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-EMA-101"),
+        instrument,
+        None,
+        BTreeMap::from([("1m".into(), bt)]),
+        RuntimeGuardConfig::default(),
+        tx,
+    ));
+    let (mut handler, subs) = factory.build_on_engine_thread(Default::default()).unwrap();
+    assert_eq!(subs.bar_types, [bt]);
+    let cache = Cache::default();
+    for n in 1..=3u64 {
+        let ts = n * 60_000_000_000;
+        let p = Price::from("100.0");
+        let q = Quantity::from("1.00000");
+        let input = BacktestStepInput {
+            ts_event_ns: ts,
+            execution_events: vec![],
+            rejected_commands: vec![],
+            smart_order_outcomes: vec![],
+            book_deltas: None,
+            trade: None,
+            bar: (n < 3).then(|| Bar::new(bt, p, p, p, p, q, ts.into(), ts.into())),
+            quote: (n == 3)
+                .then(|| QuoteTick::new(id, p, Price::from("101.0"), q, q, ts.into(), ts.into())),
+        };
+        assert!(handler.on_step_with_cache(input, &cache).faulted.is_none());
+    }
+    assert_eq!(rx.borrow().bars_processed, 2);
+    assert_eq!(rx.borrow().recent_logs, ["ema:100"]);
+}
+
+#[test]
 fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
     check_cancel_scope("{ all_owned: true }", true);
 }

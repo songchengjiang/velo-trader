@@ -337,7 +337,7 @@ impl InProcessBacktestStepHandlerFactory {
             quote: callbacks.quote || indicators.inputs.quote,
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: callbacks.bar || indicators.inputs.bar,
+            bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
         };
         let instrument_id = self.instrument.id();
         let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);

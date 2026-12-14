@@ -663,7 +663,7 @@ impl SubprocessBacktestStepHandler {
             quote: callbacks.quote || indicators.inputs.quote,
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: callbacks.bar || indicators.inputs.bar,
+            bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
         };
         let instrument_id = instrument.id();
         let bar_type_table = build_bar_type_table(bar_type, &indicator_bars);

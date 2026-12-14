@@ -49,7 +49,6 @@ pub(crate) struct IndicatorRegistry {
     books: HashMap<InstrumentId, OrderBook>,
     last_bar: HashMap<BarType, u64>,
     last_book: HashMap<InstrumentId, u64>,
-    waiting: std::collections::HashSet<InstrumentId>,
 }
 
 struct Slot {
@@ -102,7 +101,6 @@ impl IndicatorRegistry {
             InputGap::BookDeltas => {
                 self.books.remove(&id);
                 self.last_book.remove(&id);
-                self.waiting.insert(id);
                 (InputKind::BookDeltas, None)
             }
             InputGap::Bar(bt) => {
@@ -146,7 +144,7 @@ impl IndicatorRegistry {
         }
     }
     pub fn waiting_for_snapshot(&self, input: Input<'_>) -> bool {
-        matches!(input,Input::BookDeltas(d) if !snapshot(d) && self.waiting.contains(&d.instrument_id))
+        matches!(input,Input::BookDeltas(d) if !snapshot(d) && !self.last_book.contains_key(&d.instrument_id))
     }
 
     pub(crate) fn add(
@@ -215,13 +213,9 @@ impl IndicatorRegistry {
             self.last_bar.insert(b.bar_type, b.ts_event.as_u64());
         }
         if let Input::BookDeltas(d) = input {
-            if snapshot(d) {
-                self.waiting.remove(&d.instrument_id);
-                self.last_book.remove(&d.instrument_id);
-            }
-            if d.sequence > 0 {
-                self.last_book.insert(d.instrument_id, d.sequence);
-            }
+            // Presence means the feed has delivered a snapshot, including
+            // unsequenced feeds whose sequence is always zero.
+            self.last_book.insert(d.instrument_id, d.sequence);
         }
         let (kind, instrument, bar_type) = match input {
             Input::Quote(tick) => (InputKind::Quote, tick.instrument_id, None),

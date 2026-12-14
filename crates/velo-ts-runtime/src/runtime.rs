@@ -4024,6 +4024,29 @@ export default {
     }
 
     #[tokio::test]
+    async fn omitted_query_target_does_not_resolve_a_role_named_undefined() {
+        let mut session = Session::all("BTC-USD-PERP.HYPERLIQUID".into());
+        session.roles = vec![("undefined".into(), 0)];
+        let (mut runtime, _, _) = StrategyRuntime::new(
+            Path::new("query.ts"),
+            r#"export default { on_start(ctx) {
+                try {ctx.query.quote()} catch (e) {ctx.log(e.code)}
+            }}"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime
+                .start_session(session, None, BTreeMap::new(), vec![], BTreeMap::new())
+                .await
+                .unwrap(),
+            ["unknown_instrument"]
+        );
+    }
+
+    #[tokio::test]
     async fn role_trades_and_same_timeframe_indicators_are_instrument_scoped() {
         use crate::channel::StrategyHostChannel;
         use std::{cell::RefCell, io};
