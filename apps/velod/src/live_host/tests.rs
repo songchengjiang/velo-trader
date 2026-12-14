@@ -81,6 +81,52 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
 }
 
 #[test]
+fn recovery_waits_for_joined_retry_before_reporting_ready_after_twap_error() {
+    use nautilus_model::types::Money;
+    use velo_command::protocol::RecoveryState;
+
+    let _live_node_guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalSet::new().run_until(async {
+        let registry = VenueRegistry::with_defaults();
+        let host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-RETRY"),
+            registry.default_venue(),
+            Money::from("1000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            // Simulate the interval after the TWAP latch clears but before the
+            // concurrent open-order retry completes and publishes a joint result.
+            let retry = ctx.reconcile_lock.lock().await;
+            *ctx.last_reconcile_error.borrow_mut() = Some("twapHistory failed".into());
+            assert!(!ctx.risk_gate.account_reconcile_blocking());
+            for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
+                assert_eq!(status.state, RecoveryState::WaitingForReconciliation);
+                assert_eq!(status.last_error.as_deref(), Some("twapHistory failed"));
+            }
+            *ctx.last_reconcile_error.borrow_mut() = None;
+            drop(retry);
+            for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
+                assert_eq!(status.state, RecoveryState::Ready);
+                assert!(status.last_error.is_none());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}
+
+#[test]
 fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     let local = LocalSet::new();
