@@ -58,7 +58,8 @@ use velo_engine_core::{
 };
 use velo_storage::intent_db::{PersistedNukeTask, VeloIntentDatabase};
 use velo_venues::{
-    VenueOpenOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapStatus, derive_cloid_hex,
+    EmergencyOpenOrdersSnapshot, VenueOpenOrder, VenuePositionSnapshot, VenueTwapHistoryEntry,
+    VenueTwapStatus, derive_cloid_hex,
 };
 
 use crate::live_host::{LiveNodeContext, denial_reason_to_cmd};
@@ -1137,14 +1138,17 @@ impl<'a> NukeManager<'a> {
         }
 
         // Also inspect authoritative live venue open orders directly (catching external orders
-        // placed after startup reconciliation or any order missing from local Cache).
+        // placed after startup reconciliation or any order missing from local Cache). Uses the
+        // emergency best-effort-with-coverage-diagnostics query so reachable default/known DEX
+        // orders are ALWAYS canceled even when full DEX discovery (e.g. `allPerpMetas`) fails,
+        // while preserving every coverage error in `failure_reasons`.
         match self
             .fetch_authoritative_open_orders_if_live(instrument_scope)
             .await
         {
-            Some(Ok(venue_orders)) => {
+            Some(Ok(snapshot)) => {
                 let ext = self.ctx.extension(None);
-                for vo in venue_orders {
+                for vo in snapshot.orders {
                     if handled_venue_oids.contains(&vo.venue_order_id) {
                         continue;
                     }
@@ -1257,6 +1261,9 @@ impl<'a> NukeManager<'a> {
                             },
                         );
                     }
+                }
+                for coverage_err in snapshot.coverage_errors {
+                    push_unique(&mut report.failure_reasons, coverage_err);
                 }
             }
             Some(Err(err)) => {
@@ -2178,8 +2185,8 @@ impl<'a> NukeManager<'a> {
             .fetch_authoritative_open_orders_if_live(instrument_scope)
             .await
         {
-            Some(Ok(venue_orders)) => {
-                for vo in venue_orders {
+            Some(Ok(snapshot)) => {
+                for vo in snapshot.orders {
                     if cache_seen_venue_oids.contains(&vo.venue_order_id) {
                         continue;
                     }
@@ -2209,6 +2216,12 @@ impl<'a> NukeManager<'a> {
                             "Venue open order {} still active on {} during verification",
                             vo.venue_order_id, vo.instrument_id
                         ),
+                    );
+                }
+                for coverage_err in snapshot.coverage_errors {
+                    push_unique(
+                        &mut report.failure_reasons,
+                        format!("Verification failed: {coverage_err}"),
                     );
                 }
             }
@@ -2478,19 +2491,23 @@ impl<'a> NukeManager<'a> {
     async fn fetch_authoritative_open_orders_if_live(
         &self,
         instrument_scope: Option<InstrumentId>,
-    ) -> Option<Result<Vec<VenueOpenOrder>, String>> {
+    ) -> Option<Result<EmergencyOpenOrdersSnapshot, String>> {
         if !self.ctx.live_execution_enabled {
             return None;
         }
         let ext = self.ctx.extension(None)?;
         let instruments = self.scoped_venue_instruments(instrument_scope);
-        match timeout(MULTI_DEX_SWEEP_TIMEOUT, ext.query_open_orders(&instruments)).await {
-            Ok(Ok(orders)) => {
-                let filtered = orders
-                    .into_iter()
-                    .filter(|o| instrument_scope.is_none_or(|scope| scope == o.instrument_id))
-                    .collect();
-                Some(Ok(filtered))
+        match timeout(
+            MULTI_DEX_SWEEP_TIMEOUT,
+            ext.query_open_orders_for_emergency(&instruments),
+        )
+        .await
+        {
+            Ok(Ok(mut snapshot)) => {
+                snapshot
+                    .orders
+                    .retain(|o| instrument_scope.is_none_or(|scope| scope == o.instrument_id));
+                Some(Ok(snapshot))
             }
             Ok(Err(err)) => Some(Err(format!(
                 "Authoritative venue open-orders query failed: {err}"

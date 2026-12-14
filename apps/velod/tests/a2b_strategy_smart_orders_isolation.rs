@@ -522,7 +522,10 @@ async fn spawn_mock_http_server(
                     }),
                     "l2Book" => json!({
                         "coin": "BTC",
-                        "time": 1_700_000_000_000u64,
+                        "time": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64,
                         "levels": [
                             [{ "px": bid, "sz": "5.0", "n": 1 }],
                             [{ "px": ask, "sz": "5.0", "n": 1 }]
@@ -918,6 +921,9 @@ fn build_mock_live_host(
         preopened_intent_db: None,
         max_order_notional: None,
         max_market_exposure,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         clear_risk_limits: false,
         defer_risk_limit_commit: false,
         max_order_submit_rate: None,
@@ -1685,12 +1691,12 @@ fn cancel_interrupted_restart_and_slow_snapshot_never_auto_resumes_strategy_pare
             let db = ctx.intent_db().unwrap();
             let rows = db.load_active_smart_order_parents().unwrap();
             let row1 = rows.iter().find(|r| r.parent_id == p1.parent_id).unwrap();
-            let dec1: SmartOrderParent = serde_json::from_str(&row1.state_json).unwrap();
+            let dec1: SmartOrderParent = velod::persisted_to_parent(row1).unwrap();
             assert_eq!(dec1.status, SmartOrderStatus::Canceling);
             assert_eq!(dec1.owner_strategy_id.as_deref(), Some("VELO-STRAT-alpha"));
 
             let row2 = rows.iter().find(|r| r.parent_id == p2.parent_id).unwrap();
-            let dec2: SmartOrderParent = serde_json::from_str(&row2.state_json).unwrap();
+            let dec2: SmartOrderParent = velod::persisted_to_parent(row2).unwrap();
             assert_eq!(dec2.status, SmartOrderStatus::Active);
             assert_eq!(dec2.owner_strategy_id.as_deref(), Some("VELO-STRAT-alpha"));
 
@@ -4218,7 +4224,7 @@ fn slow_snapshot_missing_active_child_tracks_and_cancels_when_order_appears() {
                 .into_iter()
                 .find(|r| r.parent_id == p.parent_id)
                 .expect("persisted strategy parent");
-            let dec_parent: SmartOrderParent = serde_json::from_str(&row.state_json).unwrap();
+            let dec_parent: SmartOrderParent = velod::persisted_to_parent(&row).unwrap();
             let active_cid_str = dec_parent.active_child_id.clone().expect("active_child_id");
             let active_cid =
                 nautilus_model::identifiers::ClientOrderId::from(active_cid_str.as_str());
@@ -4479,20 +4485,12 @@ fn slow_snapshot_missing_active_child_reconciles_late_fill_and_late_cancel() {
 
             let db = ctx.intent_db().unwrap();
             let rows = db.load_active_smart_order_parents().unwrap();
-            let dec1: SmartOrderParent = serde_json::from_str(
-                &rows
-                    .iter()
-                    .find(|r| r.parent_id == p1.parent_id)
-                    .unwrap()
-                    .state_json,
+            let dec1: SmartOrderParent = velod::persisted_to_parent(
+                rows.iter().find(|r| r.parent_id == p1.parent_id).unwrap(),
             )
             .unwrap();
-            let dec2: SmartOrderParent = serde_json::from_str(
-                &rows
-                    .iter()
-                    .find(|r| r.parent_id == p2.parent_id)
-                    .unwrap()
-                    .state_json,
+            let dec2: SmartOrderParent = velod::persisted_to_parent(
+                rows.iter().find(|r| r.parent_id == p2.parent_id).unwrap(),
             )
             .unwrap();
             let cid1_str = dec1.active_child_id.clone().expect("cid1");
@@ -4938,7 +4936,7 @@ fn manual_canceling_slow_snapshot_cache_miss_reconciles_open_and_absent_children
             let rows = db.load_active_smart_order_parents().unwrap();
             for pid in [&p_open.parent_id, &p_absent.parent_id] {
                 let row = rows.iter().find(|r| r.parent_id == *pid).unwrap();
-                let dec_p: SmartOrderParent = serde_json::from_str(&row.state_json).unwrap();
+                let dec_p: SmartOrderParent = velod::persisted_to_parent(row).unwrap();
                 assert_eq!(dec_p.status, SmartOrderStatus::Canceling);
                 assert_eq!(dec_p.owner_strategy_id, None);
                 assert!(dec_p.active_child_id.is_some());
@@ -5344,7 +5342,10 @@ fn manual_reduce_only_active_slow_snapshot_cache_miss_never_paused_halted_or_lea
             "channel": "bbo",
             "data": {
                 "coin": "BTC",
-                "time": 1_700_000_020_100u64,
+                "time": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
                 "bbo": [
                     { "px": "50000.0", "sz": "5.0", "n": 1 },
                     { "px": "50010.0", "sz": "5.0", "n": 1 }
@@ -6749,7 +6750,7 @@ fn fast_snapshot_cache_miss_without_pending_intent_settles_cleanly_without_busyp
                 .iter()
                 .find(|r| r.parent_id == *pid)
                 .expect("persisted row present");
-            let parsed: SmartOrderParent = serde_json::from_str(&row.state_json).unwrap();
+            let parsed: SmartOrderParent = velod::persisted_to_parent(row).unwrap();
             assert_eq!(parsed.status, expected_status, "{parsed:?}");
             assert!(parsed.active_child_id.is_none(), "{parsed:?}");
         }
@@ -7243,7 +7244,7 @@ fn unpriced_market_child_recovered_without_quote_blocks_and_upgrades_on_quote_fa
                 "e2049_unpriced_market_child_{}.db",
                 if slow_snapshot { "slow" } else { "fast" }
             ));
-            let state = MockVenueState::new("50000.0", "50000.0");
+            let state = MockVenueState::new("49999.0", "50001.0");
             let (http_addr, http_h) = spawn_mock_http_server(Arc::clone(&state)).await;
             let (ws_addr, ws_h) = spawn_mock_ws_server(Arc::clone(&state)).await;
 

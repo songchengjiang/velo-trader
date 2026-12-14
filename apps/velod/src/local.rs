@@ -101,6 +101,9 @@ pub struct LiveConnectionPresets {
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub max_order_submit_rate: String,
     pub max_order_modify_rate: String,
@@ -116,6 +119,9 @@ pub struct LiveHostBuildRequest {
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub defer_risk_limit_commit: bool,
     pub max_order_submit_rate: String,
@@ -131,6 +137,9 @@ pub struct LiveHostBuildRequest {
 pub struct ConnectOverrides {
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     pub ws_action_inflight: Option<u16>,
 }
@@ -213,6 +222,9 @@ impl LiveHotSwapController {
             ws_action_inflight: self.presets.ws_action_inflight,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
@@ -346,13 +358,23 @@ impl LiveHotSwapController {
                     .unwrap_or(self.presets.ws_action_inflight);
                 let conflict = (overrides.clear_risk_limits
                     && (active_settings.max_order_notional.is_some()
-                        || active_settings.max_market_exposure.is_some()))
+                        || active_settings.max_market_exposure.is_some()
+                        || active_settings.max_account_exposure.is_some()))
                     || overrides
                         .max_order_notional
                         .is_some_and(|v| active_settings.max_order_notional != Some(v))
                     || overrides
                         .max_market_exposure
                         .is_some_and(|v| active_settings.max_market_exposure != Some(v))
+                    || overrides
+                        .max_account_exposure
+                        .is_some_and(|v| active_settings.max_account_exposure != Some(v))
+                    || overrides
+                        .max_adverse_price_bps
+                        .is_some_and(|v| active_settings.effective_max_adverse_price_bps() != v)
+                    || overrides
+                        .max_spread_bps
+                        .is_some_and(|v| active_settings.effective_max_spread_bps() != v)
                     || overrides
                         .ws_action_inflight
                         .is_some_and(|v| active_ws != usize::from(v));
@@ -369,6 +391,9 @@ impl LiveHotSwapController {
                     account_id: Some(slot.ctx.account_id.to_string()),
                     max_order_notional: active_settings.max_order_notional,
                     max_market_exposure: active_settings.max_market_exposure,
+                    max_account_exposure: active_settings.max_account_exposure,
+                    max_adverse_price_bps: Some(active_settings.effective_max_adverse_price_bps()),
+                    max_spread_bps: Some(active_settings.effective_max_spread_bps()),
                     ws_action_inflight: Some(active_ws),
                     db: slot.ctx.db_health(),
                 });
@@ -425,20 +450,29 @@ impl LiveHotSwapController {
         if let Some(db) = &preopened_intent_db {
             let code = self.execution_init_error_code();
             db.load_risk_settings().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted risk settings: {err}"),
                 )
             })?;
             db.load_latest_nuke_task().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted emergency stop state: {err}"),
                 )
             })?;
             db.load_active_smart_order_parents().map_err(|err| {
+                let err_code = err
+                    .downcast_ref::<velod::IntentDbError>()
+                    .map_or(code, |e| e.code());
                 CommandError::new(
-                    code,
+                    err_code,
                     format!("failed to read persisted smart orders: {err}"),
                 )
             })?;
@@ -450,42 +484,58 @@ impl LiveHotSwapController {
             .map(usize::from)
             .unwrap_or(self.presets.ws_action_inflight);
         let presets_pending = !self.risk_presets_consumed.load(Ordering::Acquire);
-        let (effective_clear, effective_notional, effective_exposure) = if overrides
-            .clear_risk_limits
-        {
-            (true, None, None)
-        } else if overrides.max_order_notional.is_some() || overrides.max_market_exposure.is_some()
-        {
-            if presets_pending {
-                (
-                    false,
-                    overrides
-                        .max_order_notional
-                        .or(self.presets.max_order_notional),
-                    overrides
-                        .max_market_exposure
-                        .or(self.presets.max_market_exposure),
-                )
+        let (effective_clear, effective_notional, effective_exposure, effective_account_exposure) =
+            if overrides.clear_risk_limits {
+                (true, None, None, None)
+            } else if overrides.max_order_notional.is_some()
+                || overrides.max_market_exposure.is_some()
+                || overrides.max_account_exposure.is_some()
+            {
+                if presets_pending {
+                    (
+                        false,
+                        overrides
+                            .max_order_notional
+                            .or(self.presets.max_order_notional),
+                        overrides
+                            .max_market_exposure
+                            .or(self.presets.max_market_exposure),
+                        overrides
+                            .max_account_exposure
+                            .or(self.presets.max_account_exposure),
+                    )
+                } else {
+                    (
+                        false,
+                        overrides.max_order_notional,
+                        overrides.max_market_exposure,
+                        overrides.max_account_exposure,
+                    )
+                }
+            } else if presets_pending {
+                if self.presets.clear_risk_limits {
+                    (true, None, None, None)
+                } else {
+                    (
+                        false,
+                        self.presets.max_order_notional,
+                        self.presets.max_market_exposure,
+                        self.presets.max_account_exposure,
+                    )
+                }
             } else {
-                (
-                    false,
-                    overrides.max_order_notional,
-                    overrides.max_market_exposure,
-                )
-            }
-        } else if presets_pending {
-            if self.presets.clear_risk_limits {
-                (true, None, None)
-            } else {
-                (
-                    false,
-                    self.presets.max_order_notional,
-                    self.presets.max_market_exposure,
-                )
-            }
+                (false, None, None, None)
+            };
+        let effective_adverse_bps = overrides.max_adverse_price_bps.or(if presets_pending {
+            self.presets.max_adverse_price_bps
         } else {
-            (false, None, None)
-        };
+            None
+        });
+        let effective_spread_bps = overrides.max_spread_bps.or(if presets_pending {
+            self.presets.max_spread_bps
+        } else {
+            None
+        });
 
         // 5. Drain all other in-flight DSL commands (control requests stay unblocked).
         let _drain_permits = tokio::select! {
@@ -527,6 +577,9 @@ impl LiveHotSwapController {
             ws_action_inflight: effective_ws,
             max_order_notional: effective_notional,
             max_market_exposure: effective_exposure,
+            max_account_exposure: effective_account_exposure,
+            max_adverse_price_bps: effective_adverse_bps,
+            max_spread_bps: effective_spread_bps,
             clear_risk_limits: effective_clear,
             defer_risk_limit_commit: true,
             max_order_submit_rate: self.presets.max_order_submit_rate.clone(),
@@ -563,6 +616,9 @@ impl LiveHotSwapController {
                     info.ws_action_inflight = Some(effective_ws);
                     info.max_order_notional = settings.max_order_notional;
                     info.max_market_exposure = settings.max_market_exposure;
+                    info.max_account_exposure = settings.max_account_exposure;
+                    info.max_adverse_price_bps = Some(settings.effective_max_adverse_price_bps());
+                    info.max_spread_bps = Some(settings.effective_max_spread_bps());
                     info.db_health = db.clone();
                 }
                 let event = match self.environment {
@@ -578,6 +634,9 @@ impl LiveHotSwapController {
                     account_id: Some(account_id),
                     max_order_notional: settings.max_order_notional,
                     max_market_exposure: settings.max_market_exposure,
+                    max_account_exposure: settings.max_account_exposure,
+                    max_adverse_price_bps: Some(settings.effective_max_adverse_price_bps()),
+                    max_spread_bps: Some(settings.effective_max_spread_bps()),
                     ws_action_inflight: Some(effective_ws),
                     db,
                 })
@@ -622,6 +681,21 @@ impl LiveHotSwapController {
                             };
                             info.max_market_exposure = if presets_pending {
                                 self.presets.max_market_exposure
+                            } else {
+                                None
+                            };
+                            info.max_account_exposure = if presets_pending {
+                                self.presets.max_account_exposure
+                            } else {
+                                None
+                            };
+                            info.max_adverse_price_bps = if presets_pending {
+                                self.presets.max_adverse_price_bps
+                            } else {
+                                None
+                            };
+                            info.max_spread_bps = if presets_pending {
+                                self.presets.max_spread_bps
                             } else {
                                 None
                             };
@@ -678,6 +752,9 @@ impl LiveHotSwapController {
                         account_id: None,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         ws_action_inflight: None,
                         db: None,
                     });
@@ -798,6 +875,21 @@ impl LiveHotSwapController {
                     } else {
                         None
                     };
+                    info.max_account_exposure = if presets_pending {
+                        self.presets.max_account_exposure
+                    } else {
+                        None
+                    };
+                    info.max_adverse_price_bps = if presets_pending {
+                        self.presets.max_adverse_price_bps
+                    } else {
+                        None
+                    };
+                    info.max_spread_bps = if presets_pending {
+                        self.presets.max_spread_bps
+                    } else {
+                        None
+                    };
                     info.db_health = None;
                 }
                 reports.send(Report::Event(
@@ -810,6 +902,9 @@ impl LiveHotSwapController {
                     account_id: None,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     ws_action_inflight: None,
                     db: None,
                 })
@@ -1173,6 +1268,9 @@ fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> 
             let settings = slot.ctx.risk_gate.settings();
             info.max_order_notional = settings.max_order_notional;
             info.max_market_exposure = settings.max_market_exposure;
+            info.max_account_exposure = settings.max_account_exposure;
+            info.max_adverse_price_bps = Some(settings.effective_max_adverse_price_bps());
+            info.max_spread_bps = Some(settings.effective_max_spread_bps());
             info.db_health = slot.ctx.db_health();
         }
         if live_venue_exec {
@@ -1368,6 +1466,7 @@ enum CloseBatchPersistOutcome {
     Failed(io::Error),
 }
 
+#[derive(Clone, Copy)]
 enum CloseBatchJournalStatus<'a> {
     Persisted(&'a Path),
     Failed(&'a str),
@@ -1453,33 +1552,24 @@ fn limit_close_batch_reply(reply: &mut Reply) {
     limit_close_batch_reply_with_journal(reply, None);
 }
 
+#[cfg(test)]
 fn is_truncation_indicator(item: &CloseBatchItem) -> bool {
-    matches!(
-        &item.outcome,
-        CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
-    )
+    item.outcome.is_truncation_indicator()
 }
 
-fn pop_lowest_priority_non_sentinel(items: &mut Vec<CloseBatchItem>) -> Option<CloseBatchItem> {
-    let real_incomplete_count = items
+// Called only on real receipts, before adding the indicator. Keep the last incomplete
+// receipt for legacy clients as long as another row can be removed instead.
+fn pop_close_receipt(items: &mut Vec<CloseBatchItem>) -> Option<CloseBatchItem> {
+    if items
         .iter()
-        .filter(|item| item.outcome.is_incomplete() && !is_truncation_indicator(item))
-        .count();
-    let idx = if real_incomplete_count == 1 {
-        items
-            .iter()
-            .rposition(|item| !item.outcome.is_incomplete())
-            .or_else(|| {
-                items
-                    .iter()
-                    .rposition(|item| !is_truncation_indicator(item))
-            })
-    } else {
-        items
-            .iter()
-            .rposition(|item| !is_truncation_indicator(item))
-    }?;
-    Some(items.remove(idx))
+        .filter(|item| item.outcome.is_incomplete())
+        .count()
+        == 1
+        && let Some(index) = items.iter().rposition(|item| !item.outcome.is_incomplete())
+    {
+        return Some(items.remove(index));
+    }
+    items.pop()
 }
 
 fn format_truncation_indicator_message(
@@ -1487,10 +1577,22 @@ fn format_truncation_indicator_message(
     journal_status: Option<CloseBatchJournalStatus<'_>>,
 ) -> String {
     let mut message = match journal_status {
-        Some(CloseBatchJournalStatus::Persisted(path)) => format!(
-            "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at {}",
-            path.display()
-        ),
+        Some(CloseBatchJournalStatus::Persisted(path)) => {
+            let mut hint = format!(
+                "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at "
+            );
+            let path = path.to_string_lossy();
+            let available = MAX_CLOSE_MESSAGE_BYTES - hint.len();
+            if path.len() > available {
+                // Keep the journal filename, including its environment and namespace suffix.
+                hint.push('…');
+                let start = path.ceil_char_boundary(path.len() - available + '…'.len_utf8());
+                hint.push_str(&path[start..]);
+            } else {
+                hint.push_str(&path);
+            }
+            hint
+        }
         Some(CloseBatchJournalStatus::Failed(reason)) => format!(
             "{omitted_count} close receipts omitted from 64 KiB IPC frame; durable receipt persistence failed ({reason}) — verify with 'query orders' and 'query positions'"
         ),
@@ -1561,6 +1663,7 @@ fn limit_close_batch_reply_with_journal(
             break;
         }
         let Ok(row) = serde_json::to_vec(&item) else {
+            first_omitted_instrument.get_or_insert(item.instrument);
             continue;
         };
         let comma = usize::from(has_reserved || !kept.is_empty());
@@ -1599,72 +1702,35 @@ fn limit_close_batch_reply_with_journal(
     batch.items = kept;
     batch.omitted = batch.omitted.saturating_sub(kept_real_count);
 
-    // Whenever ANY items were omitted (`omitted > 0`), ALWAYS append a v7.0-compatible
-    // `Failed(close_response_truncated)` indicator row (without decrementing `omitted`) so BOTH
-    // mixed and pure-`Filled` overflows explicitly surface the confirmed durable journal recovery
-    // path OR explicit persistence failure/timeout, and guarantee legacy v7.0 non-zero exit.
-    if batch.omitted > 0 {
-        let indicator_instrument =
-            first_omitted_instrument.or_else(|| batch.items.last().map(|item| item.instrument));
-        if let Some(instrument) = indicator_instrument {
-            loop {
-                let omitted_count = close_batch_mut(reply)
-                    .expect("reply still contains the close batch")
-                    .omitted;
-                let indicator = CloseBatchItem {
-                    instrument,
-                    outcome: CloseBatchOutcome::Failed(CommandError::new(
-                        CLOSE_RESPONSE_TRUNCATED_CODE,
-                        format_truncation_indicator_message(
-                            omitted_count,
-                            journal_status.as_ref().map(|status| match status {
-                                CloseBatchJournalStatus::Persisted(p) => {
-                                    CloseBatchJournalStatus::Persisted(p)
-                                }
-                                CloseBatchJournalStatus::Failed(r) => {
-                                    CloseBatchJournalStatus::Failed(r)
-                                }
-                            }),
-                        ),
-                    )),
-                };
-                {
-                    let batch =
-                        close_batch_mut(reply).expect("reply still contains the close batch");
-                    batch.items.push(indicator);
-                }
-                if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
-                    break;
-                }
-                let batch = close_batch_mut(reply).expect("reply still contains the close batch");
-                let _ = batch.items.pop();
-                if pop_lowest_priority_non_sentinel(&mut batch.items).is_none() {
-                    break;
-                }
-                batch.omitted += 1;
-            }
+    // Fit the actual serialized reply, including the hint. Even the reserved incomplete
+    // receipt can exceed the frame on its own. Rebuild the hint after every removal so
+    // that the first (or last) omission always has an accurate count and journal status.
+    loop {
+        let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+        let indicator = first_omitted_instrument
+            .or_else(|| batch.items.last().map(|item| item.instrument))
+            .filter(|_| batch.omitted > 0);
+        if let Some(instrument) = indicator {
+            batch.items.push(CloseBatchItem {
+                instrument,
+                outcome: CloseBatchOutcome::Failed(CommandError::new(
+                    CLOSE_RESPONSE_TRUNCATED_CODE,
+                    format_truncation_indicator_message(batch.omitted, journal_status),
+                )),
+            });
         }
-    }
-
-    // Defensive cap: guarantee the serialized reply never exceeds MAX_FRAME_BYTES while
-    // preserving the truncation indicator and at least one real incomplete sentinel row if present.
-    while let Ok(encoded) = serde_json::to_vec(reply) {
-        if encoded.len() <= MAX_FRAME_BYTES {
-            break;
+        if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
+            return;
         }
         let batch = close_batch_mut(reply).expect("reply still contains the close batch");
-        let Some(dropped) = pop_lowest_priority_non_sentinel(&mut batch.items) else {
-            let Some(last) = batch.items.pop() else {
-                break;
-            };
-            if !is_truncation_indicator(&last) {
-                batch.omitted += 1;
-            }
-            continue;
-        };
-        if !is_truncation_indicator(&dropped) {
-            batch.omitted += 1;
+        if indicator.is_some() {
+            batch.items.pop();
         }
+        let Some(dropped) = pop_close_receipt(&mut batch.items) else {
+            return;
+        };
+        first_omitted_instrument.get_or_insert(dropped.instrument);
+        batch.omitted += 1;
     }
 }
 
@@ -1689,6 +1755,9 @@ async fn dispatch_request(
         Action::Connect {
             max_order_notional,
             max_market_exposure,
+            max_account_exposure,
+            max_adverse_price_bps,
+            max_spread_bps,
             clear_risk_limits,
             ws_action_inflight,
         } => {
@@ -1714,6 +1783,9 @@ async fn dispatch_request(
                             ConnectOverrides {
                                 max_order_notional: *max_order_notional,
                                 max_market_exposure: *max_market_exposure,
+                                max_account_exposure: *max_account_exposure,
+                                max_adverse_price_bps: *max_adverse_price_bps,
+                                max_spread_bps: *max_spread_bps,
                                 clear_risk_limits: *clear_risk_limits,
                                 ws_action_inflight: *ws_action_inflight,
                             },
@@ -2243,6 +2315,151 @@ mod cancel_batch_tests {
             assert!(clipped.starts_with("venue rejected: ") && clipped.ends_with('…'));
             assert!(clipped.len() <= MAX_CANCEL_MESSAGE_BYTES);
         }
+    }
+
+    #[test]
+    fn close_batch_exact_frame_boundaries_preserve_summary_and_journal_hint() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE;
+
+        let submitted = |index: usize, filled: bool| {
+            let instrument =
+                InstrumentId::from(format!("POS{index:03}-USD-PERP.HYPERLIQUID").as_str());
+            let mut report = OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                instrument,
+                Some(ClientOrderId::from(
+                    format!("CLS-FRAME-{index:03}").as_str(),
+                )),
+                VenueOrderId::new(format!("{}", 90_000 + index)),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                if filled {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::Canceled
+                },
+                Quantity::from("0.01000"),
+                Quantity::from(if filled { "0.01000" } else { "0.00500" }),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            );
+            if !filled {
+                report.cancel_reason = Some(String::new());
+            }
+            CloseBatchItem {
+                instrument,
+                outcome: CloseBatchOutcome::Submitted(report),
+            }
+        };
+        let journal = Path::new("logs/velod-testnet.1234567890abcdef.close-batches.jsonl");
+        for (count, target, omitted) in [
+            (10, 65_535, 0),
+            (10, 65_536, 0),
+            (10, 65_537, 3),
+            (2, 67_000, 2),
+            (1, 65_537, 1),
+            (120, 0, 49),
+        ] {
+            let mut items: Vec<_> = (0..count)
+                .map(|index| submitted(index, count == 120 || (count == 10 && index % 2 == 1)))
+                .collect();
+            if count == 10 {
+                for (item, outcome) in items[4..].iter_mut().zip([
+                    CloseBatchOutcome::Unknown(CommandError::new("unknown", "timeout")),
+                    CloseBatchOutcome::Unknown(CommandError::new("unknown", "timeout")),
+                    CloseBatchOutcome::Failed(CommandError::new("rejected", "denied")),
+                    CloseBatchOutcome::Failed(CommandError::new("rejected", "denied")),
+                    CloseBatchOutcome::unsubmitted(CommandError::new(
+                        CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                        "deadline",
+                    )),
+                    CloseBatchOutcome::Flat,
+                ]) {
+                    item.outcome = outcome;
+                }
+            }
+            let mut reply = Reply::CommandResult {
+                simulated: false,
+                result: CommandResult {
+                    command: velo_command::dsl::compile("close all").unwrap(),
+                    limit: None,
+                    quote: None,
+                    market_estimate: None,
+                    exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                        items,
+                    ))),
+                },
+            };
+            let summary = close_batch_mut(&mut reply).unwrap().summary.unwrap();
+            if target > 0 {
+                let padding = target - serde_json::to_vec(&reply).unwrap().len();
+                let batch = close_batch_mut(&mut reply).unwrap();
+                let CloseBatchOutcome::Submitted(order) = &mut batch.items[0].outcome else {
+                    unreachable!()
+                };
+                order.cancel_reason = Some("x".repeat(padding));
+                assert_eq!(serde_json::to_vec(&reply).unwrap().len(), target);
+            }
+            let original = serde_json::to_vec(&reply).unwrap();
+            limit_close_batch_reply_with_journal(
+                &mut reply,
+                Some(CloseBatchJournalStatus::Persisted(journal)),
+            );
+            let payload = serde_json::to_vec(&reply).unwrap();
+            assert!(payload.len() <= MAX_FRAME_BYTES);
+            if omitted == 0 {
+                assert_eq!(payload, original);
+            }
+            let mut decoded: Reply = serde_json::from_slice(&payload).unwrap();
+            let batch = close_batch_mut(&mut decoded).unwrap();
+            assert_eq!(batch.summary, Some(summary));
+            assert_eq!(batch.omitted, omitted, "count={count}, target={target}");
+            assert_eq!(
+                batch
+                    .items
+                    .iter()
+                    .filter(|item| !is_truncation_indicator(item))
+                    .count(),
+                count - omitted
+            );
+            assert_eq!(
+                batch.items.len(),
+                count - omitted + usize::from(omitted > 0)
+            );
+            assert!(batch.is_incomplete());
+            if omitted > 0 {
+                let CloseBatchOutcome::Failed(error) = &batch.items.last().unwrap().outcome else {
+                    panic!("missing journal hint")
+                };
+                assert_eq!(error.code, CLOSE_RESPONSE_TRUNCATED_CODE);
+                assert!(
+                    error
+                        .message
+                        .starts_with(&format!("{omitted} close receipts omitted"))
+                );
+                assert!(error.message.ends_with(journal.to_str().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn close_batch_long_journal_hint_keeps_the_filename_on_a_utf8_boundary() {
+        let name = "velod-testnet.1234567890abcdef.close-batches.jsonl";
+        let path = PathBuf::from("深い/".repeat(200)).join("logs").join(name);
+        let hint =
+            format_truncation_indicator_message(1, Some(CloseBatchJournalStatus::Persisted(&path)));
+        assert!(hint.len() <= MAX_CLOSE_MESSAGE_BYTES);
+        assert!(hint.contains("persisted at …"));
+        assert!(hint.ends_with(name));
     }
 
     #[test]

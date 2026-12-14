@@ -1095,6 +1095,7 @@ pub fn answer_backtest_query_with_smart_orders(
             state: RecoveryState::Ready,
             pending_count: 0,
             native_unconfirmed_count: 0,
+            orphan_open_order_count: 0,
             account_configured: true,
             execution_connected: true,
             last_error: None,
@@ -1109,6 +1110,9 @@ pub fn answer_backtest_query_with_smart_orders(
             paused: false,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: Some(velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS),
+            max_spread_bps: Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS),
         }),
         StrategyQuery::Algos { .. } => {
             let items = match smart_orders {

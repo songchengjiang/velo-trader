@@ -14,10 +14,10 @@ pub mod registry;
 pub use credentials::{AccountProfile, CredentialsStore, VenueCredentials, VenueEnvironment};
 pub use error::{VenueError, VenueResult};
 pub use extension::{
-    VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode,
-    VenueMarginSettings, VenueOpenOrder, VenuePositionDetails, VenuePositionProtectionKind,
-    VenuePositionProtectionOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams,
-    VenueTwapStatus,
+    EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueExtension, VenueFundingPayment,
+    VenueMarginMode, VenueMarginSettings, VenueOpenOrder, VenuePositionDetails,
+    VenuePositionProtectionKind, VenuePositionProtectionOrder, VenuePositionSnapshot,
+    VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
 };
 pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{

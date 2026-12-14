@@ -6,10 +6,10 @@ pub mod smart_order_manager;
 
 pub use velo_engine_core::*;
 pub use velo_storage::{
-    CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError,
-    LATEST_SCHEMA_VERSION, MIGRATIONS, MigrationStep, PersistedNukeTask, PersistedSmartOrderParent,
-    VeloIntentDatabase, VeloIntentDatabaseFactory, intent_db, migration_checksum,
-    parent_to_persisted,
+    CURRENT_FORMAT_VERSION, CURRENT_SCHEMA_VERSION, DbBackupReceipt, DbHealthSummary,
+    DbRestoreReceipt, IntentDbError, LATEST_SCHEMA_VERSION, PersistedNukeTask,
+    PersistedSmartOrderParent, VeloIntentDatabase, VeloIntentDatabaseFactory, intent_db,
+    parent_to_persisted, persisted_to_parent,
 };
 
 use nautilus_core::consts::NAUTILUS_VERSION;

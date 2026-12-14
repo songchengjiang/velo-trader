@@ -38,15 +38,15 @@ use nautilus_common::{
     actor::{DataActor, DataActorNative},
     cache::Cache,
 };
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{BookType, OrderStatus},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
-        OrderRejected, OrderTriggered, OrderUpdated, PositionChanged, PositionClosed,
-        PositionOpened,
+        OrderPendingUpdate, OrderRejected, OrderTriggered, OrderUpdated, PositionChanged,
+        PositionClosed, PositionOpened,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
@@ -353,11 +353,16 @@ pub struct BridgeLiveWaiters {
     inner: Rc<RefCell<BridgeWaitersInner>>,
 }
 
+struct PendingBridgeModifyWaiter {
+    tx: oneshot::Sender<ManualActionAck>,
+    command_id: Option<UUID4>,
+}
+
 #[derive(Default)]
 struct BridgeWaitersInner {
     order_acks: HashMap<ClientOrderId, oneshot::Sender<ManualOrderAck>>,
     cancel_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
-    modify_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
+    modify_acks: HashMap<ClientOrderId, PendingBridgeModifyWaiter>,
 }
 
 impl BridgeLiveWaiters {
@@ -395,11 +400,45 @@ impl BridgeLiveWaiters {
         client_order_id: ClientOrderId,
     ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .borrow_mut()
-            .modify_acks
-            .insert(client_order_id, tx);
+        self.inner.borrow_mut().modify_acks.insert(
+            client_order_id,
+            PendingBridgeModifyWaiter {
+                tx,
+                command_id: None,
+            },
+        );
         rx
+    }
+
+    pub fn try_register_modify(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.modify_acks.contains_key(&client_order_id) {
+            anyhow::bail!(
+                "Order {client_order_id} already has an unconfirmed modify awaiting venue acknowledgment"
+            );
+        }
+        let (tx, rx) = oneshot::channel();
+        inner.modify_acks.insert(
+            client_order_id,
+            PendingBridgeModifyWaiter {
+                tx,
+                command_id: None,
+            },
+        );
+        Ok(rx)
+    }
+
+    pub fn bind_modify_command_id(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
+        if let Some(waiter) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id) {
+            waiter.command_id = Some(command_id);
+        }
+    }
+
+    pub fn cancel_modify(&self, client_order_id: &ClientOrderId) {
+        self.inner.borrow_mut().modify_acks.remove(client_order_id);
     }
 
     pub fn resolve_order(&self, client_order_id: &ClientOrderId, ack: ManualOrderAck) {
@@ -415,8 +454,42 @@ impl BridgeLiveWaiters {
     }
 
     pub fn resolve_modify(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
-        if let Some(tx) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
-            let _ = tx.send(ack);
+        if let Some(waiter) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
+            let _ = waiter.tx.send(ack);
+        }
+    }
+
+    pub fn resolve_modify_for_update(&self, event: &OrderUpdated) {
+        let mut inner = self.inner.borrow_mut();
+        let matches = inner
+            .modify_acks
+            .get(&event.client_order_id)
+            .is_some_and(|waiter| {
+                waiter
+                    .command_id
+                    .is_none_or(|id| event.causation_id == Some(id))
+            });
+        if matches && let Some(waiter) = inner.modify_acks.remove(&event.client_order_id) {
+            let _ = waiter.tx.send(ManualActionAck::Confirmed);
+        }
+    }
+
+    pub fn resolve_modify_for_reject(
+        &self,
+        client_order_id: &ClientOrderId,
+        causation_id: Option<UUID4>,
+        ack: ManualActionAck,
+    ) {
+        let mut inner = self.inner.borrow_mut();
+        let matches = inner
+            .modify_acks
+            .get(client_order_id)
+            .is_some_and(|waiter| match waiter.command_id {
+                Some(expected) => causation_id == Some(expected),
+                None => true,
+            });
+        if matches && let Some(waiter) = inner.modify_acks.remove(client_order_id) {
+            let _ = waiter.tx.send(ack);
         }
     }
 }
@@ -1122,8 +1195,8 @@ impl VeloStrategyBridge {
             self.owns_order(instrument_id, client_order_id),
             "Order outside the strategy binding"
         );
-        let rx = waiters.register_modify(client_order_id);
-        Strategy::modify_order(
+        let rx = waiters.try_register_modify(client_order_id)?;
+        if let Err(err) = Strategy::modify_order(
             self,
             client_order_id,
             quantity,
@@ -1131,7 +1204,10 @@ impl VeloStrategyBridge {
             trigger_price,
             client_id,
             None,
-        )?;
+        ) {
+            waiters.cancel_modify(&client_order_id);
+            return Err(err);
+        }
         Ok(rx)
     }
 
@@ -1176,6 +1252,14 @@ impl VeloStrategyBridge {
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
         self.risk_gate.release(client_order_id);
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_modify(
+                client_order_id,
+                ManualActionAck::Rejected(
+                    "Order reached terminal state while modify was pending".to_owned(),
+                ),
+            );
+        }
         if let Some(store) = &self.intent_store {
             let _ = store.remove_order_intent(client_order_id);
         }
@@ -2781,27 +2865,79 @@ nautilus_strategy!(VeloStrategyBridge, {
         }
     }
 
+    fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
+        if let Some(command_id) = event.causation_id {
+            self.risk_gate
+                .bind_amend_command_id(&event.client_order_id, command_id);
+            if let BridgeMode::Live { waiters, .. } = &self.mode {
+                waiters.bind_modify_command_id(&event.client_order_id, command_id);
+            }
+        }
+    }
+
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
+        match self.risk_gate.try_release_amend_overlap_for_update(&event) {
+            crate::risk_gate::AmendEventMatch::Matched => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
+                }
+            }
+            crate::risk_gate::AmendEventMatch::Mismatch => {}
+            crate::risk_gate::AmendEventMatch::NoReservation => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify_for_update(&event);
+                }
+            }
         }
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
-        if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_modify(
-                &event.client_order_id,
-                ManualActionAck::Rejected(event.reason.to_string()),
-            );
+        let ack = ManualActionAck::Rejected(event.reason.to_string());
+        match self.risk_gate.try_release_amend_overlap_for_reject(
+            &event.client_order_id,
+            event.causation_id,
+            event.venue_order_id,
+        ) {
+            crate::risk_gate::AmendEventMatch::Matched => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify(&event.client_order_id, ack);
+                }
+            }
+            crate::risk_gate::AmendEventMatch::Mismatch => {}
+            crate::risk_gate::AmendEventMatch::NoReservation => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify_for_reject(
+                        &event.client_order_id,
+                        event.causation_id,
+                        ack,
+                    );
+                }
+            }
         }
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
-        if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_modify(
-                &event.client_order_id,
-                ManualActionAck::Rejected(event.reason.to_string()),
-            );
+        let ack = ManualActionAck::Rejected(event.reason.to_string());
+        match self.risk_gate.try_release_amend_overlap_for_reject(
+            &event.client_order_id,
+            event.causation_id,
+            event.venue_order_id,
+        ) {
+            crate::risk_gate::AmendEventMatch::Matched => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify(&event.client_order_id, ack);
+                }
+            }
+            crate::risk_gate::AmendEventMatch::Mismatch => {}
+            crate::risk_gate::AmendEventMatch::NoReservation => {
+                if let BridgeMode::Live { waiters, .. } = &self.mode {
+                    waiters.resolve_modify_for_reject(
+                        &event.client_order_id,
+                        event.causation_id,
+                        ack,
+                    );
+                }
+            }
         }
     }
 

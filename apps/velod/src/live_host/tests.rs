@@ -81,6 +81,52 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
 }
 
 #[test]
+fn recovery_waits_for_joined_retry_before_reporting_ready_after_twap_error() {
+    use nautilus_model::types::Money;
+    use velo_command::protocol::RecoveryState;
+
+    let _live_node_guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalSet::new().run_until(async {
+        let registry = VenueRegistry::with_defaults();
+        let host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-RETRY"),
+            registry.default_venue(),
+            Money::from("1000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(|ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            // Simulate the interval after the TWAP latch clears but before the
+            // concurrent open-order retry completes and publishes a joint result.
+            let retry = ctx.reconcile_lock.lock().await;
+            *ctx.last_reconcile_error.borrow_mut() = Some("twapHistory failed".into());
+            assert!(!ctx.risk_gate.account_reconcile_blocking());
+            for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
+                assert_eq!(status.state, RecoveryState::WaitingForReconciliation);
+                assert_eq!(status.last_error.as_deref(), Some("twapHistory failed"));
+            }
+            *ctx.last_reconcile_error.borrow_mut() = None;
+            drop(retry);
+            for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
+                assert_eq!(status.state, RecoveryState::Ready);
+                assert!(status.last_error.is_none());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}
+
+#[test]
 fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     let local = LocalSet::new();
@@ -144,7 +190,12 @@ fn handover_intent_db_check_fails_closed_for_cache_absent_intents() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("intents.sqlite");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(
+        &db_path,
+        velo_command::protocol::Environment::Testnet,
+        account_id,
+    )
+    .unwrap();
     let inst_btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let inst_eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
     let strat_a = StrategyId::from("VELO-STRAT-A");
@@ -238,6 +289,215 @@ fn handover_intent_db_check_fails_closed_for_cache_absent_intents() {
         unresolved_b.contains(&cid_a.to_string()),
         "cache-absent intent on target instrument must fail closed: {unresolved_b:?}"
     );
+}
+
+#[test]
+fn native_twap_quote_clocks_at_cache_sqlite_and_wire_reject_without_leaks() {
+    use nautilus_common::msgbus::switchboard;
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_model::{
+        data::QuoteTick,
+        enums::OrderSide,
+        types::{Money, Price, Quantity},
+    };
+    use std::sync::atomic::AtomicUsize;
+    use velo_engine_core::risk_gate::ProposedRiskOrder;
+    use velo_venues::{OrderGuard, VenueResult, VenueTwapParams};
+
+    #[derive(Clone, Copy, Debug)]
+    enum ClockCase {
+        Future,
+        LocalExpiry,
+        OldEvent,
+    }
+
+    fn quote(inst: InstrumentId, case: Option<ClockCase>) -> QuoteTick {
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        let (event, receipt) = match case {
+            Some(ClockCase::Future) => (now + 60_000_000_000, now),
+            // 200 ms skew. Venue time alone would still allow another 150 ms.
+            Some(ClockCase::LocalExpiry) => (now - 9_850_000_000, now - 10_050_000_000),
+            Some(ClockCase::OldEvent) => (now - 60_000_000_000, now),
+            // A still-valid, skewed quote with eight seconds left on its local clock.
+            None => (now - 1_800_000_000, now - 2_000_000_000),
+        };
+        QuoteTick::new(
+            inst,
+            Price::from("49999.0"),
+            Price::from("50000.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            event.into(),
+            receipt.into(),
+        )
+    }
+
+    #[derive(Debug)]
+    struct WireBarrier {
+        venue: Venue,
+        case: ClockCase,
+        refreshes: AtomicUsize,
+        guards: AtomicUsize,
+        sends: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl VenueExtension for WireBarrier {
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+        async fn query_quote(&self, inst: &InstrumentAny) -> VenueResult<QuoteTick> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok(quote(inst.id(), None))
+        }
+        async fn submit_native_twap_with_pre_send_guard(
+            &self,
+            inst: &InstrumentAny,
+            _: VenueTwapParams,
+            guard: Option<OrderGuard>,
+        ) -> VenueResult<u64> {
+            let guard = guard.expect("opening TWAP must carry the production wire guard");
+            guard.check().unwrap();
+            self.guards.fetch_add(1, Ordering::SeqCst);
+            match self.case {
+                ClockCase::LocalExpiry => {
+                    // No new data. Advance only the monotonic writer clock by the receipt
+                    // budget. A deadline based solely on event time would still be open.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(8)).await;
+                    tokio::time::resume();
+                }
+                case => msgbus::publish_quote(
+                    switchboard::get_quotes_topic(inst.id()),
+                    &quote(inst.id(), Some(case)),
+                ),
+            }
+            guard.check()?;
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(123)
+        }
+    }
+
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let registry = VenueRegistry::with_defaults();
+        let venue = registry.default_venue();
+        let mut host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-GUARD"),
+            venue,
+            Money::from("10000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = &mut host.ctx;
+        let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let inst = fixture.instrument();
+        ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+        for case in [
+            ClockCase::Future,
+            ClockCase::LocalExpiry,
+            ClockCase::OldEvent,
+        ] {
+            for at_wire in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("twap.sqlite3");
+                ctx.intent_db = Some(
+                    VeloIntentDatabase::open(
+                        &path,
+                        velo_command::protocol::Environment::Testnet,
+                        ctx.account_id,
+                    )
+                    .unwrap(),
+                );
+                ctx.risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(600)));
+                let barrier = Arc::new(WireBarrier {
+                    venue,
+                    case,
+                    refreshes: AtomicUsize::new(0),
+                    guards: AtomicUsize::new(0),
+                    sends: AtomicUsize::new(0),
+                });
+                ctx.extensions.insert(venue, barrier.clone());
+                // A bad cached quote must trigger a venue refresh before admission.
+                ctx.cache
+                    .borrow_mut()
+                    .add_quote(quote(inst.id(), Some(case)))
+                    .unwrap();
+                let writer = rusqlite::Connection::open(&path).unwrap();
+                writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let err = {
+                    let send = ctx.execute_native_twap(
+                        inst,
+                        OrderSide::Buy,
+                        Quantity::from("0.01"),
+                        5,
+                        false,
+                        false,
+                        None,
+                    );
+                    tokio::pin!(send);
+                    // Poll through the synchronous refresh and admission to the blocked
+                    // record_native_attempt. Replace the cache before allowing SQLite to commit.
+                    tokio::select! {
+                        biased;
+                        reply = &mut send => panic!("expected blocked persistence: {reply:?}"),
+                        () = std::future::ready(()) => {}
+                    }
+                    assert_eq!(barrier.refreshes.load(Ordering::SeqCst), 1);
+                    if !at_wire {
+                        ctx.cache
+                            .borrow_mut()
+                            .add_quote(quote(inst.id(), Some(case)))
+                            .unwrap();
+                    }
+                    writer.execute_batch("ROLLBACK").unwrap();
+                    send.await.unwrap_err()
+                };
+                assert_eq!(
+                    err.code, "risk_price_guard",
+                    "{case:?} at_wire={at_wire}: {err}"
+                );
+                let reason = match (at_wire, case) {
+                    (true, ClockCase::LocalExpiry) => "reason=stale_quote",
+                    (true, _) => "reason=book_invalidated",
+                    (false, ClockCase::Future) => "reason=future_quote",
+                    (false, _) => "reason=stale_quote",
+                };
+                assert!(err.message.contains(reason), "{err}");
+                assert_eq!(barrier.guards.load(Ordering::SeqCst), usize::from(at_wire));
+                assert_eq!(barrier.sends.load(Ordering::SeqCst), 0);
+                let (total, rejected): (i64, i64) = writer
+                    .query_row(
+                        "SELECT COUNT(*), COUNT(CASE WHEN venue_order_id IS NULL
+                        AND instr(rejection, ?1) > 0 THEN 1 END) FROM native_order_attempts",
+                        [reason],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!((total, rejected), (1, 1));
+                // A leaked $500 reservation would put this second order over the $600 cap.
+                ctx.risk_gate
+                    .admit(
+                        &ctx.cache.borrow(),
+                        &[ProposedRiskOrder {
+                            client_order_id: ClientOrderId::from("AFTER-REJECTION"),
+                            instrument_id: inst.id(),
+                            reduce_only: false,
+                            notional: Some(Decimal::from(500)),
+                        }],
+                    )
+                    .unwrap();
+                drop(writer);
+                ctx.intent_db = None;
+            }
+        }
+    });
 }
 
 #[test]
@@ -347,7 +607,11 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext_ref.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-TWAP-SRC");
@@ -552,7 +816,11 @@ fn handover_tracks_strategy_native_twap_across_outcome_unknown_and_resolve_twap(
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-UNK-TWAP");
@@ -1104,7 +1372,11 @@ fn handover_catches_native_twap_resolved_during_in_flight_handover() {
 
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            ctx.intent_db = Some(VeloIntentDatabase::open(&db_path, account_id)?);
+            ctx.intent_db = Some(VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )?);
             ctx.extensions.insert(venue, mock_ext.clone());
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");

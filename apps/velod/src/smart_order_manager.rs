@@ -48,13 +48,13 @@ use velo_command::{
 use velo_engine_core::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
     order_planner::PlanContext,
-    risk_gate::ParentChildValuation,
+    risk_gate::{ParentChildValuation, extract_opening_price_checks},
     smart_order_planner::{
         PlannedSmartOrder, build_child_order, build_smart_order_parent, parent_to_summary,
         quote_tick_to_market_quote,
     },
 };
-use velo_storage::parent_to_persisted;
+use velo_storage::{parent_to_persisted, persisted_to_parent};
 
 use crate::{
     live_host::LiveNodeContext,
@@ -232,7 +232,7 @@ fn persisted_parent_summaries(ctx: &LiveNodeContext) -> BTreeMap<String, SmartOr
         };
         if let Ok(rows) = rows_res {
             for row in rows {
-                if let Ok(parent) = serde_json::from_str::<SmartOrderParent>(&row.state_json) {
+                if let Ok(parent) = persisted_to_parent(&row) {
                     summaries.insert(parent.parent_id.clone(), parent_to_summary(&parent));
                 }
             }
@@ -1115,14 +1115,9 @@ impl SmartOrderManager {
                     if let Ok(rows) = rows_res
                         && let Some(row) = rows.into_iter().find(|r| r.parent_id == parent_id)
                     {
-                        let matches_owner = serde_json::from_str::<SmartOrderParent>(
-                            &row.state_json,
-                        )
-                        .is_ok_and(|p| {
-                            p.owner_strategy_id.as_deref() == Some(owner_sid)
-                                && p.owner_epoch == owner_epoch
-                                && p.run_epoch == run_epoch
-                        });
+                        let matches_owner = row.owner_strategy_id.as_deref() == Some(owner_sid)
+                            && row.owner_epoch == owner_epoch
+                            && row.run_epoch == run_epoch;
                         if !matches_owner {
                             return Err(CommandError::new(
                                 "algo_ownership_denied",
@@ -1237,7 +1232,8 @@ impl SmartOrderManager {
         let global_opening_paused = ctx.risk_gate.is_paused_or_halting()
             || ctx.is_nuke_in_progress()
             || ctx.risk_gate.restored_reconcile_required()
-            || ctx.risk_gate.startup_intent_cleanup_blocked();
+            || ctx.risk_gate.startup_intent_cleanup_blocked()
+            || ctx.risk_gate.orphan_reconcile_required();
         let mut resumed_ids = Vec::new();
         let mut resumed_insts = Vec::new();
         let mut terminal_insts = Vec::new();
@@ -2405,7 +2401,7 @@ impl SmartOrderManager {
             if self.state.borrow().parents.contains_key(&row.parent_id) {
                 continue;
             }
-            let mut parent = match serde_json::from_str::<SmartOrderParent>(&row.state_json) {
+            let mut parent = match persisted_to_parent(&row) {
                 Ok(p) => p,
                 Err(err) => {
                     let mut failed_row = row;
@@ -5092,12 +5088,13 @@ impl SmartOrderManager {
                     }
 
                     // Opening dispatch gate: respect `halt` (including in-flight halt), `nuke`,
-                    // startup cleanup, and restore reconciliation.
+                    // startup cleanup, restore, and orphan latches.
                     if !reduce_only
                         && (ctx.risk_gate.is_paused_or_halting()
                             || ctx.is_nuke_in_progress()
                             || ctx.risk_gate.restored_reconcile_required()
-                            || ctx.risk_gate.startup_intent_cleanup_blocked())
+                            || ctx.risk_gate.startup_intent_cleanup_blocked()
+                            || ctx.risk_gate.orphan_reconcile_required())
                     {
                         let mut st = self.state.borrow_mut();
                         if let Some(parent) = st.parents.get_mut(parent_id) {
@@ -5143,6 +5140,40 @@ impl SmartOrderManager {
                         }
                     };
                     let cid = order.client_order_id();
+                    // Pillar 3: enforce opening adverse-direction price protection & abnormal
+                    // spread guard uniformly on every smart-order child slice (only confirmed
+                    // non-reversing reduce_only orders are exempt).
+                    let price_guard_res: Result<(), CommandError> = {
+                        let checks = extract_opening_price_checks(
+                            std::slice::from_ref(&order),
+                            params.as_ref(),
+                            inst,
+                            quote_tick,
+                        );
+                        let book = ctx.order_book_freshness(inst_id, quote_tick);
+                        let cache = ctx.cache.borrow();
+                        let mut res = Ok(());
+                        for check in &checks {
+                            if let Err(err) = ctx
+                                .risk_gate
+                                .check_opening_price_protection(&cache, check, &book, None)
+                            {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                        res
+                    };
+                    if let Err(err) = price_guard_res {
+                        self.fail_child_sync(
+                            ctx,
+                            parent_id,
+                            client_order_id.clone(),
+                            err.message,
+                            now_ms,
+                        );
+                        continue;
+                    }
                     let alloc_res = if reduce_only {
                         ctx.risk_gate.check_submit_rate_limit(1)
                     } else {
@@ -5222,6 +5253,7 @@ impl SmartOrderManager {
                         let parent_id_owned = parent_id.to_owned();
                         let client_order_id_owned = client_order_id.clone();
                         let ctx_clone = ctx.clone();
+                        let inst_cloned = inst.clone();
                         let owner_strategy_id_owned = owner_strategy_id.clone();
                         let submit_token = self.next_submit_token();
 
@@ -5323,12 +5355,13 @@ impl SmartOrderManager {
                                 return;
                             }
 
-                            // Re-verify all lifecycle/deadline/risk/fence guards strictly BEFORE venue send.
+                            // Re-verify all lifecycle/deadline/risk/price-guard/fence guards strictly BEFORE venue send.
                             let now_after = mgr.now_ms();
                             enum PreSendGuardOutcome {
                                 Allow,
                                 SkipUnchanged,
                                 BlockedRollback,
+                                PriceGuardDenied(String),
                                 ExpiredTerminal { persisted_sync: bool },
                             }
                             let guard_outcome = {
@@ -5396,7 +5429,8 @@ impl SmartOrderManager {
                                             || ctx_clone.risk_gate.restored_reconcile_required()
                                             || ctx_clone
                                                 .risk_gate
-                                                .startup_intent_cleanup_blocked());
+                                                .startup_intent_cleanup_blocked()
+                                            || ctx_clone.risk_gate.orphan_reconcile_required());
                                     if strategy_blocked || opening_blocked {
                                         if let Some(parent) = st.parents.get_mut(&parent_id_owned) {
                                             parent.rollback_undispatched_submit(
@@ -5408,19 +5442,68 @@ impl SmartOrderManager {
                                         }
                                         PreSendGuardOutcome::BlockedRollback
                                     } else {
-                                        st.children.insert(
-                                            cid,
-                                            ChildTrack {
-                                                parent_id: parent_id_owned.clone(),
-                                                allocated_notional: if reduce_only {
-                                                    Decimal::ZERO
+                                        // Re-validate the actual rounded child execution price
+                                        // against the CURRENT fresh two-sided orderbook after
+                                        // SQLite persistence waited, so a book that turned stale,
+                                        // wide, or adverse during DB lock contention NEVER
+                                        // dispatches to the venue.
+                                        let cached_quote =
+                                            ctx_clone.cache.borrow().quote(&inst_id).copied();
+                                        let mgr_quote = st.latest_quotes.get(&inst_id).copied();
+                                        let current_quote = match (mgr_quote, cached_quote) {
+                                            (Some(m), Some(c)) => {
+                                                if (c.ts_init, c.ts_event) > (m.ts_init, m.ts_event)
+                                                {
+                                                    Some(c)
                                                 } else {
-                                                    notional
+                                                    Some(m)
+                                                }
+                                            }
+                                            (Some(m), None) => Some(m),
+                                            (None, Some(c)) => Some(c),
+                                            (None, None) => None,
+                                        };
+                                        let post_wait_price_guard: Result<(), CommandError> = {
+                                            let checks = extract_opening_price_checks(
+                                                std::slice::from_ref(&order),
+                                                params.as_ref(),
+                                                &inst_cloned,
+                                                current_quote,
+                                            );
+                                            let book = ctx_clone
+                                                .order_book_freshness(inst_id, current_quote);
+                                            let cache = ctx_clone.cache.borrow();
+                                            let mut res = Ok(());
+                                            for check in &checks {
+                                                if let Err(err) = ctx_clone
+                                                    .risk_gate
+                                                    .check_opening_price_protection(
+                                                        &cache, check, &book, None,
+                                                    )
+                                                {
+                                                    res = Err(err);
+                                                    break;
+                                                }
+                                            }
+                                            res
+                                        };
+                                        if let Err(err) = post_wait_price_guard {
+                                            PreSendGuardOutcome::PriceGuardDenied(err.message)
+                                        } else {
+                                            st.children.insert(
+                                                cid,
+                                                ChildTrack {
+                                                    parent_id: parent_id_owned.clone(),
+                                                    allocated_notional: if reduce_only {
+                                                        Decimal::ZERO
+                                                    } else {
+                                                        notional
+                                                    },
+                                                    filled_notional: Decimal::ZERO,
                                                 },
-                                                filled_notional: Decimal::ZERO,
-                                            },
-                                        );
-                                        PreSendGuardOutcome::Allow
+                                            );
+                                            PreSendGuardOutcome::Allow
+                                        }
                                     }
                                 }
                             };
@@ -5437,6 +5520,26 @@ impl SmartOrderManager {
                                             notional,
                                         );
                                     }
+                                    mgr.wake_driver.notify_one();
+                                    mgr.state_notify.notify_waiters();
+                                    return;
+                                }
+                                PreSendGuardOutcome::PriceGuardDenied(reason) => {
+                                    if !reduce_only {
+                                        ctx_clone.risk_gate.settle_parent_child(
+                                            &parent_id_owned,
+                                            &cid,
+                                            Decimal::ZERO,
+                                            notional,
+                                        );
+                                    }
+                                    mgr.fail_child_sync(
+                                        &ctx_clone,
+                                        &parent_id_owned,
+                                        client_order_id_owned,
+                                        reason,
+                                        now_after,
+                                    );
                                     mgr.wake_driver.notify_one();
                                     mgr.state_notify.notify_waiters();
                                     return;

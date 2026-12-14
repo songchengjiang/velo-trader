@@ -234,6 +234,7 @@ fn evaluate_offline_paper_query(
                 state: RecoveryState::Disabled,
                 pending_count: 0,
                 native_unconfirmed_count: 0,
+                orphan_open_order_count: 0,
                 account_configured: false,
                 execution_connected: false,
                 last_error: None,
@@ -253,6 +254,11 @@ fn evaluate_offline_paper_query(
                     paused: false,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: Some(
+                        velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS,
+                    ),
+                    max_spread_bps: Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS),
                 },
             ));
         }

@@ -635,22 +635,6 @@ impl LiveNodeContext {
     /// Returns live [`RecoveryStatus`] reflecting `LiveNode` state, `OrderGate`s, and `VeloIntentDatabase`.
     #[must_use]
     pub fn recovery_status(&self) -> RecoveryStatus {
-        let state = match self.node_handle.state() {
-            NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
-            NodeState::Running => {
-                let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
-                if rec_ready && !self.risk_gate.account_reconcile_blocking() {
-                    RecoveryState::Ready
-                } else {
-                    RecoveryState::WaitingForReconciliation
-                }
-            }
-            _ => RecoveryState::Disabled,
-        };
-        let execution_connected = self
-            .connection_gate
-            .as_ref()
-            .is_some_and(|g| g.state().ready);
         let use_readonly = self.is_blocking_db_op_in_flight();
         let pending_count = self
             .intent_db
@@ -674,44 +658,13 @@ impl LiveNodeContext {
                 }
             })
             .map_or(0, |rows| rows.len() as u32);
-        let nuke_task = self
-            .nuke_state
-            .status_summary(self.risk_gate.settings().paused);
-        RecoveryStatus {
-            state,
-            pending_count,
-            native_unconfirmed_count,
-            account_configured: self.connection_gate.is_some(),
-            execution_connected,
-            last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
-                self.smart_order_manager()
-                    .and_then(|mgr| mgr.last_deferred_recovery_error())
-            }),
-            db: self.db_health(),
-            nuke_task,
-        }
+        self.recovery_status_with_counts(pending_count, native_unconfirmed_count)
     }
 
     /// Non-blocking async variant of [`Self::recovery_status`] for IPC handlers on `LocalSet`:
     /// uses immediate WAL read-only snapshots whenever any blocking DB op is in flight, and
     /// offloads FIFO reads onto `spawn_blocking` otherwise so `LocalSet` never stalls.
     pub async fn recovery_status_async(&self) -> RecoveryStatus {
-        let state = match self.node_handle.state() {
-            NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
-            NodeState::Running => {
-                let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
-                if rec_ready && !self.risk_gate.account_reconcile_blocking() {
-                    RecoveryState::Ready
-                } else {
-                    RecoveryState::WaitingForReconciliation
-                }
-            }
-            _ => RecoveryState::Disabled,
-        };
-        let execution_connected = self
-            .connection_gate
-            .as_ref()
-            .is_some_and(|g| g.state().ready);
         let (pending_count, native_unconfirmed_count) = match self.intent_db.clone() {
             Some(db) if self.is_blocking_db_op_in_flight() => (
                 db.list_order_intents_readonly()
@@ -736,6 +689,35 @@ impl LiveNodeContext {
             .unwrap_or((0, 0)),
             None => (0, 0),
         };
+        self.recovery_status_with_counts(pending_count, native_unconfirmed_count)
+    }
+
+    // Sample readiness and diagnostics together, after any asynchronous SQLite reads.
+    fn recovery_status_with_counts(
+        &self,
+        pending_count: u32,
+        native_unconfirmed_count: u32,
+    ) -> RecoveryStatus {
+        let state = match self.node_handle.state() {
+            NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
+            NodeState::Running => {
+                let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
+                // The TWAP and open-order futures can clear their individual latches
+                // before their joined retry publishes its result and syncs RiskEngine.
+                let retry_pending = self.last_reconcile_error.borrow().is_some()
+                    && self.reconcile_lock.try_lock().is_err();
+                if rec_ready && !retry_pending && !self.risk_gate.account_reconcile_blocking() {
+                    RecoveryState::Ready
+                } else {
+                    RecoveryState::WaitingForReconciliation
+                }
+            }
+            _ => RecoveryState::Disabled,
+        };
+        let execution_connected = self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| g.state().ready);
         let nuke_task = self
             .nuke_state
             .status_summary(self.risk_gate.settings().paused);
@@ -743,6 +725,7 @@ impl LiveNodeContext {
             state,
             pending_count,
             native_unconfirmed_count,
+            orphan_open_order_count: self.risk_gate.orphan_open_order_count(),
             account_configured: self.connection_gate.is_some(),
             execution_connected,
             last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
@@ -751,6 +734,23 @@ impl LiveNodeContext {
             }),
             db: self.db_health(),
             nuke_task,
+        }
+    }
+
+    /// Builds a strict [`velo_engine_core::risk_gate::OrderBookFreshness`] snapshot from the
+    /// current realtime clock, market-data feed readiness gate, and two-sided quote.
+    #[must_use]
+    pub fn order_book_freshness(
+        &self,
+        _instrument_id: InstrumentId,
+        quote: Option<nautilus_model::data::QuoteTick>,
+    ) -> velo_engine_core::risk_gate::OrderBookFreshness {
+        let feed_ready = self.market_gate.as_ref().is_none_or(|g| g.state().ready);
+        velo_engine_core::risk_gate::OrderBookFreshness {
+            quote,
+            now_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
+            feed_connected: feed_ready,
+            sequence_recovered: feed_ready,
         }
     }
 

@@ -464,7 +464,10 @@ async fn spawn_mock_http_server(
                         };
                         json!({
                             "coin": coin,
-                            "time": 1_700_000_000_000u64,
+                            "time": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
                             "levels": [
                                 [{ "px": bid, "sz": "2.0", "n": 1 }],
                                 [{ "px": ask, "sz": "2.0", "n": 1 }]
@@ -981,6 +984,9 @@ where
             preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: None,
@@ -1264,16 +1270,9 @@ fn scenario_2_conservative_external_order_isolation_and_force_close_all() {
     let db_path = dir.path().join("scenario2.sqlite3");
     let external_oid = 777_001u64;
     let state = MockVenueState::new(Decimal::new(20, 3)); // 0.020 BTC unattributed external position
-    state.open_orders.lock().unwrap().push(MockOpenOrder {
-        oid: external_oid,
-        cloid: None,
-        coin: "BTC".into(),
-        side: "A".into(),
-        limit_px: "55000.0".into(),
-        sz: "0.015".into(),
-    });
 
-    // Session 1: Place 1 Velo order alongside the external order + unattributed position, then
+    // Session 1: Place 1 Velo order, then add an external venue order alongside the unattributed
+    // position (Pillar 2 blocks new opening orders if an orphan already exists at startup), then
     // run conservative `nuke --all`.
     run_with_mock_venue(
         Arc::clone(&state),
@@ -1283,6 +1282,14 @@ fn scenario_2_conservative_external_order_isolation_and_force_close_all() {
             ctx.execute_manual_command(&velo_limit, Some("BTC"))
                 .await
                 .expect("place Velo limit order");
+            state.open_orders.lock().unwrap().push(MockOpenOrder {
+                oid: external_oid,
+                cloid: None,
+                coin: "BTC".into(),
+                side: "A".into(),
+                limit_px: "55000.0".into(),
+                sz: "0.015".into(),
+            });
             assert_eq!(state.open_order_count(), 2);
 
             let before_actions = state.actions().len();
@@ -1859,7 +1866,8 @@ fn scenario_5_controlled_restore_owner_epoch_and_reconcile_interact_fail_closed_
 
     // 1. Create epoch-1 DB and take a clean backup before any nuke.
     {
-        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let db =
+            VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id).unwrap();
         assert_eq!(db.owner_epoch(), 1);
         db.backup_to(&backup_path).unwrap();
     }

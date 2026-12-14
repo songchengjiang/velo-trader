@@ -112,6 +112,9 @@ pub struct LiveNodeHostConfig {
     pub preopened_intent_db: Option<VeloIntentDatabase>,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    pub max_account_exposure: Option<Decimal>,
+    pub max_adverse_price_bps: Option<u32>,
+    pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
     /// When `true`, stage risk-limit overrides in memory without writing SQLite during `build()`
     /// until `RiskAdmissionGate::commit_staged_risk_limits()` is called after readiness succeeds.
