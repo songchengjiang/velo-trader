@@ -158,6 +158,10 @@ pub struct BacktestStepInput {
     pub bar: Option<Bar>,
 }
 
+/// One completion per buffered cancel or amend. Both the bridge and the
+/// originating strategy core hold the same slot until dispatch or run end.
+pub type BacktestActionReceipt = Arc<std::sync::OnceLock<Result<(), CommandError>>>;
+
 /// Buffered command emitted by TS during frame `k`, scheduled for submission on frame `k+1`
 /// (or later when optional `latency_ms > 0`).
 #[derive(Clone, Debug)]
@@ -179,6 +183,7 @@ pub enum BufferedStrategyCommand {
         risk: Vec<ProposedRiskOrder>,
     },
     CancelOrder {
+        receipt: BacktestActionReceipt,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     },
@@ -186,6 +191,7 @@ pub enum BufferedStrategyCommand {
         instrument_id: InstrumentId,
     },
     ModifyOrder {
+        receipt: BacktestActionReceipt,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         quantity: Option<Quantity>,
@@ -963,6 +969,30 @@ impl VeloStrategyBridge {
                 })
     }
 
+    fn check_backtest_order(
+        &self,
+        id: InstrumentId,
+        cid: ClientOrderId,
+    ) -> Result<(), CommandError> {
+        if !self.owns_order(id, cid) {
+            return Err(CommandError::new(
+                "order_not_owned",
+                "Order outside the strategy binding",
+            ));
+        }
+        if DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&cid)
+            .is_none_or(|o| o.is_closed())
+        {
+            return Err(CommandError::new(
+                "order_not_open",
+                "Order is no longer active",
+            ));
+        }
+        Ok(())
+    }
+
     /// Cancels an order owned by this live strategy.
     ///
     /// # Errors
@@ -1693,15 +1723,13 @@ impl VeloStrategyBridge {
                 BufferedStrategyCommand::CancelOrder {
                     instrument_id,
                     client_order_id,
+                    receipt,
                 } => {
-                    if !self.owns_order(instrument_id, client_order_id) {
-                        continue;
-                    }
-                    if let Err(err) = Strategy::cancel_order(self, client_order_id, None, None) {
-                        eprintln!(
-                            "velod bridge: backtest cancel_order {client_order_id} failed: {err}"
-                        );
-                    }
+                    receipt.get_or_init(|| {
+                        self.check_backtest_order(instrument_id, client_order_id)?;
+                        Strategy::cancel_order(self, client_order_id, None, None)
+                            .map_err(|err| CommandError::new("cancel_failed", err.to_string()))
+                    });
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
                     if instrument_id != self.subscriptions.instrument_id {
@@ -1751,26 +1779,24 @@ impl VeloStrategyBridge {
                 BufferedStrategyCommand::ModifyOrder {
                     instrument_id,
                     client_order_id,
+                    receipt,
                     quantity,
                     price,
                     trigger_price,
                 } => {
-                    if !self.owns_order(instrument_id, client_order_id) {
-                        continue;
-                    }
-                    if let Err(err) = Strategy::modify_order(
-                        self,
-                        client_order_id,
-                        quantity,
-                        price,
-                        trigger_price,
-                        None,
-                        None,
-                    ) {
-                        eprintln!(
-                            "velod bridge: backtest modify_order {client_order_id} failed: {err}"
-                        );
-                    }
+                    receipt.get_or_init(|| {
+                        self.check_backtest_order(instrument_id, client_order_id)?;
+                        Strategy::modify_order(
+                            self,
+                            client_order_id,
+                            quantity,
+                            price,
+                            trigger_price,
+                            None,
+                            None,
+                        )
+                        .map_err(|err| CommandError::new("amend_failed", err.to_string()))
+                    });
                 }
                 BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {
                     if !self.smart_orders_allowed() {

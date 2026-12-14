@@ -34,7 +34,10 @@ use velo_command::{
 
 use crate::{
     backtest_host::{SharedReplaySmartOrders, validate_historical_instrument},
-    bridge::{BacktestCommandRejection, BacktestSmartOrderOutcome, BufferedStrategyCommand},
+    bridge::{
+        BacktestActionReceipt, BacktestCommandRejection, BacktestSmartOrderOutcome,
+        BufferedStrategyCommand,
+    },
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
 };
 
@@ -183,6 +186,7 @@ pub struct BacktestStrategyCore {
     settled_trade_ok: BoundedTradeOutcomeHistory,
     queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
     in_flight_trades: Vec<InFlightBacktestTrade>,
+    pending_actions: Vec<(u32, BacktestActionReceipt)>,
     in_flight_smart_trades: HashSet<u32>,
     settled_smart_outcomes: VecDeque<BacktestSmartOrderOutcome>,
     pending_startup_commands: Vec<BufferedStrategyCommand>,
@@ -199,6 +203,7 @@ impl BacktestStrategyCore {
             settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
             queued_trades: VecDeque::new(),
             in_flight_trades: Vec::new(),
+            pending_actions: Vec::new(),
             in_flight_smart_trades: HashSet::new(),
             settled_smart_outcomes: VecDeque::new(),
             pending_startup_commands: Vec::new(),
@@ -295,6 +300,10 @@ impl BacktestStrategyCore {
 
     fn is_trade_pending(&self, id: u32) -> bool {
         self.in_flight_trades.iter().any(|t| t.id == id)
+            || self
+                .pending_actions
+                .iter()
+                .any(|(pending, _)| *pending == id)
             || self.in_flight_smart_trades.contains(&id)
             || self.queued_trades.iter().any(|(qid, _, _)| *qid == id)
     }
@@ -413,6 +422,28 @@ impl BacktestStrategyCore {
         self.in_flight_trades = remaining;
 
         let mut logs = Vec::new();
+        // An action is successful only after the bridge rechecks ownership
+        // (including epochs) and dispatches it. Keep dependents pinned until then.
+        let dispatched: Vec<_> = self
+            .pending_actions
+            .extract_if(.., |(_, receipt)| receipt.get().is_some())
+            .collect();
+        for (id, receipt) in dispatched {
+            let status = receipt.get().expect("selected completed action");
+            self.record_settled(id, status.is_ok());
+            let result = match status {
+                Ok(()) => StrategyTradeResult::Ok {
+                    data: json!({"simulated":true}),
+                    dependency_succeeded: true,
+                },
+                Err(error) => StrategyTradeResult::Error {
+                    error: error.clone(),
+                },
+            };
+            let outcome = deliver_trade_result(id, result)?;
+            self.queued_trades.extend(outcome.queued_trades);
+            logs.extend(outcome.logs);
+        }
         while let Some(smart_outcome) = self.settled_smart_outcomes.pop_front() {
             self.in_flight_smart_trades.remove(&smart_outcome.trade_id);
             let (trade_result, ok) = match smart_outcome.result {
@@ -527,6 +558,13 @@ impl BacktestStrategyCore {
                 ts_event_ns,
             ) {
                 Ok(cmd) => {
+                    if let BufferedStrategyCommand::CancelOrder { receipt, .. }
+                    | BufferedStrategyCommand::ModifyOrder { receipt, .. } = &cmd
+                    {
+                        self.pending_actions.push((id, receipt.clone()));
+                        commands.push(cmd);
+                        continue;
+                    }
                     let is_smart_trade = matches!(
                         &cmd,
                         BufferedStrategyCommand::SubmitSmartOrder { .. }
@@ -604,6 +642,7 @@ impl BacktestStrategyCore {
         let mut logs = Vec::new();
         for _round in 0..64 {
             if self.in_flight_trades.is_empty()
+                && self.pending_actions.is_empty()
                 && self.in_flight_smart_trades.is_empty()
                 && self.queued_trades.is_empty()
             {
@@ -623,6 +662,20 @@ impl BacktestStrategyCore {
                     }
                 };
                 let outcome = deliver_trade_result(trade.id, result)?;
+                self.queued_trades.extend(outcome.queued_trades);
+                logs.extend(outcome.logs);
+            }
+            for (id, _) in std::mem::take(&mut self.pending_actions) {
+                self.record_settled(id, false);
+                let outcome = deliver_trade_result(
+                    id,
+                    StrategyTradeResult::Error {
+                        error: CommandError::new(
+                            "backtest_ended_unsubmitted",
+                            "Historical run ended before cancel or amend dispatch",
+                        ),
+                    },
+                )?;
                 self.queued_trades.extend(outcome.queued_trades);
                 logs.extend(outcome.logs);
             }
@@ -747,9 +800,24 @@ pub fn plan_backtest_trade_with_id(
         },
     )?;
 
+    if let Some(cache) = cache
+        && let PlannedStrategyTrade::Cancel { client_order_id }
+        | PlannedStrategyTrade::Amend {
+            client_order_id, ..
+        } = &planned
+        && cache
+            .order(client_order_id)
+            .is_none_or(|o| o.instrument_id() != instrument.id() || o.strategy_id() != strategy_id)
+    {
+        return Err(CommandError::new(
+            "order_not_owned",
+            "Order outside the strategy binding",
+        ));
+    }
     match planned {
         PlannedStrategyTrade::Cancel { client_order_id } => {
             Ok(BufferedStrategyCommand::CancelOrder {
+                receipt: Default::default(),
                 instrument_id: instrument.id(),
                 client_order_id,
             })
@@ -779,6 +847,7 @@ pub fn plan_backtest_trade_with_id(
                 None => None,
             };
             Ok(BufferedStrategyCommand::ModifyOrder {
+                receipt: Default::default(),
                 instrument_id: instrument.id(),
                 client_order_id,
                 quantity: total_quantity,

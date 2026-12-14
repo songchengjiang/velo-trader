@@ -1448,15 +1448,113 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
 
 #[test]
 fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
-    check_cancel_scope("{ all_owned: true }", true);
+    check_cancel_scope("{ all_owned: true }", Stamp::Current);
 }
 
 #[test]
 fn cancel_all_instrument_preserves_other_instance_and_manual_desk() {
-    check_cancel_scope(r#"{ instrument: "BTC-USD-PERP.HYPERLIQUID" }"#, false);
+    check_cancel_scope(
+        r#"{ instrument: "BTC-USD-PERP.HYPERLIQUID" }"#,
+        Stamp::Absent,
+    );
 }
 
-fn check_cancel_scope(scope: &str, with_epochs: bool) {
+#[derive(Clone, Copy)]
+enum Stamp {
+    Absent,
+    Current,
+    ChangedBeforeDispatch,
+}
+
+fn check_cancel_scope(scope: &str, stamp: Stamp) {
+    check_order_action(
+        &format!("ctx.trade.cancelAll({scope});"),
+        stamp,
+        true,
+        90,
+        0,
+        &[],
+    );
+}
+
+#[test]
+fn order_action_receipts_and_dependencies_follow_ownership() {
+    let source = r#"
+        const others=ctx.query.orders().filter(o => Number(o.price)!==90);
+        for (const o of others) {
+            const order_id=o.client_order_id;
+            const receipt=ctx.trade.cancel({order_id});
+            receipt.then(ok,denied);
+            ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
+            ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+        }
+    "#;
+    for epochs in [Stamp::Absent, Stamp::Current] {
+        check_order_action(source, epochs, false, 90, 0, &["order_not_owned"; 4]);
+    }
+}
+
+#[test]
+fn order_action_receipts_accept_owned_and_reject_wrong_target() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.cancel({order_id});
+        receipt.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+    "#,
+        Stamp::Current,
+        true,
+        90,
+        1,
+        &["ok"],
+    );
+    check_order_action(
+        r#"ctx.trade.amend({order_id,price:"88"}).then(ok,denied);"#,
+        Stamp::Current,
+        false,
+        88,
+        0,
+        &["ok"],
+    );
+    check_order_action(
+        r#"
+        const instrument="ETH-USD-PERP.HYPERLIQUID";
+        ctx.trade.cancel({order_id,instrument}).then(ok,denied);
+        ctx.trade.amend({order_id,instrument,price:"88"}).then(ok,denied);
+    "#,
+        Stamp::Absent,
+        false,
+        90,
+        0,
+        &["denied"; 2],
+    );
+}
+
+#[test]
+fn order_action_receipts_recheck_run_stamp_at_dispatch() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.cancel({order_id});
+        receipt.then(ok,denied);
+        ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+        "#,
+        Stamp::ChangedBeforeDispatch,
+        false,
+        90,
+        0,
+        &["order_not_owned"; 2],
+    );
+}
+
+fn check_order_action(
+    scope: &str,
+    stamp: Stamp,
+    canceled: bool,
+    expected_price: u32,
+    dependencies: usize,
+    receipts: &[&str],
+) {
     use nautilus_common::actor::registry::try_get_actor_unchecked;
     use nautilus_model::{enums::OrderStatus, orders::Order};
     use velo_engine_core::{
@@ -1486,22 +1584,23 @@ fn check_cancel_scope(scope: &str, with_epochs: bool) {
     let stamps = velo_engine_core::bridge::SharedOrderInstanceStamps::default();
     for sid in [caller, peer] {
         let path = tmp.path().join(format!("{sid}.ts"));
-        let cancel = if sid == caller {
-            format!("ctx.trade.cancelAll({scope});")
-        } else {
-            String::new()
-        };
+        let cancel = if sid == caller { scope } else { "" };
         let source = r#"
             let n = 0;
             export default {
               on_quote(ctx) {
                 ++n;
-                if (n === 1) ctx.trade.limit({ side:"BUY", price:"90", amount:"1" });
-                if (n === 4) { CANCEL }
+                if (n === 1) ctx.trade.limit({ side:"BUY", price:"PX", amount:"1" });
+                if (n === 4 && "PX" === "90") {
+                    const ok=()=>ctx.log("ok"), denied=e=>ctx.log(e.code ?? "denied");
+                    const order_id=ctx.query.orders().find(o=>Number(o.price)===90).client_order_id;
+                    CANCEL
+                }
               }
             };
         "#
-        .replace("CANCEL", &cancel);
+        .replace("PX", if sid == caller { "90" } else { "92" })
+        .replace("CANCEL", cancel);
         fs::write(&path, source).unwrap();
         let (staged, hash) = stage_strategy_file(&path, None).unwrap();
         let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), inst_id, hash);
@@ -1526,7 +1625,7 @@ fn check_cancel_scope(scope: &str, with_epochs: bool) {
             gate.clone(),
             BridgeTelemetry::default(),
         );
-        if with_epochs {
+        if !matches!(stamp, Stamp::Absent) {
             bridge = bridge.with_instance_filter(InstanceEventFilter {
                 identity: StrategyInstanceIdentity {
                     owner_strategy_id: sid,
@@ -1608,17 +1707,47 @@ fn check_cancel_scope(scope: &str, with_epochs: bool) {
             }
             assert!(accepted.iter().all(|x| x.2 == accepted[0].2));
         }
+        if n == 4 && matches!(stamp, Stamp::ChangedBeforeDispatch) {
+            assert!(statuses[0].borrow().recent_logs.is_empty());
+            let mut stamps = stamps.borrow_mut();
+            let current = stamps.get_mut(&accepted[0].1).unwrap();
+            assert_eq!(current.owner_strategy_id, caller);
+            assert_eq!(current.run_epoch, 1);
+            current.run_epoch = 0;
+        }
     }
     for (sid, cid, _) in accepted {
         let cache = engine.kernel().cache.borrow();
         let order = cache.order(&cid).unwrap();
-        let expected = if sid == caller {
+        let expected = if sid == caller && canceled {
             OrderStatus::Canceled
         } else {
             OrderStatus::Accepted
         };
         assert_eq!(order.status(), expected, "{sid} {cid} scope={scope}");
+        let price = if sid == manual {
+            91
+        } else if sid == peer {
+            92
+        } else {
+            expected_price
+        };
+        assert_eq!(order.price().unwrap().as_f64(), f64::from(price));
     }
+    let count = engine
+        .kernel()
+        .cache
+        .borrow()
+        .orders(None, Some(&inst_id), Some(&caller), None, None)
+        .iter()
+        .filter(|o| o.price().is_some_and(|p| p.as_f64() == 87.0))
+        .count();
+    assert_eq!(
+        statuses[0].borrow().recent_logs,
+        receipts,
+        "dependent orders: {count}"
+    );
+    assert_eq!(count, dependencies);
     engine.end().unwrap();
     engine.dispose();
 }
