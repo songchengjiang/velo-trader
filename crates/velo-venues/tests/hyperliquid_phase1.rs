@@ -3021,3 +3021,164 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
         "capped fill history must NEVER clamp reduce-only IOC filled_qty"
     );
 }
+
+// Drive real WS decoding, dispatch and cached orders. Delay the second receipt
+// across FIFO eviction while the first order already has its fill in the cache.
+#[tokio::test(flavor = "current_thread")]
+async fn fill_identity_survives_applied_and_in_flight_stream_pressure() {
+    use nautilus_common::msgbus::publish_order_event;
+    const BURST: usize = 10_002;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = format!("ws://{}", listener.local_addr().unwrap());
+    let (send, mut recv) = mpsc::channel::<Vec<Value>>(1);
+    let (ids_tx, ids_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut ids = vec![];
+        for oid in 1..=3 {
+            let post = next_ws_post(&mut socket).await;
+            ids.push(post["request"]["payload"]["action"]["orders"][0]["c"].clone());
+            send_post_ok(
+                &mut socket,
+                &post["id"],
+                json!({"type":"order","data":{"statuses":[{"resting":{"oid":oid}}]}}),
+            )
+            .await;
+            let accepted = json!({"channel":"orderUpdates","data":[{
+                "order":{"coin":"BTC","side":"A","oid":oid,"cloid":ids.last().unwrap(),
+                    "origSz":"11.000","sz":"11.000","limitPx":"49000","timestamp":1700000000000_u64},
+                "status":"open","statusTimestamp":1700000000000_u64
+            }]});
+            socket
+                .send(Message::Text(accepted.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ids_tx.send(ids).unwrap();
+        while let Some(rows) = recv.recv().await {
+            let body = json!({"channel":"userEvents","data":{"fills":rows}});
+            socket
+                .send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let mut h = build_connected_harness(ws, spawn_mock_info_server(None).await, 8, 5, true).await;
+    let accept = |event: OrderEventAny| {
+        h.cache
+            .borrow_mut()
+            .order_mut(&event.client_order_id())
+            .unwrap()
+            .apply(event.clone())
+            .unwrap();
+        publish_order_event("events.order.VELO-MANUAL-001".into(), &event);
+    };
+    for id in ["ACK", "INFLIGHT", "LOAD"] {
+        let order = make_limit_order(id, OrderSide::Sell, "11.000", "49000", false);
+        h.cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        h.client
+            .submit_order(SubmitOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+        accept(next_order_event(&mut h.exec_rx).await);
+        accept(next_order_event(&mut h.exec_rx).await);
+    }
+    eprintln!("accepted 3 GTCs");
+    let ids = ids_rx.await.unwrap();
+    let row = |oid: u64, tid: u64| {
+        let mut f = make_fill_row(oid, tid, "0.001", "50000", 1_700_000_000_000 + tid);
+        f["cloid"] = ids[oid as usize - 1].clone();
+        f
+    };
+    let pair = [row(1, 1), row(2, 2)];
+    send.send(pair.to_vec()).await.unwrap();
+    accept(next_order_event(&mut h.exec_rx).await);
+    let delayed = next_order_event(&mut h.exec_rx).await;
+    // A downstream receipt for every load fill, not just a stream of rejected rows.
+    for first in (0..BURST).step_by(250) {
+        let end = BURST.min(first + 250);
+        send.send((first..end).map(|i| row(3, 3 + i as u64)).collect())
+            .await
+            .unwrap();
+        for _ in first..end {
+            let event = next_order_event(&mut h.exec_rx).await;
+            assert_eq!(event.client_order_id(), ClientOrderId::from("LOAD"));
+            accept(event);
+        }
+    }
+    let mut replay = pair.to_vec();
+    for original in pair {
+        let mut alias = original.clone();
+        alias["sz"] = json!("0.0010");
+        let mut conflict = alias.clone();
+        conflict["fee"] = json!("0.02");
+        replay.push(alias);
+        send.send(vec![conflict]).await.unwrap();
+    }
+    send.send(replay.clone()).await.unwrap();
+    send.send(vec![row(3, 20_000)]).await.unwrap();
+    eprintln!("applied {BURST} pressure fills before the barrier");
+    let fence = next_order_event(&mut h.exec_rx).await;
+    assert_eq!(fence.client_order_id(), ClientOrderId::from("LOAD"));
+    accept(fence);
+    accept(delayed);
+    send.send(replay).await.unwrap();
+    for (oid, id) in [(1, "ACK"), (2, "INFLIGHT")] {
+        eprintln!("split {id}");
+        let mut split = row(oid, oid);
+        split["startPosition"] = json!("0.099");
+        send.send(vec![split]).await.unwrap();
+        accept(next_order_event(&mut h.exec_rx).await);
+        let order = h
+            .cache
+            .borrow()
+            .try_order_owned(&ClientOrderId::from(id))
+            .unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("0.002"));
+        assert_eq!(order.trade_ids().len(), 2);
+        for (id, start) in order.trade_ids().into_iter().zip(["0.1", "0.099"]) {
+            let raw = row(oid, oid);
+            assert_eq!(
+                *id,
+                nautilus_hyperliquid::common::parse::make_fill_trade_id(
+                    raw["hash"].as_str().unwrap(),
+                    oid,
+                    "50000".parse().unwrap(),
+                    "0.001".parse().unwrap(),
+                    raw["time"].as_u64().unwrap(),
+                    start.parse().unwrap()
+                )
+            );
+        }
+        assert_ne!(order.trade_ids()[0], order.trade_ids()[1]);
+    }
+    assert_eq!(
+        h.cache
+            .borrow()
+            .order(&ClientOrderId::from("LOAD"))
+            .unwrap()
+            .trade_ids()
+            .len(),
+        BURST + 1
+    );
+    h.client.disconnect().await.unwrap();
+    drop(send);
+    server.await.unwrap();
+}

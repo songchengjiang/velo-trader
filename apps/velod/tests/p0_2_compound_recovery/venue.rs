@@ -603,6 +603,11 @@ impl Venue {
             ledger.orders.remove(&oid);
         }
         // Only older, unfilled GTC cancellations pad the history window.
+        // Keep padding outside the reconnect margin. Replaying 1,998
+        // unrelated cancellations would exceed the history IPC response cap.
+        if ledger.orders.len() > 1 {
+            prior.time -= 120_000;
+        }
         prior.tif = "Gtc".into();
         prior.reduce_only = false;
         prior.status = "canceled";
@@ -623,6 +628,45 @@ impl Venue {
     // execution or mutate clearinghouse balances for a duplicate.
     pub fn replace_fill_row(&self, tid: u64, row: Value) -> Value {
         self.ledger.lock().unwrap().fills.insert(tid, row).unwrap()
+    }
+
+    pub fn seed_opening_fill(&self, cloid: &str, tid: u64) -> u64 {
+        self.seed_external_order(cloid);
+        let mut ledger = self.ledger.lock().unwrap();
+        let (&oid, order) = ledger.orders.first_key_value().unwrap();
+        let size = order.quantity;
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        order.quantity += size;
+        order.remaining += size;
+        ledger.fill(oid, tid, size);
+        ledger.terminal(oid, "canceled");
+        oid
+    }
+
+    pub fn toggle_fill(&self, row: &Value, visible: bool) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let tid = row["tid"].as_u64().unwrap();
+        if visible {
+            assert!(ledger.fills.insert(tid, row.clone()).is_none());
+        } else {
+            assert_eq!(ledger.fills.remove(&tid).as_ref(), Some(row));
+        }
+    }
+
+    // A contradictory historical IOC whose subsequent stream traffic must
+    // churn the parser FIFO without affecting either real order.
+    pub fn rejected_stream(&self, mut order: Order, mut row: Value) -> Value {
+        let mut ledger = self.ledger.lock().unwrap();
+        order.oid += 1_000;
+        order.cloid = format!("0x{:032x}", order.oid);
+        ledger.historical_sample.push(order.clipped_ioc().update());
+        row["oid"] = json!(order.oid);
+        row["cloid"] = json!(order.cloid);
+        row["startPosition"] = json!("0.005001");
+        ledger.fills.insert(9_000_000, row.clone());
+        row["startPosition"] = json!("0.00500");
+        row["sz"] = json!("0.00001");
+        row
     }
 
     pub fn set_ioc_attributes(&self, oid: u64, reduce_only: bool, tif: &str) {

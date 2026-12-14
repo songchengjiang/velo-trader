@@ -122,6 +122,9 @@ const RECONNECT_RECOVERY_MARGIN: DurationNanos = DurationNanos::from_secs(30);
 // The history endpoints can lag the live state by seconds, so recovery reads them again after this
 const RECONNECT_FOLLOW_UP_DELAY: Duration = Duration::from_secs(5);
 
+// Preserve the expected CLOID across empty or contradictory later snapshots.
+type DeferredIocs = Arc<dashmap::DashMap<VenueOrderId, Option<ClientOrderId>>>;
+
 #[derive(Debug)]
 pub struct HyperliquidExecutionClient {
     core: ExecutionClientCore,
@@ -131,6 +134,7 @@ pub struct HyperliquidExecutionClient {
     http_client: HyperliquidHttpClient,
     ws_client: HyperliquidWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
+    fill_subscription: Option<crate::common::fills::FillSubscription>,
     instruments_pending: Rc<RefCell<Option<Vec<InstrumentAny>>>>,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -138,7 +142,7 @@ pub struct HyperliquidExecutionClient {
     ws_dispatch_state: Arc<WsDispatchState>,
     // The position snapshot already includes these rejected historical legs.
     // A late individual event cannot resolve their contradictory evidence.
-    deferred_iocs: Arc<dashmap::DashSet<VenueOrderId>>,
+    deferred_iocs: DeferredIocs,
     staged_brackets: Arc<Mutex<StagedBracketState>>,
     outcome_settlement_tracker: Arc<Mutex<OutcomeSettlementTracker>>,
     velo_gates: HyperliquidExecutionGates,
@@ -594,6 +598,7 @@ impl HyperliquidExecutionClient {
             http_client,
             ws_client,
             instrument_subscription: None,
+            fill_subscription: None,
             instruments_pending: Rc::new(RefCell::new(Some(Vec::new()))),
             session_tasks,
             pending_tasks,
@@ -804,6 +809,8 @@ impl HyperliquidExecutionClient {
             http_client: self.http_client.clone(),
             ws_client: self.ws_client.clone(),
             account_address: self.get_account_address()?,
+            deferred_iocs: self.deferred_iocs.clone(),
+            started: self.core.is_started(),
             clamped_order_reports: Arc::clone(&self.clamped_order_reports),
         })
     }
@@ -1130,6 +1137,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let sender = get_exec_event_sender();
         self.emitter.set_sender(sender);
+        self.fill_subscription = Some(self.http_client.fill_ids.subscribe(self.core.clone()));
         self.core.set_started();
 
         log::info!(
@@ -1145,6 +1153,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.fill_subscription.take();
         if self.instrument_subscription.take().is_some() {
             // The subscription can miss instrument updates until the next bootstrap
             self.instruments_pending
@@ -2525,6 +2534,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let close_ioc = dispatch_state
             .lookup_context(&client_order_id)
             .filter(|ctx| ctx.is_reduce_only && ctx.time_in_force == TimeInForce::Ioc);
+        let deferred = self.deferred_iocs.clone();
         self.spawn_task("query_order", async move {
             // Search open orders by cloid first so modify/cancel-replace
             // resolves to the live replacement rather than a stale cached oid.
@@ -2534,6 +2544,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .request_order_status_report_by_client_order_id(&account_address, &client_order_id)
                 .await
             {
+                Ok(Some(report)) if deferred.contains_key(&report.venue_order_id) => return Ok(()),
                 Ok(Some(report)) if close_ioc.is_some() && !report.filled_qty.is_zero() => Some(report),
                 Ok(Some(report)) => {
                     promote_replacement_from_query(
@@ -2577,6 +2588,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             };
 
             match result {
+                Ok(Some(report)) if deferred.contains_key(&report.venue_order_id) => return Ok(()),
                 Ok(Some(mut report)) => {
                     if let Some(context) = close_ioc
                         && !report.filled_qty.is_zero()
@@ -2874,6 +2886,22 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .info_historical_orders(&account_address)
             .await
             .context("failed to fetch historical orders for mass status")?;
+        // Check the local submission independently of fill availability, lookback
+        // and historical deduplication. A later WS or query can race the REST reads.
+        let mut invalid = ahash::AHashSet::new();
+        let historical_sweep = self
+            .http_client
+            .checked_historical_reports(historical_orders.clone(), None, |report| {
+                if let Some(cid) = self.conflicting_local_ioc(report) {
+                    let oid = report.venue_order_id;
+                    log::warn!("Deferring history inconsistent with submitted IOC {oid}");
+                    let expected = Cloid::from_client_order_id(cid).to_hex();
+                    self.deferred_iocs
+                        .insert(oid, Some(ClientOrderId::new(expected)));
+                    invalid.insert(oid);
+                }
+            })
+            .context("failed to generate historical order status reports")?;
         let fills_response = self
             .http_client
             .info_user_fills(&account_address)
@@ -2912,16 +2940,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .request_order_status_reports_for_dexes(&account_address, None, &dexes)
             .await
             .context("failed to generate order status reports")?;
-        let fill_sweep = self
-            .http_client
-            .fill_reports_from_response(fills_response.clone(), None)
-            .context("failed to generate fill reports")?;
         let position_sweep = self
             .http_client
             .request_position_status_reports_for_dexes(&account_address, None, &dexes)
             .await
             .context("failed to generate position status reports")?;
 
+        let fill_sweep = self
+            .http_client
+            .fill_reports_from_response(fills_response.clone(), None)
+            .context("failed to generate fill reports")?;
         // Per-order fill totals from the whole fill history, before any lookback trim, and only
         // when that history is complete
         let fill_totals = (fill_sweep.complete && !fills_capped)
@@ -2941,7 +2969,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             fill_reports.retain(|r| r.ts_event >= start);
         }
 
-        if !fill_reports.is_empty() || !fill_sweep.complete {
+        if !fill_reports.is_empty() || !fill_sweep.complete || !self.deferred_iocs.is_empty() {
             let filled_order_ids: ahash::AHashSet<_> = fill_reports
                 .iter()
                 .map(|report| report.venue_order_id)
@@ -2950,10 +2978,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .iter()
                 .map(|report| report.venue_order_id)
                 .collect();
-            let historical_sweep = self
-                .http_client
-                .historical_order_status_reports_from_response(historical_orders.clone(), None)
-                .context("failed to generate historical order status reports")?;
             reports_complete &= historical_sweep.complete;
             let mut historical_reports = historical_sweep.reports;
             // A rejected batch may have no parsed rows left. Still examine
@@ -2969,15 +2993,17 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             // A Filled IOC can describe only the venue-accepted leg. Validate it
             // before clamping or letting reconciliation resize the submitted order.
-            let mut invalid = ahash::AHashSet::new();
             historical_reports.retain_mut(|report| {
                 let oid = report.venue_order_id;
-                // Check the local submission before selecting a path by venue
-                // attributes. A contradictory terminal cannot become an ordinary
-                // order (or leak its fills through orphan reconciliation).
-                if self.conflicts_with_local_ioc(report) {
-                    log::warn!("Deferring history inconsistent with submitted IOC {oid}");
-                    invalid.insert(oid);
+                if invalid.contains(&oid)
+                    || self.deferred_iocs.get(&oid).is_some_and(|expected| {
+                        expected.is_some_and(|id| {
+                            !report.client_order_id.is_some_and(|actual| {
+                                id.as_str().eq_ignore_ascii_case(actual.as_str())
+                            })
+                        })
+                    })
+                {
                     return false;
                 }
                 if report.order_status != OrderStatus::Filled
@@ -2985,7 +3011,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     || report.time_in_force != TimeInForce::Ioc
                     || report.order_type != OrderType::Limit
                 {
-                    return filled_order_ids.contains(&oid);
+                    return filled_order_ids.contains(&oid)
+                        && !self.deferred_iocs.contains_key(&oid);
                 }
                 // A bounded account snapshot cannot prove absence. A present
                 // terminal leg can still account for every unit via unique trades.
@@ -2997,21 +3024,21 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     &order_reports,
                 ) {
                     log::warn!("Deferring reduce-only IOC {oid}: {err}");
-                    invalid.insert(oid);
+                    self.deferred_iocs
+                        .entry(oid)
+                        .or_insert(report.client_order_id);
                     return false;
                 }
                 self.deferred_iocs.remove(&oid);
                 true
             });
-            for &oid in &invalid {
-                self.deferred_iocs.insert(oid);
-            }
-            reports_complete &= invalid.is_empty();
+            reports_complete &= self.deferred_iocs.is_empty();
+            order_reports.retain(|r| !self.deferred_iocs.contains_key(&r.venue_order_id));
             // After the raw/parsed checks above, apply each physical trade once.
             let mut emitted = ahash::AHashSet::new();
             fill_reports.retain(|fill| {
                 let oid = fill.venue_order_id;
-                !invalid.contains(&oid) && emitted.insert((oid, fill.trade_id))
+                !self.deferred_iocs.contains_key(&oid) && emitted.insert((oid, fill.trade_id))
             });
 
             if let Some(fill_totals) = &fill_totals {
@@ -3029,6 +3056,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
         for report in &mut fill_reports {
             resolve_fill_report_cloid(&self.ws_client, report);
+            if self.core.is_started() {
+                self.http_client.fill_ids.handoff(report, false)?;
+            }
         }
 
         let mut mass_status = ExecutionMassStatus::new(
@@ -3055,14 +3085,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
 }
 
 impl HyperliquidExecutionClient {
-    fn conflicts_with_local_ioc(&self, report: &OrderStatusReport) -> bool {
+    fn conflicting_local_ioc(&self, report: &OrderStatusReport) -> Option<ClientOrderId> {
         let cache = self.core.cache();
         let cid = report.client_order_id.and_then(|id| {
             self.ws_client
                 .get_cloid_mapping(&Ustr::from(&id.as_str().to_ascii_lowercase()))
         });
         let owner = cache.client_order_id(&report.venue_order_id).copied();
-        [cid, owner].into_iter().flatten().any(|id| {
+        [cid, owner].into_iter().flatten().find(|&id| {
             cache.order(&id).is_some_and(|order| {
                 order.is_reduce_only()
                     && order.time_in_force() == TimeInForce::Ioc
@@ -3224,6 +3254,8 @@ impl HyperliquidExecutionClient {
 }
 
 struct HyperliquidReportClient {
+    started: bool,
+    deferred_iocs: DeferredIocs,
     http_client: HyperliquidHttpClient,
     ws_client: HyperliquidWebSocketClient,
     account_address: String,
@@ -3263,6 +3295,9 @@ impl HyperliquidReportClient {
                 .request_order_status_report_by_client_order_id(account_address, client_order_id)
                 .await
             {
+                Ok(Some(report)) if self.deferred_iocs.contains_key(&report.venue_order_id) => {
+                    return Ok(CollectedOrderReport::NotFound);
+                }
                 Ok(Some(report)) => {
                     log::debug!("Generated order status report for {client_order_id}");
                     return Ok(CollectedOrderReport::Cloid(report));
@@ -3304,6 +3339,12 @@ impl HyperliquidReportClient {
         };
 
         let mut report = result.context("failed to generate order status report")?;
+        if report
+            .as_ref()
+            .is_some_and(|r| self.deferred_iocs.contains_key(&r.venue_order_id))
+        {
+            return Ok(CollectedOrderReport::NotFound);
+        }
         if report.is_none()
             && let Some(e) = cloid_lookup_error
         {
@@ -3353,6 +3394,7 @@ impl HyperliquidReportClient {
             .await
             .context("failed to generate order status reports")?;
 
+        reports.retain(|r| !self.deferred_iocs.contains_key(&r.venue_order_id));
         for report in &mut reports {
             resolve_order_report_cloid(&self.ws_client, report);
         }
@@ -3375,6 +3417,7 @@ impl HyperliquidReportClient {
             .await
             .context("failed to generate fill reports")?;
 
+        reports.retain(|r| !self.deferred_iocs.contains_key(&r.venue_order_id));
         for report in &mut reports {
             resolve_fill_report_cloid(&self.ws_client, report);
         }
@@ -3395,6 +3438,11 @@ impl HyperliquidReportClient {
             reports
         };
 
+        if self.started {
+            for report in &reports {
+                self.http_client.fill_ids.handoff(report, false)?;
+            }
+        }
         log::debug!("Generated {} fill reports", reports.len());
         Ok(reports)
     }
@@ -3713,8 +3761,21 @@ impl HyperliquidExecutionClient {
                                     ExecutionReport::Order(r) => (r.instrument_id, r.venue_order_id),
                                 };
 
-                                if deferred_iocs.contains(&oid) || !http_client.allows_instrument(instrument_id) {
+                                if deferred_iocs.contains_key(&oid) || !http_client.allows_instrument(instrument_id) {
                                     continue;
+                                }
+
+                                if let ExecutionReport::Fill(fill) = &report {
+                                    let tracked = fill.client_order_id
+                                        .is_some_and(|cid| dispatch_state.lookup_context(&cid).is_some());
+                                    match http_client.fill_ids.handoff(fill, tracked) {
+                                        Ok(true) => {}
+                                        Ok(false) => continue,
+                                        Err(e) => {
+                                            log::warn!("Deferring fill for {oid}: {e}");
+                                            continue;
+                                        }
+                                    }
                                 }
 
                                 // orderUpdates can omit TIF and reduceOnly, or
@@ -4654,7 +4715,11 @@ async fn recover_query_order_fills(
     }
 
     for fill in fills {
-        emitter.send_fill_report(fill);
+        match http_client.fill_ids.handoff(&fill, false) {
+            Ok(true) => emitter.send_fill_report(fill),
+            Ok(false) => {}
+            Err(e) => log::warn!("Deferring query fill for {client_order_id}: {e}"),
+        }
     }
 }
 

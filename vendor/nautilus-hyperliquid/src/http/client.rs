@@ -2799,6 +2799,16 @@ impl HyperliquidHttpClient {
         entries: Vec<HyperliquidOrderStatusEntry>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<OrderStatusReport>> {
+        self.checked_historical_reports(entries, instrument_id, |_| {})
+    }
+
+    // Inspect each leg before choosing the most advanced report per OID.
+    pub(crate) fn checked_historical_reports(
+        &self,
+        entries: Vec<HyperliquidOrderStatusEntry>,
+        instrument_id: Option<InstrumentId>,
+        mut inspect: impl FnMut(&OrderStatusReport),
+    ) -> Result<ReportSweep<OrderStatusReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -2872,6 +2882,7 @@ impl HyperliquidHttpClient {
                 Ok(mut report) => {
                     report.order_type = historical_order_type;
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
+                    inspect(&report);
                     reports.push(report);
                 }
                 Err(e) => {
