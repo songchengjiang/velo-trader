@@ -137,6 +137,25 @@ impl ManualDeskWaiters {
         rx
     }
 
+    pub fn try_register_modify(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.modify_acks.contains_key(&client_order_id) {
+            anyhow::bail!(
+                "Order {client_order_id} already has an unconfirmed modify awaiting venue acknowledgment"
+            );
+        }
+        let (tx, rx) = oneshot::channel();
+        inner.modify_acks.insert(client_order_id, tx);
+        Ok(rx)
+    }
+
+    pub fn cancel_modify(&self, client_order_id: &ClientOrderId) {
+        self.inner.borrow_mut().modify_acks.remove(client_order_id);
+    }
+
     pub fn resolve_order(&self, client_order_id: &ClientOrderId, ack: ManualOrderAck) {
         if let Some(tx) = self.inner.borrow_mut().order_acks.remove(client_order_id) {
             let _ = tx.send(ack);
@@ -337,8 +356,13 @@ impl VeloManualDesk {
         client_id: Option<ClientId>,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let cid = order.client_order_id();
-        let rx = self.waiters.register_modify(cid);
-        Strategy::modify_order(self, cid, quantity, price, trigger_price, client_id, None)?;
+        let rx = self.waiters.try_register_modify(cid)?;
+        if let Err(err) =
+            Strategy::modify_order(self, cid, quantity, price, trigger_price, client_id, None)
+        {
+            self.waiters.cancel_modify(&cid);
+            return Err(err);
+        }
         Ok(rx)
     }
 
@@ -383,6 +407,12 @@ impl VeloManualDesk {
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
         self.risk_gate.release(client_order_id);
+        self.waiters.resolve_modify(
+            client_order_id,
+            ManualActionAck::Rejected(
+                "Order reached terminal state while modify was pending".to_owned(),
+            ),
+        );
         if let Some(store) = &self.intent_store {
             let _ = store.remove_order_intent(client_order_id);
         }
@@ -504,11 +534,13 @@ nautilus_strategy!(VeloManualDesk, {
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
+        self.risk_gate.release_amend_overlap(&event.client_order_id);
         self.waiters
             .resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+        self.risk_gate.release_amend_overlap(&event.client_order_id);
         self.waiters.resolve_modify(
             &event.client_order_id,
             ManualActionAck::Rejected(event.reason.to_string()),
@@ -516,6 +548,7 @@ nautilus_strategy!(VeloManualDesk, {
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+        self.risk_gate.release_amend_overlap(&event.client_order_id);
         self.waiters.resolve_modify(
             &event.client_order_id,
             ManualActionAck::Rejected(event.reason.to_string()),

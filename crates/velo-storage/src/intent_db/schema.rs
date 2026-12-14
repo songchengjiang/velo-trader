@@ -195,6 +195,26 @@ pub(super) const REQUIRED_TABLES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Canonical primary key columns (in exact ordinal order) required on every table for
+/// [`CURRENT_FORMAT_VERSION`].
+const REQUIRED_PRIMARY_KEYS: &[(&str, &[&str])] = &[
+    ("db_meta", &["id"]),
+    ("order_intents", &["account_id", "client_order_id"]),
+    ("account_risk_settings", &["account_id"]),
+    ("native_order_attempts", &["sequence"]),
+    ("nuke_tasks", &["task_id"]),
+    ("smart_order_parents", &["parent_id"]),
+];
+
+/// Canonical non-rowid `UNIQUE` / `PRIMARY KEY` index column sets relied upon by
+/// `ON CONFLICT(...)` statements in `writer.rs` and `repo_*.rs`.
+const REQUIRED_UNIQUE_CONSTRAINTS: &[(&str, &[&str])] = &[
+    ("order_intents", &["account_id", "client_order_id"]),
+    ("account_risk_settings", &["account_id"]),
+    ("nuke_tasks", &["task_id"]),
+    ("smart_order_parents", &["parent_id"]),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DbMetaRow {
     pub(super) format_version: u32,
@@ -252,11 +272,11 @@ pub(super) fn list_table_names(
     Ok(names)
 }
 
-fn list_table_columns(
+fn inspect_table_columns_and_pk(
     conn: &Connection,
     path: &Path,
     table: &str,
-) -> Result<HashSet<String>, IntentDbError> {
+) -> Result<(HashSet<String>, Vec<String>), IntentDbError> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = conn
         .prepare(&pragma)
@@ -266,21 +286,121 @@ fn list_table_columns(
             detail: format!("failed to inspect columns of {table}: {err}"),
         })?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, String>(1))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })
         .map_err(|err| IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
             reason: "integrity_check_failed",
             detail: format!("failed to read columns of {table}: {err}"),
         })?;
     let mut cols = HashSet::new();
+    let mut pk_entries: Vec<(i64, String)> = Vec::new();
     for row in rows {
-        cols.insert(row.map_err(|err| IntentDbError::IntegrityCheckFailed {
+        let (name, pk_pos) = row.map_err(|err| IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
             reason: "integrity_check_failed",
-            detail: format!("failed to decode column name of {table}: {err}"),
-        })?);
+            detail: format!("failed to decode column info of {table}: {err}"),
+        })?;
+        if pk_pos > 0 {
+            pk_entries.push((pk_pos, name.clone()));
+        }
+        cols.insert(name);
     }
-    Ok(cols)
+    pk_entries.sort_by_key(|(pos, _)| *pos);
+    let pk_cols = pk_entries.into_iter().map(|(_, name)| name).collect();
+    Ok((cols, pk_cols))
+}
+
+fn table_has_unique_constraint(
+    conn: &Connection,
+    path: &Path,
+    table: &str,
+    required_cols: &[&str],
+) -> Result<bool, IntentDbError> {
+    let list_pragma = format!("PRAGMA index_list({table})");
+    let mut stmt =
+        conn.prepare(&list_pragma)
+            .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                reason: "integrity_check_failed",
+                detail: format!("failed to inspect indexes of {table}: {err}"),
+            })?;
+    let indexes = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            reason: "integrity_check_failed",
+            detail: format!("failed to read indexes of {table}: {err}"),
+        })?;
+
+    let mut unique_index_names = Vec::new();
+    for row in indexes {
+        let (name, unique, partial) = row.map_err(|err| IntentDbError::IntegrityCheckFailed {
+            path: path.to_path_buf(),
+            reason: "integrity_check_failed",
+            detail: format!("failed to decode index entry of {table}: {err}"),
+        })?;
+        if unique != 0 && partial == 0 {
+            unique_index_names.push(name);
+        }
+    }
+
+    for idx_name in unique_index_names {
+        let escaped = idx_name.replace('\'', "''");
+        let info_pragma = format!("PRAGMA index_info('{escaped}')");
+        let mut info_stmt =
+            conn.prepare(&info_pragma)
+                .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                    path: path.to_path_buf(),
+                    reason: "integrity_check_failed",
+                    detail: format!("failed to inspect index '{idx_name}' on {table}: {err}"),
+                })?;
+        let col_rows = info_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(2)?))
+            })
+            .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                reason: "integrity_check_failed",
+                detail: format!("failed to read index '{idx_name}' on {table}: {err}"),
+            })?;
+        let mut cols: Vec<(i64, String)> = Vec::new();
+        let mut valid_column_index = true;
+        for col_row in col_rows {
+            let (seqno, col_name) = col_row.map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                reason: "integrity_check_failed",
+                detail: format!("failed to decode index '{idx_name}' on {table}: {err}"),
+            })?;
+            match col_name {
+                Some(name) => cols.push((seqno, name)),
+                None => {
+                    valid_column_index = false;
+                    break;
+                }
+            }
+        }
+        if !valid_column_index {
+            continue;
+        }
+        cols.sort_by_key(|(seqno, _)| *seqno);
+        if cols.len() == required_cols.len()
+            && cols
+                .iter()
+                .zip(required_cols.iter())
+                .all(|((_, actual), expected)| actual == expected)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Validates physical integrity, application-owned `db_meta.format_version`, complete table/column
@@ -313,7 +433,7 @@ pub(super) fn validate_connection_schema_and_identity(
         });
     }
 
-    let db_meta_cols = list_table_columns(conn, path, "db_meta")?;
+    let (db_meta_cols, db_meta_pk) = inspect_table_columns_and_pk(conn, path, "db_meta")?;
     if !db_meta_cols.contains("format_version") {
         // Detect retired legacy v2/v3 databases (had `db_meta` without `format_version` +
         // populated `schema_migrations`).
@@ -424,7 +544,10 @@ pub(super) fn validate_connection_schema_and_identity(
         });
     }
 
-    // Current format version matches: verify EVERY required table and column BEFORE identity checks.
+    // Current format version matches: verify EVERY required table, column, PRIMARY KEY, and
+    // UNIQUE constraint BEFORE identity checks.
+    let mut table_pks: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::with_capacity(REQUIRED_TABLES.len());
     for &(table, columns) in REQUIRED_TABLES {
         if !tables.contains(table) {
             return Err(IntentDbError::SchemaIncomplete {
@@ -432,10 +555,10 @@ pub(super) fn validate_connection_schema_and_identity(
                 target: table.to_owned(),
             });
         }
-        let existing_cols = if table == "db_meta" {
-            db_meta_cols.clone()
+        let (existing_cols, pk_cols) = if table == "db_meta" {
+            (db_meta_cols.clone(), db_meta_pk.clone())
         } else {
-            list_table_columns(conn, path, table)?
+            inspect_table_columns_and_pk(conn, path, table)?
         };
         for &col in columns {
             if !existing_cols.contains(col) {
@@ -444,6 +567,31 @@ pub(super) fn validate_connection_schema_and_identity(
                     target: format!("{table}.{col}"),
                 });
             }
+        }
+        table_pks.insert(table, pk_cols);
+    }
+
+    for &(table, expected_pk) in REQUIRED_PRIMARY_KEYS {
+        let actual_pk = table_pks.get(table).map(Vec::as_slice).unwrap_or(&[]);
+        let matches_pk = actual_pk.len() == expected_pk.len()
+            && actual_pk
+                .iter()
+                .zip(expected_pk.iter())
+                .all(|(actual, expected)| actual == expected);
+        if !matches_pk {
+            return Err(IntentDbError::SchemaIncomplete {
+                reason: "missing_primary_key",
+                target: format!("{table}({})", expected_pk.join(",")),
+            });
+        }
+    }
+
+    for &(table, expected_unique) in REQUIRED_UNIQUE_CONSTRAINTS {
+        if !table_has_unique_constraint(conn, path, table, expected_unique)? {
+            return Err(IntentDbError::SchemaIncomplete {
+                reason: "missing_unique_constraint",
+                target: format!("{table}({})", expected_unique.join(",")),
+            });
         }
     }
 

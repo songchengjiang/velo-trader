@@ -678,7 +678,10 @@ async fn spawn_mock_http_server(
                         };
                         json!({
                             "coin": coin,
-                            "time": 1_700_000_000_000u64,
+                            "time": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
                             "levels": [
                                 [{ "px": bid, "sz": "2.0", "n": 1 }],
                                 [{ "px": ask, "sz": "2.0", "n": 1 }]
@@ -7292,10 +7295,11 @@ fn startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_
             *state.position_szi.lock().unwrap() = "0.04000".to_owned();
 
             let open_gtc_oid = 777_000_001_u64;
-            let open_gtc_cloid = "0x0000000000000000000000000000aa01";
-            // Seed local ownership in SQLite (`native_order_attempts`) so startup orphan
-            // reconciliation attributes this pre-existing partially-filled GTC order to Velo
-            // rather than latching as an external orphan (without injecting a synthetic OrderAny JSON).
+            let open_gtc_cid = ClientOrderId::from("PHASE2-OPEN-GTC-CHILD");
+            let open_gtc_cloid = velo_storage::deterministic_cloid_hex(open_gtc_cid);
+            // Seed same-type regular-order ownership in SQLite (`smart_order_parents` active child
+            // cloid) so startup orphan reconciliation attributes this pre-existing partially-filled
+            // GTC order to Velo without injecting a synthetic OrderAny into Cache.
             {
                 let seed_db = velod::intent_db::VeloIntentDatabase::open(
                     &db_path,
@@ -7303,15 +7307,29 @@ fn startup_reconcile_keeps_truly_open_partially_filled_order_open_and_mixed_ioc_
                     AccountId::from("HYPERLIQUID-001"),
                 )
                 .unwrap();
-                let seq = seed_db
-                    .record_native_attempt(
-                        InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-                        "limit buy 0.10000 at 50000.0",
-                    )
-                    .unwrap();
-                seed_db
-                    .resolve_native_accepted(seq, &open_gtc_oid.to_string())
-                    .unwrap();
+                let mut parent = smart_orders::SmartOrderParent::new_chase(
+                    smart_orders::SmartOrderParams {
+                        parent_id: "ALGO-PHASE2-GTC-SEED".to_owned(),
+                        account_id: "HYPERLIQUID-001".to_owned(),
+                        instrument_id: "BTC-USD-PERP.HYPERLIQUID".to_owned(),
+                        side: OrderSide::Buy,
+                        reduce_only: false,
+                        total_qty: Decimal::from_str_exact("0.10000").unwrap(),
+                        size_increment: Decimal::from_str_exact("0.00001").unwrap(),
+                        price_increment: Decimal::from_str_exact("0.1").unwrap(),
+                        deadline_ms: None,
+                        price_bound: Some(Decimal::from_str_exact("50000.0").unwrap()),
+                        owner_epoch: 1,
+                        run_epoch: 0,
+                        seed: 1,
+                        now_ms: 1_796_476_800_000,
+                    },
+                    1,
+                )
+                .unwrap();
+                parent.active_child_id = Some(open_gtc_cid.to_string());
+                let persisted = velo_storage::parent_to_persisted(&parent).unwrap();
+                seed_db.upsert_smart_order_parent(&persisted).unwrap();
                 seed_db.flush_writes().unwrap();
             }
             *state.raw_frontend_open_orders.lock().unwrap() = Some(vec![json!({

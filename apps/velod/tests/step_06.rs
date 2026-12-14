@@ -464,7 +464,10 @@ async fn spawn_mock_http_server(
                         };
                         json!({
                             "coin": coin,
-                            "time": 1_700_000_000_000u64,
+                            "time": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
                             "levels": [
                                 [{ "px": bid, "sz": "2.0", "n": 1 }],
                                 [{ "px": ask, "sz": "2.0", "n": 1 }]

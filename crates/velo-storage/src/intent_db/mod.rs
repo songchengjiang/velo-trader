@@ -194,10 +194,10 @@ impl fmt::Display for IntentDbError {
                 self.code()
             ),
             Self::SchemaIncomplete { reason, target } => {
-                let key = if *reason == "missing_column" {
-                    "column"
-                } else {
-                    "table"
+                let key = match *reason {
+                    "missing_column" => "column",
+                    "missing_primary_key" | "missing_unique_constraint" => "constraint",
+                    _ => "table",
                 };
                 write!(
                     f,
@@ -805,6 +805,14 @@ impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
 
     fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
         Self::clear_risk_limits(self)
+    }
+
+    fn clear_risk_limits_with_price_guard(
+        &self,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        Self::clear_risk_limits_with_price_guard(self, max_adverse_price_bps, max_spread_bps)
     }
 
     fn configure_risk_limits(

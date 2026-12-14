@@ -403,7 +403,10 @@ struct UnknownNativeTwap {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StagedRiskLimitMutation {
-    Clear,
+    Clear {
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    },
     Configure(RiskLimitUpdate),
 }
 
@@ -479,8 +482,11 @@ struct RiskGateState {
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
     /// Worst-case simultaneous cancel-replace / amend overlap exposure reservations keyed by
-    /// `ClientOrderId`.
-    amend_overlaps: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
+    /// `ClientOrderId`, tagged with a unique monotonic amend sequence token so concurrent amends
+    /// on the same CID are strictly serialized and stale callers can never release a newer amend.
+    amend_overlaps: HashMap<ClientOrderId, (InstrumentId, Decimal, u64)>,
+    /// Monotonic token counter for serialized per-CID amend overlap reservations.
+    next_amend_overlap_seq: u64,
     /// Opening local smart-order parent budget pools keyed by `parent_id`.
     parent_algos: HashMap<String, ParentAlgoReservation>,
     /// Cumulative terminal release count per `parent_id` (guarantees strictly single release).
@@ -539,6 +545,7 @@ impl Default for RiskGateState {
             pending_risk_limit_commit: None,
             reservations: HashMap::new(),
             amend_overlaps: HashMap::new(),
+            next_amend_overlap_seq: 0,
             parent_algos: HashMap::new(),
             parent_algo_release_counts: HashMap::new(),
             active_twaps: BTreeMap::new(),
@@ -655,7 +662,10 @@ impl RiskAdmissionGate {
                     settings.max_spread_bps = Some(bps);
                 }
                 settings.validate().map_err(anyhow::Error::msg)?;
-                Some(StagedRiskLimitMutation::Clear)
+                Some(StagedRiskLimitMutation::Clear {
+                    max_adverse_price_bps: update.max_adverse_price_bps,
+                    max_spread_bps: update.max_spread_bps,
+                })
             }
             Some((false, update)) if !update.is_empty() => {
                 if let Some(limit) = update.max_order_notional {
@@ -735,26 +745,23 @@ impl RiskAdmissionGate {
             .config_update_lock
             .lock()
             .expect("config update lock poisoned");
-        let (pending, snapshot) = {
+        let pending = {
             let guard = self.state.lock().expect("risk gate state poisoned");
-            (guard.pending_risk_limit_commit, Arc::clone(&guard.config))
+            guard.pending_risk_limit_commit
         };
         let Some(mutation) = pending else {
             return Ok(());
         };
         if let Some(store) = &self.store {
             match mutation {
-                StagedRiskLimitMutation::Clear => {
-                    store.clear_risk_limits()?;
-                    if snapshot.settings.max_adverse_price_bps.is_some()
-                        || snapshot.settings.max_spread_bps.is_some()
-                    {
-                        store.configure_risk_limits(RiskLimitUpdate {
-                            max_adverse_price_bps: snapshot.settings.max_adverse_price_bps,
-                            max_spread_bps: snapshot.settings.max_spread_bps,
-                            ..RiskLimitUpdate::default()
-                        })?;
-                    }
+                StagedRiskLimitMutation::Clear {
+                    max_adverse_price_bps,
+                    max_spread_bps,
+                } => {
+                    store.clear_risk_limits_with_price_guard(
+                        max_adverse_price_bps,
+                        max_spread_bps,
+                    )?;
                 }
                 StagedRiskLimitMutation::Configure(update) => {
                     store.configure_risk_limits(update)?;
@@ -1410,6 +1417,12 @@ impl RiskAdmissionGate {
                         ),
                     ));
                 }
+                if guard.orphan_reconcile_required {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
+                    ));
+                }
                 if guard.restored_reconcile_required {
                     return Err(CommandError::new(
                         "reconciliation_required",
@@ -1608,6 +1621,45 @@ impl RiskAdmissionGate {
         reduce_only: bool,
         book: Option<&OrderBookFreshness>,
     ) -> Result<(), CommandError> {
+        self.reserve_amend_overlap_with_token(
+            cache,
+            client_order_id,
+            instrument_id,
+            side,
+            new_leaves_qty,
+            new_price,
+            reduce_only,
+            book,
+        )
+        .map(|_| ())
+    }
+
+    /// Atomically validates and reserves worst-case simultaneous cancel-replace / amend overlap
+    /// exposure for a single serialized amend on `client_order_id`, returning a unique monotonic
+    /// token for safe release.
+    ///
+    /// Strictly serializes amends per `client_order_id`: if an earlier amend on the same
+    /// `client_order_id` is still unconfirmed (including after timeout), a second amend is
+    /// rejected with `amend_in_flight` so it can NEVER overwrite or shrink the earlier amend's
+    /// exposure reservation or corrupt modify acknowledgment correlation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if an amend is already in flight on `client_order_id`, or if
+    /// price protection, per-order notional, single-market exposure, or account-wide serial total
+    /// exposure would be exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_amend_overlap_with_token(
+        &self,
+        cache: &Cache,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        new_leaves_qty: Decimal,
+        new_price: Decimal,
+        reduce_only: bool,
+        book: Option<&OrderBookFreshness>,
+    ) -> Result<u64, CommandError> {
         let new_notional = (new_leaves_qty * new_price).normalize();
         let price_check = OpeningPriceCheck {
             instrument_id,
@@ -1617,6 +1669,14 @@ impl RiskAdmissionGate {
             reduce_only,
         };
         let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if guard.amend_overlaps.contains_key(&client_order_id) {
+            return Err(CommandError::new(
+                "amend_in_flight",
+                format!(
+                    "Order {client_order_id} already has an unconfirmed amend in flight; wait for it to settle before amending again"
+                ),
+            ));
+        }
         let settings = guard.config.settings.clone();
 
         let confirmed_reduce = reduce_only
@@ -1628,7 +1688,12 @@ impl RiskAdmissionGate {
                 None,
             );
         if confirmed_reduce {
-            return Ok(());
+            guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
+            let token = guard.next_amend_overlap_seq;
+            guard
+                .amend_overlaps
+                .insert(client_order_id, (instrument_id, Decimal::ZERO, token));
+            return Ok(token);
         }
 
         if let Some(book) = book {
@@ -1643,7 +1708,12 @@ impl RiskAdmissionGate {
         }
 
         if reduce_only {
-            return Ok(());
+            guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
+            let token = guard.next_amend_overlap_seq;
+            guard
+                .amend_overlaps
+                .insert(client_order_id, (instrument_id, Decimal::ZERO, token));
+            return Ok(token);
         }
 
         Self::check_opening_latches_locked(&guard)?;
@@ -1663,11 +1733,7 @@ impl RiskAdmissionGate {
             ));
         }
 
-        let prev_overlap = guard
-            .amend_overlaps
-            .get(&client_order_id)
-            .map_or(Decimal::ZERO, |(_, n)| *n);
-        let delta_overlap = (new_notional - prev_overlap).max(Decimal::ZERO);
+        let delta_overlap = new_notional;
 
         if Self::has_any_exposure_limit(&settings) && guard.twap_reconcile_required {
             return Err(CommandError::new(
@@ -1714,10 +1780,26 @@ impl RiskAdmissionGate {
             }
         }
 
+        guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
+        let token = guard.next_amend_overlap_seq;
         guard
             .amend_overlaps
-            .insert(client_order_id, (instrument_id, new_notional));
-        Ok(())
+            .insert(client_order_id, (instrument_id, new_notional, token));
+        Ok(token)
+    }
+
+    /// Releases a previously reserved cancel-replace / amend overlap ONLY if the active reservation
+    /// on `client_order_id` still matches `token` (preventing stale callers from releasing a newer
+    /// amend's reservation).
+    pub fn release_amend_overlap_token(&self, client_order_id: &ClientOrderId, token: u64) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if guard
+            .amend_overlaps
+            .get(client_order_id)
+            .is_some_and(|(_, _, active_token)| *active_token == token)
+        {
+            guard.amend_overlaps.remove(client_order_id);
+        }
     }
 
     /// Releases a previously reserved cancel-replace / amend overlap once the amend is confirmed
@@ -3059,7 +3141,7 @@ fn validate_opening_price_protection_locked(
         ));
     }
 
-    let quote_ts_ns = quote.ts_init.as_u64().max(quote.ts_event.as_u64());
+    let quote_ts_ns = quote.ts_event.as_u64();
     let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
     let age_ns = book.now_ns.saturating_sub(quote_ts_ns);
     if quote_ts_ns == 0 || age_ns > budget_ns {
@@ -3443,8 +3525,8 @@ fn compute_total_reserved_exposure(
     let amend_overlap: Decimal = guard
         .amend_overlaps
         .values()
-        .filter(|(inst, _)| *inst == instrument_id)
-        .map(|(_, notional)| *notional)
+        .filter(|(inst, _, _)| *inst == instrument_id)
+        .map(|(_, notional, _)| *notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
     let twap_reserved = compute_twap_exposure(guard, cache, instrument_id)?;
     let parent_reserved =
@@ -3473,7 +3555,7 @@ fn compute_total_account_reserved_exposure(
     let amend_overlap: Decimal = guard
         .amend_overlaps
         .values()
-        .map(|(_, notional)| *notional)
+        .map(|(_, notional, _)| *notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
 
     let mut twap_instruments: HashSet<InstrumentId> = HashSet::new();
@@ -5496,5 +5578,216 @@ mod tests {
             spy_gate.settings().max_account_exposure,
             Some(Decimal::from(25_000))
         );
+    }
+
+    #[test]
+    fn p1_resume_rejected_before_unpausing_when_orphan_reconcile_incomplete_with_zero_count() {
+        let gate = RiskAdmissionGate::in_memory(None, None);
+        gate.set_paused(true, None).unwrap();
+        gate.set_orphan_reconcile_required(true);
+        assert_eq!(gate.orphan_open_order_count(), 0);
+        assert!(gate.orphan_reconcile_required());
+
+        let err = gate
+            .set_paused(false, None)
+            .expect_err("incomplete open-order reconciliation with count 0 must reject resume");
+        assert_eq!(err.code, "reconciliation_required");
+        assert!(gate.settings().paused, "paused must remain true");
+
+        // Once authoritative sweep confirms zero orphans, resume succeeds.
+        gate.apply_authoritative_orphan_open_orders(0);
+        assert!(!gate.orphan_reconcile_required());
+        gate.set_paused(false, None).unwrap();
+        assert!(!gate.settings().paused);
+    }
+
+    #[test]
+    fn p1_quote_freshness_uses_venue_ts_event_not_ts_init() {
+        let gate = RiskAdmissionGate::in_memory(None, None);
+        let btc = make_perp_instrument("BTC-USD-PERP");
+        let mut cache = Cache::default();
+        cache.add_instrument(btc.clone()).unwrap();
+
+        let now_ns = 120_000_000_000u64;
+        // 60s-old venue event time with brand-new local receipt time (`ts_init == now_ns`).
+        let mut old_venue_quote = make_quote(btc.id(), "50000.0", "50010.0", 60_000_000_000);
+        old_venue_quote.ts_init = UnixNanos::from(now_ns);
+        let order = OpeningPriceCheck {
+            instrument_id: btc.id(),
+            side: OrderSide::Buy,
+            quantity: Decimal::new(1, 1),
+            worst_exec_price: Decimal::from(50_010),
+            reduce_only: false,
+        };
+        let err = gate
+            .check_opening_price_protection(
+                &cache,
+                &order,
+                &OrderBookFreshness::healthy(Some(old_venue_quote), now_ns),
+                None,
+            )
+            .expect_err("60s-old venue ts_event must be rejected under 10s freshness budget");
+        assert_eq!(err.code, "risk_price_guard");
+        assert!(
+            has_tag(&err.message, "reason=stale_quote"),
+            "{}",
+            err.message
+        );
+
+        // Zero venue event time with fresh local receipt time must also fail closed.
+        let mut missing_event_ts = make_quote(btc.id(), "50000.0", "50010.0", 0);
+        missing_event_ts.ts_init = UnixNanos::from(now_ns);
+        let err0 = gate
+            .check_opening_price_protection(
+                &cache,
+                &order,
+                &OrderBookFreshness::healthy(Some(missing_event_ts), now_ns),
+                None,
+            )
+            .expect_err("zero venue ts_event must fail closed");
+        assert_eq!(err0.code, "risk_price_guard");
+        assert!(
+            has_tag(&err0.message, "reason=stale_quote"),
+            "{}",
+            err0.message
+        );
+
+        // Fresh venue event time within 10s budget succeeds.
+        let fresh_quote = make_quote(btc.id(), "50000.0", "50010.0", now_ns - 2_000_000_000);
+        gate.check_opening_price_protection(
+            &cache,
+            &order,
+            &OrderBookFreshness::healthy(Some(fresh_quote), now_ns),
+            None,
+        )
+        .expect("fresh venue ts_event within budget must pass");
+    }
+
+    #[test]
+    fn p1_concurrent_and_timed_out_amend_never_shrinks_reservation_or_corrupts_waiters() {
+        let btc = make_perp_instrument("BTC-USD-PERP");
+        let eth = make_perp_instrument("ETH-USD-PERP");
+        let mut cache = Cache::default();
+        cache.add_instrument(btc.clone()).unwrap();
+        cache.add_instrument(eth.clone()).unwrap();
+        add_open_long_position(&mut cache, &btc, "0.100", "50000.0"); // 5,000 existing exposure
+
+        let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+            max_account_exposure: Some(Decimal::from(10_000)),
+            ..AccountRiskSettings::default()
+        });
+        let cid = ClientOrderId::from("AMEND-CID-1");
+        let price = Decimal::from(2_000);
+        let other_order = ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("OTHER-4000"),
+            instrument_id: btc.id(),
+            reduce_only: false,
+            notional: Some(Decimal::from(4_000)),
+        };
+
+        // 1. Amend #1 reserves 4,000 (total 9,000 <= 10,000) -> blocks another 4,000 order.
+        let tok1 = gate
+            .reserve_amend_overlap_with_token(
+                &cache,
+                cid,
+                eth.id(),
+                OrderSide::Buy,
+                Decimal::TWO,
+                price,
+                false,
+                None,
+            )
+            .expect("amend #1 must reserve 4000");
+        assert_eq!(
+            gate.admit(&cache, std::slice::from_ref(&other_order))
+                .unwrap_err()
+                .code,
+            "risk_account_limit"
+        );
+
+        // 2. Concurrent smaller amend #2 (1,000) on same CID is rejected with `amend_in_flight`
+        //    and MUST NOT shrink or overwrite amend #1's 4,000 reservation!
+        let err2 = gate
+            .reserve_amend_overlap_with_token(
+                &cache,
+                cid,
+                eth.id(),
+                OrderSide::Buy,
+                Decimal::new(5, 1),
+                price,
+                false,
+                None,
+            )
+            .expect_err("second overlapping amend on same CID must be rejected");
+        assert_eq!(err2.code, "amend_in_flight");
+        assert_eq!(
+            gate.admit(&cache, std::slice::from_ref(&other_order))
+                .unwrap_err()
+                .code,
+            "risk_account_limit",
+            "4000 reservation from amend #1 must remain intact"
+        );
+
+        // 3. Simulated amend #1 timeout (no release called): reservation stays held and blocks
+        //    further overlapping amends until late venue settlement arrives.
+        assert_eq!(
+            gate.reserve_amend_overlap(
+                &cache,
+                cid,
+                eth.id(),
+                OrderSide::Buy,
+                Decimal::ONE,
+                price,
+                false,
+                None,
+            )
+            .unwrap_err()
+            .code,
+            "amend_in_flight"
+        );
+
+        // Late settlement releases amend #1 cleanly.
+        gate.release_amend_overlap(&cid);
+
+        // 4. Subsequent amend #3 acquires a new token (`tok3 > tok1`); a stale out-of-order
+        //    release carrying `tok1` MUST NOT release amend #3's reservation!
+        let tok3 = gate
+            .reserve_amend_overlap_with_token(
+                &cache,
+                cid,
+                eth.id(),
+                OrderSide::Buy,
+                Decimal::TWO,
+                price,
+                false,
+                None,
+            )
+            .expect("amend #3 after settlement must succeed");
+        assert!(tok3 > tok1);
+        gate.release_amend_overlap_token(&cid, tok1);
+        assert_eq!(
+            gate.admit(&cache, std::slice::from_ref(&other_order))
+                .unwrap_err()
+                .code,
+            "risk_account_limit",
+            "stale token release must NOT free newer amend #3's reservation"
+        );
+        gate.release_amend_overlap_token(&cid, tok3);
+        gate.admit(&cache, &[other_order])
+            .expect("capacity must be restored after tok3 settles");
+
+        // 5. ManualDeskWaiters rejects overlapping modify waiters on the same CID.
+        let waiters = crate::manual_desk::ManualDeskWaiters::new();
+        let _rx1 = waiters
+            .try_register_modify(cid)
+            .expect("first modify waiter must register");
+        assert!(
+            waiters.try_register_modify(cid).is_err(),
+            "second overlapping modify waiter on same CID must be rejected"
+        );
+        waiters.resolve_modify(&cid, crate::manual_desk::ManualActionAck::Confirmed);
+        let _rx2 = waiters
+            .try_register_modify(cid)
+            .expect("modify waiter after settlement must succeed");
     }
 }

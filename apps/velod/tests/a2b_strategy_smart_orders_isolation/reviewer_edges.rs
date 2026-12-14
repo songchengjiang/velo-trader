@@ -1994,13 +1994,17 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
         let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
         let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+        let push_bbo = |bid: &str, ask: &str, _time_ms: u64| {
+            let live_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
             *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
             let _ = state.ws_push_tx.send(json!({
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": time_ms,
+                    "time": live_ms,
                     "bbo": [
                         { "px": bid, "sz": "5.0", "n": 1 },
                         { "px": ask, "sz": "5.0", "n": 1 }
@@ -2236,13 +2240,17 @@ fn r8_dropped_committed_halt_applies_pause_keeps_opening_blocked_and_pauses_pare
         let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
         let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+        let push_bbo = |bid: &str, ask: &str, _time_ms: u64| {
+            let live_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
             *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
             let _ = state.ws_push_tx.send(json!({
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": time_ms,
+                    "time": live_ms,
                     "bbo": [
                         { "px": bid, "sz": "5.0", "n": 1 },
                         { "px": ask, "sz": "5.0", "n": 1 }
@@ -2512,7 +2520,10 @@ fn r8_dropped_earlier_halt_superseded_by_newer_resume_completes_deferred_recover
             "channel": "bbo",
             "data": {
                 "coin": "BTC",
-                "time": 1_700_000_008_000_u64,
+                "time": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
                 "bbo": [
                     { "px": "50020.0", "sz": "5.0", "n": 1 },
                     { "px": "50022.0", "sz": "5.0", "n": 1 }

@@ -9,7 +9,7 @@ use nautilus_model::{
     enums::OrderSide,
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
-    orders::OrderAny,
+    orders::{Order, OrderAny},
     types::Quantity,
 };
 use rust_decimal::Decimal;
@@ -228,26 +228,40 @@ impl LiveNodeContext {
     ) -> Result<TwapPlacedResult, CommandError> {
         let ext = self.require_extension(inst.id().venue)?;
         let quote = self.query_quote(inst).await.ok();
-        let ref_px = quote
-            .map(|q| match side {
-                OrderSide::Buy => q.ask_price,
-                _ => q.bid_price,
-            })
-            .unwrap_or_else(|| inst.price_increment());
+        let ref_px_opt = quote.map(|q| match side {
+            OrderSide::Buy => q.ask_price,
+            _ => q.bid_price,
+        });
+        let ref_px = ref_px_opt.unwrap_or_else(|| inst.price_increment());
 
-        // Check risk + per-leg submit rate limit BEFORE recording a native recovery
-        // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
-        // Uses optimistic in-memory check first and only reconciles `twapHistory` on
-        // demand if blocked by an active native TWAP reservation.
+        // Check risk, fresh two-sided orderbook / wide-spread price protection, and per-leg
+        // submit rate limit BEFORE recording a native recovery attempt so denied TWAPs never
+        // leave stale unconfirmed rows in `query recovery`. Opening native TWAPs MUST NOT bypass
+        // quote freshness or wide-spread checks via a fallback price (confirmed non-reversing
+        // `reduce_only` TWAPs remain exempt inside `check_opening_price_protection`).
         let twap_cid =
             ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
         let proposed = crate::risk_gate::ProposedRiskOrder {
             client_order_id: twap_cid,
             instrument_id: inst.id(),
             reduce_only,
-            notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
+            notional: ref_px_opt.map(|px| (qty.as_decimal() * px.as_decimal()).normalize()),
         };
-        self.admit_with_twap_reconcile(inst, &[proposed], 1).await?;
+        let price_check = OpeningPriceCheck {
+            instrument_id: inst.id(),
+            side,
+            quantity: qty.as_decimal(),
+            worst_exec_price: ref_px_opt.map_or(Decimal::ZERO, |px| px.as_decimal()),
+            reduce_only,
+        };
+        self.admit_core_with_reconcile(
+            inst,
+            &[proposed],
+            Some(std::slice::from_ref(&price_check)),
+            quote,
+            1,
+        )
+        .await?;
 
         // Persist native attempt before dispatch for crash recovery, offloaded onto
         // `spawn_blocking` so the single-threaded `LocalSet` stays responsive while strictly
@@ -437,21 +451,6 @@ impl LiveNodeContext {
             .await
     }
 
-    /// Shared optimistic admission across manual, native TWAP, and TS strategy single/batch paths.
-    ///
-    /// Performs ZERO HTTP calls on the hot path; only queries `twapHistory` on demand when an
-    /// opening order is actually blocked by an exposure limit AND an active native TWAP
-    /// reservation (or failed startup TWAP reconciliation) exists.
-    pub(super) async fn admit_with_twap_reconcile(
-        &self,
-        inst: &InstrumentAny,
-        risk: &[crate::risk_gate::ProposedRiskOrder],
-        leg_count: usize,
-    ) -> Result<(), CommandError> {
-        self.admit_core_with_reconcile(inst, risk, None, None, leg_count)
-            .await
-    }
-
     async fn admit_core_with_reconcile(
         &self,
         inst: &InstrumentAny,
@@ -584,15 +583,14 @@ impl LiveNodeContext {
             return Err(err);
         }
 
-        // Run both authoritative account-wide reconciliations sequentially to avoid doubling
-        // multi-DEX HTTP fan-out/rate-limiter contention against `clearinghouseState` sweeps:
-        // 1. Account-wide TWAP + post-twapHistory authoritative position reconciliation.
-        // 2. Independent open-order orphan reconciliation (NEVER bypassed when exposure limits
-        //    are unset or DB is fresh!).
-        let twap_result = self
-            .reconcile_startup_native_twaps(&all_instrument_ids)
-            .await;
-        let orphan_result = self.reconcile_startup_open_orders(&all_instruments).await;
+        // Run both independent account-wide reconciliations concurrently so healthy open-order
+        // orphan reconciliation completes immediately even when post-TWAP `clearinghouseState` is
+        // slow/held AND high-fan-out sweeps overlap rate-limiter pacing with network latency
+        // instead of stacking end-to-end.
+        let (orphan_result, twap_result) = tokio::join!(
+            self.reconcile_startup_open_orders(&all_instruments),
+            self.reconcile_startup_native_twaps(&all_instrument_ids),
+        );
 
         match (orphan_result, twap_result) {
             (Ok(()), Ok(())) => {
@@ -730,19 +728,26 @@ impl LiveNodeContext {
             return Ok(());
         }
 
-        // Collect strictly reliable local identifiers from SQLite (`order_intents`,
-        // `smart_order_parents`, `native_order_attempts`) scoped to this account.
-        let (known_cloids, known_venue_oids) = if let Some(db) = self.intent_db.clone() {
+        // Collect strictly same-type reliable regular-order identifiers from SQLite
+        // (`order_intents` and `smart_order_parents`) scoped to `(environment, account, venue)`.
+        // NEVER mix native TWAP `twapId` receipts from `native_order_attempts` into regular
+        // `frontendOpenOrders` `oid` attribution — those live in separate venue ID namespaces.
+        let primary_venue = self.primary_venue;
+        let (known_regular_cloids, known_regular_cids) = if let Some(db) = self.intent_db.clone() {
             let _guard = self.enter_blocking_db_op();
             let load_res = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let mut known_cloids: HashSet<String> = HashSet::new();
-                let mut known_venue_oids: HashSet<String> = HashSet::new();
+                let mut known_cids: HashSet<ClientOrderId> = HashSet::new();
                 let intents = db.list_order_intents().map_err(|err| {
                     format!(
                         "Failed to read local order_intents during orphan reconciliation: {err}"
                     )
                 })?;
                 for intent in intents {
+                    if intent.instrument_id.venue != primary_venue {
+                        continue;
+                    }
+                    known_cids.insert(intent.client_order_id);
                     known_cloids.insert(intent.cloid.to_ascii_lowercase());
                     known_cloids.insert(
                         deterministic_cloid_hex(intent.client_order_id).to_ascii_lowercase(),
@@ -754,22 +759,22 @@ impl LiveNodeContext {
                     )
                 })?;
                 for row in parents {
+                    if !row
+                        .instrument_id
+                        .parse::<InstrumentId>()
+                        .is_ok_and(|id| id.venue == primary_venue)
+                    {
+                        continue;
+                    }
                     if let Ok(parent) = persisted_to_parent(&row)
                         && let Some(active_cid) = parent.active_child_id.as_deref()
                     {
                         let cid = ClientOrderId::from(active_cid);
+                        known_cids.insert(cid);
                         known_cloids.insert(deterministic_cloid_hex(cid).to_ascii_lowercase());
                     }
                 }
-                let native_oids = db.known_native_venue_order_ids().map_err(|err| {
-                    format!(
-                        "Failed to read local native_order_attempts during orphan reconciliation: {err}"
-                    )
-                })?;
-                for oid in native_oids {
-                    known_venue_oids.insert(oid);
-                }
-                Ok((known_cloids, known_venue_oids))
+                Ok((known_cloids, known_cids))
             })
             .await;
             match load_res {
@@ -787,6 +792,19 @@ impl LiveNodeContext {
             }
         } else {
             (HashSet::new(), HashSet::new())
+        };
+
+        let known_regular_venue_oids: HashSet<String> = {
+            let cache = self.cache.borrow();
+            known_regular_cids
+                .iter()
+                .filter_map(|cid| cache.order(cid))
+                .filter(|order| {
+                    order.instrument_id().venue == self.primary_venue
+                        && order.account_id() == Some(self.account_id)
+                })
+                .filter_map(|order| order.venue_order_id().map(|oid| oid.to_string()))
+                .collect()
         };
 
         // Deduplicate venue open orders strictly by `(venue, account_id, venue_order_id)`
@@ -815,9 +833,9 @@ impl LiveNodeContext {
             let matched_cloid = order
                 .cloid
                 .as_deref()
-                .is_some_and(|c| known_cloids.contains(&c.to_ascii_lowercase()));
+                .is_some_and(|c| known_regular_cloids.contains(&c.to_ascii_lowercase()));
             let matched_oid = !order.venue_order_id.is_empty()
-                && known_venue_oids.contains(&order.venue_order_id);
+                && known_regular_venue_oids.contains(&order.venue_order_id);
             if !matched_cloid && !matched_oid {
                 orphan_count = orphan_count.saturating_add(1);
             }

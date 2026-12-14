@@ -1087,9 +1087,29 @@ impl VenueExtension for HyperliquidExtension {
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenueOpenOrder>> {
         let handle = self.require_exec_handle()?;
+        let http = self.http_client();
+
+        // Independently verify full account-wide perp DEX coverage directly from the venue
+        // (`allPerpMetas` + `perpDexs`) so a startup fallback to default-DEX `meta` can NEVER
+        // make an empty default-DEX response pass as account-wide zero open orders.
+        let authoritative_dexes = match timeout(
+            OPEN_ORDERS_DEX_TIMEOUT,
+            http.info_authoritative_perp_dex_names(),
+        )
+        .await
+        {
+            Ok(Ok(dexes)) => dexes,
+            Ok(Err(err)) => return Err(map_transport_error(err)),
+            Err(_) => {
+                return Err(VenueError::Transport {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: "Hyperliquid authoritative perp DEX discovery timed out during open-order query".to_owned(),
+                });
+            }
+        };
 
         let mut dexes: std::collections::BTreeSet<Option<String>> =
-            std::collections::BTreeSet::new();
+            authoritative_dexes.into_iter().collect();
         let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
             std::collections::HashMap::with_capacity(instruments.len());
         for inst in instruments {
@@ -1103,14 +1123,22 @@ impl VenueExtension for HyperliquidExtension {
         }
 
         // Query EVERY in-scope DEX authoritatively (never pruning via `historicalOrders` or
-        // `userFills`, which can lag or omit a newly active HIP-3 DEX).
+        // `userFills`, which can lag or omit a newly active HIP-3 DEX). When DEX fan-out exceeds
+        // the single-burst Hyperliquid REST weight budget (>40 DEXes), extend per-task timeout to
+        // cover local weighted rate-limiter pacing across `OPEN_ORDERS_MAX_CONCURRENCY` in-flight
+        // tasks while preserving the strict 6s per-DEX timeout for normal/moderate DEX counts.
+        let per_dex_timeout = if dexes.len() > 40 {
+            OPEN_ORDERS_DEX_TIMEOUT + Duration::from_secs(OPEN_ORDERS_MAX_CONCURRENCY as u64)
+        } else {
+            OPEN_ORDERS_DEX_TIMEOUT
+        };
         let mut results: Vec<(Option<String>, VenueResult<Value>)> =
             stream::iter(dexes.into_iter().map(|dex| {
                 let handle = &handle;
                 async move {
                     let dex_label = dex.clone().unwrap_or_else(|| "default".to_owned());
                     let res = match timeout(
-                        OPEN_ORDERS_DEX_TIMEOUT,
+                        per_dex_timeout,
                         handle.frontend_open_orders(dex.as_deref()),
                     )
                     .await

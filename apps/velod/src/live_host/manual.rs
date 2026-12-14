@@ -108,6 +108,12 @@ impl LiveNodeContext {
                         ),
                     ));
                 }
+                if self.risk_gate.orphan_reconcile_required() {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
+                    ));
+                }
                 if self.risk_gate.restored_reconcile_required() {
                     return Err(CommandError::new(
                         "reconciliation_required",
@@ -1066,10 +1072,10 @@ impl LiveNodeContext {
         );
         let amend_cid = order.client_order_id();
         let quote = self.query_quote(&instrument).await.ok();
-        {
+        let amend_token = {
             let book = self.order_book_freshness(instrument.id(), quote);
             let cache = self.cache.borrow();
-            self.risk_gate.reserve_amend_overlap(
+            self.risk_gate.reserve_amend_overlap_with_token(
                 &cache,
                 amend_cid,
                 instrument.id(),
@@ -1078,15 +1084,16 @@ impl LiveNodeContext {
                 effective_price,
                 order.is_reduce_only(),
                 Some(&book),
-            )?;
-        }
+            )?
+        };
 
         let rx = {
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
                 Some(desk) => desk,
                 None => {
-                    self.risk_gate.release_amend_overlap(&amend_cid);
+                    self.risk_gate
+                        .release_amend_overlap_token(&amend_cid, amend_token);
                     return Err(CommandError::new(
                         "internal",
                         "VeloManualDesk strategy is not registered",
@@ -1096,7 +1103,8 @@ impl LiveNodeContext {
             match desk.modify_manual_order(&order, new_qty, new_price, None, None) {
                 Ok(rx) => rx,
                 Err(e) => {
-                    self.risk_gate.release_amend_overlap(&amend_cid);
+                    self.risk_gate
+                        .release_amend_overlap_token(&amend_cid, amend_token);
                     return Err(CommandError::new("amend_failed", e.to_string()));
                 }
             }
@@ -1108,11 +1116,13 @@ impl LiveNodeContext {
             .map_err(|_| CommandError::new("amend_timeout", "Amend channel closed"))?
         {
             ManualActionAck::Confirmed => {
-                self.risk_gate.release_amend_overlap(&amend_cid);
+                self.risk_gate
+                    .release_amend_overlap_token(&amend_cid, amend_token);
                 Ok(())
             }
             ManualActionAck::Rejected(reason) => {
-                self.risk_gate.release_amend_overlap(&amend_cid);
+                self.risk_gate
+                    .release_amend_overlap_token(&amend_cid, amend_token);
                 Err(CommandError::new("amend_rejected", reason))
             }
         }

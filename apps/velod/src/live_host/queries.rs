@@ -56,7 +56,7 @@ impl LiveNodeContext {
             let is_fresh = match self.risk_gate.price_freshness_budget() {
                 Some(budget) => {
                     let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
-                    let quote_ts_ns = quote.ts_init.as_u64().max(quote.ts_event.as_u64());
+                    let quote_ts_ns = quote.ts_event.as_u64();
                     let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
                     quote_ts_ns > 0 && now_ns.saturating_sub(quote_ts_ns) <= budget_ns
                 }

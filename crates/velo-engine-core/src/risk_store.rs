@@ -188,6 +188,35 @@ pub trait RiskStateStore: fmt::Debug + Send + Sync {
     /// Returns an error if persisting the cleared limits fails.
     fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings>;
 
+    /// Atomically clears persisted notional/exposure limits and applies optional opening
+    /// price-guard bps overrides in a single durable transaction without touching `paused`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation or persistence fails (rolling back all changes atomically).
+    fn clear_risk_limits_with_price_guard(
+        &self,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        AccountRiskSettings {
+            max_adverse_price_bps,
+            max_spread_bps,
+            ..AccountRiskSettings::default()
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+        let mut settings = self.clear_risk_limits()?;
+        if max_adverse_price_bps.is_some() || max_spread_bps.is_some() {
+            settings = self.configure_risk_limits(RiskLimitUpdate {
+                max_adverse_price_bps,
+                max_spread_bps,
+                ..RiskLimitUpdate::default()
+            })?;
+        }
+        Ok(settings)
+    }
+
     /// Durably updates persisted risk limits and price-guard overrides.
     ///
     /// # Errors

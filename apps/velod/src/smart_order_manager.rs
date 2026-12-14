@@ -5253,6 +5253,7 @@ impl SmartOrderManager {
                         let parent_id_owned = parent_id.to_owned();
                         let client_order_id_owned = client_order_id.clone();
                         let ctx_clone = ctx.clone();
+                        let inst_cloned = inst.clone();
                         let owner_strategy_id_owned = owner_strategy_id.clone();
                         let submit_token = self.next_submit_token();
 
@@ -5354,12 +5355,13 @@ impl SmartOrderManager {
                                 return;
                             }
 
-                            // Re-verify all lifecycle/deadline/risk/fence guards strictly BEFORE venue send.
+                            // Re-verify all lifecycle/deadline/risk/price-guard/fence guards strictly BEFORE venue send.
                             let now_after = mgr.now_ms();
                             enum PreSendGuardOutcome {
                                 Allow,
                                 SkipUnchanged,
                                 BlockedRollback,
+                                PriceGuardDenied(String),
                                 ExpiredTerminal { persisted_sync: bool },
                             }
                             let guard_outcome = {
@@ -5440,19 +5442,68 @@ impl SmartOrderManager {
                                         }
                                         PreSendGuardOutcome::BlockedRollback
                                     } else {
-                                        st.children.insert(
-                                            cid,
-                                            ChildTrack {
-                                                parent_id: parent_id_owned.clone(),
-                                                allocated_notional: if reduce_only {
-                                                    Decimal::ZERO
+                                        // Re-validate the actual rounded child execution price
+                                        // against the CURRENT fresh two-sided orderbook after
+                                        // SQLite persistence waited, so a book that turned stale,
+                                        // wide, or adverse during DB lock contention NEVER
+                                        // dispatches to the venue.
+                                        let cached_quote =
+                                            ctx_clone.cache.borrow().quote(&inst_id).copied();
+                                        let mgr_quote = st.latest_quotes.get(&inst_id).copied();
+                                        let current_quote = match (mgr_quote, cached_quote) {
+                                            (Some(m), Some(c)) => {
+                                                if (c.ts_init, c.ts_event) > (m.ts_init, m.ts_event)
+                                                {
+                                                    Some(c)
                                                 } else {
-                                                    notional
+                                                    Some(m)
+                                                }
+                                            }
+                                            (Some(m), None) => Some(m),
+                                            (None, Some(c)) => Some(c),
+                                            (None, None) => None,
+                                        };
+                                        let post_wait_price_guard: Result<(), CommandError> = {
+                                            let checks = extract_opening_price_checks(
+                                                std::slice::from_ref(&order),
+                                                params.as_ref(),
+                                                &inst_cloned,
+                                                current_quote,
+                                            );
+                                            let book = ctx_clone
+                                                .order_book_freshness(inst_id, current_quote);
+                                            let cache = ctx_clone.cache.borrow();
+                                            let mut res = Ok(());
+                                            for check in &checks {
+                                                if let Err(err) = ctx_clone
+                                                    .risk_gate
+                                                    .check_opening_price_protection(
+                                                        &cache, check, &book, None,
+                                                    )
+                                                {
+                                                    res = Err(err);
+                                                    break;
+                                                }
+                                            }
+                                            res
+                                        };
+                                        if let Err(err) = post_wait_price_guard {
+                                            PreSendGuardOutcome::PriceGuardDenied(err.message)
+                                        } else {
+                                            st.children.insert(
+                                                cid,
+                                                ChildTrack {
+                                                    parent_id: parent_id_owned.clone(),
+                                                    allocated_notional: if reduce_only {
+                                                        Decimal::ZERO
+                                                    } else {
+                                                        notional
+                                                    },
+                                                    filled_notional: Decimal::ZERO,
                                                 },
-                                                filled_notional: Decimal::ZERO,
-                                            },
-                                        );
-                                        PreSendGuardOutcome::Allow
+                                            );
+                                            PreSendGuardOutcome::Allow
+                                        }
                                     }
                                 }
                             };
@@ -5469,6 +5520,26 @@ impl SmartOrderManager {
                                             notional,
                                         );
                                     }
+                                    mgr.wake_driver.notify_one();
+                                    mgr.state_notify.notify_waiters();
+                                    return;
+                                }
+                                PreSendGuardOutcome::PriceGuardDenied(reason) => {
+                                    if !reduce_only {
+                                        ctx_clone.risk_gate.settle_parent_child(
+                                            &parent_id_owned,
+                                            &cid,
+                                            Decimal::ZERO,
+                                            notional,
+                                        );
+                                    }
+                                    mgr.fail_child_sync(
+                                        &ctx_clone,
+                                        &parent_id_owned,
+                                        client_order_id_owned,
+                                        reason,
+                                        now_after,
+                                    );
                                     mgr.wake_driver.notify_one();
                                     mgr.state_notify.notify_waiters();
                                     return;

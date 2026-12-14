@@ -208,10 +208,10 @@ impl LiveNodeContext {
                     |q| q.as_decimal(),
                 );
                 let amend_quote = self.query_quote(instrument).await.ok();
-                {
+                let amend_token = {
                     let book = self.order_book_freshness(instrument.id(), amend_quote);
                     let cache = self.cache.borrow();
-                    self.risk_gate.reserve_amend_overlap(
+                    self.risk_gate.reserve_amend_overlap_with_token(
                         &cache,
                         client_order_id,
                         instrument.id(),
@@ -220,8 +220,8 @@ impl LiveNodeContext {
                         effective_price,
                         existing_order.is_reduce_only(),
                         Some(&book),
-                    )?;
-                }
+                    )?
+                };
                 let rx = {
                     let mut bridge = match try_get_actor_unchecked::<
                         crate::bridge::VeloStrategyBridge,
@@ -229,7 +229,8 @@ impl LiveNodeContext {
                     {
                         Some(b) => b,
                         None => {
-                            self.risk_gate.release_amend_overlap(&client_order_id);
+                            self.risk_gate
+                                .release_amend_overlap_token(&client_order_id, amend_token);
                             return Err(CommandError::new(
                                 "strategy_not_found",
                                 "Strategy bridge is not active",
@@ -245,17 +246,20 @@ impl LiveNodeContext {
                     ) {
                         Ok(rx) => rx,
                         Err(e) => {
-                            self.risk_gate.release_amend_overlap(&client_order_id);
+                            self.risk_gate
+                                .release_amend_overlap_token(&client_order_id, amend_token);
                             return Err(CommandError::new("modify_failed", e.to_string()));
                         }
                     }
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
                     Ok(Ok(ManualActionAck::Confirmed)) => {
-                        self.risk_gate.release_amend_overlap(&client_order_id);
+                        self.risk_gate
+                            .release_amend_overlap_token(&client_order_id, amend_token);
                     }
                     Ok(Ok(ManualActionAck::Rejected(reason))) => {
-                        self.risk_gate.release_amend_overlap(&client_order_id);
+                        self.risk_gate
+                            .release_amend_overlap_token(&client_order_id, amend_token);
                         return Err(CommandError::new("modify_rejected", reason));
                     }
                     _ => {

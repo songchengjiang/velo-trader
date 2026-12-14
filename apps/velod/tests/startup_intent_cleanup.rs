@@ -213,7 +213,10 @@ async fn spawn_mock_http_server(
                     "orderStatus" => json!({ "status": "unknownOid" }),
                     "l2Book" => json!({
                         "coin": "BTC",
-                        "time": 1_700_000_000_000u64,
+                        "time": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64,
                         "levels": [
                             [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
                             [{ "px": "50001.0", "sz": "2.0", "n": 1 }]

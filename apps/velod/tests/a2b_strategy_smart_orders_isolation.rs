@@ -527,7 +527,10 @@ async fn spawn_mock_http_server(
                     }),
                     "l2Book" => json!({
                         "coin": "BTC",
-                        "time": 1_700_000_000_000u64,
+                        "time": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64,
                         "levels": [
                             [{ "px": bid, "sz": "5.0", "n": 1 }],
                             [{ "px": ask, "sz": "5.0", "n": 1 }]
@@ -5251,7 +5254,10 @@ fn manual_reduce_only_active_slow_snapshot_cache_miss_never_paused_halted_or_lea
             "channel": "bbo",
             "data": {
                 "coin": "BTC",
-                "time": 1_700_000_020_100u64,
+                "time": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
                 "bbo": [
                     { "px": "50000.0", "sz": "5.0", "n": 1 },
                     { "px": "50010.0", "sz": "5.0", "n": 1 }

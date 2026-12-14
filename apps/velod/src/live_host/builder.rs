@@ -76,14 +76,10 @@ impl LiveNodeHost {
             )?,
             Some(db) => {
                 if cfg.clear_risk_limits {
-                    db.clear_risk_limits()?;
-                    if cfg.max_adverse_price_bps.is_some() || cfg.max_spread_bps.is_some() {
-                        db.configure_risk_limits(RiskLimitUpdate {
-                            max_adverse_price_bps: cfg.max_adverse_price_bps,
-                            max_spread_bps: cfg.max_spread_bps,
-                            ..RiskLimitUpdate::default()
-                        })?;
-                    }
+                    db.clear_risk_limits_with_price_guard(
+                        cfg.max_adverse_price_bps,
+                        cfg.max_spread_bps,
+                    )?;
                 } else if !limit_update.is_empty() {
                     db.configure_risk_limits(limit_update)?;
                 }

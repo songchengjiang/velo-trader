@@ -460,11 +460,15 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             tokio::time::sleep(Duration::from_millis(100)).await;
 
             // Push live BBO quotes for BTC and ETH over mock WS
+            let live_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
             let btc_bbo = json!({
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": 1_700_000_000_000u64,
+                    "time": live_ms,
                     "bbo": [
                         { "px": "50000.0", "sz": "1.5", "n": 1 },
                         { "px": "50001.0", "sz": "1.5", "n": 1 }
@@ -476,7 +480,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 "channel": "bbo",
                 "data": {
                     "coin": "ETH",
-                    "time": 1_700_000_000_000u64,
+                    "time": live_ms,
                     "bbo": [
                         { "px": "3000.0", "sz": "5.0", "n": 1 },
                         { "px": "3001.0", "sz": "5.0", "n": 1 }
@@ -640,7 +644,10 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": 1_700_000_001_000u64,
+                    "time": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64,
                     "bbo": [
                         { "px": "50100.0", "sz": "1.5", "n": 1 },
                         { "px": "50101.0", "sz": "1.5", "n": 1 }

@@ -70,6 +70,8 @@ pub(super) enum DbCommand {
     },
     ClearRiskLimits {
         seq: u64,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
         reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
     },
     SetRiskPaused {
@@ -635,20 +637,38 @@ fn execute_single_cmd(
             }
             let _ = reply.send(res);
         }
-        DbCommand::ClearRiskLimits { seq, reply } => {
+        DbCommand::ClearRiskLimits {
+            seq,
+            max_adverse_price_bps,
+            max_spread_bps,
+            reply,
+        } => {
             let res: anyhow::Result<AccountRiskSettings> = (|| {
+                AccountRiskSettings {
+                    max_adverse_price_bps,
+                    max_spread_bps,
+                    ..AccountRiskSettings::default()
+                }
+                .validate()
+                .map_err(anyhow::Error::msg)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "INSERT INTO account_risk_settings (
                         account_id, max_order_notional, max_market_exposure,
                         max_account_exposure, max_adverse_price_bps, max_spread_bps, paused
                      )
-                     VALUES (?1, NULL, NULL, NULL, NULL, NULL, 0)
+                     VALUES (?1, NULL, NULL, NULL, ?2, ?3, 0)
                      ON CONFLICT(account_id) DO UPDATE SET
                         max_order_notional = NULL,
                         max_market_exposure = NULL,
-                        max_account_exposure = NULL",
-                    params![account_id.as_str()],
+                        max_account_exposure = NULL,
+                        max_adverse_price_bps = COALESCE(excluded.max_adverse_price_bps, account_risk_settings.max_adverse_price_bps),
+                        max_spread_bps = COALESCE(excluded.max_spread_bps, account_risk_settings.max_spread_bps)",
+                    params![
+                        account_id.as_str(),
+                        max_adverse_price_bps.map(|v| v.to_string()),
+                        max_spread_bps.map(|v| v.to_string()),
+                    ],
                 )?;
                 let updated = query_load_risk_settings(&tx, account_id)?;
                 tx.commit()?;

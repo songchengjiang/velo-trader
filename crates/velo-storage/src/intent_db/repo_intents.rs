@@ -170,9 +170,35 @@ impl VeloIntentDatabase {
     ///
     /// Returns an error if the SQLite write fails.
     pub fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
+        self.clear_risk_limits_with_price_guard(None, None)
+    }
+
+    /// Atomically clears stored notional and exposure limits AND applies optional opening
+    /// price-guard bps overrides inside a single FIFO SQLite transaction without touching `paused`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation or the SQLite transaction fails (rolling back all changes).
+    pub fn clear_risk_limits_with_price_guard(
+        &self,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        AccountRiskSettings {
+            max_adverse_price_bps,
+            max_spread_bps,
+            ..AccountRiskSettings::default()
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::ClearRiskLimits { seq, reply })?;
+        self.send_cmd(DbCommand::ClearRiskLimits {
+            seq,
+            max_adverse_price_bps,
+            max_spread_bps,
+            reply,
+        })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?

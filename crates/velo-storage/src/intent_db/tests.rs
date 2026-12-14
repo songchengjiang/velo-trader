@@ -2108,6 +2108,158 @@ fn remove_order_intent_committed_direct_ack_cannot_be_stolen_by_concurrent_flush
 }
 
 #[test]
+fn p1_clear_risk_limits_with_price_guard_is_single_atomic_tx() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("atomic_clear_with_bps.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    {
+        let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+        db.configure_risk_limits(RiskLimitUpdate {
+            max_order_notional: Some(Decimal::from(500)),
+            max_market_exposure: Some(Decimal::from(1_000)),
+            max_account_exposure: Some(Decimal::from(5_000)),
+            max_adverse_price_bps: Some(300),
+            max_spread_bps: None,
+        })
+        .unwrap();
+        db.set_risk_paused(true).unwrap();
+
+        // Inject a SQLite failure triggered by the bps override portion of the combined update.
+        // Because clear + bps MUST run inside ONE atomic SQLite transaction, the failure must
+        // roll back cleanly leaving ALL prior limits intact!
+        let fault_conn = Connection::open(&db_path).unwrap();
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_combined_bps_update
+                 BEFORE UPDATE ON account_risk_settings
+                 WHEN NEW.max_spread_bps = '150'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected combined bps failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = db
+            .clear_risk_limits_with_price_guard(Some(400), Some(150))
+            .expect_err("injected trigger failure must abort combined clear + bps transaction");
+        assert!(
+            err.to_string().contains("injected combined bps failure"),
+            "{err}"
+        );
+
+        let after_abort = db.load_risk_settings().unwrap();
+        assert_eq!(after_abort.max_order_notional, Some(Decimal::from(500)));
+        assert_eq!(after_abort.max_market_exposure, Some(Decimal::from(1_000)));
+        assert_eq!(after_abort.max_account_exposure, Some(Decimal::from(5_000)));
+        assert_eq!(after_abort.max_adverse_price_bps, Some(300));
+        assert_eq!(after_abort.max_spread_bps, None);
+        assert!(after_abort.paused, "paused must remain intact on rollback");
+
+        drop(fault_conn);
+    }
+
+    // Reopen across restart to prove prior persisted limits survived durably in SQLite.
+    {
+        let reopened =
+            VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+        let persisted = reopened.load_risk_settings().unwrap();
+        assert_eq!(persisted.max_order_notional, Some(Decimal::from(500)));
+        assert_eq!(persisted.max_market_exposure, Some(Decimal::from(1_000)));
+        assert_eq!(persisted.max_account_exposure, Some(Decimal::from(5_000)));
+        assert_eq!(persisted.max_adverse_price_bps, Some(300));
+        assert_eq!(persisted.max_spread_bps, None);
+        assert!(persisted.paused);
+
+        let cleanup_conn = Connection::open(&db_path).unwrap();
+        cleanup_conn
+            .execute_batch("DROP TRIGGER fail_combined_bps_update;")
+            .unwrap();
+        drop(cleanup_conn);
+
+        // Once healthy, combined clear + bps commits atomically while preserving `paused = true`.
+        let committed = reopened
+            .clear_risk_limits_with_price_guard(Some(400), Some(150))
+            .unwrap();
+        assert_eq!(committed.max_order_notional, None);
+        assert_eq!(committed.max_market_exposure, None);
+        assert_eq!(committed.max_account_exposure, None);
+        assert_eq!(committed.max_adverse_price_bps, Some(400));
+        assert_eq!(committed.max_spread_bps, Some(150));
+        assert!(
+            committed.paused,
+            "paused must stay true on atomic clear+bps"
+        );
+    }
+
+    let final_reopen =
+        VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+    let final_loaded = final_reopen.load_risk_settings().unwrap();
+    assert_eq!(final_loaded.max_account_exposure, None);
+    assert_eq!(final_loaded.max_adverse_price_bps, Some(400));
+    assert_eq!(final_loaded.max_spread_bps, Some(150));
+    assert!(final_loaded.paused);
+}
+
+#[test]
+fn p2_precheck_rejects_missing_primary_key_and_preserves_db_and_wal_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("missing_pk_wal_preserved.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+
+    // Build a v4 DB missing `account_risk_settings.account_id PRIMARY KEY`, with active WAL frames
+    // held open via a keeper connection so the WAL file exists and is non-empty.
+    let ddl = super::CLEAN_CREATE_SCHEMA_SQL.replace(
+        "CREATE TABLE account_risk_settings (\n    account_id TEXT PRIMARY KEY,",
+        "CREATE TABLE account_risk_settings (\n    account_id TEXT NOT NULL,",
+    );
+    assert_ne!(ddl, super::CLEAN_CREATE_SCHEMA_SQL);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&ddl).unwrap();
+        conn.execute(
+            "INSERT INTO db_meta(id, format_version, environment, account_id) VALUES (1, ?1, 'testnet', ?2)",
+            params![CURRENT_FORMAT_VERSION, account.as_str()],
+        )
+        .unwrap();
+    }
+    let wal_keeper = Connection::open(&db_path).unwrap();
+    wal_keeper
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    wal_keeper
+        .execute(
+            "INSERT INTO account_risk_settings (account_id, max_account_exposure, paused) VALUES (?1, '9999', 1)",
+            params![account.as_str()],
+        )
+        .unwrap();
+
+    let wal_path = super::lock::sqlite_sidecar_path(&db_path, "-wal");
+    let before_main = std::fs::read(&db_path).unwrap();
+    let before_wal = std::fs::read(&wal_path).unwrap();
+    assert!(before_wal.len() > 32, "expected non-empty WAL sidecar");
+
+    let err = VeloIntentDatabase::open(&db_path, Environment::Testnet, account)
+        .expect_err("v4 precheck must reject missing PRIMARY KEY constraint");
+    assert_eq!(err.code(), "db_schema_incomplete");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("reason=missing_primary_key")
+            && msg.contains("account_risk_settings(account_id)"),
+        "unexpected error: {msg}"
+    );
+
+    let after_main = std::fs::read(&db_path).unwrap();
+    let after_wal = std::fs::read(&wal_path).unwrap();
+    assert_eq!(
+        before_main, after_main,
+        "main DB bytes must remain invariant"
+    );
+    assert_eq!(before_wal, after_wal, "WAL bytes must remain invariant");
+    drop(wal_keeper);
+}
+
+#[test]
 fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() {
     use std::{
         sync::mpsc,
