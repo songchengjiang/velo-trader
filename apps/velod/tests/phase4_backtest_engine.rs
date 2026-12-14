@@ -438,30 +438,40 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
 
 #[test]
 fn backtest_drawdown_counts_intrachunk_price_changes() {
-    let dir = TempDir::new().unwrap();
-    let parquet = write_l2_parquet(
-        dir.path(),
-        "drawdown.parquet",
-        &[
-            (1000, "50000.0", "50001.0"),
-            (1500, "50000.0", "50001.0"),
-            (2000, "60000.0", "60001.0"),
-            (2000, "40000.0", "40001.0"),
-            (2500, "50000.0", "50001.0"),
-        ],
+    let run = |low_ms| {
+        let dir = TempDir::new().unwrap();
+        let parquet = write_l2_parquet(
+            dir.path(),
+            "drawdown.parquet",
+            &[
+                (1000, "50000.0", "50001.0"),
+                (1500, "50000.0", "50001.0"),
+                (2000, "60000.0", "60001.0"),
+                (low_ms, "40000.0", "40001.0"),
+                (2500, "50000.0", "50001.0"),
+            ],
+        );
+        let summary = run_drawdown_fixture(
+            &VenueRegistry::with_defaults(),
+            parquet,
+            vec![(
+                0,
+                "ORD-DD".to_owned(),
+                "0.1".to_owned(),
+                Decimal::from(5001),
+            )],
+        );
+        assert_eq!(summary.fill_count, 1);
+        summary
+    };
+    assert_eq!(run(2001).max_drawdown, Decimal::from(2000));
+    // At equal visibility time the intermediate 60,000 bid cannot set a peak.
+    // The loss from initial equity is 0.1 * (50,001 - 40,000) plus the entry fee.
+    let same_time = run(2000);
+    assert_eq!(
+        same_time.max_drawdown,
+        Decimal::new(10001, 1) + same_time.total_fees
     );
-    let summary = run_drawdown_fixture(
-        &VenueRegistry::with_defaults(),
-        parquet,
-        vec![(
-            0,
-            "ORD-DD".to_owned(),
-            "0.1".to_owned(),
-            Decimal::from(5001),
-        )],
-    );
-    assert_eq!(summary.fill_count, 1);
-    assert_eq!(summary.max_drawdown, Decimal::from(2000));
 }
 
 #[derive(Debug)]

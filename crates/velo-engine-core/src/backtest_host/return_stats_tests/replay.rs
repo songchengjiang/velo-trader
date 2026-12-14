@@ -1,0 +1,447 @@
+use super::*;
+use crate::{
+    backtest_strategy_core::plan_backtest_trade,
+    bridge::{BacktestStepInput, BacktestStepOutput},
+    risk_gate::ProposedRiskOrder,
+};
+use nautilus_model::{
+    data::{BookOrder, OrderBookDelta, OrderBookDeltas},
+    enums::BookAction,
+    types::{Price, Quantity},
+};
+use velo_command::{dsl::compile, strategy::StrategyTrade};
+
+const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
+const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
+
+struct Books {
+    instruments: Vec<InstrumentAny>,
+    frames: VecDeque<BacktestDecodedFrame>,
+    chunk: usize,
+}
+
+impl Books {
+    fn new(markets: &[&str], closes: &[[f64; 2]]) -> Self {
+        let instruments: Vec<_> = markets
+            .iter()
+            .map(|id| test_perp_instrument(id, Currency::USDC()))
+            .collect();
+        let mut frames = VecDeque::new();
+        for (index, prices) in closes.iter().enumerate() {
+            let time_ms = 1 + index as u64 * 450;
+            let ts = UnixNanos::from(time_ms * 1_000_000);
+            let sequence = index as u64 + 1;
+            for instrument in &instruments {
+                let id = instrument.id();
+                let mid = prices[usize::from(id == InstrumentId::from(ETH))];
+                let bid = Price::new(mid - 0.1, 2);
+                let ask = Price::new(mid + 0.1, 2);
+                let size = Quantity::from("3.0000");
+                let level = |side, price, flags| {
+                    OrderBookDelta::new(
+                        id,
+                        BookAction::Add,
+                        BookOrder::new(side, price, size, 0),
+                        flags,
+                        sequence,
+                        ts,
+                        ts,
+                    )
+                };
+                let book = OrderBookDeltas::new(
+                    id,
+                    vec![
+                        OrderBookDelta::clear(id, sequence, ts, ts),
+                        level(OrderSide::Buy, bid, 0),
+                        level(OrderSide::Sell, ask, 0x80),
+                    ],
+                );
+                frames.push_back(BacktestDecodedFrame {
+                    time_ms,
+                    quote_frames: vec![(id, sequence)],
+                    data: vec![
+                        Data::BookDeltas(Box::new(book)),
+                        Data::Quote(QuoteTick::new(id, bid, ask, size, size, ts, ts)),
+                    ],
+                });
+            }
+        }
+        Self {
+            instruments,
+            frames,
+            chunk: 1,
+        }
+    }
+}
+
+impl BacktestDataSource for Books {
+    fn instrument(&self) -> &InstrumentAny {
+        &self.instruments[0]
+    }
+    fn instruments(&self) -> Vec<InstrumentAny> {
+        self.instruments.clone()
+    }
+    fn open_stream(
+        mut self: Box<Self>,
+        _: &Path,
+        _: u64,
+        _: u64,
+        chunk: usize,
+    ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
+        self.chunk = chunk;
+        Ok(self)
+    }
+}
+
+impl BacktestDataStream for Books {
+    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
+        Ok(self.frames.pop_front())
+    }
+
+    fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+        // Deliberately split equal timestamps, even when a catalog would align them.
+        let Some(first) = self.frames.front() else {
+            return Ok(None);
+        };
+        let mut batch = BacktestDataBatch {
+            first_time_ms: first.time_ms,
+            last_time_ms: first.time_ms,
+            frames: 0,
+            quote_frames: vec![],
+            data: vec![],
+        };
+        for frame in self.frames.drain(..self.chunk.min(self.frames.len())) {
+            batch.data.extend(frame.data);
+            batch.quote_frames.extend(frame.quote_frames);
+            batch.last_time_ms = frame.time_ms;
+            batch.frames += 1;
+        }
+        Ok(Some(batch))
+    }
+}
+
+async fn pause_after(host: &BacktestHostHandle, count: u64) {
+    let mut status = host.subscribe_status();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status.wait_for(|s| s.frames >= count),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(host.pause().await.unwrap().frames, count);
+}
+
+async fn submit(host: &BacktestHostHandle, expr: &str, market: &str) -> ClientOrderId {
+    let receipt = host
+        .execute_manual_command(compile(expr).unwrap(), Some(market.to_owned()))
+        .await
+        .unwrap();
+    let Some(ExchangeResult::Order(order)) = receipt.exchange else {
+        panic!("{receipt:?}")
+    };
+    assert_eq!(order.order_status, OrderStatus::Initialized);
+    order.client_order_id.unwrap()
+}
+
+async fn command(host: &BacktestHostHandle, expr: &str) -> Result<ExchangeResult, CommandError> {
+    // An explicit 'for' must override the selected instrument.
+    Ok(host
+        .execute_manual_command(compile(expr).unwrap(), Some(BTC.to_owned()))
+        .await?
+        .exchange
+        .unwrap())
+}
+
+#[test]
+fn paused_list_cancel_preserves_unrelated_legs_and_withdraws_brackets_atomically() {
+    run_test(async {
+        let (mut host, gate) = paused_replay().await;
+        let ExchangeResult::Orders(legs) = command(&host, "scale buy 0.0200 into 2 from 89 to 90")
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let first = legs[0].client_order_id.unwrap();
+        let second = legs[1].client_order_id.unwrap();
+        command(&host, &format!("cancel {first}")).await.unwrap();
+        assert!(!budget_available(&gate, BTC));
+        cancel_batch(&host, "cancel all", &[second]).await;
+        assert!(budget_available(&gate, BTC));
+        let ExchangeResult::Orders(bracket) =
+            command(&host, "buy 0.0100 sl 90 tp 110").await.unwrap()
+        else {
+            panic!()
+        };
+        let entry = bracket[0].client_order_id.unwrap();
+        assert!(!budget_available(&gate, BTC));
+        command(&host, &format!("cancel {entry}")).await.unwrap();
+        assert!(budget_available(&gate, BTC));
+        cancel_batch(&host, "cancel all", &[]).await;
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        assert!(host.snapshot().orders.is_empty());
+        assert!(host.snapshot().fills.is_empty());
+    });
+}
+
+async fn cancel_batch(host: &BacktestHostHandle, expr: &str, expected: &[ClientOrderId]) {
+    let ExchangeResult::CancelBatch(report) = command(host, expr).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(report.canceled, expected.len());
+    assert_eq!(report.items.len(), expected.len());
+    assert_eq!(
+        report.unknown + report.rejected + report.not_sent + report.omitted,
+        0
+    );
+    for item in &report.items {
+        assert_eq!(item.status, CancelBatchStatus::Canceled);
+    }
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .map(|i| i.order_id.clone())
+            .collect::<HashSet<_>>(),
+        expected.iter().map(ToString::to_string).collect()
+    );
+}
+
+// A separate empty cache isolates the gate's reservation ledger from resting orders.
+fn budget_available(gate: &RiskAdmissionGate, market: &str) -> bool {
+    let probe = ProposedRiskOrder {
+        client_order_id: ClientOrderId::from("TEST-BUDGET"),
+        instrument_id: InstrumentId::from(market),
+        reduce_only: false,
+        notional: Some(Decimal::from(10)),
+    };
+    match gate.admit(&Cache::default(), std::slice::from_ref(&probe)) {
+        Ok(()) => {
+            gate.release(&probe.client_order_id);
+            true
+        }
+        Err(err) => {
+            assert_eq!(err.code, "risk_market_limit");
+            false
+        }
+    }
+}
+
+async fn paused_replay() -> (BacktestHostHandle, RiskAdmissionGate) {
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    cfg.mode = BacktestRunMode::Replay {
+        speed: Decimal::ONE,
+    };
+    cfg.risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(10)));
+    cfg.latency_ms = 100;
+    let gate = cfg.risk_gate.clone();
+    let host = BacktestHostHandle::spawn(
+        test_simulated_venue_spec(venue, balance),
+        Books::new(&[BTC, ETH], &[[100.0; 2]; 3]),
+        cfg,
+    )
+    .unwrap();
+    pause_after(&host, 2).await;
+    (host, gate)
+}
+
+fn run_test(future: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(future);
+}
+
+#[test]
+fn paused_single_cancel_releases_once_and_never_dispatches() {
+    run_test(async {
+        let (mut host, gate) = paused_replay().await;
+        let cid = submit(&host, "buy 0.0100", BTC).await;
+        assert!(!budget_available(&gate, BTC));
+        assert!(
+            command(&host, &format!("cancel {cid} for ETH"))
+                .await
+                .is_err()
+        );
+        assert!(!budget_available(&gate, BTC));
+        let cmd = format!("cancel {cid}");
+        let ExchangeResult::Cancel(receipt) = command(&host, &cmd).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(receipt.order_id, cid.to_string());
+        assert!(budget_available(&gate, BTC));
+
+        // Reuse the CID to catch an accidental second release on retry or stop.
+        gate.reserve(cid, InstrumentId::from(BTC), Decimal::ONE);
+        assert_eq!(
+            command(&host, &cmd).await.unwrap_err().code,
+            "order_not_found"
+        );
+        cancel_batch(&host, "cancel all", &[]).await;
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        assert!(host.snapshot().orders.is_empty());
+        assert!(host.snapshot().fills.is_empty());
+        assert!(!budget_available(&gate, BTC));
+        gate.release(&cid);
+        assert!(budget_available(&gate, BTC));
+    });
+}
+
+#[test]
+fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
+    run_test(async {
+        let (mut host, gate) = paused_replay().await;
+        let eth = submit(&host, "buy 0.0100", ETH).await;
+        let resting = submit(&host, "limit buy 0.0100 at 90", BTC).await;
+        let first = submit(&host, "buy 0.0100", BTC).await;
+        let ExchangeResult::Cancel(single) =
+            command(&host, &format!("cancel {first}")).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(single.order_id, first.to_string());
+        cancel_batch(&host, "cancel all for ETH", &[eth]).await;
+        assert!(budget_available(&gate, ETH));
+        assert!(!budget_available(&gate, BTC));
+        gate.reserve(eth, InstrumentId::from(ETH), Decimal::ONE);
+        cancel_batch(&host, "cancel all for ETH", &[]).await;
+        host.resume().await.unwrap();
+        pause_after(&host, 4).await;
+        assert_eq!(
+            host.snapshot().orders[0].order_status,
+            OrderStatus::Accepted
+        );
+        assert!(budget_available(&gate, BTC));
+        let a = submit(&host, "buy 0.0100", BTC).await;
+        let b = submit(&host, "sell 0.0100", BTC).await;
+        assert!(!budget_available(&gate, BTC));
+        cancel_batch(&host, "cancel all", &[a, b, resting]).await;
+        assert!(budget_available(&gate, BTC));
+        gate.reserve(a, InstrumentId::from(BTC), Decimal::ONE);
+        assert_eq!(
+            command(&host, &format!("cancel {a}"))
+                .await
+                .unwrap_err()
+                .code,
+            "order_not_found"
+        );
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        let snapshot = host.snapshot();
+        assert!(snapshot.fills.is_empty());
+        assert_eq!(snapshot.orders.len(), 1);
+        assert_eq!(snapshot.orders[0].client_order_id, Some(resting));
+        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Canceled);
+        for (cid, market) in [(a, BTC), (eth, ETH)] {
+            assert!(!budget_available(&gate, market));
+            gate.release(&cid);
+            assert!(budget_available(&gate, market));
+        }
+    });
+}
+
+struct BuyOnce(StrategyId, InstrumentAny);
+
+impl BacktestStepHandler for BuyOnce {
+    fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+        unreachable!()
+    }
+
+    fn on_step_with_cache(&mut self, step: BacktestStepInput, cache: &Cache) -> BacktestStepOutput {
+        if step.ts_event_ns != 1_000_000 || step.quote.is_none() {
+            return BacktestStepOutput::default();
+        }
+        let trade = StrategyTrade::Market {
+            instrument_id: self.1.id(),
+            side: OrderSide::Buy,
+            amount: "1.0000".into(),
+            slippage_bps: None,
+            sl: None,
+            tp: None,
+            reduce_only: false,
+        };
+        BacktestStepOutput {
+            commands: vec![
+                plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns).unwrap(),
+            ],
+            faulted: None,
+        }
+    }
+}
+
+fn run_pair(markets: &[&str], chunk_frames: usize, closes: &[[f64; 2]]) -> BacktestSnapshot {
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let books = Books::new(markets, closes);
+    let mut cfg = test_run_config(venue, balance);
+    cfg.to_ms = 3000;
+    cfg.mode = BacktestRunMode::Batch { chunk_frames };
+    for instrument in &books.instruments {
+        let id = instrument.id();
+        let strategy_id = StrategyId::from(if id == InstrumentId::from(BTC) {
+            "BTC-101"
+        } else {
+            "ETH-102"
+        });
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id,
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: id,
+                    quotes: true,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                handler: Box::new(BuyOnce(strategy_id, instrument.clone())),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: MountActivationGate::committed(),
+        });
+    }
+    let mut host = BacktestHostHandle::spawn_with_options(
+        test_simulated_venue_spec(venue, balance),
+        books,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Some(450),
+    )
+    .unwrap();
+    let status = host.wait_blocking();
+    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    let snapshot = host.snapshot();
+    assert_eq!(snapshot.positions.len(), 2);
+    assert_eq!(snapshot.fills.len(), 2);
+    snapshot
+}
+
+#[test]
+fn drawdown_uses_joint_marks_across_chunk_boundaries_and_permutations() {
+    let flat = [100.0; 2];
+    let control = run_pair(&[BTC, ETH], 16, &[flat; 4]);
+    assert_eq!(control.summary.max_drawdown, Decimal::new(5001, 4));
+    assert_eq!(control.summary.total_fees, Decimal::new(1001, 4));
+    assert_eq!(control.return_stats.as_ref().unwrap().sample_count, 4);
+    for markets in [[BTC, ETH], [ETH, BTC]] {
+        for chunk in [1, 3, 5, 16] {
+            let pair = run_pair(&markets, chunk, &[flat, flat, [120., 80.], [80., 120.]]);
+            assert_eq!(pair.summary, control.summary, "{markets:?} chunk={chunk}");
+            assert_eq!(pair.return_stats, control.return_stats);
+        }
+    }
+    // A real loss must still count, both mid-stream and at the final timestamp.
+    for tail in [[[99., 99.], flat], [flat, [99., 99.]]] {
+        let loss = run_pair(&[BTC, ETH], 1, &[flat, flat, tail[0], tail[1]]);
+        assert_eq!(loss.summary.max_drawdown, Decimal::new(25001, 4));
+        assert_eq!(
+            loss.return_stats.unwrap().peak_drawdown_pct,
+            Some(Decimal::new(25001, 6))
+        );
+    }
+}

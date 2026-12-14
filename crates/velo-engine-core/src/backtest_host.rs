@@ -26,17 +26,22 @@ use std::{
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
     engine::BacktestEngine,
+    modules::{
+        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
+        SimulationModuleResult,
+    },
 };
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
-    msgbus::{self, TypedHandler, switchboard},
+    msgbus::{self, TypedHandler},
 };
+use nautilus_core::UnixNanos;
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
-    data::{Data, QuoteTick},
+    data::{Data, HasTsInit, QuoteTick},
     enums::{AccountType, BookType, OmsType, OrderSide, OrderStatus, PositionSide},
-    events::{AccountState, OrderEventAny, PositionEvent},
+    events::{AccountState, OrderEventAny},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
@@ -903,6 +908,12 @@ fn run_engine_thread(
         sim_cfg.maker_fee,
         sim_cfg.taker_fee,
     ));
+    let equity = Rc::new(PortfolioSampler::new(
+        &engine,
+        venue,
+        cfg.initial_balance.as_decimal(),
+        return_bucket_ms,
+    ));
     let nautilus_venue_cfg = NautilusSimulatedVenueConfig::builder()
         .venue(sim_cfg.venue)
         .oms_type(sim_cfg.oms_type)
@@ -914,6 +925,7 @@ fn run_engine_thread(
         .bar_execution(false)
         .trade_execution(false)
         .fee_model(fee_model)
+        .modules(vec![SimulationModuleHandle::from_rc(equity.clone())])
         .build();
     engine.add_venue(nautilus_venue_cfg?)?;
 
@@ -1074,12 +1086,6 @@ fn run_engine_thread(
     let mut total_frames = 0u64;
     let mut first_time_ms: Option<u64> = None;
     let mut last_time_ms: Option<u64> = None;
-    let (max_drawdown, return_tracker) = track_drawdown(
-        &engine,
-        instruments.iter().map(Instrument::id).collect(),
-        cfg.initial_balance.as_decimal(),
-        return_bucket_ms,
-    );
     let mut stopped_reply: Option<oneshot::Sender<Result<BacktestRunStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
@@ -1363,7 +1369,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1405,7 +1411,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1501,7 +1507,7 @@ fn run_engine_thread(
                                             first_time_ms,
                                             last_time_ms,
                                             total_frames,
-                                            max_drawdown.get(),
+                                            equity.max_drawdown.get(),
                                             &telemetries,
                                             replay_smart_orders.borrow().summaries(),
                                         );
@@ -1576,7 +1582,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1638,7 +1644,7 @@ fn run_engine_thread(
                                 first_time_ms,
                                 last_time_ms,
                                 total_frames,
-                                max_drawdown.get(),
+                                equity.max_drawdown.get(),
                                 &telemetries,
                                 replay_smart_orders.borrow().summaries(),
                             );
@@ -1720,7 +1726,7 @@ fn run_engine_thread(
                     first_time_ms,
                     last_time_ms,
                     total_frames,
-                    max_drawdown.get(),
+                    equity.max_drawdown.get(),
                     &telemetries,
                     replay_smart_orders.borrow().summaries(),
                 );
@@ -1768,14 +1774,20 @@ fn run_engine_thread(
         first_time_ms,
         last_time_ms,
         total_frames,
-        max_drawdown.get(),
+        equity.max_drawdown.get(),
         &telemetries,
         replay_smart_orders.borrow().summaries(),
     );
-    if let Some(tracker) = return_tracker.as_ref() {
-        let final_equity = final_snap.summary.final_equity.map(|m| m.as_decimal());
-        final_snap.return_stats = Some(tracker.borrow_mut().finalize(final_equity));
+    // end() settles trailing fills and fees. Use that same closing equity for
+    // the final observation, including when the entire run had just one timestamp.
+    if let (Some(ts), Some(closing)) = (equity.pending_ts.take(), final_snap.summary.final_equity) {
+        equity.record(ts, closing.as_decimal());
+        final_snap.summary.max_drawdown = equity.max_drawdown.get().normalize();
     }
+    final_snap.return_stats = equity
+        .returns
+        .take()
+        .map(|mut tracker| tracker.finalize(None));
     final_snap.ledger = std::mem::take(&mut *ledger.borrow_mut());
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
@@ -1835,103 +1847,97 @@ fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
     }
 }
 
-fn track_drawdown(
-    engine: &BacktestEngine,
-    ids: Vec<InstrumentId>,
-    initial_equity: Decimal,
-    return_bucket_ms: Option<u64>,
-) -> (
-    Rc<Cell<Decimal>>,
-    Option<Rc<RefCell<ReturnBucketAccumulator>>>,
-) {
-    let cache = engine.kernel().cache.clone();
-    let portfolio = engine.kernel().portfolio.clone();
-    let peak_equity = Cell::new(initial_equity);
-    let max_drawdown = Rc::new(Cell::new(Decimal::ZERO));
-    let drawdown = max_drawdown.clone();
-    let last_sample = Rc::new(Cell::new(None));
-    let last_equity = Cell::new(initial_equity);
-    let return_tracker = return_bucket_ms.map(|ms| {
-        Rc::new(RefCell::new(ReturnBucketAccumulator::new(
-            ms,
-            initial_equity,
-        )))
-    });
-    let tracker_cb = return_tracker.clone();
-    let venue = ids[0].venue;
-    let currency = Currency::USDC();
-    let position_sample = last_sample.clone();
-    msgbus::subscribe_position_events(
-        "events.position.*".into(),
-        TypedHandler::from(move |event: &PositionEvent| {
-            if event.instrument_id().venue == venue {
-                position_sample.set(None);
-            }
-        }),
-        None,
-    );
-    let handler = TypedHandler::from(move |quote: &QuoteTick| {
-        let (account_id, balance, has_positions) = {
-            let cache = cache.borrow();
-            let Some(account) = cache.account_for_venue(&venue) else {
-                return;
-            };
-            (
-                account.id(),
-                account.balance_total(Some(currency)),
-                cache.positions_open_count(None, None, None, None, None) > 0,
-            )
-        };
-        let mark = has_positions.then_some((
-            quote.bid_price,
-            quote.ask_price,
-            quote.bid_size.is_positive(),
-            quote.ask_size.is_positive(),
-        ));
-        let sample = (quote.instrument_id, balance, mark);
-        if last_sample.get() == Some(sample) {
-            if let Some(tracker) = tracker_cb.as_ref() {
-                tracker
-                    .borrow_mut()
-                    .record_equity(quote.ts_event.as_u64() / 1_000_000, last_equity.get());
-            }
-            return;
-        }
+/// Streaming runs can end a chunk in the middle of a portfolio timestamp.
+/// Retain only its time, never a partially marked equity or an intra-timestamp peak.
+struct PortfolioSampler {
+    pending_ts: Cell<Option<UnixNanos>>,
+    current_equity: Box<dyn Fn() -> Option<Decimal>>,
+    peak_equity: Cell<Decimal>,
+    max_drawdown: Cell<Decimal>,
+    returns: RefCell<Option<ReturnBucketAccumulator>>,
+}
 
-        let unreal = if has_positions {
-            portfolio
+impl PortfolioSampler {
+    fn new(
+        engine: &BacktestEngine,
+        venue: Venue,
+        initial_equity: Decimal,
+        return_bucket_ms: Option<u64>,
+    ) -> Self {
+        let cache = engine.kernel().cache.clone();
+        let portfolio = engine.kernel().portfolio.clone();
+        let currency = Currency::USDC();
+        let current_equity = move || {
+            let cache = cache.borrow();
+            let account = cache.account_for_venue(&venue)?;
+            let balance = account.balance_total(Some(currency))?.as_decimal();
+            if cache.positions_open_count(None, None, None, None, None) == 0 {
+                return Some(balance);
+            }
+            let unreal = portfolio
                 .borrow_mut()
-                .unrealized_pnls(&venue, Some(&account_id), None)
+                .unrealized_pnls(&venue, Some(&account.id()), None)
                 .and_then(|p| p.get(&currency).copied())
-        } else {
-            Some(Money::zero(currency))
+                .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
+            Some(balance + unreal)
         };
-        // Recheck valuation on the next quote when the portfolio could not price the position.
-        last_sample.set(unreal.map(|_| sample));
-        let unreal = unreal
-            .filter(|pnl| pnl.currency == currency)
-            .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
-        let total = balance.map_or(Decimal::ZERO, |cash| cash.as_decimal());
-        let equity = total + unreal;
-        last_equity.set(equity);
-        let peak = peak_equity.get().max(equity);
-        peak_equity.set(peak);
-        drawdown.set(drawdown.get().max(peak - equity));
-        if let Some(tracker) = tracker_cb.as_ref() {
-            tracker
-                .borrow_mut()
-                .record_equity(quote.ts_event.as_u64() / 1_000_000, equity);
+        Self {
+            pending_ts: Cell::new(None),
+            current_equity: Box::new(current_equity),
+            peak_equity: Cell::new(initial_equity),
+            max_drawdown: Cell::new(Decimal::ZERO),
+            returns: RefCell::new(
+                return_bucket_ms.map(|ms| ReturnBucketAccumulator::new(ms, initial_equity)),
+            ),
         }
-    });
-    // Each quote follows its book and runs after the portfolio's priority-10 quote handler.
-    for id in ids {
-        msgbus::subscribe_quotes(
-            switchboard::get_quotes_topic(id).into(),
-            handler.clone(),
-            None,
-        );
     }
-    (max_drawdown, return_tracker)
+
+    fn record(&self, ts: UnixNanos, equity: Decimal) {
+        let peak = self.peak_equity.get().max(equity);
+        self.peak_equity.set(peak);
+        self.max_drawdown
+            .set(self.max_drawdown.get().max(peak - equity));
+        if let Some(tracker) = self.returns.borrow_mut().as_mut() {
+            tracker.record_equity(ts.as_u64() / 1_000_000, equity);
+        }
+    }
+}
+
+impl SimulationModule for PortfolioSampler {
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        // The venue sees every book, quote, trade and bar before matching or
+        // updating the cache. ts_init is visibility time, including delayed bars.
+        let next = data.ts_init();
+        if let Some(previous) = self.pending_ts.get() {
+            if next <= previous {
+                return Ok(());
+            }
+            if let Some(equity) = (self.current_equity)() {
+                self.record(previous, equity);
+            }
+        }
+        self.pending_ts.set(Some(next));
+        Ok(())
+    }
+
+    fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
+        // Nautilus also calls process on chunk exhaustion, even if the next
+        // chunk continues this timestamp. This observer never adjusts cash.
+        Ok(SimulationModuleResult::NotReady)
+    }
+
+    fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        self.pending_ts.set(None);
+        Ok(())
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3675,9 +3681,9 @@ fn execute_backtest_manual_command(
         }
         Action::Cancel { order_id } => {
             let kernel = engine.kernel();
+            let cid = ClientOrderId::from(order_id.as_str());
             let order = {
                 let cache = kernel.cache.borrow();
-                let cid = ClientOrderId::from(order_id.as_str());
                 cache
                     .order(&cid)
                     .or_else(|| {
@@ -3685,9 +3691,6 @@ fn execute_backtest_manual_command(
                         cache.order(cache.client_order_id(&venue_id)?)
                     })
                     .map(|o| (*o).clone())
-                    .ok_or_else(|| {
-                        CommandError::new("order_not_found", format!("Order {order_id} not found"))
-                    })?
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
@@ -3696,16 +3699,27 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            if order.instrument_id() != instrument.id() {
+            if let Some(order) = order {
+                if order.instrument_id() != instrument.id() {
+                    return Err(CommandError::new(
+                        "instrument_mismatch",
+                        "Different order instrument",
+                    ));
+                }
+                drop(
+                    desk.cancel_manual_order(&order, None)
+                        .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
+                );
+            } else if replay_smart_orders.borrow().children.contains_key(&cid)
+                || desk
+                    .withdraw_replay_manual_orders(instrument.id(), |id| id == cid)
+                    .is_empty()
+            {
                 return Err(CommandError::new(
-                    "instrument_mismatch",
-                    "Different order instrument",
+                    "order_not_found",
+                    format!("Order {order_id} not found"),
                 ));
             }
-            drop(
-                desk.cancel_manual_order(&order, None)
-                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
-            );
             result.exchange = Some(ExchangeResult::Cancel(CancelResult {
                 order_id: order_id.to_string(),
             }));
@@ -3713,7 +3727,7 @@ fn execute_backtest_manual_command(
         }
         Action::CancelAll => {
             let kernel = engine.kernel();
-            let cids: Vec<ClientOrderId> = {
+            let mut cids: Vec<ClientOrderId> = {
                 let cache = kernel.cache.borrow();
                 cache
                     .orders_open(None, Some(&instrument.id()), None, None, None)
@@ -3728,8 +3742,16 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            desk.cancel_all_manual_orders(instrument.id(), None)
-                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            let smart_orders = replay_smart_orders.borrow();
+            let withdrawn = desk.withdraw_replay_manual_orders(instrument.id(), |cid| {
+                !smart_orders.children.contains_key(&cid)
+            });
+            // Only orders already sent to the exchange need a book-delayed cancel.
+            if !cids.is_empty() {
+                desk.cancel_all_manual_orders(instrument.id(), None)
+                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            }
+            cids.extend(withdrawn);
             let items: Vec<CancelBatchItem> = cids
                 .into_iter()
                 .map(|cid| CancelBatchItem {
@@ -3850,6 +3872,8 @@ pub const BACKTEST_CHUNK_FRAMES: usize = 2_048;
 #[cfg(test)]
 mod return_stats_tests {
     use super::*;
+
+    mod replay;
 
     #[test]
     fn welford_return_stats_matches_exact_sample_sharpe() {

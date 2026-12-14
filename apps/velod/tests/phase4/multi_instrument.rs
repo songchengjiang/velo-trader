@@ -17,6 +17,10 @@ export default {
 "#;
 
 fn dataset(root: &Path, assets: &[&str]) {
+    dataset_with_marks(root, assets, false);
+}
+
+fn dataset_with_marks(root: &Path, assets: &[&str], offset: bool) {
     let mut entries = vec![];
     for &asset in assets {
         let mut shards = vec![];
@@ -39,10 +43,12 @@ fn dataset(root: &Path, assets: &[&str]) {
                 if from == 59000 {
                     write_l2_parquet(&file, &[(60000, bid, ask)]);
                 } else {
-                    write_l2_parquet(
-                        &file,
-                        &[(60000, bid, ask), (60500, bid, ask), (61000, bid, ask)],
-                    );
+                    let closing = match (offset, asset) {
+                        (true, "BTC") => (61000, "51999", "52001"),
+                        (true, "ETH") => (61000, "999", "1001"),
+                        _ => (61000, bid, ask),
+                    };
+                    write_l2_parquet(&file, &[(60000, bid, ask), (60500, bid, ask), closing]);
                 }
             } else {
                 let batch = if source == "bars" {
@@ -85,6 +91,50 @@ fn dataset(root: &Path, assets: &[&str]) {
     .unwrap();
     fs::write(root.join("alpha.ts"), SOURCE).unwrap();
     fs::write(root.join("run.json"),json!({"version":1,"data_dir":".","strategy":"alpha.ts","symbols":assets,"from":59000,"to":62000}).to_string()).unwrap();
+}
+
+#[test]
+fn opt_ranks_offsetting_marks_like_flat_marks_by_portfolio_drawdown() {
+    let run = |offset| {
+        let root = tempfile::tempdir().unwrap();
+        dataset_with_marks(root.path(), &["ETH", "BTC"], offset);
+        // The smaller trial holds both markets. The larger one holds only BTC,
+        // so a spurious drawdown on the paired trial would reverse the ranking.
+        let strategy = SOURCE.replace(
+            "if (sent) return;",
+            r#"if (sent || (Number(ctx.params.qty) > 0.01 && q.instrument_id.startsWith("ETH"))) return;"#,
+        );
+        fs::write(root.path().join("alpha.ts"), strategy).unwrap();
+        let output = background_command(velo_cli_bin())
+            .args(["bt", "opt", "--manifest"])
+            .arg(root.path().join("run.json"))
+            .args([
+                "--metric",
+                "max_drawdown",
+                "--param",
+                "qty=0.02,0.01",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["completed_trials"], 2, "{report}");
+        let trials = &report["trials"];
+        assert_eq!(trials[0]["params"]["qty"], "0.01", "{trials}");
+        assert_eq!(trials[0]["train"]["trades"], 2);
+        assert_eq!(trials[1]["train"]["trades"], 1);
+        trials[0]["train"].clone()
+    };
+    let flat = run(false);
+    let offset = run(true);
+    for metric in ["net_pnl", "fees", "max_drawdown", "max_drawdown_pct"] {
+        assert_eq!(offset[metric], flat[metric], "{metric}");
+    }
 }
 
 #[test]

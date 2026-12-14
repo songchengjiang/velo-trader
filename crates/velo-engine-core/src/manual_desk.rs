@@ -327,6 +327,11 @@ impl VeloManualDesk {
         let (_, Deferred::Submit(mut orders, ..)) = pending.remove(index)? else {
             unreachable!()
         };
+        self.resolve_withdrawn(cid);
+        orders.pop()
+    }
+
+    fn resolve_withdrawn(&self, cid: ClientOrderId) {
         self.waiters.resolve_order(
             &cid,
             ManualOrderAck::Canceled {
@@ -335,7 +340,44 @@ impl VeloManualDesk {
                 report: None,
             },
         );
-        orders.pop()
+    }
+
+    /// Remove unsent orders before the next book can dispatch them. The caller
+    /// excludes smart children, whose reservations belong to their parent.
+    pub(crate) fn withdraw_replay_manual_orders(
+        &mut self,
+        id: InstrumentId,
+        matches: impl Fn(ClientOrderId) -> bool,
+    ) -> Vec<ClientOrderId> {
+        let mut withdrawn = Vec::new();
+        let Some(pending) = self.replay.as_mut().and_then(|q| q.pending.get_mut(&id)) else {
+            return withdrawn;
+        };
+        pending.retain_mut(|(_, command)| {
+            let Deferred::Submit(orders, ..) = command else {
+                return true;
+            };
+            // Independent scale legs can be removed individually. Keep an
+            // unsent bracket atomic so we never dispatch dangling OTO/OCO links.
+            let cancel_group = orders.iter().any(|order| {
+                matches(order.client_order_id())
+                    && (order.parent_order_id().is_some() || order.linked_order_ids().is_some())
+            });
+            orders.retain(|order| {
+                let cid = order.client_order_id();
+                if cancel_group || matches(cid) {
+                    withdrawn.push(cid);
+                    return false;
+                }
+                true
+            });
+            !orders.is_empty()
+        });
+        for &cid in &withdrawn {
+            self.cleanup_terminal(&cid);
+            self.resolve_withdrawn(cid);
+        }
+        withdrawn
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
