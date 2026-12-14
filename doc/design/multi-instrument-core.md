@@ -82,13 +82,20 @@ and, when mounted with epochs, the exact owner and run stamps.
 Historical single-order cancels and amendments check cached ownership when
 planning and recheck the instance at dispatch. The strategy core keeps each
 request and its dependents pending until the bridge records dispatch success
-or failure. Success acknowledges dispatch to the simulator. Unsubmitted
+or failure. An order that is already pending cancellation rejects another
+cancel or amend. For non-local orders the bridge verifies the new pending
+event because the simulator API can return success without dispatch on an
+invalid state transition. Local orders route directly without this event.
+Success acknowledges dispatch to the simulator. Unsubmitted
 actions fail at the end of the run.
 
 Before loading strategy code, the TypeScript parser checks duplicate alias
-keys in inline indicator objects and statically resolved local const bindings,
-including shorthand and chained references. Dynamic expressions are outside
-this static check. Indicator inputs resolve at Start. Bar continuity uses the full bar type
+keys on the default strategy export. It follows local const bindings,
+shorthand, direct factory returns and the SDK strategy wrapper. Unrelated
+objects may have an indicators field with arbitrary keys. Dynamic expressions
+remain outside this static check.
+
+Indicator inputs resolve at Start. Bar continuity uses the full bar type
 and event time. Queue drops invalidate the affected feed before its next
 delivery. Incremental books resume after a snapshot. Other indicators keep
 their state.

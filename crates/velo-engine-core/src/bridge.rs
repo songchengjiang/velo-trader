@@ -969,10 +969,12 @@ impl VeloStrategyBridge {
                 })
     }
 
-    fn check_backtest_order(
-        &self,
+    fn dispatch_backtest_action(
+        &mut self,
         id: InstrumentId,
         cid: ClientOrderId,
+        pending_event: fn(&OrderEventAny) -> bool,
+        dispatch: impl FnOnce(&mut Self) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         if !self.owns_order(id, cid) {
             return Err(CommandError::new(
@@ -980,14 +982,35 @@ impl VeloStrategyBridge {
                 "Order outside the strategy binding",
             ));
         }
-        if DataActorNative::cache_rc(self)
-            .borrow()
-            .order(&cid)
-            .is_none_or(|o| o.is_closed())
+        let cache = DataActorNative::cache_rc(self);
+        let event_index = {
+            let cache = cache.borrow();
+            let order = cache
+                .order(&cid)
+                .filter(|o| !o.is_closed() && !o.is_pending_cancel())
+                .ok_or_else(|| {
+                    CommandError::new("order_not_open", "Order is closed or pending cancel")
+                })?;
+            // Nautilus routes local orders directly, without a pending event.
+            (!order.is_active_local()).then(|| order.event_count())
+        };
+
+        dispatch(self)?;
+        // In Nautilus 0.69, invalid transitions also return Ok(()) without
+        // sending a command. A non-local dispatch must first append its own
+        // pending event. Check its position even if the simulator has already
+        // appended a subsequent acknowledgement.
+        if let Some(index) = event_index
+            && !cache.borrow().order(&cid).is_some_and(|order| {
+                order
+                    .events()
+                    .get(index)
+                    .is_some_and(|event| pending_event(event))
+            })
         {
             return Err(CommandError::new(
                 "order_not_open",
-                "Order is no longer active",
+                "Order transition did not dispatch",
             ));
         }
         Ok(())
@@ -1726,9 +1749,16 @@ impl VeloStrategyBridge {
                     receipt,
                 } => {
                     receipt.get_or_init(|| {
-                        self.check_backtest_order(instrument_id, client_order_id)?;
-                        Strategy::cancel_order(self, client_order_id, None, None)
-                            .map_err(|err| CommandError::new("cancel_failed", err.to_string()))
+                        self.dispatch_backtest_action(
+                            instrument_id,
+                            client_order_id,
+                            |event| matches!(event, OrderEventAny::PendingCancel(_)),
+                            |bridge| {
+                                Strategy::cancel_order(bridge, client_order_id, None, None).map_err(
+                                    |err| CommandError::new("cancel_failed", err.to_string()),
+                                )
+                            },
+                        )
                     });
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
@@ -1785,17 +1815,23 @@ impl VeloStrategyBridge {
                     trigger_price,
                 } => {
                     receipt.get_or_init(|| {
-                        self.check_backtest_order(instrument_id, client_order_id)?;
-                        Strategy::modify_order(
-                            self,
+                        self.dispatch_backtest_action(
+                            instrument_id,
                             client_order_id,
-                            quantity,
-                            price,
-                            trigger_price,
-                            None,
-                            None,
+                            |event| matches!(event, OrderEventAny::PendingUpdate(_)),
+                            |bridge| {
+                                Strategy::modify_order(
+                                    bridge,
+                                    client_order_id,
+                                    quantity,
+                                    price,
+                                    trigger_price,
+                                    None,
+                                    None,
+                                )
+                                .map_err(|err| CommandError::new("amend_failed", err.to_string()))
+                            },
                         )
-                        .map_err(|err| CommandError::new("amend_failed", err.to_string()))
                     });
                 }
                 BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {

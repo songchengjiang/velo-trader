@@ -1448,28 +1448,29 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
 
 #[test]
 fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
-    check_cancel_scope("{ all_owned: true }", Stamp::Current);
+    check_cancel_scope("{ all_owned: true }", DispatchCase::Current);
 }
 
 #[test]
 fn cancel_all_instrument_preserves_other_instance_and_manual_desk() {
     check_cancel_scope(
         r#"{ instrument: "BTC-USD-PERP.HYPERLIQUID" }"#,
-        Stamp::Absent,
+        DispatchCase::Absent,
     );
 }
 
 #[derive(Clone, Copy)]
-enum Stamp {
+enum DispatchCase {
     Absent,
     Current,
     ChangedBeforeDispatch,
+    Delayed,
 }
 
-fn check_cancel_scope(scope: &str, stamp: Stamp) {
+fn check_cancel_scope(scope: &str, case: DispatchCase) {
     check_order_action(
         &format!("ctx.trade.cancelAll({scope});"),
-        stamp,
+        case,
         true,
         90,
         0,
@@ -1489,7 +1490,7 @@ fn order_action_receipts_and_dependencies_follow_ownership() {
             ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
         }
     "#;
-    for epochs in [Stamp::Absent, Stamp::Current] {
+    for epochs in [DispatchCase::Absent, DispatchCase::Current] {
         check_order_action(source, epochs, false, 90, 0, &["order_not_owned"; 4]);
     }
 }
@@ -1502,7 +1503,7 @@ fn order_action_receipts_accept_owned_and_reject_wrong_target() {
         receipt.then(ok,denied);
         ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
     "#,
-        Stamp::Current,
+        DispatchCase::Current,
         true,
         90,
         1,
@@ -1510,7 +1511,7 @@ fn order_action_receipts_accept_owned_and_reject_wrong_target() {
     );
     check_order_action(
         r#"ctx.trade.amend({order_id,price:"88"}).then(ok,denied);"#,
-        Stamp::Current,
+        DispatchCase::Current,
         false,
         88,
         0,
@@ -1522,7 +1523,7 @@ fn order_action_receipts_accept_owned_and_reject_wrong_target() {
         ctx.trade.cancel({order_id,instrument}).then(ok,denied);
         ctx.trade.amend({order_id,instrument,price:"88"}).then(ok,denied);
     "#,
-        Stamp::Absent,
+        DispatchCase::Absent,
         false,
         90,
         0,
@@ -1539,7 +1540,7 @@ fn order_action_receipts_recheck_run_stamp_at_dispatch() {
         ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
         ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
         "#,
-        Stamp::ChangedBeforeDispatch,
+        DispatchCase::ChangedBeforeDispatch,
         false,
         90,
         0,
@@ -1547,9 +1548,53 @@ fn order_action_receipts_recheck_run_stamp_at_dispatch() {
     );
 }
 
+fn reject_action_while_canceling(action: &str) {
+    let source = r#"
+        ctx.trade.cancel({order_id}).then(ok,denied);
+        const second=ACTION;
+        second.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:second}).then(ok,denied);
+    "#
+    .replace("ACTION", action);
+    check_order_action(
+        &source,
+        DispatchCase::Current,
+        true,
+        90,
+        0,
+        &["ok", "order_not_open", "trade_dependency_failed"],
+    );
+}
+
+#[test]
+fn pending_cancel_blocks_same_frame_amend_and_dependency() {
+    reject_action_while_canceling(r#"ctx.trade.amend({order_id,price:"88"})"#);
+}
+
+#[test]
+fn pending_cancel_blocks_same_frame_cancel_and_dependency() {
+    reject_action_while_canceling("ctx.trade.cancel({order_id})");
+}
+
+#[test]
+fn delayed_amend_releases_dependency_only_after_dispatch() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.amend({order_id,price:"88"});
+        receipt.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt}).then(ok,denied);
+        "#,
+        DispatchCase::Delayed,
+        false,
+        88,
+        1,
+        &["ok", "ok"],
+    );
+}
+
 fn check_order_action(
     scope: &str,
-    stamp: Stamp,
+    case: DispatchCase,
     canceled: bool,
     expected_price: u32,
     dependencies: usize,
@@ -1621,11 +1666,15 @@ fn check_order_action(
             sid,
             subscriptions,
             handler,
-            0,
+            if matches!(case, DispatchCase::Delayed) {
+                1500
+            } else {
+                0
+            },
             gate.clone(),
             BridgeTelemetry::default(),
         );
-        if !matches!(stamp, Stamp::Absent) {
+        if !matches!(case, DispatchCase::Absent) {
             bridge = bridge.with_instance_filter(InstanceEventFilter {
                 identity: StrategyInstanceIdentity {
                     owner_strategy_id: sid,
@@ -1640,7 +1689,12 @@ fn check_order_action(
         engine.add_strategy(bridge).unwrap();
     }
     let mut accepted = Vec::new();
-    for n in 1..=6u64 {
+    let last_frame = if matches!(case, DispatchCase::Delayed) {
+        8
+    } else {
+        6
+    };
+    for n in 1..=last_frame {
         let ts = n * 1_000_000_000;
         let quote = QuoteTick::new(
             inst_id,
@@ -1707,7 +1761,22 @@ fn check_order_action(
             }
             assert!(accepted.iter().all(|x| x.2 == accepted[0].2));
         }
-        if n == 4 && matches!(stamp, Stamp::ChangedBeforeDispatch) {
+        if matches!(case, DispatchCase::Delayed) && (4..8).contains(&n) {
+            let status = statuses[0].borrow();
+            let cache = engine.kernel().cache.borrow();
+            assert!(
+                cache
+                    .orders(None, Some(&inst_id), Some(&caller), None, None)
+                    .iter()
+                    .all(|o| o.price().is_none_or(|p| p.as_f64() != 87.0))
+            );
+            if n < 6 {
+                assert!(status.recent_logs.is_empty());
+            } else {
+                assert_eq!(status.recent_logs, ["ok"]);
+            }
+        }
+        if n == 4 && matches!(case, DispatchCase::ChangedBeforeDispatch) {
             assert!(statuses[0].borrow().recent_logs.is_empty());
             let mut stamps = stamps.borrow_mut();
             let current = stamps.get_mut(&accepted[0].1).unwrap();
@@ -1733,6 +1802,20 @@ fn check_order_action(
             expected_price
         };
         assert_eq!(order.price().unwrap().as_f64(), f64::from(price));
+        if sid == caller && canceled {
+            use nautilus_model::events::OrderEventAny;
+            let mut counts = [0; 4];
+            for event in order.events() {
+                match event {
+                    OrderEventAny::PendingCancel(_) => counts[0] += 1,
+                    OrderEventAny::Canceled(_) => counts[1] += 1,
+                    OrderEventAny::PendingUpdate(_) => counts[2] += 1,
+                    OrderEventAny::Updated(_) => counts[3] += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(counts, [1, 1, 0, 0]);
+        }
     }
     let count = engine
         .kernel()
