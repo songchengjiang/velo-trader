@@ -3727,12 +3727,18 @@ fn execute_backtest_manual_command(
         }
         Action::CancelAll => {
             let kernel = engine.kernel();
-            let mut cids: Vec<ClientOrderId> = {
+            // Resting orders can still fill before the next eligible book
+            // dispatches CancelAll. Only local withdrawals are final here.
+            let mut items: Vec<CancelBatchItem> = {
                 let cache = kernel.cache.borrow();
                 cache
                     .orders_open(None, Some(&instrument.id()), None, None, None)
                     .into_iter()
-                    .map(|o| o.client_order_id())
+                    .map(|order| CancelBatchItem {
+                        order_id: order.client_order_id().to_string(),
+                        status: CancelBatchStatus::Unknown,
+                        message: Some("Replay cancel queued for the next eligible book".into()),
+                    })
                     .collect()
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
@@ -3746,24 +3752,21 @@ fn execute_backtest_manual_command(
             let withdrawn = desk.withdraw_replay_manual_orders(instrument.id(), |cid| {
                 !smart_orders.children.contains_key(&cid)
             });
-            // Only orders already sent to the exchange need a book-delayed cancel.
-            if !cids.is_empty() {
+            let unknown = items.len();
+            if unknown > 0 {
                 desk.cancel_all_manual_orders(instrument.id(), None)
                     .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
             }
-            cids.extend(withdrawn);
-            let items: Vec<CancelBatchItem> = cids
-                .into_iter()
-                .map(|cid| CancelBatchItem {
-                    order_id: cid.to_string(),
-                    status: CancelBatchStatus::Canceled,
-                    message: None,
-                })
-                .collect();
+            let canceled = withdrawn.len();
+            items.extend(withdrawn.into_iter().map(|cid| CancelBatchItem {
+                order_id: cid.to_string(),
+                status: CancelBatchStatus::Canceled,
+                message: None,
+            }));
             result.exchange = Some(ExchangeResult::CancelBatch(CancelBatchResult {
-                canceled: items.len(),
+                canceled,
                 rejected: 0,
-                unknown: 0,
+                unknown,
                 not_sent: 0,
                 omitted: 0,
                 items,

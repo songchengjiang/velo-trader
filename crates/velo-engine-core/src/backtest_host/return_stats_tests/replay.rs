@@ -22,13 +22,16 @@ struct Books {
 
 impl Books {
     fn new(markets: &[&str], closes: &[[f64; 2]]) -> Self {
+        Self::timed(markets, (1..).step_by(450).zip(closes.iter().copied()))
+    }
+
+    fn timed(markets: &[&str], closes: impl IntoIterator<Item = (u64, [f64; 2])>) -> Self {
         let instruments: Vec<_> = markets
             .iter()
             .map(|id| test_perp_instrument(id, Currency::USDC()))
             .collect();
         let mut frames = VecDeque::new();
-        for (index, prices) in closes.iter().enumerate() {
-            let time_ms = 1 + index as u64 * 450;
+        for (index, (time_ms, prices)) in closes.into_iter().enumerate() {
             let ts = UnixNanos::from(time_ms * 1_000_000);
             let sequence = index as u64 + 1;
             for instrument in &instruments {
@@ -167,7 +170,7 @@ fn paused_list_cancel_preserves_unrelated_legs_and_withdraws_brackets_atomically
         let second = legs[1].client_order_id.unwrap();
         command(&host, &format!("cancel {first}")).await.unwrap();
         assert!(!budget_available(&gate, BTC));
-        cancel_batch(&host, "cancel all", &[second]).await;
+        cancel_batch(&host, "cancel all", &[second], &[]).await;
         assert!(budget_available(&gate, BTC));
         let ExchangeResult::Orders(bracket) =
             command(&host, "buy 0.0100 sl 90 tp 110").await.unwrap()
@@ -178,7 +181,7 @@ fn paused_list_cancel_preserves_unrelated_legs_and_withdraws_brackets_atomically
         assert!(!budget_available(&gate, BTC));
         command(&host, &format!("cancel {entry}")).await.unwrap();
         assert!(budget_available(&gate, BTC));
-        cancel_batch(&host, "cancel all", &[]).await;
+        cancel_batch(&host, "cancel all", &[], &[]).await;
         host.resume().await.unwrap();
         assert_eq!(host.wait_blocking().state, ReplayState::Completed);
         assert!(host.snapshot().orders.is_empty());
@@ -186,27 +189,33 @@ fn paused_list_cancel_preserves_unrelated_legs_and_withdraws_brackets_atomically
     });
 }
 
-async fn cancel_batch(host: &BacktestHostHandle, expr: &str, expected: &[ClientOrderId]) {
+async fn cancel_batch(
+    host: &BacktestHostHandle,
+    expr: &str,
+    canceled: &[ClientOrderId],
+    pending: &[ClientOrderId],
+) {
     let ExchangeResult::CancelBatch(report) = command(host, expr).await.unwrap() else {
         panic!()
     };
-    assert_eq!(report.canceled, expected.len());
-    assert_eq!(report.items.len(), expected.len());
-    assert_eq!(
-        report.unknown + report.rejected + report.not_sent + report.omitted,
-        0
-    );
-    for item in &report.items {
-        assert_eq!(item.status, CancelBatchStatus::Canceled);
+    assert_eq!(report.canceled, canceled.len());
+    assert_eq!(report.unknown, pending.len());
+    assert_eq!(report.items.len(), canceled.len() + pending.len());
+    assert_eq!(report.rejected + report.not_sent + report.omitted, 0);
+    for (status, expected) in [
+        (CancelBatchStatus::Canceled, canceled),
+        (CancelBatchStatus::Unknown, pending),
+    ] {
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .filter(|item| item.status == status)
+                .map(|item| item.order_id.clone())
+                .collect::<HashSet<_>>(),
+            expected.iter().map(ToString::to_string).collect()
+        );
     }
-    assert_eq!(
-        report
-            .items
-            .iter()
-            .map(|i| i.order_id.clone())
-            .collect::<HashSet<_>>(),
-        expected.iter().map(ToString::to_string).collect()
-    );
 }
 
 // A separate empty cache isolates the gate's reservation ledger from resting orders.
@@ -234,14 +243,22 @@ async fn paused_replay() -> (BacktestHostHandle, RiskAdmissionGate) {
     let balance = Money::new(10_000.0, Currency::USDC());
     let mut cfg = test_run_config(venue, balance);
     cfg.mode = BacktestRunMode::Replay {
-        speed: Decimal::ONE,
+        speed: Decimal::new(2, 1),
     };
     cfg.risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(10)));
     cfg.latency_ms = 100;
     let gate = cfg.risk_gate.clone();
     let host = BacktestHostHandle::spawn(
         test_simulated_venue_spec(venue, balance),
-        Books::new(&[BTC, ETH], &[[100.0; 2]; 3]),
+        Books::timed(
+            &[BTC, ETH],
+            [
+                (1, [100.0; 2]),
+                (151, [100.0; 2]),
+                (226, [80.0, 100.0]),
+                (301, [80.0, 100.0]),
+            ],
+        ),
         cfg,
     )
     .unwrap();
@@ -282,7 +299,7 @@ fn paused_single_cancel_releases_once_and_never_dispatches() {
             command(&host, &cmd).await.unwrap_err().code,
             "order_not_found"
         );
-        cancel_batch(&host, "cancel all", &[]).await;
+        cancel_batch(&host, "cancel all", &[], &[]).await;
         host.resume().await.unwrap();
         assert_eq!(host.wait_blocking().state, ReplayState::Completed);
         assert!(host.snapshot().orders.is_empty());
@@ -298,7 +315,8 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
     run_test(async {
         let (mut host, gate) = paused_replay().await;
         let eth = submit(&host, "buy 0.0100", ETH).await;
-        let resting = submit(&host, "limit buy 0.0100 at 90", BTC).await;
+        let crossing = submit(&host, "limit buy 0.0100 at 90", BTC).await;
+        let resting = submit(&host, "limit buy 0.0100 at 70", BTC).await;
         let first = submit(&host, "buy 0.0100", BTC).await;
         let ExchangeResult::Cancel(single) =
             command(&host, &format!("cancel {first}")).await.unwrap()
@@ -306,22 +324,31 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
             panic!()
         };
         assert_eq!(single.order_id, first.to_string());
-        cancel_batch(&host, "cancel all for ETH", &[eth]).await;
+        cancel_batch(&host, "cancel all for ETH", &[eth], &[]).await;
         assert!(budget_available(&gate, ETH));
         assert!(!budget_available(&gate, BTC));
         gate.reserve(eth, InstrumentId::from(ETH), Decimal::ONE);
-        cancel_batch(&host, "cancel all for ETH", &[]).await;
+        cancel_batch(&host, "cancel all for ETH", &[], &[]).await;
         host.resume().await.unwrap();
         pause_after(&host, 4).await;
-        assert_eq!(
-            host.snapshot().orders[0].order_status,
-            OrderStatus::Accepted
-        );
         assert!(budget_available(&gate, BTC));
         let a = submit(&host, "buy 0.0100", BTC).await;
         let b = submit(&host, "sell 0.0100", BTC).await;
         assert!(!budget_available(&gate, BTC));
-        cancel_batch(&host, "cancel all", &[a, b, resting]).await;
+        cancel_batch(&host, "cancel all", &[a, b], &[crossing, resting]).await;
+        let status = |snapshot: &BacktestSnapshot, cid| {
+            snapshot
+                .orders
+                .iter()
+                .find(|o| o.client_order_id == Some(cid))
+                .unwrap()
+                .order_status
+        };
+        let paused = host.snapshot();
+        assert_eq!(paused.orders.len(), 2);
+        assert_eq!(status(&paused, crossing), OrderStatus::Accepted);
+        assert_eq!(status(&paused, resting), OrderStatus::Accepted);
+        assert!(paused.fills.is_empty());
         assert!(budget_available(&gate, BTC));
         gate.reserve(a, InstrumentId::from(BTC), Decimal::ONE);
         assert_eq!(
@@ -331,13 +358,22 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
                 .code,
             "order_not_found"
         );
+        // The 226 ms book crosses 90 before the cancel is eligible at 251 ms.
+        host.resume().await.unwrap();
+        pause_after(&host, 6).await;
+        let crossed = host.snapshot();
+        assert_eq!(status(&crossed, crossing), OrderStatus::Filled);
+        assert_eq!(status(&crossed, resting), OrderStatus::Accepted);
+
+        // Only the 70 limit remains for the cancel at the 301 ms book.
         host.resume().await.unwrap();
         assert_eq!(host.wait_blocking().state, ReplayState::Completed);
         let snapshot = host.snapshot();
-        assert!(snapshot.fills.is_empty());
-        assert_eq!(snapshot.orders.len(), 1);
-        assert_eq!(snapshot.orders[0].client_order_id, Some(resting));
-        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Canceled);
+        assert_eq!(snapshot.fills.len(), 1);
+        assert_eq!(snapshot.fills[0].client_order_id, Some(crossing));
+        assert_eq!(snapshot.orders.len(), 2);
+        assert_eq!(status(&snapshot, crossing), OrderStatus::Filled);
+        assert_eq!(status(&snapshot, resting), OrderStatus::Canceled);
         for (cid, market) in [(a, BTC), (eth, ETH)] {
             assert!(!budget_available(&gate, market));
             gate.release(&cid);
