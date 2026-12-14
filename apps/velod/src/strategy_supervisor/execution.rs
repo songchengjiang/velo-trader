@@ -32,6 +32,7 @@ pub(super) async fn execute_strategy_query(
     bound: &InstrumentAny,
     query: StrategyQuery,
 ) -> Result<Value, CommandError> {
+    query.check_target(bound.id())?;
     if let StrategyQuery::Algos { instrument } = query {
         let algos = match backend {
             SupervisorBackend::Live { .. } => {
@@ -69,13 +70,14 @@ pub(super) async fn execute_strategy_query(
         return Ok(data);
     }
 
-    let on_bound = |instrument: Option<String>| instrument.or_else(|| Some(bound.id().to_string()));
     let mut order_id = None;
     let (mut start_ms, mut end_ms) = (None, None);
     let mut page = None;
     let (target, instrument) = match query {
-        StrategyQuery::Quote { instrument } => ("quote", on_bound(instrument)),
-        StrategyQuery::Instrument { instrument } => ("instrument", on_bound(instrument)),
+        StrategyQuery::Quote { instrument_id } => ("quote", Some(instrument_id.to_string())),
+        StrategyQuery::Instrument { instrument_id } => {
+            ("instrument", Some(instrument_id.to_string()))
+        }
         StrategyQuery::Instruments { page: requested } => {
             page = requested;
             ("instruments", None)
@@ -98,15 +100,15 @@ pub(super) async fn execute_strategy_query(
             ("fills", instrument)
         }
         StrategyQuery::Funding {
-            instrument,
+            instrument_id,
             from_ms,
             to_ms,
         } => {
             (start_ms, end_ms) = (from_ms, to_ms);
-            ("funding", on_bound(instrument))
+            ("funding", Some(instrument_id.to_string()))
         }
-        StrategyQuery::Leverage { instrument } => ("leverage", on_bound(instrument)),
-        StrategyQuery::Twap { instrument } => ("twap", on_bound(instrument)),
+        StrategyQuery::Leverage { instrument_id } => ("leverage", Some(instrument_id.to_string())),
+        StrategyQuery::Twap { instrument_id } => ("twap", Some(instrument_id.to_string())),
         StrategyQuery::Status => ("status", None),
         StrategyQuery::Pending => ("pending", None),
         StrategyQuery::Risk => ("risk", None),
@@ -302,6 +304,7 @@ pub(super) async fn execute_strategy_trade(
     epoch_gate: &AtomicU64,
 ) -> Result<(Value, bool), CommandError> {
     check_run_epoch(intent_epoch, epoch_gate)?;
+    trade.check_target(bound.id())?;
 
     let (simulated, exchange, limit, market_estimate) = match backend {
         SupervisorBackend::Live { environment, .. } => {
@@ -341,7 +344,7 @@ pub(super) async fn execute_strategy_trade(
                     "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
                 ));
             }
-            if trade.requires_smart_orders_capability() {
+            if trade.is_smart_order() {
                 return Err(error(
                     "unsupported_in_mode",
                     "Smart orders require an active paper/live node or replay/backtest engine",

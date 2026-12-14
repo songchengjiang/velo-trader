@@ -16,13 +16,13 @@ type FixtureLevel = (&'static str, &'static str, i32);
 type FixtureRow = (i64, &'static [FixtureLevel], &'static [FixtureLevel]);
 type RejectedFrame<'a> = (&'static str, u64, &'a [FixtureLevel], &'a [FixtureLevel]);
 
-const BIDS: &[FixtureLevel] = &[("42307.00", "0.01000", 2), ("42306.9", "0.00001", 1)];
-const ASKS: &[FixtureLevel] = &[("42310.0", "1.23456", 5), ("42310.1", "0.00002", 0)];
+const BIDS: &[FixtureLevel] = &[("2307.00", "0.01000", 2), ("2306.9", "0.00001", 1)];
+const ASKS: &[FixtureLevel] = &[("2310.0", "1.23456", 5), ("2310.1", "0.00002", 0)];
 const ROWS: &[FixtureRow] = &[
     (999, BIDS, ASKS),
     (1000, BIDS, ASKS),
-    (1000, &[("42308.5", "3.00000", 7)], ASKS),
-    (1001, BIDS, &[("42307.0", "4.00100", 3)]),
+    (1000, &[("2308.5", "3.00000", 7)], ASKS),
+    (1001, BIDS, &[("2307.0", "4.00100", 3)]),
     (1002, BIDS, ASKS),
 ];
 
@@ -134,14 +134,14 @@ fn record_rejections(out: &mut String, decoder: &dyn HistoricalDataDecoder) {
     let cases: &[RejectedFrame<'_>] = &[
         ("missing bid", 1000, &[], ASKS),
         ("missing ask", 1000, BIDS, &[]),
-        ("crossed", 1000, BIDS, &[("42306.9", "1.0", 1)]),
+        ("crossed", 1000, BIDS, &[("2306.9", "1.0", 1)]),
         ("bid order", 1000, &[BIDS[1], BIDS[0]], ASKS),
         ("ask order", 1000, BIDS, &[ASKS[1], ASKS[0]]),
         ("duplicate price", 1000, &[BIDS[0], BIDS[0]], ASKS),
-        ("price precision", 1000, &[("42307.01", "1.0", 1)], ASKS),
-        ("size precision", 1000, &[("42307.0", "0.000001", 1)], ASKS),
-        ("zero size", 1000, &[("42307.0", "0", 1)], ASKS),
-        ("negative count", 1000, &[("42307.0", "1.0", -1)], ASKS),
+        ("price precision", 1000, &[("2307.01", "1.0", 1)], ASKS),
+        ("size precision", 1000, &[("2307.0", "0.000001", 1)], ASKS),
+        ("zero size", 1000, &[("2307.0", "0", 1)], ASKS),
+        ("negative count", 1000, &[("2307.0", "1.0", -1)], ASKS),
         ("timestamp overflow", 18_446_744_073_710, BIDS, ASKS),
         (
             "bbo price range",
@@ -152,7 +152,7 @@ fn record_rejections(out: &mut String, decoder: &dyn HistoricalDataDecoder) {
         (
             "deeper size range",
             1000,
-            &[BIDS[0], ("42306.9", "79228162514264337593543950335", 1)],
+            &[BIDS[0], ("2306.9", "79228162514264337593543950335", 1)],
             ASKS,
         ),
     ];
@@ -190,7 +190,8 @@ fn historical_parquet_matches_pre_split_decoder() {
         }
     }
     record_rejections(&mut out, batcher.decoder().as_ref());
-    // Captured using the original decoder at c12cff322274e85619ec1bd59c255b271b512281.
+    // Original c12cff32 golden layout with prices shifted down by 40,000
+    // to keep one decimal while respecting the perpetual five-digit limit.
     assert_eq!(
         out,
         include_str!("fixtures/historical_decoder_baseline.txt")

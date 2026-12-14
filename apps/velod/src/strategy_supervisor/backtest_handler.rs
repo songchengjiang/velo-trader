@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     path::Path,
     sync::{
@@ -25,9 +25,8 @@ use velo_command::{
     ipc::LocalConnection,
     protocol::{CommandError, Environment, StrategyCommandExecution},
     strategy::{
-        CAPABILITY_SMART_ORDERS, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery,
-        StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
-        host_default_capabilities, negotiate_capabilities,
+        StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
+        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
     },
     strategy_wire::{
         AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, build_bar_type_table,
@@ -72,7 +71,7 @@ struct SubprocessWireHost {
     strategy_id: StrategyId,
     owner_epoch: u64,
     run_epoch: u64,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
     smart_orders_attached: bool,
     instrument: InstrumentAny,
 }
@@ -83,16 +82,14 @@ fn answer_subprocess_replay_query(
     strategy_id: StrategyId,
     owner_epoch: u64,
     run_epoch: u64,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
     smart_orders_attached: bool,
     query: StrategyQuery,
     cache: Option<&Cache>,
 ) -> StrategyQueryResult {
-    if !smart_orders_negotiated && query.requires_smart_orders_capability() {
+    if !smart_orders_allowed && query.is_smart_order() {
         return StrategyQueryResult::Error {
-            error:
-                velo_engine_core::backtest_strategy_core::unsupported_smart_orders_capability_error(
-                ),
+            error: velo_engine_core::backtest_strategy_core::smart_orders_disabled_error(),
         };
     }
     let res = with_thread_replay_smart_orders(|thread_so| {
@@ -143,7 +140,7 @@ impl SubprocessWireHost {
             let strategy_id = self.strategy_id;
             let owner_epoch = self.owner_epoch;
             let run_epoch = self.run_epoch;
-            let smart_orders_negotiated = self.smart_orders_negotiated;
+            let smart_orders_allowed = self.smart_orders_allowed;
             let smart_orders_attached = self.smart_orders_attached;
             rt.block_on(async move {
                 let exchange = async {
@@ -178,7 +175,7 @@ impl SubprocessWireHost {
                                     strategy_id,
                                     owner_epoch,
                                     run_epoch,
-                                    smart_orders_negotiated,
+                                    smart_orders_allowed,
                                     smart_orders_attached,
                                     query,
                                     cache,
@@ -255,7 +252,7 @@ impl SubprocessWireHost {
         let strategy_id = self.strategy_id;
         let owner_epoch = self.owner_epoch;
         let run_epoch = self.run_epoch;
-        let smart_orders_negotiated = self.smart_orders_negotiated;
+        let smart_orders_allowed = self.smart_orders_allowed;
         let smart_orders_attached = self.smart_orders_attached;
         rt.block_on(async move {
             conn.writer
@@ -292,7 +289,7 @@ impl SubprocessWireHost {
                             strategy_id,
                             owner_epoch,
                             run_epoch,
-                            smart_orders_negotiated,
+                            smart_orders_allowed,
                             smart_orders_attached,
                             query,
                             cache,
@@ -331,7 +328,7 @@ impl SubprocessWireHost {
         let strategy_id = self.strategy_id;
         let owner_epoch = self.owner_epoch;
         let run_epoch = self.run_epoch;
-        let smart_orders_negotiated = self.smart_orders_negotiated;
+        let smart_orders_allowed = self.smart_orders_allowed;
         let smart_orders_attached = self.smart_orders_attached;
         rt.block_on(async move {
             conn.writer
@@ -401,7 +398,7 @@ impl SubprocessWireHost {
                                                 strategy_id,
                                                 owner_epoch,
                                                 run_epoch,
-                                                smart_orders_negotiated,
+                                                smart_orders_allowed,
                                                 smart_orders_attached,
                                                 query,
                                                 cache,
@@ -439,7 +436,7 @@ impl SubprocessWireHost {
                             strategy_id,
                             owner_epoch,
                             run_epoch,
-                            smart_orders_negotiated,
+                            smart_orders_allowed,
                             smart_orders_attached,
                             query,
                             cache,
@@ -515,7 +512,7 @@ pub struct SubprocessBacktestStepHandler {
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
     run_epoch: u64,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
     status_tx: watch::Sender<StrategyStatus>,
     paused: Arc<AtomicBool>,
     control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
@@ -659,21 +656,14 @@ impl SubprocessBacktestStepHandler {
         let param_schema = handshake.param_schema;
         let initial_params = handshake.initial_params;
         let registered_commands = handshake.commands;
-        let negotiated =
-            negotiate_capabilities(&host_default_capabilities(), &handshake.capabilities);
-        let smart_orders_negotiated = negotiated.contains(CAPABILITY_SMART_ORDERS);
-        let start_capabilities = if handshake.capabilities.is_empty() {
-            BTreeSet::new()
-        } else {
-            host_default_capabilities()
-        };
+        let smart_orders_allowed = handshake.smart_orders_allowed;
         let run_epoch = status_tx.borrow().run_epoch.max(1);
 
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: callbacks.bar || indicators.inputs.bar,
+            bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
         };
         let instrument_id = instrument.id();
         let bar_type_table = build_bar_type_table(bar_type, &indicator_bars);
@@ -688,7 +678,7 @@ impl SubprocessBacktestStepHandler {
             strategy_id,
             owner_epoch: 1,
             run_epoch,
-            smart_orders_negotiated,
+            smart_orders_allowed,
             smart_orders_attached: false,
             instrument: instrument.clone(),
         };
@@ -704,11 +694,11 @@ impl SubprocessBacktestStepHandler {
             _staged: staged,
             host,
             core: BacktestStrategyCore::new(strategy_id, instrument)
-                .with_smart_orders_negotiated(smart_orders_negotiated),
+                .with_smart_orders_allowed(smart_orders_allowed),
             callbacks: subscribed,
             execution_callbacks,
             run_epoch,
-            smart_orders_negotiated,
+            smart_orders_allowed,
             status_tx,
             paused,
             control_rx,
@@ -719,12 +709,17 @@ impl SubprocessBacktestStepHandler {
         // the first historical frame instead of leaving their Promises / `after` deps hanging.
         let (start_logs, start_cmds) = handler.run_callback_sync_with_cancel(
             WireRequest::Start {
-                instrument_id,
+                session: velo_command::strategy_wire::Session::single(
+                    instrument_id,
+                    StrategyMarketCallbacks {
+                        bar: !bar_type_table.is_empty(),
+                        ..subscribed
+                    },
+                ),
                 bar_type,
                 indicator_bars,
                 bar_type_table: bar_type_table.clone(),
                 initial_params: BTreeMap::new(),
-                capabilities: start_capabilities,
             },
             None,
             0,
@@ -822,8 +817,8 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         self.run_epoch
     }
 
-    fn smart_orders_negotiated(&self) -> bool {
-        self.smart_orders_negotiated
+    fn smart_orders_allowed(&self) -> bool {
+        self.smart_orders_allowed
     }
 
     fn is_paused(&self) -> bool {
@@ -893,7 +888,7 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         // 1. Deliver execution events (fills / position changes / smart-order updates from Phase A) FIRST
         if self.execution_callbacks {
             for ev in input.execution_events {
-                if ev.is_smart_order_event() && !self.smart_orders_negotiated {
+                if ev.is_smart_order_event() && !self.smart_orders_allowed {
                     continue;
                 }
                 match self.run_callback_sync(
@@ -1222,7 +1217,7 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         }
         if self.execution_callbacks {
             for ev in trailing_exec_events {
-                if ev.is_smart_order_event() && !self.smart_orders_negotiated {
+                if ev.is_smart_order_event() && !self.smart_orders_allowed {
                     continue;
                 }
                 if let Ok((logs, _)) =

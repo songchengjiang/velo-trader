@@ -427,7 +427,7 @@ impl LiveNodeContext {
     /// Emits a `SmartOrderUpdated` execution event to the owning strategy instance ONLY when:
     /// 1. `parent.owner_strategy_id` is `Some`,
     /// 2. `(owner_strategy_id, owner_epoch, run_epoch)` matches the active AND unfrozen instance,
-    /// 3. `smart_orders` capability was negotiated for that instance.
+    /// 3. Host policy permits smart orders for that instance.
     pub fn deliver_strategy_smart_order_event(&self, parent: &smart_orders::SmartOrderParent) {
         let Some(owner_sid) = parent.owner_strategy_id.as_deref() else {
             return;
@@ -444,7 +444,7 @@ impl LiveNodeContext {
                         && inst.identity.owner_epoch == parent.owner_epoch
                         && inst.identity.run_epoch == parent.run_epoch
                         && !inst.frozen.load(Ordering::Acquire)
-                        && inst.smart_orders_negotiated
+                        && inst.smart_orders_allowed
                 })
                 .and_then(|inst| inst.exec_tx.clone())
         };

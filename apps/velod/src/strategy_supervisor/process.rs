@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     ffi::OsString,
     io,
@@ -14,7 +14,7 @@ use std::{
 
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, ReadHalf, WriteHalf},
+    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     process::{Child, Command},
     time::{Instant, timeout, timeout_at},
 };
@@ -140,7 +140,7 @@ pub(super) struct WireHostHandshake {
     pub(super) param_schema: BTreeMap<String, StrategyParamSpec>,
     pub(super) initial_params: BTreeMap<String, Value>,
     pub(super) commands: Vec<StrategyCustomCommandSpec>,
-    pub(super) capabilities: BTreeSet<String>,
+    pub(super) smart_orders_allowed: bool,
 }
 
 pub(super) async fn spawn_and_handshake(
@@ -244,6 +244,8 @@ async fn complete_host_handshake_with_deadline(
                     "Strategy host authentication token mismatch",
                 ));
             }
+            conn.write_all(&velo_command::strategy_wire::PREFACE)
+                .await?;
             Ok::<_, io::Error>(conn)
         };
         tokio::pin!(accept_and_auth);
@@ -343,41 +345,32 @@ async fn complete_host_handshake_with_deadline(
         }
     };
 
-    let (
-        callbacks,
-        indicators,
-        execution_callbacks,
-        param_schema,
-        initial_params,
-        commands,
-        capabilities,
-    ) = match ready {
-        WireReply::Ready {
-            callbacks,
-            indicators,
-            execution_callbacks,
-            param_schema,
-            initial_params,
-            commands,
-            capabilities,
-        } => (
-            callbacks,
-            indicators,
-            execution_callbacks,
-            param_schema,
-            initial_params,
-            commands,
-            capabilities,
-        ),
-        WireReply::Failed { message } => {
-            kill_child(&mut child).await;
-            return Err(io::Error::other(message));
-        }
-        _ => {
-            kill_child(&mut child).await;
-            return Err(io::Error::other("Invalid strategy host startup message"));
-        }
-    };
+    let (callbacks, indicators, execution_callbacks, param_schema, initial_params, commands) =
+        match ready {
+            WireReply::Ready {
+                callbacks,
+                indicators,
+                execution_callbacks,
+                param_schema,
+                initial_params,
+                commands,
+            } => (
+                callbacks,
+                indicators,
+                execution_callbacks,
+                param_schema,
+                initial_params,
+                commands,
+            ),
+            WireReply::Failed { message } => {
+                kill_child(&mut child).await;
+                return Err(io::Error::other(message));
+            }
+            _ => {
+                kill_child(&mut child).await;
+                return Err(io::Error::other("Invalid strategy host startup message"));
+            }
+        };
 
     Ok(WireHostHandshake {
         child,
@@ -389,7 +382,7 @@ async fn complete_host_handshake_with_deadline(
         param_schema,
         initial_params,
         commands,
-        capabilities,
+        smart_orders_allowed: true,
     })
 }
 

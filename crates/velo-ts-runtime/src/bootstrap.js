@@ -12,7 +12,42 @@
   delete globalThis.__bootstrap;
   delete globalThis.console;
 
-  const { create, defineProperty, freeze, isFrozen, keys, setPrototypeOf } = Object;
+  const { create, defineProperty, freeze, isFrozen, keys, setPrototypeOf, hasOwn } = Object;
+  let routing;
+  function configureRouting(session) {
+    const table = freeze(session.instrument_table);
+    const roles = create(null);
+    for (let i = 0; i < session.roles.length; i++) {
+      const name = session.roles[i][0];
+      const index = session.roles[i][1];
+      roles[name] = table[index];
+    }
+    const trade = create(null);
+    for (let i = 0; i < session.tradable_indices.length; i++) {
+      trade[table[session.tradable_indices[i]]] = true;
+    }
+    const subscriptions = create(null);
+    for (let i = 0; i < table.length; i++) {
+      subscriptions[table[i]] = freeze(session.subscriptions[i]);
+    }
+    routing = freeze({
+      table, roles: freeze(roles), trade: freeze(trade), subscriptions: freeze(subscriptions),
+      single: session.roles.length === 0 && table.length === 1,
+    });
+  }
+  function resolveTarget(options, trading, required = false) {
+    const explicit = options !== undefined && hasOwn(options, "instrument");
+    if (options !== undefined && "instrument" in options && !explicit) throw new ErrorType("Inherited instrument is invalid");
+    const name = explicit ? options.instrument : undefined;
+    if (!routing || (!explicit && (required || !routing.single))) {
+      throw new ErrorType("An explicit instrument is required");
+    }
+    const id = explicit ? (typeof name === "string" && (routing.roles[name] ?? name)) : routing.table[0];
+    if (!id || id === "*" || !apply(arrayIncludes, routing.table, [id]) || (trading && !routing.trade[id])) {
+      throw new ErrorType("Unknown or read-only instrument");
+    }
+    return id;
+  }
   const { apply } = Reflect;
   const isArray = Array.isArray;
   const arrayIncludes = Array.prototype.includes;
@@ -360,6 +395,7 @@
       const aliases = keys(declarations);
       for (let i = 0; i < aliases.length; i++) {
         const alias = aliases[i];
+        if (!alias) throw new ErrorType("Empty indicator alias");
         const declaration = declarations[alias];
         const label = `Indicator '${alias}'`;
         requireObject(declaration, label);
@@ -377,7 +413,7 @@
             requireObject(input, `${label} input '${name}'`);
             const { type, timeframe } = input;
             registerInput(type, timeframe, `${label} input '${name}'`);
-            apply(arrayPush, bindings, [{ name, type, timeframe }]);
+            apply(arrayPush, bindings, [{ name, type, timeframe, input }]);
           }
           apply(arrayPush, custom, [{ alias, label, factory, bindings }]);
         } else {
@@ -402,26 +438,35 @@
     function bind(startup) {
       for (let i = 0; i < custom.length; i++) {
         const { alias, label, factory, bindings } = custom[i];
-        const instance = synchronous(apply(factory, undefined, []), `${label} create`);
+        let instance = synchronous(apply(factory, undefined, []), `${label} create`);
         requireObject(instance, `${label} instance`);
-        const update = instance.update;
+        let update = instance.update;
         if (typeof update !== "function") throw new ErrorType(`${label} update must be a function`);
         let latest;
+        const reset = () => {
+          latest = undefined;
+          instance = synchronous(apply(factory, undefined, []), label);
+          update = instance.update;
+        };
         reads[alias] = freeze({ read: () => latest });
         const applyInput = (name, event) => {
           const result = synchronous(apply(update, instance, [name, event]), `${label} update`);
           if (result !== undefined) latest = result;
         };
         for (let j = 0; j < bindings.length; j++) {
-          const { name, type, timeframe } = bindings[j];
+          const { name, type, timeframe, input } = bindings[j];
+          const id = resolveTarget(input, false);
+          if (!routing.subscriptions[id][type]) throw new ErrorType("Unsubscribed indicator source");
           const hook = `on_${type}`;
           let barType;
           if (type === "bar") {
-            barType = timeframe === undefined ? startup.bar_type : startup.indicator_bars[timeframe];
+            barType = timeframe === undefined ? startup.bar_type :
+              startup.indicator_bars[id + "/" + timeframe] ?? startup.indicator_bars[timeframe];
+            if (typeof barType === "string" && !barType.startsWith(id + "-")) throw new ErrorType("Wrong bar instrument");
             if (typeof barType !== "string") throw new ErrorType(`${label} input '${name}' has no candle subscription`);
           }
           if (updates[hook] === undefined) updates[hook] = setPrototypeOf([], null);
-          apply(arrayPush, updates[hook], [{ barType, name, applyInput }]);
+          apply(arrayPush, updates[hook], [{ id, barType, name, applyInput, reset }]);
         }
       }
       freeze(reads);
@@ -431,27 +476,46 @@
       const matching = updates[hook];
       if (matching === undefined) return;
       for (let i = 0; i < matching.length; i++) {
-        const { barType, name, applyInput } = matching[i];
-        if (barType === undefined || barType === event.bar_type) {
+        const { id, barType, name, applyInput } = matching[i];
+        if (barType === undefined ? id === event.instrument_id : barType === event.bar_type) {
           applyInput(name, event);
         }
       }
     }
 
-    return { subscriptions, native, reads, bind, update };
+    function invalidate(id, source) {
+      const bar = typeof source === "object" ? source.bar : undefined;
+      const matching = updates["on_" + (bar === undefined ? source : "bar")];
+      if (!matching) return;
+      for (let i = 0; i < matching.length; i++) {
+        const slot = matching[i];
+        if (slot.id === id && slot.barType === bar) slot.reset();
+      }
+    }
+    return { subscriptions, native, reads, bind, update, invalidate };
   }
 
   function tradePayload(kind, fields, options) {
     const trade = create(null);
     trade.kind = kind;
-    if (options === undefined) return trade;
+    if (options === undefined) options = create(null);
     if (options === null || typeof options !== "object" || isArray(options)) {
       throw new ErrorType("Strategy trade options must be an object");
+    }
+    const owned = hasOwn(options, "all_owned");
+    if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
+    if (owned) {
+      if (kind !== "cancel_all" || "instrument" in options || options.all_owned !== true) {
+        throw new ErrorType("cancelAll requires exactly one scope");
+      }
+      trade.kind = "cancel_all_owned";
+    } else {
+      trade.instrument_id = resolveTarget(options, true, kind === "cancel_all");
     }
     const supplied = keys(options);
     for (let i = 0; i < supplied.length; i++) {
       const field = supplied[i];
-      if (field !== "kind" && field !== "after" && !apply(arrayIncludes, fields, [field])) {
+      if (field !== "kind" && field !== "after" && field !== "instrument" && field !== "all_owned" && !apply(arrayIncludes, fields, [field])) {
         throw new ErrorType(`Unknown strategy trade option: ${field}`);
       }
     }
@@ -486,7 +550,7 @@
     const supplied = keys(options);
     for (let i = 0; i < supplied.length; i++) {
       const field = supplied[i];
-      if (field !== "orders" && field !== "after") {
+      if (field !== "orders" && field !== "after" && field !== "instrument") {
         throw new ErrorType(`Unknown strategy trade option: ${field}`);
       }
     }
@@ -494,10 +558,14 @@
     if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
       throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
     }
+    const id = resolveTarget(options, true);
     const orders = setPrototypeOf([], null);
     for (let i = 0; i < rawOrders.length; i++) {
       const item = rawOrders[i];
       requireObject(item, `Strategy batch order[${i}]`);
+      if ("instrument" in item && resolveTarget(item, true) !== id) {
+        throw new ErrorType("Mixed instrument batch");
+      }
       const kind = item.kind;
       const fields = typeof kind === "string" ? batchOrderFields[kind] : undefined;
       if (fields === undefined) {
@@ -506,7 +574,7 @@
       const orderKeys = keys(item);
       for (let j = 0; j < orderKeys.length; j++) {
         const field = orderKeys[j];
-        if (field !== "kind" && !apply(arrayIncludes, fields, [field])) {
+        if (field !== "kind" && field !== "instrument" && !apply(arrayIncludes, fields, [field])) {
           throw new ErrorType(`Unknown strategy batch order option: ${field}`);
         }
       }
@@ -532,6 +600,7 @@
     }
     const trade = create(null);
     trade.kind = "batch";
+    trade.instrument_id = id;
     trade.orders = orders;
     return trade;
   }
@@ -555,7 +624,7 @@
     const paramSpecs = prepareParams(strategy.params);
     const commands = prepareCommands(strategy.commands);
     let mainBarType;
-    let smartOrdersEnabled = true;
+
     let liveParams = freeze(create(null));
     let liveParamVersion = 1;
     let pendingParams;
@@ -614,6 +683,10 @@
 
     function invoke(name, event, details) {
       if (name === undefined) return completeTrade(event, details);
+      if (name === "__input_gap") {
+        indicators.invalidate(event[0], event[1]);
+        return setPrototypeOf([], null);
+      }
       if (name === "__init_params") {
         liveParams = freezeNullRecord(event);
         liveParamVersion = details;
@@ -645,10 +718,8 @@
         if (event.info != null) freeze(event.info);
       }
       if (name === "on_start" && details !== undefined) {
-        mainBarType = details.bar_type;
-        if (details.smart_orders_enabled !== undefined) {
-          smartOrdersEnabled = details.smart_orders_enabled === true;
-        }
+        mainBarType = details.bar_type ?? undefined;
+        configureRouting(details.session);
         if (details.params !== undefined) {
           liveParams = freezeNullRecord(details.params);
           liveParamVersion = details.param_version ?? 1;
@@ -661,12 +732,7 @@
         if (!active) {
           throw new StrategyError("Strategy queries require the current callback context");
         }
-        if (query.kind === "algos" && !smartOrdersEnabled) {
-          throw commandError({
-            code: "unsupported_capability",
-            message: "Smart orders capability ('smart_orders') was not negotiated with host",
-          });
-        }
+
         setPrototypeOf(query, null);
         if (options !== undefined && options !== null) {
           query.instrument = options.instrument;
@@ -676,6 +742,22 @@
         validateInteger(query.page, "query page");
         validateInteger(query.from_ms, "query from_ms");
         validateInteger(query.to_ms, "query to_ms");
+        if (apply(arrayIncludes, ["instrument", "quote", "leverage", "twap", "funding"], [query.kind])) {
+          const name = query.instrument;
+          const id = name === undefined && routing.single
+            ? routing.table[0]
+            : typeof name === "string" && (routing.roles[name] ?? name);
+          let canonical;
+          for (let i = 0; i < routing.table.length; i++) {
+            const candidate = routing.table[i];
+            if (candidate === id || (typeof id === "string" && candidate === id.toUpperCase() + "-USD-PERP.HYPERLIQUID")) {
+              canonical = candidate;
+            }
+          }
+          if (!canonical) throw commandError({code:"unknown_instrument",message:"Unknown instrument"});
+          delete query.instrument;
+          query.instrument_id = canonical;
+        }
         const result = queryOp(stringify(query));
         if (result.status === "error") {
           throw commandError(result.error);
@@ -691,15 +773,7 @@
           if (name === "on_stop" && kind !== "cancel" && kind !== "cancel_algo") {
             throw new StrategyError("Strategy on_stop may only cancel a specific order");
           }
-          if (
-            (kind === "chase" || kind === "swarm" || kind === "local_twap" || kind === "cancel_algo") &&
-            !smartOrdersEnabled
-          ) {
-            throw commandError({
-              code: "unsupported_capability",
-              message: "Smart orders capability ('smart_orders') was not negotiated with host",
-            });
-          }
+
           const trade = stringify(tradePayload(kind, fields, options));
           const after = tradeDependency(options?.after);
           if (pendingTradeCount >= maxPendingTrades) {

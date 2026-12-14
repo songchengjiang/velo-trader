@@ -6,7 +6,7 @@ mod simulation;
 
 pub use historical::{
     DecodedFrame, Frame, HistoricalDataDecoder, HyperliquidL2ParquetDecoder, Level, ReplayError,
-    default_decoder_for_venue,
+    default_decoder_for_venue, valid_perp_price, valid_perp_size,
 };
 pub use models::{
     BookFeedMode, EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueFundingPayment,

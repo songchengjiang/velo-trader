@@ -1,0 +1,420 @@
+use std::{fs::File, path::Path, sync::Arc};
+
+use arrow_array::{
+    Int64Array, RecordBatch,
+    builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+};
+use arrow_schema::{DataType, Field};
+use parquet::arrow::ArrowWriter;
+type FixtureLevel = (&'static str, &'static str, i32);
+type FixtureRow<'a> = (i64, &'a [FixtureLevel], &'a [FixtureLevel]);
+fn write_fixture(path: &Path, rows: &[FixtureRow<'_>]) {
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        16,
+    )));
+    let mut times = Vec::new();
+    for &(time, bids, asks) in rows {
+        times.push(time);
+        for side in [bids, asks] {
+            let sides = levels.values();
+            let entries = sides.values();
+            for &(px, sz, n) in side {
+                entries
+                    .field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                entries
+                    .field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value(sz);
+                entries
+                    .field_builder::<Int32Builder>(2)
+                    .unwrap()
+                    .append_value(n);
+                entries.append(true);
+            }
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+use arrow_array::{BooleanArray, StringArray};
+use nautilus_model::enums::AggressorSide;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use velo_replay::{Catalog, Payload, RequiredSource, Source};
+
+fn write(path: &Path, b: RecordBatch) {
+    let mut w = ArrowWriter::try_new(File::create(path).unwrap(), b.schema(), None).unwrap();
+    w.write(&b).unwrap();
+    w.close().unwrap();
+}
+fn trades(path: &Path, t: Vec<i64>, ids: Vec<&str>, sides: Vec<&str>) {
+    let n = t.len();
+    write(
+        path,
+        RecordBatch::try_from_iter([
+            ("time", Arc::new(Int64Array::from(t)) as _),
+            ("tid", Arc::new(StringArray::from(ids)) as _),
+            ("px", Arc::new(StringArray::from(vec!["3000.1"; n])) as _),
+            ("sz", Arc::new(StringArray::from(vec!["1"; n])) as _),
+            ("side", Arc::new(StringArray::from(sides)) as _),
+        ])
+        .unwrap(),
+    );
+}
+fn bar(path: &Path, closed: bool, end: i64, visible: i64) {
+    let mut cols: Vec<(&str, arrow_array::ArrayRef)> = vec![
+        ("t", Arc::new(Int64Array::from(vec![0]))),
+        ("T", Arc::new(Int64Array::from(vec![end]))),
+        ("ts_visible", Arc::new(Int64Array::from(vec![visible]))),
+        ("closed", Arc::new(BooleanArray::from(vec![closed]))),
+    ];
+    for k in ["o", "h", "l", "c", "v"] {
+        cols.push((k, Arc::new(StringArray::from(vec!["1"]))))
+    }
+    write(path, RecordBatch::try_from_iter(cols).unwrap())
+}
+fn hash(p: &Path) -> String {
+    format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()))
+}
+fn fixture(root: &Path) -> Value {
+    let mut entries = vec![];
+    for asset in ["BTC", "ETH"] {
+        let mut shards = vec![];
+        for (i, (from, to)) in [(1, 60000), (60000, 120000)].into_iter().enumerate() {
+            for source in ["l2_book", "trades", "bars"] {
+                let path = format!("{}.pq", entries.len() * 10 + shards.len());
+                let p = root.join(&path);
+                let mut s =
+                    json!({"source":source,"time_unit":"ms","path":path,"from":from,"to":to});
+                match source {
+                    "l2_book" => {
+                        write_fixture(&p, &[(60000, &[("3000", "1", 1)], &[("3001", "2", 2)])])
+                    }
+                    "trades" if i == 0 => {
+                        trades(&p, vec![59999, 60000], vec!["001", "002"], vec!["B", "A"])
+                    }
+                    "trades" => trades(&p, vec![60000, 60001], vec!["002", "003"], vec!["A", "B"]),
+                    _ => {
+                        if i == 0 {
+                            continue;
+                        }
+                        s["from"] = json!(1);
+                        s["interval_ms"] = json!(60000);
+                        bar(&p, true, 59999, 60001)
+                    }
+                }
+                s["sha256"] = json!(hash(&p));
+                shards.push(s);
+            }
+        }
+        shards.reverse();
+        entries.push(json!({"instrument_id":format!("{asset}-USD-PERP.HYPERLIQUID"),"aliases":[asset],"specs":[{"version":1,"from":0,"to":120000,"szDecimals":if asset=="BTC"{5}else{4}}],"shards":shards}))
+    }
+    json!({"version":1,"instruments":entries})
+}
+fn req(asset: &str, source: Source) -> RequiredSource {
+    RequiredSource {
+        instrument: asset.into(),
+        source,
+        interval_ms: (source == Source::Bars).then_some(60000),
+        points_ms: vec![],
+    }
+}
+fn load(root: &Path, v: &Value) -> Result<Catalog, velo_replay::ReplayError> {
+    let p = root.join("catalog.json");
+    std::fs::write(&p, v.to_string()).unwrap();
+    Catalog::load(&p)
+}
+#[test]
+fn stable_merge_at_shard_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut v = fixture(root);
+    let mut required: Vec<_> = ["ETH", "BTC"]
+        .into_iter()
+        .flat_map(|a| [Source::Bars, Source::Trades, Source::L2Book].map(|s| req(a, s)))
+        .collect();
+    let read = |v: &Value, r: &[RequiredSource]| {
+        let cat = load(root, v).unwrap();
+        let mut m = cat.open(1, 120000, r).unwrap();
+        let mut out = vec![];
+        while let Some(event) = m.next_event().unwrap() {
+            let name = event.instrument_id.to_string();
+            let asset = &name[..3];
+            let label = match event.payload {
+                Payload::L2(f) => {
+                    assert_eq!(f.sequence, event.source_frame_seq);
+                    assert_eq!(f.deltas.sequence, f.sequence);
+                    assert_eq!(
+                        f.quote.bid_price.precision,
+                        if asset == "BTC" { 1 } else { 2 }
+                    );
+                    format!("L{}", f.sequence)
+                }
+                Payload::Trade(t) => {
+                    assert_eq!(
+                        t.aggressor_side,
+                        if t.trade_id.as_str() == "002" {
+                            AggressorSide::Sell
+                        } else {
+                            AggressorSide::Buy
+                        }
+                    );
+                    t.trade_id.to_string()
+                }
+                Payload::Bar(b) => {
+                    assert_eq!(b.ts_event.as_u64(), 60_000_000_000);
+                    assert_eq!(event.visible_ms, 60001);
+                    "bar".into()
+                }
+            };
+            out.push(format!("{asset}-{label}"))
+        }
+        out
+    };
+    let expected = [
+        "BTC-001", "ETH-001", "BTC-L1", "BTC-L2", "ETH-L1", "ETH-L2", "BTC-002", "ETH-002",
+        "BTC-003", "ETH-003", "BTC-bar", "ETH-bar",
+    ];
+    assert_eq!(read(&v, &required), expected);
+    required.reverse();
+    v["instruments"].as_array_mut().unwrap().reverse();
+    assert_eq!(read(&v, &required), expected);
+}
+#[test]
+fn fail_closed_required_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let v = fixture(root);
+    let check = |v: &Value, s| {
+        load(root, v)
+            .and_then(|c| c.open(1, 120000, &[req("BTC", s)]))
+            .is_ok()
+    };
+    for (k, val) in [
+        ("from", json!(2)),
+        ("to", json!(59999)),
+        ("to", json!(60001)),
+        ("sha256", json!("0".repeat(64))),
+        ("path", json!("missing")),
+        ("path", json!("../a")),
+        ("time_unit", json!("us")),
+    ] {
+        let mut x = v.clone();
+        x["instruments"][0]["shards"][4][k] = val;
+        assert!(!check(&x, Source::L2Book), "{k}");
+    }
+    let mut x = v.clone();
+    x["instruments"][0]["aliases"] = json!(["ETH"]);
+    assert!(load(root, &x).is_err());
+    let mut x = v.clone();
+    x["instruments"][0]["specs"][0]["to"] = json!(59999);
+    assert!(!check(&x, Source::L2Book));
+    let mut x = v.clone();
+    x["instruments"][0]["shards"][0]["interval_ms"] = json!(2592000000_i64);
+    assert!(load(root, &x).is_err());
+    let mut x = v.clone();
+    for (closed, end, visible) in [
+        (false, 59999, 60000),
+        (true, 60000, 60001),
+        (true, 59999, 59999),
+    ] {
+        let s = &mut x["instruments"][0]["shards"][0];
+        let p = root.join(s["path"].as_str().unwrap());
+        bar(&p, closed, end, visible);
+        s["sha256"] = json!(hash(&p));
+        assert!(!check(&x, Source::Bars));
+    }
+    let s = &mut x["instruments"][0]["shards"][1];
+    let p = root.join(s["path"].as_str().unwrap());
+    trades(&p, vec![60000], vec!["002"], vec!["B"]);
+    s["sha256"] = json!(hash(&p));
+    assert!(!check(&x, Source::Trades));
+    trades(&p, vec![], vec![], vec![]);
+    x["instruments"][0]["shards"][1]["sha256"] = json!(hash(&p));
+    std::fs::remove_file(root.join("0.pq")).unwrap();
+    assert!(check(&x, Source::Trades));
+    assert!(!check(&x, Source::L2Book));
+    let mut r = req("BTC", Source::Trades);
+    r.points_ms.push(70000);
+    assert!(load(root, &x).unwrap().open(1, 120000, &[r]).is_err());
+}
+
+#[test]
+fn boundary_uses_new_spec_and_checks_tail_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut v = fixture(root);
+    let required = [req("BTC", Source::L2Book)];
+    v["instruments"][0]["specs"] = json!([
+        {"version":2,"from":60000,"to":120000,"szDecimals":4},
+        {"version":1,"from":0,"to":60000,"szDecimals":5}
+    ]);
+    let p = root.join("0.pq");
+    write_fixture(
+        &p,
+        &[
+            (59999, &[("3000", "0.00001", 1)], &[("3001", "1", 1)]),
+            (60000, &[("300.01", "0.0001", 1)], &[("300.02", "1", 1)]),
+        ],
+    );
+    v["instruments"][0]["shards"][4]["sha256"] = json!(hash(&p));
+    let mut stream = load(root, &v)
+        .unwrap()
+        .open(59999, 60001, &required)
+        .unwrap();
+    for (seq, sz) in [(1, 5), (2, 4), (3, 4)] {
+        let event = stream.next_event().unwrap().unwrap();
+        let Payload::L2(pair) = event.payload else {
+            panic!()
+        };
+        assert_eq!(pair.quote.bid_size.precision, sz);
+        assert_eq!(pair.deltas.sequence, seq);
+    }
+    assert!(stream.next_event().unwrap().is_none());
+    let mut stream = load(root, &v)
+        .unwrap()
+        .open(60000, 60001, &required)
+        .unwrap();
+    assert_eq!(stream.next_event().unwrap().unwrap().source_frame_seq, 1);
+    assert_eq!(stream.next_event().unwrap().unwrap().source_frame_seq, 2);
+    assert!(stream.next_event().unwrap().is_none());
+    v["instruments"][0]["specs"][0]["szDecimals"] = json!(5);
+    assert!(
+        load(root, &v)
+            .unwrap()
+            .open(59999, 60001, &required)
+            .is_err()
+    );
+
+    let p = root.join("1.pq");
+    for times in [vec![2, 4, 3], vec![2, 4, 60001]] {
+        trades(&p, times, vec!["x", "y", "z"], vec!["A", "A", "B"]);
+        v["instruments"][0]["shards"][3]["sha256"] = json!(hash(&p));
+        assert!(
+            load(root, &v)
+                .unwrap()
+                .open(1, 3, &[req("BTC", Source::Trades)])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn bar_requires_every_close_and_is_never_emitted_early() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut v = fixture(root);
+    let mut bars = req("BTC", Source::Bars);
+    let cat = load(root, &v).unwrap();
+    assert!(
+        cat.open(1, 60001, &[bars.clone()])
+            .unwrap()
+            .next_event()
+            .unwrap()
+            .is_none()
+    );
+    bars.points_ms.push(60000);
+    assert!(cat.open(1, 60001, &[bars.clone()]).is_err());
+    assert!(cat.open(1, 60002, &[bars.clone()]).is_ok());
+    v["instruments"][0]["shards"][0]["to"] = json!(120001);
+    v["instruments"][0]["specs"][0]["to"] = json!(120001);
+    assert!(load(root, &v).unwrap().open(1, 120001, &[bars]).is_err());
+}
+
+#[test]
+fn direct_and_catalog_l2_apply_the_same_perpetual_rules() {
+    use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder, ReplayReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut v = fixture(root);
+    let path = root.join("0.pq");
+    let decoder =
+        HyperliquidL2ParquetDecoder::perpetual("BTC-USD-PERP.HYPERLIQUID".into(), 5).unwrap();
+    for (bid, ok) in [("10000.1", false), ("9999.9", true), ("123456", true)] {
+        write_fixture(&path, &[(59999, &[(bid, "1", 1)], &[("123457", "1", 1)])]);
+        let frame = ReplayReader::open(&path, 1, 120000)
+            .unwrap()
+            .next_frame()
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoder.decode_frame(&frame).is_ok(), ok);
+        v["instruments"][0]["shards"][4]["sha256"] = json!(hash(&path));
+        assert_eq!(
+            load(root, &v)
+                .unwrap()
+                .open(1, 120000, &[req("BTC", Source::L2Book)])
+                .is_ok(),
+            ok
+        );
+    }
+}
+
+#[test]
+fn adjacent_visibility_windows_retain_delayed_bar_from_a_previous_close_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut v = fixture(root);
+    for split in [false, true] {
+        if split {
+            let old = &mut v["instruments"][0]["shards"][0];
+            old["to"] = json!(60001);
+            let path = root.join("second.pq");
+            // A future close in the next shard proves the previous row is
+            // still published when reading only the second visibility window.
+            let mut cols: Vec<(&str, arrow_array::ArrayRef)> = vec![
+                ("t", Arc::new(Int64Array::from(vec![60000]))),
+                ("T", Arc::new(Int64Array::from(vec![119999]))),
+                ("ts_visible", Arc::new(Int64Array::from(vec![120000]))),
+                ("closed", Arc::new(BooleanArray::from(vec![true]))),
+            ];
+            for k in ["o", "h", "l", "c", "v"] {
+                cols.push((k, Arc::new(StringArray::from(vec!["2"]))));
+            }
+            write(&path, RecordBatch::try_from_iter(cols).unwrap());
+            v["instruments"][0]["shards"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "source":"bars","interval_ms":60000,"time_unit":"ms","from":60001,"to":120001,
+                    "path":"second.pq","sha256":hash(&path)
+                }));
+            v["instruments"][0]["specs"][0]["to"] = json!(120001);
+        }
+        let catalog = load(root, &v).unwrap();
+        let read = |from, to| {
+            let mut stream = catalog.open(from, to, &[req("BTC", Source::Bars)]).unwrap();
+            let mut result = Vec::new();
+            while let Some(e) = stream.next_event().unwrap() {
+                result.push((e.time_ms, e.visible_ms));
+            }
+            result
+        };
+        let whole = read(1, 120000);
+        assert_eq!(whole, [(60000, 60001)]);
+        let mut windows = read(1, 60001);
+        assert!(windows.is_empty());
+        windows.extend(read(60001, 120000));
+        assert_eq!(windows, whole);
+        if split {
+            assert_eq!(read(60001, 120001), [(60000, 60001), (120000, 120000)]);
+        }
+    }
+}

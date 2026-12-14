@@ -618,6 +618,9 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
 
             // Submit accepted native TWAP via the typed strategy execution path.
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 10,
@@ -632,6 +635,35 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
                 res.exchange,
                 Some(ExchangeResult::TwapPlaced(ref placed)) if placed.twap_id == 4242
             ));
+            // A replacement instance may reuse the strategy ID. Neither scope
+            // may reach a native TWAP from the earlier run.
+            let denied = ctx
+                .execute_strategy_trade_with_epoch(
+                    strat_a,
+                    2,
+                    &StrategyTrade::CancelTwap {
+                        instrument_id: inst.id(),
+                        twap_id: "4242".into(),
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code, "twap_ownership_denied");
+            let batch = ctx
+                .execute_strategy_trade_with_epoch(
+                    strat_a,
+                    2,
+                    &StrategyTrade::CancelAllOwned {},
+                    &inst,
+                )
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = batch.exchange else {
+                panic!()
+            };
+            assert!(batch.items.is_empty());
+
             // Standard order cache and `pending_native_attempts` are both empty!
             assert!(
                 ctx.cache
@@ -795,6 +827,9 @@ fn handover_tracks_strategy_native_twap_across_outcome_unknown_and_resolve_twap(
 
             // 1. Strategy submits native TWAP and gets `OutcomeUnknown`.
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 10,
@@ -987,6 +1022,9 @@ fn handover_sees_terminal_twap_beyond_default_50_row_history_limit() {
             let strat_a = StrategyId::from("VELO-STRAT-OLD-TWAP");
 
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,
@@ -1139,6 +1177,9 @@ fn handover_cancels_multiple_slow_twaps_concurrently_within_budget() {
             let strat_a = StrategyId::from("VELO-STRAT-MULTI-TWAP");
 
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,
@@ -1340,6 +1381,9 @@ fn handover_catches_native_twap_resolved_during_in_flight_handover() {
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,

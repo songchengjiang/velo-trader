@@ -1979,6 +1979,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
             .unwrap();
             let order = parse_command("limit buy 0.1 at 49000").unwrap();
             let strategy_order = velo_command::strategy::StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.1".into(),
                 price: "49000".into(),
@@ -2032,6 +2035,24 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                 assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
                 assert_eq!(partial.filled_qty, Quantity::from("0.0300"));
 
+                if !strategy {
+                    // An explicit, otherwise valid instrument cannot grant access
+                    // to a manual order with a known client order ID.
+                    let action_count = state.actions().len();
+                    let denied = ctx
+                        .execute_strategy_trade(
+                            strategy_id,
+                            &velo_command::strategy::StrategyTrade::Cancel {
+                                instrument_id: instrument.id(),
+                                order_id: placed.client_order_id.unwrap().to_string(),
+                            },
+                            &instrument,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(denied.code, "cancel_failed");
+                    assert_eq!(state.actions().len(), action_count);
+                }
                 let order_id = if strategy {
                     placed.client_order_id.unwrap().to_string()
                 } else {
@@ -2041,6 +2062,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                     (
                         "size 0.05",
                         velo_command::strategy::StrategyTrade::Amend {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             order_id: order_id.clone(),
                             price: None,
                             amount: Some("0.05".into()),
@@ -2050,6 +2074,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                     (
                         "at 48000",
                         velo_command::strategy::StrategyTrade::Amend {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             order_id: order_id.clone(),
                             price: Some("48000".into()),
                             amount: None,
@@ -4225,7 +4252,7 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
                     //     MUST succeed with ZERO synchronous `twapHistory` HTTP calls!
                     let http_before = state2.twap_history_http_count.load(Ordering::SeqCst);
                     for px in ["48000", "48010", "48020"] {
-                        let trade = velo_command::strategy::StrategyTrade::Limit {
+                        let trade = velo_command::strategy::StrategyTrade::Limit { instrument_id:nautilus_model::identifiers::InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                             side: OrderSide::Buy,
                             amount: "0.01".into(),
                             price: px.into(),
@@ -4246,7 +4273,7 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
 
                     // 2b. Over-limit TS opening order ($10k -> $5k + $20k + $1.44k + $10k > $30k)
                     //     AND over-limit manual opening TWAP MUST BOTH be rejected after restart!
-                    let big_ts = velo_command::strategy::StrategyTrade::Limit {
+                    let big_ts = velo_command::strategy::StrategyTrade::Limit { instrument_id:nautilus_model::identifiers::InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                         side: OrderSide::Buy,
                         amount: "0.2".into(),
                         price: "50000".into(),

@@ -180,6 +180,7 @@ pub fn plan_strategy_smart_order(
     trade: &StrategyTrade,
     ctx: &PlanContext<'_>,
 ) -> Result<PlannedSmartOrder, CommandError> {
+    trade.check_target(ctx.instrument.id())?;
     let size_increment = ctx.instrument.size_increment().as_decimal();
     let price_increment = ctx.instrument.price_increment().as_decimal();
     if price_increment <= Decimal::ZERO {
@@ -188,6 +189,7 @@ pub fn plan_strategy_smart_order(
 
     match trade {
         StrategyTrade::Chase {
+            instrument_id: _,
             side,
             amount,
             target,
@@ -232,6 +234,7 @@ pub fn plan_strategy_smart_order(
             })
         }
         StrategyTrade::Swarm {
+            instrument_id: _,
             side,
             amount,
             slices,
@@ -293,6 +296,7 @@ pub fn plan_strategy_smart_order(
             })
         }
         StrategyTrade::LocalTwap {
+            instrument_id: _,
             side,
             amount,
             slices,
