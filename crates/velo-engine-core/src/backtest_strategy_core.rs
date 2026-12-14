@@ -749,7 +749,10 @@ pub fn plan_backtest_trade_with_id(
 
     match planned {
         PlannedStrategyTrade::Cancel { client_order_id } => {
-            Ok(BufferedStrategyCommand::CancelOrder { client_order_id })
+            Ok(BufferedStrategyCommand::CancelOrder {
+                instrument_id: instrument.id(),
+                client_order_id,
+            })
         }
         PlannedStrategyTrade::CancelAll => Ok(BufferedStrategyCommand::CancelAllOrders {
             instrument_id: instrument.id(),
@@ -776,6 +779,7 @@ pub fn plan_backtest_trade_with_id(
                 None => None,
             };
             Ok(BufferedStrategyCommand::ModifyOrder {
+                instrument_id: instrument.id(),
                 client_order_id,
                 quantity: total_quantity,
                 price,

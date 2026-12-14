@@ -150,11 +150,11 @@ pub struct LiveNodeContext {
     paper_manual_quotes: bool,
     /// True when `build_paper` installed a public-data-only `VenueExtension` (no execution key).
     paper_read_only_extension: bool,
-    /// Active accepted native TWAPs submitted by strategies (`(strategy_id, twap_id) -> instrument_id`).
-    strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), InstrumentId>>>,
-    /// Pending strategy-submitted native TWAP attempts (`attempt_seq -> (strategy_id, instrument_id)`),
+    /// Keep original instance ownership even when a strategy ID is reused.
+    strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), NativeTwapOwner>>>,
+    /// Pending strategy-submitted native TWAP attempts by sequence,
     /// preserving ownership across `OutcomeUnknown` until `resolve twap` binds or dismisses them.
-    strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, (StrategyId, InstrumentId)>>>,
+    strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, NativeTwapOwner>>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
@@ -280,3 +280,9 @@ pub fn load_venue_credentials(
 /// Process-wide test serialization lock because Nautilus enforces a single `LiveNode` per process.
 #[doc(hidden)]
 pub static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeTwapOwner {
+    identity: crate::bridge::StrategyInstanceIdentity,
+    instrument_id: InstrumentId,
+}

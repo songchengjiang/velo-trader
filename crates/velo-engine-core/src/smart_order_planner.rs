@@ -180,6 +180,7 @@ pub fn plan_strategy_smart_order(
     trade: &StrategyTrade,
     ctx: &PlanContext<'_>,
 ) -> Result<PlannedSmartOrder, CommandError> {
+    trade.check_target(ctx.instrument.id())?;
     let size_increment = ctx.instrument.size_increment().as_decimal();
     let price_increment = ctx.instrument.price_increment().as_decimal();
     if price_increment <= Decimal::ZERO {

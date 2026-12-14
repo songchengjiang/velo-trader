@@ -179,12 +179,14 @@ pub enum BufferedStrategyCommand {
         risk: Vec<ProposedRiskOrder>,
     },
     CancelOrder {
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     },
     CancelAllOrders {
         instrument_id: InstrumentId,
     },
     ModifyOrder {
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         quantity: Option<Quantity>,
         price: Option<Price>,
@@ -945,6 +947,22 @@ impl VeloStrategyBridge {
         Ok(receivers)
     }
 
+    // Nautilus resolves a cancel/modify by client ID. Check the cached order
+    // against the actual submitted target before any waiter or dispatch.
+    fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
+        id == self.subscriptions.instrument_id
+            && self
+                .instance_filter
+                .as_ref()
+                .is_none_or(|filter| filter.stamps.borrow().get(&cid) == Some(&filter.identity))
+            && DataActorNative::cache_rc(self)
+                .borrow()
+                .order(&cid)
+                .is_some_and(|order| {
+                    order.instrument_id() == id && order.strategy_id() == self.strategy_id
+                })
+    }
+
     /// Cancels an order owned by this live strategy.
     ///
     /// # Errors
@@ -952,6 +970,7 @@ impl VeloStrategyBridge {
     /// Returns an error if not in `Live` mode or if Nautilus `Strategy::cancel_order` fails.
     pub fn cancel_strategy_order(
         &mut self,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
@@ -961,6 +980,10 @@ impl VeloStrategyBridge {
                 anyhow::bail!("cancel_strategy_order is only valid in BridgeMode::Live")
             }
         };
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.register_cancel(client_order_id);
         Strategy::cancel_order(self, client_order_id, client_id, None)?;
         Ok(rx)
@@ -986,6 +1009,7 @@ impl VeloStrategyBridge {
     /// Returns an error if not in `Live` mode or if Nautilus `Strategy::modify_order` fails.
     pub fn modify_strategy_order(
         &mut self,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         quantity: Option<Quantity>,
         price: Option<Price>,
@@ -998,6 +1022,10 @@ impl VeloStrategyBridge {
                 anyhow::bail!("modify_strategy_order is only valid in BridgeMode::Live")
             }
         };
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.register_modify(client_order_id);
         Strategy::modify_order(
             self,
@@ -1619,7 +1647,13 @@ impl VeloStrategyBridge {
                         }
                     }
                 }
-                BufferedStrategyCommand::CancelOrder { client_order_id } => {
+                BufferedStrategyCommand::CancelOrder {
+                    instrument_id,
+                    client_order_id,
+                } => {
+                    if !self.owns_order(instrument_id, client_order_id) {
+                        continue;
+                    }
                     if let Err(err) = Strategy::cancel_order(self, client_order_id, None, None) {
                         eprintln!(
                             "velod bridge: backtest cancel_order {client_order_id} failed: {err}"
@@ -1674,11 +1708,15 @@ impl VeloStrategyBridge {
                     }
                 }
                 BufferedStrategyCommand::ModifyOrder {
+                    instrument_id,
                     client_order_id,
                     quantity,
                     price,
                     trigger_price,
                 } => {
+                    if !self.owns_order(instrument_id, client_order_id) {
+                        continue;
+                    }
                     if let Err(err) = Strategy::modify_order(
                         self,
                         client_order_id,

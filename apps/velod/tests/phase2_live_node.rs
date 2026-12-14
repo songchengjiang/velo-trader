@@ -2008,6 +2008,24 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                 assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
                 assert_eq!(partial.filled_qty, Quantity::from("0.0300"));
 
+                if !strategy {
+                    // An explicit, otherwise valid instrument cannot grant access
+                    // to a manual order with a known client order ID.
+                    let action_count = state.actions().len();
+                    let denied = ctx
+                        .execute_strategy_trade(
+                            strategy_id,
+                            &velo_command::strategy::StrategyTrade::Cancel {
+                                instrument_id: instrument.id(),
+                                order_id: placed.client_order_id.unwrap().to_string(),
+                            },
+                            &instrument,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(denied.code, "cancel_failed");
+                    assert_eq!(state.actions().len(), action_count);
+                }
                 let order_id = if strategy {
                     placed.client_order_id.unwrap().to_string()
                 } else {

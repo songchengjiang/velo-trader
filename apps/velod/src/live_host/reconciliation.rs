@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use nautilus_model::{
     enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId, StrategyId},
+    identifiers::{ClientOrderId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     types::Quantity,
 };
@@ -171,14 +171,14 @@ impl LiveNodeContext {
                     })?
                     .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
                 }
-                if let Some((owner_sid, _)) = self
+                if let Some(owner) = self
                     .strategy_pending_native_twaps
                     .borrow_mut()
                     .remove(&attempt_seq)
                 {
                     self.strategy_native_twaps
                         .borrow_mut()
-                        .insert((owner_sid, tid), inst.id());
+                        .insert((owner.identity.owner_strategy_id, tid), owner);
                 }
                 self.risk_gate.bind_unknown_native_twap(&cid, tid);
                 self.reconcile_active_native_twaps(&inst).await;
@@ -216,7 +216,7 @@ impl LiveNodeContext {
         minutes: u32,
         randomize: bool,
         reduce_only: bool,
-        strategy_owner: Option<StrategyId>,
+        strategy_owner: Option<super::NativeTwapOwner>,
     ) -> Result<TwapPlacedResult, CommandError> {
         let ext = self.require_extension(inst.id().venue)?;
         let quote = self.query_quote(inst).await.ok();
@@ -275,10 +275,10 @@ impl LiveNodeContext {
             }
             None => None,
         };
-        if let (Some(owner), Some(seq)) = (strategy_owner, attempt_seq) {
+        if let (Some(owner), Some(seq)) = (strategy_owner.as_ref(), attempt_seq) {
             self.strategy_pending_native_twaps
                 .borrow_mut()
-                .insert(seq, (owner, inst.id()));
+                .insert(seq, owner.clone());
         }
 
         match ext
@@ -301,7 +301,7 @@ impl LiveNodeContext {
                 if let Some(owner) = strategy_owner {
                     self.strategy_native_twaps
                         .borrow_mut()
-                        .insert((owner, twap_id), inst.id());
+                        .insert((owner.identity.owner_strategy_id, twap_id), owner);
                 }
                 if !reduce_only {
                     // Conservatively reserve full opening TWAP quantity × live ref price

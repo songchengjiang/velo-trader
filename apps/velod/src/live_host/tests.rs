@@ -371,6 +371,35 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
                 res.exchange,
                 Some(ExchangeResult::TwapPlaced(ref placed)) if placed.twap_id == 4242
             ));
+            // A replacement instance may reuse the strategy ID. Neither scope
+            // may reach a native TWAP from the earlier run.
+            let denied = ctx
+                .execute_strategy_trade_with_epoch(
+                    strat_a,
+                    2,
+                    &StrategyTrade::CancelTwap {
+                        instrument_id: inst.id(),
+                        twap_id: "4242".into(),
+                    },
+                    &inst,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code, "twap_ownership_denied");
+            let batch = ctx
+                .execute_strategy_trade_with_epoch(
+                    strat_a,
+                    2,
+                    &StrategyTrade::CancelAllOwned {},
+                    &inst,
+                )
+                .await
+                .unwrap();
+            let Some(ExchangeResult::CancelBatch(batch)) = batch.exchange else {
+                panic!()
+            };
+            assert!(batch.items.is_empty());
+
             // Standard order cache and `pending_native_attempts` are both empty!
             assert!(
                 ctx.cache

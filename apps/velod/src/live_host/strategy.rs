@@ -78,7 +78,9 @@ impl LiveNodeContext {
             .strategy_native_twaps
             .borrow()
             .iter()
-            .filter_map(|(&(sid, tid), &inst)| (sid == strategy_id && inst == id).then_some(tid))
+            .filter_map(|(&(_, tid), owner)| {
+                (owner.identity == identity && owner.instrument_id == id).then_some(tid)
+            })
             .collect();
         for tid in twaps {
             let msg = match self.execute_cancel_native_twap(instrument, tid).await {
@@ -88,8 +90,8 @@ impl LiveNodeContext {
             unresolved.push((format!("TWAP-{tid}"), msg))
         }
         let mut result = self.cancel_all(Some(id), Some(&identity)).await;
-        for (&seq, &(sid, inst)) in self.strategy_pending_native_twaps.borrow().iter() {
-            if sid == strategy_id && inst == id {
+        for (&seq, owner) in self.strategy_pending_native_twaps.borrow().iter() {
+            if owner.identity == identity && owner.instrument_id == id {
                 unresolved.push((
                     format!("TWAP-UNKNOWN-{seq}"),
                     "Pending venue acknowledgement".into(),
@@ -228,6 +230,14 @@ impl LiveNodeContext {
             },
         )?;
 
+        let twap_owner = || super::NativeTwapOwner {
+            identity: crate::bridge::StrategyInstanceIdentity {
+                owner_strategy_id: strategy_id,
+                owner_epoch: self.owner_epoch(),
+                run_epoch,
+            },
+            instrument_id: instrument.id(),
+        };
         let mut result = StrategyTradeExecution::default();
         match planned {
             PlannedStrategyTrade::Cancel { client_order_id } => {
@@ -239,7 +249,7 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .cancel_strategy_order(client_order_id, None)
+                        .cancel_strategy_order(instrument.id(), client_order_id, None)
                         .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
@@ -290,7 +300,14 @@ impl LiveNodeContext {
                         CommandError::new("strategy_not_found", "Strategy bridge is not active")
                     })?;
                     bridge
-                        .modify_strategy_order(client_order_id, total_qty, price, None, None)
+                        .modify_strategy_order(
+                            instrument.id(),
+                            client_order_id,
+                            total_qty,
+                            price,
+                            None,
+                            None,
+                        )
                         .map_err(|e| CommandError::new("modify_failed", e.to_string()))?
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
@@ -321,7 +338,7 @@ impl LiveNodeContext {
                         minutes,
                         randomize,
                         reduce_only,
-                        Some(strategy_id),
+                        Some(twap_owner()),
                     )
                     .await?;
                 result.exchange = Some(ExchangeResult::TwapPlaced(placed));
@@ -331,7 +348,7 @@ impl LiveNodeContext {
                     .strategy_native_twaps
                     .borrow()
                     .get(&(strategy_id, twap_id))
-                    != Some(&instrument.id())
+                    != Some(&twap_owner())
                 {
                     return Err(CommandError::new(
                         "twap_ownership_denied",

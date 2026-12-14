@@ -1886,6 +1886,21 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
             "Instance 2 must NOT see Instance 1's smart order"
         );
 
+        // Cancel-all must use the same stamp check as event delivery, even
+        // though the old child still belongs to the same strategy ID.
+        let result = ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                2,
+                &StrategyTrade::CancelAllOwned {},
+                &inst,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+            panic!()
+        };
+        assert!(batch.items.is_empty());
         // Now inject the LATE FULL FILL on Instance 1's child order!
         state.inject_fill_by_oid(child_1.oid, dec("0.02"), 1_700_000_010_000);
 

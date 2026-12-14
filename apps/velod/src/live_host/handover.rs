@@ -236,10 +236,10 @@ impl LiveNodeContext {
         loop {
             let mut twaps_by_instrument: std::collections::BTreeMap<InstrumentId, Vec<u64>> =
                 std::collections::BTreeMap::new();
-            for ((sid, twap_id), inst_id) in self.strategy_native_twaps.borrow().iter() {
+            for ((sid, twap_id), owner) in self.strategy_native_twaps.borrow().iter() {
                 if *sid == strategy_id && attempted_twaps.insert(*twap_id) {
                     twaps_by_instrument
-                        .entry(*inst_id)
+                        .entry(owner.instrument_id)
                         .or_default()
                         .push(*twap_id);
                 }
@@ -438,7 +438,9 @@ impl LiveNodeContext {
                 .strategy_pending_native_twaps
                 .borrow()
                 .iter()
-                .filter_map(|(&seq, (sid, _))| (*sid == strategy_id).then_some(seq))
+                .filter_map(|(&seq, owner)| {
+                    (owner.identity.owner_strategy_id == strategy_id).then_some(seq)
+                })
                 .collect();
             remaining_pending.sort_unstable();
             for seq in remaining_pending {
