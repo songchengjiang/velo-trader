@@ -215,6 +215,7 @@ pub struct InProcessBacktestStepHandlerFactory {
     bar_type: Option<BarType>,
     indicator_bars: BTreeMap<String, BarType>,
     initial_raw_params: BTreeMap<String, String>,
+    catalog_bars: BTreeMap<String, BarType>,
     pending_trade_limit: usize,
     guard_config: RuntimeGuardConfig,
     status_tx: watch::Sender<StrategyStatus>,
@@ -237,6 +238,7 @@ impl InProcessBacktestStepHandlerFactory {
             bar_type,
             indicator_bars,
             initial_raw_params: BTreeMap::new(),
+            catalog_bars: BTreeMap::new(),
             pending_trade_limit: SIMULATED_PENDING_TRADES,
             guard_config,
             status_tx,
@@ -248,6 +250,11 @@ impl InProcessBacktestStepHandlerFactory {
     #[must_use]
     pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
         self.initial_raw_params = raw_params;
+        self
+    }
+
+    pub fn with_catalog_bars(mut self, bars: BTreeMap<String, BarType>) -> Self {
+        self.catalog_bars = bars;
         self
     }
 
@@ -332,6 +339,23 @@ impl InProcessBacktestStepHandlerFactory {
             }
         };
 
+        for period in &indicators.timeframes {
+            if let Some(bt) = self.catalog_bars.get(period) {
+                self.indicator_bars.insert(period.clone(), *bt);
+            } else if !self.indicator_bars.contains_key(period) {
+                return Err(io::Error::other(format!(
+                    "missing required bar input {period}"
+                )));
+            }
+        }
+        if (callbacks.bar || indicators.inputs.bar) && self.bar_type.is_none() {
+            if self.catalog_bars.len() != 1 {
+                return Err(io::Error::other(
+                    "on_bar requires one unambiguous catalog bar interval",
+                ));
+            }
+            self.bar_type = self.catalog_bars.values().next().copied();
+        }
         let execution_callbacks = runtime.execution_callbacks;
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,

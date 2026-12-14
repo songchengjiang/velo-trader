@@ -961,7 +961,8 @@ async fn shared_action_window_enforces_limit_across_standard_orders_and_extensio
         let p2 = next_ws_post(&mut socket).await;
 
         // While both slots are held, a 3rd post MUST NOT arrive on the wire!
-        let premature = timeout(Duration::from_millis(250), socket.next()).await;
+        // The client can send subscription and heartbeat frames while waiting.
+        let premature = timeout(Duration::from_millis(250), next_ws_post(&mut socket)).await;
         assert!(
             premature.is_err(),
             "3rd action bypassed the shared 2-slot ActionWriter window!"
@@ -1370,7 +1371,8 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
         let _ = ack_rx.recv().await;
 
         // Verify p2 has NOT bypassed the slot while p1 is unacked!
-        let premature = timeout(Duration::from_millis(250), socket.next()).await;
+        // The client can send subscription and heartbeat frames while waiting.
+        let premature = timeout(Duration::from_millis(250), next_ws_post(&mut socket)).await;
         assert!(
             premature.is_err(),
             "second action dispatched before timed-out first action received ACK!"

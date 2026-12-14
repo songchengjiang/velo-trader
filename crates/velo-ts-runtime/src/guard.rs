@@ -75,6 +75,7 @@ impl GuardFault {
 /// Configuration for [`ExecutionGuard`].
 #[derive(Clone, Debug)]
 pub struct RuntimeGuardConfig {
+    pub historical_seed: Option<u64>,
     pub heap_limit_bytes: usize,
     pub oom_headroom_bytes: usize,
     pub start_timeout: Duration,
@@ -86,6 +87,7 @@ pub struct RuntimeGuardConfig {
 impl Default for RuntimeGuardConfig {
     fn default() -> Self {
         Self {
+            historical_seed: None,
             heap_limit_bytes: DEFAULT_HEAP_LIMIT_BYTES,
             oom_headroom_bytes: DEFAULT_OOM_HEADROOM_BYTES,
             start_timeout: DEFAULT_START_TIMEOUT,

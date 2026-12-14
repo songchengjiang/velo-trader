@@ -611,6 +611,9 @@
       throw new ErrorType("Strategy must default-export an object");
     }
 
+    if (strategy.roles !== undefined || strategy.bindings !== undefined) {
+      throw new ErrorType("Multi-role strategy declarations require P0-3b and an explicit full binding");
+    }
     const hooks = create(null);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];

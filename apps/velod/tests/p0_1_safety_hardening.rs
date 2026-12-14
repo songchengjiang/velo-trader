@@ -707,6 +707,7 @@ impl SpawnedVelod {
             .args(extra_args)
             .env("VELO_DATA_DIR", data_dir)
             .env("VELO_IPC_NAMESPACE", ns)
+            .env("VELO_STRATEGY_DIR", data_dir)
             .env("VELO_TESTNET_HTTP_URL", format!("http://{http_addr}"))
             .env("VELO_TESTNET_WS_URL", format!("ws://{ws_addr}/ws"))
             .env("HYPERLIQUID_TESTNET_PK", TEST_PRIVATE_KEY)
@@ -1253,4 +1254,43 @@ async fn pillar3_and_pillar4_price_guard_and_account_exposure_non_netting_end_to
         "confirmed non-reversing reduce_only must be exempt from wide-spread guard: {reduce_ok:?}"
     );
     daemon2.shutdown().await;
+}
+
+#[tokio::test]
+async fn btc_eth_live_form_a_loopback_uses_two_bindings_on_one_account() {
+    let mock = MockVenueState::new();
+    let (http, h) = spawn_mock_http(mock.clone()).await;
+    let (ws, w) = spawn_mock_ws(mock.clone()).await;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("dual.ts"),
+        r#"export default {
+        on_start(ctx){void ctx.trade.market({side:"BUY",amount:"0.01"});}
+    };"#,
+    )
+    .unwrap();
+    let daemon = SpawnedVelod::spawn(dir.path(), &next_ns("dual"), http, ws, &[]).await;
+    let reply = daemon.send_cmd("connect max-account-exposure 10000").await;
+    assert!(matches!(reply, Reply::CommandResult { .. }), "{reply:?}");
+    for binding in ["for BTC", "--bind ETH"] {
+        let reply = daemon
+            .send_cmd(&format!("strat start dual {binding}"))
+            .await;
+        assert!(matches!(reply, Reply::CommandResult { .. }), "{reply:?}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while mock.accepted_orders.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            daemon.send_cmd("strat status").await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for asset in ["BTC", "ETH"] {
+        assert_eq!(mock.coin_szi(asset), Decimal::new(1, 2));
+    }
+    daemon.shutdown().await;
+    h.abort();
+    w.abort();
 }

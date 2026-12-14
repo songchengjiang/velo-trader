@@ -45,8 +45,69 @@ trades within a stream by timestamp and ID, rejecting conflicting values.
 Compare stream heads by visibility, then source (L2, trades, bars), canonical
 ID and interval. Preserve physical row order within a stream. A single L2
 event owns both deltas and quote and shares a one-based sequence across
-shards for that instrument. The sequence belongs to this playback. This API
-does not feed the multi-instrument merge into execution.
+shards for that instrument. The sequence belongs to this playback.
+
+## Running independent strategies on one account
+
+Place `catalog.json` and its shards in the data directory. The following
+commands mount one independent instance of `alpha` per market in one engine.
+Both instances use the same venue account and risk gate.
+
+```sh
+velo bt run --data-dir ./data --strategy ./alpha.ts --symbols BTC,ETH --from 59000 --to 62000 --json
+velo bt run --manifest run.json --json
+velo bt opt --manifest run.json --param qty=0.01,0.02 --jobs 2 --json
+```
+
+The corresponding v1 run file resolves paths relative to its own directory.
+
+```json
+{
+  "version": 1,
+  "data_dir": "./data",
+  "strategy": "./alpha.ts",
+  "symbols": ["BTC", "ETH"],
+  "from": 59000,
+  "to": 62000
+}
+```
+
+The runner also accepts `params` as an array of `KEY=VALUE` strings,
+`indicators`, `balance`, `max_order_notional`, `max_market_exposure`,
+`latency_ms`, `seed` and `warmup_ms`. Warm-up extends the playback window
+backwards. Supply both time bounds for optimization. The output manifest
+reports normalized bindings in binding ID order and a SHA-256 digest of the
+parsed catalog in canonical order, including each shard digest. Changing
+the order of symbols or catalog instruments leaves these values unchanged.
+
+In Replay, `replay load ./data` selects the catalog. Loading a run file with
+`replay load run.json` selects its markets, window, latency and optional
+starting balance. A load validates the new dataset before replacing the
+current input. Stop running or paused playback first. Start the strategies
+explicitly with `strat start alpha for BTC qty=0.02` and
+`strat start alpha for ETH qty=0.02`, then issue `replay start`.
+Paper and Live use the same strategy commands. Use a run ID to distinguish
+the instances for controls such as `handover <run-id> to beta for ETH`.
+
+Each session owns its selection. `use BTC` sets it, `use --clear` clears
+it, and `for ETH` overrides it for one command. Replay keeps the canonical
+ID so a replacement catalog cannot silently redirect an old selection.
+Use `velo --environment replay --stdin` to read a session from a pipe.
+It continues after command errors and returns a failing status at EOF if
+any command failed. A new strategy requires its own explicit market.
+For one role-free instance, `--bind BTC` is equivalent to `for BTC`
+in the DSL and `--symbols BTC` in the backtest and optimizer.
+The CLI parses and validates `--bind leader=BTC,target=ETH` separately
+from single-symbol launches. Form A supports independent single-symbol
+instances. A multi-role launch fails before starting or replacing a run
+until the multi-role runtime is available.
+
+The bridge pairs each historical book with its quote using the canonical
+instrument and source frame sequence. A decision visible at time D can
+first dispatch on a book for its own instrument at time T when
+`T > D && T >= D + latency`. This rule also applies across chunk and shard
+boundaries. A delayed bar uses publication time for D. Quotes, trades
+and bars can produce decisions. Only the target book advances matching.
 
 ## Bindings and transport
 

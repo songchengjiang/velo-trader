@@ -39,6 +39,7 @@ velo-venues.workspace = true
 velo-venues-core.workspace = true
 
 [dev-dependencies]
+sha2="0.10"
 arrow-array = "60.2"
 arrow-schema = "60.2"
 futures-util = { version = "0.3", features = ["sink"] }

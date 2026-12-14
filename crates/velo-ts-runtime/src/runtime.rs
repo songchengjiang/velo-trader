@@ -800,6 +800,25 @@ impl StrategyRuntime {
         runtime.check_preconditions()?;
         let guard_token = runtime.enter_start();
         let init_result = async {
+            if let Some(seed) = guard_config.as_ref().and_then(|g| g.historical_seed) {
+                runtime
+                    .js()
+                    .execute_script(
+                        "velo:historical-rng",
+                        format!(
+                            r#"(() => {{
+                    let n = Number(BigInt.asUintN(32, {seed}n ^ ({seed}n >> 32n)));
+                    Math.random = () => {{
+                        n = (n + 0x6D2B79F5) | 0;
+                        let t = Math.imul(n ^ (n >>> 15), n | 1);
+                        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+                        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                    }};
+                }})();"#
+                        ),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
             let bootstrap = runtime
                 .js()
                 .execute_script("velo:bootstrap", BOOTSTRAP)

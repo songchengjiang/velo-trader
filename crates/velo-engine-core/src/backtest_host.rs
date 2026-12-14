@@ -74,6 +74,8 @@ pub struct SimulatedVenueSpec {
 #[derive(Clone, Debug)]
 pub struct BacktestDataBatch {
     pub data: Vec<Data>,
+    /// Sequence metadata in quote delivery order (QuoteTick has no sequence field).
+    pub quote_frames: Vec<(InstrumentId, u64)>,
     pub first_time_ms: u64,
     pub last_time_ms: u64,
     pub frames: u64,
@@ -84,6 +86,8 @@ pub struct BacktestDataBatch {
 pub struct BacktestDecodedFrame {
     pub time_ms: u64,
     pub data: Vec<Data>,
+    /// Sequence metadata in quote delivery order (QuoteTick has no sequence field).
+    pub quote_frames: Vec<(InstrumentId, u64)>,
 }
 
 /// Streaming historical market-data reader consumed on `BacktestEngine`'s dedicated OS thread.
@@ -107,6 +111,15 @@ pub trait BacktestDataStream {
 pub trait BacktestDataSource: Send + 'static {
     /// Returns the Nautilus instrument definition associated with this historical dataset.
     fn instrument(&self) -> &InstrumentAny;
+    fn instruments(&self) -> Vec<InstrumentAny> {
+        vec![self.instrument().clone()]
+    }
+    fn record_ledger(&self) -> bool {
+        false
+    }
+    fn validate_subscription(&self, _: &BridgeSubscriptions) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Opens a streaming reader over `parquet_path` in `[from_ms, to_ms)` with `chunk_frames`.
     ///
@@ -425,6 +438,8 @@ impl ReturnBucketAccumulator {
 pub struct BacktestSnapshot {
     pub instrument: Option<InstrumentAny>,
     pub quote: Option<QuoteTick>,
+    pub quotes: BTreeMap<InstrumentId, QuoteTick>,
+    pub ledger: Vec<serde_json::Value>,
     pub account: Option<AccountState>,
     pub orders: Vec<OrderStatusReport>,
     pub fills: Vec<FillReport>,
@@ -538,7 +553,9 @@ impl BacktestHostHandle {
         {
             anyhow::bail!("return_bucket_ms must be greater than zero");
         }
-        validate_spawn_config(&venue_cfg, source.instrument(), &cfg)?;
+        for inst in source.instruments() {
+            validate_spawn_config(&venue_cfg, &inst, &cfg)?;
+        }
 
         let initial_status = BacktestRunStatus {
             state: ReplayState::Running,
@@ -894,16 +911,23 @@ fn run_engine_thread(
         .starting_balances(sim_cfg.starting_balances)
         .maybe_base_currency(sim_cfg.base_currency)
         .default_leverage(sim_cfg.default_leverage)
+        .bar_execution(false)
+        .trade_execution(false)
         .fee_model(fee_model)
         .build();
     engine.add_venue(nautilus_venue_cfg?)?;
 
     let instrument = source.instrument().clone();
-    engine.add_instrument(&instrument)?;
+    let instruments = source.instruments();
+    for inst in &instruments {
+        engine.add_instrument(inst)?;
+    }
 
     // Pre-mount permanent VeloManualDesk so interactive manual orders work inside replay.
     let manual_desk = VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone(), None);
-    engine.add_strategy(manual_desk)?;
+    engine.add_strategy(
+        manual_desk.with_replay(instruments.iter().map(Instrument::id), cfg.latency_ms),
+    )?;
 
     let replay_smart_orders: SharedReplaySmartOrders =
         Rc::new(RefCell::new(ReplaySmartOrders::new(cfg.risk_gate.clone())));
@@ -937,6 +961,13 @@ fn run_engine_thread(
                 factory.build_on_engine_thread_with_stop_flag(cache_rc, Arc::clone(stop_flag))
             }
         };
+        let built = built.and_then(|(mut handler, subs)| {
+            if let Err(e) = source.validate_subscription(&subs) {
+                handler.on_finish_with_context(Vec::new(), Vec::new());
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            Ok((handler, subs))
+        });
         let mount_res: anyhow::Result<()> = match built {
             Ok((mut handler, subscriptions)) => {
                 let run_epoch = handler.run_epoch();
@@ -999,6 +1030,31 @@ fn run_engine_thread(
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
         BacktestRunMode::Replay { .. } => 1,
     };
+    let ledger = Rc::new(RefCell::new(Vec::new()));
+    if source.record_ledger() {
+        let events = ledger.clone();
+        let mut order_ids = HashMap::new();
+        let mut next = 0u64;
+        let ids = RefCell::new(move |cid| {
+            *order_ids.entry(cid).or_insert_with(|| {
+                next += 1;
+                next
+            })
+        });
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |e: &OrderEventAny| {
+                let id = ids.borrow_mut()(e.client_order_id());
+                let mut entry = serde_json::json!({"time_ns":e.ts_event().as_u64(),"instrument":e.instrument_id(),"strategy":e.strategy_id(),"order":id,"event":format!("{:?}",e.event_type())});
+                if let OrderEventAny::Filled(f) = e {
+                    entry["fill"] =
+                        serde_json::json!([f.order_side, f.last_qty, f.last_px, f.commission]);
+                }
+                events.borrow_mut().push(entry);
+            }),
+            None,
+        );
+    }
     let mut batcher =
         match source.open_stream(&cfg.parquet_path, cfg.from_ms, cfg.to_ms, chunk_size) {
             Ok(stream) => stream,
@@ -1020,7 +1076,7 @@ fn run_engine_thread(
     let mut last_time_ms: Option<u64> = None;
     let (max_drawdown, return_tracker) = track_drawdown(
         &engine,
-        instrument.id(),
+        instruments.iter().map(Instrument::id).collect(),
         cfg.initial_balance.as_decimal(),
         return_bucket_ms,
     );
@@ -1107,6 +1163,7 @@ fn run_engine_thread(
             }
 
             // Rust's sort_by_key is stable: preserves [BookDeltas, Quote] and equal-ms file order.
+            stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
             if let Err(err) = engine.add_data(batch.data, None, false, true) {
                 run_error = Some(err);
                 break;
@@ -1534,10 +1591,37 @@ fn run_engine_thread(
                             reply,
                         } => {
                             let now_ms = last_time_ms.unwrap_or(cfg.from_ms);
+                            let parent_instrument = match &command.action {
+                                Action::CancelAlgo { parent_id } => replay_smart_orders
+                                    .borrow()
+                                    .parents
+                                    .get(parent_id)
+                                    .map(|p| p.instrument_id.clone()),
+                                _ => None,
+                            };
+                            let selected = command
+                                .instrument
+                                .as_deref()
+                                .or(inst_q.as_deref())
+                                .or(parent_instrument.as_deref())
+                                .and_then(|q| {
+                                    instruments.iter().find(|inst| {
+                                        validate_historical_instrument(inst, q).is_ok()
+                                    })
+                                });
+                            if selected.is_none()
+                                && !matches!(command.action, Action::Halt | Action::Resume)
+                            {
+                                let _ = reply.send(Err(CommandError::new(
+                                    "instrument_required",
+                                    "Select a valid replay instrument",
+                                )));
+                                continue;
+                            }
                             let res = execute_backtest_manual_command(
                                 &mut engine,
                                 venue,
-                                &instrument,
+                                selected.unwrap_or(&instrument),
                                 &cfg.risk_gate,
                                 &replay_smart_orders,
                                 &pending_algo_events,
@@ -1594,6 +1678,8 @@ fn run_engine_thread(
                 }
 
                 let frame_time_ms = frame.time_ms;
+                stage_quote_frames(&mounted_strategy_ids, &frame.quote_frames);
+                let target = frame.quote_frames.first().map(|(id, _)| *id);
                 let data = frame.data;
                 if let Err(err) = engine.add_data(data, None, false, true) {
                     run_error = Some(err);
@@ -1612,15 +1698,19 @@ fn run_engine_thread(
                 last_time_ms = Some(frame_time_ms);
                 total_frames += 1;
 
-                drive_manual_replay_smart_orders(
-                    &replay_smart_orders,
-                    &mut engine,
-                    &instrument,
-                    &cfg.risk_gate,
-                    &pending_algo_events,
-                    frame_time_ms,
-                    true,
-                );
+                if let Some(target) =
+                    target.and_then(|id| instruments.iter().find(|i| i.id() == id))
+                {
+                    drive_manual_replay_smart_orders(
+                        &replay_smart_orders,
+                        &mut engine,
+                        target,
+                        &cfg.risk_gate,
+                        &pending_algo_events,
+                        frame_time_ms,
+                        true,
+                    );
+                }
 
                 let live_snap = capture_snapshot(
                     &engine,
@@ -1686,6 +1776,7 @@ fn run_engine_thread(
         let final_equity = final_snap.summary.final_equity.map(|m| m.as_decimal());
         final_snap.return_stats = Some(tracker.borrow_mut().finalize(final_equity));
     }
+    final_snap.ledger = std::mem::take(&mut *ledger.borrow_mut());
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
 
@@ -1736,9 +1827,17 @@ fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
     }
 }
 
+fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
+    for id in ids {
+        if let Some(mut bridge) = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner()) {
+            bridge.stage_quote_frames(frames);
+        }
+    }
+}
+
 fn track_drawdown(
     engine: &BacktestEngine,
-    instrument_id: InstrumentId,
+    ids: Vec<InstrumentId>,
     initial_equity: Decimal,
     return_bucket_ms: Option<u64>,
 ) -> (
@@ -1759,21 +1858,19 @@ fn track_drawdown(
         )))
     });
     let tracker_cb = return_tracker.clone();
-    let venue = instrument_id.venue;
+    let venue = ids[0].venue;
     let currency = Currency::USDC();
     let position_sample = last_sample.clone();
     msgbus::subscribe_position_events(
         "events.position.*".into(),
         TypedHandler::from(move |event: &PositionEvent| {
-            if event.instrument_id() == instrument_id {
+            if event.instrument_id().venue == venue {
                 position_sample.set(None);
             }
         }),
         None,
     );
     let handler = TypedHandler::from(move |quote: &QuoteTick| {
-        // The historical engine has one simulated account and one instrument. Only its
-        // current quote prices, position changes and total cash can change its equity.
         let (account_id, balance, has_positions) = {
             let cache = cache.borrow();
             let Some(account) = cache.account_for_venue(&venue) else {
@@ -1791,7 +1888,7 @@ fn track_drawdown(
             quote.bid_size.is_positive(),
             quote.ask_size.is_positive(),
         ));
-        let sample = (balance, mark);
+        let sample = (quote.instrument_id, balance, mark);
         if last_sample.get() == Some(sample) {
             if let Some(tracker) = tracker_cb.as_ref() {
                 tracker
@@ -1802,12 +1899,10 @@ fn track_drawdown(
         }
 
         let unreal = if has_positions {
-            portfolio.borrow_mut().unrealized_pnl_for_account(
-                &instrument_id,
-                None,
-                Some(&account_id),
-                None,
-            )
+            portfolio
+                .borrow_mut()
+                .unrealized_pnls(&venue, Some(&account_id), None)
+                .and_then(|p| p.get(&currency).copied())
         } else {
             Some(Money::zero(currency))
         };
@@ -1829,11 +1924,13 @@ fn track_drawdown(
         }
     });
     // Each quote follows its book and runs after the portfolio's priority-10 quote handler.
-    msgbus::subscribe_quotes(
-        switchboard::get_quotes_topic(instrument_id).into(),
-        handler,
-        None,
-    );
+    for id in ids {
+        msgbus::subscribe_quotes(
+            switchboard::get_quotes_topic(id).into(),
+            handler.clone(),
+            None,
+        );
+    }
     (max_drawdown, return_tracker)
 }
 
@@ -1855,6 +1952,11 @@ fn capture_snapshot(
     let mut portfolio = kernel.portfolio.borrow_mut();
     let ts_now = kernel.clock.borrow().timestamp_ns();
 
+    let quotes = cache
+        .instruments(&venue, None)
+        .into_iter()
+        .filter_map(|inst| cache.quote(&inst.id()).map(|q| (inst.id(), *q)))
+        .collect();
     let quote = cache.quote(&instrument.id()).copied();
     let account_obj = cache.account_for_venue(&venue);
     let default_account_id = account_obj
@@ -1998,6 +2100,8 @@ fn capture_snapshot(
     BacktestSnapshot {
         instrument: Some(instrument.clone()),
         quote,
+        quotes,
+        ledger: Vec::new(),
         account,
         orders,
         fills,
@@ -3065,7 +3169,11 @@ impl ReplaySmartOrders {
         let ids: Vec<String> = self
             .parents
             .iter()
-            .filter(|(_, p)| p.status == SmartOrderStatus::Active && !p.is_strategy_owned())
+            .filter(|(_, p)| {
+                p.status == SmartOrderStatus::Active
+                    && !p.is_strategy_owned()
+                    && p.instrument_id == instrument.id().to_string()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut acted = false;
@@ -3239,7 +3347,11 @@ impl ReplaySmartOrders {
                 SmartOrderAction::CancelChild { client_order_id } => {
                     let cid = ClientOrderId::from(client_order_id.as_str());
                     let existing = kernel.cache.borrow().order(&cid).map(|o| (*o).clone());
-                    let Some(order) = existing else {
+                    let withdrawn = existing.is_none();
+                    let Some(order) = existing.or_else(|| {
+                        try_get_actor_unchecked::<VeloManualDesk>(&key)?
+                            .withdraw_replay_child(instrument.id(), cid)
+                    }) else {
                         if let Some(parent) = self.parents.get_mut(parent_id) {
                             parent.awaiting_cancel_confirm = false;
                             parent.last_error = Some(format!(
@@ -3249,7 +3361,7 @@ impl ReplaySmartOrders {
                         }
                         continue;
                     };
-                    if order.is_closed() {
+                    if withdrawn || order.is_closed() {
                         if let Some(track) = self.children.remove(&cid) {
                             let unfilled = (track.allocated_notional - track.filled_notional)
                                 .max(Decimal::ZERO);
@@ -3434,6 +3546,12 @@ fn execute_backtest_manual_command(
                         format!("Smart order {parent_id:?} not found"),
                     )
                 })?;
+                if parent.instrument_id != instrument.id().to_string() {
+                    return Err(CommandError::new(
+                        "instrument_mismatch",
+                        "Different smart order instrument",
+                    ));
+                }
                 let actions = parent.request_cancel(now_ms);
                 (
                     actions,
@@ -3578,6 +3696,12 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
+            if order.instrument_id() != instrument.id() {
+                return Err(CommandError::new(
+                    "instrument_mismatch",
+                    "Different order instrument",
+                ));
+            }
             drop(
                 desk.cancel_manual_order(&order, None)
                     .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
@@ -3672,7 +3796,12 @@ fn execute_backtest_manual_command(
                 let cache = kernel.cache.borrow();
                 risk_gate.admit(&cache, &risk)?;
             }
-            let cid = order.client_order_id();
+            // A replay receipt confirms admission only. The desk owns the
+            // initialized order until its target market becomes eligible.
+            let report = crate::backtest_strategy_core::order_to_status_report(
+                &order,
+                AccountId::from(format!("{venue}-001").as_str()),
+            );
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
                 CommandError::new(
                     "internal",
@@ -3683,34 +3812,7 @@ fn execute_backtest_manual_command(
                 desk.submit_manual_order(order, None, None, params)
                     .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?,
             );
-            drop(desk);
-
-            let cache = kernel.cache.borrow();
-            if let Some(o) = cache.order(&cid) {
-                let acc_id = o
-                    .account_id()
-                    .unwrap_or_else(|| AccountId::from(format!("{venue}-001").as_str()));
-                let vid = o
-                    .venue_order_id()
-                    .unwrap_or_else(|| VenueOrderId::from(cid.as_str()));
-                let report = OrderStatusReport::new(
-                    acc_id,
-                    o.instrument_id(),
-                    Some(cid),
-                    vid,
-                    Some(o.order_side()),
-                    o.order_type(),
-                    o.time_in_force(),
-                    o.status(),
-                    o.quantity(),
-                    o.filled_qty(),
-                    o.init_event().ts_event,
-                    o.ts_last(),
-                    ts_now,
-                    None,
-                );
-                result.exchange = Some(ExchangeResult::Order(report));
-            }
+            result.exchange = report.map(ExchangeResult::Order);
         }
         PlannedSubmission::List {
             orders,
@@ -3721,7 +3823,11 @@ fn execute_backtest_manual_command(
                 let cache = kernel.cache.borrow();
                 risk_gate.admit(&cache, &risk)?;
             }
-            let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
+            let account = AccountId::from(format!("{venue}-001").as_str());
+            let reports = orders
+                .iter()
+                .filter_map(|o| crate::backtest_strategy_core::order_to_status_report(o, account))
+                .collect();
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
                 CommandError::new(
                     "internal",
@@ -3731,36 +3837,6 @@ fn execute_backtest_manual_command(
             let _ = desk
                 .submit_manual_order_list(orders, None, None, params)
                 .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
-            drop(desk);
-
-            let cache = kernel.cache.borrow();
-            let mut reports = Vec::new();
-            for cid in cids {
-                if let Some(o) = cache.order(&cid) {
-                    let acc_id = o
-                        .account_id()
-                        .unwrap_or_else(|| AccountId::from(format!("{venue}-001").as_str()));
-                    let vid = o
-                        .venue_order_id()
-                        .unwrap_or_else(|| VenueOrderId::from(cid.as_str()));
-                    reports.push(OrderStatusReport::new(
-                        acc_id,
-                        o.instrument_id(),
-                        Some(cid),
-                        vid,
-                        Some(o.order_side()),
-                        o.order_type(),
-                        o.time_in_force(),
-                        o.status(),
-                        o.quantity(),
-                        o.filled_qty(),
-                        o.init_event().ts_event,
-                        o.ts_last(),
-                        ts_now,
-                        None,
-                    ));
-                }
-            }
             result.exchange = Some(ExchangeResult::Orders(reports));
         }
     }

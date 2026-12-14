@@ -48,6 +48,40 @@ fn valid(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+impl BindingSpec {
+    /// A single market is a role-free Form A binding. Do not silently
+    /// reinterpret incomplete role lists as single-symbol launches.
+    pub fn parse(arg: &str) -> Result<Self, String> {
+        if arg.contains('=') {
+            return Self::parse_roles(arg);
+        }
+        if arg.is_empty() || arg.contains([',', '*']) || arg.contains(char::is_whitespace) {
+            return Err("expected a symbol or role=SYMBOL,...".into());
+        }
+        Ok(Self::Single(arg.to_owned()))
+    }
+
+    pub fn parse_roles(arg: &str) -> Result<Self, String> {
+        let mut roles = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        let mut pairs = Vec::new();
+        for pair in arg.split(',') {
+            let (role, symbol) = pair.split_once('=').ok_or("expected role=SYMBOL,...")?;
+            if !valid(role)
+                || symbol.is_empty()
+                || symbol.contains('=')
+                || symbol.contains(char::is_whitespace)
+                || !roles.insert(role)
+                || !targets.insert(symbol)
+            {
+                return Err("invalid or duplicate role or symbol".into());
+            }
+            pairs.push((role.to_owned(), symbol.to_owned()));
+        }
+        Ok(Self::Roles(pairs))
+    }
+}
+
 fn validate_roles(roles: &[Role]) -> Result<(), String> {
     let mut remaining = BTreeMap::new();
     for role in roles {

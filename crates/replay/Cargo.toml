@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+velo-command.workspace = true
+velo-engine-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

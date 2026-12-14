@@ -29,7 +29,7 @@ use velo_command::{
         MarketProduct, PendingOrders, RecoveryState, RecoveryStatus, ReplayState, ReplayStatus,
     },
 };
-use velo_replay::ReplayReader;
+use velo_replay::{ReplayReader, run::Dataset};
 use velo_venues::VenueRegistry;
 use velo_venues_core::default_decoder_for_venue;
 
@@ -51,6 +51,7 @@ struct ConfiguredInput {
     from_ms: u64,
     to_ms: u64,
     speed: Decimal,
+    latency_ms: u64,
 }
 
 struct InnerState {
@@ -70,6 +71,8 @@ pub struct ReplayJobManager {
     reports: Reports,
     risk_gate: Arc<RiskAdmissionGate>,
     default_instrument: InstrumentAny,
+    dataset: std::sync::RwLock<Option<Dataset>>,
+    transition: Mutex<()>,
     next_job_id: AtomicU64,
     state: Mutex<InnerState>,
 }
@@ -95,6 +98,8 @@ impl ReplayJobManager {
             reports,
             risk_gate,
             default_instrument,
+            dataset: Default::default(),
+            transition: Mutex::new(()),
             next_job_id: AtomicU64::new(1),
             state: Mutex::new(InnerState {
                 input: None,
@@ -109,8 +114,96 @@ impl ReplayJobManager {
 
     /// Resolves a symbol query against the configured historical instrument.
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
+        if let Some(ds) = self.dataset.read().unwrap().as_ref() {
+            return ds
+                .resolve(query)
+                .cloned()
+                .map_err(|e| CommandError::new("unknown_instrument", e.to_string()));
+        }
         validate_historical_instrument(&self.default_instrument, query)?;
         Ok(self.default_instrument.clone())
+    }
+
+    pub fn has_catalog(&self) -> bool {
+        self.dataset.read().unwrap().is_some()
+    }
+    pub fn check_subscription(
+        &self,
+        sub: &velod::bridge::BridgeSubscriptions,
+    ) -> Result<(), CommandError> {
+        if let Some(ds) = self.dataset.read().unwrap().as_ref() {
+            ds.check_inputs(sub)
+                .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
+        } else if sub.instrument_id != self.default_instrument.id() {
+            return Err(CommandError::new(
+                "unknown_instrument",
+                "The selected instrument is unavailable in this input",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn load_catalog(&self, path: &Path) -> Result<ReplayStatus, CommandError> {
+        let _guard = self.transition.lock().await;
+        let path = path.to_owned();
+        let (ds, input, balance) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let run = if path.is_dir() {
+                None
+            } else {
+                Some(velo_command::manifest::RunFile::load(&path).map_err(anyhow::Error::msg)?)
+            };
+            let dir = run.as_ref().map_or(path, |r| r.data_dir.clone());
+            let ds = Dataset::load(&dir, run.as_ref())?;
+            let balance = run
+                .as_ref()
+                .and_then(|r| r.balance)
+                .map(|d| Money::from_decimal_exact(d, Currency::USDC()))
+                .transpose()?;
+            let input = ConfiguredInput {
+                path: dir,
+                from_ms: ds.from,
+                to_ms: ds.to,
+                speed: Decimal::ONE,
+                latency_ms: run.as_ref().map_or(0, |r| r.latency_ms),
+            };
+            Ok((ds, input, balance))
+        })
+        .await
+        .map_err(|e| CommandError::new("replay_load_failed", e.to_string()))?
+        .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
+        let mut st = self.state.lock().await;
+        if st.active.as_ref().is_some_and(|h| {
+            matches!(
+                h.backtest_status().state,
+                ReplayState::Running | ReplayState::Paused
+            )
+        }) {
+            return Err(CommandError::new(
+                "replay_already_running",
+                "Stop the active job before loading a dataset",
+            ));
+        }
+        for strategy in &st.pre_mounted {
+            if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
+                &strategy.handler
+            {
+                ds.check_inputs(subscriptions)
+                    .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
+            }
+        }
+        if let Some(balance) = balance {
+            st.initial_balance = balance;
+        }
+        st.input = Some(input);
+        st.active = None;
+        st.last_status = None;
+        st.last_snapshot = None;
+        *self.dataset.write().unwrap() = Some(ds);
+        Ok(to_replay_status(&BacktestRunStatus {
+            state: ReplayState::Ready,
+            configured_initial_balance: Some(st.initial_balance),
+            ..Default::default()
+        }))
     }
 
     /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
@@ -134,6 +227,11 @@ impl ReplayJobManager {
         strategy.activation_gate = activation_gate;
         let active_handle = {
             let mut st = self.state.lock().await;
+            if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
+                &strategy.handler
+            {
+                self.check_subscription(subscriptions)?;
+            }
             if strategy.activation_gate.is_cancelled() {
                 let _ = std::thread::Builder::new()
                     .name("velo-replay-cancel-drop".into())
@@ -396,6 +494,7 @@ impl ReplayJobManager {
     ) -> Result<ReplayStatus, CommandError> {
         match command {
             ReplayCommand::Status { .. } => Ok(self.current_replay_status().await),
+            ReplayCommand::Load { path } => self.load_catalog(path).await,
             ReplayCommand::Input { spec } => {
                 let st = self.configure_replay_input(spec).await?;
                 Ok(to_replay_status(&st))
@@ -427,6 +526,7 @@ impl ReplayJobManager {
         &self,
         input: &ReplayInput,
     ) -> Result<BacktestRunStatus, CommandError> {
+        let _guard = self.transition.lock().await;
         self.validate_input(&input.path, input.from, input.to)
             .await?;
         if input.speed <= Decimal::ZERO {
@@ -447,11 +547,26 @@ impl ReplayJobManager {
                 "Stop the running replay before changing its input",
             ));
         }
+        for strategy in &st.pre_mounted {
+            if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
+                &strategy.handler
+                && (subscriptions.instrument_id != self.default_instrument.id()
+                    || subscriptions.trades
+                    || !subscriptions.bar_types.is_empty())
+            {
+                return Err(CommandError::new(
+                    "invalid_replay_input",
+                    "The L2 file cannot serve a mounted strategy's subscriptions",
+                ));
+            }
+        }
+        *self.dataset.write().unwrap() = None;
         st.input = Some(ConfiguredInput {
             path: input.path.clone(),
             from_ms: input.from,
             to_ms: input.to,
             speed: input.speed,
+            latency_ms: 0,
         });
         st.active = None;
         st.last_status = None;
@@ -511,6 +626,7 @@ impl ReplayJobManager {
     }
 
     async fn start_job(&self) -> Result<BacktestRunStatus, CommandError> {
+        let _guard = self.transition.lock().await;
         let (input, initial_balance, strategies) = {
             let mut st = self.state.lock().await;
             if let Some(active) = &st.active {
@@ -525,7 +641,7 @@ impl ReplayJobManager {
             let input = st.input.clone().ok_or_else(|| {
                 CommandError::new(
                     "replay_input_required",
-                    "Configure an input Parquet file with `replay input <path> from <ms> to <ms>` first",
+                    "Configure a catalog with `replay load <dir|manifest>` or a Parquet file with `replay input <path> from <ms> to <ms> speed <multiplier>` first",
                 )
             })?;
             let raw_strategies = std::mem::take(&mut st.pre_mounted);
@@ -568,12 +684,21 @@ impl ReplayJobManager {
             mode: BacktestRunMode::Replay { speed: input.speed },
             risk_gate: (*self.risk_gate).clone(),
             strategies,
-            latency_ms: 0,
+            latency_ms: input.latency_ms,
         };
 
         let handle = Arc::new(
-            velod::engine_adapters::spawn_backtest_host(&self.registry, decoder, run_cfg)
-                .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
+            if let Some(ds) = self.dataset.read().unwrap().clone() {
+                velod::engine_adapters::simulated_venue_spec_from_registry(
+                    &self.registry,
+                    &self.venue,
+                    initial_balance,
+                )
+                .and_then(|sim| BacktestHostHandle::spawn(sim, ds, run_cfg))
+            } else {
+                velod::engine_adapters::spawn_backtest_host(&self.registry, decoder, run_cfg)
+            }
+            .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
         );
         let initial_status = handle.backtest_status();
         let mut status_rx = handle.subscribe_status();
@@ -761,25 +886,30 @@ impl ReplayJobManager {
                 end_ms,
                 ..
             } => {
+                // Snapshot and alias resolution must describe the same dataset.
+                let _transition = self.transition.lock().await;
                 let effective = instrument.as_deref().or(instrument_query);
                 let target = target.as_str();
-                if let Some(query) = effective
-                    && matches!(
+                let mut snap = self.latest_snapshot().await;
+                if let Some(query) = effective.filter(|_| {
+                    !matches!(
                         target,
-                        "quote"
-                            | "balance"
-                            | "balances"
-                            | "positions"
-                            | "orders"
-                            | "algos"
-                            | "history"
-                            | "order"
-                            | "fills"
+                        "instruments" | "status" | "risk" | "recovery" | "pending"
                     )
-                {
-                    validate_historical_instrument(&self.default_instrument, query)?;
+                }) {
+                    let id = self.resolve_instrument(query)?.id();
+                    snap.orders.retain(|o| o.instrument_id == id);
+                    snap.fills.retain(|o| o.instrument_id == id);
+                    snap.positions.retain(|p| p.instrument_id == id);
+                    snap.smart_orders
+                        .retain(|p| p.instrument_id == id.to_string());
+                    snap.quote = snap.quotes.get(&id).copied();
+                } else if target == "quote" && self.has_catalog() {
+                    return Err(CommandError::new(
+                        "instrument_required",
+                        "Select an instrument with use or for",
+                    ));
                 }
-                let snap = self.latest_snapshot().await;
                 match target {
                     "instrument" => {
                         let q = effective.ok_or_else(|| {
@@ -793,12 +923,16 @@ impl ReplayJobManager {
                             Some(ExchangeResult::Instrument(to_instrument_info(&inst)));
                     }
                     "instruments" => {
-                        let info = to_instrument_info(&self.default_instrument);
+                        let instruments: Vec<_> =
+                            self.dataset.read().unwrap().as_ref().map_or_else(
+                                || vec![to_instrument_info(&self.default_instrument)],
+                                |ds| ds.instruments.iter().map(to_instrument_info).collect(),
+                            );
                         result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
                             page: 1,
                             page_size: 50,
-                            total: 1,
-                            instruments: vec![info],
+                            total: instruments.len() as u32,
+                            instruments,
                         }));
                     }
                     "quote" => {
@@ -905,10 +1039,33 @@ impl ReplayJobManager {
             _ => {}
         }
 
-        // Interactive manual trading command routed to the running BacktestHostHandle
+        // Revalidate the requesting window before looking up the active handle.
+        let _guard = self.transition.lock().await;
+        if matches!(command.action, velo_command::dsl::Action::CancelAlgo { .. })
+            && command.instrument.is_none()
+            && instrument_query.is_none()
+        {
+            let handle = self.active_handle().await?;
+            drop(_guard);
+            return handle.execute_manual_command(command.clone(), None).await;
+        }
+        let query = command
+            .instrument
+            .as_deref()
+            .or(instrument_query)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "instrument_required",
+                    "Select a replay instrument with use or for",
+                )
+            })?;
+        let id = self.resolve_instrument(query)?.id();
         let handle = self.active_handle().await?;
+        drop(_guard);
+        let mut canonical = command.clone();
+        canonical.instrument = Some(id.to_string());
         handle
-            .execute_manual_command(command.clone(), instrument_query.map(str::to_owned))
+            .execute_manual_command(canonical, Some(id.to_string()))
             .await
     }
 

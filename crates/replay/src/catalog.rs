@@ -11,14 +11,14 @@ use std::{
 
 use crate::{ReplayError, batch::MarketMerge, decode::SourceStream};
 use nautilus_model::identifiers::InstrumentId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn invalid(reason: impl ToString) -> ReplayError {
     ReplayError::Batch(reason.to_string())
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     L2Book,
@@ -34,7 +34,7 @@ struct CatalogFile {
     instruments: Vec<Entry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     instrument_id: String,
@@ -43,7 +43,7 @@ struct Entry {
     shards: Vec<Shard>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Spec {
     version: u32,
@@ -53,7 +53,7 @@ pub(crate) struct Spec {
     pub sz: u8,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shard {
     pub source: Source,
@@ -179,6 +179,8 @@ impl Catalog {
                     _ => {}
                 }
             }
+            e.aliases.sort();
+            e.shards.sort_by_key(|s| (s.source, s.interval_ms, s.from));
             entries.insert(id, e);
         }
         Ok(Self {
@@ -186,6 +188,62 @@ impl Catalog {
             aliases,
             entries,
         })
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.entries.keys().copied()
+    }
+
+    /// Hash the parsed v1 entries in canonical order, including shard digests.
+    pub(crate) fn fingerprint(&self) -> Result<String, ReplayError> {
+        let bytes =
+            serde_json::to_vec(&(1, self.entries.values().collect::<Vec<_>>())).map_err(invalid)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn bounds(&self, id: InstrumentId) -> Result<(i64, i64), ReplayError> {
+        let books = || {
+            self.entries[&id]
+                .shards
+                .iter()
+                .filter(|s| s.source == Source::L2Book)
+        };
+        Ok((
+            books()
+                .map(|s| s.from)
+                .min()
+                .ok_or_else(|| invalid("missing L2 source"))?,
+            books().map(|s| s.to).max().unwrap(),
+        ))
+    }
+
+    pub(crate) fn streams(&self, id: InstrumentId) -> BTreeSet<(Source, Option<i64>)> {
+        self.entries[&id]
+            .shards
+            .iter()
+            .filter(|s| s.source != Source::Funding)
+            .map(|s| (s.source, s.interval_ms))
+            .collect()
+    }
+
+    pub(crate) fn precision(
+        &self,
+        id: InstrumentId,
+        from: i64,
+        to: i64,
+    ) -> Result<u8, ReplayError> {
+        let sizes = self.entries[&id]
+            .specs
+            .iter()
+            .filter(|s| s.to > from && s.from < to)
+            .map(|s| s.sz)
+            .collect::<BTreeSet<_>>();
+        if sizes.len() != 1 {
+            return Err(invalid(
+                "execution requires one effective size precision per instrument",
+            ));
+        }
+        Ok(*sizes.first().unwrap())
     }
 
     pub fn resolve(&self, name: &str) -> Result<InstrumentId, ReplayError> {

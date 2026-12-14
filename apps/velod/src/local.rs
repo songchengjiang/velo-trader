@@ -1917,7 +1917,7 @@ async fn dispatch_request(
         return Ok((environment == Environment::Paper, result));
     }
 
-    if let Action::Handover { from, to } = &result.command.action {
+    if let Action::Handover { from, to, launch } = &result.command.action {
         if result.command.edge || result.command.condition.is_some() {
             return Err(CommandError::new(
                 "unsupported_strategy_control",
@@ -1926,6 +1926,7 @@ async fn dispatch_request(
         }
         let report = supervisor
             .handover(
+                launch,
                 from,
                 to,
                 result.command.instrument.as_deref(),
@@ -1953,7 +1954,17 @@ async fn dispatch_request(
         .instrument
         .clone()
         .or_else(|| request.instrument.clone());
-    let explicit_or_session = explicit_or_session.as_deref();
+    let explicit_or_session = if result.command.account_scope {
+        None
+    } else {
+        explicit_or_session.as_deref()
+    };
+    if result.command.account_scope && matches!(backend, LocalBackend::Historical(_)) {
+        return Err(CommandError::new(
+            "instrument_required",
+            "Replay close requires an explicit instrument",
+        ));
+    }
 
     match backend {
         LocalBackend::Historical(jobs) => {
@@ -2199,7 +2210,11 @@ fn dispatch_offline(
 
 fn requires_explicit_instrument(command: &CompiledCommand) -> bool {
     match &command.action {
-        Action::Market { .. }
+        Action::CloseAll => !command.account_scope,
+        Action::CancelAll
+        | Action::Cancel { .. }
+        | Action::Amend { .. }
+        | Action::Market { .. }
         | Action::Limit { .. }
         | Action::Stop { .. }
         | Action::Take { .. }

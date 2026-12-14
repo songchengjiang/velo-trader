@@ -87,10 +87,6 @@ impl SupervisorBackend {
         }
     }
 
-    pub(super) fn is_historical(&self) -> bool {
-        matches!(self, Self::Backtest { .. })
-    }
-
     pub(super) fn trades_enabled(&self) -> bool {
         match self {
             Self::Live { environment, state } => match &*state.borrow() {
@@ -482,7 +478,7 @@ pub(super) fn query_timed_out() -> StrategyQueryResult {
 pub(super) fn instrument_required() -> CommandError {
     error(
         "instrument_required",
-        "Select an instrument first with `use <symbol>` or run `query instruments`.",
+        "Specify an explicit binding with for <SYMBOL> or --bind <SYMBOL>",
     )
 }
 

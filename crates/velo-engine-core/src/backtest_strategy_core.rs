@@ -761,7 +761,10 @@ pub fn plan_backtest_trade_with_id(
         ));
     }
 
-    let quote = cache.and_then(|c| c.quote(&instrument.id()).copied());
+    // Only a quote already published to this callback can price a decision.
+    let quote = cache
+        .and_then(|c| c.quote(&instrument.id()).copied())
+        .filter(|q| q.ts_init.as_u64() <= ts_event_ns);
     let (avail_balance, open_pos, position_id) = cache
         .map(|c| {
             let balance = c

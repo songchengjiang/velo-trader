@@ -18,7 +18,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
-    dsl::{StrategyArgValue, StrategyCommand, StrategyParameter},
+    dsl::{Launch, StrategyArgValue, StrategyCommand, StrategyParameter},
     protocol::{CommandError, RegisteredStrategyCommand, StrategyCommandExecution},
     strategy::{STRATEGY_STOP_TIMEOUT, StrategyState, StrategyStatus},
     strategy_workspace::valid_strategy_name,
@@ -158,7 +158,7 @@ impl VeloStrategySupervisor {
         &self,
         command: &StrategyCommand,
         explicit_instrument: Option<&str>,
-        session_instrument: Option<&str>,
+        _session_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<Vec<StrategyStatus>, CommandError> {
         match command {
@@ -197,13 +197,14 @@ impl VeloStrategySupervisor {
                 Ok(summarize_runs(statuses))
             }
             StrategyCommand::Start {
+                launch,
                 target,
                 candle_interval,
             } => self
                 .start_target(
                     target,
                     explicit_instrument,
-                    session_instrument,
+                    launch,
                     candle_interval.as_deref(),
                     workdir,
                 )
@@ -451,10 +452,11 @@ impl VeloStrategySupervisor {
         &self,
         target: &str,
         explicit_instrument: Option<&str>,
-        session_instrument: Option<&str>,
+        launch: &Launch,
         candle_interval: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyStatus, CommandError> {
+        self.check_binding(launch)?;
         let previous = {
             let runs = self.runs.lock().await;
             runs.entries
@@ -500,11 +502,12 @@ impl VeloStrategySupervisor {
             let saved_instrument = instrument.map(|id| id.to_string());
             let selector = explicit_instrument
                 .or(saved_instrument.as_deref())
-                .or(session_instrument)
                 .ok_or_else(instrument_required)?;
             let interval = candle_interval.or(previous_interval.as_deref());
             let start_workdir = previous_workdir.or_else(|| workdir.map(Path::to_path_buf));
-            return self.start(&name, selector, interval, start_workdir).await;
+            return self
+                .start(&name, selector, interval, start_workdir, launch)
+                .await;
         }
 
         if looks_like_run_id(target) {
@@ -514,14 +517,13 @@ impl VeloStrategySupervisor {
             ));
         }
 
-        let selector = explicit_instrument
-            .or(session_instrument)
-            .ok_or_else(instrument_required)?;
+        let selector = explicit_instrument.ok_or_else(instrument_required)?;
         self.start(
             target,
             selector,
             candle_interval,
             workdir.map(Path::to_path_buf),
+            launch,
         )
         .await
     }
@@ -556,17 +558,83 @@ impl VeloStrategySupervisor {
         }
     }
 
+    pub(super) fn check_binding(&self, launch: &Launch) -> Result<(), CommandError> {
+        if launch.roles.is_empty() {
+            return Ok(());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, symbol) in &launch.roles {
+            if !seen.insert(self.resolve_instrument(symbol)?.id()) {
+                return Err(error("invalid_binding", "duplicate role target"));
+            }
+        }
+        Err(error(
+            "unsupported_binding",
+            "multi-role execution requires P0-3b",
+        ))
+    }
+
+    pub(super) fn validate_launch(
+        &self,
+        launch: &Launch,
+        probe: &mut WireHostHandshake,
+        id: nautilus_model::identifiers::InstrumentId,
+        bar: Option<BarType>,
+    ) -> Result<(), CommandError> {
+        if !launch.params.is_empty() {
+            let updates = launch
+                .params
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.to_json_value(probe.param_schema.get(k).map(|spec| spec.param_type)),
+                    )
+                })
+                .collect();
+            probe.initial_params = velo_command::strategy::validate_param_updates(
+                &probe.param_schema,
+                &probe.initial_params,
+                &updates,
+            )
+            .map_err(|e| error("invalid_strategy_parameters", e))?;
+        }
+        if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
+            let mut bars: Vec<_> = bar.into_iter().collect();
+            for timeframe in &probe.indicators.timeframes {
+                bars.push(parse_candle_bar_type(id, timeframe)?);
+            }
+            if (probe.indicators.inputs.bar || probe.callbacks.bar) && bar.is_none() {
+                return Err(error(
+                    "strategy_load_failed",
+                    "Specify candle <interval> for bar callbacks",
+                ));
+            }
+            jobs.check_subscription(&velod::bridge::BridgeSubscriptions {
+                instrument_id: id,
+                quotes: true,
+                book_deltas: true,
+                trades: probe.callbacks.trade || probe.indicators.inputs.trade,
+                bar_types: bars,
+            })?;
+        }
+        Ok(())
+    }
+
     async fn start(
         &self,
         target: &str,
         selector: &str,
         candle_interval: Option<&str>,
         workdir: Option<PathBuf>,
+        launch: &Launch,
     ) -> Result<StrategyStatus, CommandError> {
         let instrument = self.resolve_instrument(selector)?;
         let instrument_id = instrument.id();
 
-        if self.backend.is_historical() && candle_interval.is_some() {
+        if matches!(&self.backend,SupervisorBackend::Backtest{jobs,..} if !jobs.has_catalog())
+            && candle_interval.is_some()
+        {
             return Err(error(
                 "unsupported_replay_market",
                 "Historical L2 backtest/replay has no candle input",
@@ -605,6 +673,27 @@ impl VeloStrategySupervisor {
         let host_bin = strategy_host_executable(&daemon)?;
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
+        let probe = if !launch.params.is_empty()
+            || matches!(&self.backend,SupervisorBackend::Backtest{jobs,..} if jobs.has_catalog())
+        {
+            let mut probe = super::process::spawn_and_handshake(
+                &host_bin,
+                self.backend.environment(),
+                staged.source.path(),
+                staged.indicators.as_ref().map(|d| d.path()),
+                self.backend.pending_trade_limit(),
+                None,
+            )
+            .await
+            .map_err(|e| error("strategy_load_failed", e.to_string()))?;
+            if let Err(e) = self.validate_launch(launch, &mut probe, instrument_id, bar_type) {
+                kill_child(&mut probe.child).await;
+                return Err(e);
+            }
+            Some(probe)
+        } else {
+            None
+        };
         self.start_staged(
             name,
             instrument,
@@ -614,7 +703,7 @@ impl VeloStrategySupervisor {
             hash,
             resolved_workdir,
             host_bin,
-            None,
+            probe,
             run_epoch,
             None,
         )

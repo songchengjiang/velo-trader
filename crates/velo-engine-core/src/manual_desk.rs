@@ -232,9 +232,23 @@ impl ManualDeskWaiters {
     }
 }
 
+/// Manual requests are planned and admitted against the published snapshot at
+/// decision time. Only the next eligible L2 update for this target may dispatch.
+enum Deferred {
+    Submit(Vec<OrderAny>, Option<PositionId>, Option<Params>, bool),
+    Cancel(ClientOrderId),
+    CancelAll,
+}
+#[derive(Default)]
+struct ReplayQueue {
+    latency_ns: u64,
+    pending: HashMap<InstrumentId, std::collections::VecDeque<(u64, Deferred)>>,
+}
+
 /// Permanent Nautilus [`Strategy`] handling manual CLI trading commands.
 pub struct VeloManualDesk {
     core: StrategyCore,
+    replay: Option<ReplayQueue>,
     waiters: ManualDeskWaiters,
     risk_gate: RiskAdmissionGate,
     intent_store: Option<Arc<dyn OrderIntentStore>>,
@@ -266,12 +280,62 @@ impl VeloManualDesk {
         };
         Self {
             core: StrategyCore::new(config),
+            replay: None,
             waiters,
             risk_gate,
             intent_store,
             paper_quote_instruments: HashSet::new(),
             algo_quote_instruments: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_replay(
+        mut self,
+        ids: impl Iterator<Item = InstrumentId>,
+        latency_ms: u64,
+    ) -> Self {
+        self.replay = Some(ReplayQueue {
+            latency_ns: latency_ms.saturating_mul(1_000_000),
+            pending: ids.map(|id| (id, Default::default())).collect(),
+        });
+        self
+    }
+
+    fn enqueue(&mut self, id: InstrumentId, cmd: Deferred) -> anyhow::Result<()> {
+        let now = self.clock_rc().borrow().timestamp_ns().as_u64();
+        let queue = self.replay.as_mut().unwrap();
+        let due = crate::bridge::eligible_at(now, queue.latency_ns);
+        queue
+            .pending
+            .get_mut(&id)
+            .ok_or_else(|| anyhow::anyhow!("unknown replay target"))?
+            .push_back((due, cmd));
+        Ok(())
+    }
+
+    /// A smart child canceled before its first eligible book has no cache
+    /// entry. Withdraw it locally so it cannot appear after its parent stops.
+    pub(crate) fn withdraw_replay_child(
+        &mut self,
+        id: InstrumentId,
+        cid: ClientOrderId,
+    ) -> Option<OrderAny> {
+        let pending = self.replay.as_mut()?.pending.get_mut(&id)?;
+        let index = pending.iter().position(|(_, cmd)| {
+            matches!(cmd, Deferred::Submit(orders, _, _, false) if orders[0].client_order_id() == cid)
+        })?;
+        let (_, Deferred::Submit(mut orders, ..)) = pending.remove(index)? else {
+            unreachable!()
+        };
+        self.waiters.resolve_order(
+            &cid,
+            ManualOrderAck::Canceled {
+                client_order_id: cid,
+                venue_order_id: None,
+                report: None,
+            },
+        );
+        orders.pop()
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
@@ -316,6 +380,13 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualOrderAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.register_order(cid);
+        if self.replay.is_some() {
+            self.enqueue(
+                order.instrument_id(),
+                Deferred::Submit(vec![order], position_id, params, false),
+            )?;
+            return Ok(rx);
+        }
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
             self.waiters.resolve_order(
                 &cid,
@@ -346,6 +417,18 @@ impl VeloManualDesk {
         let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
         for &cid in &cids {
             receivers.push((cid, self.waiters.register_order(cid)));
+        }
+        if self.replay.is_some() {
+            let id = orders
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("empty manual list"))?
+                .instrument_id();
+            anyhow::ensure!(
+                orders.iter().all(|o| o.instrument_id() == id),
+                "mixed manual list"
+            );
+            self.enqueue(id, Deferred::Submit(orders, position_id, params, true))?;
+            return Ok(receivers);
         }
         let _intent_list_guard = self.intent_store.as_ref().and_then(|store| {
             orders
@@ -382,6 +465,10 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.register_cancel(cid);
+        if self.replay.is_some() {
+            self.enqueue(order.instrument_id(), Deferred::Cancel(cid))?;
+            return Ok(rx);
+        }
         Strategy::cancel_order(self, cid, client_id, None)?;
         Ok(rx)
     }
@@ -396,6 +483,9 @@ impl VeloManualDesk {
         instrument_id: InstrumentId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
+        if self.replay.is_some() {
+            return self.enqueue(instrument_id, Deferred::CancelAll);
+        }
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, false, None)
     }
 
@@ -477,7 +567,95 @@ impl VeloManualDesk {
 }
 
 impl DataActor for VeloManualDesk {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        if let Some(queue) = &self.replay {
+            for id in queue.pending.keys().copied().collect::<Vec<_>>() {
+                self.subscribe_book_deltas(
+                    id,
+                    nautilus_model::enums::BookType::L2_MBP,
+                    None,
+                    None,
+                    false,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn on_book_deltas(
+        &mut self,
+        book: &nautilus_model::data::OrderBookDeltas,
+    ) -> anyhow::Result<()> {
+        let id = book.instrument_id;
+        let Some(pending) = self.replay.as_mut().and_then(|q| q.pending.get_mut(&id)) else {
+            return Ok(());
+        };
+        let mut due = vec![];
+        while pending
+            .front()
+            .is_some_and(|(ts, _)| *ts <= book.ts_event.as_u64())
+        {
+            due.push(pending.pop_front().unwrap().1)
+        }
+        if self.risk_gate.settings().paused {
+            let (held, allowed): (Vec<_>, Vec<_>) = due.into_iter().partition(|cmd| {
+                matches!(cmd, Deferred::Submit(orders,..) if orders.iter().any(|o|!o.is_reduce_only()))
+            });
+            due = allowed;
+            for cmd in held.into_iter().rev() {
+                pending.push_front((book.ts_event.as_u64(), cmd));
+            }
+        }
+        for cmd in due {
+            match cmd {
+                Deferred::Submit(mut orders, pos, params, list) => {
+                    let ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
+                    let result = if list {
+                        Strategy::submit_order_list(self, orders, pos, None, params)
+                    } else {
+                        Strategy::submit_order(self, orders.pop().unwrap(), pos, None, params)
+                    };
+                    if let Err(e) = result {
+                        for cid in ids {
+                            self.risk_gate.release(&cid);
+                            self.waiters.resolve_order(
+                                &cid,
+                                ManualOrderAck::Denied {
+                                    client_order_id: cid,
+                                    reason: e.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Deferred::Cancel(cid) => {
+                    if let Err(e) = Strategy::cancel_order(self, cid, None, None) {
+                        self.waiters
+                            .resolve_cancel(&cid, ManualActionAck::Rejected(e.to_string()));
+                    }
+                }
+                Deferred::CancelAll => {
+                    Strategy::cancel_all_orders(self, id, None, None, false, None)?
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        if let Some(q) = self.replay.take() {
+            for (id, commands) in q.pending {
+                self.unsubscribe_book_deltas(id, None, None);
+                for (_, cmd) in commands {
+                    if let Deferred::Submit(orders, ..) = cmd {
+                        for order in orders {
+                            self.risk_gate.release(&order.client_order_id());
+                        }
+                    }
+                }
+            }
+        }
         let mut pinned = std::mem::take(&mut self.paper_quote_instruments);
         pinned.extend(std::mem::take(&mut self.algo_quote_instruments));
         for instrument_id in pinned {
