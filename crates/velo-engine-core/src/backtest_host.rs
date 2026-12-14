@@ -61,6 +61,9 @@ use velo_command::{
     },
 };
 
+pub mod funding;
+use funding::{FundingClock, FundingPlan};
+
 /// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
 #[derive(Clone, Debug)]
 pub struct SimulatedVenueSpec {
@@ -126,6 +129,14 @@ pub trait BacktestDataSource: Send + 'static {
     }
     fn record_ledger(&self) -> bool {
         false
+    }
+    /// Batch runs require evidence whenever an open position crosses an
+    /// hourly boundary. Only an explicit disabled experiment returns None.
+    fn funding(&self) -> anyhow::Result<Option<FundingPlan>> {
+        Ok(Some(FundingPlan::default()))
+    }
+    fn binding_ids(&self) -> Vec<String> {
+        Vec::new()
     }
     fn validate_subscription(&self, _: &BridgeSubscriptions) -> anyhow::Result<()> {
         Ok(())
@@ -450,6 +461,7 @@ pub struct BacktestSnapshot {
     pub quote: Option<QuoteTick>,
     pub quotes: BTreeMap<InstrumentId, QuoteTick>,
     pub ledger: Vec<serde_json::Value>,
+    pub attribution: funding::Attribution,
     pub account: Option<AccountState>,
     pub orders: Vec<OrderStatusReport>,
     pub fills: Vec<FillReport>,
@@ -913,12 +925,21 @@ fn run_engine_thread(
         sim_cfg.maker_fee,
         sim_cfg.taker_fee,
     ));
+    let funding = FundingClock::new(&engine, &cfg, source.as_ref())?;
+    let ledger = Rc::clone(&funding.journal);
+    let bindings: BTreeMap<_, _> = cfg
+        .strategies
+        .iter()
+        .map(|s| s.strategy_id)
+        .zip(source.binding_ids())
+        .collect();
     let equity = Rc::new(PortfolioSampler::new(
         &engine,
         venue,
         cfg.initial_balance.as_decimal(),
         return_bucket_ms,
         cfg.from_ms,
+        funding,
     ));
     let nautilus_venue_cfg = NautilusSimulatedVenueConfig::builder()
         .venue(sim_cfg.venue)
@@ -1053,7 +1074,6 @@ fn run_engine_thread(
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
         BacktestRunMode::Replay { .. } => 1,
     };
-    let ledger = Rc::new(RefCell::new(Vec::new()));
     if source.record_ledger() {
         let events = ledger.clone();
         let mut order_ids = HashMap::new();
@@ -1069,11 +1089,28 @@ fn run_engine_thread(
             TypedHandler::from(move |e: &OrderEventAny| {
                 let id = ids.borrow_mut()(e.client_order_id());
                 let mut entry = serde_json::json!({"time_ns":e.ts_event().as_u64(),"instrument":e.instrument_id(),"strategy":e.strategy_id(),"order":id,"event":format!("{:?}",e.event_type())});
+                let owner = bindings
+                    .get(&e.strategy_id())
+                    .cloned()
+                    .unwrap_or_else(|| e.strategy_id().to_string());
+                entry["binding_id"] = owner.clone().into();
+                let mut journal = events.borrow_mut();
                 if let OrderEventAny::Filled(f) = e {
+                    let qty = f.last_qty.as_decimal();
+                    journal.fill(
+                        f.instrument_id,
+                        owner,
+                        if f.order_side == OrderSide::Sell {
+                            -qty
+                        } else {
+                            qty
+                        },
+                        f.commission.map_or(Decimal::ZERO, |m| m.as_decimal()),
+                    );
                     entry["fill"] =
                         serde_json::json!([f.order_side, f.last_qty, f.last_px, f.commission]);
                 }
-                events.borrow_mut().push(entry);
+                journal.events.push(entry);
             }),
             None,
         );
@@ -1795,6 +1832,15 @@ fn run_engine_thread(
         }
     }
 
+    // EOF may be hours after the last quote. Do not synthesize any market
+    // event or drain the remainder of an interrupted or failed window.
+    if ran_any_chunk
+        && !was_stopped
+        && run_error.is_none()
+        && let Err(err) = equity.funding.advance(&equity, cfg.to_ms.saturating_sub(1))
+    {
+        run_error = Some(err);
+    }
     if ran_any_chunk {
         if let Err(err) = engine.end()
             && run_error.is_none()
@@ -1836,7 +1882,10 @@ fn run_engine_thread(
         .returns
         .take()
         .map(|mut tracker| tracker.finalize(None));
-    final_snap.ledger = std::mem::take(&mut *ledger.borrow_mut());
+    final_snap.summary.funding_cashflow = equity.funding.total.get().normalize();
+    final_snap.summary.funding_disabled = equity.funding.disabled;
+    final_snap.ledger = std::mem::take(&mut ledger.borrow_mut().events);
+    final_snap.attribution = std::mem::take(&mut ledger.borrow_mut().attribution);
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
 
@@ -1907,6 +1956,7 @@ fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
 /// Streaming runs can end a chunk in the middle of a portfolio timestamp.
 /// Retain only its time, never a partially marked equity or an intra-timestamp peak.
 struct PortfolioSampler {
+    funding: FundingClock,
     from_ms: u64,
     pending_ts: Cell<Option<UnixNanos>>,
     current_equity: Box<dyn Fn() -> Option<Decimal>>,
@@ -1922,6 +1972,7 @@ impl PortfolioSampler {
         initial_equity: Decimal,
         return_bucket_ms: Option<u64>,
         from_ms: u64,
+        funding: FundingClock,
     ) -> Self {
         let cache = engine.kernel().cache.clone();
         let portfolio = engine.kernel().portfolio.clone();
@@ -1941,6 +1992,7 @@ impl PortfolioSampler {
             Some(balance + unreal)
         };
         Self {
+            funding,
             from_ms,
             pending_ts: Cell::new(None),
             current_equity: Box::new(current_equity),
@@ -1961,31 +2013,36 @@ impl PortfolioSampler {
             tracker.record_equity(ts.as_u64() / 1_000_000, equity);
         }
     }
-}
 
-impl SimulationModule for PortfolioSampler {
-    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
-        // The venue sees every book, quote, trade and bar before matching or
-        // updating the cache. ts_init is visibility time, including delayed bars.
-        let next = data.ts_init();
-        if next.as_millis() < self.from_ms {
-            return Ok(());
-        }
+    fn begin_timestamp(&self, next: UnixNanos) {
         if let Some(previous) = self.pending_ts.get() {
             if next <= previous {
-                return Ok(());
+                return;
             }
             if let Some(equity) = (self.current_equity)() {
                 self.record(previous, equity);
             }
         }
         self.pending_ts.set(Some(next));
+    }
+}
+
+impl SimulationModule for PortfolioSampler {
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        // Before matching or publishing this frame. Delayed bars advance
+        // visibility only. Funding uses its own exchange event timestamp.
+        let next = data.ts_init();
+        if next.as_millis() < self.from_ms {
+            return Ok(());
+        }
+        self.funding.advance(self, next.as_millis())?;
+        self.begin_timestamp(next);
         Ok(())
     }
 
     fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
-        // Nautilus also calls process on chunk exhaustion, even if the next
-        // chunk continues this timestamp. This observer never adjusts cash.
+        // Nautilus also calls process on chunk exhaustion. A chunk boundary
+        // cannot finalize a timestamp or trigger a cash posting.
         Ok(SimulationModuleResult::NotReady)
     }
 
@@ -2157,6 +2214,11 @@ fn capture_snapshot(
         frames,
         initial_balance: Some(initial_balance),
         final_balance,
+        final_available_balance: cache
+            .account_for_venue(&venue)
+            .and_then(|a| a.balance_free(Some(Currency::USDC()))),
+        funding_cashflow: Decimal::ZERO,
+        funding_disabled: false,
         final_equity,
         realized_pnl: realized_pnl.normalize(),
         unrealized_pnl: unrealized_pnl.normalize(),
@@ -2171,6 +2233,7 @@ fn capture_snapshot(
         quote,
         quotes,
         ledger: Vec::new(),
+        attribution: Default::default(),
         account,
         orders,
         fills,

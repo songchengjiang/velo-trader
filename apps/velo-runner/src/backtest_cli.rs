@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use tokio::sync::watch;
 use velo_command::{
-    manifest::RunFile,
+    manifest::{FundingMode, RunFile},
     protocol::{BacktestSummary, ReplayState},
     strategy::{StrategyState, StrategyStatus},
 };
@@ -66,6 +66,9 @@ enum Commands {
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
+    /// Hourly funding: required (default), or disabled for unranked experiments.
+    #[arg(long, conflicts_with = "manifest", default_value = "required")]
+    funding: FundingMode,
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
     parquet: Option<PathBuf>,
@@ -181,6 +184,8 @@ struct BacktestJsonOutput {
     manifest: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<velo_engine_core::backtest_host::funding::Attribution>,
     status: &'static str,
     summary: BacktestSummary,
     strategies: Vec<StrategyStatus>,
@@ -207,6 +212,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     }
     let run = if let Some(path) = &args.manifest {
         let file = RunFile::load(path)?;
+        args.funding = file.funding;
         args.strategies = vec![file.strategy.clone()];
         args.balance = file.balance.unwrap_or(Decimal::from(10_000));
         args.latency_ms = file.latency_ms;
@@ -221,6 +227,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             return Err("catalog runs require exactly one --strategy".into());
         }
         Some(RunFile {
+            funding: args.funding,
             version: 1,
             data_dir: dir,
             strategy: args.strategies[0].clone(),
@@ -399,7 +406,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     } else {
         BacktestHostHandle::spawn_with_options(
             sim_venue,
-            ReplayBacktestSource::new(decoder),
+            ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required),
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
@@ -463,12 +470,13 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             let bindings:Vec<_>=ds.bindings.iter().zip(&strategies).map(|((id,symbol),s)|serde_json::json!({
                 "binding_id":id,"instrument":symbol,"strategy":s.name,"strategy_hash":s.version,"params":s.params
             })).collect();
-            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
+            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
         });
         let ledger = dataset.as_ref().map(|_| snapshot.ledger);
         let payload = BacktestJsonOutput {
             manifest,
             ledger,
+            attribution: dataset.as_ref().map(|_| snapshot.attribution),
             status: status_label,
             summary,
             strategies,
@@ -538,6 +546,15 @@ fn write_human_summary(
     writeln!(out, "  {:<28} {}", "Realized PnL", summary.realized_pnl)?;
     writeln!(out, "  {:<28} {}", "Unrealized PnL", summary.unrealized_pnl)?;
     writeln!(out, "  {:<28} {}", "Total Fees", summary.total_fees)?;
+    if summary.funding_disabled {
+        writeln!(out, "  Funding disabled (unranked experiment)")?;
+    } else {
+        writeln!(
+            out,
+            "  {:<28} {}",
+            "Funding cashflow", summary.funding_cashflow
+        )?;
+    }
     writeln!(out, "  {:<28} {}", "Fills", summary.fill_count)?;
     writeln!(out, "  {:<28} {}", "Max Drawdown", summary.max_drawdown)?;
     writeln!(

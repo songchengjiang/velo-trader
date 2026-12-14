@@ -52,12 +52,21 @@ pub fn hyperliquid_simulated_venue_spec(
 /// Wraps any [`HistoricalDataDecoder`] as a [`BacktestDataSource`] for `BacktestHostHandle`.
 pub struct ReplayBacktestSource<D> {
     decoder: D,
+    funding: bool,
 }
 
 impl<D: HistoricalDataDecoder + 'static> ReplayBacktestSource<D> {
     #[must_use]
     pub const fn new(decoder: D) -> Self {
-        Self { decoder }
+        Self {
+            decoder,
+            funding: true,
+        }
+    }
+    #[must_use]
+    pub const fn with_funding(mut self, enabled: bool) -> Self {
+        self.funding = enabled;
+        self
     }
 }
 
@@ -98,6 +107,11 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
 }
 
 impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSource<D> {
+    fn funding(
+        &self,
+    ) -> anyhow::Result<Option<velo_engine_core::backtest_host::funding::FundingPlan>> {
+        Ok(self.funding.then(Default::default))
+    }
     fn instrument(&self) -> &InstrumentAny {
         self.decoder.instrument()
     }

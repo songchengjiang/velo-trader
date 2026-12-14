@@ -15,6 +15,7 @@ const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
 
 struct Books {
+    funding: FundingPlan,
     instruments: Vec<InstrumentAny>,
     frames: VecDeque<BacktestDecodedFrame>,
     warmup_before: u64,
@@ -71,6 +72,7 @@ impl Books {
             }
         }
         Self {
+            funding: FundingPlan::default(),
             instruments,
             frames,
             warmup_before: 0,
@@ -80,6 +82,12 @@ impl Books {
 }
 
 impl BacktestDataSource for Books {
+    fn funding(&self) -> anyhow::Result<Option<FundingPlan>> {
+        Ok(Some(self.funding.clone()))
+    }
+    fn record_ledger(&self) -> bool {
+        true
+    }
     fn instrument(&self) -> &InstrumentAny {
         &self.instruments[0]
     }
@@ -662,5 +670,138 @@ fn drawdown_uses_joint_marks_across_chunk_boundaries_and_permutations() {
             loss.return_stats.unwrap().peak_drawdown_pct,
             Some(Decimal::new(25001, 6))
         );
+    }
+}
+
+struct OffsetOnce(StrategyId, InstrumentAny, &'static str);
+
+impl BacktestStepHandler for OffsetOnce {
+    fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+        unreachable!()
+    }
+    fn on_step_with_cache(&mut self, step: BacktestStepInput, cache: &Cache) -> BacktestStepOutput {
+        if step.ts_event_ns != 1_000_000 || step.quote.is_none() {
+            return BacktestStepOutput::default();
+        }
+        let trade = StrategyTrade::Market {
+            instrument_id: self.1.id(),
+            side: OrderSide::Sell,
+            amount: self.2.into(),
+            slippage_bps: None,
+            sl: None,
+            tp: None,
+            reduce_only: false,
+        };
+        BacktestStepOutput {
+            commands: vec![
+                plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns).unwrap(),
+            ],
+            faulted: None,
+        }
+    }
+}
+
+#[test]
+fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
+    use funding::{HOUR_MS, Settlement};
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000., Currency::USDC());
+    for (sold, net, rebate) in [
+        ("1.0000", 0, false),
+        ("0.4000", 6, false),
+        ("0.4000", 6, true),
+    ] {
+        let mut books = Books::new(&[BTC], &[[100.; 2]; 3]);
+        let instrument = books.instrument().clone();
+        let id = instrument.id();
+        let mut cfg = test_run_config(venue, balance);
+        cfg.to_ms = HOUR_MS + 1;
+        let row = Settlement {
+            event_ms: HOUR_MS,
+            oracle_price: Some(Decimal::from(120)),
+            hourly_rate: Some(Decimal::new(1, 3)),
+            evidence: serde_json::json!({"synthetic":true}),
+        };
+        books.funding.insert(id, row.clone()).unwrap();
+        books.funding.insert(id, row.clone()).unwrap();
+        let mut conflict = row;
+        conflict.event_ms += 1;
+        assert!(books.funding.insert(id, conflict).is_err());
+        for long in [true, false] {
+            let sid = StrategyId::from(if long { "LONG-1" } else { "SHORT-2" });
+            let handler: Box<dyn BacktestStepHandler + Send> = if long {
+                Box::new(BuyOnce(sid, instrument.clone()))
+            } else {
+                Box::new(OffsetOnce(sid, instrument.clone(), sold))
+            };
+            cfg.strategies.push(MountedBacktestStrategy {
+                strategy_id: sid,
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id: id,
+                        quotes: true,
+                        trades: false,
+                        book_deltas: false,
+                        bar_types: vec![],
+                    },
+                    handler,
+                },
+                telemetry: BridgeTelemetry::default(),
+                activation_gate: MountActivationGate::committed(),
+            });
+        }
+        let mut spec = test_simulated_venue_spec(venue, balance);
+        if rebate {
+            spec.taker_fee = Decimal::new(-1, 4);
+        }
+        let mut host = BacktestHostHandle::spawn(spec, books, cfg).unwrap();
+        let status = host.wait_blocking();
+        assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+        let snap = host.snapshot();
+        assert_eq!(snap.fills.len(), 2, "{:?}", snap.ledger);
+        let s = snap.summary;
+        let amount = Decimal::new(net, 1);
+        let funding = -amount * Decimal::new(12, 2);
+        assert_eq!(snap.attribution.account_residual, funding);
+        assert_eq!(
+            snap.attribution.by_instrument[&id].funding_cashflow,
+            funding
+        );
+        assert_eq!(snap.attribution.by_instrument[&id].signed_base_qty, amount);
+        assert_eq!(snap.attribution.by_binding.len(), 2);
+        assert!(
+            snap.attribution
+                .by_binding
+                .values()
+                .all(|v| v[&id].funding_cashflow.is_zero())
+        );
+        let fees = (Decimal::new(1001, 1) + (Decimal::ONE - amount) * Decimal::new(999, 1))
+            * if rebate {
+                Decimal::new(-1, 4)
+            } else {
+                Decimal::new(5, 4)
+            };
+        assert_eq!(s.total_fees, fees);
+        assert_eq!(s.funding_cashflow, funding);
+        let cash = balance.as_decimal() - fees + funding;
+        assert_eq!(s.final_balance.unwrap().as_decimal(), cash);
+        // Existing portfolio marks each open strategy lot at its executable
+        // exit side. The 0.20 spread per unit is unrealized, never a cash debit.
+        let marked = (Decimal::TWO - amount) * Decimal::new(-2, 1);
+        assert_eq!(s.unrealized_pnl, marked);
+        assert_eq!(s.final_equity.unwrap().as_decimal(), cash + marked);
+        let entries: Vec<_> = snap
+            .ledger
+            .iter()
+            .filter(|e| e["event"] == "Funding")
+            .collect();
+        if net == 0 {
+            assert!(entries.is_empty());
+        } else {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["signed_base_qty"], "0.6");
+            assert_eq!(entries[0]["account_residual"], "-0.072");
+            assert!(entries[0]["binding_id"].is_null());
+        }
     }
 }

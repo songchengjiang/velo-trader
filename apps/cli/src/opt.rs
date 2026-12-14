@@ -68,6 +68,9 @@ impl OptMetric {
 
 #[derive(Clone, Debug, Args)]
 pub struct SharedBacktestArgs {
+    /// Official ranking requires hourly funding. Disabled runs are experiments only.
+    #[arg(long, conflicts_with = "manifest", default_value = "required")]
+    pub funding: velo_command::manifest::FundingMode,
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
     pub parquet: Option<PathBuf>,
@@ -665,6 +668,7 @@ struct RunnerReturnStats {
 struct RunnerJsonOutput {
     manifest: Option<serde_json::Value>,
     ledger: Option<Vec<serde_json::Value>>,
+    attribution: Option<serde_json::Value>,
     status: String,
     summary: BacktestSummary,
     #[serde(default)]
@@ -679,10 +683,13 @@ pub struct WindowMetrics {
     pub manifest: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<serde_json::Value>,
     pub net_pnl: Decimal,
     pub return_pct: Decimal,
     pub annualized_return_pct: Option<f64>,
     pub fees: Decimal,
+    pub funding_cashflow: Decimal,
     pub max_drawdown: Decimal,
     pub max_drawdown_pct: Decimal,
     pub trades: u64,
@@ -699,6 +706,9 @@ fn metrics_from_runner(
     fallback_balance: Decimal,
     window: TimeWindow,
 ) -> Result<WindowMetrics, String> {
+    if summary.funding_disabled {
+        return Err("funding=disabled experiments cannot enter ranking".into());
+    }
     let peak_drawdown_pct = return_stats
         .and_then(|r| r.peak_drawdown_pct)
         .ok_or_else(|| {
@@ -711,7 +721,7 @@ fn metrics_from_runner(
         .unwrap_or(fallback_balance);
     let net_pnl = match (summary.final_equity, summary.initial_balance) {
         (Some(eq), Some(init)) => norm_decimal(eq.as_decimal() - init.as_decimal()),
-        _ => norm_decimal(summary.realized_pnl + summary.unrealized_pnl - summary.total_fees),
+        _ => return Err("missing final or initial equity for funding-inclusive ranking".into()),
     };
     let return_pct = if initial_balance > Decimal::ZERO {
         norm_decimal((net_pnl / initial_balance) * Decimal::from(100))
@@ -749,10 +759,12 @@ fn metrics_from_runner(
     Ok(WindowMetrics {
         manifest: None,
         ledger: None,
+        attribution: None,
         net_pnl,
         return_pct,
         annualized_return_pct,
         fees,
+        funding_cashflow: summary.funding_cashflow,
         max_drawdown,
         max_drawdown_pct,
         trades: summary.fill_count,
@@ -1556,7 +1568,7 @@ fn spawn_and_collect_window(
     }
 
     let mut cmd = Command::new(&spec.runner_bin);
-    cmd.arg("run");
+    cmd.args(["run", "--funding", "required"]);
     if let Some(dir) = &spec.shared.data_dir {
         cmd.arg("--data-dir")
             .arg(dir)
@@ -1679,6 +1691,14 @@ fn spawn_and_collect_window(
             if payload.summary.frames == 0 {
                 return Err("window contained zero market frames".to_owned());
             }
+            if spec.shared.data_dir.is_some()
+                && payload
+                    .manifest
+                    .as_ref()
+                    .is_none_or(|m| m["funding"] != "required")
+            {
+                return Err("missing required funding mode in runner manifest".into());
+            }
             let mut metrics = metrics_from_runner(
                 &payload.summary,
                 payload.return_stats.as_ref(),
@@ -1687,6 +1707,7 @@ fn spawn_and_collect_window(
             )?;
             metrics.manifest = payload.manifest;
             metrics.ledger = payload.ledger;
+            metrics.attribution = payload.attribution;
             Ok(metrics)
         }
         (_, Ok(payload)) => {
@@ -2110,6 +2131,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         parsed.strategies.push(run.strategy);
         parsed.params.extend(run.params);
         let shared = &mut parsed.shared;
+        shared.funding = run.funding;
         shared.data_dir = Some(run.data_dir);
         shared.symbols = run.symbols.map(|s| s.join(","));
         shared.bind = run.bind;
@@ -2124,6 +2146,9 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         shared.indicators = run.indicators;
         shared.max_order_notional = run.max_order_notional;
         shared.max_market_exposure = run.max_market_exposure;
+    }
+    if parsed.shared.funding == velo_command::manifest::FundingMode::Disabled {
+        return Err("funding=disabled is an unranked experiment, use bt run".into());
     }
     if parsed.strategies.len() > 1 {
         return Err(io::Error::new(
@@ -2307,10 +2332,12 @@ mod tests {
         WindowMetrics {
             manifest: None,
             ledger: None,
+            attribution: None,
             net_pnl: Decimal::from_str_exact(net_pnl).unwrap(),
             return_pct: Decimal::from_str_exact(return_pct).unwrap(),
             annualized_return_pct: None,
             fees: Decimal::ZERO,
+            funding_cashflow: Decimal::ZERO,
             max_drawdown: Decimal::from_str_exact(max_drawdown).unwrap(),
             max_drawdown_pct: Decimal::ZERO,
             trades: 1,
