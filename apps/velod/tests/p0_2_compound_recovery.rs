@@ -161,6 +161,57 @@ async fn assert_fills(
 }
 
 #[tokio::test]
+async fn s1_ws_same_tid_distinct_start_positions_survive_alias_replay() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    exchange(&daemon, "limit buy 0.01000 at 50000 for BTC").await;
+    let oid = venue.orders()[0].oid;
+    let first = venue.book_fill(oid, 211, quantity("0.002"));
+    let second = venue.book_same_transaction_fill(oid, 212, quantity("0.002"), 211);
+    assert_eq!(first["tid"], second["tid"]);
+    assert_ne!(first["startPosition"], second["startPosition"]);
+    venue.fills(vec![first.clone(), second.clone()]);
+    let ids = assert_fills(&daemon, &venue, &[211, 212], "0.004").await;
+    // HTTP backfill after reconnect uses different scales from the WS originals.
+    venue.replace_fill_row(211, equivalent_fill(first.clone()));
+    venue.replace_fill_row(212, equivalent_fill(second.clone()));
+    let reads = || {
+        venue
+            .trace()
+            .iter()
+            .filter(|row| row["event"] == "fill_snapshot" && row["fill_ids"] == json!([211, 212]))
+            .count()
+    };
+    let before = reads();
+    let subscriptions = venue.counts().fill_subscriptions;
+    venue.disconnect_execution();
+    venue
+        .wait_count("execution resubscribed", |c| {
+            c.fill_subscriptions > subscriptions
+        })
+        .await;
+    until("reconnect reads alternate decimals", || async {
+        (reads() > before).then_some(())
+    })
+    .await;
+    assert_eq!(
+        ids,
+        assert_fills(&daemon, &venue, &[211, 212], "0.004").await
+    );
+    let sentinel = venue.book_fill(oid, 213, quantity("0.001"));
+    venue.fills(vec![
+        equivalent_fill(first),
+        equivalent_fill(second),
+        sentinel,
+    ]);
+    assert!(ids.is_subset(&assert_fills(&daemon, &venue, &[211, 212, 213], "0.005").await));
+    assert_positions(&daemon, &venue, "0", "0.005").await;
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
 async fn s1_same_transaction_fill_identity_survives_http_then_ws_replay() {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
@@ -1735,6 +1786,26 @@ async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
 
 #[tokio::test]
 async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
+    ws_before_http(false).await;
+}
+
+#[tokio::test]
+async fn ioc_ws_alias_before_http_query_uses_one_trade_and_fee() {
+    ws_before_http(true).await;
+}
+
+fn equivalent_fill(mut row: serde_json::Value) -> serde_json::Value {
+    for field in ["px", "sz", "startPosition"] {
+        let value = row[field].as_str().unwrap();
+        let suffix = if value.contains('.') { "0" } else { ".0" };
+        let alias = format!("{value}{suffix}");
+        assert_eq!(quantity(value), quantity(&alias));
+        row[field] = json!(alias);
+    }
+    row
+}
+
+async fn ws_before_http(alias: bool) {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     let path = case.db_path();
@@ -1744,6 +1815,7 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
 
     // No POST or order update can close the order. Hold the inflight query
     // until WS has delivered the execution, then let HTTP confirm the remainder.
+    venue.set_fill_fee("0.00123");
     venue.lose_next_order_reply();
     venue.partial_next_ioc(quantity("0.00500"));
     venue.hold_ioc_snapshots(true);
@@ -1754,7 +1826,11 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
     let order = venue.orders().remove(0);
     let tid = order.oid + 100_000;
     let fill = venue.book_fill(order.oid, tid, quantity("0.00500"));
-    venue.fills(vec![fill.clone(), fill]);
+    if alias {
+        venue.fills(vec![equivalent_fill(fill.clone()), fill.clone()]);
+    } else {
+        venue.fills(vec![fill.clone(), fill.clone()]);
+    }
     let first = assert_fills(&daemon, &venue, &[tid], "0.00500").await;
     venue.hold_ioc_snapshots(false);
     Daemon::finish("close", submitting).await.unwrap();
@@ -1781,6 +1857,88 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
         assert_fills(&daemon, &venue, &[tid], "0.00500").await,
         first
     );
+    venue.fills(vec![equivalent_fill(fill.clone()), fill]);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        assert_fills(&daemon, &venue, &[tid], "0.00500").await,
+        first
+    );
+    let fees: Vec<_> = cached_fills(&daemon)
+        .await
+        .into_iter()
+        .filter(|f| f.venue_order_id == terminal.venue_order_id)
+        .map(|f| f.commission.as_decimal())
+        .collect();
+    assert_eq!(fees, [quantity("0.00123")]);
+    check_close_exposure(&daemon, quantity("0.00500")).await;
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
+async fn ioc_query_duplicate_scale_stays_pending_until_the_real_split_arrives() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    venue.seed_position(quantity("0.01000"));
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    connect(&daemon, &path).await;
+    venue.partial_next_ioc(quantity("0.00500"));
+    venue.split_ioc_without_fill_history();
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let submitting = daemon.begin("close").await;
+    venue
+        .wait_count("held query", |c| c.ioc_snapshot_holds > 0)
+        .await;
+    let order = venue.orders().remove(0);
+    let row = ioc_intent(&path, &order.cloid).unwrap();
+    let tid = order.oid + 100_000;
+    let first = venue.book_fill(order.oid, tid, quantity("0.00250"));
+    let alias = equivalent_fill(first.clone());
+    let second = venue.replace_fill_row(tid + 1, alias.clone());
+    venue.restore_fill_history();
+    venue.hold_ioc_snapshots(false);
+    assert_eq!(
+        Daemon::finish("close", submitting).await.unwrap_err().code,
+        "order_outcome_unknown"
+    );
+    assert!(venue.trace().iter().any(|r| r["event"] == "fill_snapshot"
+        && r["feed"] == "userFills"
+        && r["fill_ids"] == json!([tid, tid + 1])));
+    assert_fills(&daemon, &venue, &[], "0").await;
+    assert_eq!(
+        ioc_pending(
+            &daemon,
+            &path,
+            &order.cloid,
+            daemon.status().await.pending_count
+        )
+        .await,
+        (1, true, true)
+    );
+    assert_eq!(ioc_intent(&path, &order.cloid), Some(row));
+    check_close_exposure(&daemon, quantity("0.01000")).await;
+    venue.fills(vec![alias.clone(), first.clone()]);
+    let one = assert_fills(&daemon, &venue, &[tid], "0.00250").await;
+    assert!(ioc_intent(&path, &order.cloid).is_some());
+    check_close_exposure(&daemon, quantity("0.00750")).await;
+    venue.replace_fill_row(tid + 1, second.clone());
+    venue.fills(vec![second.clone(), first, alias, equivalent_fill(second)]);
+    assert_eq!(
+        observe_ioc_cleanup(&daemon, &path, &order.cloid, "complete").await,
+        IOC_CLEARED
+    );
+    assert!(one.is_subset(&assert_fills(&daemon, &venue, &[tid, tid + 1], "0.00500").await));
+    let terminal = cached_order(&daemon, &order.oid.to_string()).await.unwrap();
+    assert_eq!(terminal.order_status, OrderStatus::Canceled);
+    assert_eq!(terminal.filled_qty.as_decimal(), quantity("0.00500"));
+    for f in cached_fills(&daemon)
+        .await
+        .into_iter()
+        .filter(|f| f.venue_order_id == terminal.venue_order_id)
+    {
+        assert_eq!(f.commission.as_decimal(), quantity("0.00123"));
+    }
     check_close_exposure(&daemon, quantity("0.00500")).await;
     assert_sends(&venue, 1, 1);
 }
@@ -1835,6 +1993,613 @@ async fn close_ioc_requires_complete_history_only_for_its_own_oid() {
 #[tokio::test]
 async fn close_ioc_clipped_filled_snapshot_cancels_the_remainder_without_post_or_ws_status() {
     delayed_close_case("close", "0.00500", "0.01000", true).await;
+}
+
+#[tokio::test]
+async fn clipped_ioc_history_at_first_ready_with_original_intent() {
+    clipped_history_case(true, "0.00321").await;
+}
+
+#[tokio::test]
+async fn clipped_ioc_history_at_first_ready_without_original_intent() {
+    clipped_history_case(false, "0.00500").await;
+}
+
+#[tokio::test]
+async fn clipped_ioc_history_at_first_ready_keeps_proven_full_fill() {
+    clipped_history_case(true, "0.01000").await;
+}
+
+async fn clipped_history_case(held: bool, amount: &str) {
+    for rows in [1, 1_999, 2_000] {
+        clipped_history_at_depth(held, amount, rows).await;
+    }
+}
+
+async fn clipped_history_at_depth(held: bool, amount: &str, rows: usize) {
+    const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let original = quantity("0.01000");
+    let actual = quantity(amount);
+    venue.seed_position(original);
+    let daemon = case.spawn(&venue, LIMIT).await;
+    connect(&daemon, &path).await;
+    venue.partial_next_ioc(actual);
+    venue.set_fill_fee("0.00012345");
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let task = daemon.begin("close").await;
+    venue.wait_count("sent", |c| c.order_attempts == 1).await;
+    let order = venue.orders().remove(0);
+    let (cid, _) = ioc_intent(&path, &order.cloid).unwrap();
+    let tid = order.oid + 100_000;
+    let wire = venue.book_fill(order.oid, tid, actual);
+    if !held {
+        venue.override_order_status(order.clipped_ioc());
+        venue.hold_ioc_snapshots(false);
+        Daemon::finish("close", task).await.unwrap();
+        assert_eq!(
+            observe_ioc_cleanup(&daemon, &path, &order.cloid, "receipt").await,
+            IOC_CLEARED
+        );
+    }
+    daemon.crash();
+    venue.hold_ioc_snapshots(false);
+    venue.clip_ioc_history(order.oid, rows, false);
+    let mut trade = None;
+    for restart in 1..=2 {
+        let known = held && restart == 1;
+        assert_eq!(ioc_intent(&path, &order.cloid).is_some(), known);
+        let daemon = case.spawn(&venue, LIMIT).await;
+        let first = connect(&daemon, &path).await;
+        assert_eq!(first.pending_count, 0);
+        assert_eq!(
+            ioc_pending(&daemon, &path, &order.cloid, first.pending_count).await,
+            IOC_CLEARED
+        );
+        for replay in [false, true] {
+            if replay {
+                venue.fills(vec![wire.clone()]);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let report = cached_order(&daemon, &order.oid.to_string())
+                .await
+                .expect("visible immediately");
+            assert_eq!(report.venue_order_id.as_str(), order.oid.to_string());
+            assert_eq!(report.account_id.as_str(), ACCOUNT_ID);
+            assert_eq!(report.instrument_id.to_string(), BTC);
+            assert_eq!(report.order_side, Some(OrderSide::Sell));
+            assert_eq!(report.filled_qty.as_decimal(), actual);
+            assert_eq!(
+                report.client_order_id.unwrap().as_str(),
+                if known { &cid } else { &order.cloid }
+            );
+            if known {
+                assert_eq!(report.quantity.as_decimal(), original);
+                assert_eq!(
+                    report.order_status,
+                    if original == actual {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::Canceled
+                    }
+                );
+            } else {
+                assert_ne!(report.order_status, OrderStatus::Filled);
+                assert_eq!(report.order_status, OrderStatus::Canceled);
+                assert_eq!(report.quantity.as_decimal(), actual);
+                assert_eq!(
+                    report.cancel_reason.as_deref(),
+                    Some("original_quantity_unknown")
+                );
+                assert_eq!(report.price.unwrap().as_decimal(), order.price);
+            }
+            let ExchangeResult::OrderHistory(history) =
+                exchange(&daemon, "query history for BTC").await
+            else {
+                panic!("order history reply")
+            };
+            let mut matches = history
+                .iter()
+                .filter(|o| o.venue_order_id == report.venue_order_id);
+            let entry = matches.next().expect("same order in history");
+            assert!(matches.next().is_none());
+            assert_eq!(entry.client_order_id, report.client_order_id);
+            assert_eq!(entry.order_status, report.order_status);
+            assert_eq!(entry.cancel_reason, report.cancel_reason);
+            assert_eq!(entry.quantity, report.quantity);
+            assert_eq!(entry.filled_qty, report.filled_qty);
+            let fills = cached_fills(&daemon).await;
+            let sells: Vec<_> = fills
+                .iter()
+                .filter(|f| f.order_side == OrderSide::Sell)
+                .collect();
+            assert_eq!(sells.len(), 1, "no additional position adjustment");
+            let f = sells[0];
+            assert_eq!(f.venue_order_id, report.venue_order_id);
+            assert_eq!(f.client_order_id, report.client_order_id);
+            assert_eq!(f.account_id, report.account_id);
+            assert_eq!(f.instrument_id, report.instrument_id);
+            assert_eq!(trade.get_or_insert(f.trade_id), &f.trade_id);
+            assert_eq!(f.ts_event.as_millis(), wire["time"].as_u64().unwrap());
+            assert_eq!(f.last_qty.as_decimal(), actual);
+            assert_eq!(f.last_px.as_decimal(), order.price);
+            assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+            assert_eq!(f.commission.currency.to_string(), wire["feeToken"]);
+            eprintln!(
+                "clipped rows={rows} held={held} restart={restart} replay={replay} status={:?} reason={:?} qty={} cumulative={} cid={:?} trade={} wire={wire}",
+                report.order_status,
+                report.cancel_reason,
+                report.quantity,
+                report.filled_qty,
+                report.client_order_id,
+                f.trade_id
+            );
+            assert_eq!(
+                ioc_pending(
+                    &daemon,
+                    &path,
+                    &order.cloid,
+                    daemon.status().await.pending_count
+                )
+                .await,
+                IOC_CLEARED
+            );
+            check_close_exposure(&daemon, original - actual).await;
+            assert_sends(&venue, 1, 1);
+        }
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
+async fn fill_identity_survives_rejected_traffic_after_ioc_cleanup_and_during_buy() {
+    const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
+    let case = Case::new();
+    let path = case.db_path();
+    let venue = Venue::new(case.root()).await;
+    venue.seed_position(quantity("0.01000"));
+    let d = case.spawn(&venue, LIMIT).await;
+    connect(&d, &path).await;
+    venue.partial_next_ioc(quantity("0.00500"));
+    venue.set_fill_fee("0.00012345");
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let _waiting = d.begin("close").await;
+    venue.wait_count("sent", |c| c.order_attempts == 1).await;
+    let close = venue.orders().remove(0);
+    let tid = close.oid + 100_000;
+    let sell = venue.book_fill(close.oid, tid, quantity("0.00500"));
+    assert!(ioc_intent(&path, &close.cloid).is_some());
+    d.crash();
+    venue.hold_ioc_snapshots(false);
+    venue.clip_ioc_history(close.oid, 1, false);
+    let noise = venue.rejected_stream(close.clone(), sell.clone());
+
+    let d = case.spawn(&venue, LIMIT).await;
+    let ready = connect(&d, &path).await;
+    assert_eq!(
+        ioc_pending(&d, &path, &close.cloid, ready.pending_count).await,
+        IOC_CLEARED
+    );
+    let mut ids = assert_fills(&d, &venue, &[tid], "0.005").await;
+    check_close_exposure(&d, quantity("0.005")).await;
+    exchange(&d, "limit buy 0.01000 at 50000 for BTC").await;
+    let buy = venue.orders().into_iter().find(|o| o.side == "B").unwrap();
+    let intent = ioc_intent(&path, &buy.cloid).unwrap();
+    let first = venue.book_fill(buy.oid, 211, quantity("0.00500"));
+    venue.fills(vec![first.clone()]);
+    let mut keys = vec![tid, 211];
+    let mut sent = 0;
+    eprintln!("pressure originals sell={sell} buy={first}");
+    // The first buy is itself a new key for the IOC. Each real marker
+    // fences the preceding WS frames and advances both FIFO counts.
+    for (i, limit) in [0, 9998, 9998, 9998, 10100].into_iter().enumerate() {
+        while sent < limit {
+            let end = limit.min(sent + 500);
+            venue.fills(
+                (sent..end)
+                    .map(|n| {
+                        let mut row = noise.clone();
+                        row["tid"] = json!(9_000_001 + n);
+                        row["hash"] = json!(format!("0x{:064x}", 9_000_001 + n));
+                        row
+                    })
+                    .collect(),
+            );
+            sent = end;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        if i > 0 {
+            for row in [&sell, &first] {
+                let mut alias = row.clone();
+                alias["sz"] = json!("0.005000");
+                venue.fills(vec![alias, row.clone()]);
+            }
+            keys.push(211 + i as u64);
+            venue.fills(vec![venue.book_fill(
+                buy.oid,
+                *keys.last().unwrap(),
+                quantity("0.00050"),
+            )]);
+        }
+        let bought = quantity("0.00500") + Decimal::new(i as i64 * 50, 5);
+        let net = bought + quantity("0.00500");
+        let current = assert_fills(&d, &venue, &keys, &net.to_string()).await;
+        assert!(ids.is_subset(&current));
+        ids = current;
+        let global = d.status().await.pending_count;
+        for (order, status, qty, pending) in [
+            (&close, OrderStatus::Canceled, quantity("0.00500"), false),
+            (&buy, OrderStatus::PartiallyFilled, bought, true),
+        ] {
+            let report = cached_order(&d, &order.oid.to_string()).await.unwrap();
+            assert_eq!(report.order_status, status);
+            assert_eq!(report.quantity.as_decimal(), order.quantity);
+            assert_eq!(report.filled_qty.as_decimal(), qty);
+            assert_eq!(
+                ioc_pending(&d, &path, &order.cloid, global).await,
+                (1, pending, pending)
+            );
+            assert_eq!(
+                ioc_intent(&path, &order.cloid).as_ref(),
+                pending.then_some(&intent)
+            );
+            let trades: Vec<_> = cached_fills(&d)
+                .await
+                .into_iter()
+                .filter(|f| f.venue_order_id == report.venue_order_id)
+                .collect();
+            for f in &trades {
+                assert_eq!(f.last_px.as_decimal(), order.price);
+                assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+                assert_eq!(f.commission.currency.to_string(), "USDC");
+                assert_eq!(
+                    f.order_side,
+                    if pending {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    }
+                );
+            }
+            eprintln!(
+                "pressure stage={i} rejected={sent} global={global} pending={pending} report={report:?} trades={trades:?}"
+            );
+        }
+        assert_positions(&d, &venue, "0.01000", &net.to_string()).await;
+        let risk = d
+            .command("limit buy 0.200 at 49000 for BTC")
+            .await
+            .unwrap_err();
+        assert_cache_exposure(
+            &risk,
+            &net.to_string(),
+            buy.price,
+            (buy.quantity - bought) * buy.price,
+        );
+        assert_sends(&venue, 2, 2);
+    }
+}
+
+#[tokio::test]
+async fn ioc_evidence_duplicate_scale_cannot_replace_missing_execution() {
+    for rows in [1_999, 2_000] {
+        ioc_evidence_case(rows, None, false).await;
+    }
+}
+
+#[tokio::test]
+async fn ioc_evidence_local_attributes_must_match_before_cleanup() {
+    for attrs in [(false, "Ioc"), (true, "Gtc")] {
+        ioc_evidence_case(2_000, Some(attrs), false).await;
+    }
+}
+
+#[tokio::test]
+async fn conflicting_ioc_without_its_trade_stays_blocked_until_verified() {
+    for attrs in [(false, "Ioc"), (true, "Gtc")] {
+        for rows in [1, 2_000] {
+            ioc_evidence_case(rows, Some(attrs), true).await;
+        }
+    }
+}
+
+async fn ioc_evidence_case(rows: usize, conflict: Option<(bool, &str)>, hide: bool) {
+    const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let original = quantity("0.01000");
+    let split = conflict.is_none();
+    let actual = if split { quantity("0.00500") } else { original };
+    let other = (hide && rows > 1).then(|| venue.seed_opening_fill(EXTERNAL_CLOID, 901));
+    if other.is_none() {
+        venue.seed_position(original);
+    }
+    let daemon = case.spawn(&venue, LIMIT).await;
+    connect(&daemon, &path).await;
+    if split {
+        venue.split_ioc_without_fill_history();
+    }
+    venue.partial_next_ioc(actual);
+    venue.set_fill_fee("0.00012345");
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let _waiting = daemon.begin("close").await;
+    venue
+        .wait_count("one close", |c| c.order_attempts == 1)
+        .await;
+    let order = venue.orders().into_iter().find(|o| o.side == "A").unwrap();
+    let intent = ioc_intent(&path, &order.cloid).unwrap();
+    daemon.crash();
+    venue.hold_ioc_snapshots(false);
+    venue.restore_fill_history();
+    venue.clip_ioc_history(order.oid, rows, false);
+    let tid = order.oid + 100_000;
+    let size = if split { actual / Decimal::TWO } else { actual };
+    let mut trades = vec![venue.book_fill(order.oid, tid, size)];
+    if let Some((reduce_only, tif)) = conflict {
+        venue.set_ioc_attributes(order.oid, reduce_only, tif);
+    } else {
+        let missing = venue.replace_fill_row(tid + 1, trades[0].clone());
+        assert_ne!(missing["tid"], trades[0]["tid"]);
+        assert_ne!(missing["startPosition"], trades[0]["startPosition"]);
+        trades.push(missing);
+    }
+
+    let mut ids = None;
+    let mut other_id = None;
+    // Two boots with bad evidence, then two after restoring the real row.
+    for boot in 1..=4 {
+        if boot == 2 && split {
+            assert_eq!(
+                venue.replace_fill_row(tid + 1, equivalent_fill(trades[0].clone())),
+                trades[0]
+            );
+        }
+        if boot == 3 {
+            if split {
+                venue.replace_fill_row(tid + 1, trades[1].clone());
+            } else {
+                venue.set_ioc_attributes(order.oid, true, "Ioc");
+            }
+        }
+        let held = boot < 4;
+        let invalid = boot <= 2;
+        let expected = if invalid {
+            (1, true, true)
+        } else {
+            IOC_CLEARED
+        };
+        assert_eq!(
+            ioc_intent(&path, &order.cloid).as_ref(),
+            held.then_some(&intent)
+        );
+        if hide && invalid {
+            venue.toggle_fill(&trades[0], false);
+            assert_eq!(venue.fill_ids().len(), usize::from(other.is_some()));
+        }
+        let daemon = case.spawn(&venue, LIMIT).await;
+        let ready = connect(&daemon, &path).await;
+        assert_eq!(ready.pending_count, expected.0);
+        for stage in 0..=2 {
+            if stage > 0 {
+                if hide && invalid {
+                    if stage == 1 {
+                        venue.toggle_fill(&trades[0], true);
+                    } else {
+                        venue.order_update(order.oid);
+                    }
+                    if (boot, stage) == (2, 1) {
+                        let subs = venue.counts().fill_subscriptions;
+                        let reads = || {
+                            venue
+                                .trace()
+                                .iter()
+                                .filter(|r| r["event"] == "fill_snapshot")
+                                .count()
+                        };
+                        let before = reads();
+                        venue.disconnect_execution();
+                        venue
+                            .wait_count("execution reconnect", |c| c.fill_subscriptions > subs)
+                            .await;
+                        until("HTTP recovers fill", || async {
+                            (reads() > before).then_some(())
+                        })
+                        .await;
+                    }
+                }
+                let count = if invalid { 1 } else { trades.len() };
+                venue.fills(
+                    trades[..count]
+                        .iter()
+                        .cloned()
+                        .map(equivalent_fill)
+                        .collect(),
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let report = cached_order(&daemon, &order.oid.to_string()).await;
+            let fills = cached_fills(&daemon).await;
+            if let Some(oid) = other {
+                let buys: Vec<_> = fills
+                    .iter()
+                    .filter(|f| f.venue_order_id.as_str() == oid.to_string())
+                    .collect();
+                assert_eq!(buys.len(), 1);
+                assert_eq!(buys[0].last_qty.as_decimal(), original);
+                assert_eq!(buys[0].ts_event.as_millis(), venue.fill_key(901).2);
+                assert_eq!(buys[0].order_side, OrderSide::Buy);
+                assert_eq!(buys[0].last_px.as_decimal(), quantity("49000"));
+                assert!(buys[0].commission.as_decimal().is_zero());
+                assert_eq!(*other_id.get_or_insert(buys[0].trade_id), buys[0].trade_id);
+                eprintln!("independent boot={boot} stage={stage} fill={:?}", buys[0]);
+            }
+            let sells: Vec<_> = fills
+                .into_iter()
+                .filter(|f| {
+                    f.order_side == OrderSide::Sell
+                        && (other.is_none() || f.venue_order_id.as_str().parse::<u64>().is_ok())
+                })
+                .collect();
+            let pending = ioc_pending(
+                &daemon,
+                &path,
+                &order.cloid,
+                daemon.status().await.pending_count,
+            )
+            .await;
+            let label = if hide { "missing" } else { "evidence" };
+            eprintln!(
+                "{label} rows={rows} conflict={conflict:?} boot={boot} stage={stage} pending={pending:?} report={report:?} sells={sells:?} wire={}",
+                json!(trades)
+            );
+            assert_eq!(pending, expected);
+            assert_eq!(
+                ioc_intent(&path, &order.cloid).as_ref(),
+                invalid.then_some(&intent)
+            );
+            let ExchangeResult::OrderHistory(history) =
+                exchange(&daemon, "query history for BTC").await
+            else {
+                panic!("expected history");
+            };
+            let matches: Vec<_> = history
+                .iter()
+                .filter(|r| r.venue_order_id.as_str() == order.oid.to_string())
+                .collect();
+            assert_eq!(matches.len(), usize::from(report.is_some()));
+            check_close_exposure(&daemon, original - actual).await;
+            assert_sends(&venue, 1, 1);
+            if invalid {
+                assert!(report.is_none() && sells.is_empty());
+                continue;
+            }
+            let report = report.unwrap();
+            assert_eq!(matches[0].order_status, report.order_status);
+            assert_eq!(matches[0].client_order_id, report.client_order_id);
+            assert_eq!(matches[0].quantity, report.quantity);
+            assert_eq!(matches[0].filled_qty, report.filled_qty);
+            assert_eq!(matches[0].cancel_reason, report.cancel_reason);
+            assert_eq!(report.filled_qty.as_decimal(), actual);
+            assert_eq!(
+                report.client_order_id.unwrap().as_str(),
+                if held { &intent.0 } else { &order.cloid }
+            );
+            assert_eq!(
+                report.quantity.as_decimal(),
+                if held { original } else { actual }
+            );
+            assert_eq!(
+                report.order_status,
+                if held && !split {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::Canceled
+                }
+            );
+            if !held {
+                assert_eq!(
+                    report.cancel_reason.as_deref(),
+                    Some("original_quantity_unknown")
+                );
+            }
+            assert_eq!(sells.len(), trades.len());
+            let current: BTreeSet<_> = sells.iter().map(|f| f.trade_id).collect();
+            assert_eq!(current.len(), trades.len());
+            assert_eq!(ids.get_or_insert(current.clone()), &current);
+            for wire in &trades {
+                let f = sells
+                    .iter()
+                    .find(|f| f.ts_event.as_millis() == wire["time"].as_u64().unwrap())
+                    .unwrap();
+                assert_eq!(f.account_id.as_str(), ACCOUNT_ID);
+                assert_eq!(f.instrument_id.to_string(), BTC);
+                assert_eq!(f.venue_order_id, report.venue_order_id);
+                assert_eq!(f.client_order_id, report.client_order_id);
+                assert_eq!(f.last_qty.as_decimal(), size);
+                assert_eq!(f.last_px.as_decimal(), order.price);
+                assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+                assert_eq!(f.commission.currency.to_string(), wire["feeToken"]);
+            }
+        }
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
+async fn capped_ioc_history_retains_intent_without_terminal_or_complete_trades() {
+    for (omit_order, omit_fills) in [(false, true), (true, true), (true, false)] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let path = case.db_path();
+        venue.seed_position(quantity("0.01000"));
+        let daemon = case.spawn(&venue, &[]).await;
+        connect(&daemon, &path).await;
+        venue.partial_next_ioc(quantity("0.00500"));
+        if omit_fills {
+            venue.split_ioc_without_fill_history();
+        }
+        venue.lose_next_order_reply();
+        venue.hold_ioc_snapshots(true);
+        let _task = daemon.begin("close").await;
+        venue.wait_count("sent", |c| c.order_attempts == 1).await;
+        let order = venue.orders().remove(0);
+        let intent = ioc_intent(&path, &order.cloid).unwrap();
+        let wire = (!omit_fills)
+            .then(|| venue.book_fill(order.oid, order.oid + 100_000, quantity("0.00500")));
+        daemon.crash();
+        venue.hold_ioc_snapshots(false);
+        venue.clip_ioc_history(order.oid, 2_000, omit_order);
+        if !omit_order {
+            venue.truncate_oldest_fill();
+        }
+        let mut trade = None;
+        for restart in 1..=2 {
+            let daemon = case.spawn(&venue, &[]).await;
+            let first = connect(&daemon, &path).await;
+            let pending = ioc_pending(&daemon, &path, &order.cloid, first.pending_count).await;
+            let report = cached_order(&daemon, &order.oid.to_string()).await;
+            let fills = cached_fills(&daemon).await;
+            let sells: Vec<_> = fills
+                .iter()
+                .filter(|f| f.order_side == OrderSide::Sell)
+                .collect();
+            eprintln!(
+                "incomplete history restart={restart} omit_order={omit_order} omit_fills={omit_fills} pending={pending:?} report={report:?} sells={sells:?}"
+            );
+            assert_eq!(pending, (1, true, true));
+            assert_eq!(ioc_intent(&path, &order.cloid).as_ref(), Some(&intent));
+            if let Some(wire) = &wire {
+                // An actual trade may attach to the known local order. It
+                // cannot prove a terminal outcome when the order is absent.
+                let partial = report.expect("real trade on restored intent");
+                assert_eq!(partial.client_order_id.unwrap().as_str(), intent.0);
+                assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+                assert_eq!(partial.quantity.as_decimal(), quantity("0.01000"));
+                assert_eq!(partial.filled_qty.as_decimal(), quantity("0.00500"));
+                assert_eq!(sells.len(), 1);
+                assert_eq!(sells[0].client_order_id, partial.client_order_id);
+                assert_eq!(sells[0].venue_order_id, partial.venue_order_id);
+                assert_eq!(sells[0].last_qty, partial.filled_qty);
+                assert_eq!(sells[0].last_px.as_decimal(), order.price);
+                assert_eq!(
+                    sells[0].ts_event.as_millis(),
+                    wire["time"].as_u64().unwrap()
+                );
+                assert_eq!(trade.get_or_insert(sells[0].trade_id), &sells[0].trade_id);
+            } else {
+                assert!(report.is_none());
+                assert!(sells.is_empty());
+            }
+            assert_sends(&venue, 1, 1);
+            daemon.crash();
+        }
+    }
 }
 
 #[tokio::test]

@@ -1292,7 +1292,11 @@ pub fn parse_fill_report(
         LiquiditySide::Maker
     };
 
-    let ts_event = UnixNanos::from(fill.time * 1_000_000);
+    let ts_event = UnixNanos::from(
+        fill.time
+            .checked_mul(1_000_000)
+            .context("invalid fill time")?,
+    );
     let report_id = UUID4::new();
     let client_order_id = fill
         .cloid

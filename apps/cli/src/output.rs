@@ -1429,6 +1429,17 @@ fn write_nuke_report(output: &mut impl Write, report: &NukeReport) -> io::Result
     Ok(())
 }
 
+fn order_status_and_size(order: &OrderStatusReport) -> (String, String, String) {
+    if order.cancel_reason.as_deref() == Some(velo_command::protocol::ORIGINAL_QUANTITY_UNKNOWN) {
+        return ("UNKNOWN".into(), "UNKNOWN".into(), "UNKNOWN".into());
+    }
+    (
+        order.order_status.to_string(),
+        order.quantity.to_string(),
+        (order.quantity - order.filled_qty.min(order.quantity)).to_string(),
+    )
+}
+
 fn write_orders(
     output: &mut impl Write,
     title: &str,
@@ -1454,6 +1465,7 @@ fn write_orders(
             "Updated (ns)",
         ],
         orders.iter().map(|order| {
+            let (status, quantity, _) = order_status_and_size(order);
             [
                 order.instrument_id.to_string(),
                 order.venue_order_id.to_string(),
@@ -1461,8 +1473,8 @@ fn write_orders(
                 optional(order.order_side),
                 order.order_type.to_string(),
                 time_in_force(order),
-                order.order_status.to_string(),
-                order.quantity.to_string(),
+                status,
+                quantity,
                 order.filled_qty.to_string(),
                 optional(order.price),
                 optional(order.trigger_price),
@@ -1571,6 +1583,7 @@ fn write_twap_history(output: &mut impl Write, history: &[TwapHistoryRow]) -> io
 }
 
 fn write_order(output: &mut impl Write, title: &str, order: &OrderStatusReport) -> io::Result<()> {
+    let (status, quantity, remaining) = order_status_and_size(order);
     table(
         output,
         title,
@@ -1581,13 +1594,10 @@ fn write_order(output: &mut impl Write, title: &str, order: &OrderStatusReport) 
             field("Instrument", order.instrument_id),
             field("Side", optional(order.order_side)),
             field("Type", order.order_type),
-            field("Status", order.order_status),
-            field("Quantity", order.quantity),
+            field("Status", status),
+            field("Quantity", quantity),
             field("Filled Quantity", order.filled_qty),
-            field(
-                "Remaining Quantity",
-                order.quantity - order.filled_qty.min(order.quantity),
-            ),
+            field("Remaining Quantity", remaining),
             field("Average Fill Price", optional(order.avg_px)),
             field("Limit Price", optional(order.price)),
             field("Trigger Price", optional(order.trigger_price)),
@@ -2575,6 +2585,49 @@ mod tests {
             &rendered,
             &["Account", "USDC", "42.00000000", "12.00000000"]
         ));
+    }
+
+    #[test]
+    fn venue_only_ioc_does_not_advertise_a_full_close() {
+        let status = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            None,
+            VenueOrderId::new("8979"),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Ioc,
+            OrderStatus::Canceled,
+            Quantity::from("0.00321"),
+            Quantity::from("0.00321"),
+            123.into(),
+            124.into(),
+            124.into(),
+            None,
+        )
+        .with_reduce_only(true)
+        .with_cancel_reason("original_quantity_unknown".into());
+        let mut output = Vec::new();
+        write_exchange(
+            &mut output,
+            &ExchangeResult::OrderStatus(Some(status.clone())),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        for field in ["Quantity", "Remaining Quantity", "Status"] {
+            assert!(has_row(&rendered, &[field, "UNKNOWN"]));
+        }
+        assert!(has_row(&rendered, &["Filled Quantity", "0.00321"]));
+        let mut history = Vec::new();
+        write_exchange(&mut history, &ExchangeResult::OrderHistory(vec![status])).unwrap();
+        let history = String::from_utf8(history).unwrap();
+        assert!(history.lines().any(|line| {
+            line.split('|')
+                .map(str::trim)
+                .skip(6)
+                .take(3)
+                .eq(["UNKNOWN", "UNKNOWN", "0.00321"])
+        }));
     }
 
     #[test]

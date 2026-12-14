@@ -2468,6 +2468,278 @@ fn make_fill_row(oid: u64, tid: u64, sz: &str, px: &str, ts_ms: u64) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn filled_ioc_mass_status_requires_matching_trades_before_restoring_the_limit() {
+    let mut orders = Vec::new();
+    let mut fills = Vec::new();
+    for oid in 81..=87 {
+        let cloid = format!("0x{oid:032x}");
+        let ts = 1_795_000_002_000 + oid;
+        let mut order = make_historical_row(
+            oid,
+            &cloid,
+            "Limit",
+            "Ioc",
+            true,
+            ("0.006", "0", "48500.0"),
+            ("filled", ts),
+        );
+        let mut fill = make_fill_row(oid, oid * 10, "0.006", "48501.0", ts);
+        fill["cloid"] = json!(cloid);
+        match oid {
+            81 => {
+                fill["sz"] = json!("0.003");
+                fills.push(make_fill_row(oid, oid * 10 + 1, "0.003", "48501.0", ts + 1));
+            }
+            82 => fill["sz"] = json!("0.007"),
+            83 => fill["sz"] = json!("0.005"),
+            84 => fill["side"] = json!("B"),
+            85 => fill["cloid"] = json!(format!("0x{:032x}", oid + 100)),
+            86 => {
+                fills.push(fill.clone());
+                fill["fee"] = json!("0.02");
+            }
+            87 => order["order"]["limitPx"] = json!("0"),
+            _ => unreachable!(),
+        }
+        fills.push(fill);
+        orders.push(order);
+    }
+    let url = spawn_reconcile_mock_info_server(
+        json!([]),
+        json!(orders),
+        json!(fills),
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let client = make_reconcile_exec_client(url);
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(!mass.reports_complete());
+    let oid = VenueOrderId::new("81");
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(
+        mass.order_reports()[&oid].price,
+        Some(Price::from("48500.0"))
+    );
+    assert_eq!(mass.fill_reports().len(), 1);
+    let actual = &mass.fill_reports()[&oid];
+    assert_eq!(actual.len(), 2);
+    assert_ne!(actual[0].trade_id, actual[1].trade_id);
+    assert!(actual.iter().all(|f| f.last_px == Price::from("48501.0")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn numeric_fill_identity_preserves_real_splits_and_rejects_false_totals() {
+    use nautilus_hyperliquid::common::parse::make_fill_trade_id;
+
+    const TS: u64 = 1_795_000_002_000;
+    let mut orders = Vec::new();
+    let mut fills = Vec::new();
+    for oid in 101..=114 {
+        let cloid = format!("0x{oid:032x}");
+        orders.push(make_historical_row(
+            oid,
+            &cloid,
+            "Limit",
+            "Ioc",
+            true,
+            ("0.00500", "0", "48500.0"),
+            ("filled", TS),
+        ));
+        let first = make_fill_row(oid, 7, "0.00250", "48501.0", TS);
+        let mut alias = first.clone();
+        let mut second = first.clone();
+        second["startPosition"] = json!("0.09750");
+        match oid {
+            // No second execution. None of these representations can supply it.
+            101 => alias["px"] = json!("48501.00"),
+            102 => alias["sz"] = json!("0.002500"),
+            103 => alias["startPosition"] = json!("0.1000"),
+            104 => alias["startPosition"] = json!("0.100001"),
+            105 => alias["sz"] = json!("0.0025001"),
+            106 => alias["px"] = json!("48501.000001"),
+            _ => {
+                alias["sz"] = json!("0.002500");
+                match oid {
+                    107 => alias["fee"] = json!("0.02"),
+                    108 => alias["tid"] = json!(8),
+                    109 => alias["crossed"] = json!(false),
+                    110 => alias["fee"] = json!("0.010000001"),
+                    111 => alias["side"] = json!("B"),
+                    // Real same-tid split even with exactly the same timestamp,
+                    // and two unrelated OIDs with otherwise identical terms.
+                    112 | 113 => (),
+                    114 => second = make_fill_row(oid, 8, "0.00250", "48501.0", TS),
+                    _ => unreachable!(),
+                }
+                fills.push(second);
+            }
+        }
+        fills.extend([first, alias]);
+    }
+    let url = spawn_reconcile_mock_info_server(
+        json!([]),
+        json!(orders),
+        json!(fills),
+        Default::default(),
+    )
+    .await;
+    let client = make_reconcile_exec_client(url);
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(!mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 3);
+    assert_eq!(mass.fill_reports().len(), 3);
+    for oid in 112..=114 {
+        let key = VenueOrderId::new(oid.to_string());
+        let trades = &mass.fill_reports()[&key];
+        assert_eq!(
+            mass.order_reports()[&key].filled_qty,
+            Quantity::from("0.00500")
+        );
+        assert_eq!(trades.len(), 2);
+        assert_ne!(trades[0].trade_id, trades[1].trade_id);
+        for (tid, start) in [
+            (7, "0.1"),
+            if oid == 114 {
+                (8, "0.1")
+            } else {
+                (7, "0.09750")
+            },
+        ] {
+            let expected = make_fill_trade_id(
+                &format!("0x{tid:064x}"),
+                oid,
+                "48501.0".parse().unwrap(),
+                "0.00250".parse().unwrap(),
+                TS,
+                start.parse().unwrap(),
+            );
+            let trade = trades.iter().find(|f| f.trade_id == expected).unwrap();
+            assert_eq!(trade.last_qty, Quantity::from("0.00250"));
+            assert_eq!(trade.commission.as_decimal(), Decimal::new(1, 2));
+        }
+    }
+}
+
+#[test]
+fn fill_wire_decimal_must_be_exact_before_identity_comparison() {
+    use nautilus_hyperliquid::{http::models::HyperliquidFill, websocket::messages::WsFillData};
+
+    let fill = make_fill_row(11, 13, "0.00250", "48501.0", 1_795_000_002_000);
+    assert!(serde_json::from_value::<HyperliquidFill>(fill.clone()).is_ok());
+    assert!(serde_json::from_value::<WsFillData>(fill.clone()).is_ok());
+    for field in ["px", "sz", "startPosition", "fee", "builderFee"] {
+        let mut invalid = fill.clone();
+        invalid[field] = json!("0.00250000000000000000000000001");
+        assert!(serde_json::from_value::<HyperliquidFill>(invalid.clone()).is_err());
+        assert!(serde_json::from_value::<WsFillData>(invalid).is_err());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bounded_history_keeps_complete_iocs_and_rejects_only_unproven_legs() {
+    use nautilus_hyperliquid::common::parse::make_fill_trade_id;
+
+    // Test each endpoint independently, including a clean run where saturation
+    // alone must flip reports_complete. All padding is older, valid BTC data.
+    const CAP: usize = 2_000;
+    const TS: u64 = 1_795_000_002_000;
+    let cloid = |oid: u64| format!("0x{oid:032x}");
+    let order = |oid| {
+        make_historical_row(
+            oid,
+            &cloid(oid),
+            "Limit",
+            "Ioc",
+            true,
+            ("0.00500", "0", "48500.0"),
+            ("filled", TS),
+        )
+    };
+    let trade = |oid, tid| {
+        let mut fill = make_fill_row(oid, tid, "0.00250", "48501.0", TS + tid);
+        fill["cloid"] = json!(cloid(oid));
+        fill
+    };
+    for (order_count, fill_count) in [(CAP - 1, CAP - 1), (CAP, 2), (1, CAP), (CAP, CAP)] {
+        for damaged in [false, true] {
+            let target = 30_000;
+            let mut orders = vec![order(target)];
+            let mut fills = vec![trade(target, 1), trade(target, 2)];
+            if damaged {
+                fills.push(trade(target, 1)); // exact repeat, not a third trade
+                orders.extend((30_001..=30_004).map(order));
+                fills.push(trade(30_001, 3)); // first half fell outside the window
+                let mut wrong = trade(30_002, 4);
+                wrong["cloid"] = json!(cloid(40_000));
+                fills.extend([wrong, trade(30_002, 5)]);
+                let mut conflict = trade(30_003, 6);
+                conflict["fee"] = json!("0.02");
+                fills.extend([trade(30_003, 6), trade(30_003, 7), conflict]);
+                // No trades for 30_004. No order or trades for 30_005.
+            }
+            while orders.len() < order_count {
+                let id = 10_000 + orders.len() as u64;
+                orders.push(make_historical_row(
+                    id,
+                    &cloid(id),
+                    "Limit",
+                    "Gtc",
+                    false,
+                    ("0.001", "0.001", "47000.0"),
+                    ("canceled", TS - id),
+                ));
+            }
+            let n = fills.len();
+            while fills.len() < fill_count {
+                let id = 20_000 + fills.len() as u64;
+                fills.push(make_fill_row(id, id, "0.001", "48000.0", TS - id));
+            }
+            let url = spawn_reconcile_mock_info_server(
+                json!([]),
+                Value::Array(orders),
+                Value::Array(fills),
+                Default::default(),
+            )
+            .await;
+            let client = make_reconcile_exec_client(url);
+            let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+            assert_eq!(
+                mass.reports_complete(),
+                !damaged && order_count < CAP && fill_count < CAP
+            );
+            let reports = mass.order_reports();
+            let by_oid = mass.fill_reports();
+            let oid = VenueOrderId::new(target.to_string());
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[&oid].price, Some(Price::from("48500.0")));
+            assert_eq!(reports[&oid].filled_qty, Quantity::from("0.00500"));
+            assert_eq!(by_oid.len(), 1 + fill_count.saturating_sub(n));
+            assert_eq!(by_oid[&oid].len(), 2);
+            for tid in [1, 2] {
+                let id = make_fill_trade_id(
+                    &format!("0x{tid:064x}"),
+                    target,
+                    "48501.0".parse().unwrap(),
+                    "0.00250".parse().unwrap(),
+                    TS + tid,
+                    "0.1".parse().unwrap(),
+                );
+                let f = by_oid[&oid].iter().find(|f| f.trade_id == id).unwrap();
+                assert_eq!(f.ts_event.as_millis(), TS + tid);
+                assert_eq!(f.order_side, OrderSide::Sell);
+                assert_eq!(f.last_qty, Quantity::from("0.00250"));
+                assert_eq!(f.last_px, Price::from("48501.0"));
+                assert_eq!(f.commission.as_decimal(), Decimal::new(1, 2));
+            }
+            for id in 30_001..=30_005 {
+                let id = VenueOrderId::new(id.to_string());
+                assert!(!reports.contains_key(&id) && !by_oid.contains_key(&id));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_and_order_status() {
     use nautilus_common::messages::execution::GenerateOrderStatusReport;
     use nautilus_model::enums::OrderStatus;
@@ -2750,4 +3022,165 @@ async fn clamping_preserves_non_reduce_only_genuine_canceled_and_capped_history_
         Quantity::from("0.97061"),
         "capped fill history must NEVER clamp reduce-only IOC filled_qty"
     );
+}
+
+// Drive real WS decoding, dispatch and cached orders. Delay the second receipt
+// across FIFO eviction while the first order already has its fill in the cache.
+#[tokio::test(flavor = "current_thread")]
+async fn fill_identity_survives_applied_and_in_flight_stream_pressure() {
+    use nautilus_common::msgbus::publish_order_event;
+    const BURST: usize = 10_002;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws = format!("ws://{}", listener.local_addr().unwrap());
+    let (send, mut recv) = mpsc::channel::<Vec<Value>>(1);
+    let (ids_tx, ids_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let mut ids = vec![];
+        for oid in 1..=3 {
+            let post = next_ws_post(&mut socket).await;
+            ids.push(post["request"]["payload"]["action"]["orders"][0]["c"].clone());
+            send_post_ok(
+                &mut socket,
+                &post["id"],
+                json!({"type":"order","data":{"statuses":[{"resting":{"oid":oid}}]}}),
+            )
+            .await;
+            let accepted = json!({"channel":"orderUpdates","data":[{
+                "order":{"coin":"BTC","side":"A","oid":oid,"cloid":ids.last().unwrap(),
+                    "origSz":"11.000","sz":"11.000","limitPx":"49000","timestamp":1700000000000_u64},
+                "status":"open","statusTimestamp":1700000000000_u64
+            }]});
+            socket
+                .send(Message::Text(accepted.to_string().into()))
+                .await
+                .unwrap();
+        }
+        ids_tx.send(ids).unwrap();
+        while let Some(rows) = recv.recv().await {
+            let body = json!({"channel":"userEvents","data":{"fills":rows}});
+            socket
+                .send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    let mut h = build_connected_harness(ws, spawn_mock_info_server(None).await, 8, 5, true).await;
+    let accept = |event: OrderEventAny| {
+        h.cache
+            .borrow_mut()
+            .order_mut(&event.client_order_id())
+            .unwrap()
+            .apply(event.clone())
+            .unwrap();
+        publish_order_event("events.order.VELO-MANUAL-001".into(), &event);
+    };
+    for id in ["ACK", "INFLIGHT", "LOAD"] {
+        let order = make_limit_order(id, OrderSide::Sell, "11.000", "49000", false);
+        h.cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        h.client
+            .submit_order(SubmitOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.init_event().clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+        accept(next_order_event(&mut h.exec_rx).await);
+        accept(next_order_event(&mut h.exec_rx).await);
+    }
+    eprintln!("accepted 3 GTCs");
+    let ids = ids_rx.await.unwrap();
+    let row = |oid: u64, tid: u64| {
+        let mut f = make_fill_row(oid, tid, "0.001", "50000", 1_700_000_000_000 + tid);
+        f["cloid"] = ids[oid as usize - 1].clone();
+        f
+    };
+    let pair = [row(1, 1), row(2, 2)];
+    send.send(pair.to_vec()).await.unwrap();
+    accept(next_order_event(&mut h.exec_rx).await);
+    let delayed = next_order_event(&mut h.exec_rx).await;
+    // A downstream receipt for every load fill, not just a stream of rejected rows.
+    for first in (0..BURST).step_by(250) {
+        let end = BURST.min(first + 250);
+        send.send((first..end).map(|i| row(3, 3 + i as u64)).collect())
+            .await
+            .unwrap();
+        for _ in first..end {
+            let event = next_order_event(&mut h.exec_rx).await;
+            assert_eq!(event.client_order_id(), ClientOrderId::from("LOAD"));
+            accept(event);
+        }
+    }
+    let mut replay = pair.to_vec();
+    for original in pair {
+        let mut alias = original.clone();
+        alias["sz"] = json!("0.0010");
+        let mut conflict = alias.clone();
+        conflict["fee"] = json!("0.02");
+        replay.push(alias);
+        send.send(vec![conflict]).await.unwrap();
+    }
+    send.send(replay.clone()).await.unwrap();
+    send.send(vec![row(3, 20_000)]).await.unwrap();
+    eprintln!("applied {BURST} pressure fills before the barrier");
+    let fence = next_order_event(&mut h.exec_rx).await;
+    assert_eq!(fence.client_order_id(), ClientOrderId::from("LOAD"));
+    accept(fence);
+    accept(delayed);
+    send.send(replay).await.unwrap();
+    for (oid, id) in [(1, "ACK"), (2, "INFLIGHT")] {
+        eprintln!("split {id}");
+        let mut split = row(oid, oid);
+        split["startPosition"] = json!("0.099");
+        send.send(vec![split]).await.unwrap();
+        accept(next_order_event(&mut h.exec_rx).await);
+        let order = h
+            .cache
+            .borrow()
+            .try_order_owned(&ClientOrderId::from(id))
+            .unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("0.002"));
+        assert_eq!(order.trade_ids().len(), 2);
+        for (id, start) in order.trade_ids().into_iter().zip(["0.1", "0.099"]) {
+            let raw = row(oid, oid);
+            assert_eq!(
+                *id,
+                nautilus_hyperliquid::common::parse::make_fill_trade_id(
+                    raw["hash"].as_str().unwrap(),
+                    oid,
+                    "50000".parse().unwrap(),
+                    "0.001".parse().unwrap(),
+                    raw["time"].as_u64().unwrap(),
+                    start.parse().unwrap()
+                )
+            );
+        }
+        assert_ne!(order.trade_ids()[0], order.trade_ids()[1]);
+    }
+    assert_eq!(
+        h.cache
+            .borrow()
+            .order(&ClientOrderId::from("LOAD"))
+            .unwrap()
+            .trade_ids()
+            .len(),
+        BURST + 1
+    );
+    h.client.disconnect().await.unwrap();
+    drop(send);
+    server.await.unwrap();
 }

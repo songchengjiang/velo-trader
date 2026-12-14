@@ -809,27 +809,27 @@ pub enum WsUserEventData {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WsFillData {
     pub coin: Ustr,
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "crate::common::fills::exact_decimal")]
     pub px: Decimal,
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "crate::common::fills::exact_decimal")]
     pub sz: Decimal,
     pub side: HyperliquidSide,
     pub time: u64,
     #[serde(
         rename = "startPosition",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub start_position: Decimal,
     pub dir: HyperliquidFillDirection,
     #[serde(
         rename = "closedPnl",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub closed_pnl: Decimal,
     pub hash: String,
     pub oid: u64,
     pub crossed: bool,
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "crate::common::fills::exact_decimal")]
     pub fee: Decimal,
     pub tid: u64,
     #[serde(default)]
@@ -839,7 +839,7 @@ pub struct WsFillData {
     #[serde(
         rename = "builderFee",
         default,
-        deserialize_with = "deserialize_optional_decimal_from_str"
+        deserialize_with = "crate::common::fills::optional_decimal"
     )]
     pub builder_fee: Option<Decimal>,
     /// Client order ID (hex string with 0x prefix).
