@@ -83,7 +83,7 @@ pub struct StartArgs {
     #[arg(short = 'd', long)]
     pub detach: bool,
 
-    /// Connect the testnet or mainnet trading account after velod is ready.
+    /// Connect the testnet or mainnet account at startup. You can also type `connect` at the prompt.
     #[arg(long, conflicts_with = "offline")]
     pub connect: bool,
 
@@ -99,7 +99,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub offline: bool,
 
-    /// Preset in-flight WebSocket action POSTs for live or testnet execution (1..=100), applied on `--connect`.
+    /// Preset in-flight WebSocket action POSTs for live or testnet execution (1..=100), applied on connection.
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=100))]
     pub ws_action_inflight: Option<u16>,
 
@@ -115,15 +115,15 @@ pub struct StartArgs {
     #[arg(long)]
     pub book_feed: Option<BookFeedArg>,
 
-    /// Preset opening order notional limit in the market's quote currency, applied on `--connect`.
+    /// Preset opening order notional limit in the market's quote currency, applied on connection.
     #[arg(long, conflicts_with = "offline")]
     pub max_order_notional: Option<String>,
 
-    /// Preset gross opening exposure limit per market, applied on `--connect`.
+    /// Preset gross opening exposure limit per market, applied on connection.
     #[arg(long, conflicts_with = "offline")]
     pub max_market_exposure: Option<String>,
 
-    /// Preset gross opening exposure limit across the entire account, applied on `--connect`.
+    /// Preset gross opening exposure limit across the entire account, applied on connection.
     #[arg(long, conflicts_with = "offline")]
     pub max_account_exposure: Option<String>,
 
@@ -137,7 +137,7 @@ pub struct StartArgs {
     #[arg(long, conflicts_with = "offline")]
     pub max_spread_bps: Option<String>,
 
-    /// Clear the stored notional and exposure limits for the configured account when `--connect` activates live trading.
+    /// Clear the stored notional and exposure limits for the configured account when live trading is activated.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     pub clear_risk_limits: bool,
 }
@@ -159,7 +159,7 @@ pub fn has_removed_execute_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> 
 pub fn removed_execute_message(environment: Option<Environment>) -> String {
     let connect_hint = connect_usage(environment);
     format!(
-        "`--execute` has been removed. `testnet` and `mainnet` start read-only by default; enable live trading with `{connect_hint}`."
+        "`--execute` has been removed. New testnet and mainnet services start read-only. Enter `connect` at the interactive prompt or start with `{connect_hint}`."
     )
 }
 
@@ -172,11 +172,11 @@ pub fn connect_usage(environment: Option<Environment>) -> String {
     }
 }
 
-pub fn removed_connect_error(environment: Option<Environment>) -> io::Error {
+pub fn connect_usage_error(environment: Option<Environment>) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "`connect` is now a startup option. Run `{}` from your system terminal.",
+            "Enter `connect` without arguments at the interactive testnet or mainnet prompt, or run `{}` from your system terminal.",
             connect_usage(environment)
         ),
     )
@@ -362,7 +362,7 @@ pub fn parse_control_command(
                     .any(|arg| arg.eq_ignore_ascii_case("connect"))
             {
                 let env = infer_environment_from_args(argv.iter().skip(1).map(String::as_str));
-                return Err(ControlParseOutcome::Error(removed_connect_error(env)));
+                return Err(ControlParseOutcome::Error(connect_usage_error(env)));
             }
             let _ = err.print();
             Err(ControlParseOutcome::ClapError)

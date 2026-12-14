@@ -27,8 +27,8 @@ use velo_command::{
     },
     ipc::{Endpoint, connect, read_frame, write_frame},
     protocol::{
-        AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, DaemonInfo,
-        Environment, ExchangeResult, GuardedCommandRequest, IpcRequest, Reply, Request,
+        AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, CommandResult,
+        DaemonInfo, Environment, ExchangeResult, GuardedCommandRequest, IpcRequest, Reply, Request,
         ScaleOrderOutcome, is_incomplete_close_order,
     },
     strategy::{HANDOVER_CLI_TIMEOUT, STRATEGY_STOP_TIMEOUT},
@@ -596,7 +596,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             options.instrument.as_deref(),
         )
         .await?;
-        return Ok(run_session(environment, instrument, workdir.as_deref(), false, false).await?);
+        return Ok(run_session(environment, instrument, workdir.as_deref(), None).await?);
     }
     if options.command.is_empty() {
         let environment = options.environment.unwrap_or_default();
@@ -606,7 +606,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::from(2));
     }
     let expression = options.command.join(" ");
-    reject_legacy_connect(&expression, options.environment)?;
+    reject_indirect_connect(&expression, options.environment)?;
     let environment = options.environment.unwrap_or_default();
     let workdir = resolve_session_workdir(options.workdir.as_deref())?;
     let workdir = workdir.as_deref();
@@ -617,6 +617,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         &mut instrument,
         &mut live_connected,
         workdir,
+        None,
         None,
         &expression,
     )
@@ -722,7 +723,7 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
         initial_instrument(&endpoint, environment, workdir, args.instrument.as_deref()).await?;
 
     if args.connect {
-        info = connect_execution(&endpoint, &info, ACCOUNT_CONNECTION_TIMEOUT).await?;
+        (info, _) = connect_execution(&endpoint, &info, ACCOUNT_CONNECTION_TIMEOUT).await?;
         daemon::check_connected_settings(&info, &args)?;
     }
     {
@@ -731,14 +732,7 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
         stdout.flush()?;
     }
     if interactive {
-        return Ok(run_session(
-            environment,
-            instrument,
-            workdir,
-            info.is_live_execution_enabled(),
-            true,
-        )
-        .await?);
+        return Ok(run_session(environment, instrument, workdir, Some((&args, &info))).await?);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -747,7 +741,7 @@ async fn connect_execution(
     endpoint: &Endpoint,
     ready: &DaemonInfo,
     command_timeout: Duration,
-) -> Result<DaemonInfo, Box<dyn Error>> {
+) -> Result<(DaemonInfo, CommandResult), Box<dyn Error>> {
     let environment = ready.environment;
     let reuse_live = ready.is_live_execution_enabled();
     // The daemon confirms reuse under its transition lock and applies startup presets only
@@ -768,7 +762,7 @@ async fn connect_execution(
             "{error}. Run `velo status --environment {environment}` to verify the daemon's state."
         ))
     })?;
-    match reply {
+    let result = match reply {
         Reply::CommandResult {
             simulated: false,
             result,
@@ -777,7 +771,10 @@ async fn connect_execution(
             Some(ExchangeResult::AccountConnection(status))
                 if status.connected && status.environment == environment
                     && (!reuse_live || status.already_in_state)
-        ) => {}
+        ) =>
+        {
+            result
+        }
         Reply::CommandError { error } => {
             return Err(terminal_command_error(environment, error).into());
         }
@@ -788,13 +785,13 @@ async fn connect_execution(
             )
             .into());
         }
-    }
+    };
     match daemon::query_daemon_info(endpoint, Duration::from_secs(5)).await? {
         daemon::DaemonProbe::Ready(info)
             if info.pid == ready.pid
                 && info.environment == environment
                 && !info.offline
-                && info.is_live_execution_enabled() => Ok(*info),
+                && info.is_live_execution_enabled() => Ok((*info, result)),
         daemon::DaemonProbe::Transitioning(error) => Err(error.into()),
         _ => Err(io::Error::other(format!(
             "could not verify live execution on the ready {environment} velod; run `velo status --environment {environment}`"
@@ -802,9 +799,60 @@ async fn connect_execution(
     }
 }
 
-fn reject_legacy_connect(expression: &str, environment: Option<Environment>) -> io::Result<()> {
+async fn connect_session(
+    endpoint: &Endpoint,
+    args: &daemon::StartArgs,
+    pid: u32,
+    live_connected: &mut bool,
+) -> Result<(), Box<dyn Error>> {
+    let environment = args.environment;
+    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
+        return Err(CommandError::new(
+            "live_environment_required",
+            "`connect` requires a testnet or mainnet session",
+        )
+        .into());
+    }
+    if args.offline {
+        return Err(CommandError::new(
+            "offline_mode_unsupported",
+            "`connect` is unavailable in `--offline` mode",
+        )
+        .into());
+    }
+    let ready = match daemon::query_daemon_info(endpoint, Duration::from_secs(5)).await? {
+        daemon::DaemonProbe::Ready(info)
+            if info.pid == pid && info.environment == environment && !info.offline => info,
+        daemon::DaemonProbe::Transitioning(error) => return Err(error.into()),
+        _ => return Err(io::Error::other(format!(
+            "Cannot verify this session's {environment} velod. Reopen the session with `velo start --environment {environment}`."
+        )).into()),
+    };
+    // A repeat command from a stale LIVE prompt must not undo another session's disconnect.
+    if *live_connected && !ready.is_live_execution_enabled() {
+        *live_connected = false;
+        return Err(CommandError::new(
+            "mode_changed_to_readonly",
+            "Daemon mode changed to read-only in another session. Enter `connect` again to enable live execution.",
+        ).into());
+    }
+    let (info, result) = connect_execution(endpoint, &ready, ACCOUNT_CONNECTION_TIMEOUT).await?;
+    daemon::check_connected_settings(&info, args)?;
+    *live_connected = true;
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "velo: {} | connect",
+        command_status(environment, false, false)
+    )?;
+    output::write_result(&mut stdout, &result)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn reject_indirect_connect(expression: &str, environment: Option<Environment>) -> io::Result<()> {
     if help_for_expression(expression).is_some_and(|help| help.name == "connect") {
-        return Err(daemon::removed_connect_error(environment));
+        return Err(daemon::connect_usage_error(environment));
     }
     Ok(())
 }
@@ -922,14 +970,14 @@ async fn run_session(
     environment: Environment,
     mut instrument: Option<String>,
     workdir: Option<&Path>,
-    mut live_connected: bool,
-    prompt_enabled: bool,
+    interactive: Option<(&daemon::StartArgs, &DaemonInfo)>,
 ) -> io::Result<ExitCode> {
+    let mut live_connected = interactive.is_some_and(|(_, info)| info.is_live_execution_enabled());
     let mut status = ExitCode::SUCCESS;
     let mut interrupt = strategy_watch::interrupt()?;
     let mut input = SessionInput::new()?;
     loop {
-        if prompt_enabled {
+        if interactive.is_some() {
             refresh_live_execution_mode(environment, &mut live_connected).await;
             let prompt = format_prompt(environment, live_connected, instrument.as_deref());
             let mut stdout = io::stdout().lock();
@@ -960,6 +1008,7 @@ async fn run_session(
                         &mut live_connected,
                         workdir,
                         expected_execute_mode,
+                        interactive,
                         expression,
                     ) => command,
                 };
@@ -980,7 +1029,7 @@ async fn run_session(
                 };
                 if let Err(error) = result {
                     eprintln!("velo: {error}");
-                    if !prompt_enabled {
+                    if interactive.is_none() {
                         status = ExitCode::FAILURE;
                     }
                 }
@@ -996,9 +1045,18 @@ async fn execute(
     live_connected: &mut bool,
     workdir: Option<&Path>,
     expected_execute_mode: Option<bool>,
+    interactive: Option<(&daemon::StartArgs, &DaemonInfo)>,
     expression: &str,
 ) -> Result<Option<WatchCommand>, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(environment)?;
+    // Only a direct command at the start prompt can activate the account. Aliases,
+    // one-shot commands and --stdin still go through the normal DSL checks.
+    if let Some((args, info)) = interactive
+        && expression.eq_ignore_ascii_case("connect")
+    {
+        connect_session(&endpoint, args, info.pid, live_connected).await?;
+        return Ok(None);
+    }
     let mut stdout = io::stdout();
     execute_on_endpoint(
         &endpoint,
@@ -1028,7 +1086,7 @@ async fn execute_on_endpoint(
     expression: &str,
     stdout: &mut impl Write,
 ) -> Result<Option<WatchCommand>, Box<dyn Error>> {
-    reject_legacy_connect(expression, Some(environment))?;
+    reject_indirect_connect(expression, Some(environment))?;
     if aliases::execute_local(expression, stdout)?
         || indicators::execute_local(expression, workdir, stdout)?
     {
@@ -1038,7 +1096,7 @@ async fn execute_on_endpoint(
     let expanded = aliases::expand(expression)?;
     let expression = expanded.as_deref().unwrap_or(expression);
     if expanded.is_some() {
-        reject_legacy_connect(expression, Some(environment))?;
+        reject_indirect_connect(expression, Some(environment))?;
     }
     if has_connect_option(expression) {
         return Err(io::Error::new(
@@ -1526,12 +1584,8 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
             writeln!(stdout, "{STRATEGY_LIST_HELP}")?;
             indicators::write_help(&mut stdout)?;
             writeln!(stdout, "  exit or quit    Close the CLI")?;
-            writeln!(stdout, "\nTrading account")?;
-            writeln!(
-                stdout,
-                "  {}  Enable live execution from your system terminal",
-                daemon::connect_usage(None)
-            )?;
+            writeln!(stdout)?;
+            write_connect_help(&mut stdout)?;
             writeln!(stdout, "\nSyntax notes")?;
             for note in COMMAND_HELP_NOTES {
                 writeln!(stdout, "  {note}")?;
@@ -1549,7 +1603,7 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
         Some("indicator") => indicators::write_help(&mut stdout)?,
         Some("exit" | "quit") => writeln!(stdout, "exit or quit  Close the CLI")?,
         Some(name) if name.eq_ignore_ascii_case("connect") => {
-            writeln!(stdout, "{}", daemon::removed_connect_error(None))?;
+            write_connect_help(&mut stdout)?;
         }
         Some(name) => {
             let item = COMMAND_HELP
@@ -1568,6 +1622,26 @@ fn show_help(topic: Option<&str>) -> io::Result<()> {
         }
     }
     stdout.flush()
+}
+
+fn write_connect_help(stdout: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        stdout,
+        "Trading account (testnet or mainnet, without --offline)"
+    )?;
+    writeln!(
+        stdout,
+        "  connect     Connect and reconcile the configured account at the interactive prompt"
+    )?;
+    writeln!(
+        stdout,
+        "  disconnect  Return to read-only mode. Enter connect again to reconnect."
+    )?;
+    writeln!(
+        stdout,
+        "  {}  Connect at startup from your system terminal",
+        daemon::connect_usage(None)
+    )
 }
 
 fn write_command_help(stdout: &mut impl Write, item: &CommandHelp) -> io::Result<()> {

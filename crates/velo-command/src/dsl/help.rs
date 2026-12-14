@@ -344,7 +344,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
 ];
 
 pub const COMMAND_HELP_NOTES: &[&str] = &[
-    "Use velo start --environment testnet or velo start --environment mainnet to open a read-only session on a new service. Add --connect to velo start after configuring the matching Hyperliquid account to enable trading and account queries. Use disconnect to return to read-only mode.",
+    "New testnet and mainnet services start read-only. After configuring the matching Hyperliquid account, enter connect at the interactive prompt or add --connect to velo start to enable trading and account queries.",
     "Quote queries use public Hyperliquid data in the selected network. Sliced orders and advanced expressions are available in simulation.",
     "Add for <symbol> to place or manage an order in a market without changing the session selection. Use use <symbol> in the session or pass --instrument <symbol> to velo start.",
     "Amounts may be quantities (0.010), quote notionals (500$), or percentages (100%). Risk budgets use quote notional.",
