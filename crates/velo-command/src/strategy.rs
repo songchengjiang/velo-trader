@@ -18,45 +18,16 @@ use serde_json::Value;
 
 use crate::protocol::{CommandError, SmartOrderSummary};
 
-/// Wire capability token enabling TS strategy local smart-order APIs (`Chase`, `Swarm`,
-/// `LocalTwap`, `CancelAlgo`, `Algos`) and parent smart-order lifecycle events.
-pub const CAPABILITY_SMART_ORDERS: &str = "smart_orders";
-
-/// Default capabilities advertised by a current `velod` host in `Start.capabilities`.
-#[must_use]
-pub fn host_default_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()])
-}
-
-/// Default capabilities advertised by a current `velo-runner` strategy host in `Ready.capabilities`.
-#[must_use]
-pub fn runner_default_capabilities() -> BTreeSet<String> {
-    BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()])
-}
-
-/// Computes the effective negotiated capabilities (`Start.capabilities ∩ Ready.capabilities`).
-#[must_use]
-pub fn negotiate_capabilities(
-    host_capabilities: &BTreeSet<String>,
-    runner_capabilities: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    host_capabilities
-        .intersection(runner_capabilities)
-        .cloned()
-        .collect()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StrategyHostRequest {
     Start {
-        instrument_id: InstrumentId,
+        session: crate::strategy_wire::Session,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bar_type: Option<BarType>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         indicator_bars: BTreeMap<String, BarType>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        capabilities: BTreeSet<String>,
+        bar_type_table: Vec<BarType>,
     },
     Quote {
         quote: QuoteTick,
@@ -94,8 +65,6 @@ pub enum StrategyHostReply {
         indicators: StrategyIndicatorSubscriptions,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         execution_callbacks: bool,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        capabilities: BTreeSet<String>,
     },
     Completed {
         logs: Vec<String>,
@@ -115,8 +84,6 @@ pub enum StrategyHostReply {
     },
 }
 
-/// Parent smart-order lifecycle update delivered to the owning strategy instance when the
-/// `smart_orders` capability has been negotiated by both host and runner.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SmartOrderEvent {
     pub strategy_id: StrategyId,
@@ -234,6 +201,7 @@ pub enum StrategyBatchOrder {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyTrade {
     Market {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         slippage_bps: Option<u32>,
@@ -243,6 +211,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Limit {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         price: String,
@@ -253,6 +222,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Stop {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: Option<String>,
         trigger: String,
@@ -261,6 +231,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Take {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         trigger: String,
@@ -269,6 +240,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Scale {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         slices: u32,
@@ -279,6 +251,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Twap {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         minutes: u32,
@@ -288,6 +261,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Trailing {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         distance: String,
@@ -296,29 +270,39 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Cancel {
+        instrument_id: InstrumentId,
         order_id: String,
     },
     Amend {
+        instrument_id: InstrumentId,
         order_id: String,
         price: Option<String>,
         amount: Option<String>,
     },
-    CancelAll {},
+    CancelAll {
+        instrument_id: InstrumentId,
+    },
+    CancelAllOwned {},
     CancelTwap {
+        instrument_id: InstrumentId,
         twap_id: String,
     },
     Close {
+        instrument_id: InstrumentId,
         amount: Option<String>,
     },
     Protect {
+        instrument_id: InstrumentId,
         amount: Option<String>,
         sl: String,
         tp: String,
     },
     Batch {
+        instrument_id: InstrumentId,
         orders: Vec<StrategyBatchOrder>,
     },
     Chase {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         target: String,
@@ -330,6 +314,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     Swarm {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         slices: u32,
@@ -345,6 +330,7 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     LocalTwap {
+        instrument_id: InstrumentId,
         side: OrderSide,
         amount: String,
         slices: u32,
@@ -356,23 +342,58 @@ pub enum StrategyTrade {
         reduce_only: bool,
     },
     CancelAlgo {
+        instrument_id: InstrumentId,
         parent_id: String,
     },
 }
 
 impl StrategyTrade {
+    pub fn target(&self) -> Option<InstrumentId> {
+        match self {
+            Self::Market { instrument_id, .. }
+            | Self::Limit { instrument_id, .. }
+            | Self::Stop { instrument_id, .. }
+            | Self::Take { instrument_id, .. }
+            | Self::Scale { instrument_id, .. }
+            | Self::Twap { instrument_id, .. }
+            | Self::Trailing { instrument_id, .. }
+            | Self::Cancel { instrument_id, .. }
+            | Self::Amend { instrument_id, .. }
+            | Self::CancelAll { instrument_id, .. }
+            | Self::CancelTwap { instrument_id, .. }
+            | Self::Close { instrument_id, .. }
+            | Self::Protect { instrument_id, .. }
+            | Self::Batch { instrument_id, .. }
+            | Self::Chase { instrument_id, .. }
+            | Self::Swarm { instrument_id, .. }
+            | Self::LocalTwap { instrument_id, .. }
+            | Self::CancelAlgo { instrument_id, .. } => Some(*instrument_id),
+            Self::CancelAllOwned {} => None,
+        }
+    }
+    pub fn check_target(&self, id: InstrumentId) -> Result<(), CommandError> {
+        if self.target().is_some_and(|target| target != id) {
+            return Err(CommandError::new(
+                "unauthorized_instrument",
+                "Target outside the trading binding",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn creates_order(&self) -> bool {
         !matches!(
             self,
             Self::Cancel { .. }
-                | Self::CancelAll {}
+                | Self::CancelAll { .. }
+                | Self::CancelAllOwned {}
                 | Self::CancelTwap { .. }
                 | Self::CancelAlgo { .. }
         )
     }
 
     #[must_use]
-    pub const fn requires_smart_orders_capability(&self) -> bool {
+    pub const fn is_smart_order(&self) -> bool {
         matches!(
             self,
             Self::Chase { .. }
@@ -418,10 +439,10 @@ pub enum StrategyTradeResult {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyQuery {
     Quote {
-        instrument: Option<String>,
+        instrument_id: InstrumentId,
     },
     Instrument {
-        instrument: Option<String>,
+        instrument_id: InstrumentId,
     },
     Instruments {
         page: Option<u32>,
@@ -448,15 +469,15 @@ pub enum StrategyQuery {
         to_ms: Option<u64>,
     },
     Funding {
-        instrument: Option<String>,
+        instrument_id: InstrumentId,
         from_ms: Option<u64>,
         to_ms: Option<u64>,
     },
     Leverage {
-        instrument: Option<String>,
+        instrument_id: InstrumentId,
     },
     Twap {
-        instrument: Option<String>,
+        instrument_id: InstrumentId,
     },
     Algos {
         instrument: Option<String>,
@@ -467,8 +488,31 @@ pub enum StrategyQuery {
 }
 
 impl StrategyQuery {
+    pub fn instrument_id(&self) -> Option<InstrumentId> {
+        match self {
+            Self::Quote { instrument_id }
+            | Self::Instrument { instrument_id }
+            | Self::Funding { instrument_id, .. }
+            | Self::Leverage { instrument_id }
+            | Self::Twap { instrument_id } => Some(*instrument_id),
+            _ => None,
+        }
+    }
+    pub fn check_target(&self, id: InstrumentId) -> Result<(), CommandError> {
+        if self
+            .instrument_id()
+            .is_some_and(|requested| requested != id)
+        {
+            return Err(CommandError::new(
+                "unknown_instrument",
+                "Instrument outside the data binding",
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
-    pub const fn requires_smart_orders_capability(&self) -> bool {
+    pub const fn is_smart_order(&self) -> bool {
         matches!(self, Self::Algos { .. })
     }
 }
@@ -1087,15 +1131,17 @@ mod tests {
     #[test]
     fn strategy_start_binds_the_instrument() {
         let start = StrategyHostRequest::Start {
-            instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            session: crate::strategy_wire::Session::all(InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            )),
             bar_type: None,
             indicator_bars: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
+            bar_type_table: vec![],
         };
         let wire = serde_json::to_value(&start).unwrap();
         assert_eq!(
-            wire,
-            json!({ "event": "start", "instrument_id": "BTC-USD-PERP.HYPERLIQUID" })
+            wire["session"]["instrument_table"][0],
+            "BTC-USD-PERP.HYPERLIQUID"
         );
         assert_eq!(
             serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
@@ -1133,6 +1179,9 @@ mod tests {
     #[test]
     fn strategy_batch_trade_round_trips_mixed_order_legs() {
         let trade = StrategyTrade::Batch {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             orders: vec![
                 StrategyBatchOrder::Limit {
                     side: OrderSide::Buy,

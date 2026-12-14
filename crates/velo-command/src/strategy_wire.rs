@@ -1,4 +1,4 @@
-//! `strategy_wire` v1 hybrid binary transport between `velod` and `velo-runner` (`strategy-host`).
+//! `strategy_wire` v2 hybrid binary transport between `velod` and `velo-runner` (`strategy-host`).
 //!
 //! - **Hot-path market frames** (`Quote`, `TradeTick`, `BookDeltas`, `Bar`) and zero-payload
 //!   frames (`CompletedEmpty`, `Stop`, `FinishStop`) use compact little-endian binary encoding.
@@ -36,7 +36,8 @@ const _: () = assert!(
 );
 
 pub const WIRE_MAGIC: u8 = 0x56; // 'V'
-pub const WIRE_VERSION: u8 = 1;
+pub const WIRE_VERSION: u8 = 2;
+pub const PREFACE: [u8; 2] = [WIRE_MAGIC, WIRE_VERSION];
 pub const WIRE_HEADER_BYTES: usize = 8;
 pub const MAX_WIRE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const WIRE_TOKEN_BYTES: usize = 32;
@@ -44,6 +45,9 @@ pub const WIRE_TOKEN_BYTES: usize = 32;
 pub const FLAG_COMPACT: u8 = 0x00;
 pub const FLAG_MSGPACK: u8 = 0x01;
 
+/// Sizes below describe the native body. V2 additionally carries a
+/// two-byte instrument index (Bar already contains its bar_type_idx)
+/// and an eight-byte session/table stamp on each compact market frame.
 pub const QUOTE_PAYLOAD_BYTES: usize = 84;
 pub const BOOK_DELTAS_HEADER_BYTES: usize = 29;
 pub const BOOK_DELTA_BYTES: usize = 69;
@@ -52,7 +56,7 @@ pub const BAR_PAYLOAD_BYTES: usize = 103;
 pub const RUNNER_MODE_ENV: &str = "VELO_RUNNER_MODE";
 pub const RUNNER_MODE_STRATEGY_HOST: &str = "strategy-host";
 pub const STRATEGY_ENDPOINT_ENV: &str = "VELO_STRATEGY_ENDPOINT";
-pub const STRATEGY_TOKEN_ENV: &str = "VELO_STRATEGY_TOKEN";
+pub const STRATEGY_TOKEN_ENV: &str = "VELO_STRATEGY_V2_TOKEN";
 pub const STRATEGY_SOURCE_ENV: &str = "VELO_STRATEGY_SOURCE";
 pub const STRATEGY_INDICATORS_ENV: &str = "VELO_STRATEGY_INDICATORS";
 
@@ -64,6 +68,7 @@ const TYPE_QUOTE: u8 = 0x01;
 const TYPE_TRADE_TICK: u8 = 0x02;
 const TYPE_BOOK_DELTAS: u8 = 0x03;
 const TYPE_BAR: u8 = 0x04;
+const TYPE_INPUT_GAP: u8 = 0x05;
 const TYPE_COMPLETED_EMPTY: u8 = 0x10;
 const TYPE_COMPLETED_WITH_LOGS: u8 = 0x11;
 const TYPE_START: u8 = 0x20;
@@ -126,33 +131,222 @@ pub fn build_bar_type_table(
     bar_type: Option<BarType>,
     indicator_bars: &BTreeMap<String, BarType>,
 ) -> Vec<BarType> {
-    let mut table = Vec::new();
-    if let Some(bt) = bar_type {
-        table.push(bt);
+    let mut seen = BTreeSet::new();
+    bar_type
+        .into_iter()
+        .chain(indicator_bars.values().copied())
+        .filter(|bt| seen.insert(*bt))
+        .collect()
+}
+
+/// Validate the mapping as well as table membership. A timeframe by itself
+/// only identifies a feed in a single-instrument session.
+pub fn validate_bar_bindings(
+    session: &Session,
+    main: Option<BarType>,
+    inputs: &BTreeMap<String, BarType>,
+    table: &[BarType],
+) -> Result<(), WireError> {
+    use nautilus_model::enums::BarAggregation;
+    if build_bar_type_table(main, inputs) != table {
+        return Err(WireError::InvalidPayload(
+            "inconsistent bar_type_table".into(),
+        ));
     }
-    for &bt in indicator_bars.values() {
-        if !table.contains(&bt) {
-            table.push(bt);
+    let mut keys = BTreeSet::new();
+    for (key, bt) in inputs {
+        let id = bt.instrument_id();
+        let suffix = match bt.spec().aggregation {
+            BarAggregation::Minute => "m",
+            BarAggregation::Hour => "h",
+            BarAggregation::Day => "d",
+            BarAggregation::Week => "w",
+            _ => return Err(WireError::Protocol("unsupported indicator timeframe")),
+        };
+        let tf = format!("{}{suffix}", bt.spec().step);
+        if !(key == &format!("{id}/{tf}") || session.instrument_table.len() == 1 && key == &tf)
+            || !keys.insert((id, tf))
+        {
+            return Err(WireError::Protocol("ambiguous or mismatched indicator bar"));
         }
     }
-    table
+    Ok(())
 }
 
-/// Session state shared across compact hot-path frames (bound instrument + bar-type table).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct WireContext {
-    pub instrument_id: Option<InstrumentId>,
-    pub bar_type_table: Vec<BarType>,
+/// Immutable per-run routing and host authorization. Indices into subscriptions
+/// and instrument_table have the same meaning. Empty roles denotes shape A.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    pub session_id: u64,
+    pub instrument_table: Vec<InstrumentId>,
+    pub tradable_indices: Vec<u16>,
+    pub subscriptions: Vec<StrategyMarketCallbacks>,
+    pub roles: Vec<(String, u16)>,
 }
 
-impl WireContext {
-    pub fn bind(&mut self, instrument_id: InstrumentId, bar_type_table: Vec<BarType>) {
-        self.instrument_id = Some(instrument_id);
-        self.bar_type_table = bar_type_table;
+impl Session {
+    pub fn authorize(&self, trade: &StrategyTrade) -> bool {
+        match trade.target() {
+            Some(id) => self.can_trade(id),
+            None => !self.tradable_indices.is_empty(),
+        }
     }
 
-    fn require_instrument(&self) -> Result<InstrumentId, WireError> {
-        self.instrument_id.ok_or(WireError::NotBound)
+    pub fn single(id: InstrumentId, subscription: StrategyMarketCallbacks) -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        Self {
+            session_id: RandomState::new().hash_one(id).max(1),
+            instrument_table: vec![id],
+            tradable_indices: vec![0],
+            subscriptions: vec![subscription],
+            roles: vec![],
+        }
+    }
+    /// Convenience for producers that explicitly request all four feeds.
+    pub fn all(id: InstrumentId) -> Self {
+        Self::single(
+            id,
+            StrategyMarketCallbacks {
+                quote: true,
+                trade: true,
+                book_deltas: true,
+                bar: true,
+            },
+        )
+    }
+    pub fn validate(&self, bars: &[BarType]) -> Result<(), WireError> {
+        let n = self.instrument_table.len();
+        let valid = |idx: &u16| usize::from(*idx) < n;
+        if self.session_id == 0
+            || n == 0
+            || n > 65536
+            || bars.len() > usize::from(u16::MAX)
+            || self.subscriptions.len() != n
+            || self.instrument_table.iter().collect::<BTreeSet<_>>().len() != n
+            || !self.tradable_indices.iter().all(valid)
+            || self.tradable_indices.iter().collect::<BTreeSet<_>>().len()
+                != self.tradable_indices.len()
+            || bars.iter().collect::<BTreeSet<_>>().len() != bars.len()
+        {
+            return Err(WireError::Protocol("invalid session table"));
+        }
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        if self.roles.is_empty() && n != 1
+            || !self.roles.is_empty()
+                && (self.roles.len() != n
+                    || self.roles.iter().any(|(name, idx)| {
+                        name.is_empty()
+                            || name == "*"
+                            || name.trim() != name
+                            || self
+                                .instrument_table
+                                .iter()
+                                .any(|id| id.to_string() == *name)
+                            || !valid(idx)
+                            || !names.insert(name)
+                            || !ids.insert(idx)
+                    }))
+        {
+            return Err(WireError::Protocol("invalid role table"));
+        }
+        for bt in bars {
+            use nautilus_model::enums::BarAggregation;
+            if !bt.spec().is_time_aggregated()
+                || matches!(
+                    bt.spec().aggregation,
+                    BarAggregation::Month | BarAggregation::Year
+                )
+            {
+                return Err(WireError::Protocol("fixed bar interval required"));
+            }
+            self.index(bt.instrument_id(), |s| s.bar)?;
+        }
+        Ok(())
+    }
+    pub fn index(
+        &self,
+        id: InstrumentId,
+        allowed: impl FnOnce(&StrategyMarketCallbacks) -> bool,
+    ) -> Result<u16, WireError> {
+        let Some(i) = self.instrument_table.iter().position(|x| *x == id) else {
+            return Err(WireError::InstrumentMismatch {
+                expected: *self.instrument_table.first().ok_or(WireError::NotBound)?,
+                actual: id,
+            });
+        };
+        if !self.subscriptions.get(i).is_some_and(allowed) {
+            return Err(WireError::Protocol("unsubscribed source"));
+        }
+        u16::try_from(i).map_err(|_| WireError::Protocol("instrument index overflow"))
+    }
+    pub fn can_trade(&self, id: InstrumentId) -> bool {
+        self.index(id, |_| true)
+            .is_ok_and(|i| self.tradable_indices.contains(&i))
+    }
+    pub fn resolve(&self, name: Option<&str>) -> Result<InstrumentId, String> {
+        match name {
+            None if self.roles.is_empty() => self.instrument_table.first().copied(),
+            Some(s) => self
+                .roles
+                .iter()
+                .find(|(r, _)| r == s)
+                .and_then(|(_, i)| self.instrument_table.get(*i as usize))
+                .copied()
+                .or_else(|| {
+                    self.instrument_table
+                        .iter()
+                        .copied()
+                        .find(|id| id.to_string() == s)
+                }),
+            _ => None,
+        }
+        .ok_or_else(|| "ambiguous or unknown instrument".into())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WireContext {
+    session: Option<Session>,
+    bar_type_table: Vec<BarType>,
+    stamp: [u8; 8],
+}
+impl WireContext {
+    pub fn session(&self) -> Result<&Session, WireError> {
+        self.session.as_ref().ok_or(WireError::NotBound)
+    }
+    pub fn install(&mut self, session: Session, bars: Vec<BarType>) -> Result<(), WireError> {
+        use sha2::{Digest, Sha256};
+        session.validate(&bars)?;
+        if self.session.is_some() {
+            return Err(WireError::Protocol("duplicate Start"));
+        }
+        // Compact frames carry a run- and table-specific trailer after the body.
+        let digest = Sha256::digest(rmp_serde::to_vec_named(&(&session, &bars))?);
+        self.stamp.copy_from_slice(&digest[..8]);
+        self.session = Some(session);
+        self.bar_type_table = bars;
+        Ok(())
+    }
+    fn instrument<'a>(
+        &self,
+        payload: &'a [u8],
+        check: fn(&StrategyMarketCallbacks) -> bool,
+    ) -> Result<(InstrumentId, &'a [u8]), WireError> {
+        let session = self.session()?;
+        let Some((idx, body)) = payload.split_first_chunk::<2>() else {
+            return Err(WireError::Protocol("missing instrument index"));
+        };
+        let idx = usize::from(u16::from_le_bytes(*idx));
+        let id = *session
+            .instrument_table
+            .get(idx)
+            .ok_or(WireError::Protocol("instrument index out of range"))?;
+        if !check(&session.subscriptions[idx]) {
+            return Err(WireError::Protocol("unsubscribed source"));
+        }
+        Ok((id, body))
     }
 
     fn bar_type_index(&self, bar_type: BarType) -> Result<u16, WireError> {
@@ -175,16 +369,37 @@ impl WireContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InputGap {
+    Quote,
+    Trade,
+    BookDeltas,
+    Bar(BarType),
+}
+impl InputGap {
+    pub fn allowed(self, s: &StrategyMarketCallbacks) -> bool {
+        match self {
+            Self::Quote => s.quote,
+            Self::Trade => s.trade,
+            Self::BookDeltas => s.book_deltas,
+            Self::Bar(_) => s.bar,
+        }
+    }
+}
 /// Messages sent from `velod` to `velo-runner` (`strategy-host`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireRequest {
     Start {
-        instrument_id: InstrumentId,
+        session: Session,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
         bar_type_table: Vec<BarType>,
         initial_params: BTreeMap<String, serde_json::Value>,
-        capabilities: BTreeSet<String>,
+    },
+    InputGap {
+        instrument_id: InstrumentId,
+        source: InputGap,
     },
     Quote(QuoteTick),
     TradeTick(TradeTick),
@@ -222,7 +437,6 @@ pub enum WireReply {
         param_schema: BTreeMap<String, StrategyParamSpec>,
         initial_params: BTreeMap<String, serde_json::Value>,
         commands: Vec<StrategyCustomCommandSpec>,
-        capabilities: BTreeSet<String>,
     },
     Completed {
         logs: Vec<String>,
@@ -288,8 +502,9 @@ pub enum WireError {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireStartPayload {
-    instrument_id: InstrumentId,
+    session: Session,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bar_type: Option<BarType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -298,8 +513,6 @@ struct WireStartPayload {
     bar_type_table: Vec<BarType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     initial_params: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    capabilities: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -331,6 +544,7 @@ struct WireInvokeCommandPayload {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireReadyPayload {
     callbacks: StrategyMarketCallbacks,
     #[serde(default)]
@@ -343,8 +557,6 @@ struct WireReadyPayload {
     initial_params: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     commands: Vec<StrategyCustomCommandSpec>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    capabilities: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -392,73 +604,78 @@ pub fn encode_request_frame(
     buf.clear();
     buf.resize(WIRE_HEADER_BYTES, 0);
 
-    let mut pending_bind: Option<(InstrumentId, Vec<BarType>)> = None;
+    let mut pending_bind = None;
 
     let (msg_type, flags) = match request {
         WireRequest::Start {
-            instrument_id,
+            session,
             bar_type,
             indicator_bars,
             bar_type_table,
             initial_params,
-            capabilities,
         } => {
             if bar_type_table.len() > usize::from(u16::MAX) {
                 return Err(WireError::Protocol("bar_type_table exceeds u16::MAX"));
             }
             let payload = WireStartPayload {
-                instrument_id: *instrument_id,
+                session: session.clone(),
                 bar_type: *bar_type,
                 indicator_bars: indicator_bars.clone(),
                 bar_type_table: bar_type_table.clone(),
                 initial_params: initial_params.clone(),
-                capabilities: capabilities.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
-            pending_bind = Some((*instrument_id, bar_type_table.clone()));
+            pending_bind = Some((session, *bar_type, indicator_bars, bar_type_table));
             (TYPE_START, FLAG_MSGPACK)
         }
-        WireRequest::Quote(quote) => {
-            let bound = context.require_instrument()?;
-            if quote.instrument_id != bound {
-                return Err(WireError::InstrumentMismatch {
-                    expected: bound,
-                    actual: quote.instrument_id,
-                });
+        WireRequest::InputGap {
+            instrument_id,
+            source,
+        } => {
+            let idx = context
+                .session()?
+                .index(*instrument_id, |s| source.allowed(s))?;
+            if let InputGap::Bar(bt) = source
+                && (bt.instrument_id() != *instrument_id || !context.bar_type_table.contains(bt))
+            {
+                return Err(WireError::UnknownBarType(*bt));
             }
+            rmp_serde::encode::write_named(buf, &(idx, source, context.stamp))?;
+            (TYPE_INPUT_GAP, FLAG_MSGPACK)
+        }
+        WireRequest::Quote(quote) => {
+            buf.extend_from_slice(
+                &context
+                    .session()?
+                    .index(quote.instrument_id, |s| s.quote)?
+                    .to_le_bytes(),
+            );
             encode_quote_payload(buf, quote);
             (TYPE_QUOTE, FLAG_COMPACT)
         }
         WireRequest::TradeTick(trade) => {
-            let bound = context.require_instrument()?;
-            if trade.instrument_id != bound {
-                return Err(WireError::InstrumentMismatch {
-                    expected: bound,
-                    actual: trade.instrument_id,
-                });
-            }
+            buf.extend_from_slice(
+                &context
+                    .session()?
+                    .index(trade.instrument_id, |s| s.trade)?
+                    .to_le_bytes(),
+            );
             encode_trade_payload(buf, trade)?;
             (TYPE_TRADE_TICK, FLAG_COMPACT)
         }
         WireRequest::BookDeltas(deltas) => {
-            let bound = context.require_instrument()?;
-            if deltas.instrument_id != bound {
-                return Err(WireError::InstrumentMismatch {
-                    expected: bound,
-                    actual: deltas.instrument_id,
-                });
-            }
+            let bound = deltas.instrument_id;
+            buf.extend_from_slice(
+                &context
+                    .session()?
+                    .index(bound, |s| s.book_deltas)?
+                    .to_le_bytes(),
+            );
             encode_book_deltas_payload(buf, deltas, bound)?;
             (TYPE_BOOK_DELTAS, FLAG_COMPACT)
         }
         WireRequest::Bar(bar) => {
-            let bound = context.require_instrument()?;
-            if bar.instrument_id() != bound {
-                return Err(WireError::InstrumentMismatch {
-                    expected: bound,
-                    actual: bar.instrument_id(),
-                });
-            }
+            context.session()?.index(bar.instrument_id(), |s| s.bar)?;
             let bar_type_idx = context.bar_type_index(bar.bar_type)?;
             encode_bar_payload(buf, bar_type_idx, bar);
             (TYPE_BAR, FLAG_COMPACT)
@@ -511,9 +728,16 @@ pub fn encode_request_frame(
         WireRequest::FinishStop => (TYPE_FINISH_STOP, FLAG_COMPACT),
     };
 
+    if matches!(
+        msg_type,
+        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR
+    ) {
+        buf.extend_from_slice(&context.stamp)
+    }
     finalize_header(buf, msg_type, flags)?;
-    if let Some((instrument_id, bar_type_table)) = pending_bind {
-        context.bind(instrument_id, bar_type_table);
+    if let Some((session, main, inputs, bars)) = pending_bind {
+        validate_bar_bindings(session, main, inputs, bars)?;
+        context.install(session.clone(), bars.clone())?;
     }
     Ok(())
 }
@@ -531,7 +755,6 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
             param_schema,
             initial_params,
             commands,
-            capabilities,
         } => {
             let payload = WireReadyPayload {
                 callbacks: *callbacks,
@@ -540,7 +763,6 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
                 param_schema: param_schema.clone(),
                 initial_params: initial_params.clone(),
                 commands: commands.clone(),
-                capabilities: capabilities.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_READY, FLAG_MSGPACK)
@@ -657,10 +879,44 @@ pub fn decode_request_payload(
     payload: &[u8],
     context: &mut WireContext,
 ) -> Result<WireRequest, WireError> {
+    let payload = if matches!(
+        msg_type,
+        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR
+    ) {
+        context.session()?;
+        payload
+            .strip_suffix(&context.stamp)
+            .ok_or(WireError::Protocol("stale market frame or table mismatch"))?
+    } else {
+        payload
+    };
     match msg_type {
+        TYPE_INPUT_GAP => {
+            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+            let (idx, source, stamp): (u16, InputGap, [u8; 8]) = decode_msgpack_exact(payload)?;
+            let s = context.session()?;
+            if stamp != context.stamp
+                || !s
+                    .subscriptions
+                    .get(idx as usize)
+                    .is_some_and(|x| source.allowed(x))
+            {
+                return Err(WireError::Protocol("invalid gap target"));
+            }
+            let instrument_id = s.instrument_table[idx as usize];
+            if let InputGap::Bar(bt) = source
+                && (bt.instrument_id() != instrument_id || !context.bar_type_table.contains(&bt))
+            {
+                return Err(WireError::UnknownBarType(bt));
+            }
+            Ok(WireRequest::InputGap {
+                instrument_id,
+                source,
+            })
+        }
         TYPE_QUOTE => {
             expect_flags(msg_type, flags, FLAG_COMPACT)?;
-            let instrument_id = context.require_instrument()?;
+            let (instrument_id, payload) = context.instrument(payload, |s| s.quote)?;
             Ok(WireRequest::Quote(decode_quote_payload(
                 instrument_id,
                 payload,
@@ -668,7 +924,7 @@ pub fn decode_request_payload(
         }
         TYPE_TRADE_TICK => {
             expect_flags(msg_type, flags, FLAG_COMPACT)?;
-            let instrument_id = context.require_instrument()?;
+            let (instrument_id, payload) = context.instrument(payload, |s| s.trade)?;
             Ok(WireRequest::TradeTick(decode_trade_payload(
                 instrument_id,
                 payload,
@@ -676,7 +932,7 @@ pub fn decode_request_payload(
         }
         TYPE_BOOK_DELTAS => {
             expect_flags(msg_type, flags, FLAG_COMPACT)?;
-            let instrument_id = context.require_instrument()?;
+            let (instrument_id, payload) = context.instrument(payload, |s| s.book_deltas)?;
             Ok(WireRequest::BookDeltas(Box::new(
                 decode_book_deltas_payload(instrument_id, payload)?,
             )))
@@ -691,28 +947,19 @@ pub fn decode_request_payload(
             if parsed.bar_type_table.len() > usize::from(u16::MAX) {
                 return Err(WireError::Protocol("bar_type_table exceeds u16::MAX"));
             }
-            let expected_table = build_bar_type_table(parsed.bar_type, &parsed.indicator_bars);
-            if parsed.bar_type_table != expected_table {
-                return Err(WireError::InvalidPayload(
-                    "Start bar_type_table does not match bar_type and indicator_bars".to_owned(),
-                ));
-            }
-            for &bar_type in &parsed.bar_type_table {
-                if bar_type.instrument_id() != parsed.instrument_id {
-                    return Err(WireError::InstrumentMismatch {
-                        expected: parsed.instrument_id,
-                        actual: bar_type.instrument_id(),
-                    });
-                }
-            }
-            context.bind(parsed.instrument_id, parsed.bar_type_table.clone());
+            validate_bar_bindings(
+                &parsed.session,
+                parsed.bar_type,
+                &parsed.indicator_bars,
+                &parsed.bar_type_table,
+            )?;
+            context.install(parsed.session.clone(), parsed.bar_type_table.clone())?;
             Ok(WireRequest::Start {
-                instrument_id: parsed.instrument_id,
+                session: parsed.session,
                 bar_type: parsed.bar_type,
                 indicator_bars: parsed.indicator_bars,
                 bar_type_table: parsed.bar_type_table,
                 initial_params: parsed.initial_params,
-                capabilities: parsed.capabilities,
             })
         }
         TYPE_EXECUTION => {
@@ -794,7 +1041,6 @@ pub fn decode_reply_payload(
                 param_schema: parsed.param_schema,
                 initial_params: parsed.initial_params,
                 commands: parsed.commands,
-                capabilities: parsed.capabilities,
             })
         }
         TYPE_PARAMS_UPDATED => {
@@ -1559,11 +1805,19 @@ mod tests {
     }
 
     #[test]
-    fn quote_frame_is_fixed_84_byte_payload_and_lossless() {
+    fn quote_frame_is_fixed_94_byte_payload_and_lossless() {
         let mut writer_ctx = WireContext::default();
         let mut reader_ctx = WireContext::default();
-        writer_ctx.bind(btc_id(), vec![]);
-        reader_ctx.bind(btc_id(), vec![]);
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            writer_ctx.install(session, vec![]).unwrap();
+        }
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            reader_ctx.install(session, vec![]).unwrap();
+        }
 
         let quote = QuoteTick::new(
             btc_id(),
@@ -1576,15 +1830,15 @@ mod tests {
         );
         let mut raw = Vec::new();
         encode_request_frame(&mut raw, &WireRequest::Quote(quote), &mut writer_ctx).unwrap();
-        assert_eq!(raw.len(), WIRE_HEADER_BYTES + QUOTE_PAYLOAD_BYTES);
-        assert_eq!(raw.len(), 92);
+        assert_eq!(raw.len(), WIRE_HEADER_BYTES + 10 + QUOTE_PAYLOAD_BYTES);
+        assert_eq!(raw.len(), 102);
         assert_eq!(raw[0], WIRE_MAGIC);
         assert_eq!(raw[1], WIRE_VERSION);
         assert_eq!(raw[2], TYPE_QUOTE);
         assert_eq!(raw[3], FLAG_COMPACT);
         assert_eq!(
             u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize,
-            QUOTE_PAYLOAD_BYTES
+            10 + QUOTE_PAYLOAD_BYTES
         );
 
         let decoded =
@@ -1597,8 +1851,16 @@ mod tests {
     fn trade_tick_compact_roundtrip_and_invalid_aggressor_rejected() {
         let mut writer_ctx = WireContext::default();
         let mut reader_ctx = WireContext::default();
-        writer_ctx.bind(btc_id(), vec![]);
-        reader_ctx.bind(btc_id(), vec![]);
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            writer_ctx.install(session, vec![]).unwrap();
+        }
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            reader_ctx.install(session, vec![]).unwrap();
+        }
 
         for aggressor in [
             AggressorSide::NoAggressor,
@@ -1623,7 +1885,7 @@ mod tests {
             assert_eq!(decoded, WireRequest::TradeTick(trade));
 
             // Corrupt aggressor_side byte (offset 17+17 = 34 inside payload).
-            raw[WIRE_HEADER_BYTES + 34] = 99;
+            raw[WIRE_HEADER_BYTES + 36] = 99;
             let err =
                 decode_request_payload(raw[2], raw[3], &raw[WIRE_HEADER_BYTES..], &mut reader_ctx)
                     .unwrap_err();
@@ -1641,8 +1903,16 @@ mod tests {
     fn book_deltas_fixed_69_bytes_per_delta_and_invalid_discriminants_rejected() {
         let mut writer_ctx = WireContext::default();
         let mut reader_ctx = WireContext::default();
-        writer_ctx.bind(btc_id(), vec![]);
-        reader_ctx.bind(btc_id(), vec![]);
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            writer_ctx.install(session, vec![]).unwrap();
+        }
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            reader_ctx.install(session, vec![]).unwrap();
+        }
 
         let deltas = OrderBookDeltas::new(
             btc_id(),
@@ -1700,7 +1970,7 @@ mod tests {
             &mut writer_ctx,
         )
         .unwrap();
-        let expected_payload_len = BOOK_DELTAS_HEADER_BYTES + 4 * BOOK_DELTA_BYTES;
+        let expected_payload_len = 10 + BOOK_DELTAS_HEADER_BYTES + 4 * BOOK_DELTA_BYTES;
         assert_eq!(raw.len(), WIRE_HEADER_BYTES + expected_payload_len);
 
         let decoded =
@@ -1710,7 +1980,7 @@ mod tests {
 
         // Corrupt first delta's action byte.
         let mut bad_action = raw.clone();
-        bad_action[WIRE_HEADER_BYTES + BOOK_DELTAS_HEADER_BYTES] = 77;
+        bad_action[WIRE_HEADER_BYTES + 2 + BOOK_DELTAS_HEADER_BYTES] = 77;
         assert!(matches!(
             decode_request_payload(
                 bad_action[2],
@@ -1726,7 +1996,7 @@ mod tests {
 
         // Corrupt first delta's side byte.
         let mut bad_side = raw.clone();
-        bad_side[WIRE_HEADER_BYTES + BOOK_DELTAS_HEADER_BYTES + 1] = 3;
+        bad_side[WIRE_HEADER_BYTES + 2 + BOOK_DELTAS_HEADER_BYTES + 1] = 3;
         assert!(matches!(
             decode_request_payload(
                 bad_side[2],
@@ -1755,12 +2025,11 @@ mod tests {
         let mut reader_ctx = WireContext::default();
 
         let start = WireRequest::Start {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: Some(bt1),
             indicator_bars,
             bar_type_table: table,
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
         let mut raw_start = Vec::new();
         encode_request_frame(&mut raw_start, &start, &mut writer_ctx).unwrap();
@@ -1785,7 +2054,7 @@ mod tests {
         );
         let mut raw_bar = Vec::new();
         encode_request_frame(&mut raw_bar, &WireRequest::Bar(bar), &mut writer_ctx).unwrap();
-        assert_eq!(raw_bar.len(), WIRE_HEADER_BYTES + BAR_PAYLOAD_BYTES);
+        assert_eq!(raw_bar.len(), WIRE_HEADER_BYTES + 8 + BAR_PAYLOAD_BYTES);
         assert_eq!(
             u16::from_le_bytes(
                 raw_bar[WIRE_HEADER_BYTES..WIRE_HEADER_BYTES + 2]
@@ -2038,9 +2307,11 @@ mod tests {
     fn all_query_trade_and_result_variants_roundtrip_via_msgpack_named() {
         let queries = vec![
             StrategyQuery::Quote {
-                instrument: Some("BTC".into()),
+                instrument_id: btc_id(),
             },
-            StrategyQuery::Instrument { instrument: None },
+            StrategyQuery::Instrument {
+                instrument_id: btc_id(),
+            },
             StrategyQuery::Instruments { page: Some(2) },
             StrategyQuery::Balance {
                 instrument: Some("BTC".into()),
@@ -2060,14 +2331,16 @@ mod tests {
                 to_ms: Some(1_700_000_100_000),
             },
             StrategyQuery::Funding {
-                instrument: None,
+                instrument_id: btc_id(),
                 from_ms: None,
                 to_ms: Some(1_700_000_100_000),
             },
             StrategyQuery::Leverage {
-                instrument: Some("BTC".into()),
+                instrument_id: btc_id(),
             },
-            StrategyQuery::Twap { instrument: None },
+            StrategyQuery::Twap {
+                instrument_id: btc_id(),
+            },
             StrategyQuery::Status,
             StrategyQuery::Pending,
             StrategyQuery::Risk,
@@ -2090,6 +2363,7 @@ mod tests {
 
         let trades = vec![
             StrategyTrade::Market {
+                instrument_id: btc_id(),
                 side: OrderSide::Buy,
                 amount: "0.1".into(),
                 slippage_bps: Some(15),
@@ -2098,6 +2372,7 @@ mod tests {
                 reduce_only: false,
             },
             StrategyTrade::Limit {
+                instrument_id: btc_id(),
                 side: OrderSide::Sell,
                 amount: "0.2".into(),
                 price: "51000.5".into(),
@@ -2107,6 +2382,7 @@ mod tests {
                 reduce_only: true,
             },
             StrategyTrade::Stop {
+                instrument_id: btc_id(),
                 side: OrderSide::Sell,
                 amount: Some("0.5".into()),
                 trigger: "48500".into(),
@@ -2114,6 +2390,7 @@ mod tests {
                 reduce_only: true,
             },
             StrategyTrade::Take {
+                instrument_id: btc_id(),
                 side: OrderSide::Sell,
                 amount: "0.5".into(),
                 trigger: "52500".into(),
@@ -2121,6 +2398,7 @@ mod tests {
                 reduce_only: true,
             },
             StrategyTrade::Scale {
+                instrument_id: btc_id(),
                 side: OrderSide::Buy,
                 amount: "1.0".into(),
                 slices: 5,
@@ -2130,6 +2408,7 @@ mod tests {
                 reduce_only: false,
             },
             StrategyTrade::Twap {
+                instrument_id: btc_id(),
                 side: OrderSide::Buy,
                 amount: "2.0".into(),
                 minutes: 30,
@@ -2137,6 +2416,7 @@ mod tests {
                 reduce_only: false,
             },
             StrategyTrade::Trailing {
+                instrument_id: btc_id(),
                 side: OrderSide::Sell,
                 amount: "0.3".into(),
                 distance: "250".into(),
@@ -2144,26 +2424,34 @@ mod tests {
                 reduce_only: true,
             },
             StrategyTrade::Cancel {
+                instrument_id: btc_id(),
                 order_id: "O-123".into(),
             },
             StrategyTrade::Amend {
+                instrument_id: btc_id(),
                 order_id: "O-123".into(),
                 price: Some("50100".into()),
                 amount: Some("0.25".into()),
             },
-            StrategyTrade::CancelAll {},
+            StrategyTrade::CancelAll {
+                instrument_id: btc_id(),
+            },
             StrategyTrade::CancelTwap {
+                instrument_id: btc_id(),
                 twap_id: "TWAP-9".into(),
             },
             StrategyTrade::Close {
+                instrument_id: btc_id(),
                 amount: Some("0.5".into()),
             },
             StrategyTrade::Protect {
+                instrument_id: btc_id(),
                 amount: None,
                 sl: "48000".into(),
                 tp: "53000".into(),
             },
             StrategyTrade::Batch {
+                instrument_id: btc_id(),
                 orders: vec![
                     StrategyBatchOrder::Market {
                         side: OrderSide::Buy,
@@ -2288,7 +2576,6 @@ mod tests {
                 param_schema: BTreeMap::new(),
                 initial_params: BTreeMap::new(),
                 commands: Vec::new(),
-                capabilities: BTreeSet::new(),
             },
             WireReply::Completed {
                 logs: vec!["line 1".into(), "line 2".into()],
@@ -2344,12 +2631,11 @@ mod tests {
             let mut writer = SyncWireWriter::new(&mut wire_bytes);
             writer
                 .write_request(&WireRequest::Start {
-                    instrument_id: btc_id(),
+                    session: Session::all(btc_id()),
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: vec![],
                     initial_params: BTreeMap::new(),
-                    capabilities: BTreeSet::new(),
                 })
                 .unwrap();
             writer
@@ -2392,12 +2678,11 @@ mod tests {
                 let mut writer = AsyncWireWriter::new(client);
                 writer
                     .write_request(&WireRequest::Start {
-                        instrument_id: btc_id(),
+                        session: Session::all(btc_id()),
                         bar_type: None,
                         indicator_bars: BTreeMap::new(),
                         bar_type_table: vec![],
                         initial_params: BTreeMap::new(),
-                        capabilities: BTreeSet::new(),
                     })
                     .await
                     .unwrap();
@@ -2441,7 +2726,11 @@ mod tests {
         let existing_bt =
             BarType::from_str("ETH-USD-PERP.HYPERLIQUID-1-MINUTE-MID-EXTERNAL").unwrap();
         let mut ctx = WireContext::default();
-        ctx.bind(existing_id, vec![existing_bt]);
+        {
+            let mut session = Session::all(existing_id);
+            session.session_id = 1;
+            ctx.install(session, vec![existing_bt]).unwrap();
+        }
         let before = ctx.clone();
 
         // Construct an oversized Start (> 4 MiB) via huge indicator_bars keys.
@@ -2449,12 +2738,11 @@ mod tests {
         let mut indicator_bars = BTreeMap::new();
         indicator_bars.insert("k".repeat(MAX_WIRE_FRAME_BYTES + 128), bt);
         let req = WireRequest::Start {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: Some(bt),
             indicator_bars,
             bar_type_table: vec![bt],
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
 
         let mut buf = Vec::new();
@@ -2475,19 +2763,22 @@ mod tests {
 
         let existing_id = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
         let mut reader_ctx = WireContext::default();
-        reader_ctx.bind(existing_id, vec![]);
+        {
+            let mut session = Session::all(existing_id);
+            session.session_id = 1;
+            reader_ctx.install(session, vec![]).unwrap();
+        }
         let before = reader_ctx.clone();
 
         // 1. Mismatched bar_type_table (wrong order relative to build_bar_type_table).
         let mut indicator_bars = BTreeMap::new();
         indicator_bars.insert("5m".into(), bt5);
         let wrong_order = WireStartPayload {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: Some(bt1),
             indicator_bars: indicator_bars.clone(),
             bar_type_table: vec![bt5, bt1],
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&wrong_order).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2497,12 +2788,11 @@ mod tests {
 
         // 2. Missing entry in bar_type_table.
         let missing_entry = WireStartPayload {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: Some(bt1),
             indicator_bars,
             bar_type_table: vec![bt1],
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&missing_entry).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2514,12 +2804,11 @@ mod tests {
         let mut foreign_bars = BTreeMap::new();
         foreign_bars.insert("1m".into(), foreign_bt);
         let foreign_start = WireStartPayload {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: None,
             indicator_bars: foreign_bars,
             bar_type_table: vec![foreign_bt],
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
         let payload = rmp_serde::to_vec_named(&foreign_start).unwrap();
         let err = decode_request_payload(TYPE_START, FLAG_MSGPACK, &payload, &mut reader_ctx)
@@ -2533,8 +2822,16 @@ mod tests {
         let bt = sample_bar_type("1-MINUTE");
         let mut writer_ctx = WireContext::default();
         let mut reader_ctx = WireContext::default();
-        writer_ctx.bind(btc_id(), vec![bt]);
-        reader_ctx.bind(btc_id(), vec![bt]);
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            writer_ctx.install(session, vec![bt]).unwrap();
+        }
+        {
+            let mut session = Session::all(btc_id());
+            session.session_id = 1;
+            reader_ctx.install(session, vec![bt]).unwrap();
+        }
 
         let bar = Bar::new(
             bt,
@@ -2567,12 +2864,11 @@ mod tests {
 
         // Request: Start with 1 trailing byte
         let start = WireRequest::Start {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: None,
             indicator_bars: BTreeMap::new(),
             bar_type_table: vec![],
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         };
         encode_request_frame(&mut raw, &start, &mut ctx).unwrap();
         raw.push(0x00);
@@ -2583,7 +2879,7 @@ mod tests {
         assert!(
             matches!(err, WireError::InvalidPayload(ref msg) if msg.contains("trailing bytes"))
         );
-        assert_eq!(decode_ctx.instrument_id, None);
+        assert_eq!(decode_ctx.session, None);
 
         // Request: QueryResult with trailing bytes
         let qres = WireRequest::QueryResult {
@@ -2726,7 +3022,7 @@ mod tests {
     }
 
     #[test]
-    fn t1_2_ready_update_params_and_invoke_command_roundtrip_and_compat() {
+    fn ready_update_params_and_invoke_command_roundtrip() {
         use crate::strategy::{
             StrategyCustomCommandArgSpec, StrategyCustomCommandSpec, StrategyParamSpec,
             StrategyParamType,
@@ -2774,7 +3070,6 @@ mod tests {
             param_schema,
             initial_params: initial_params.clone(),
             commands,
-            capabilities: crate::strategy::runner_default_capabilities(),
         };
         let mut buf = Vec::new();
         encode_reply_frame(&mut buf, &ready).unwrap();
@@ -2786,16 +3081,16 @@ mod tests {
         );
 
         // Backwards compatibility: older Ready payload without new fields still decodes.
-        let legacy_ready_bytes = rmp_serde::to_vec_named(&json!({
+        let minimal_ready_bytes = rmp_serde::to_vec_named(&json!({
             "callbacks": {"quote": true, "trade": false, "book_deltas": false, "bar": false},
             "indicators": {"inputs": {"quote": false, "trade": false, "book_deltas": false, "bar": false}, "timeframes": []},
             "execution_callbacks": false
         }))
         .unwrap();
-        let decoded_legacy =
-            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &legacy_ready_bytes).unwrap();
+        let decoded_minimal =
+            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &minimal_ready_bytes).unwrap();
         assert!(matches!(
-            decoded_legacy,
+            decoded_minimal,
             WireReply::Ready {
                 ref param_schema,
                 ref initial_params,
@@ -2806,16 +3101,21 @@ mod tests {
 
         let mut ctx = WireContext::default();
         let start = WireRequest::Start {
-            instrument_id: btc_id(),
+            session: Session::all(btc_id()),
             bar_type: None,
             indicator_bars: BTreeMap::new(),
             bar_type_table: vec![],
             initial_params: initial_params.clone(),
-            capabilities: crate::strategy::host_default_capabilities(),
         };
         encode_request_frame(&mut buf, &start, &mut ctx).unwrap();
         assert_eq!(
-            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut ctx).unwrap(),
+            decode_request_payload(
+                buf[2],
+                buf[3],
+                &buf[WIRE_HEADER_BYTES..],
+                &mut WireContext::default()
+            )
+            .unwrap(),
             start
         );
 
@@ -2871,106 +3171,21 @@ mod tests {
     }
 
     #[test]
-    fn capability_negotiation_all_four_peer_combinations_and_legacy_wire_frames() {
-        use crate::strategy::{
-            CAPABILITY_SMART_ORDERS, SmartOrderEvent, host_default_capabilities,
-            negotiate_capabilities, runner_default_capabilities,
-        };
-
-        // 1. Legacy v1 Start frame (omitting `capabilities`) decodes with empty capabilities.
-        let legacy_start_bytes = rmp_serde::to_vec_named(&json!({
-            "instrument_id": "BTC-USD-PERP.HYPERLIQUID"
-        }))
-        .unwrap();
-        let mut ctx = WireContext::default();
-        let decoded_legacy_start =
-            decode_request_payload(TYPE_START, FLAG_MSGPACK, &legacy_start_bytes, &mut ctx)
-                .unwrap();
-        let legacy_host_caps = match decoded_legacy_start {
-            WireRequest::Start { capabilities, .. } => {
-                assert!(capabilities.is_empty());
-                capabilities
-            }
-            other => panic!("expected Start, got {other:?}"),
-        };
-
-        // 2. Legacy v1 Ready frame (omitting `capabilities`) decodes with empty capabilities.
-        let legacy_ready_bytes = rmp_serde::to_vec_named(&json!({
-            "callbacks": {"quote": true, "trade": false, "book_deltas": false, "bar": false},
-            "indicators": {"inputs": {"quote": false, "trade": false, "book_deltas": false, "bar": false}, "timeframes": []},
-            "execution_callbacks": true
-        }))
-        .unwrap();
-        let decoded_legacy_ready =
-            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &legacy_ready_bytes).unwrap();
-        let legacy_runner_caps = match decoded_legacy_ready {
-            WireReply::Ready { capabilities, .. } => {
-                assert!(capabilities.is_empty());
-                capabilities
-            }
-            other => panic!("expected Ready, got {other:?}"),
-        };
-
-        // 3. New host & new runner frames encode and decode `smart_orders` capability cleanly.
-        let new_host_caps = host_default_capabilities();
-        let new_runner_caps = runner_default_capabilities();
-        assert!(new_host_caps.contains(CAPABILITY_SMART_ORDERS));
-        assert!(new_runner_caps.contains(CAPABILITY_SMART_ORDERS));
-
+    fn v2_rejects_legacy_peers_and_roundtrips_smart_orders() {
+        use crate::strategy::SmartOrderEvent;
         let mut buf = Vec::new();
         let mut enc_ctx = WireContext::default();
-        let new_start = WireRequest::Start {
-            instrument_id: btc_id(),
-            bar_type: None,
-            indicator_bars: BTreeMap::new(),
-            bar_type_table: vec![],
-            initial_params: BTreeMap::new(),
-            capabilities: new_host_caps.clone(),
-        };
-        encode_request_frame(&mut buf, &new_start, &mut enc_ctx).unwrap();
-        // Legacy peer struct without `capabilities` field decodes new Start frame cleanly.
-        #[derive(Deserialize)]
-        struct LegacyStartPayload {
-            instrument_id: InstrumentId,
-        }
-        let legacy_view: LegacyStartPayload =
-            decode_msgpack_exact(&buf[WIRE_HEADER_BYTES..]).unwrap();
-        assert_eq!(legacy_view.instrument_id, btc_id());
-
-        // When talking to a legacy runner (empty capabilities), new host omits `capabilities` key!
-        let compat_start = WireRequest::Start {
-            instrument_id: btc_id(),
-            bar_type: None,
-            indicator_bars: BTreeMap::new(),
-            bar_type_table: vec![],
-            initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
-        };
-        let mut compat_ctx = WireContext::default();
-        encode_request_frame(&mut buf, &compat_start, &mut compat_ctx).unwrap();
-        let compat_map: serde_json::Value =
-            decode_msgpack_exact(&buf[WIRE_HEADER_BYTES..]).unwrap();
-        assert!(
-            compat_map.get("capabilities").is_none(),
-            "empty capabilities must be omitted on wire for legacy v1 framing: {compat_map}"
-        );
-
-        // 4. All 4 combinations: (new,new), (new,old), (old,new), (old,old).
-        let nn = negotiate_capabilities(&new_host_caps, &new_runner_caps);
-        assert!(nn.contains(CAPABILITY_SMART_ORDERS));
-
-        let no = negotiate_capabilities(&new_host_caps, &legacy_runner_caps);
-        assert!(no.is_empty());
-
-        let on = negotiate_capabilities(&legacy_host_caps, &new_runner_caps);
-        assert!(on.is_empty());
-
-        let oo = negotiate_capabilities(&legacy_host_caps, &legacy_runner_caps);
-        assert!(oo.is_empty());
+        let old = rmp_serde::to_vec_named(&json!({"instrument_id":btc_id()})).unwrap();
+        assert!(decode_request_payload(TYPE_START, FLAG_MSGPACK, &old, &mut enc_ctx).is_err());
+        assert!(matches!(
+            parse_header([WIRE_MAGIC, 1, TYPE_READY, FLAG_MSGPACK, 0, 0, 0, 0]),
+            Err(WireError::UnsupportedVersion(1))
+        ));
 
         // 5. Smart-order trade, query, and parent lifecycle event round-trip cleanly on new peers.
         for trade in [
             StrategyTrade::Chase {
+                instrument_id: btc_id(),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 target: "50100".into(),
@@ -2979,6 +3194,7 @@ mod tests {
                 reduce_only: false,
             },
             StrategyTrade::Swarm {
+                instrument_id: btc_id(),
                 side: OrderSide::Sell,
                 amount: "0.02".into(),
                 slices: 4,
@@ -2989,6 +3205,7 @@ mod tests {
                 reduce_only: false,
             },
             StrategyTrade::LocalTwap {
+                instrument_id: btc_id(),
                 side: OrderSide::Buy,
                 amount: "0.03".into(),
                 slices: 3,
@@ -2997,10 +3214,11 @@ mod tests {
                 reduce_only: true,
             },
             StrategyTrade::CancelAlgo {
+                instrument_id: btc_id(),
                 parent_id: "ALGO-1-abcdef".into(),
             },
         ] {
-            assert!(trade.requires_smart_orders_capability());
+            assert!(trade.is_smart_order());
             let reply = WireReply::Trade {
                 id: 1,
                 trade: trade.clone(),
@@ -3019,9 +3237,7 @@ mod tests {
                 instrument: Some("BTC".into()),
             },
         };
-        assert!(
-            matches!(&algos_query, WireReply::Query { query, .. } if query.requires_smart_orders_capability())
-        );
+        assert!(matches!(&algos_query, WireReply::Query { query, .. } if query.is_smart_order()));
         encode_reply_frame(&mut buf, &algos_query).unwrap();
         assert_eq!(
             decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
@@ -3064,5 +3280,133 @@ mod tests {
                 .unwrap(),
             exec_req
         );
+    }
+
+    #[test]
+    fn indexed_session_preserves_interleaving_and_rejects_stale_frames() {
+        let btc = btc_id();
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut s = Session::all(btc);
+        s.instrument_table.push(eth);
+        s.subscriptions.push(s.subscriptions[0]);
+        s.roles = vec![("leader".into(), 0), ("target".into(), 1)];
+        s.tradable_indices = vec![1];
+        let cancel = |instrument_id| StrategyTrade::CancelAll { instrument_id };
+        assert!(!s.authorize(&cancel(btc)));
+        assert!(s.authorize(&cancel(eth)));
+        let mut ctx = WireContext::default();
+        let mut peer = WireContext::default();
+        let mut raw = vec![];
+        let start = WireRequest::Start {
+            session: s.clone(),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: vec![],
+            initial_params: BTreeMap::new(),
+        };
+        encode_request_frame(&mut raw, &start, &mut ctx).unwrap();
+        assert_eq!(
+            decode_request_payload(raw[2], raw[3], &raw[8..], &mut peer).unwrap(),
+            start
+        );
+        assert!(encode_request_frame(&mut raw, &start, &mut ctx).is_err());
+        for id in [eth, btc, eth] {
+            let ts = 123_u64.into();
+            let px = Price::from("3000");
+            let size = Quantity::from("1");
+            for frame in [
+                WireRequest::Quote(QuoteTick::new(
+                    id,
+                    px,
+                    Price::from("3001"),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )),
+                WireRequest::TradeTick(TradeTick::new(
+                    id,
+                    px,
+                    size,
+                    AggressorSide::Buy,
+                    TradeId::new("001"),
+                    ts,
+                    ts,
+                )),
+                WireRequest::BookDeltas(Box::new(OrderBookDeltas::new(
+                    id,
+                    vec![OrderBookDelta::clear(id, 1, ts, ts)],
+                ))),
+            ] {
+                encode_request_frame(&mut raw, &frame, &mut ctx).unwrap();
+                assert_eq!(&raw[8..10], &u16::from(id == eth).to_le_bytes());
+                assert_eq!(
+                    decode_request_payload(raw[2], raw[3], &raw[8..], &mut peer).unwrap(),
+                    frame
+                );
+                let mut wrong = WireContext::default();
+                let mut next = s.clone();
+                next.session_id ^= 42;
+                wrong.install(next, vec![]).unwrap();
+                assert!(decode_request_payload(raw[2], raw[3], &raw[8..], &mut wrong).is_err());
+                raw[8] = 2;
+                assert!(decode_request_payload(raw[2], raw[3], &raw[8..], &mut peer).is_err());
+            }
+        }
+        let mut bad = s.clone();
+        bad.instrument_table[1] = btc;
+        assert!(bad.validate(&[]).is_err());
+        bad = s.clone();
+        bad.tradable_indices.push(1);
+        assert!(bad.validate(&[]).is_err());
+        bad = s.clone();
+        bad.subscriptions.pop();
+        assert!(bad.validate(&[]).is_err());
+        bad = s.clone();
+        bad.tradable_indices[0] = 2;
+        assert!(bad.validate(&[]).is_err());
+        let bt = sample_bar_type("1-MINUTE");
+        let et: BarType = "ETH-USD-PERP.HYPERLIQUID-1-MINUTE-MID-EXTERNAL".into();
+        let mut peer = WireContext::default();
+        let mut writer = WireContext::default();
+        let inputs = BTreeMap::from([(format!("{btc}/1m"), bt), (format!("{eth}/1m"), et)]);
+        let table = vec![bt, et];
+        validate_bar_bindings(&s, None, &inputs, &table).unwrap();
+        for key in ["1m".into(), format!("{eth}/5m"), format!("{btc}/1m")] {
+            assert!(validate_bar_bindings(&s, None, &BTreeMap::from([(key, et)]), &[et]).is_err());
+        }
+        writer.install(s.clone(), table.clone()).unwrap();
+        peer.install(s.clone(), table).unwrap();
+        let p = Price::from("100");
+        let bar = WireRequest::Bar(Bar::new(
+            et,
+            p,
+            p,
+            p,
+            p,
+            Quantity::from("1"),
+            1.into(),
+            1.into(),
+        ));
+        encode_request_frame(&mut raw, &bar, &mut writer).unwrap();
+        assert_eq!(&raw[8..10], &1u16.to_le_bytes());
+        assert_eq!(
+            decode_request_payload(raw[2], raw[3], &raw[8..], &mut peer).unwrap(),
+            bar
+        );
+        assert!(
+            encode_request_frame(
+                &mut raw,
+                &WireRequest::InputGap {
+                    instrument_id: btc,
+                    source: InputGap::Bar(et)
+                },
+                &mut writer
+            )
+            .is_err()
+        );
+        bad = s;
+        bad.roles[0].1 = 1;
+        assert!(bad.validate(&[]).is_err());
     }
 }
