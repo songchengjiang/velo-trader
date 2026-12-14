@@ -97,6 +97,7 @@ use ustr::Ustr;
 use crate::{
     common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
     http::models::HyperliquidExchangePlaceOrderRequest,
+    websocket::ExecutionReport,
 };
 
 pub const DEDUP_CAPACITY: usize = 10_000;
@@ -257,6 +258,8 @@ pub struct WsDispatchState {
     /// Corrective reduce queued by the cancel-replace promotion, keyed by
     /// client order id. Drained by the WS loop.
     pub pending_corrective: DashMap<ClientOrderId, CorrectiveReduce>,
+    query_reports: Mutex<Vec<ExecutionReport>>,
+    query_report_notify: tokio::sync::Notify,
     released_cancels: Mutex<Vec<OrderStatusReport>>,
     released_cancel_notify: tokio::sync::Notify,
     clearing: AtomicBool,
@@ -281,6 +284,8 @@ impl Default for WsDispatchState {
             order_filled_qty_by_venue: Mutex::new(AHashMap::new()),
             pending_rejections: Mutex::new(AHashMap::new()),
             pending_corrective: DashMap::new(),
+            query_reports: Mutex::new(Vec::new()),
+            query_report_notify: tokio::sync::Notify::new(),
             released_cancels: Mutex::new(Vec::new()),
             released_cancel_notify: tokio::sync::Notify::new(),
             clearing: AtomicBool::new(false),
@@ -649,6 +654,29 @@ impl WsDispatchState {
 
         chain.held_cancel = Some(report.clone());
         true
+    }
+
+    pub(crate) fn ioc_post_total(&self, cid: &ClientOrderId) -> Option<(VenueOrderId, Quantity)> {
+        self.pending_rejections
+            .lock()
+            .get(cid)
+            .filter(|r| r.cancel_reason.as_deref() == Some(IOC_POST_REMAINDER))
+            .map(|r| (r.venue_order_id, r.filled_qty))
+    }
+
+    pub(crate) fn queue_query_reports(&self, reports: impl IntoIterator<Item = ExecutionReport>) {
+        self.query_reports.lock().extend(reports);
+        self.query_report_notify.notify_one();
+    }
+
+    pub(crate) async fn recv_query_reports(&self) -> Vec<ExecutionReport> {
+        loop {
+            let reports = std::mem::take(&mut *self.query_reports.lock());
+            if !reports.is_empty() {
+                return reports;
+            }
+            self.query_report_notify.notified().await;
+        }
     }
 
     pub(crate) fn release_cancel(

@@ -50,6 +50,14 @@ pub struct Order {
 }
 
 impl Order {
+    pub fn clipped_ioc(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot.quantity -= self.remaining;
+        snapshot.remaining = Decimal::ZERO;
+        snapshot.status = "filled";
+        snapshot
+    }
+
     fn wire(&self) -> Value {
         json!({
             "coin": "BTC", "side": self.side, "limitPx": self.price.to_string(),
@@ -85,8 +93,10 @@ struct Ledger {
     rate_limited_markets: Vec<String>,
     counts: Counts,
     orders: BTreeMap<u64, Order>,
+    order_status_override: Option<Order>,
     historical_sample: Vec<Value>,
     fills: BTreeMap<u64, Value>,
+    fill_fee: &'static str,
     twaps: Vec<Value>,
     signed_qty: Decimal,
     avg_entry_px: Decimal,
@@ -95,6 +105,8 @@ struct Ledger {
     twap_history_seen: bool,
     block_position_details: bool,
     next_ioc_fill: Option<Decimal>,
+    split_ioc: bool,
+    hide_fills: bool,
 }
 
 impl Ledger {
@@ -164,7 +176,7 @@ impl Ledger {
             "coin": "BTC", "px": order.price.to_string(), "sz": quantity.to_string(),
             "side": order.side, "time": time, "startPosition": start.to_string(),
             "dir": dir, "closedPnl": "0.0", "hash": hash,
-            "oid": oid, "crossed": true, "fee": "0.0", "tid": wire_tid,
+            "oid": oid, "crossed": true, "fee": self.fill_fee, "tid": wire_tid,
             "feeToken": "USDC", "cloid": order.cloid
         });
         self.fills.insert(tid, fill.clone());
@@ -188,7 +200,7 @@ impl Ledger {
 
     fn record_ioc_snapshot(&mut self, feed: &str, rows: &[Value]) {
         let keys: Vec<_> = rows.iter().filter(|row| row["order"]["tif"] == "Ioc").map(|row| {
-            json!({"oid": row["order"]["oid"], "cloid": row["order"]["cloid"], "status": row["status"], "remaining": row["order"]["sz"]})
+            json!({"oid": row["order"]["oid"], "cloid": row["order"]["cloid"], "status": row["status"], "remaining": row["order"]["sz"], "origSz": row["order"]["origSz"]})
         }).collect();
         if !keys.is_empty() {
             self.record(json!({"event": "ioc_snapshot", "feed": feed, "orders": keys}));
@@ -233,7 +245,13 @@ impl Ledger {
                     self.orders.insert(oid, order);
                     if is_ioc {
                         let filled = self.next_ioc_fill.take().unwrap_or(quantity);
-                        let fill = self.fill(oid, oid + 100_000, filled);
+                        let fill = if self.split_ioc {
+                            let half = filled / Decimal::TWO;
+                            self.fill(oid, oid + 100_000, half);
+                            self.fill(oid, oid + 100_001, half)
+                        } else {
+                            self.fill(oid, oid + 100_000, filled)
+                        };
                         self.terminal(
                             oid,
                             if filled == quantity {
@@ -337,6 +355,12 @@ impl Ledger {
             "l2Book" => {
                 let mut snapshot = book(now_ms());
                 snapshot["coin"] = request["coin"].clone();
+                if snapshot["coin"] == "BTC" {
+                    self.record(json!({
+                        "event": "btc_quote", "time": snapshot["time"],
+                        "bid": snapshot["levels"][0][0]["px"], "ask": snapshot["levels"][1][0]["px"]
+                    }));
+                }
                 snapshot
             }
             "clearinghouseState" => {
@@ -377,8 +401,9 @@ impl Ledger {
             "orderStatus" => {
                 let target = &request["oid"];
                 match self
-                    .orders
-                    .values()
+                    .order_status_override
+                    .iter()
+                    .chain(self.orders.values())
                     .find(|o| *target == o.oid || *target == o.cloid)
                 {
                     Some(order) => {
@@ -398,6 +423,10 @@ impl Ledger {
                     .collect();
                 self.record_ioc_snapshot("historicalOrders", &history);
                 json!(history)
+            }
+            "userFills" | "userFillsByTime" if self.hide_fills => {
+                self.record(json!({"event":"fills_unavailable"}));
+                json!([])
             }
             "userFills" | "userFillsByTime" => {
                 if !self.fills.is_empty() {
@@ -477,8 +506,10 @@ impl Venue {
             rate_limited_markets: Vec::new(),
             counts: Counts::default(),
             orders: BTreeMap::new(),
+            order_status_override: None,
             historical_sample: vec![],
             fills: BTreeMap::new(),
+            fill_fee: "0.0",
             twaps: vec![],
             signed_qty: Decimal::ZERO,
             avg_entry_px: Decimal::ZERO,
@@ -487,6 +518,8 @@ impl Venue {
             twap_history_seen: false,
             block_position_details: false,
             next_ioc_fill: None,
+            split_ioc: false,
+            hide_fills: false,
         }));
         let (snapshot_hold, snapshots) = watch::channel(false);
         let (position_hold, positions) = watch::channel(false);
@@ -555,6 +588,16 @@ impl Venue {
         self.ledger.lock().unwrap().lose_order_replies += 1;
     }
 
+    // Override only the single-order lookup, keeping the submitted terms,
+    // trade ledger and account-wide history intact.
+    pub fn override_order_status(&self, snapshot: Order) {
+        self.ledger.lock().unwrap().order_status_override = Some(snapshot);
+    }
+
+    pub fn set_fill_fee(&self, fee: &'static str) {
+        self.ledger.lock().unwrap().fill_fee = fee;
+    }
+
     pub fn hold_cancels(&self, hold: bool) {
         self.ledger.lock().unwrap().hold_cancels = hold;
     }
@@ -609,6 +652,35 @@ impl Venue {
 
     pub fn partial_next_ioc(&self, quantity: Decimal) {
         self.ledger.lock().unwrap().next_ioc_fill = Some(quantity);
+    }
+
+    pub fn split_ioc_without_fill_history(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.fill_fee = "0.00123";
+        ledger.split_ioc = true;
+        ledger.hide_fills = true;
+    }
+
+    pub fn restore_fill_history(&self) {
+        self.ledger.lock().unwrap().hide_fills = false;
+    }
+
+    pub fn add_unlisted_fill(&self, oid: u64) {
+        let tid = oid + 200_000;
+        let fill = json!({
+            "coin": "retired:OLD", "px": "5.0", "sz": "1.0", "side": "B",
+            "time": now_ms(), "startPosition": "0", "dir": "Open Long",
+            "closedPnl": "0.0", "hash": format!("0x{tid:064x}"), "oid": oid,
+            "crossed": true, "fee": "0.00123", "tid": tid, "feeToken": "USDC"
+        });
+        assert!(
+            self.ledger
+                .lock()
+                .unwrap()
+                .fills
+                .insert(tid, fill)
+                .is_none()
+        );
     }
 
     pub fn hold_ioc_ack(&self, hold: bool) {
