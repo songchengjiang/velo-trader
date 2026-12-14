@@ -7111,9 +7111,13 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "nautilus-core",
  "nautilus-model",
  "parquet",
  "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "velo-venues-core",
 ]

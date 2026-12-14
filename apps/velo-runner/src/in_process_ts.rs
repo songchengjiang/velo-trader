@@ -35,7 +35,7 @@ use velo_command::{
         StrategyParamSpec, StrategyParamType, StrategyQuery, StrategyQueryResult, StrategyState,
         StrategyStatus, StrategyTrade, StrategyTradeResult,
     },
-    strategy_wire::build_bar_type_table,
+    strategy_wire::{Session, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_host::SharedReplaySmartOrders,
@@ -54,7 +54,14 @@ use velo_ts_runtime::{
     read_source,
 };
 
-type QueuedTradeList = Rc<RefCell<Vec<(u32, Option<u32>, StrategyTrade)>>>;
+// The completion source owns the original session ID. Request numbering
+// starts at one again for every new strategy instance.
+#[derive(Default)]
+struct SessionTrades {
+    session_id: u64,
+    trades: RefCell<Vec<(u32, Option<u32>, StrategyTrade)>>,
+}
+type QueuedTradeList = Rc<SessionTrades>;
 
 type SharedStrategySmartOrders = Rc<RefCell<Option<(SharedReplaySmartOrders, u64, u64)>>>;
 
@@ -121,8 +128,14 @@ impl StrategyHostChannel for InProcessChannel {
     }
 
     fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+        trade
+            .check_target(self.instrument.id())
+            .map_err(|e| io::Error::other(e.message))?;
         let id = self.allocate_id()?;
-        self.emitted_trades.borrow_mut().push((id, after, trade));
+        self.emitted_trades
+            .trades
+            .borrow_mut()
+            .push((id, after, trade));
         Ok(id)
     }
 }
@@ -257,7 +270,11 @@ impl InProcessBacktestStepHandlerFactory {
         }
 
         let tokio_rt = tokio::runtime::Builder::new_current_thread().build()?;
-        let emitted_trades: QueuedTradeList = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session::all(self.instrument.id());
+        let emitted_trades = Rc::new(SessionTrades {
+            session_id: session.session_id,
+            ..Default::default()
+        });
         let smart_orders: SharedStrategySmartOrders = Rc::new(RefCell::new(None));
         let channel_impl = Rc::new(RefCell::new(InProcessChannel::new(
             Rc::clone(&cache_rc),
@@ -320,7 +337,7 @@ impl InProcessBacktestStepHandlerFactory {
             quote: callbacks.quote || indicators.inputs.quote,
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: callbacks.bar || indicators.inputs.bar,
+            bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
         };
         let instrument_id = self.instrument.id();
         let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
@@ -338,12 +355,11 @@ impl InProcessBacktestStepHandlerFactory {
             finished: false,
         };
 
-        match handler.run_start(
-            instrument_id,
-            self.bar_type,
-            self.indicator_bars,
-            initial_params,
-        ) {
+        session.subscriptions[0] = StrategyMarketCallbacks {
+            bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
+            ..subscribed
+        };
+        match handler.run_start(session, self.bar_type, self.indicator_bars, initial_params) {
             Ok((start_logs, start_cmds)) => {
                 let resolved_params = handler.runtime.params().clone();
                 let resolved_version = handler.runtime.param_version();
@@ -429,7 +445,7 @@ pub struct InProcessBacktestStepHandler {
 
 impl InProcessBacktestStepHandler {
     fn drain_emitted_trades(&self) -> Vec<(u32, Option<u32>, StrategyTrade)> {
-        std::mem::take(&mut *self.emitted_trades.borrow_mut())
+        std::mem::take(&mut *self.emitted_trades.trades.borrow_mut())
     }
 
     fn complete_trade_sync(
@@ -440,9 +456,9 @@ impl InProcessBacktestStepHandler {
         result: StrategyTradeResult,
     ) -> io::Result<BacktestCallbackOutcome> {
         let logs = tokio_rt
-            .block_on(runtime.complete_trade(id, &result))
+            .block_on(runtime.complete_trade(emitted_trades.session_id, id, &result))
             .map_err(io::Error::other)?;
-        let queued_trades = std::mem::take(&mut *emitted_trades.borrow_mut());
+        let queued_trades = std::mem::take(&mut *emitted_trades.trades.borrow_mut());
         Ok(BacktestCallbackOutcome {
             logs,
             queued_trades,
@@ -451,17 +467,18 @@ impl InProcessBacktestStepHandler {
 
     fn run_start(
         &mut self,
-        instrument_id: nautilus_model::identifiers::InstrumentId,
+        session: Session,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
         let mut logs = self
             .tokio_rt
-            .block_on(self.runtime.start_with_params(
-                instrument_id,
+            .block_on(self.runtime.start_session(
+                session,
                 bar_type,
-                indicator_bars,
+                indicator_bars.clone(),
+                build_bar_type_table(bar_type, &indicator_bars),
                 initial_params,
             ))
             .map_err(io::Error::other)?;
@@ -864,5 +881,77 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
+
+    #[test]
+    fn in_process_old_completion_cannot_settle_reused_trade_id() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
+            .unwrap()
+            .instrument()
+            .clone();
+        let start = |session_id| {
+            let mut session = Session::all(instrument.id());
+            session.session_id = session_id;
+            let queue = Rc::new(SessionTrades {
+                session_id,
+                ..Default::default()
+            });
+            let channel: SharedChannel = Rc::new(RefCell::new(InProcessChannel::new(
+                Rc::default(),
+                StrategyId::from("VELO-RESTART-101"),
+                instrument.clone(),
+                Rc::default(),
+                queue.clone(),
+                8,
+            )));
+            let (mut runtime, _, _) = rt
+                .block_on(StrategyRuntime::new(
+                    std::path::Path::new("session.ts"),
+                    r#"export default {on_start(ctx) {
+                    ctx.trade.market({side:"BUY",amount:"1"}).then(data=>ctx.log("receipt:"+data));
+                }}"#,
+                    Some(channel),
+                    None,
+                ))
+                .unwrap();
+            rt.block_on(runtime.start_session(
+                session,
+                None,
+                BTreeMap::new(),
+                vec![],
+                BTreeMap::new(),
+            ))
+            .unwrap();
+            let pending = queue.trades.take();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, 1);
+            (runtime, queue)
+        };
+        let (previous, old) = start(1);
+        drop(previous);
+        let (mut current, new) = start(2);
+        let settle = |runtime: &mut StrategyRuntime, queue: &QueuedTradeList, n: i32| {
+            InProcessBacktestStepHandler::complete_trade_sync(
+                runtime,
+                &rt,
+                queue,
+                1,
+                StrategyTradeResult::Ok {
+                    data: n.into(),
+                    dependency_succeeded: true,
+                },
+            )
+        };
+        assert!(settle(&mut current, &old, 42).is_err());
+        assert_eq!(settle(&mut current, &new, 43).unwrap().logs, ["receipt:43"]);
     }
 }

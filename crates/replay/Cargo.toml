@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+nautilus-core.workspace = true
 arrow-array = "60.2"
 arrow-schema = "60.2"
 nautilus-model.workspace = true

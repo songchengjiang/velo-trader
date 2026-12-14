@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::{self, Write as _},
     fs::File,
     io::Read,
@@ -27,14 +27,14 @@ use oxc::{
     transformer::{TransformOptions, Transformer},
 };
 use serde_json::Value;
+use velo_command::strategy_wire::{InputGap, Session, build_bar_type_table};
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        CAPABILITY_SMART_ORDERS, SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec,
-        StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
-        runner_default_capabilities, validate_command_args, validate_command_specs,
-        validate_param_schema, validate_param_updates,
+        SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec, StrategyExecutionEvent,
+        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
+        StrategyQueryResult, StrategyTrade, StrategyTradeResult, validate_command_args,
+        validate_command_specs, validate_param_schema, validate_param_updates,
     },
 };
 
@@ -81,12 +81,19 @@ fn op_strategy_trade(
 ) -> Result<u32, JsErrorBox> {
     let trade = serde_json::from_str::<StrategyTrade>(&trade)
         .map_err(|error| JsErrorBox::type_error(format!("Invalid strategy trade: {error}")))?;
+
     let channel = state
         .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
     channel
         .borrow_mut()
-        .trade(trade, (after != 0).then_some(after))
+        .submit(
+            state
+                .try_borrow::<Session>()
+                .ok_or_else(|| JsErrorBox::type_error("Unbound session"))?,
+            trade,
+            (after != 0).then_some(after),
+        )
         .map_err(|error| JsErrorBox::generic(error.to_string()))
 }
 
@@ -763,8 +770,8 @@ impl StrategyRuntime {
         ),
         String,
     > {
-        let source = transpile(path, source)?;
-        let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
+        let source = transpile(path, source, true)?;
+        let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE, false)?;
         let heap_limit_bytes = guard_config
             .as_ref()
             .map_or(HEAP_LIMIT_BYTES, |cfg| cfg.heap_limit_bytes);
@@ -1026,36 +1033,69 @@ impl StrategyRuntime {
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
-        let caps = runner_default_capabilities();
-        self.start_with_params_and_capabilities(
-            instrument_id,
+        let bars = build_bar_type_table(bar_type, &indicator_bars);
+        self.start_session(
+            Session::all(instrument_id),
             bar_type,
             indicator_bars,
+            bars,
             initial_params,
-            &caps,
         )
         .await
     }
 
-    pub async fn start_with_params_and_capabilities(
+    pub async fn start_session(
         &mut self,
-        instrument_id: InstrumentId,
+        session: Session,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
+        bars: Vec<BarType>,
         initial_params: BTreeMap<String, Value>,
-        negotiated_capabilities: &BTreeSet<String>,
     ) -> Result<Vec<String>, String> {
-        let smart_orders_enabled = negotiated_capabilities.contains(CAPABILITY_SMART_ORDERS);
+        if self.started {
+            return Err("duplicate Start".into());
+        }
+        velo_command::strategy_wire::validate_bar_bindings(
+            &session,
+            bar_type,
+            &indicator_bars,
+            &bars,
+        )
+        .map_err(|e| e.to_string())?;
+        session.validate(&bars).map_err(|e| e.to_string())?;
         let resolved_params = if initial_params.is_empty() {
             self.params.clone()
         } else {
             validate_param_updates(&self.param_schema, &self.params, &initial_params)?
         };
         let mut indicators = NativeIndicators::default();
-        for (name, declaration) in std::mem::take(&mut self.native_declarations) {
-            let indicator_bar = if declaration.get("input").and_then(Value::as_str) == Some("bar") {
+        for (name, mut declaration) in std::mem::take(&mut self.native_declarations) {
+            let target = declaration
+                .as_object_mut()
+                .ok_or("invalid indicator")?
+                .remove("instrument");
+            let instrument_id = session.resolve(
+                target
+                    .as_ref()
+                    .map(|v| v.as_str().ok_or("invalid indicator target"))
+                    .transpose()?,
+            )?;
+            let input = declaration["input"].as_str().ok_or("missing input")?;
+            session
+                .index(instrument_id, |s| match input {
+                    "bar" => s.bar,
+                    "quote" => s.quote,
+                    "book_deltas" => s.book_deltas,
+                    "trade" => s.trade,
+                    _ => false,
+                })
+                .map_err(|e| e.to_string())?;
+            let indicator_bar = if input == "bar" {
                 match declaration.get("timeframe").and_then(Value::as_str) {
-                    Some(timeframe) => indicator_bars.get(timeframe).copied(),
+                    Some(tf) => indicator_bars
+                        .get(&format!("{instrument_id}/{tf}"))
+                        .or_else(|| indicator_bars.get(tf))
+                        .copied(),
                     None => bar_type,
                 }
             } else {
@@ -1065,13 +1105,21 @@ impl StrategyRuntime {
                 .registry
                 .add(declaration, instrument_id, indicator_bar)
                 .map_err(|error| format!("Indicator '{name}': {error}"))?;
-            indicators.aliases.insert(name, id);
+            if name.is_empty() || indicators.aliases.insert(name, id).is_some() {
+                return Err("invalid or duplicate indicator alias".into());
+            }
         }
         self.params = resolved_params;
         self.param_version = 1;
         self.runtime.enter();
         let res = async {
-            self.runtime.js().op_state().borrow_mut().put(indicators);
+            {
+                let state = self.runtime.js().op_state();
+                let mut state = state.borrow_mut();
+                state.put(indicators);
+                state.put(session.clone());
+                state.put(bars);
+            }
             self.runtime.check_preconditions()?;
 
             let args = {
@@ -1086,7 +1134,12 @@ impl StrategyRuntime {
                         "indicator_bars": indicator_bars,
                         "params": self.params,
                         "param_version": self.param_version,
-                        "smart_orders_enabled": smart_orders_enabled,
+                        "session": {
+                            "instrument_table": session.instrument_table,
+                            "tradable_indices": session.tradable_indices,
+                            "roles": session.roles,
+                            "subscriptions": session.subscriptions,
+                        },
                     }),
                 )
                 .map_err(|error| error.to_string())?;
@@ -1367,6 +1420,37 @@ impl StrategyRuntime {
         res
     }
 
+    pub async fn invalidate(
+        &mut self,
+        id: InstrumentId,
+        source: InputGap,
+    ) -> Result<Vec<String>, String> {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<NativeIndicators>()
+            .registry
+            .invalidate(id, source);
+        self.runtime.enter();
+        let res = async {
+            let args = {
+                deno_core::scope!(scope, self.runtime.js());
+                let hook =
+                    v8::String::new(scope, "__input_gap").ok_or("gap hook allocation failed")?;
+                let info = serde_v8::to_v8(scope, serde_json::json!([id, source]))
+                    .map_err(|e| e.to_string())?;
+                [
+                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
+                    v8::Global::new(scope, info),
+                ]
+            };
+            self.call_logs_with_budget(&args, false).await
+        }
+        .await;
+        self.runtime.exit();
+        res
+    }
     pub async fn invoke_market(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
         let (hook, input) = match event {
             MarketEvent::Quote(quote) => ("on_quote", Input::Quote(quote)),
@@ -1374,6 +1458,45 @@ impl StrategyRuntime {
             MarketEvent::BookDeltas(deltas) => ("on_book_deltas", Input::BookDeltas(deltas)),
             MarketEvent::Bar(bar) => ("on_bar", Input::Bar(bar)),
         };
+        {
+            let state = self.runtime.js().op_state();
+            let state = state.borrow();
+            if let Some(s) = state.try_borrow::<Session>() {
+                match event {
+                    MarketEvent::Quote(q) => s.index(q.instrument_id, |x| x.quote),
+                    MarketEvent::Trade(t) => s.index(t.instrument_id, |x| x.trade),
+                    MarketEvent::BookDeltas(d) => s.index(d.instrument_id, |x| {
+                        x.book_deltas && d.deltas.iter().all(|e| e.instrument_id == d.instrument_id)
+                    }),
+                    MarketEvent::Bar(b) => s.index(b.instrument_id(), |x| {
+                        x.bar && state.borrow::<Vec<BarType>>().contains(&b.bar_type)
+                    }),
+                }
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let gap = self
+            .runtime
+            .js()
+            .op_state()
+            .borrow()
+            .borrow::<NativeIndicators>()
+            .registry
+            .discontinuity(input);
+        if let Some((id, source)) = gap {
+            self.invalidate(id, source).await?;
+        }
+        if self
+            .runtime
+            .js()
+            .op_state()
+            .borrow()
+            .borrow::<NativeIndicators>()
+            .registry
+            .waiting_for_snapshot(input)
+        {
+            return Ok(vec![]);
+        }
         self.runtime
             .js()
             .op_state()
@@ -1415,11 +1538,24 @@ impl StrategyRuntime {
         res
     }
 
+    fn active_session_id(&mut self) -> Option<u64> {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow()
+            .try_borrow::<Session>()
+            .map(|s| s.session_id)
+    }
+
     pub async fn complete_trade(
         &mut self,
+        session_id: u64,
         id: u32,
         result: &StrategyTradeResult,
     ) -> Result<Vec<String>, String> {
+        if self.active_session_id() != Some(session_id) {
+            return Err("Trade result outside the active session".into());
+        }
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
@@ -1532,7 +1668,9 @@ fn as_function(
     Ok(v8::Global::new(scope, function))
 }
 
-fn transpile(path: &Path, source: &str) -> Result<String, String> {
+mod aliases;
+
+fn transpile(path: &Path, source: &str, strategy: bool) -> Result<String, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
     if let Some(error) = parsed.errors.first() {
@@ -1546,6 +1684,9 @@ fn transpile(path: &Path, source: &str) -> Result<String, String> {
         return Err(format!("TypeScript syntax error: {error}"));
     }
 
+    if strategy {
+        aliases::validate(&program, &analysis.semantic)?;
+    }
     let result = Transformer::new(&allocator, path, &TransformOptions::default())
         .build_with_scoping(analysis.semantic.into_scoping(), &mut program);
     if let Some(error) = result.errors.first() {
@@ -1616,7 +1757,7 @@ impl ModuleLoader for StrategyLoader {
                     let path = directory.join(format!("{name}.ts"));
                     read_module(&path)
                         .map_err(|error| error.to_string())
-                        .and_then(|source| transpile(&path, &source))
+                        .and_then(|source| transpile(&path, &source, false))
                         .map_err(|error| format!("Indicator '{name}': {error}"))
                 })
         } else {
@@ -1673,6 +1814,7 @@ mod tests {
         types::{Price, Quantity},
     };
     use serde_json::json;
+
     use velo_command::{
         ipc::{read_frame_sync, write_frame_sync},
         protocol::CommandError,
@@ -1711,7 +1853,17 @@ mod tests {
                 ..StrategyMarketCallbacks::default()
             }
         );
-        assert_eq!(runtime.invoke("on_start", None).await.unwrap(), ["1/1"]);
+        assert_eq!(
+            runtime
+                .start(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    None,
+                    BTreeMap::new()
+                )
+                .await
+                .unwrap(),
+            ["1/1"]
+        );
     }
 
     #[tokio::test]
@@ -1932,6 +2084,10 @@ mod tests {
         let (mut runtime, _, _) = StrategyRuntime::new(Path::new("trade.ts"), source, None, None)
             .await
             .unwrap();
+        runtime
+            .start(tick.instrument_id, None, BTreeMap::new())
+            .await
+            .unwrap();
         let logs = runtime
             .invoke_market(MarketEvent::Trade(&tick))
             .await
@@ -2104,6 +2260,10 @@ mod tests {
         let (mut runtime, _, _) = StrategyRuntime::new(Path::new("bar.ts"), source, None, None)
             .await
             .unwrap();
+        runtime
+            .start(bar.instrument_id(), Some(bar.bar_type), BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(
             runtime.invoke_market(MarketEvent::Bar(&bar)).await.unwrap(),
             [
@@ -2165,7 +2325,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            runtime.invoke("on_start", None).await.unwrap(),
+            runtime
+                .start(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    None,
+                    BTreeMap::new()
+                )
+                .await
+                .unwrap(),
             [
                 "Strategy query connection is unavailable",
                 "Strategy query from_ms must be a non-negative safe integer",
@@ -2211,7 +2378,7 @@ mod tests {
                     const order = { kind: "close", side: "BUY", amount: "0.01" };
                     ctx.trade.market(order).then((result) => {
                         ctx.log(`received ${result.status}`);
-                        return ctx.trade.cancelAll().catch((error) => ctx.log(error.message));
+                        return ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID" }).catch((error) => ctx.log(error.message));
                     }).then(() => ctx.log("receipt chain done"));
                     ctx.trade.market(order).catch((error) => ctx.log(error.code));
                     for (let i = 2; i < 8; i++) ctx.trade.market(order);
@@ -2225,7 +2392,7 @@ mod tests {
                         return ctx.trade.cancel({ order_id: "unexpected" })
                               .catch((error) => ctx.log(error.message));
                     });
-                    ctx.trade.cancelAll().catch((error) => ctx.log(error.message));
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID" }).catch((error) => ctx.log(error.message));
                     ctx.trade.close().catch((error) => ctx.log(error.message));
                     ctx.log(`submitted ${submitted}`);
                 },
@@ -2250,13 +2417,21 @@ mod tests {
         };
 
         assert_eq!(
-            runtime.invoke("on_start", None).await.unwrap(),
+            runtime
+                .start(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    None,
+                    BTreeMap::new()
+                )
+                .await
+                .unwrap(),
             [
                 "submitted 8",
                 "At most 8 strategy trades may be pending",
                 "Invalid strategy trade option: amount",
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let accepted = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "accepted" }),
             dependency_succeeded: true,
@@ -2266,16 +2441,22 @@ mod tests {
         };
         let inactive = "Strategy trades require the current callback context";
         assert_eq!(
-            runtime.complete_trade(1, &accepted).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 1, &accepted)
+                .await
+                .unwrap(),
             ["received accepted", inactive, "receipt chain done"]
         );
         assert_eq!(
-            runtime.complete_trade(2, &rejected).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 2, &rejected)
+                .await
+                .unwrap(),
             ["test_trade_rejected"]
         );
         assert!(
             runtime
-                .complete_trade(3, &rejected)
+                .complete_trade(session_id, 3, &rejected)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2290,7 +2471,10 @@ mod tests {
             dependency_succeeded: true,
         };
         assert_eq!(
-            runtime.complete_trade(9, &canceled).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 9, &canceled)
+                .await
+                .unwrap(),
             ["cancel canceled", inactive]
         );
     }
@@ -2316,17 +2500,17 @@ mod tests {
                     const logError = (error) => ctx.log(error.code ?? error.message);
                     entry = ctx.trade.market({ side: "BUY", amount: "0.01" });
                     exit = ctx.trade.close({ after: entry });
-                    ctx.trade.cancelAll({ after: exit });
-                    group = ctx.trade.cancelAll();
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID", after: exit });
+                    group = ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID" });
                     group.then((result) => ctx.log(`group receipt ${result.status}`));
-                    ctx.trade.cancelAll({ after: entry.then(() => undefined) }).catch(logError);
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID", after: entry.then(() => undefined) }).catch(logError);
                     ctx.trade.close({ after: Promise.resolve() }).catch(logError);
                     const invalid = ctx.trade.close({ amount: NaN });
                     ctx.trade.close({ after: invalid }).catch(logError);
                     ctx.log(submitted.join(","));
                 },
                 on_quote(ctx) {
-                    ctx.trade.cancelAll({ after: entry });
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID", after: entry });
                     ctx.trade.close({ after: exit }).catch((error) => ctx.log(error.code));
                     ctx.trade.close({ after: group }).catch((error) => ctx.log(error.code));
                     ctx.log(submitted.join(","));
@@ -2356,7 +2540,14 @@ mod tests {
 
         let invalid = "Strategy trade after must be a Promise returned directly by ctx.trade";
         assert_eq!(
-            runtime.invoke("on_start", None).await.unwrap(),
+            runtime
+                .start(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    None,
+                    BTreeMap::new()
+                )
+                .await
+                .unwrap(),
             [
                 "market:0,close:1,cancel_all:2,cancel_all:0",
                 invalid,
@@ -2364,6 +2555,7 @@ mod tests {
                 "strategy_trade_dependency_failed"
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let accepted = StrategyTradeResult::Ok {
             data: serde_json::json!({ "status": "accepted" }),
             dependency_succeeded: true,
@@ -2375,10 +2567,19 @@ mod tests {
             data: serde_json::json!({ "status": "partial" }),
             dependency_succeeded: false,
         };
-        runtime.complete_trade(1, &accepted).await.unwrap();
-        runtime.complete_trade(2, &rejected).await.unwrap();
+        runtime
+            .complete_trade(session_id, 1, &accepted)
+            .await
+            .unwrap();
+        runtime
+            .complete_trade(session_id, 2, &rejected)
+            .await
+            .unwrap();
         assert_eq!(
-            runtime.complete_trade(4, &partial).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 4, &partial)
+                .await
+                .unwrap(),
             ["group receipt partial"]
         );
         assert_eq!(
@@ -2416,7 +2617,7 @@ mod tests {
                         ],
                     });
                     batchPromise.then((res) => ctx.log(`batch:${res.exchange.data.accepted}/${res.exchange.data.rejected}`));
-                    ctx.trade.cancelAll({ after: batchPromise }).catch(logError);
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID", after: batchPromise }).catch(logError);
                     ctx.log(submitted.join(","));
                 },
             }}, 8)[0];
@@ -2443,13 +2644,21 @@ mod tests {
         };
 
         assert_eq!(
-            runtime.invoke("on_start", None).await.unwrap(),
+            runtime
+                .start(
+                    InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                    None,
+                    BTreeMap::new()
+                )
+                .await
+                .unwrap(),
             [
                 "batch:2:0,cancel_all:0:1",
                 "Strategy batch trade requires 1 to 50 orders",
                 "Unknown strategy batch order option: bad",
             ]
         );
+        let session_id = runtime.active_session_id().unwrap();
         let partial = StrategyTradeResult::Ok {
             data: serde_json::json!({
                 "simulated": false,
@@ -2463,7 +2672,10 @@ mod tests {
             dependency_succeeded: false,
         };
         assert_eq!(
-            runtime.complete_trade(1, &partial).await.unwrap(),
+            runtime
+                .complete_trade(session_id, 1, &partial)
+                .await
+                .unwrap(),
             ["batch:1/1"]
         );
     }
@@ -2498,6 +2710,10 @@ mod tests {
             1u64.into(),
             2u64.into(),
         );
+        runtime
+            .start(tick.instrument_id, None, BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(
             runtime
                 .invoke_market(MarketEvent::Quote(&tick))
@@ -2549,7 +2765,14 @@ mod tests {
             commands: Vec::new(),
             started: false,
         };
-        let logs = runtime.invoke("on_start", None).await.unwrap();
+        let logs = runtime
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             logs,
             [
@@ -2606,7 +2829,7 @@ mod tests {
                     const status = ctx.query.status();
                     ctx.log(`status:${status.state}`);
                     ctx.trade.market({ side: "BUY", amount: "0.01" });
-                    ctx.trade.cancelAll().catch((e) => ctx.log(e.message));
+                    ctx.trade.cancelAll({ instrument: "BTC-USD-PERP.HYPERLIQUID" }).catch((e) => ctx.log(e.message));
                 },
             };
         "#;
@@ -2614,7 +2837,14 @@ mod tests {
             StrategyRuntime::new(Path::new("channel.ts"), source, Some(channel), None)
                 .await
                 .unwrap();
-        let logs = runtime.invoke("on_start", None).await.unwrap();
+        let logs = runtime
+            .start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             logs,
             ["status:ready", "At most 1 strategy trades may be pending"]
@@ -3656,6 +3886,7 @@ export default {
     async fn on_smart_order_event_normalizes_large_u64_fields_for_json_stringify_and_algos_parity()
     {
         use nautilus_model::identifiers::StrategyId;
+
         use velo_command::{
             protocol::SmartOrderSummary,
             strategy::{SmartOrderEvent, StrategyExecutionEvent},
@@ -3753,12 +3984,11 @@ export default {
                 .await
                 .unwrap();
         runtime
-            .start_with_params_and_capabilities(
+            .start_with_params(
                 InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                 None,
                 BTreeMap::new(),
                 BTreeMap::new(),
-                &BTreeSet::from([CAPABILITY_SMART_ORDERS.to_owned()]),
             )
             .await
             .unwrap();
@@ -3773,6 +4003,159 @@ export default {
         assert!(
             logs[0].starts_with("ok:seed_type=string:"),
             "unexpected log: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_query_target_does_not_resolve_a_role_named_undefined() {
+        let mut session = Session::all("BTC-USD-PERP.HYPERLIQUID".into());
+        session.roles = vec![("undefined".into(), 0)];
+        let (mut runtime, _, _) = StrategyRuntime::new(
+            Path::new("query.ts"),
+            r#"export default { on_start(ctx) {
+                try {ctx.query.quote()} catch (e) {ctx.log(e.code)}
+            }}"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime
+                .start_session(session, None, BTreeMap::new(), vec![], BTreeMap::new())
+                .await
+                .unwrap(),
+            ["unknown_instrument"]
+        );
+    }
+
+    #[tokio::test]
+    async fn role_trades_and_same_timeframe_indicators_are_instrument_scoped() {
+        use crate::channel::StrategyHostChannel;
+        use std::{cell::RefCell, io};
+        #[derive(Default)]
+        struct Trades(Vec<StrategyTrade>);
+        impl StrategyHostChannel for Trades {
+            fn pending_trade_limit(&self) -> usize {
+                32
+            }
+            fn query(&mut self, _: StrategyQuery) -> io::Result<StrategyQueryResult> {
+                panic!()
+            }
+            fn trade(&mut self, t: StrategyTrade, _: Option<u32>) -> io::Result<u32> {
+                self.0.push(t);
+                Ok(self.0.len() as u32)
+            }
+        }
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut session = Session::all(btc);
+        session.instrument_table.push(eth);
+        session.roles = vec![("leader".into(), 0), ("target".into(), 1)];
+        session.tradable_indices = vec![1];
+        session.subscriptions.push(session.subscriptions[0]);
+        let trades = Rc::new(RefCell::new(Trades::default()));
+        let source = r#"
+ import {Indicators} from "@velo/strategy-sdk";
+ export default {
+ indicators:{
+ left:Indicators.ema({period:2,input:"bar",instrument:"leader",timeframe:"1m"}),
+ right:Indicators.ema({period:2,input:"bar",instrument:"target",timeframe:"1m"}),
+ },
+ on_start(ctx){
+ let denied=0;const rejected=()=>{if(++denied===18)ctx.log("18 denied");};
+ for(const opt of [undefined,null,{}, {instrument:null},{instrument:undefined},{instrument:""},{instrument:"leader"},{instrument:"unknown"},{instrument:"target",instrument_id:"x"}])
+ ctx.trade.close(opt).catch(rejected);
+ for(const opt of [undefined,null,{}, {instrument:"*"},{instrument:null},{all_owned:null},{all_owned:false},{instrument:"target",all_owned:true}])
+ ctx.trade.cancelAll(opt).catch(rejected);
+ ctx.trade.batch({instrument:"target",orders:[{kind:"market",instrument:"leader",side:"BUY",amount:"1"}]}).catch(rejected);
+ ctx.trade.close({instrument:"target"});
+ ctx.trade.cancelAll({all_owned:true});
+ },
+ on_bar(ctx){ctx.log(JSON.stringify([ctx.indicators.left.read()?.value,ctx.indicators.right.read()?.value]));}
+ }"#;
+        let (mut rt, _, _) =
+            StrategyRuntime::new(Path::new("pair.ts"), source, Some(trades.clone()), None)
+                .await
+                .unwrap();
+        let bt: BarType = "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL".into();
+        let et: BarType = "ETH-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL".into();
+        let map = BTreeMap::from([(format!("{btc}/1m"), bt), (format!("{eth}/1m"), et)]);
+        let logs = rt
+            .start_session(session, None, map, vec![bt, et], BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(logs, ["18 denied"]);
+        assert_eq!(
+            trades.borrow().0,
+            [
+                StrategyTrade::Close {
+                    instrument_id: eth,
+                    amount: None
+                },
+                StrategyTrade::CancelAllOwned {}
+            ]
+        );
+        for (ty, minute, expected) in [
+            (bt, 1, "[null,null]"),
+            (et, 1, "[null,null]"),
+            (bt, 2, "[100,null]"),
+            (et, 2, "[100,200]"),
+            (bt, 4, "[null,200]"),
+            (bt, 5, "[100,200]"),
+        ] {
+            let ts = (minute as u64 * 60_000_000_000).into();
+            let p = Price::from(if ty == bt { "100" } else { "200" });
+            let bar = Bar::new(ty, p, p, p, p, Quantity::from("1"), ts, ts);
+            assert_eq!(
+                rt.invoke_market(MarketEvent::Bar(&bar)).await.unwrap(),
+                [expected]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_all_has_no_implicit_single_instrument_scope() {
+        let (mut rt,_,_)=StrategyRuntime::new(Path::new("single.ts"),r#"
+ export default{on_start(ctx){
+ for(const o of [undefined,null,{},{instrument:"*"},{instrument:null},{all_owned:false},{instrument:"BTC-USD-PERP.HYPERLIQUID",all_owned:true}]){
+ ctx.trade.cancelAll(o).catch(e=>ctx.log(e.message.includes("unavailable")?"sent":"denied"));
+ }
+ }}"#,None,None).await.unwrap();
+        assert_eq!(
+            rt.start(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                BTreeMap::new()
+            )
+            .await
+            .unwrap(),
+            vec!["denied"; 7]
+        );
+    }
+
+    #[tokio::test]
+    async fn indicator_aliases_must_be_unique_and_unambiguous() {
+        let duplicate = r#"export default { indicators: {x:{kind:"ema",input:"quote",period:2}, "x":{kind:"ema",input:"quote",period:3}} }"#;
+        assert!(
+            StrategyRuntime::new(Path::new("dup.ts"), duplicate, None, None)
+                .await
+                .is_err()
+        );
+        let (mut rt, _, _) = StrategyRuntime::new(
+            Path::new("ambiguous.ts"),
+            r#"export default{indicators:{x:{kind:"ema",input:"quote",period:2}}}"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut s = Session::all(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"));
+        s.roles = vec![("target".into(), 0)];
+        assert!(
+            rt.start_session(s, None, BTreeMap::new(), vec![], BTreeMap::new())
+                .await
+                .is_err()
         );
     }
 }

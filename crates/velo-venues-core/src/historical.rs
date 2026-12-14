@@ -98,18 +98,47 @@ impl HyperliquidL2ParquetDecoder {
     }
 
     fn for_venue(venue: Venue) -> Result<Self, ReplayError> {
+        Self::perpetual(
+            InstrumentId::from(format!("BTC-USD-PERP.{venue}").as_str()),
+            5,
+        )
+    }
+
+    /// Build the physical price/size grid independently of any margin schedule.
+    pub fn perpetual(id: InstrumentId, sz_decimals: u8) -> Result<Self, ReplayError> {
+        let base = id
+            .symbol
+            .as_str()
+            .strip_suffix("-USD-PERP")
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| ReplayError::Instrument(id.to_string()))?;
+        if !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
+        {
+            return Err(ReplayError::Instrument(id.to_string()));
+        }
+        let dp = 6u8
+            .checked_sub(sz_decimals)
+            .ok_or_else(|| ReplayError::Instrument("invalid szDecimals".into()))?;
         let instrument = InstrumentAny::CryptoPerpetual(
             CryptoPerpetual::builder()
-                .instrument_id(InstrumentId::from(format!("BTC-USD-PERP.{venue}").as_str()))
-                .raw_symbol(Symbol::from("BTC"))
-                .base_currency(Currency::BTC())
+                .instrument_id(id)
+                .raw_symbol(Symbol::from(base))
+                .base_currency(Currency::get_or_create_crypto(base))
                 .quote_currency(Currency::USDC())
                 .settlement_currency(Currency::USDC())
                 .is_inverse(false)
-                .price_precision(1)
-                .size_precision(5)
-                .price_increment(Price::from("0.1"))
-                .size_increment(Quantity::from("0.00001"))
+                .price_precision(dp)
+                .size_precision(sz_decimals)
+                .price_increment(
+                    Price::from_decimal_dp(Decimal::new(1, dp.into()), dp)
+                        .map_err(|e| ReplayError::Instrument(e.to_string()))?,
+                )
+                .size_increment(
+                    Quantity::from_decimal_dp(Decimal::new(1, sz_decimals.into()), sz_decimals)
+                        .map_err(|e| ReplayError::Instrument(e.to_string()))?,
+                )
                 .margin_init(Decimal::ONE)
                 .ts_event(0.into())
                 .ts_init(0.into())
@@ -140,8 +169,8 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
         let instrument = &self.instrument;
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        validate_levels(bids, price_precision, size_precision).map_err(invalid)?;
-        validate_levels(asks, price_precision, size_precision).map_err(invalid)?;
+        validate_levels(instrument.raw_symbol().as_str(), bids, size_precision).map_err(invalid)?;
+        validate_levels(instrument.raw_symbol().as_str(), asks, size_precision).map_err(invalid)?;
 
         if bids.windows(2).any(|pair| pair[0].px <= pair[1].px)
             || asks.windows(2).any(|pair| pair[0].px >= pair[1].px)
@@ -175,7 +204,10 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
             invalid("failed to construct QuoteTick from Hyperliquid BBO message".to_owned())
         })?;
         if quote.ask_price < quote.bid_price {
-            return Err(invalid("crossed BTC replay book".to_owned()));
+            return Err(invalid(format!(
+                "crossed {} replay book",
+                instrument.raw_symbol()
+            )));
         }
 
         // A historical row is a complete snapshot. Emit clear, bid levels, then ask levels.
@@ -215,18 +247,13 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
     }
 }
 
-fn validate_levels(
-    levels: &[Level],
-    price_precision: u8,
-    size_precision: u8,
-) -> Result<(), String> {
+fn validate_levels(symbol: &str, levels: &[Level], size_precision: u8) -> Result<(), String> {
     for level in levels {
-        if level.px.normalize().scale() > u32::from(price_precision)
-            || level.sz.normalize().scale() > u32::from(size_precision)
-            || level.px <= Decimal::ZERO
-            || level.sz <= Decimal::ZERO
+        if !valid_perp_price(level.px, size_precision) || !valid_perp_size(level.sz, size_precision)
         {
-            return Err("invalid price or size at the BTC replay precision".to_owned());
+            return Err(format!(
+                "invalid price or size at the {symbol} replay precision"
+            ));
         }
         if level.n < 0 {
             return Err("negative order count".to_owned());
@@ -243,4 +270,32 @@ fn parse_price(value: Decimal, precision: u8, field: &str) -> Result<Price, Stri
 fn parse_size(value: Decimal, precision: u8, field: &str) -> Result<Quantity, String> {
     Quantity::from_decimal_dp(value, precision)
         .map_err(|_| format!("Failed to create quantity from '{value}' for {field}"))
+}
+
+/// Hyperliquid perpetual prices are constrained by both significant digits
+/// and the size grid. Integer prices are exempt from the significant digit cap.
+pub fn valid_perp_price(px: Decimal, sz_decimals: u8) -> bool {
+    let px = px.normalize();
+    sz_decimals <= 6
+        && px > Decimal::ZERO
+        && (px.scale() == 0
+            || (px.scale() <= u32::from(6 - sz_decimals) && px.mantissa() < 100_000))
+}
+
+pub fn valid_perp_size(sz: Decimal, sz_decimals: u8) -> bool {
+    sz_decimals <= 6 && sz > Decimal::ZERO && sz.normalize().scale() <= u32::from(sz_decimals)
+}
+
+#[test]
+fn exact_perpetual_grid() {
+    let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+    assert!(valid_perp_price(d("9999.90"), 5));
+    assert!(!valid_perp_price(d("10000.1"), 5));
+    assert!(valid_perp_price(d("1000000.00"), 5));
+    assert!(valid_perp_price(d("0.000001"), 0));
+    assert!(!valid_perp_price(d("0.001"), 4));
+    assert!(!valid_perp_price(d("0.1"), 6));
+    assert!(valid_perp_size(d("0.000010"), 5));
+    assert!(!valid_perp_size(d("0.000001"), 5));
+    assert!(!valid_perp_size(d("1"), 7));
 }

@@ -721,6 +721,8 @@ export interface TradeResult {
 export type TradeAmount = string;
 
 export interface TradeDependencyOptions {
+  /** Canonical ID or bound trade role. Required for role-based sessions. */
+  readonly instrument?: string;
   /** Use the original Promise from an earlier `ctx.trade` call in this instance. Submit only after it succeeds. */
   readonly after?: Promise<TradeResult>;
 }
@@ -833,6 +835,7 @@ export interface TradeProtectOptions
   extends TradeCloseOptions, Required<TradeProtectionOptions> {}
 
 export interface BatchMarketOrderOptions {
+  readonly instrument?: string;
   readonly kind: "market";
   readonly side: OrderSide;
   readonly amount: TradeAmount;
@@ -842,6 +845,7 @@ export interface BatchMarketOrderOptions {
 }
 
 export interface BatchLimitOrderOptions {
+  readonly instrument?: string;
   readonly kind: "limit";
   readonly side: OrderSide;
   readonly amount: TradeAmount;
@@ -851,6 +855,7 @@ export interface BatchLimitOrderOptions {
 }
 
 export interface BatchStopOrderOptions {
+  readonly instrument?: string;
   readonly kind: "stop";
   readonly side: OrderSide;
   /** Explicit order quantity is required for batch stops (use single `ctx.trade.stop` without `amount` for dynamic whole-position stops). */
@@ -861,6 +866,7 @@ export interface BatchStopOrderOptions {
 }
 
 export interface BatchTakeOrderOptions {
+  readonly instrument?: string;
   readonly kind: "take";
   readonly side: OrderSide;
   readonly amount: TradeAmount;
@@ -902,7 +908,10 @@ export interface StrategyTrading {
   /** Cancel a specific order, including from `on_stop`. */
   cancel(options: TradeCancelOptions): Promise<TradeResult>;
   amend(options: TradeAmendOptions): Promise<TradeResult>;
-  cancelAll(options?: TradeDependencyOptions): Promise<TradeResult>;
+  cancelAll(options: Pick<TradeDependencyOptions, "after"> & (
+    | { readonly instrument: string; readonly all_owned?: never }
+    | { readonly all_owned: true; readonly instrument?: never }
+  )): Promise<TradeResult>;
   cancelTwap(options: TradeCancelTwapOptions): Promise<TradeResult>;
   chase(options: TradeChaseOptions): Promise<TradeResult>;
   swarm(options: TradeSwarmOptions): Promise<TradeResult>;
@@ -1033,6 +1042,7 @@ type DefaultNativeInput<Kind extends NativeIndicatorKind> =
   : "bar";
 
 type TimeframeOption<Input extends IndicatorInput> = {
+  readonly instrument?: string;
   /** For bar input, omit to use the strategy's main candle period. */
   readonly timeframe?: Input extends "bar" ? CandleTimeframe : never;
 };
@@ -1274,6 +1284,7 @@ type NamedTimeframeOptions<Inputs extends IndicatorSources> = {
 };
 
 type IndicatorFactoryOptions = {
+  readonly instrument?: string;
   readonly timeframe?: CandleTimeframe;
   readonly timeframes?: Readonly<Record<string, CandleTimeframe | undefined>>;
 };
@@ -1284,13 +1295,14 @@ type SynchronousOutput<Output> =
 /** Create a factory for a custom indicator. `update` returns its latest result synchronously. */
 export function VeloIndicator<const Input extends IndicatorInput, Output>(
   definition: SingleInputIndicator<Input, Output> & SynchronousOutput<Output>,
-): (...options: Input extends "bar" ? [options?: TimeframeOption<"bar">] : []) => IndicatorDeclaration<Output>;
+): (options?: TimeframeOption<Input>) => IndicatorDeclaration<Output>;
 export function VeloIndicator<const Inputs extends IndicatorSources, Output>(
   definition: MultiInputIndicator<Inputs, Output> & SynchronousOutput<Output>,
 ): (options?: NamedTimeframeOptions<Inputs>) => IndicatorDeclaration<Output>;
 export function VeloIndicator(
   definition: { readonly inputs: IndicatorSources; create(): object } | {
     readonly input: IndicatorInput;
+    readonly instrument?: string;
     readonly timeframe?: CandleTimeframe;
     create(): object;
   },
@@ -1310,11 +1322,12 @@ export function VeloIndicator(
   return (options) => {
     const { input } = definition;
     const timeframe = options?.timeframe ?? definition.timeframe;
+    const instrument = options && "instrument" in options ? options.instrument : definition.instrument;
     if (timeframe !== undefined && input !== "bar") throw new TypeError("Candle period requires a bar input");
     return {
       kind: "custom",
       inputs: {
-        source: timeframe === undefined ? { type: input } : { type: input, timeframe },
+        source: { type: input, timeframe, ...(instrument === undefined ? {} : { instrument }) },
       },
       create() {
         // The host routes only the declared source to this instance.

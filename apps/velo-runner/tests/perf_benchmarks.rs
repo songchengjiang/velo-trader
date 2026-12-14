@@ -1,7 +1,7 @@
-//! PR 5 reproducible `--release` benchmark suite and `strategy_wire` v1 wire/I/O verification.
+//! PR 5 reproducible `--release` benchmark suite and `strategy_wire` v2 wire/I/O verification.
 //!
 //! Fast wire-invariant tests run under normal `cargo test --locked -p velo-runner --test perf_benchmarks`.
-//! Heavy 100k-frame L2 backtest and 20k-callback `strategy_wire` v1 latency benchmarks are marked
+//! Heavy 100k-frame L2 backtest and 20k-callback `strategy_wire` v2 latency benchmarks are marked
 //! `#[ignore]` and run via:
 //!
 //! ```text
@@ -461,9 +461,10 @@ impl Read for MemPipeReader {
 fn wire_frame_size_invariants_match_spec() {
     let inst = btc_instrument_id();
     let mut ctx = WireContext::default();
-    ctx.bind(inst, Vec::new());
+    ctx.install(velo_command::strategy_wire::Session::all(inst), vec![])
+        .unwrap();
 
-    // 1. QuoteTick: exact 92 bytes (8B header + 84B compact payload)
+    // 1. QuoteTick: exact 102 bytes (8B header + 84B compact payload)
     assert_eq!(WIRE_HEADER_BYTES, 8);
     assert_eq!(QUOTE_PAYLOAD_BYTES, 84);
     let mut quote_buf = Vec::new();
@@ -475,8 +476,8 @@ fn wire_frame_size_invariants_match_spec() {
     .unwrap();
     assert_eq!(
         quote_buf.len(),
-        92,
-        "QuoteTick total wire frame must be 92 bytes (8B header + 84B body)"
+        102,
+        "QuoteTick total wire frame must be 102 bytes (8B header + 2B index + 84B body + 8B stamp)"
     );
 
     // 2. OrderBookDelta: exact 69-byte stride per delta (+ 8B header + 29B BookDeltas header)
@@ -489,7 +490,7 @@ fn wire_frame_size_invariants_match_spec() {
         &mut ctx,
     )
     .unwrap();
-    assert_eq!(one_delta_buf.len(), 8 + 29 + 69);
+    assert_eq!(one_delta_buf.len(), 8 + 10 + 29 + 69);
 
     let mut twenty_delta_buf = Vec::new();
     encode_request_frame(
@@ -498,7 +499,7 @@ fn wire_frame_size_invariants_match_spec() {
         &mut ctx,
     )
     .unwrap();
-    assert_eq!(twenty_delta_buf.len(), 8 + 29 + 20 * 69);
+    assert_eq!(twenty_delta_buf.len(), 8 + 10 + 29 + 20 * 69);
     assert_eq!(
         (twenty_delta_buf.len() - one_delta_buf.len()) / 19,
         69,
@@ -523,12 +524,11 @@ fn wire_frame_size_invariants_match_spec() {
 fn wire_large_payload_over_64kib_round_trips_within_4mib_cap() {
     let inst = btc_instrument_id();
     let start_req = WireRequest::Start {
-        instrument_id: inst,
+        session: velo_command::strategy_wire::Session::all(inst),
         bar_type: None,
         indicator_bars: BTreeMap::new(),
         bar_type_table: Vec::new(),
         initial_params: BTreeMap::new(),
-        capabilities: std::collections::BTreeSet::new(),
     };
 
     // 2,500 deltas * 69B + 29B = 172,529 bytes (> 160 KiB, well above old 64 KiB cap)
@@ -597,7 +597,8 @@ fn wire_large_payload_over_64kib_round_trips_within_4mib_cap() {
     // Reject payloads exceeding 4 MiB frame cap
     let mut oversized_buf = Vec::new();
     let mut ctx = WireContext::default();
-    ctx.bind(inst, Vec::new());
+    ctx.install(velo_command::strategy_wire::Session::all(inst), vec![])
+        .unwrap();
     let oversized_reply = WireReply::Failed {
         message: "Z".repeat(MAX_WIRE_FRAME_BYTES + 128),
     };
@@ -612,12 +613,11 @@ fn wire_large_payload_over_64kib_round_trips_within_4mib_cap() {
 fn wire_empty_log_callback_round_trip_uses_at_most_4_io_calls() {
     let inst = btc_instrument_id();
     let start_req = WireRequest::Start {
-        instrument_id: inst,
+        session: velo_command::strategy_wire::Session::all(inst),
         bar_type: None,
         indicator_bars: BTreeMap::new(),
         bar_type_table: Vec::new(),
         initial_params: BTreeMap::new(),
-        capabilities: std::collections::BTreeSet::new(),
     };
 
     // 1. SyncWire host <-> SyncWire runner (counting every single Read::read & Write::write call)
@@ -710,7 +710,7 @@ fn wire_empty_log_callback_round_trip_uses_at_most_4_io_calls() {
                     "round-trip I/O budget exceeded: {total_io} calls (limit <= 4)"
                 );
 
-                let expected_req_bytes = if is_book { 8 + 29 + 20 * 69 } else { 92 };
+                let expected_req_bytes = if is_book { 8 + 10 + 29 + 20 * 69 } else { 102 };
                 assert_eq!(host_write_bytes.load(Ordering::Relaxed), expected_req_bytes);
                 assert_eq!(
                     runner_read_bytes.load(Ordering::Relaxed),
@@ -809,7 +809,7 @@ fn wire_empty_log_callback_round_trip_uses_at_most_4_io_calls() {
 }
 
 // ---------------------------------------------------------------------------
-// Subprocess `strategy_wire` v1 BacktestStepHandler for apples-to-apples 100k L2 comparison
+// Subprocess `strategy_wire` v2 BacktestStepHandler for apples-to-apples 100k L2 comparison
 // ---------------------------------------------------------------------------
 
 struct SubprocessBenchStepHandler {
@@ -882,6 +882,9 @@ impl SubprocessBenchStepHandler {
                 .unwrap();
             assert_eq!(received, token);
 
+            tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+                .await
+                .unwrap();
             let (read_half, write_half) = tokio::io::split(conn);
             let mut reader = AsyncWireReader::new(read_half);
             let writer = AsyncWireWriter::new(write_half);
@@ -919,12 +922,11 @@ impl SubprocessBenchStepHandler {
         let outcome = handler
             .exchange_wire(
                 WireRequest::Start {
-                    instrument_id: inst_id,
+                    session: velo_command::strategy_wire::Session::all(inst_id),
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: bar_type_table.clone(),
                     initial_params: BTreeMap::new(),
-                    capabilities: std::collections::BTreeSet::new(),
                 },
                 None,
             )
@@ -1470,7 +1472,7 @@ export default VeloStrategy({
         scaling
     );
 
-    // (c) `strategy_wire` v1 subprocess comparison on exact same 100k dataset & strategy
+    // (c) `strategy_wire` v2 subprocess comparison on exact same 100k dataset & strategy
     let (staged, hash) = stage_strategy_file(&strategy_path, None).unwrap();
     let initial_balance = Money::new(100_000.0, Currency::USDC());
     let sim_venue = hyperliquid_simulated_venue_spec(initial_balance).unwrap();
@@ -1543,14 +1545,14 @@ export default VeloStrategy({
     assert_eq!(
         serde_json::to_value(&sub_summary).unwrap(),
         single_json["summary"],
-        "subprocess strategy_wire v1 BacktestSummary must match in-process velo-runner run field-for-field"
+        "subprocess strategy_wire v2 BacktestSummary must match in-process velo-runner run field-for-field"
     );
     assert_eq!(sub_status.quotes_processed, single_quotes);
     assert_eq!(sub_status.book_updates_processed, single_books);
     let sub_fps = (sub_summary.frames as f64) / sub_elapsed.as_secs_f64();
     let in_proc_vs_wire_sub = single_fps / sub_fps;
     println!(
-        "[c] Subprocess `strategy_wire` v1 (`velo-runner` strategy-host): {:.3}s | {:.1} frames/s | fills={} | in-process vs wire-subprocess={:.2}x",
+        "[c] Subprocess `strategy_wire` v2 (`velo-runner` strategy-host): {:.3}s | {:.1} frames/s | fills={} | in-process vs wire-subprocess={:.2}x",
         sub_elapsed.as_secs_f64(),
         sub_fps,
         sub_summary.fill_count,
@@ -1561,7 +1563,7 @@ export default VeloStrategy({
 
 #[test]
 #[ignore = "release performance benchmark; run with --release -- --ignored --nocapture"]
-fn bench_strategy_wire_v1_hot_path_latency() {
+fn bench_strategy_wire_v2_hot_path_latency() {
     const WARMUP: usize = 1_000;
     const SAMPLES: usize = 20_000;
 
@@ -1637,7 +1639,7 @@ export default VeloStrategy({
             .unwrap();
         assert_eq!(received_token, token);
 
-        let (read_half, write_half) = tokio::io::split(conn);
+        tokio::io::AsyncWriteExt::write_all(&mut conn,&velo_command::strategy_wire::PREFACE).await.unwrap();let (read_half, write_half) = tokio::io::split(conn);
         let mut reader = AsyncWireReader::new(read_half);
         let mut writer = AsyncWireWriter::new(write_half);
 
@@ -1651,12 +1653,12 @@ export default VeloStrategy({
         let inst = btc_instrument_id();
         writer
             .write_request(&WireRequest::Start {
-                instrument_id: inst,
+                session:velo_command::strategy_wire::Session::all(inst),
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),
                 bar_type_table: Vec::new(),
                 initial_params: BTreeMap::new(),
-                capabilities: std::collections::BTreeSet::new(),
+
             })
             .await
             .unwrap();
@@ -1666,10 +1668,10 @@ export default VeloStrategy({
         );
 
         println!(
-            "\n=== PR 5 `strategy_wire` v1 Subprocess Hot-Path Latency (warmup={WARMUP}, samples={SAMPLES}) ==="
+            "\n=== PR 5 `strategy_wire` v2 Subprocess Hot-Path Latency (warmup={WARMUP}, samples={SAMPLES}) ==="
         );
 
-        // 1. `on_quote` empty-log callback (92B request / 8B CompletedEmpty reply)
+        // 1. `on_quote` empty-log callback (102B request / 8B CompletedEmpty reply)
         let quote_req = WireRequest::Quote(sample_quote(inst, 1));
         for _ in 0..WARMUP {
             writer.write_request(&quote_req).await.unwrap();
@@ -1694,7 +1696,7 @@ export default VeloStrategy({
             (quote_lat_ns.iter().sum::<u64>() as f64) / (SAMPLES as f64) / 1_000.0;
         let quote_cps = (SAMPLES as f64) / quote_wall.as_secs_f64();
         println!(
-            "[on_quote (92B req / 8B reply)]        p50={:.1} us | p95={:.1} us | p99={:.1} us | mean={:.1} us | throughput={:.0} callbacks/s (wall={:.3}s)",
+            "[on_quote (102B req / 8B reply)]        p50={:.1} us | p95={:.1} us | p99={:.1} us | mean={:.1} us | throughput={:.0} callbacks/s (wall={:.3}s)",
             percentile_us(&quote_lat_ns, 50.0),
             percentile_us(&quote_lat_ns, 95.0),
             percentile_us(&quote_lat_ns, 99.0),

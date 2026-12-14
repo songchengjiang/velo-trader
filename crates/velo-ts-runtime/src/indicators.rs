@@ -12,6 +12,7 @@ use nautilus_model::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use velo_command::strategy_wire::InputGap;
 
 mod catalog;
 
@@ -36,10 +37,18 @@ enum InputKind {
     Bar,
 }
 
+fn snapshot(d: &OrderBookDeltas) -> bool {
+    RecordFlag::F_SNAPSHOT.matches(d.flags)
+        || d.deltas
+            .first()
+            .is_some_and(|e| e.action == BookAction::Clear)
+}
 #[derive(Default)]
 pub(crate) struct IndicatorRegistry {
     slots: Vec<Slot>,
     books: HashMap<InstrumentId, OrderBook>,
+    last_bar: HashMap<BarType, u64>,
+    last_book: HashMap<InstrumentId, u64>,
 }
 
 struct Slot {
@@ -85,6 +94,59 @@ impl<T: Indicator> RegisteredIndicator for Native<T> {
 }
 
 impl IndicatorRegistry {
+    pub fn invalidate(&mut self, id: InstrumentId, source: InputGap) {
+        let (kind, bt) = match source {
+            InputGap::Quote => (InputKind::Quote, None),
+            InputGap::Trade => (InputKind::Trade, None),
+            InputGap::BookDeltas => {
+                self.books.remove(&id);
+                self.last_book.remove(&id);
+                (InputKind::BookDeltas, None)
+            }
+            InputGap::Bar(bt) => {
+                self.last_bar.remove(&bt);
+                (InputKind::Bar, Some(bt))
+            }
+        };
+        for slot in &mut self.slots {
+            if slot.instrument == id && slot.input == kind && slot.bar_type == bt {
+                slot.indicator.native().reset()
+            }
+        }
+    }
+
+    pub fn discontinuity(&self, input: Input<'_>) -> Option<(InstrumentId, InputGap)> {
+        match input {
+            Input::Bar(bar) => {
+                let bt = bar.bar_type;
+                let last = self.last_bar.get(&bt)?;
+                if !bt.spec().is_time_aggregated() {
+                    return None;
+                }
+                let dt = u64::try_from(bt.spec().timedelta().as_nanos()).ok()?;
+                (last.checked_add(dt) != Some(bar.ts_event.as_u64()))
+                    .then_some((bt.instrument_id(), InputGap::Bar(bt)))
+            }
+            Input::BookDeltas(d) if !snapshot(d) => {
+                // Several levels may share one sequence. Validate every
+                // transition before applying any part of the batch.
+                let mut previous = self.last_book.get(&d.instrument_id).copied();
+                for delta in &d.deltas {
+                    let seq = delta.sequence;
+                    if previous.is_some_and(|last| seq < last || seq > last.saturating_add(1)) {
+                        return Some((d.instrument_id, InputGap::BookDeltas));
+                    }
+                    previous = Some(seq);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn waiting_for_snapshot(&self, input: Input<'_>) -> bool {
+        matches!(input,Input::BookDeltas(d) if !snapshot(d) && !self.last_book.contains_key(&d.instrument_id))
+    }
+
     pub(crate) fn add(
         &mut self,
         config: Value,
@@ -141,6 +203,20 @@ impl IndicatorRegistry {
     }
 
     pub(crate) fn update(&mut self, input: Input<'_>) -> Result<(), String> {
+        if let Some((id, gap)) = self.discontinuity(input) {
+            self.invalidate(id, gap)
+        }
+        if self.waiting_for_snapshot(input) {
+            return Ok(());
+        }
+        if let Input::Bar(b) = input {
+            self.last_bar.insert(b.bar_type, b.ts_event.as_u64());
+        }
+        if let Input::BookDeltas(d) = input {
+            // Presence means the feed has delivered a snapshot, including
+            // unsequenced feeds whose sequence is always zero.
+            self.last_book.insert(d.instrument_id, d.sequence);
+        }
         let (kind, instrument, bar_type) = match input {
             Input::Quote(tick) => (InputKind::Quote, tick.instrument_id, None),
             Input::Trade(tick) => (InputKind::Trade, tick.instrument_id, None),
@@ -163,11 +239,7 @@ impl IndicatorRegistry {
         }
         if let Input::BookDeltas(deltas) = input {
             // Initial incremental messages cannot establish a complete book.
-            let is_snapshot = RecordFlag::F_SNAPSHOT.matches(deltas.flags)
-                || deltas
-                    .deltas
-                    .first()
-                    .is_some_and(|delta| delta.action == BookAction::Clear);
+            let is_snapshot = snapshot(deltas);
             if is_snapshot {
                 self.books
                     .insert(instrument, OrderBook::new(instrument, BookType::L2_MBP));

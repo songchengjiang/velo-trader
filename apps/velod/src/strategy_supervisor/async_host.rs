@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io,
     sync::{Arc, atomic::AtomicU64},
 };
@@ -16,10 +16,7 @@ use tokio::{
 use velo_command::{
     ipc::LocalConnection,
     protocol::CommandError,
-    strategy::{
-        CAPABILITY_SMART_ORDERS, StrategyExecutionEvent, StrategyQueryResult, StrategyTrade,
-        StrategyTradeResult, host_default_capabilities, negotiate_capabilities,
-    },
+    strategy::{StrategyExecutionEvent, StrategyQueryResult, StrategyTrade, StrategyTradeResult},
     strategy_wire::{AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest},
 };
 
@@ -55,8 +52,8 @@ pub(super) struct AsyncHost {
     outstanding_trades: HashSet<u32>,
     pub(super) pending_trades: VecDeque<QueuedTrade>,
     pub(super) execution_callbacks: bool,
-    pub(super) smart_orders_negotiated: bool,
-    runner_advertised_capabilities: BTreeSet<String>,
+    pub(super) smart_orders_allowed: bool,
+
     pub(super) last_quote: Option<nautilus_model::data::QuoteTick>,
 }
 
@@ -70,9 +67,7 @@ impl AsyncHost {
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
     ) -> Self {
-        let negotiated =
-            negotiate_capabilities(&host_default_capabilities(), &handshake.capabilities);
-        let smart_orders_negotiated = negotiated.contains(CAPABILITY_SMART_ORDERS);
+        let smart_orders_allowed = handshake.smart_orders_allowed;
         Self {
             child: handshake.child,
             reader: handshake.reader,
@@ -87,17 +82,9 @@ impl AsyncHost {
             outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
             execution_callbacks: handshake.execution_callbacks,
-            smart_orders_negotiated,
-            runner_advertised_capabilities: handshake.capabilities,
-            last_quote: None,
-        }
-    }
+            smart_orders_allowed,
 
-    pub(super) fn start_capabilities(&self) -> BTreeSet<String> {
-        if self.runner_advertised_capabilities.is_empty() {
-            BTreeSet::new()
-        } else {
-            host_default_capabilities()
+            last_quote: None,
         }
     }
 
@@ -112,7 +99,7 @@ impl AsyncHost {
         }
         match ev {
             StrategyExecutionEvent::SmartOrderUpdated(smart) => {
-                self.smart_orders_negotiated
+                self.smart_orders_allowed
                     && smart.parent.owner_strategy_id.as_deref() == Some(self.strategy_id.as_str())
                     && smart.parent.owner_epoch == self.owner_epoch
                     && smart.parent.run_epoch == self.run_epoch
@@ -159,13 +146,11 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if !self.smart_orders_negotiated
-                        && query.requires_smart_orders_capability()
-                    {
+                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
                         StrategyQueryResult::Error {
                             error: error(
                                 "unsupported_capability",
-                                "Smart orders require negotiated `smart_orders` capability",
+                                "Smart orders are disabled by host policy",
                             ),
                         }
                     } else if query_budget.is_zero() {
@@ -278,12 +263,21 @@ impl AsyncHost {
                     self.last_trade_id = id;
                     self.outstanding_trades.insert(id);
                     emitted_trade_ids.push(id);
-                    let gated = if !self.smart_orders_negotiated
-                        && trade.requires_smart_orders_capability()
+                    let gated = if !self
+                        .writer
+                        .context()
+                        .session()
+                        .map_err(io::Error::other)?
+                        .authorize(&trade)
                     {
                         Err(error(
+                            "unauthorized_instrument",
+                            "Target outside the trading binding",
+                        ))
+                    } else if !self.smart_orders_allowed && trade.is_smart_order() {
+                        Err(error(
                             "unsupported_capability",
-                            "Smart orders require negotiated `smart_orders` capability",
+                            "Smart orders are disabled by host policy",
                         ))
                     } else {
                         Ok(trade)
@@ -296,13 +290,11 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if !self.smart_orders_negotiated
-                        && query.requires_smart_orders_capability()
-                    {
+                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
                         StrategyQueryResult::Error {
                             error: error(
                                 "unsupported_capability",
-                                "Smart orders require negotiated `smart_orders` capability",
+                                "Smart orders are disabled by host policy",
                             ),
                         }
                     } else if query_budget.is_zero() {
@@ -366,12 +358,21 @@ impl AsyncHost {
                     }
                     self.last_trade_id = id;
                     self.outstanding_trades.insert(id);
-                    let gated = if !self.smart_orders_negotiated
-                        && trade.requires_smart_orders_capability()
+                    let gated = if !self
+                        .writer
+                        .context()
+                        .session()
+                        .map_err(io::Error::other)?
+                        .authorize(&trade)
                     {
                         Err(error(
+                            "unauthorized_instrument",
+                            "Target outside the trading binding",
+                        ))
+                    } else if !self.smart_orders_allowed && trade.is_smart_order() {
+                        Err(error(
                             "unsupported_capability",
-                            "Smart orders require negotiated `smart_orders` capability",
+                            "Smart orders are disabled by host policy",
                         ))
                     } else {
                         Ok(trade)
@@ -384,13 +385,11 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if !self.smart_orders_negotiated
-                        && query.requires_smart_orders_capability()
-                    {
+                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
                         StrategyQueryResult::Error {
                             error: error(
                                 "unsupported_capability",
-                                "Smart orders require negotiated `smart_orders` capability",
+                                "Smart orders are disabled by host policy",
                             ),
                         }
                     } else if query_budget.is_zero() {

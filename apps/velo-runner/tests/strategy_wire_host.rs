@@ -1,4 +1,4 @@
-//! End-to-end `strategy_wire` v1 transport tests against the real `velo-runner` binary
+//! End-to-end `strategy_wire` v2 transport tests against the real `velo-runner` binary
 //! (`VELO_RUNNER_MODE=strategy-host`), including >128 KiB `OrderBookDeltas` & `QueryResult`
 //! payloads over the one-shot local IPC transport.
 
@@ -96,6 +96,8 @@ export default VeloStrategy({
             cmd.env(name, val);
         }
     }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let mut child = cmd.spawn().unwrap();
 
     let mut conn = timeout(Duration::from_secs(3), listener.accept())
@@ -111,6 +113,9 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(received_token, token);
 
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+        .await
+        .unwrap();
     let (read_half, write_half) = tokio::io::split(conn);
     let mut reader = AsyncWireReader::new(read_half);
     let mut writer = AsyncWireWriter::new(write_half);
@@ -140,12 +145,11 @@ export default VeloStrategy({
     // 1. Start
     writer
         .write_request(&WireRequest::Start {
-            instrument_id,
+            session: velo_command::strategy_wire::Session::all(instrument_id),
             bar_type: Some(bt_1m),
             indicator_bars,
             bar_type_table,
             initial_params: BTreeMap::new(),
-            capabilities: std::collections::BTreeSet::new(),
         })
         .await
         .unwrap();
@@ -318,11 +322,10 @@ export default VeloStrategy({
 }
 
 #[tokio::test]
-async fn strategy_wire_host_capability_negotiation_new_and_legacy_host() {
-    use std::collections::BTreeSet;
+async fn strategy_wire_host_rejects_v1_before_ready_and_runs_v2() {
     use velo_command::strategy::{
-        CAPABILITY_SMART_ORDERS, SmartOrderEvent, StrategyExecutionEvent, StrategyQuery,
-        StrategyQueryResult, StrategyTrade, StrategyTradeResult, host_default_capabilities,
+        SmartOrderEvent, StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        StrategyTradeResult,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -363,144 +366,29 @@ export default {
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-    // Helper to spawn real `velo-runner` strategy-host and perform handshake.
-    async fn spawn_runner(
-        strategy_path: &std::path::Path,
-        ns_suffix: &str,
-    ) -> (
-        Command,
-        tokio::process::Child,
-        AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
-        AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
-        BTreeSet<String>,
-    ) {
-        let ep = Endpoint::with_namespace(
-            velo_command::protocol::Environment::Paper,
-            &format!("wire-cap-{ns_suffix}-{}", std::process::id()),
-        )
-        .unwrap();
-        let mut listener = LocalListener::bind(&ep).unwrap();
-        let token = [0x5Au8; WIRE_TOKEN_BYTES];
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-runner"));
-        cmd.env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
-            .env(STRATEGY_ENDPOINT_ENV, ep.name())
-            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
-            .env(STRATEGY_SOURCE_ENV, strategy_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = cmd.spawn().unwrap();
-        let mut conn = timeout(Duration::from_secs(5), listener.accept())
+    let (_, mut old, mut old_reader, _old_writer) =
+        spawn_runner(&strategy_path, "legacy-host").await;
+    assert!(
+        !timeout(Duration::from_secs(5), old.wait())
             .await
-            .expect("accept timeout")
-            .unwrap();
-        let mut got = [0u8; WIRE_TOKEN_BYTES];
-        conn.read_exact(&mut got).await.unwrap();
-        assert_eq!(got, token);
-        let (rh, wh) = tokio::io::split(conn);
-        let mut reader = AsyncWireReader::new(rh);
-        let writer = AsyncWireWriter::new(wh);
-        let ready = reader.read_reply().await.unwrap().expect("Ready");
-        let caps = match ready {
-            WireReply::Ready { capabilities, .. } => capabilities,
-            other => panic!("Expected Ready, got {other:?}"),
-        };
-        (cmd, child, reader, writer, caps)
-    }
-
-    // 1. (old host, new runner): host omits `capabilities` -> runner rejects locally with `unsupported_capability`
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!matches!(old_reader.read_reply().await, Ok(Some(_))));
     {
-        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
-            spawn_runner(&strategy_path, "legacy-host").await;
-        assert!(
-            runner_caps.contains(CAPABILITY_SMART_ORDERS),
-            "new runner must advertise smart_orders capability"
-        );
+        let (_, mut child, mut reader, mut writer) = spawn_runner(&strategy_path, "new-host").await;
+        assert!(matches!(
+            reader.read_reply().await,
+            Ok(Some(WireReply::Ready { .. }))
+        ));
         writer
             .write_request(&WireRequest::Start {
-                instrument_id,
+                session: velo_command::strategy_wire::Session::all(instrument_id),
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),
                 bar_type_table: Vec::new(),
                 initial_params: BTreeMap::new(),
-                capabilities: BTreeSet::new(), // legacy host omits capabilities
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed { logs: Vec::new() })
-        );
-
-        writer
-            .write_request(&WireRequest::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from("50000.0"),
-                Price::from("50001.0"),
-                Quantity::from("1.0"),
-                Quantity::from("1.0"),
-                100u64.into(),
-                101u64.into(),
-            )))
-            .await
-            .unwrap();
-        // Runner must NEVER emit any Query/Trade frame for smart orders when capability is absent!
-        let reply = reader.read_reply().await.unwrap().expect("Completed");
-        match reply {
-            WireReply::Completed { logs } => {
-                assert!(
-                    logs.contains(&"algos_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"chase_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"swarm_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"local_twap_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"cancel_algo_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-            }
-            other => panic!("Expected direct Completed with local rejections, got {other:?}"),
-        }
-
-        writer.write_request(&WireRequest::Stop).await.unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        writer
-            .write_request(&WireRequest::FinishStop)
-            .await
-            .unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        assert!(
-            timeout(Duration::from_secs(3), child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
-    }
-
-    // 2. (new host, new runner): both confirm `smart_orders` -> typed Query(Algos), Trade(Chase/Swarm/LocalTwap/CancelAlgo), and SmartOrderUpdated work!
-    {
-        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
-            spawn_runner(&strategy_path, "new-host").await;
-        assert!(runner_caps.contains(CAPABILITY_SMART_ORDERS));
-        writer
-            .write_request(&WireRequest::Start {
-                instrument_id,
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: Vec::new(),
-                initial_params: BTreeMap::new(),
-                capabilities: host_default_capabilities(),
             })
             .await
             .unwrap();
@@ -639,5 +527,258 @@ export default {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+// Helper to spawn real `velo-runner` strategy-host and perform handshake.
+async fn spawn_runner(
+    strategy_path: &std::path::Path,
+    ns_suffix: &str,
+) -> (
+    Command,
+    tokio::process::Child,
+    AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
+    AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
+) {
+    let ep = Endpoint::with_namespace(
+        velo_command::protocol::Environment::Paper,
+        &format!("wire-cap-{ns_suffix}-{}", std::process::id()),
+    )
+    .unwrap();
+    let mut listener = LocalListener::bind(&ep).unwrap();
+    let token = [0x5Au8; WIRE_TOKEN_BYTES];
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_velo-runner"));
+    cmd.env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
+        .env(STRATEGY_ENDPOINT_ENV, ep.name())
+        .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
+        .env(STRATEGY_SOURCE_ENV, strategy_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let child = cmd.kill_on_drop(true).spawn().unwrap();
+    let mut conn = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept timeout")
+        .unwrap();
+    let mut got = [0u8; WIRE_TOKEN_BYTES];
+    conn.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, token);
+    let version = if ns_suffix == "legacy-host" { 1 } else { 2 };
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x56, version])
+        .await
+        .unwrap();
+    let (rh, wh) = tokio::io::split(conn);
+    (
+        cmd,
+        child,
+        AsyncWireReader::new(rh),
+        AsyncWireWriter::new(wh),
+    )
+}
+
+#[tokio::test]
+async fn subprocess_ignores_previous_session_receipt_when_id_is_reused() {
+    use tokio::io::AsyncWriteExt as _;
+    use velo_command::{
+        strategy::StrategyTradeResult,
+        strategy_wire::{Session, encode_request_frame},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("restart.ts");
+    fs::write(
+        &path,
+        r#"export default {
+        on_start(ctx) {
+            ctx.trade.market({side:"BUY", amount:"1"}).then(n => ctx.log("receipt:"+n));
+        }
+    }"#,
+    )
+    .unwrap();
+    let mut old_frame = Vec::new();
+    for session_id in [1, 2] {
+        let (_, mut child, mut reader, mut writer) =
+            spawn_runner(&path, &format!("restart-{session_id}")).await;
+        assert!(matches!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Ready { .. })
+        ));
+        let mut session = Session::all("BTC-USD-PERP.HYPERLIQUID".into());
+        session.session_id = session_id;
+        writer
+            .write_request(&WireRequest::Start {
+                session,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: vec![],
+                initial_params: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Trade { id: 1, .. })
+        ));
+        assert_eq!(
+            reader.read_reply().await.unwrap(),
+            Some(WireReply::Completed { logs: vec![] })
+        );
+        let result = |n: i32| WireRequest::TradeResult {
+            id: 1,
+            result: StrategyTradeResult::Ok {
+                data: n.into(),
+                dependency_succeeded: true,
+            },
+        };
+        if session_id == 1 {
+            encode_request_frame(&mut old_frame, &result(42), writer.context_mut()).unwrap();
+            child.kill().await.unwrap();
+            continue;
+        }
+        // Simulate a delayed old frame just before the current settlement.
+        let mut valid = Vec::new();
+        encode_request_frame(&mut valid, &result(43), writer.context_mut()).unwrap();
+        let mut pipe = writer.into_inner();
+        pipe.write_all(&old_frame).await.unwrap();
+        pipe.write_all(&valid).await.unwrap();
+        pipe.flush().await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), reader.read_reply())
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(WireReply::Completed {
+                logs: vec!["receipt:43".to_owned()]
+            })
+        );
+        drop(pipe);
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn indicator_aliases_are_validated_before_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("aliases.ts");
+    let duplicate =
+        r#"{ avg:{kind:"ema",input:"quote",period:2}, avg:{kind:"ema",input:"trade",period:3} }"#;
+    let good = r#"{ avg:{kind:"ema",input:"quote",period:2} }"#;
+    let cases = [
+        (
+            format!("const indicators={duplicate}; export default {{ indicators }};"),
+            false,
+        ),
+        (
+            format!("const defs={duplicate}; export default {{ indicators:defs }};"),
+            false,
+        ),
+        (format!("export default {{indicators:{duplicate}}};"), false),
+        (
+            format!("const indicators={good}; export default {{ indicators }};"),
+            true,
+        ),
+        (
+            format!("const indicators={duplicate}; export default {{ indicators:{good} }};"),
+            true,
+        ),
+        (
+            format!(
+                "const defs={duplicate} as const; const indicators=defs; export default {{ indicators }};"
+            ),
+            false,
+        ),
+        (
+            format!("const defs={good}; export default {{ indicators: defs }};"),
+            true,
+        ),
+        (
+            format!(
+                "const defs={duplicate}; function make() {{ const defs={good}; return {{indicators:defs}}; }} export default make();"
+            ),
+            true,
+        ),
+        (
+            format!(r#"const names={{"":"fallback",trend:"up"}};const ui={{indicators:names}};
+                export default {{indicators:{good},on_start(ctx){{ctx.log(ui.indicators[""]);}}}};"#),
+            true,
+        ),
+        (
+            format!(r#"const indicators={good};
+                function label(){{ const indicators={{"":"none",x:"x"}};return {{indicators}}; }}
+                export default {{indicators,on_start(ctx){{ctx.log(label().indicators[""]);}}}};"#),
+            true,
+        ),
+        (
+            format!("const indicators={good};function run(){{const indicators={duplicate};return {{indicators}};}} export default run();"),
+            false,
+        ),
+        (
+            format!("const defs={good};function run(){{const defs={duplicate};return {{indicators:defs}};}} export default run();"),
+            false,
+        ),
+        (
+            format!("const defs={duplicate};const build=()=>({{indicators:defs}});export default build();"),
+            false,
+        ),
+        (
+            format!("const strategy={{indicators:{duplicate}}};export {{strategy as default}};"),
+            false,
+        ),
+        (
+            format!(r#"import {{VeloStrategy as make}} from "@velo/strategy-sdk";
+                const strategy = make({{indicators:{duplicate}}}); export default strategy;"#),
+            false,
+        ),
+        (
+            format!(r#"import * as sdk from "@velo/strategy-sdk";
+                export default sdk.VeloStrategy({{indicators:{duplicate}}});"#),
+            false,
+        ),
+        (
+            r#"const indicators={"":{kind:"ema",input:"quote",period:2}};export default {indicators};"#.into(),
+            false,
+        ),
+    ];
+    for (i, (source, valid)) in cases.into_iter().enumerate() {
+        fs::write(&path, source).unwrap();
+        let (_, mut child, mut reader, mut writer) =
+            spawn_runner(&path, &format!("aliases-{i}")).await;
+        let reply = timeout(Duration::from_secs(5), reader.read_reply())
+            .await
+            .unwrap()
+            .unwrap();
+        if valid {
+            assert!(
+                matches!(&reply, Some(WireReply::Ready { indicators, .. }) if indicators.inputs.quote && !indicators.inputs.trade),
+                "{i} {reply:?}"
+            );
+            writer
+                .write_request(&WireRequest::Start {
+                    session: velo_command::strategy_wire::Session::all(
+                        "BTC-USD-PERP.HYPERLIQUID".into(),
+                    ),
+                    bar_type: None,
+                    indicator_bars: BTreeMap::new(),
+                    bar_type_table: vec![],
+                    initial_params: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+            let started = timeout(Duration::from_secs(5), reader.read_reply())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(started, Some(WireReply::Completed { .. })),
+                "{i} {started:?}"
+            );
+        } else {
+            assert!(
+                matches!(reply,Some(WireReply::Failed{ref message}) if message.contains("Duplicate or empty indicator alias")),
+                "{i} {reply:?}"
+            );
+        }
+        let _ = child.kill().await;
     }
 }

@@ -13,3 +13,7 @@ pub use decode::{
     DecodedFrame, HistoricalDataDecoder, HyperliquidL2ParquetDecoder, default_decoder_for_venue,
 };
 pub use reader::{BATCH_SIZE, Frame, Level, ReplayError, ReplayReader};
+
+pub mod catalog;
+pub use batch::{MarketEvent, MarketMerge, Payload};
+pub use catalog::{Catalog, RequiredSource, Source};

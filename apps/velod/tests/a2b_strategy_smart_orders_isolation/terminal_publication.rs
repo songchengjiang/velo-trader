@@ -200,6 +200,9 @@ fn check_publication(commit: Commit) {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),

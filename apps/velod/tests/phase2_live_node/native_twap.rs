@@ -25,6 +25,7 @@ async fn place(ctx: &LiveNodeContext, strategy: bool) -> Result<ExchangeResult, 
             .execute_strategy_trade(
                 StrategyId::from("VELO-TWAP-001"),
                 &StrategyTrade::Twap {
+                    instrument_id: btc.id(),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     minutes: 5,

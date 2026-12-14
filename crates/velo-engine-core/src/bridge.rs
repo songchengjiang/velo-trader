@@ -85,10 +85,25 @@ pub struct BridgeSubscriptions {
 /// Market event pushed non-blockingly from `VeloStrategyBridge (Live)` to its supervisor.
 #[derive(Clone, Debug)]
 pub enum BridgeMarketEvent {
+    /// The first successfully queued event after a source-local overflow.
+    AfterGap(Box<BridgeMarketEvent>),
     Quote(QuoteTick),
     Trade(TradeTick),
     BookDeltas(Box<OrderBookDeltas>),
     Bar(Bar),
+}
+fn enqueue_market(
+    tx: &mpsc::Sender<BridgeMarketEvent>,
+    gap: &mut bool,
+    event: BridgeMarketEvent,
+) -> bool {
+    let event = if *gap {
+        BridgeMarketEvent::AfterGap(Box::new(event))
+    } else {
+        event
+    };
+    *gap = tx.try_send(event).is_err();
+    *gap
 }
 
 /// Command rejected in backtest/replay before reaching `SimulatedExchange`
@@ -114,13 +129,13 @@ pub type SharedOrderInstanceStamps = Rc<RefCell<HashMap<ClientOrderId, StrategyI
 
 /// Per-bridge execution-event isolation filter ensuring events are ONLY delivered to the
 /// currently active AND unfrozen instance matching all three of `(owner_strategy_id,
-/// owner_epoch, run_epoch)` and gating parent smart-order events on negotiated `smart_orders`.
+/// owner_epoch, run_epoch)` and gating parent smart-order events on host policy.
 #[derive(Clone)]
 pub struct InstanceEventFilter {
     pub identity: StrategyInstanceIdentity,
     pub frozen: Arc<AtomicBool>,
     pub stamps: SharedOrderInstanceStamps,
-    pub smart_orders_negotiated: bool,
+    pub smart_orders_allowed: bool,
 }
 
 /// Outcome of a buffered historical smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`).
@@ -143,6 +158,10 @@ pub struct BacktestStepInput {
     pub bar: Option<Bar>,
 }
 
+/// One completion per buffered cancel or amend. Both the bridge and the
+/// originating strategy core hold the same slot until dispatch or run end.
+pub type BacktestActionReceipt = Arc<std::sync::OnceLock<Result<(), CommandError>>>;
+
 /// Buffered command emitted by TS during frame `k`, scheduled for submission on frame `k+1`
 /// (or later when optional `latency_ms > 0`).
 #[derive(Clone, Debug)]
@@ -164,12 +183,16 @@ pub enum BufferedStrategyCommand {
         risk: Vec<ProposedRiskOrder>,
     },
     CancelOrder {
+        receipt: BacktestActionReceipt,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
     },
     CancelAllOrders {
         instrument_id: InstrumentId,
     },
     ModifyOrder {
+        receipt: BacktestActionReceipt,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         quantity: Option<Quantity>,
         price: Option<Price>,
@@ -247,8 +270,8 @@ pub trait BacktestStepHandler: 'static {
         1
     }
 
-    /// Returns whether the `smart_orders` wire capability was negotiated with this strategy.
-    fn smart_orders_negotiated(&self) -> bool {
+    /// Returns whether the host permits smart orders for this strategy.
+    fn smart_orders_allowed(&self) -> bool {
         true
     }
 
@@ -552,6 +575,7 @@ pub enum BridgeMode {
     /// Asynchronous live/paper mode hosted inside `LiveNode`.
     Live {
         market_tx: mpsc::Sender<BridgeMarketEvent>,
+        gaps: [bool; 3],
         bar_tx: Option<mpsc::Sender<Bar>>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
@@ -637,6 +661,7 @@ impl VeloStrategyBridge {
             subscriptions,
             mode: BridgeMode::Live {
                 market_tx,
+                gaps: [false; 3],
                 bar_tx: None,
                 exec_tx,
                 waiters,
@@ -803,13 +828,13 @@ impl VeloStrategyBridge {
         }
     }
 
-    fn smart_orders_negotiated(&self) -> bool {
+    fn smart_orders_allowed(&self) -> bool {
         let filter_ok = self
             .instance_filter
             .as_ref()
-            .is_none_or(|f| f.smart_orders_negotiated);
+            .is_none_or(|f| f.smart_orders_allowed);
         let handler_ok = match &self.mode {
-            BridgeMode::Backtest { handler, .. } => handler.smart_orders_negotiated(),
+            BridgeMode::Backtest { handler, .. } => handler.smart_orders_allowed(),
             BridgeMode::Live { .. } => true,
         };
         filter_ok && handler_ok
@@ -833,7 +858,7 @@ impl VeloStrategyBridge {
         }
         match event {
             StrategyExecutionEvent::SmartOrderUpdated(e) => {
-                filter.smart_orders_negotiated
+                filter.smart_orders_allowed
                     && e.parent.owner_strategy_id.as_deref()
                         == Some(filter.identity.owner_strategy_id.as_str())
                     && e.parent.owner_epoch == filter.identity.owner_epoch
@@ -1001,6 +1026,69 @@ impl VeloStrategyBridge {
         Ok(receivers)
     }
 
+    // Nautilus resolves a cancel/modify by client ID. Check the cached order
+    // against the actual submitted target before any waiter or dispatch.
+    fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
+        id == self.subscriptions.instrument_id
+            && self
+                .instance_filter
+                .as_ref()
+                .is_none_or(|filter| filter.stamps.borrow().get(&cid) == Some(&filter.identity))
+            && DataActorNative::cache_rc(self)
+                .borrow()
+                .order(&cid)
+                .is_some_and(|order| {
+                    order.instrument_id() == id && order.strategy_id() == self.strategy_id
+                })
+    }
+
+    fn dispatch_backtest_action(
+        &mut self,
+        id: InstrumentId,
+        cid: ClientOrderId,
+        pending_event: fn(&OrderEventAny) -> bool,
+        dispatch: impl FnOnce(&mut Self) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        if !self.owns_order(id, cid) {
+            return Err(CommandError::new(
+                "order_not_owned",
+                "Order outside the strategy binding",
+            ));
+        }
+        let cache = DataActorNative::cache_rc(self);
+        let event_index = {
+            let cache = cache.borrow();
+            let order = cache
+                .order(&cid)
+                .filter(|o| !o.is_closed() && !o.is_pending_cancel())
+                .ok_or_else(|| {
+                    CommandError::new("order_not_open", "Order is closed or pending cancel")
+                })?;
+            // Nautilus routes local orders directly, without a pending event.
+            (!order.is_active_local()).then(|| order.event_count())
+        };
+
+        dispatch(self)?;
+        // In Nautilus 0.69, invalid transitions also return Ok(()) without
+        // sending a command. A non-local dispatch must first append its own
+        // pending event. Check its position even if the simulator has already
+        // appended a subsequent acknowledgement.
+        if let Some(index) = event_index
+            && !cache.borrow().order(&cid).is_some_and(|order| {
+                order
+                    .events()
+                    .get(index)
+                    .is_some_and(|event| pending_event(event))
+            })
+        {
+            return Err(CommandError::new(
+                "order_not_open",
+                "Order transition did not dispatch",
+            ));
+        }
+        Ok(())
+    }
+
     /// Cancels an order owned by this live strategy.
     ///
     /// # Errors
@@ -1008,6 +1096,7 @@ impl VeloStrategyBridge {
     /// Returns an error if not in `Live` mode or if Nautilus `Strategy::cancel_order` fails.
     pub fn cancel_strategy_order(
         &mut self,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
@@ -1017,22 +1106,69 @@ impl VeloStrategyBridge {
                 anyhow::bail!("cancel_strategy_order is only valid in BridgeMode::Live")
             }
         };
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.register_cancel(client_order_id);
         Strategy::cancel_order(self, client_order_id, client_id, None)?;
         Ok(rx)
     }
 
-    /// Cancels all open orders owned by this live strategy for `instrument_id`.
+    /// Cancels orders owned by this strategy instance for `instrument_id`.
     ///
     /// # Errors
     ///
-    /// Returns an error if Nautilus `Strategy::cancel_all_orders` fails.
+    /// Returns an error on an unbound target or if any cancellation fails.
     pub fn cancel_all_strategy_orders(
         &mut self,
         instrument_id: InstrumentId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        Strategy::cancel_all_orders(self, instrument_id, None, client_id, false, None)
+        anyhow::ensure!(
+            instrument_id == self.subscriptions.instrument_id,
+            "Instrument outside the strategy binding"
+        );
+        // A venue CancelAllOrders is scoped only to account and instrument.
+        // Without epochs, Nautilus strategy_only resolves individual order IDs.
+        if self.instance_filter.is_none() {
+            return Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None);
+        }
+        // A replacement can share its predecessor's StrategyId. Restrict the
+        // active cache sets by the submission stamp before dispatching by ID.
+        let mut routes = {
+            let cache_rc = DataActorNative::cache_rc(self);
+            let cache = cache_rc.borrow();
+            let id = Some(&instrument_id);
+            let owner = Some(&self.strategy_id);
+            cache
+                .orders_open(None, id, owner, None, None)
+                .into_iter()
+                .chain(cache.orders_inflight(None, id, owner, None, None))
+                .chain(cache.orders_emulated(None, id, owner, None, None))
+                .chain(cache.orders_active_local(None, id, owner, None, None))
+                .filter_map(|order| {
+                    let cid = order.client_order_id();
+                    let route = cache.client_id(&cid).copied();
+                    if matches!((client_id, route), (Some(a), Some(b)) if a != b) {
+                        return None;
+                    }
+                    Some((cid, client_id.or(route)))
+                })
+                .collect::<Vec<_>>()
+        };
+        routes.sort_unstable_by_key(|(cid, _)| *cid);
+        routes.dedup_by_key(|(cid, _)| *cid);
+        let mut errors = Vec::new();
+        for (cid, route) in routes {
+            if self.owns_order(instrument_id, cid)
+                && let Err(err) = Strategy::cancel_order(self, cid, route, None)
+            {
+                errors.push(format!("{cid}: {err}"));
+            }
+        }
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
     }
 
     /// Modifies an open order owned by this live strategy.
@@ -1042,6 +1178,7 @@ impl VeloStrategyBridge {
     /// Returns an error if not in `Live` mode or if Nautilus `Strategy::modify_order` fails.
     pub fn modify_strategy_order(
         &mut self,
+        instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         quantity: Option<Quantity>,
         price: Option<Price>,
@@ -1054,6 +1191,10 @@ impl VeloStrategyBridge {
                 anyhow::bail!("modify_strategy_order is only valid in BridgeMode::Live")
             }
         };
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.try_register_modify(client_order_id)?;
         if let Err(err) = Strategy::modify_order(
             self,
@@ -1155,7 +1296,7 @@ impl VeloStrategyBridge {
         ) {
             return;
         }
-        if !self.smart_orders_negotiated() {
+        if !self.smart_orders_allowed() {
             return;
         }
         let Ok(inst_id) = summary.instrument_id.parse::<InstrumentId>() else {
@@ -1686,44 +1827,99 @@ impl VeloStrategyBridge {
                         }
                     }
                 }
-                BufferedStrategyCommand::CancelOrder { client_order_id } => {
-                    if let Err(err) = Strategy::cancel_order(self, client_order_id, None, None) {
-                        eprintln!(
-                            "velod bridge: backtest cancel_order {client_order_id} failed: {err}"
-                        );
-                    }
+                BufferedStrategyCommand::CancelOrder {
+                    instrument_id,
+                    client_order_id,
+                    receipt,
+                } => {
+                    receipt.get_or_init(|| {
+                        self.dispatch_backtest_action(
+                            instrument_id,
+                            client_order_id,
+                            |event| matches!(event, OrderEventAny::PendingCancel(_)),
+                            |bridge| {
+                                Strategy::cancel_order(bridge, client_order_id, None, None).map_err(
+                                    |err| CommandError::new("cancel_failed", err.to_string()),
+                                )
+                            },
+                        )
+                    });
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
-                    if let Err(err) =
-                        Strategy::cancel_all_orders(self, instrument_id, None, None, false, None)
+                    if instrument_id != self.subscriptions.instrument_id {
+                        continue;
+                    }
+                    if let BridgeMode::Backtest {
+                        smart_orders: Some(orders),
+                        ..
+                    } = &self.mode
                     {
+                        let orders = orders.clone();
+                        let (owner, run) = self.current_instance_epochs();
+                        let parents = orders.borrow().query_strategy_parents(
+                            self.strategy_id,
+                            owner,
+                            run,
+                            Some(&instrument_id.to_string()),
+                        );
+                        let now = current_ts_ns / 1_000_000;
+                        for parent in parents {
+                            let result = orders.borrow_mut().cancel_strategy_parent(
+                                self.strategy_id,
+                                owner,
+                                run,
+                                &parent.parent_id,
+                                &self.risk_gate,
+                                now,
+                            );
+                            if let Ok(actions) = result {
+                                self.execute_backtest_smart_order_actions(
+                                    &parent.parent_id,
+                                    actions,
+                                    None,
+                                    UnixNanos::from(current_ts_ns),
+                                    now,
+                                );
+                            }
+                        }
+                    }
+
+                    if let Err(err) = self.cancel_all_strategy_orders(instrument_id, None) {
                         eprintln!(
                             "velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}"
                         );
                     }
                 }
                 BufferedStrategyCommand::ModifyOrder {
+                    instrument_id,
                     client_order_id,
+                    receipt,
                     quantity,
                     price,
                     trigger_price,
                 } => {
-                    if let Err(err) = Strategy::modify_order(
-                        self,
-                        client_order_id,
-                        quantity,
-                        price,
-                        trigger_price,
-                        None,
-                        None,
-                    ) {
-                        eprintln!(
-                            "velod bridge: backtest modify_order {client_order_id} failed: {err}"
-                        );
-                    }
+                    receipt.get_or_init(|| {
+                        self.dispatch_backtest_action(
+                            instrument_id,
+                            client_order_id,
+                            |event| matches!(event, OrderEventAny::PendingUpdate(_)),
+                            |bridge| {
+                                Strategy::modify_order(
+                                    bridge,
+                                    client_order_id,
+                                    quantity,
+                                    price,
+                                    trigger_price,
+                                    None,
+                                    None,
+                                )
+                                .map_err(|err| CommandError::new("amend_failed", err.to_string()))
+                            },
+                        )
+                    });
                 }
                 BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {
-                    if !self.smart_orders_negotiated() {
+                    if !self.smart_orders_allowed() {
                         if let BridgeMode::Backtest {
                             pending_smart_order_outcomes,
                             ..
@@ -1732,7 +1928,7 @@ impl VeloStrategyBridge {
                             pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
                                 trade_id,
                                 result: Err(
-                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                    crate::backtest_strategy_core::smart_orders_disabled_error(),
                                 ),
                             });
                         }
@@ -1812,7 +2008,7 @@ impl VeloStrategyBridge {
                     trade_id,
                     parent_id,
                 } => {
-                    if !self.smart_orders_negotiated() {
+                    if !self.smart_orders_allowed() {
                         if let BridgeMode::Backtest {
                             pending_smart_order_outcomes,
                             ..
@@ -1821,7 +2017,7 @@ impl VeloStrategyBridge {
                             pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
                                 trade_id,
                                 result: Err(
-                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                    crate::backtest_strategy_core::smart_orders_disabled_error(),
                                 ),
                             });
                         }
@@ -2253,11 +2449,15 @@ impl DataActor for VeloStrategyBridge {
             .fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.book_deltas
-                    && market_tx
-                        .try_send(BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())))
-                        .is_err()
+                    && enqueue_market(
+                        market_tx,
+                        &mut gaps[0],
+                        BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())),
+                    )
                 {
                     self.record_market_event_drop("book_deltas");
                 }
@@ -2294,11 +2494,11 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.quotes
-                    && market_tx
-                        .try_send(BridgeMarketEvent::Quote(*quote))
-                        .is_err()
+                    && enqueue_market(market_tx, &mut gaps[1], BridgeMarketEvent::Quote(*quote))
                 {
                     self.record_market_event_drop("quote");
                 }
@@ -2380,9 +2580,11 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.trades
-                    && market_tx.try_send(BridgeMarketEvent::Trade(*tick)).is_err()
+                    && enqueue_market(market_tx, &mut gaps[2], BridgeMarketEvent::Trade(*tick))
                 {
                     self.record_market_event_drop("trade");
                 }

@@ -194,6 +194,9 @@ fn child_stdout_noise_helper() {
     let _ = io::stdout().flush();
 
     let write_stream = stream.try_clone().expect("try_clone");
+    let mut preface = [0; 2];
+    std::io::Read::read_exact(&mut stream, &mut preface).unwrap();
+    assert_eq!(preface, velo_command::strategy_wire::PREFACE);
     let mut reader = SyncWireReader::new(stream);
     let mut writer = SyncWireWriter::new(write_stream);
 
@@ -208,7 +211,6 @@ fn child_stdout_noise_helper() {
             param_schema: BTreeMap::new(),
             initial_params: BTreeMap::new(),
             commands: Vec::new(),
-            capabilities: BTreeSet::new(),
         })
         .expect("send Ready");
 
@@ -346,12 +348,11 @@ async fn child_stdout_noise_does_not_corrupt_strategy_wire_frames() {
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     hs.writer
         .write_request(&WireRequest::Start {
-            instrument_id,
+            session: velo_command::strategy_wire::Session::all(instrument_id),
             bar_type: None,
             indicator_bars: BTreeMap::new(),
             bar_type_table: Vec::new(),
             initial_params: BTreeMap::new(),
-            capabilities: BTreeSet::new(),
         })
         .await
         .unwrap();
@@ -603,6 +604,9 @@ fn child_stall_in_on_start_helper() {
     stream.flush().expect("flush token");
 
     let write_stream = stream.try_clone().expect("try_clone");
+    let mut preface = [0; 2];
+    std::io::Read::read_exact(&mut stream, &mut preface).unwrap();
+    assert_eq!(preface, velo_command::strategy_wire::PREFACE);
     let mut reader = SyncWireReader::new(stream);
     let mut writer = SyncWireWriter::new(write_stream);
 
@@ -617,7 +621,6 @@ fn child_stall_in_on_start_helper() {
             param_schema: BTreeMap::new(),
             initial_params: BTreeMap::new(),
             commands: Vec::new(),
-            capabilities: BTreeSet::new(),
         })
         .expect("send Ready");
 
@@ -897,6 +900,9 @@ fn stale_run_epoch_trade_intent_is_deterministically_rejected() {
             crate::command::instrument().unwrap(),
         );
         let trade = StrategyTrade::Market {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             side: nautilus_model::enums::OrderSide::Buy,
             amount: "0.01".into(),
             slippage_bps: None,
@@ -1177,6 +1183,9 @@ export default VeloStrategy({ on_quote() {} });
 
             // Submit two active strategy native TWAPs whose cancellations exceed the budget.
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,
@@ -3309,12 +3318,10 @@ export default VeloStrategy({
     }));
 }
 
-/// Subprocess helper simulating a legacy v1 runner that omits `capabilities` in `Ready`,
-/// verifies the host omits `capabilities` in `Start`, and attempts disallowed `Algos` query
-/// and `Chase` trade to verify host-side `unsupported_capability` rejection (zero DSL fallback).
+/// Host policy denies smart orders even for an uncooperative v2 peer.
 #[test]
 #[ignore]
-fn helper_legacy_runner_without_capabilities() {
+fn helper_restricted_runner() {
     use std::io::Write;
 
     let endpoint_name = env::var(STRATEGY_ENDPOINT_ENV).expect("endpoint");
@@ -3324,10 +3331,12 @@ fn helper_legacy_runner_without_capabilities() {
         connect_sync(&Endpoint::from_raw_name(endpoint_name).expect("endpoint")).expect("connect");
     stream.write_all(&token).expect("write token");
     let write_stream = stream.try_clone().expect("try_clone");
+    let mut preface = [0; 2];
+    std::io::Read::read_exact(&mut stream, &mut preface).unwrap();
+    assert_eq!(preface, velo_command::strategy_wire::PREFACE);
     let mut reader = SyncWireReader::new(stream);
     let mut writer = SyncWireWriter::new(write_stream);
 
-    // 1. Legacy Ready (empty capabilities -> omitted on wire)
     writer
         .write_reply(&WireReply::Ready {
             callbacks: StrategyMarketCallbacks {
@@ -3339,22 +3348,15 @@ fn helper_legacy_runner_without_capabilities() {
             param_schema: BTreeMap::new(),
             initial_params: BTreeMap::new(),
             commands: Vec::new(),
-            capabilities: BTreeSet::new(),
         })
         .expect("write Ready");
 
-    // 2. Host MUST send Start with empty capabilities for legacy runner!
     match reader.read_request().expect("read Start") {
-        Some(WireRequest::Start { capabilities, .. }) => {
-            assert!(
-                capabilities.is_empty(),
-                "New host must omit capabilities when talking to legacy runner"
-            );
-        }
+        Some(WireRequest::Start { session, .. }) => assert_eq!(session.tradable_indices, [0]),
         other => panic!("Expected Start, got {other:?}"),
     }
 
-    // 3. Even if a misbehaving legacy peer sends Query(Algos) + Trade(Chase), host MUST
+    // 3. Even if a misbehaving restricted peer sends Query(Algos) + Trade(Chase), host MUST
     //    reject both with `unsupported_capability` and zero DSL fallback!
     writer
         .write_reply(&WireReply::Query {
@@ -3376,6 +3378,9 @@ fn helper_legacy_runner_without_capabilities() {
         .write_reply(&WireReply::Trade {
             id: 1,
             trade: StrategyTrade::Chase {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: nautilus_model::enums::OrderSide::Buy,
                 amount: "0.01".into(),
                 target: "50000".into(),
@@ -3386,6 +3391,18 @@ fn helper_legacy_runner_without_capabilities() {
             after: None,
         })
         .expect("send Chase trade");
+    // Bypass the SDK and try to cancel orders on the observe-only role.
+    writer
+        .write_reply(&WireReply::Trade {
+            id: 2,
+            trade: StrategyTrade::CancelAll {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "ETH-USD-PERP.HYPERLIQUID",
+                ),
+            },
+            after: None,
+        })
+        .unwrap();
     writer
         .write_reply(&WireReply::Completed { logs: Vec::new() })
         .expect("send Completed");
@@ -3402,6 +3419,16 @@ fn helper_legacy_runner_without_capabilities() {
     writer
         .write_reply(&WireReply::Completed { logs: Vec::new() })
         .expect("send TradeResult Completed");
+    match reader.read_request().unwrap() {
+        Some(WireRequest::TradeResult {
+            id: 2,
+            result: StrategyTradeResult::Error { error },
+        }) => assert_eq!(error.code, "unauthorized_instrument"),
+        other => panic!("Expected observer denial, got {other:?}"),
+    }
+    writer
+        .write_reply(&WireReply::Completed { logs: Vec::new() })
+        .unwrap();
 
     assert_eq!(
         reader.read_request().expect("read Stop"),
@@ -3420,7 +3447,7 @@ fn helper_legacy_runner_without_capabilities() {
 }
 
 #[tokio::test]
-async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders() {
+async fn restricted_v2_host_rejects_smart_orders() {
     let endpoint = Endpoint::with_namespace(
         Environment::Paper,
         &format!("legacy-runner-cap-{}", std::process::id()),
@@ -3431,7 +3458,7 @@ async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders
     let exe = env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.arg("--exact")
-        .arg("strategy_supervisor::tests::helper_legacy_runner_without_capabilities")
+        .arg("strategy_supervisor::tests::helper_restricted_runner")
         .arg("--ignored")
         .arg("--nocapture")
         .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
@@ -3444,8 +3471,9 @@ async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders
 
     let hs = complete_host_handshake(child, listener, token, None)
         .await
-        .expect("handshake with legacy runner");
-    assert!(hs.capabilities.is_empty());
+        .expect("handshake with restricted runner");
+    let mut hs = hs;
+    hs.smart_orders_allowed = false;
 
     let inst = nautilus_model::instruments::InstrumentAny::CryptoPerpetual(
         crate::command::instrument().unwrap(),
@@ -3461,24 +3489,24 @@ async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders
         1,
         epoch_gate,
     );
-    assert!(
-        !host.smart_orders_negotiated,
-        "(new host, old runner) must NOT negotiate smart_orders"
-    );
-    assert!(
-        host.start_capabilities().is_empty(),
-        "New host must send empty capabilities on Start to legacy runner"
-    );
-
-    let start_caps = host.start_capabilities();
+    assert!(!host.smart_orders_allowed);
     let _ = host
         .callback(WireRequest::Start {
-            instrument_id: inst.id(),
+            session: {
+                let mut session = velo_command::strategy_wire::Session::all(inst.id());
+                session
+                    .instrument_table
+                    .push(nautilus_model::identifiers::InstrumentId::from(
+                        "ETH-USD-PERP.HYPERLIQUID",
+                    ));
+                session.subscriptions.push(session.subscriptions[0]);
+                session.roles = vec![("target".into(), 0), ("leader".into(), 1)];
+                session
+            },
             bar_type: None,
             indicator_bars: BTreeMap::new(),
             bar_type_table: Vec::new(),
             initial_params: BTreeMap::new(),
-            capabilities: start_caps,
         })
         .await
         .expect("Start callback succeeded with Algos rejected");
@@ -3494,8 +3522,15 @@ async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders
         .trade_result(tid, StrategyTradeResult::Error { error: err }, true)
         .await
         .expect("TradeResult delivered");
+    let (id, err) =
+        host.pop_rejected_trade(host.rejected_trade().expect("observer rejected by host"));
+    assert_eq!(id, 2);
+    assert_eq!(err.code, "unauthorized_instrument");
+    host.trade_result(id, StrategyTradeResult::Error { error: err }, true)
+        .await
+        .unwrap();
 
-    // Host must NEVER deliver SmartOrderUpdated events to a legacy runner!
+    // Host must NEVER deliver SmartOrderUpdated events to a restricted runner!
     let so_ev = StrategyExecutionEvent::SmartOrderUpdated(Box::new(
         velo_command::strategy::SmartOrderEvent {
             strategy_id,
@@ -3528,11 +3563,11 @@ async fn new_host_with_legacy_runner_omits_capabilities_and_rejects_smart_orders
     ));
     assert!(
         !host.should_deliver_exec_event(&so_ev),
-        "SmartOrderUpdated MUST be suppressed for legacy runner"
+        "SmartOrderUpdated MUST be suppressed for restricted runner"
     );
 
     let (_logs, stop_res) = host.stop(strategy_id, FuturesUnordered::new()).await;
-    stop_res.expect("graceful stop with legacy runner");
+    stop_res.expect("graceful stop with restricted runner");
 }
 
 #[test]
@@ -3546,10 +3581,12 @@ fn helper_replay_peer_without_smart_orders_capability() {
         connect_sync(&Endpoint::from_raw_name(endpoint_name).expect("endpoint")).expect("connect");
     stream.write_all(&token).expect("write token");
     let write_stream = stream.try_clone().expect("try_clone");
+    let mut preface = [0; 2];
+    std::io::Read::read_exact(&mut stream, &mut preface).unwrap();
+    assert_eq!(preface, velo_command::strategy_wire::PREFACE);
     let mut reader = SyncWireReader::new(stream);
     let mut writer = SyncWireWriter::new(write_stream);
 
-    // 1. Legacy Ready omitting `smart_orders` capability, advertising `cmd_smart`.
     writer
         .write_reply(&WireReply::Ready {
             callbacks: StrategyMarketCallbacks {
@@ -3565,15 +3602,11 @@ fn helper_replay_peer_without_smart_orders_capability() {
                 description: Some("emit smart + plain trades".into()),
                 args: BTreeMap::new(),
             }],
-            capabilities: BTreeSet::new(),
         })
         .expect("write Ready");
 
-    // 2. Start MUST omit capabilities for undeclared peer.
     match reader.read_request().expect("read Start") {
-        Some(WireRequest::Start { capabilities, .. }) => {
-            assert!(capabilities.is_empty());
-        }
+        Some(WireRequest::Start { session, .. }) => assert_eq!(session.instrument_table.len(), 1),
         other => panic!("Expected Start, got {other:?}"),
     }
     writer
@@ -3591,6 +3624,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 1,
                         trade: StrategyTrade::Chase {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: nautilus_model::enums::OrderSide::Buy,
                             amount: "0.01".into(),
                             target: "50000".into(),
@@ -3605,6 +3641,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 10,
                         trade: StrategyTrade::Limit {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: nautilus_model::enums::OrderSide::Buy,
                             amount: "0.01".into(),
                             price: "50000".into(),
@@ -3620,6 +3659,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 11,
                         trade: StrategyTrade::Limit {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: nautilus_model::enums::OrderSide::Buy,
                             amount: "0.01".into(),
                             price: "49900".into(),
@@ -3649,6 +3691,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 2,
                                     trade: StrategyTrade::Swarm {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         side: nautilus_model::enums::OrderSide::Buy,
                                         amount: "0.02".into(),
                                         slices: 2,
@@ -3684,6 +3730,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 3,
                                     trade: StrategyTrade::LocalTwap {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         side: nautilus_model::enums::OrderSide::Buy,
                                         amount: "0.02".into(),
                                         slices: 2,
@@ -3698,6 +3748,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 4,
                                     trade: StrategyTrade::CancelAlgo {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         parent_id: "ALGO-R1".into(),
                                     },
                                     after: None,
@@ -3709,6 +3763,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 23,
                                     trade: StrategyTrade::Chase {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         side: nautilus_model::enums::OrderSide::Buy,
                                         amount: "0.01".into(),
                                         target: "50000".into(),
@@ -3733,6 +3791,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 12,
                                     trade: StrategyTrade::Chase {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         side: nautilus_model::enums::OrderSide::Buy,
                                         amount: "0.01".into(),
                                         target: "50000".into(),
@@ -3747,6 +3809,10 @@ fn helper_replay_peer_without_smart_orders_capability() {
                                 .write_reply(&WireReply::Trade {
                                     id: 13,
                                     trade: StrategyTrade::LocalTwap {
+                                        instrument_id:
+                                            nautilus_model::identifiers::InstrumentId::from(
+                                                "BTC-USD-PERP.HYPERLIQUID",
+                                            ),
                                         side: nautilus_model::enums::OrderSide::Buy,
                                         amount: "0.02".into(),
                                         slices: 2,
@@ -3776,6 +3842,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 20,
                         trade: StrategyTrade::Swarm {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: nautilus_model::enums::OrderSide::Buy,
                             amount: "0.02".into(),
                             slices: 2,
@@ -3792,6 +3861,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 21,
                         trade: StrategyTrade::CancelAlgo {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             parent_id: "ALGO-R1".into(),
                         },
                         after: None,
@@ -3801,6 +3873,9 @@ fn helper_replay_peer_without_smart_orders_capability() {
                     .write_reply(&WireReply::Trade {
                         id: 22,
                         trade: StrategyTrade::Limit {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: nautilus_model::enums::OrderSide::Buy,
                             amount: "0.01".into(),
                             price: "49800".into(),
@@ -3886,7 +3961,8 @@ fn replay_peer_without_smart_orders_capability_blocked_across_all_paths() {
             .await
             .expect("handshake with simulated replay peer")
     });
-    assert!(handshake.capabilities.is_empty());
+    let mut handshake = handshake;
+    handshake.smart_orders_allowed = false;
 
     let inst = nautilus_model::instruments::InstrumentAny::CryptoPerpetual(
         crate::command::instrument().unwrap(),
@@ -3936,7 +4012,7 @@ fn replay_peer_without_smart_orders_capability_blocked_across_all_paths() {
             Some(ctrl_rx),
         )
         .expect("start replay handler");
-    assert!(!handler.smart_orders_negotiated());
+    assert!(!handler.smart_orders_allowed());
 
     let mut cache = Cache::default();
     cache.add_instrument(inst.clone()).unwrap();

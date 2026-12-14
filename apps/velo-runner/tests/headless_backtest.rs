@@ -1121,6 +1121,9 @@ export default VeloStrategy({
             .unwrap();
         assert_eq!(received_token, token);
 
+        tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+            .await
+            .unwrap();
         let (read_half, write_half) = tokio::io::split(conn);
         let mut reader = AsyncWireReader::new(read_half);
         let writer = AsyncWireWriter::new(write_half);
@@ -1175,12 +1178,11 @@ export default VeloStrategy({
     let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
     let start_logs = handler.exchange_frame(
         WireRequest::Start {
-            instrument_id: inst_id,
+            session: velo_command::strategy_wire::Session::all(inst_id),
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
             initial_params: BTreeMap::new(),
-            capabilities: std::collections::BTreeSet::new(),
         },
         None,
     );
@@ -1290,6 +1292,549 @@ export default VeloStrategy({
     drop(staged);
 }
 
+fn l2_engine(instrument: &nautilus_model::instruments::InstrumentAny) -> BacktestEngine {
+    let sim_cfg = hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
+    let engine_cfg = BacktestEngineConfig::builder()
+        .trader_id(TraderId::from("TRADER-BT"))
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
+    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
+        sim_cfg.maker_fee,
+        sim_cfg.taker_fee,
+    ));
+    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
+        .venue(sim_cfg.venue)
+        .oms_type(sim_cfg.oms_type)
+        .account_type(sim_cfg.account_type)
+        .book_type(sim_cfg.book_type)
+        .starting_balances(sim_cfg.starting_balances)
+        .maybe_base_currency(sim_cfg.base_currency)
+        .default_leverage(sim_cfg.default_leverage)
+        .fee_model(fee_model)
+        .build()
+        .unwrap();
+    engine.add_venue(nautilus_venue).unwrap();
+    engine.add_instrument(instrument).unwrap();
+
+    engine
+}
+
+fn initial_status(
+    name: &str,
+    run_id: &str,
+    inst_id: nautilus_model::identifiers::InstrumentId,
+    hash: String,
+) -> (
+    watch::Sender<StrategyStatus>,
+    watch::Receiver<StrategyStatus>,
+) {
+    watch::channel(StrategyStatus {
+        name: name.into(),
+        instrument_id: Some(inst_id),
+        run_id: run_id.into(),
+        version: hash,
+        state: StrategyState::Starting,
+        quotes_processed: 0,
+        trades_processed: 0,
+        book_updates_processed: 0,
+        bars_processed: 0,
+        market_events_dropped: 0,
+        bars_dropped: 0,
+        candle_interval: None,
+        recent_logs: Vec::new(),
+        last_error: None,
+        param_version: 1,
+        params: BTreeMap::new(),
+        param_schema: BTreeMap::new(),
+        commands: Vec::new(),
+        run_epoch: 1,
+    })
+}
+
+fn book_frame(inst_id: nautilus_model::identifiers::InstrumentId, ts: u64, seq: u64) -> Data {
+    let clear = OrderBookDelta::clear(inst_id, seq, ts.into(), ts.into());
+    let bid = OrderBookDelta::new(
+        inst_id,
+        BookAction::Add,
+        BookOrder::new(
+            OrderSide::Buy,
+            Price::from("100.0"),
+            Quantity::from("2.00000"),
+            1,
+        ),
+        0,
+        seq + 1,
+        ts.into(),
+        ts.into(),
+    );
+    let ask = OrderBookDelta::new(
+        inst_id,
+        BookAction::Add,
+        BookOrder::new(
+            OrderSide::Sell,
+            Price::from("100.5"),
+            Quantity::from("2.00000"),
+            2,
+        ),
+        RecordFlag::F_LAST as u8,
+        seq + 2,
+        ts.into(),
+        ts.into(),
+    );
+    Data::BookDeltas(Box::new(OrderBookDeltas::new(
+        inst_id,
+        vec![clear, bid, ask],
+    )))
+}
+
+#[test]
+fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indicator_only.ts");
+    fs::write(
+        &path,
+        r#"
+        import { Indicators } from "@velo/strategy-sdk";
+        export default {
+            indicators: { avg: Indicators.ema({period:2,input:"bar",timeframe:"1m"}) },
+            on_quote(ctx) {ctx.log("ema:"+ctx.indicators.avg.read()?.value)}
+        };
+    "#,
+    )
+    .unwrap();
+    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let id = instrument.id();
+    let bt: BarType = format!("{id}-1-MINUTE-LAST-EXTERNAL").into();
+    let (tx, rx) = initial_status("indicator", "probe", id, hash);
+    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        staged,
+        StrategyId::from("VELO-EMA-101"),
+        instrument,
+        None,
+        BTreeMap::from([("1m".into(), bt)]),
+        RuntimeGuardConfig::default(),
+        tx,
+    ));
+    let (mut handler, subs) = factory.build_on_engine_thread(Default::default()).unwrap();
+    assert_eq!(subs.bar_types, [bt]);
+    let cache = Cache::default();
+    for n in 1..=3u64 {
+        let ts = n * 60_000_000_000;
+        let p = Price::from("100.0");
+        let q = Quantity::from("1.00000");
+        let input = BacktestStepInput {
+            ts_event_ns: ts,
+            execution_events: vec![],
+            rejected_commands: vec![],
+            smart_order_outcomes: vec![],
+            book_deltas: None,
+            trade: None,
+            bar: (n < 3).then(|| Bar::new(bt, p, p, p, p, q, ts.into(), ts.into())),
+            quote: (n == 3)
+                .then(|| QuoteTick::new(id, p, Price::from("101.0"), q, q, ts.into(), ts.into())),
+        };
+        assert!(handler.on_step_with_cache(input, &cache).faulted.is_none());
+    }
+    assert_eq!(rx.borrow().bars_processed, 2);
+    assert_eq!(rx.borrow().recent_logs, ["ema:100"]);
+}
+
+#[test]
+fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
+    check_cancel_scope("{ all_owned: true }", DispatchCase::Current);
+}
+
+#[test]
+fn cancel_all_instrument_preserves_other_instance_and_manual_desk() {
+    check_cancel_scope(
+        r#"{ instrument: "BTC-USD-PERP.HYPERLIQUID" }"#,
+        DispatchCase::Absent,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum DispatchCase {
+    Absent,
+    Current,
+    ChangedBeforeDispatch,
+    Delayed,
+}
+
+fn check_cancel_scope(scope: &str, case: DispatchCase) {
+    check_order_action(
+        &format!("ctx.trade.cancelAll({scope});"),
+        case,
+        true,
+        90,
+        0,
+        &[],
+    );
+}
+
+#[test]
+fn order_action_receipts_and_dependencies_follow_ownership() {
+    let source = r#"
+        const others=ctx.query.orders().filter(o => Number(o.price)!==90);
+        for (const o of others) {
+            const order_id=o.client_order_id;
+            const receipt=ctx.trade.cancel({order_id});
+            receipt.then(ok,denied);
+            ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
+            ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+        }
+    "#;
+    for epochs in [DispatchCase::Absent, DispatchCase::Current] {
+        check_order_action(source, epochs, false, 90, 0, &["order_not_owned"; 4]);
+    }
+}
+
+#[test]
+fn order_action_receipts_accept_owned_and_reject_wrong_target() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.cancel({order_id});
+        receipt.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+    "#,
+        DispatchCase::Current,
+        true,
+        90,
+        1,
+        &["ok"],
+    );
+    check_order_action(
+        r#"ctx.trade.amend({order_id,price:"88"}).then(ok,denied);"#,
+        DispatchCase::Current,
+        false,
+        88,
+        0,
+        &["ok"],
+    );
+    check_order_action(
+        r#"
+        const instrument="ETH-USD-PERP.HYPERLIQUID";
+        ctx.trade.cancel({order_id,instrument}).then(ok,denied);
+        ctx.trade.amend({order_id,instrument,price:"88"}).then(ok,denied);
+    "#,
+        DispatchCase::Absent,
+        false,
+        90,
+        0,
+        &["denied"; 2],
+    );
+}
+
+#[test]
+fn order_action_receipts_recheck_run_stamp_at_dispatch() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.cancel({order_id});
+        receipt.then(ok,denied);
+        ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+        "#,
+        DispatchCase::ChangedBeforeDispatch,
+        false,
+        90,
+        0,
+        &["order_not_owned"; 2],
+    );
+}
+
+fn reject_action_while_canceling(action: &str) {
+    let source = r#"
+        ctx.trade.cancel({order_id}).then(ok,denied);
+        const second=ACTION;
+        second.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:second}).then(ok,denied);
+    "#
+    .replace("ACTION", action);
+    check_order_action(
+        &source,
+        DispatchCase::Current,
+        true,
+        90,
+        0,
+        &["ok", "order_not_open", "trade_dependency_failed"],
+    );
+}
+
+#[test]
+fn pending_cancel_blocks_same_frame_amend_and_dependency() {
+    reject_action_while_canceling(r#"ctx.trade.amend({order_id,price:"88"})"#);
+}
+
+#[test]
+fn pending_cancel_blocks_same_frame_cancel_and_dependency() {
+    reject_action_while_canceling("ctx.trade.cancel({order_id})");
+}
+
+#[test]
+fn delayed_amend_releases_dependency_only_after_dispatch() {
+    check_order_action(
+        r#"
+        const receipt=ctx.trade.amend({order_id,price:"88"});
+        receipt.then(ok,denied);
+        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt}).then(ok,denied);
+        "#,
+        DispatchCase::Delayed,
+        false,
+        88,
+        1,
+        &["ok", "ok"],
+    );
+}
+
+fn check_order_action(
+    scope: &str,
+    case: DispatchCase,
+    canceled: bool,
+    expected_price: u32,
+    dependencies: usize,
+    receipts: &[&str],
+) {
+    use nautilus_common::actor::registry::try_get_actor_unchecked;
+    use nautilus_model::{enums::OrderStatus, orders::Order};
+    use velo_engine_core::{
+        backtest_strategy_core::plan_backtest_trade,
+        bridge::{BufferedStrategyCommand, InstanceEventFilter, StrategyInstanceIdentity},
+        manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let inst_id = instrument.id();
+    let mut engine = l2_engine(&instrument);
+    let gate = RiskAdmissionGate::in_memory(None, None);
+    engine
+        .add_strategy(VeloManualDesk::new(
+            ManualDeskWaiters::new(),
+            gate.clone(),
+            None,
+        ))
+        .unwrap();
+    let manual = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+    let caller = StrategyId::from("VELO-CALLER-101");
+    let peer = StrategyId::from("VELO-PEER-102");
+    let mut statuses = Vec::new();
+    let stamps = velo_engine_core::bridge::SharedOrderInstanceStamps::default();
+    for sid in [caller, peer] {
+        let path = tmp.path().join(format!("{sid}.ts"));
+        let cancel = if sid == caller { scope } else { "" };
+        let source = r#"
+            let n = 0;
+            export default {
+              on_quote(ctx) {
+                ++n;
+                if (n === 1) ctx.trade.limit({ side:"BUY", price:"PX", amount:"1" });
+                if (n === 4 && "PX" === "90") {
+                    const ok=()=>ctx.log("ok"), denied=e=>ctx.log(e.code ?? "denied");
+                    const order_id=ctx.query.orders().find(o=>Number(o.price)===90).client_order_id;
+                    CANCEL
+                }
+              }
+            };
+        "#
+        .replace("PX", if sid == caller { "90" } else { "92" })
+        .replace("CANCEL", cancel);
+        fs::write(&path, source).unwrap();
+        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), inst_id, hash);
+        statuses.push(rx);
+        let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+            staged,
+            sid,
+            instrument.clone(),
+            None,
+            BTreeMap::new(),
+            RuntimeGuardConfig::default(),
+            tx,
+        ));
+        let (handler, subscriptions) = factory
+            .build_on_engine_thread(engine.kernel().cache.clone())
+            .unwrap();
+        let mut bridge = VeloStrategyBridge::new_backtest(
+            sid,
+            subscriptions,
+            handler,
+            if matches!(case, DispatchCase::Delayed) {
+                1500
+            } else {
+                0
+            },
+            gate.clone(),
+            BridgeTelemetry::default(),
+        );
+        if !matches!(case, DispatchCase::Absent) {
+            bridge = bridge.with_instance_filter(InstanceEventFilter {
+                identity: StrategyInstanceIdentity {
+                    owner_strategy_id: sid,
+                    owner_epoch: 1,
+                    run_epoch: 1,
+                },
+                stamps: stamps.clone(),
+                frozen: Arc::new(AtomicBool::new(false)),
+                smart_orders_allowed: true,
+            });
+        }
+        engine.add_strategy(bridge).unwrap();
+    }
+    let mut accepted = Vec::new();
+    let last_frame = if matches!(case, DispatchCase::Delayed) {
+        8
+    } else {
+        6
+    };
+    for n in 1..=last_frame {
+        let ts = n * 1_000_000_000;
+        let quote = QuoteTick::new(
+            inst_id,
+            Price::from("100.0"),
+            Price::from("100.5"),
+            Quantity::from("2.00000"),
+            Quantity::from("2.00000"),
+            ts.into(),
+            ts.into(),
+        );
+        engine
+            .add_data(
+                vec![book_frame(inst_id, ts, n * 10), Data::Quote(quote)],
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+        engine.run(None, None, None, true).unwrap();
+        engine.clear_data();
+        for status in &statuses {
+            assert_eq!(
+                status.borrow().state,
+                StrategyState::Running,
+                "{:?}",
+                status.borrow()
+            );
+        }
+        if n == 1 {
+            let trade = velo_command::strategy::StrategyTrade::Limit {
+                instrument_id: inst_id,
+                side: OrderSide::Buy,
+                amount: "1".into(),
+                price: "91".into(),
+                tif: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            };
+            let BufferedStrategyCommand::SubmitOrder { order, params, .. } = plan_backtest_trade(
+                manual,
+                &instrument,
+                trade,
+                Some(&engine.kernel().cache.borrow()),
+                ts,
+            )
+            .unwrap() else {
+                panic!("expected a single manual limit")
+            };
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&manual.inner()).unwrap();
+            drop(desk.submit_manual_order(order, None, None, params).unwrap());
+        }
+        if n == 3 {
+            let cache = engine.kernel().cache.borrow();
+            for sid in [caller, peer, manual] {
+                let open = cache.orders_open(None, Some(&inst_id), Some(&sid), None, None);
+                assert_eq!(open.len(), 1, "expected one resting order for {sid}");
+                assert_eq!(open[0].status(), OrderStatus::Accepted);
+                accepted.push((
+                    sid,
+                    open[0].client_order_id(),
+                    open[0].account_id().unwrap(),
+                ));
+            }
+            assert!(accepted.iter().all(|x| x.2 == accepted[0].2));
+        }
+        if matches!(case, DispatchCase::Delayed) && (4..8).contains(&n) {
+            let status = statuses[0].borrow();
+            let cache = engine.kernel().cache.borrow();
+            assert!(
+                cache
+                    .orders(None, Some(&inst_id), Some(&caller), None, None)
+                    .iter()
+                    .all(|o| o.price().is_none_or(|p| p.as_f64() != 87.0))
+            );
+            if n < 6 {
+                assert!(status.recent_logs.is_empty());
+            } else {
+                assert_eq!(status.recent_logs, ["ok"]);
+            }
+        }
+        if n == 4 && matches!(case, DispatchCase::ChangedBeforeDispatch) {
+            assert!(statuses[0].borrow().recent_logs.is_empty());
+            let mut stamps = stamps.borrow_mut();
+            let current = stamps.get_mut(&accepted[0].1).unwrap();
+            assert_eq!(current.owner_strategy_id, caller);
+            assert_eq!(current.run_epoch, 1);
+            current.run_epoch = 0;
+        }
+    }
+    for (sid, cid, _) in accepted {
+        let cache = engine.kernel().cache.borrow();
+        let order = cache.order(&cid).unwrap();
+        let expected = if sid == caller && canceled {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::Accepted
+        };
+        assert_eq!(order.status(), expected, "{sid} {cid} scope={scope}");
+        let price = if sid == manual {
+            91
+        } else if sid == peer {
+            92
+        } else {
+            expected_price
+        };
+        assert_eq!(order.price().unwrap().as_f64(), f64::from(price));
+        if sid == caller && canceled {
+            use nautilus_model::events::OrderEventAny;
+            let mut counts = [0; 4];
+            for event in order.events() {
+                match event {
+                    OrderEventAny::PendingCancel(_) => counts[0] += 1,
+                    OrderEventAny::Canceled(_) => counts[1] += 1,
+                    OrderEventAny::PendingUpdate(_) => counts[2] += 1,
+                    OrderEventAny::Updated(_) => counts[3] += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(counts, [1, 1, 0, 0]);
+        }
+    }
+    let count = engine
+        .kernel()
+        .cache
+        .borrow()
+        .orders(None, Some(&inst_id), Some(&caller), None, None)
+        .iter()
+        .filter(|o| o.price().is_some_and(|p| p.as_f64() == 87.0))
+        .count();
+    assert_eq!(
+        statuses[0].borrow().recent_logs,
+        receipts,
+        "dependent orders: {count}"
+    );
+    assert_eq!(count, dependencies);
+    engine.end().unwrap();
+    engine.dispose();
+}
+
 #[test]
 fn finish_trade_settlement_exception_marks_faulted_and_skips_on_stop() {
     // Case 1 (`settle_completed_in_flight` during `on_finish_with_context`):
@@ -1326,53 +1871,9 @@ export default VeloStrategy({
     let instrument = decoder.instrument().clone();
     let inst_id = instrument.id();
 
-    let sim_cfg = hyperliquid_simulated_venue_spec(Money::new(10_000.0, Currency::USDC())).unwrap();
-    let engine_cfg = BacktestEngineConfig::builder()
-        .trader_id(TraderId::from("TRADER-BT"))
-        .load_state(false)
-        .save_state(false)
-        .bypass_logging(true)
-        .build();
-    let mut engine = BacktestEngine::new(engine_cfg).unwrap();
-    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
-        sim_cfg.maker_fee,
-        sim_cfg.taker_fee,
-    ));
-    let nautilus_venue = NautilusSimulatedVenueConfig::builder()
-        .venue(sim_cfg.venue)
-        .oms_type(sim_cfg.oms_type)
-        .account_type(sim_cfg.account_type)
-        .book_type(sim_cfg.book_type)
-        .starting_balances(sim_cfg.starting_balances)
-        .maybe_base_currency(sim_cfg.base_currency)
-        .default_leverage(sim_cfg.default_leverage)
-        .fee_model(fee_model)
-        .build()
-        .unwrap();
-    engine.add_venue(nautilus_venue).unwrap();
-    engine.add_instrument(&instrument).unwrap();
-
-    let (status_tx, status_rx) = watch::channel(StrategyStatus {
-        name: "finish_settled_throw".into(),
-        instrument_id: Some(inst_id),
-        run_id: "bt-finish-settled".into(),
-        version: hash,
-        state: StrategyState::Starting,
-        quotes_processed: 0,
-        trades_processed: 0,
-        book_updates_processed: 0,
-        bars_processed: 0,
-        market_events_dropped: 0,
-        bars_dropped: 0,
-        candle_interval: None,
-        recent_logs: Vec::new(),
-        last_error: None,
-        param_version: 1,
-        params: BTreeMap::new(),
-        param_schema: BTreeMap::new(),
-        commands: Vec::new(),
-        run_epoch: 1,
-    });
+    let mut engine = l2_engine(&instrument);
+    let (status_tx, status_rx) =
+        initial_status("finish_settled_throw", "bt-finish-settled", inst_id, hash);
     let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
         staged,
         StrategyId::from("VELO-BT-FINISH-SETTLE"),
@@ -1395,41 +1896,6 @@ export default VeloStrategy({
     );
     engine.add_strategy(bridge).unwrap();
 
-    let make_deltas = |ts: u64, seq: u64| -> Data {
-        let clear = OrderBookDelta::clear(inst_id, seq, ts.into(), ts.into());
-        let bid = OrderBookDelta::new(
-            inst_id,
-            BookAction::Add,
-            BookOrder::new(
-                OrderSide::Buy,
-                Price::from("100.0"),
-                Quantity::from("2.00000"),
-                1,
-            ),
-            0,
-            seq + 1,
-            ts.into(),
-            ts.into(),
-        );
-        let ask = OrderBookDelta::new(
-            inst_id,
-            BookAction::Add,
-            BookOrder::new(
-                OrderSide::Sell,
-                Price::from("100.5"),
-                Quantity::from("2.00000"),
-                2,
-            ),
-            RecordFlag::F_LAST as u8,
-            seq + 2,
-            ts.into(),
-            ts.into(),
-        );
-        Data::BookDeltas(Box::new(OrderBookDeltas::new(
-            inst_id,
-            vec![clear, bid, ask],
-        )))
-    };
     let q0 = QuoteTick::new(
         inst_id,
         Price::from("100.0"),
@@ -1442,9 +1908,9 @@ export default VeloStrategy({
     engine
         .add_data(
             vec![
-                make_deltas(1_000_000_000, 1),
+                book_frame(inst_id, 1_000_000_000, 1),
                 Data::Quote(q0),
-                make_deltas(2_000_000_000, 10),
+                book_frame(inst_id, 2_000_000_000, 10),
             ],
             None,
             false,

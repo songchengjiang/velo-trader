@@ -255,8 +255,10 @@ impl OrderPlanner {
         trade: &StrategyTrade,
         ctx: &PlanContext<'_>,
     ) -> Result<PlannedStrategyTrade, CommandError> {
+        trade.check_target(ctx.instrument.id())?;
         match trade {
             StrategyTrade::Market {
+                instrument_id: _,
                 side,
                 amount,
                 slippage_bps,
@@ -282,6 +284,7 @@ impl OrderPlanner {
                 .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Limit {
+                instrument_id: _,
                 side,
                 amount,
                 price,
@@ -315,6 +318,7 @@ impl OrderPlanner {
                 .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Stop {
+                instrument_id: _,
                 side,
                 amount,
                 trigger,
@@ -343,6 +347,7 @@ impl OrderPlanner {
                 .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Take {
+                instrument_id: _,
                 side,
                 amount,
                 trigger,
@@ -368,6 +373,7 @@ impl OrderPlanner {
                 .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Scale {
+                instrument_id: _,
                 side,
                 amount,
                 slices,
@@ -402,6 +408,7 @@ impl OrderPlanner {
                 .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Trailing {
+                instrument_id: _,
                 side,
                 amount,
                 distance,
@@ -425,7 +432,10 @@ impl OrderPlanner {
                 .map(Box::new)
                 .map(PlannedStrategyTrade::Submit)
             }
-            StrategyTrade::Close { amount } => {
+            StrategyTrade::Close {
+                instrument_id: _,
+                amount,
+            } => {
                 let amount_expr = amount
                     .as_deref()
                     .map(|raw| parse_strategy_amount(raw, false, true))
@@ -434,7 +444,12 @@ impl OrderPlanner {
                     .map(Box::new)
                     .map(PlannedStrategyTrade::Submit)
             }
-            StrategyTrade::Protect { amount, sl, tp } => {
+            StrategyTrade::Protect {
+                instrument_id: _,
+                amount,
+                sl,
+                tp,
+            } => {
                 let amount_expr = amount
                     .as_deref()
                     .map(|raw| parse_strategy_amount(raw, false, true))
@@ -445,14 +460,23 @@ impl OrderPlanner {
                     .map(Box::new)
                     .map(PlannedStrategyTrade::Submit)
             }
-            StrategyTrade::Batch { orders } => Self::plan_batch(orders, ctx)
+            StrategyTrade::Batch {
+                instrument_id: _,
+                orders,
+            } => Self::plan_batch(orders, ctx)
                 .map(Box::new)
                 .map(PlannedStrategyTrade::Submit),
-            StrategyTrade::Cancel { order_id } => Ok(PlannedStrategyTrade::Cancel {
+            StrategyTrade::Cancel {
+                instrument_id: _,
+                order_id,
+            } => Ok(PlannedStrategyTrade::Cancel {
                 client_order_id: parse_strategy_order_id(order_id)?,
             }),
-            StrategyTrade::CancelAll {} => Ok(PlannedStrategyTrade::CancelAll),
+            StrategyTrade::CancelAll { .. } | StrategyTrade::CancelAllOwned {} => {
+                Ok(PlannedStrategyTrade::CancelAll)
+            }
             StrategyTrade::Amend {
+                instrument_id: _,
                 order_id,
                 price,
                 amount,
@@ -496,6 +520,7 @@ impl OrderPlanner {
                 })
             }
             StrategyTrade::Twap {
+                instrument_id: _,
                 side,
                 amount,
                 minutes,
@@ -542,7 +567,10 @@ impl OrderPlanner {
                     reduce_only: *reduce_only,
                 })
             }
-            StrategyTrade::CancelTwap { twap_id } => Ok(PlannedStrategyTrade::CancelNativeTwap {
+            StrategyTrade::CancelTwap {
+                instrument_id: _,
+                twap_id,
+            } => Ok(PlannedStrategyTrade::CancelNativeTwap {
                 twap_id: parse_strategy_twap_id(twap_id)?,
             }),
             StrategyTrade::Chase { .. }
@@ -550,7 +578,10 @@ impl OrderPlanner {
             | StrategyTrade::LocalTwap { .. } => plan_strategy_smart_order(trade, ctx)
                 .map(Box::new)
                 .map(PlannedStrategyTrade::SmartOrder),
-            StrategyTrade::CancelAlgo { parent_id } => {
+            StrategyTrade::CancelAlgo {
+                instrument_id: _,
+                parent_id,
+            } => {
                 let trimmed = parent_id.trim();
                 if trimmed.is_empty()
                     || trimmed.len() > 128
@@ -2350,6 +2381,7 @@ mod tests {
             ts_init: UnixNanos::from(10u64),
         };
         let trade = StrategyTrade::Twap {
+            instrument_id: inst.id(),
             side: OrderSide::Buy,
             amount: "500$".into(),
             minutes: 5,
@@ -2805,6 +2837,7 @@ mod tests {
         let cases: Vec<(StrategyTrade, &str)> = vec![
             (
                 StrategyTrade::Market {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.05".into(),
                     slippage_bps: Some(75),
@@ -2816,6 +2849,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Limit {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     price: "49500.50".into(),
@@ -2828,6 +2862,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Limit {
+                    instrument_id: inst.id(),
                     side: OrderSide::Sell,
                     amount: "0.02".into(),
                     price: "50500".into(),
@@ -2840,6 +2875,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Stop {
+                    instrument_id: inst.id(),
                     side: OrderSide::Sell,
                     amount: None,
                     trigger: "48000".into(),
@@ -2850,6 +2886,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Stop {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: Some("0.1".into()),
                     trigger: "51000".into(),
@@ -2860,6 +2897,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Take {
+                    instrument_id: inst.id(),
                     side: OrderSide::Sell,
                     amount: "0.2".into(),
                     trigger: "53000".into(),
@@ -2870,6 +2908,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Scale {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.2".into(),
                     slices: 4,
@@ -2882,6 +2921,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Trailing {
+                    instrument_id: inst.id(),
                     side: OrderSide::Sell,
                     amount: "0.1".into(),
                     distance: "2.5%".into(),
@@ -2892,6 +2932,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Trailing {
+                    instrument_id: inst.id(),
                     side: OrderSide::Sell,
                     amount: "0.1".into(),
                     distance: "250.5".into(),
@@ -2900,15 +2941,23 @@ mod tests {
                 },
                 "trailing sell 0.1 by 250.5",
             ),
-            (StrategyTrade::Close { amount: None }, "close"),
             (
                 StrategyTrade::Close {
+                    instrument_id: inst.id(),
+                    amount: None,
+                },
+                "close",
+            ),
+            (
+                StrategyTrade::Close {
+                    instrument_id: inst.id(),
                     amount: Some("50%".into()),
                 },
                 "close 50%",
             ),
             (
                 StrategyTrade::Protect {
+                    instrument_id: inst.id(),
                     amount: None,
                     sl: "47000".into(),
                     tp: "54000".into(),
@@ -2917,6 +2966,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Protect {
+                    instrument_id: inst.id(),
                     amount: Some("0.25".into()),
                     sl: "47500".into(),
                     tp: "53500".into(),
@@ -2999,6 +3049,7 @@ mod tests {
         // High-precision decimals are quantized directly via Decimal -> Instrument without float/DSL formatting.
         let PlannedStrategyTrade::Submit(typed_sub) = OrderPlanner::plan_strategy_trade(
             &StrategyTrade::Limit {
+                instrument_id: inst.id(),
                 side: OrderSide::Buy,
                 amount: "0.01239999".into(),
                 price: "49123.456789".into(),
@@ -3033,6 +3084,7 @@ mod tests {
             remaining_quantity,
         } = OrderPlanner::plan_strategy_trade(
             &StrategyTrade::Amend {
+                instrument_id: inst.id(),
                 order_id: "VELO-LMT-1234".into(),
                 price: Some("49123.456789".into()),
                 amount: Some("0.01239999".into()),
@@ -3051,6 +3103,7 @@ mod tests {
         let invalid_cases: Vec<(StrategyTrade, &str)> = vec![
             (
                 StrategyTrade::Market {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0".into(),
                     slippage_bps: None,
@@ -3062,6 +3115,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Market {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.00001".into(), // rounds down to 0 at size_precision=4
                     slippage_bps: None,
@@ -3073,6 +3127,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Market {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.01; cancel all".into(),
                     slippage_bps: None,
@@ -3084,6 +3139,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Market {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     slippage_bps: Some(10_001),
@@ -3095,6 +3151,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Limit {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     price: "49000$".into(),
@@ -3107,12 +3164,14 @@ mod tests {
             ),
             (
                 StrategyTrade::Close {
+                    instrument_id: inst.id(),
                     amount: Some("500$".into()),
                 },
                 "invalid_input",
             ),
             (
                 StrategyTrade::Scale {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.1".into(),
                     slices: 1,
@@ -3125,6 +3184,7 @@ mod tests {
             ),
             (
                 StrategyTrade::Amend {
+                    instrument_id: inst.id(),
                     order_id: "VELO-LMT-1".into(),
                     price: None,
                     amount: None,
@@ -3133,12 +3193,14 @@ mod tests {
             ),
             (
                 StrategyTrade::Cancel {
+                    instrument_id: inst.id(),
                     order_id: "bad id with space".into(),
                 },
                 "invalid_argument",
             ),
             (
                 StrategyTrade::Twap {
+                    instrument_id: inst.id(),
                     side: OrderSide::Buy,
                     amount: "0.1".into(),
                     minutes: 4,
@@ -3149,6 +3211,7 @@ mod tests {
             ),
             (
                 StrategyTrade::CancelTwap {
+                    instrument_id: inst.id(),
                     twap_id: "0".into(),
                 },
                 "invalid_argument",

@@ -2821,3 +2821,37 @@ async fn pr30_exact_24_closed_bar_drops_keep_execution_callback_and_booking_once
         "durable venue journal must book the execution once"
     );
 }
+
+#[tokio::test]
+async fn pr30_candle_drop_invalidates_indicator_and_leaves_quote_ema_warm() {
+    // P0-3a / item 143. Only the BTC 1m bar stream has a gap. The same-run BTC
+    // quote EMA is the control; this fixture does not exercise other bar timeframes.
+    let (status, _, _) = run_candle_gap().await;
+    for index in 1..=3 {
+        assert!(
+            status
+                .recent_logs
+                .contains(&format!("unrelated-quote-during:{index}:50000"))
+        );
+    }
+    assert!(
+        status
+            .recent_logs
+            .contains(&"unrelated-quote-after:50005".to_owned())
+    );
+    let rewarm: Vec<_> = status
+        .recent_logs
+        .iter()
+        .filter(|entry| entry.starts_with("post-drop-ema:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        rewarm,
+        [
+            "post-drop-ema:1:warming",
+            "post-drop-ema:2:warming",
+            "post-drop-ema:3:ready"
+        ],
+        "bar indicator must invalidate and rewarm from contiguous bars (P0-3a item 143)"
+    );
+}

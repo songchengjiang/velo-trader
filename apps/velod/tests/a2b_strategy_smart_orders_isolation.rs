@@ -21,12 +21,10 @@
 //! 6. Edge-case #5 — Deterministic `ReplaySmartOrders` in BOTH Backtest (`velo-runner run`)
 //!    and Replay (`velod --environment replay`) modes (identical input + fixed seed ->
 //!    identical child order sequence, fills, and summary).
-//! 7. `strategy_wire` v1 capability negotiation with a real mock legacy runner (`Ready` without
-//!    `capabilities`) verifying exact legacy v1 `Start` framing, `unsupported_capability`
-//!    rejections (zero DSL fallback), and `SmartOrderUpdated` suppression.
+//! 7. V2 framing and host-side smart-order restrictions.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File},
     io::{BufRead, BufReader},
     net::SocketAddr,
@@ -69,10 +67,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
     dsl::compile as parse_command,
     protocol::{Environment, ExchangeResult},
-    strategy::{
-        CAPABILITY_SMART_ORDERS, StrategyExecutionEvent, StrategyQuery, StrategyTrade,
-        host_default_capabilities, negotiate_capabilities,
-    },
+    strategy::{StrategyExecutionEvent, StrategyQuery, StrategyTrade},
     strategy_wire::{SyncWireWriter, WireReply, WireRequest},
 };
 use velo_engine_core::bridge::{
@@ -200,7 +195,7 @@ fn attach_live_strategy_instance(
     strategy_id: StrategyId,
     inst_id: InstrumentId,
     run_epoch: u64,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
 ) -> (
     Arc<AtomicBool>,
     mpsc::UnboundedReceiver<StrategyExecutionEvent>,
@@ -233,12 +228,12 @@ fn attach_live_strategy_instance(
         identity: identity.clone(),
         frozen: Arc::clone(&frozen),
         stamps: ctx.order_instance_stamps(),
-        smart_orders_negotiated,
+        smart_orders_allowed,
     });
     ctx.register_strategy_instance(ActiveStrategyInstance {
         identity,
         frozen: Arc::clone(&frozen),
-        smart_orders_negotiated,
+        smart_orders_allowed,
         exec_tx: Some(exec_tx),
     });
     ctx.attach_strategy(bridge).unwrap();
@@ -987,6 +982,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49000".into(),
@@ -1011,6 +1009,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::Swarm {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     slices: 2,
@@ -1037,6 +1038,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::LocalTwap {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     slices: 2,
@@ -1062,6 +1066,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 beta_id,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49000".into(),
@@ -1113,6 +1120,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::CancelAlgo {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     parent_id: manual_summary.parent_id.clone(),
                 },
                 &inst,
@@ -1126,6 +1136,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::CancelAlgo {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     parent_id: beta_chase.parent_id.clone(),
                 },
                 &inst,
@@ -1140,6 +1153,9 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
                 alpha_id,
                 1,
                 &StrategyTrade::CancelAlgo {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     parent_id: alpha_chase.parent_id.clone(),
                 },
                 &inst,
@@ -1161,7 +1177,7 @@ fn strategy_smart_orders_surface_ownership_isolation_and_manual_authority_paper(
         }
         assert!(
             saw_alpha_so_event,
-            "owning strategy must receive SmartOrderUpdated events when smart_orders is negotiated"
+            "owning strategy must receive SmartOrderUpdated events when the host allows smart orders"
         );
 
         // 7. Manual operator retains full authority to cancel Beta's strategy-owned smart order!
@@ -1212,6 +1228,9 @@ fn partial_fill_and_late_fill_after_cancel_request_releases_reservation_strictly
                 alpha_id,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.04".into(),
                     target: "50000".into(),
@@ -1353,6 +1372,9 @@ fn partial_fill_and_late_fill_after_cancel_request_releases_reservation_strictly
                 beta_id,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "50000".into(),
@@ -1467,6 +1489,9 @@ fn old_instance_timer_vs_handover_race_fences_children_and_blocks_inheritance() 
                 old_id,
                 1,
                 &StrategyTrade::LocalTwap {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.04".into(),
                     slices: 4,
@@ -1599,6 +1624,9 @@ fn cancel_interrupted_restart_and_slow_snapshot_never_auto_resumes_strategy_pare
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "50000".into(),
@@ -1622,6 +1650,9 @@ fn cancel_interrupted_restart_and_slow_snapshot_never_auto_resumes_strategy_pare
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "49990".into(),
@@ -1803,6 +1834,9 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
                 same_sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "50000".into(),
@@ -1858,6 +1892,21 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
             "Instance 2 must NOT see Instance 1's smart order"
         );
 
+        // Cancel-all must use the same stamp check as event delivery, even
+        // though the old child still belongs to the same strategy ID.
+        let result = ctx
+            .execute_strategy_trade_with_epoch(
+                same_sid,
+                2,
+                &StrategyTrade::CancelAllOwned {},
+                &inst,
+            )
+            .await
+            .unwrap();
+        let Some(ExchangeResult::CancelBatch(batch)) = result.exchange else {
+            panic!()
+        };
+        assert!(batch.items.is_empty());
         // Now inject the LATE FULL FILL on Instance 1's child order!
         state.inject_fill_by_oid(child_1.oid, dec("0.02"), 1_700_000_010_000);
 
@@ -1901,6 +1950,9 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
                 same_sid,
                 2,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49990".into(),
@@ -1943,82 +1995,57 @@ fn same_name_strategy_replacement_late_fill_reconciles_without_leaking_to_new_in
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: `strategy_wire` v1 Capability Intersection (New Host + Legacy Runner
-//         & Legacy Host + Legacy Runner wire compatibility)
-// ---------------------------------------------------------------------------
+// Test 6: strategy_wire v2 framing.
 
 #[test]
-fn strategy_wire_v1_capability_intersection_and_legacy_wire_framing() {
+fn strategy_wire_v2_has_no_capability_negotiation() {
     let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-
-    // Verify all 4 intersection combinations explicitly.
-    let new_host_caps = host_default_capabilities();
-    let new_runner_caps = velo_command::strategy::runner_default_capabilities();
-    let legacy_caps: BTreeSet<String> = BTreeSet::new();
-
-    assert!(
-        negotiate_capabilities(&new_host_caps, &new_runner_caps).contains(CAPABILITY_SMART_ORDERS),
-        "(new host, new runner) must negotiate smart_orders"
-    );
-    assert!(
-        negotiate_capabilities(&new_host_caps, &legacy_caps).is_empty(),
-        "(new host, old runner) intersection must be empty"
-    );
-    assert!(
-        negotiate_capabilities(&legacy_caps, &new_runner_caps).is_empty(),
-        "(old host, new runner) intersection must be empty"
-    );
-    assert!(
-        negotiate_capabilities(&legacy_caps, &legacy_caps).is_empty(),
-        "(old host, old runner) intersection must be empty"
-    );
-
-    // When talking to a legacy runner (Ready omitted `capabilities`), the host omits
-    // `capabilities` on `Start` (empty set skipped on serialization) -> byte-identical legacy v1!
-    let legacy_start = WireRequest::Start {
-        instrument_id: inst_id,
+    assert_eq!(velo_command::strategy_wire::WIRE_VERSION, 2);
+    let v2_start = WireRequest::Start {
+        session: velo_command::strategy_wire::Session::all(inst_id),
         bar_type: None,
         indicator_bars: BTreeMap::new(),
         bar_type_table: Vec::new(),
         initial_params: BTreeMap::new(),
-        capabilities: BTreeSet::new(),
     };
-    let mut encoded_legacy_start = Vec::new();
-    SyncWireWriter::new(&mut encoded_legacy_start)
-        .write_request(&legacy_start)
+    let mut encoded_v2_start = Vec::new();
+    SyncWireWriter::new(&mut encoded_v2_start)
+        .write_request(&v2_start)
         .unwrap();
     assert!(
-        !encoded_legacy_start
+        !encoded_v2_start
             .windows(b"capabilities".len())
             .any(|w| w == b"capabilities"),
-        "Start frame for legacy runner MUST omit `capabilities` key"
+        "Start frame MUST omit `capabilities` key"
     );
 
-    let legacy_ready = WireReply::Ready {
+    let v2_ready = WireReply::Ready {
         callbacks: Default::default(),
         indicators: Default::default(),
         execution_callbacks: false,
         param_schema: BTreeMap::new(),
         initial_params: BTreeMap::new(),
         commands: Vec::new(),
-        capabilities: BTreeSet::new(),
     };
-    let mut encoded_legacy_ready = Vec::new();
-    SyncWireWriter::new(&mut encoded_legacy_ready)
-        .write_reply(&legacy_ready)
+    let mut encoded_v2_ready = Vec::new();
+    SyncWireWriter::new(&mut encoded_v2_ready)
+        .write_reply(&v2_ready)
         .unwrap();
     assert!(
-        !encoded_legacy_ready
+        !encoded_v2_ready
             .windows(b"capabilities".len())
             .any(|w| w == b"capabilities"),
-        "Legacy Ready frame MUST omit `capabilities` key"
+        "Ready frame MUST omit `capabilities` key"
     );
 
-    // Verify `requires_smart_orders_capability()` classifies every smart-order query/trade cleanly.
-    assert!(StrategyQuery::Algos { instrument: None }.requires_smart_orders_capability());
-    assert!(!StrategyQuery::Status.requires_smart_orders_capability());
+    // Verify `is_smart_order()` classifies every smart-order query/trade cleanly.
+    assert!(StrategyQuery::Algos { instrument: None }.is_smart_order());
+    assert!(!StrategyQuery::Status.is_smart_order());
     assert!(
         StrategyTrade::Chase {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID"
+            ),
             side: OrderSide::Buy,
             amount: "0.01".into(),
             target: "50000".into(),
@@ -2026,15 +2053,25 @@ fn strategy_wire_v1_capability_intersection_and_legacy_wire_framing() {
             repeg_threshold_ticks: None,
             reduce_only: false,
         }
-        .requires_smart_orders_capability()
+        .is_smart_order()
     );
     assert!(
         StrategyTrade::CancelAlgo {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID"
+            ),
             parent_id: "ALGO-1".into(),
         }
-        .requires_smart_orders_capability()
+        .is_smart_order()
     );
-    assert!(!StrategyTrade::CancelAll {}.requires_smart_orders_capability());
+    assert!(
+        !StrategyTrade::CancelAll {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID"
+            ),
+        }
+        .is_smart_order()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2461,6 +2498,9 @@ fn live_pause_resume_strategy_smart_orders_reschedules_and_respects_global_risk_
                 sid,
                 1,
                 &StrategyTrade::Swarm {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     slices: 1,
@@ -2508,6 +2548,9 @@ fn live_pause_resume_strategy_smart_orders_reschedules_and_respects_global_risk_
                 sid,
                 1,
                 &StrategyTrade::LocalTwap {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.04".into(),
                     slices: 4,
@@ -2544,6 +2587,9 @@ fn live_pause_resume_strategy_smart_orders_reschedules_and_respects_global_risk_
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Sell,
                     amount: "0.01".into(),
                     target: "51000".into(),
@@ -2693,6 +2739,9 @@ fn live_handover_between_slices_count_and_delayed_old_epoch_teardown_isolation()
                 twap_sid,
                 1,
                 &StrategyTrade::LocalTwap {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.03".into(),
                     slices: 3,
@@ -2770,6 +2819,9 @@ fn live_handover_between_slices_count_and_delayed_old_epoch_teardown_isolation()
                 same_sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49900".into(),
@@ -2818,6 +2870,9 @@ fn live_handover_between_slices_count_and_delayed_old_epoch_teardown_isolation()
                 same_sid,
                 2,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49910".into(),
@@ -3329,7 +3384,7 @@ export default {
 struct ScriptedFaultSmartOrderHandler {
     strategy_id: StrategyId,
     instrument: nautilus_model::instruments::InstrumentAny,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
     step: usize,
     fault_on_step: Option<usize>,
     submit_on_step: Option<(usize, StrategyTrade)>,
@@ -3349,8 +3404,8 @@ impl velo_engine_core::bridge::BacktestStepHandler for ScriptedFaultSmartOrderHa
         velo_engine_core::bridge::BacktestStepOutput::default()
     }
 
-    fn smart_orders_negotiated(&self) -> bool {
-        self.smart_orders_negotiated
+    fn smart_orders_allowed(&self) -> bool {
+        self.smart_orders_allowed
     }
 
     fn on_step_with_cache(
@@ -3470,7 +3525,7 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
             handler: Box::new(ScriptedFaultSmartOrderHandler {
                 strategy_id: strat_a_id,
                 instrument: instrument.clone(),
-                smart_orders_negotiated: true,
+                smart_orders_allowed: true,
                 step: 0,
                 // Step 1 submits LocalTwap -> flushed on Frame 2 (slice 0 fills at t=+500ms).
                 // Slice 1 is scheduled at t=+3000ms (step ~7); fault at step 4 (strictly between slices!).
@@ -3478,6 +3533,9 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
                 submit_on_step: Some((
                     1,
                     StrategyTrade::LocalTwap {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.04".into(),
                         slices: 4,
@@ -3517,13 +3575,16 @@ fn replay_fault_between_slices_cancels_parent_and_frees_budget_for_peer_strategy
             handler: Box::new(ScriptedFaultSmartOrderHandler {
                 strategy_id: strat_b_id,
                 instrument: instrument.clone(),
-                smart_orders_negotiated: true,
+                smart_orders_allowed: true,
                 step: 0,
                 fault_on_step: None,
                 // Submit on step 7 (well after Strategy A faulted on step 4, well before job ends at step 20).
                 submit_on_step: Some((
                     7,
                     StrategyTrade::Market {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.03".into(),
                         slippage_bps: None,
@@ -3659,12 +3720,15 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 handler: Box::new(ScriptedFaultSmartOrderHandler {
                     strategy_id: strat_a_id,
                     instrument: instrument.clone(),
-                    smart_orders_negotiated: true,
+                    smart_orders_allowed: true,
                     step: 0,
                     fault_on_step: Some(4),
                     submit_on_step: Some((
                         1,
                         StrategyTrade::Chase {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.02".into(),
                             target: "49500".into(),
@@ -3704,12 +3768,15 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 handler: Box::new(ScriptedFaultSmartOrderHandler {
                     strategy_id: strat_b_id,
                     instrument: instrument.clone(),
-                    smart_orders_negotiated: true,
+                    smart_orders_allowed: true,
                     step: 0,
                     fault_on_step: None,
                     submit_on_step: Some((
                         10,
                         StrategyTrade::Market {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.02".into(),
                             slippage_bps: None,
@@ -3835,12 +3902,15 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 handler: Box::new(ScriptedFaultSmartOrderHandler {
                     strategy_id: strat_a_id,
                     instrument: instrument.clone(),
-                    smart_orders_negotiated: true,
+                    smart_orders_allowed: true,
                     step: 0,
                     fault_on_step: Some(5), // Frame 4 (1-based step 5) -> faults before frame 5's drop!
                     submit_on_step: Some((
                         1,
                         StrategyTrade::Chase {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.02".into(),
                             target: "49500".into(),
@@ -3880,12 +3950,15 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
                 handler: Box::new(ScriptedFaultSmartOrderHandler {
                     strategy_id: strat_b_id,
                     instrument: instrument.clone(),
-                    smart_orders_negotiated: true,
+                    smart_orders_allowed: true,
                     step: 0,
                     fault_on_step: None,
                     submit_on_step: Some((
                         10,
                         StrategyTrade::Market {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.02".into(),
                             slippage_bps: None,
@@ -3977,7 +4050,7 @@ fn replay_fault_with_resting_child_late_cancel_and_late_fill_frees_budget_for_pe
 }
 
 #[test]
-fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
+fn replay_bridge_rejects_smart_orders_when_disabled_by_host() {
     let tmp = TempDir::new().unwrap();
     let parquet_path = tmp.path().join("bridge_nocap.parquet");
     let base_ms: i64 = 1_700_000_000_000;
@@ -4009,12 +4082,15 @@ fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
             handler: Box::new(ScriptedFaultSmartOrderHandler {
                 strategy_id: strat_id,
                 instrument: instrument.clone(),
-                smart_orders_negotiated: false,
+                smart_orders_allowed: false,
                 step: 0,
                 fault_on_step: None,
                 submit_on_step: Some((
                     1,
                     StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.01".into(),
                         target: "49500".into(),
@@ -4067,7 +4143,7 @@ fn replay_bridge_rejects_smart_orders_when_capability_not_negotiated() {
     let snap = host.snapshot();
     assert!(
         snap.smart_orders.is_empty(),
-        "VeloStrategyBridge defense-in-depth must create ZERO smart orders when !smart_orders_negotiated: {:?}",
+        "VeloStrategyBridge defense-in-depth must create ZERO smart orders when !smart_orders_allowed: {:?}",
         snap.smart_orders
     );
     assert_eq!(
@@ -4109,6 +4185,9 @@ fn slow_snapshot_missing_active_child_tracks_and_cancels_when_order_appears() {
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "50000".into(),
@@ -4330,6 +4409,9 @@ fn slow_snapshot_missing_active_child_reconciles_late_fill_and_late_cancel() {
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "50000".into(),
@@ -4363,6 +4445,9 @@ fn slow_snapshot_missing_active_child_reconciles_late_fill_and_late_cancel() {
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "49990".into(),
@@ -4634,6 +4719,9 @@ fn early_cancel_overtaking_submit_redrives_cancel_on_late_order_accepted() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "49900".into(),
@@ -5331,6 +5419,9 @@ fn ready_missing_child_with_pending_intent_late_order_accepted_dispatches_single
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "49900".into(),
@@ -5665,6 +5756,9 @@ fn ready_missing_child_with_pending_intent_late_cache_population_dispatches_sing
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "49900".into(),
@@ -5937,6 +6031,9 @@ fn deferred_startup_recovery_preserves_state_on_sqlite_pending_intents_read_erro
                     alpha_id,
                     1,
                     &StrategyTrade::Chase {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.02".into(),
                         target: "49900".into(),
