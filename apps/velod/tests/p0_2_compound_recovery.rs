@@ -269,6 +269,84 @@ fn assert_sends(venue: &Venue, expected_attempts: usize, expected_cloids: usize)
     );
 }
 
+#[tokio::test]
+async fn close_all_wide_receipt_keeps_the_full_journal_and_counts_only_positions() {
+    use velo_command::protocol::{CloseBatchSummary, Reply};
+
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    venue.list_rate_limited_markets(320);
+    let daemon = case
+        .spawn(&venue, &["--max-order-submit-rate", "1/00:01:00"])
+        .await;
+    connect(&daemon, &case.db_path()).await;
+    venue.seed_position(quantity("0.01000"));
+    venue.partial_next_ioc(quantity("0.00743"));
+    let (text, batch) =
+        tokio::time::timeout(Duration::from_secs(45), case.close_all_via_cli(&daemon))
+            .await
+            .expect("close all CLI deadline");
+    assert_sends(&venue, 1, 1);
+    let journal = case.close_journal();
+    let line = fs::read_to_string(&journal).unwrap();
+    assert_eq!(line.lines().count(), 1);
+    let mut record: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(record["event"], "close_batch_receipt");
+    let Reply::CommandResult { result, .. } =
+        serde_json::from_value(record["reply"].take()).unwrap()
+    else {
+        panic!("missing journal reply");
+    };
+    let Some(ExchangeResult::CloseBatch(full)) = result.exchange else {
+        panic!("missing batch")
+    };
+    let summary = CloseBatchSummary {
+        total: 321,
+        submitted: 1,
+        incomplete: 1,
+        failed: 320,
+        ..Default::default()
+    };
+    assert_eq!(full.omitted, 0);
+    assert_eq!(full.items.len(), 321);
+    assert_eq!(CloseBatchSummary::from_items(&full.items), summary);
+    assert_eq!(full.summary, Some(summary));
+    assert_eq!(batch.summary, full.summary);
+    assert!(batch.omitted > 0 && batch.omitted < 321);
+    let retained = 321 - batch.omitted;
+    assert_eq!(batch.items.len(), retained + 1);
+    assert_eq!(CloseBatchSummary::from_items(&batch.items).total, retained);
+    assert!(
+        batch
+            .items
+            .last()
+            .unwrap()
+            .outcome
+            .is_truncation_indicator()
+    );
+    assert_eq!(text.matches("OMITTED").count(), 1);
+    assert!(text.contains(journal.to_str().unwrap()));
+    assert!(!text.contains("No open perpetual positions"));
+    let counts = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("321 "))
+        .expect("Total 321");
+    assert!(
+        counts.split('|').map(str::trim).eq([
+            "321",
+            "1",
+            "0",
+            "1",
+            "0",
+            "320",
+            "0",
+            &batch.omitted.to_string(),
+        ]),
+        "{counts}"
+    );
+    eprintln!("real={retained} omitted={} CLI={counts}", batch.omitted);
+}
+
 fn assert_cache_exposure(
     error: &CommandError,
     position_qty: &str,

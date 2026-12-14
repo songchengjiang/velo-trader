@@ -1368,6 +1368,7 @@ enum CloseBatchPersistOutcome {
     Failed(io::Error),
 }
 
+#[derive(Clone, Copy)]
 enum CloseBatchJournalStatus<'a> {
     Persisted(&'a Path),
     Failed(&'a str),
@@ -1453,33 +1454,24 @@ fn limit_close_batch_reply(reply: &mut Reply) {
     limit_close_batch_reply_with_journal(reply, None);
 }
 
+#[cfg(test)]
 fn is_truncation_indicator(item: &CloseBatchItem) -> bool {
-    matches!(
-        &item.outcome,
-        CloseBatchOutcome::Failed(err) if err.code == CLOSE_RESPONSE_TRUNCATED_CODE
-    )
+    item.outcome.is_truncation_indicator()
 }
 
-fn pop_lowest_priority_non_sentinel(items: &mut Vec<CloseBatchItem>) -> Option<CloseBatchItem> {
-    let real_incomplete_count = items
+// Called only on real receipts, before adding the indicator. Keep the last incomplete
+// receipt for legacy clients as long as another row can be removed instead.
+fn pop_close_receipt(items: &mut Vec<CloseBatchItem>) -> Option<CloseBatchItem> {
+    if items
         .iter()
-        .filter(|item| item.outcome.is_incomplete() && !is_truncation_indicator(item))
-        .count();
-    let idx = if real_incomplete_count == 1 {
-        items
-            .iter()
-            .rposition(|item| !item.outcome.is_incomplete())
-            .or_else(|| {
-                items
-                    .iter()
-                    .rposition(|item| !is_truncation_indicator(item))
-            })
-    } else {
-        items
-            .iter()
-            .rposition(|item| !is_truncation_indicator(item))
-    }?;
-    Some(items.remove(idx))
+        .filter(|item| item.outcome.is_incomplete())
+        .count()
+        == 1
+        && let Some(index) = items.iter().rposition(|item| !item.outcome.is_incomplete())
+    {
+        return Some(items.remove(index));
+    }
+    items.pop()
 }
 
 fn format_truncation_indicator_message(
@@ -1487,10 +1479,22 @@ fn format_truncation_indicator_message(
     journal_status: Option<CloseBatchJournalStatus<'_>>,
 ) -> String {
     let mut message = match journal_status {
-        Some(CloseBatchJournalStatus::Persisted(path)) => format!(
-            "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at {}",
-            path.display()
-        ),
+        Some(CloseBatchJournalStatus::Persisted(path)) => {
+            let mut hint = format!(
+                "{omitted_count} close receipts omitted from 64 KiB IPC frame; full receipts durably persisted at "
+            );
+            let path = path.to_string_lossy();
+            let available = MAX_CLOSE_MESSAGE_BYTES - hint.len();
+            if path.len() > available {
+                // Keep the journal filename, including its environment and namespace suffix.
+                hint.push('…');
+                let start = path.ceil_char_boundary(path.len() - available + '…'.len_utf8());
+                hint.push_str(&path[start..]);
+            } else {
+                hint.push_str(&path);
+            }
+            hint
+        }
         Some(CloseBatchJournalStatus::Failed(reason)) => format!(
             "{omitted_count} close receipts omitted from 64 KiB IPC frame; durable receipt persistence failed ({reason}) — verify with 'query orders' and 'query positions'"
         ),
@@ -1561,6 +1565,7 @@ fn limit_close_batch_reply_with_journal(
             break;
         }
         let Ok(row) = serde_json::to_vec(&item) else {
+            first_omitted_instrument.get_or_insert(item.instrument);
             continue;
         };
         let comma = usize::from(has_reserved || !kept.is_empty());
@@ -1599,72 +1604,35 @@ fn limit_close_batch_reply_with_journal(
     batch.items = kept;
     batch.omitted = batch.omitted.saturating_sub(kept_real_count);
 
-    // Whenever ANY items were omitted (`omitted > 0`), ALWAYS append a v7.0-compatible
-    // `Failed(close_response_truncated)` indicator row (without decrementing `omitted`) so BOTH
-    // mixed and pure-`Filled` overflows explicitly surface the confirmed durable journal recovery
-    // path OR explicit persistence failure/timeout, and guarantee legacy v7.0 non-zero exit.
-    if batch.omitted > 0 {
-        let indicator_instrument =
-            first_omitted_instrument.or_else(|| batch.items.last().map(|item| item.instrument));
-        if let Some(instrument) = indicator_instrument {
-            loop {
-                let omitted_count = close_batch_mut(reply)
-                    .expect("reply still contains the close batch")
-                    .omitted;
-                let indicator = CloseBatchItem {
-                    instrument,
-                    outcome: CloseBatchOutcome::Failed(CommandError::new(
-                        CLOSE_RESPONSE_TRUNCATED_CODE,
-                        format_truncation_indicator_message(
-                            omitted_count,
-                            journal_status.as_ref().map(|status| match status {
-                                CloseBatchJournalStatus::Persisted(p) => {
-                                    CloseBatchJournalStatus::Persisted(p)
-                                }
-                                CloseBatchJournalStatus::Failed(r) => {
-                                    CloseBatchJournalStatus::Failed(r)
-                                }
-                            }),
-                        ),
-                    )),
-                };
-                {
-                    let batch =
-                        close_batch_mut(reply).expect("reply still contains the close batch");
-                    batch.items.push(indicator);
-                }
-                if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
-                    break;
-                }
-                let batch = close_batch_mut(reply).expect("reply still contains the close batch");
-                let _ = batch.items.pop();
-                if pop_lowest_priority_non_sentinel(&mut batch.items).is_none() {
-                    break;
-                }
-                batch.omitted += 1;
-            }
+    // Fit the actual serialized reply, including the hint. Even the reserved incomplete
+    // receipt can exceed the frame on its own. Rebuild the hint after every removal so
+    // that the first (or last) omission always has an accurate count and journal status.
+    loop {
+        let batch = close_batch_mut(reply).expect("reply still contains the close batch");
+        let indicator = first_omitted_instrument
+            .or_else(|| batch.items.last().map(|item| item.instrument))
+            .filter(|_| batch.omitted > 0);
+        if let Some(instrument) = indicator {
+            batch.items.push(CloseBatchItem {
+                instrument,
+                outcome: CloseBatchOutcome::Failed(CommandError::new(
+                    CLOSE_RESPONSE_TRUNCATED_CODE,
+                    format_truncation_indicator_message(batch.omitted, journal_status),
+                )),
+            });
         }
-    }
-
-    // Defensive cap: guarantee the serialized reply never exceeds MAX_FRAME_BYTES while
-    // preserving the truncation indicator and at least one real incomplete sentinel row if present.
-    while let Ok(encoded) = serde_json::to_vec(reply) {
-        if encoded.len() <= MAX_FRAME_BYTES {
-            break;
+        if serde_json::to_vec(reply).is_ok_and(|bytes| bytes.len() <= MAX_FRAME_BYTES) {
+            return;
         }
         let batch = close_batch_mut(reply).expect("reply still contains the close batch");
-        let Some(dropped) = pop_lowest_priority_non_sentinel(&mut batch.items) else {
-            let Some(last) = batch.items.pop() else {
-                break;
-            };
-            if !is_truncation_indicator(&last) {
-                batch.omitted += 1;
-            }
-            continue;
-        };
-        if !is_truncation_indicator(&dropped) {
-            batch.omitted += 1;
+        if indicator.is_some() {
+            batch.items.pop();
         }
+        let Some(dropped) = pop_close_receipt(&mut batch.items) else {
+            return;
+        };
+        first_omitted_instrument.get_or_insert(dropped.instrument);
+        batch.omitted += 1;
     }
 }
 
@@ -2243,6 +2211,151 @@ mod cancel_batch_tests {
             assert!(clipped.starts_with("venue rejected: ") && clipped.ends_with('…'));
             assert!(clipped.len() <= MAX_CANCEL_MESSAGE_BYTES);
         }
+    }
+
+    #[test]
+    fn close_batch_exact_frame_boundaries_preserve_summary_and_journal_hint() {
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+            reports::OrderStatusReport,
+            types::Quantity,
+        };
+        use velo_command::protocol::CLOSE_UNSUBMITTED_DEADLINE_CODE;
+
+        let submitted = |index: usize, filled: bool| {
+            let instrument =
+                InstrumentId::from(format!("POS{index:03}-USD-PERP.HYPERLIQUID").as_str());
+            let mut report = OrderStatusReport::new(
+                AccountId::new("HYPERLIQUID-001"),
+                instrument,
+                Some(ClientOrderId::from(
+                    format!("CLS-FRAME-{index:03}").as_str(),
+                )),
+                VenueOrderId::new(format!("{}", 90_000 + index)),
+                Some(OrderSide::Sell),
+                OrderType::Market,
+                TimeInForce::Ioc,
+                if filled {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::Canceled
+                },
+                Quantity::from("0.01000"),
+                Quantity::from(if filled { "0.01000" } else { "0.00500" }),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            );
+            if !filled {
+                report.cancel_reason = Some(String::new());
+            }
+            CloseBatchItem {
+                instrument,
+                outcome: CloseBatchOutcome::Submitted(report),
+            }
+        };
+        let journal = Path::new("logs/velod-testnet.1234567890abcdef.close-batches.jsonl");
+        for (count, target, omitted) in [
+            (10, 65_535, 0),
+            (10, 65_536, 0),
+            (10, 65_537, 3),
+            (2, 67_000, 2),
+            (1, 65_537, 1),
+            (120, 0, 49),
+        ] {
+            let mut items: Vec<_> = (0..count)
+                .map(|index| submitted(index, count == 120 || (count == 10 && index % 2 == 1)))
+                .collect();
+            if count == 10 {
+                for (item, outcome) in items[4..].iter_mut().zip([
+                    CloseBatchOutcome::Unknown(CommandError::new("unknown", "timeout")),
+                    CloseBatchOutcome::Unknown(CommandError::new("unknown", "timeout")),
+                    CloseBatchOutcome::Failed(CommandError::new("rejected", "denied")),
+                    CloseBatchOutcome::Failed(CommandError::new("rejected", "denied")),
+                    CloseBatchOutcome::unsubmitted(CommandError::new(
+                        CLOSE_UNSUBMITTED_DEADLINE_CODE,
+                        "deadline",
+                    )),
+                    CloseBatchOutcome::Flat,
+                ]) {
+                    item.outcome = outcome;
+                }
+            }
+            let mut reply = Reply::CommandResult {
+                simulated: false,
+                result: CommandResult {
+                    command: velo_command::dsl::compile("close all").unwrap(),
+                    limit: None,
+                    quote: None,
+                    market_estimate: None,
+                    exchange: Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
+                        items,
+                    ))),
+                },
+            };
+            let summary = close_batch_mut(&mut reply).unwrap().summary.unwrap();
+            if target > 0 {
+                let padding = target - serde_json::to_vec(&reply).unwrap().len();
+                let batch = close_batch_mut(&mut reply).unwrap();
+                let CloseBatchOutcome::Submitted(order) = &mut batch.items[0].outcome else {
+                    unreachable!()
+                };
+                order.cancel_reason = Some("x".repeat(padding));
+                assert_eq!(serde_json::to_vec(&reply).unwrap().len(), target);
+            }
+            let original = serde_json::to_vec(&reply).unwrap();
+            limit_close_batch_reply_with_journal(
+                &mut reply,
+                Some(CloseBatchJournalStatus::Persisted(journal)),
+            );
+            let payload = serde_json::to_vec(&reply).unwrap();
+            assert!(payload.len() <= MAX_FRAME_BYTES);
+            if omitted == 0 {
+                assert_eq!(payload, original);
+            }
+            let mut decoded: Reply = serde_json::from_slice(&payload).unwrap();
+            let batch = close_batch_mut(&mut decoded).unwrap();
+            assert_eq!(batch.summary, Some(summary));
+            assert_eq!(batch.omitted, omitted, "count={count}, target={target}");
+            assert_eq!(
+                batch
+                    .items
+                    .iter()
+                    .filter(|item| !is_truncation_indicator(item))
+                    .count(),
+                count - omitted
+            );
+            assert_eq!(
+                batch.items.len(),
+                count - omitted + usize::from(omitted > 0)
+            );
+            assert!(batch.is_incomplete());
+            if omitted > 0 {
+                let CloseBatchOutcome::Failed(error) = &batch.items.last().unwrap().outcome else {
+                    panic!("missing journal hint")
+                };
+                assert_eq!(error.code, CLOSE_RESPONSE_TRUNCATED_CODE);
+                assert!(
+                    error
+                        .message
+                        .starts_with(&format!("{omitted} close receipts omitted"))
+                );
+                assert!(error.message.ends_with(journal.to_str().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn close_batch_long_journal_hint_keeps_the_filename_on_a_utf8_boundary() {
+        let name = "velod-testnet.1234567890abcdef.close-batches.jsonl";
+        let path = PathBuf::from("深い/".repeat(200)).join("logs").join(name);
+        let hint =
+            format_truncation_indicator_message(1, Some(CloseBatchJournalStatus::Persisted(&path)));
+        assert!(hint.len() <= MAX_CLOSE_MESSAGE_BYTES);
+        assert!(hint.contains("persisted at …"));
+        assert!(hint.ends_with(name));
     }
 
     #[test]

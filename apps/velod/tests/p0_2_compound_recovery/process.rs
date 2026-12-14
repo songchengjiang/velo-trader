@@ -61,6 +61,72 @@ impl Case {
         intent_db_path_in(&self.data_dir, Environment::Testnet, Some(&self.namespace)).unwrap()
     }
 
+    pub fn close_journal(&self) -> PathBuf {
+        velo_command::data_dir::close_batch_journal_path_in(
+            &self.data_dir,
+            Environment::Testnet,
+            Some(&self.namespace),
+        )
+        .unwrap()
+    }
+
+    /// Relay the CLI's requests to the owned daemon so the test can inspect the same
+    /// bounded reply that the CLI renders without submitting a second close command.
+    pub async fn close_all_via_cli(
+        &self,
+        daemon: &Daemon,
+    ) -> (String, velo_command::protocol::CloseBatchResult) {
+        use velo_command::ipc::{LocalListener, MAX_FRAME_BYTES};
+
+        let namespace = format!("{}-cli", self.namespace);
+        let endpoint = Endpoint::with_namespace(Environment::Testnet, &namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let cli = Path::new(env!("CARGO_BIN_EXE_velod"))
+            .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+        let mut command = tokio::process::Command::new(cli);
+        command
+            .env_clear()
+            .current_dir(&self.workdir)
+            .env("VELO_DATA_DIR", &self.data_dir)
+            .env("VELO_IPC_NAMESPACE", namespace)
+            .env("HOME", self.root())
+            .env("USERPROFILE", self.root())
+            .args(["--environment", "testnet", "close all"])
+            .kill_on_drop(true);
+        for name in ["SystemRoot", "WINDIR", "XDG_RUNTIME_DIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let mut output = Box::pin(command.output());
+        let mut receipt = None;
+        let result = loop {
+            let mut client = tokio::select! {
+                result = &mut output => break result.expect("build the workspace binaries before running the CLI test"),
+                connection = listener.accept() => connection.unwrap(),
+            };
+            let Some(request) = read_frame(&mut client).await.unwrap() else {
+                continue;
+            };
+            let reply = daemon.send(request).await.expect("owned daemon reply");
+            write_frame(&mut client, &reply).await.unwrap();
+            let bytes = serde_json::to_vec(&reply).unwrap().len();
+            if let Reply::CommandResult { result, .. } = reply
+                && let Some(ExchangeResult::CloseBatch(batch)) = result.exchange
+            {
+                assert!(bytes <= MAX_FRAME_BYTES);
+                eprintln!("close all IPC payload: {bytes} bytes");
+                assert!(receipt.replace(batch).is_none());
+            }
+        };
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{text} {:?}", result.stderr);
+        (text, receipt.expect("close all IPC reply"))
+    }
+
     pub fn strategy(&self, name: &str, source: &str) {
         fs::write(
             self.workdir.join("strategies").join(format!("{name}.ts")),
