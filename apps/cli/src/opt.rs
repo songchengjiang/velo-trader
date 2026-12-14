@@ -74,6 +74,9 @@ pub struct SharedBacktestArgs {
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
     pub parquet: Option<PathBuf>,
+    /// With --parquet, read only funding evidence from DIR/catalog.json for each window.
+    #[arg(long, value_name = "DIR", requires = "parquet", conflicts_with_all = ["data_dir", "manifest"])]
+    pub funding_catalog: Option<PathBuf>,
     /// Historical dataset directory, independent of daemon storage.
     #[arg(long,conflicts_with_all=["parquet","symbol"])]
     pub data_dir: Option<PathBuf>,
@@ -665,12 +668,25 @@ struct RunnerReturnStats {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct RunnerJsonOutput {
+struct RunnerAccounting {
     manifest: Option<serde_json::Value>,
     ledger: Option<Vec<serde_json::Value>>,
     attribution: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RunnerSummary {
+    #[serde(flatten)]
+    metrics: BacktestSummary,
+    funding_catalog: Option<RunnerAccounting>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RunnerJsonOutput {
+    #[serde(flatten)]
+    accounting: RunnerAccounting,
     status: String,
-    summary: BacktestSummary,
+    summary: RunnerSummary,
     #[serde(default)]
     strategies: Vec<StrategyStatus>,
     #[serde(default)]
@@ -1585,6 +1601,9 @@ fn spawn_and_collect_window(
     } else {
         cmd.arg("--parquet")
             .arg(spec.shared.parquet.as_ref().unwrap());
+        if let Some(dir) = &spec.shared.funding_catalog {
+            cmd.arg("--funding-catalog").arg(dir);
+        }
     }
     if let Some(chunk) = spec.shared.chunk_frames {
         cmd.arg("--chunk-frames").arg(chunk.to_string());
@@ -1688,26 +1707,43 @@ fn spawn_and_collect_window(
 
     match (status.success(), parsed) {
         (true, Ok(payload)) if payload.status == "completed" => {
-            if payload.summary.frames == 0 {
+            if payload.summary.metrics.frames == 0 {
                 return Err("window contained zero market frames".to_owned());
             }
-            if spec.shared.data_dir.is_some()
-                && payload
+            let accounting = if spec.shared.funding_catalog.is_some() {
+                payload
+                    .summary
+                    .funding_catalog
+                    .ok_or("missing funding catalog in runner summary")?
+            } else {
+                payload.accounting
+            };
+            if (spec.shared.data_dir.is_some() || spec.shared.funding_catalog.is_some())
+                && accounting
                     .manifest
                     .as_ref()
                     .is_none_or(|m| m["funding"] != "required")
             {
                 return Err("missing required funding mode in runner manifest".into());
             }
+            if spec.shared.funding_catalog.is_some()
+                && accounting.manifest.as_ref().is_none_or(|m| {
+                    m["funding_catalog_sha256"].as_str().is_none_or(|hash| {
+                        hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                })
+            {
+                return Err("missing funding catalog digest in runner manifest".into());
+            }
             let mut metrics = metrics_from_runner(
-                &payload.summary,
+                &payload.summary.metrics,
                 payload.return_stats.as_ref(),
                 spec.shared.balance,
                 window,
             )?;
-            metrics.manifest = payload.manifest;
-            metrics.ledger = payload.ledger;
-            metrics.attribution = payload.attribution;
+            metrics.manifest = accounting.manifest;
+            metrics.ledger = accounting.ledger;
+            metrics.attribution = accounting.attribution;
             Ok(metrics)
         }
         (_, Ok(payload)) => {

@@ -3,6 +3,7 @@
 //! Neither stream is merged into the market data visible to a strategy.
 use super::*;
 use anyhow::{Context, Result, ensure};
+use nautilus_model::instruments::{Instrument, InstrumentAny};
 use rust_decimal::Decimal;
 use serde_json::json;
 use velo_engine_core::backtest_host::funding::{FundingPlan, HOUR_MS, Settlement};
@@ -56,6 +57,26 @@ fn unique<T: Eq>(slot: &mut Option<T>, value: T, id: InstrumentId, period: u64) 
 }
 
 impl Catalog {
+    /// Validate just the settlement inputs for an existing single-file market.
+    /// The decoder remains the authority for the instrument, precision and L2.
+    /// Return the same canonical catalog fingerprint used for directory runs.
+    pub fn funding_for_instrument(
+        &self,
+        instrument: &InstrumentAny,
+        from: u64,
+        to: u64,
+    ) -> Result<(FundingPlan, String)> {
+        let id = instrument.id();
+        let sz = instrument.size_precision();
+        range(from.try_into()?, to.try_into()?)?;
+        ensure!(
+            self.precision(id, from as i64, to as i64)? == sz,
+            "funding catalog precision mismatch for {id}"
+        );
+        let plan = self.funding_plan(std::iter::once((id, sz)), from, to)?;
+        Ok((plan, self.fingerprint()?))
+    }
+
     fn funding_bytes(&self, path: &Path, sha: &str) -> Result<Vec<u8>> {
         ensure!(
             !path.to_string_lossy().contains([':', '\\'])
@@ -99,28 +120,31 @@ impl Catalog {
         to: u64,
     ) -> Result<FundingPlan> {
         let mut plan = FundingPlan::default();
-        let mut cutoff = vec![];
+        let mut outside = BTreeMap::<_, Vec<_>>::new();
         for (id, sz) in instruments {
-            if let Some(row) = self.load_funding(id, from, to, sz, &mut plan)? {
-                cutoff.push((id, row));
+            for row in self.load_funding(id, from, to, sz, &mut plan)? {
+                outside
+                    .entry((id.venue, row.period_ms))
+                    .or_default()
+                    .push((id, row));
             }
         }
-        // All candidates concern the same Hyperliquid cutoff hour. Resolve
-        // them only after every market's fundingHistory has been checked.
-        // No holdout receipt is needed when a rate proves the event time.
-        let verified = cutoff
-            .first()
-            .and_then(|(id, row)| plan.event_time(id.venue, row.period_ms));
-        for (id, row) in cutoff {
-            if verified.is_none() {
-                self.receipt(id, &row)?;
+        // A validated rate can independently prove timing for its own
+        // venue-hour. Neither edge can vouch for the other. Check all
+        // candidate times for conflicts even when no receipt is needed.
+        for ((venue, period), rows) in outside {
+            let verified = plan.event_time(venue, period).is_some();
+            for (id, row) in rows {
+                if !verified {
+                    self.receipt(id, &row)?;
+                }
+                plan.record_time(venue, row.event_ms)?;
             }
-            plan.record_time(id.venue, row.event_ms)?;
         }
         Ok(plan)
     }
 
-    /// Return a cutoff index still needing verification. An unverified index
+    /// Return out-of-window indices still needing verification. An unverified index
     /// can never change the clock on its own.
     fn load_funding(
         &self,
@@ -129,22 +153,23 @@ impl Catalog {
         to: u64,
         sz: u8,
         plan: &mut FundingPlan,
-    ) -> Result<Option<Index>> {
+    ) -> Result<Vec<Index>> {
         let mut periods = BTreeMap::<u64, Pair>::new();
         let name = id.to_string();
         let coin = name
             .strip_suffix("-USD-PERP.HYPERLIQUID")
             .context("invalid funding instrument")?;
         let window = from..to;
-        // Shards cover event times, not period starts. Include the entire
-        // last UTC period for timing, even if a shard starts exactly at the
-        // delayed settlement after 'to'. Never expand the cashflow window.
-        let horizon = to.div_ceil(HOUR_MS) * HOUR_MS;
+        // Shards cover event times. Read both intersected edge hours in
+        // full, including a leading shard ending exactly at 'from'.
+        // Only 'window' controls the actual cashflows.
+        let horizon = from / HOUR_MS * HOUR_MS..to.div_ceil(HOUR_MS) * HOUR_MS;
+        let mut outside = Vec::new();
         let mut prior = BTreeMap::<Source, &Shard>::new();
         for s in &self.entry(id)?.shards {
             if !matches!(s.source, Source::Funding | Source::SettlementOracle)
-                || s.from >= horizon as i64
-                || s.to <= from as i64
+                || s.from >= horizon.end as i64
+                || s.to <= horizon.start as i64
             {
                 continue;
             }
@@ -168,7 +193,7 @@ impl Catalog {
                         "fundingHistory coin or ms timestamp mismatch for {id}"
                     );
                     let period = rate.time / HOUR_MS * HOUR_MS;
-                    if window.contains(&rate.time) || window.contains(&period) {
+                    if horizon.contains(&period) {
                         unique(
                             &mut periods.entry(period).or_default().rate,
                             (rate, s.sha256.clone()),
@@ -187,7 +212,7 @@ impl Catalog {
                             && coverage.contains(&row.event_ms),
                         "funding settlement period or ms timestamp mismatch for {id}"
                     );
-                    if window.contains(&row.event_ms) || window.contains(&period) {
+                    if horizon.contains(&period) {
                         unique(
                             &mut periods.entry(period).or_default().oracle,
                             (row, s.sha256.clone()),
@@ -243,8 +268,8 @@ impl Catalog {
                     "invalid funding visibility time"
                 );
                 if !window.contains(&time) {
-                    // The exclusive-end period is always last in the BTreeMap.
-                    return Ok(Some(row));
+                    outside.push(row);
+                    continue;
                 }
                 let receipt = self.receipt(id, &row)?;
                 let price = Decimal::from_str_exact(&receipt.settlement_oracle_price)
@@ -260,7 +285,65 @@ impl Catalog {
             }
             plan.insert(id, settlement)?;
         }
-        Ok(None)
+        Ok(outside)
+    }
+}
+
+#[cfg(test)]
+mod single_file_tests {
+    use super::*;
+
+    #[test]
+    fn single_file_clock_uses_the_decoder_market_and_only_verified_funding_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let btc = velo_venues_core::HyperliquidL2ParquetDecoder::perpetual(id, 5).unwrap();
+        let instrument = velo_venues_core::HistoricalDataDecoder::instrument(&btc);
+        let from = HOUR_MS + 1;
+        let to = HOUR_MS + 7;
+        let rates = serde_json::to_vec(&json!([
+            {"coin":"BTC","time":HOUR_MS,"fundingRate":"0.001"}
+        ]))
+        .unwrap();
+        let hash = format!("{:x}", Sha256::digest(&rates));
+        let rate_file = dir.path().join("rates.json");
+        std::fs::write(&rate_file, rates).unwrap();
+        let path = dir.path().join("catalog.json");
+        let catalog_for = |sz| {
+            let meta = json!({"version":1,"instruments":[
+                {"instrument_id":id,"aliases":["BTC"],
+                 "specs":[{"version":1,"from":HOUR_MS,"to":to,"szDecimals":sz}],
+                 "shards":[
+                    {"source":"funding","from":HOUR_MS,"to":from,"time_unit":"ms",
+                     "path":"rates.json","sha256":hash},
+                    {"source":"l2_book","from":from,"to":to,"time_unit":"ms",
+                     "path":"unused.parquet","sha256":"0".repeat(64)}
+                 ]},
+                {"instrument_id":"ETH-USD-PERP.HYPERLIQUID","aliases":["ETH"],
+                 "specs":[{"version":1,"from":HOUR_MS,"to":to,"szDecimals":4}],
+                 "shards":[{"source":"funding","from":HOUR_MS,"to":from,"time_unit":"ms",
+                     "path":"unused.json","sha256":"0".repeat(64)}]}
+            ]});
+            std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            Catalog::load(&path).unwrap()
+        };
+        let catalog = catalog_for(5);
+        let (plan, fingerprint) = catalog
+            .funding_for_instrument(instrument, from, to)
+            .unwrap();
+        assert_eq!(plan.event_time(id.venue, HOUR_MS), Some(HOUR_MS));
+        assert_eq!(fingerprint, catalog.fingerprint().unwrap());
+        assert!(
+            catalog_for(4)
+                .funding_for_instrument(instrument, from, to)
+                .is_err()
+        );
+        std::fs::write(rate_file, "[]").unwrap();
+        assert!(
+            catalog
+                .funding_for_instrument(instrument, from, to)
+                .is_err()
+        );
     }
 }
 

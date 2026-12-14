@@ -2,6 +2,12 @@
 //! multi-strategy risk sharing, `--json` contract, OOM/Watchdog/stop_flag isolation, 4-way
 //! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.
 
+// Synthetic fundingHistory proves settlement before the short BTC windows.
+const FUNDING_CATALOG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/replay/tests/fixtures/short-funding"
+);
+
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -214,6 +220,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 1000).to_string();
     let base_args = [
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet.to_str().unwrap(),
         "--from",
@@ -255,6 +263,30 @@ export default VeloStrategy({
     assert_eq!(direct_json["summary"]["frames"], 4);
     assert_eq!(direct_json["summary"]["fill_count"], 1);
     assert_eq!(direct_json["strategies"].as_array().unwrap().len(), 2);
+    assert_eq!(direct_json["summary"]["funding_disabled"], false);
+    assert_eq!(direct_json["summary"]["funding_cashflow"], "0");
+    let evidence = &direct_json["summary"]["funding_catalog"];
+    assert_eq!(evidence["manifest"]["funding"], "required");
+    assert_eq!(evidence["manifest"]["from"], T0);
+    assert_eq!(
+        evidence["manifest"]["funding_catalog_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let missing = Command::new(runner_bin())
+        .arg("run")
+        .args(&base_args[2..])
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("missing funding event time") && error.contains("1704081600000"),
+        "{error}"
+    );
 
     let a_logs: Vec<&str> = direct_json["strategies"][0]["recent_logs"]
         .as_array()
@@ -706,6 +738,8 @@ export default VeloStrategy({
                 };
                 let out = cmd
                     .args([
+                        "--funding-catalog",
+                        FUNDING_CATALOG,
                         "--parquet",
                         parquet.to_str().unwrap(),
                         "--from",
@@ -2449,6 +2483,8 @@ export default VeloStrategy({
     let out_first = Command::new(runner_bin())
         .args([
             "run",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet_first_batch.to_str().unwrap(),
             "--from",
@@ -2505,6 +2541,8 @@ export default VeloStrategy({
     let out_second = Command::new(runner_bin())
         .args([
             "run",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet_second_batch.to_str().unwrap(),
             "--from",
@@ -2555,6 +2593,8 @@ export default VeloStrategy({
     let out_human = Command::new(runner_bin())
         .args([
             "run",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet_second_batch.to_str().unwrap(),
             "--from",
@@ -2940,6 +2980,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 1000).to_string();
     let base_args = [
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet.to_str().unwrap(),
         "--from",
@@ -3122,6 +3164,8 @@ export default VeloStrategy({
     let default_out = Command::new(runner_bin())
         .args([
             "run",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -3143,6 +3187,8 @@ export default VeloStrategy({
     let bucket_out = Command::new(runner_bin())
         .args([
             "run",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",

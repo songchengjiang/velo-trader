@@ -192,11 +192,11 @@ impl FundingClock {
             let period = cursor / HOUR_MS * HOUR_MS;
             let following = period.saturating_add(HOUR_MS);
             let Some(next) = self.plan.event_time(self.venue, period) else {
-                // No timestamp can be inferred from a flat book at the hour.
-                // For a required boundary keep checking each interval up to
-                // its last possible pre-match millisecond, including at EOF.
+                // Neither the nominal hour nor opening a window partway
+                // through it proves settlement. Check the actual position
+                // for every interval still possible, including through EOF.
                 // The epoch has no preceding hour to settle.
-                if period > 0 && period >= sampler.from_ms {
+                if period > 0 {
                     let cache = self.cache.borrow();
                     for &id in &self.instruments {
                         ensure!(

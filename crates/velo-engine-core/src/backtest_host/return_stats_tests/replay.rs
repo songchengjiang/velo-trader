@@ -900,3 +900,82 @@ fn review_missing_both_funding_inputs_must_fail_if_open_at_delayed_settlement() 
     assert_eq!(results[0], (ReplayState::Completed, Decimal::new(-12, 2)));
     assert_eq!(results[1], (ReplayState::Failed, Decimal::ZERO));
 }
+
+#[test]
+fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
+    use funding::{HOUR_MS, Settlement};
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000., Currency::USDC());
+    let at = HOUR_MS + 6;
+    let from = HOUR_MS + 1;
+    let mut results = Vec::new();
+    for event in [Some(at), Some(HOUR_MS), None] {
+        let mut books = Books::timed(
+            &[BTC],
+            [from, from + 1, at, at + 1]
+                .into_iter()
+                .map(|ts| (ts, [100.; 2])),
+        );
+        let instrument = books.instrument().clone();
+        match event {
+            Some(ts) if ts == at => {
+                books
+                    .funding
+                    .insert(
+                        instrument.id(),
+                        Settlement {
+                            event_ms: ts,
+                            oracle_price: Some(Decimal::from(120)),
+                            hourly_rate: Some(Decimal::new(1, 3)),
+                            evidence: serde_json::json!({"synthetic": true}),
+                        },
+                    )
+                    .unwrap();
+            }
+            Some(ts) => books.funding.record_time(venue, ts).unwrap(),
+            None => {}
+        }
+        let mut cfg = test_run_config(venue, balance);
+        cfg.from_ms = from;
+        cfg.to_ms = at + 2;
+        cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
+        let id = StrategyId::from("LEADING-FUNDING-1");
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id: id,
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: instrument.id(),
+                    quotes: true,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                handler: Box::new(BuyBeforeDelayedFunding(id, instrument)),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: MountActivationGate::committed(),
+        });
+        let mut host =
+            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
+                .unwrap();
+        let status = host.wait_blocking();
+        let snap = host.snapshot();
+        assert_eq!(snap.fills.len(), 1, "{status:?}");
+        assert_eq!(snap.fills[0].ts_event.as_millis(), HOUR_MS + 2);
+        eprintln!(
+            "from={from} fill={} evidence={event:?} state={:?} funding={}",
+            snap.fills[0].ts_event.as_millis(),
+            status.state,
+            snap.summary.funding_cashflow
+        );
+        results.push((status.state, snap.summary.funding_cashflow));
+    }
+    assert_eq!(
+        results,
+        [
+            (ReplayState::Completed, Decimal::new(-12, 2)),
+            (ReplayState::Completed, Decimal::ZERO),
+            (ReplayState::Failed, Decimal::ZERO),
+        ]
+    );
+}

@@ -6,7 +6,18 @@
 velo bt run --data-dir ./history --symbols BTC,ETH --strategy ./pair.ts --from 3598000 --to 3600016 --return-bucket-ms 3600000 --json
 ```
 
-使用 `--manifest run.json` 时只在文件内写 `"funding":"required"` 或省略。只有 `bt run` 支持显式实验 `--funding disabled` 或 `"funding":"disabled"`。输出的 `summary.funding_disabled` 会标识该实验。`bt opt` 拒绝实验配置与标为禁用的结果。单个 `--parquet` 不能提供费率和结算价，跨小时有仓会失败。交互式 Replay 保留原控制时钟。
+使用 `--manifest run.json` 时只在文件内写 `"funding":"required"` 或省略。只有 `bt run` 支持显式实验 `--funding disabled` 或 `"funding":"disabled"`。输出的 `summary.funding_disabled` 会标识该实验。`bt opt` 拒绝实验配置与标为禁用的结果。交互式 Replay 保留原控制时钟。
+
+单文件行情可用 `--funding-catalog` 显式指定存放 `catalog.json` 的目录。例如下列两次运行都只读 `btc.parquet` 的行情。
+
+```sh
+velo bt run --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair.ts --json
+velo bt opt --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 --to 3600007 --strategy ./pair.ts --param qty=0.01,0.02 --json
+```
+
+该选项要求 `--parquet`，不能与 `--data-dir`、`--manifest` 混用。各分窗按解码器确定的场所、规范品种和精度核对目录，只载入相关期次的资金费证据。行情、策略、绑定、账户、窗口和运行配置仍由原入口指定。省略该选项时不会搜索同目录文件。即使整个窗口短于一小时，持仓期间仍可能遇到尚未证实的结算时点，正式运行会失败。
+
+单文件补证的 JSON 在 `summary.funding_catalog` 中返回 `manifest`、`ledger`、`attribution`。其中 `manifest.funding_catalog_sha256` 是包含各分片摘要的规范目录摘要。Opt 在各分窗的相同三个字段中保留这些信息。补证目录可以仅含资金费分片和对应的品种规格。例如 `crates/replay/tests/fixtures/short-funding` 中的合成费率事件证明 1704081600000 期次在 1704083260000 开窗前已经结算，无须为该期提供价格。
 
 ## 离线输入
 
@@ -45,8 +56,8 @@ velo bt run --data-dir ./history --symbols BTC,ETH --strategy ./pair.ts --from 3
 ## 对账
 
 - 以场所、规范品种和结算期为键。同证据重复只入账一次，冲突失败。Hyperliquid 各品种共享同一期的实际事件毫秒，时点冲突会失败。每个有净仓的品种都必须有自己的费率和价格。真实零费率保留记录。预热窗不交易、不计费、不计分。
-- 按实际结算时点检查撮合前净仓。例中 3600002 成交的仓位计入 3600006 的结算，3600006 的开平仓不影响本期。结算时点落在 `[from,to)` 内即处理，即使名义整点早于 `from`。窗内应结算的 UTC 整点若没有任何可信时点，持续检查该期到窗末为止可能的结算前净仓。仅整点空仓不足以通过。若最后一毫秒才首次成交，则已无本窗可能计费的时点。
-- 截止时刻切入一个结算期时，分片查找覆盖该期末。已校验的官方费率事件可独立证明本期在窗外结算，无须读取该次扣款的价格原件。只有价表时，必须核对结算依据、来源、可见时间、原件摘要、品种、区块、币种和事件时间。未经验证的索引不能排除结算。窗外数据不产生现金流或评分。
+- 按实际结算时点检查撮合前净仓。例中 3600002 成交的仓位计入 3600006 的结算，3600006 的开平仓不影响本期。结算时点落在 `[from,to)` 内即处理，即使名义整点早于 `from`。包括开窗所在的首个部分小时在内，每期若没有可信时点，持续检查该期与窗口交集里可能的结算前净仓，直到期末或窗末。中途开平、无行情尾段也会检查。若最后一毫秒才首次成交，则已无本窗可能计费的时点。
+- 对起止两端所在的期次，分片查找分别覆盖整期。已校验的官方费率事件可独立证明本期在窗外结算，无须读取该次扣款的价格原件。只有价表时，必须核对结算依据、来源、可见时间、原件摘要、品种、区块、币种和事件时间。未经验证的索引不能排除结算。窗外数据不产生现金流或评分。
 - 按[小时资金费规则](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)，单品种现金流为 `-结算前有符号基础币净仓 × 结算预言机价 × 实际小时费率`，多仓为正，入账为正。使用十进制，按品种净仓计算一次后转为 USDC 账户精度。成交与手续费或返佣由模拟场所入账，不能再次从权益扣除。
 - 同刻先结束上一组估值，再结算所有品种，随后执行原有撮合和决策。无行情时也按小时推进，流末结算到截止时间之前。行情帧数和行情起止时间不包含资金费事件。
 - 目录运行的 JSON 中，`ledger` 保留成交、费用和分品种资金费证据。`attribution.by_instrument` 与 `attribution.by_binding` 分别归集数量和费用。有唯一净仓归属时计入该绑定，多个绑定抵销且无法唯一分配时留在 `account_residual`。两个视图都不回写账户。

@@ -38,7 +38,7 @@ use velo_engine_core::{
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
-use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
+use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
 use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::default_decoder_for_venue;
@@ -72,6 +72,9 @@ pub struct RunArgs {
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
     parquet: Option<PathBuf>,
+    /// With --parquet, read only funding evidence from DIR/catalog.json.
+    #[arg(long, value_name = "DIR", requires = "parquet", conflicts_with_all = ["data_dir", "manifest"])]
+    funding_catalog: Option<PathBuf>,
     /// Historical dataset only. Reads catalog.json in this directory.
     #[arg(long,conflicts_with_all=["parquet","symbol"])]
     data_dir: Option<PathBuf>,
@@ -179,15 +182,27 @@ fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, Stri
 }
 
 #[derive(Debug, Serialize)]
+struct AccountingOutput {
+    manifest: serde_json::Value,
+    ledger: Vec<serde_json::Value>,
+    attribution: velo_engine_core::backtest_host::funding::Attribution,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonSummary {
+    #[serde(flatten)]
+    metrics: BacktestSummary,
+    // Keep the single-file top-level JSON contract, including multi-strategy runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    funding_catalog: Option<AccountingOutput>,
+}
+
+#[derive(Debug, Serialize)]
 struct BacktestJsonOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<Vec<serde_json::Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attribution: Option<velo_engine_core::backtest_host::funding::Attribution>,
+    #[serde(flatten)]
+    accounting: Option<AccountingOutput>,
     status: &'static str,
-    summary: BacktestSummary,
+    summary: JsonSummary,
     strategies: Vec<StrategyStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     return_stats: Option<BacktestReturnStats>,
@@ -291,6 +306,24 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
 
     if let Some(symbol) = args.symbol.as_deref() {
         validate_historical_instrument(&instrument, symbol).map_err(|err| err.to_string())?;
+    }
+
+    let mut single_file =
+        ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required);
+    let mut funding_manifest = None;
+    if let Some(dir) = &args.funding_catalog
+        && args.funding == FundingMode::Required
+    {
+        let catalog = Catalog::load(&dir.join("catalog.json"))
+            .map_err(|err| format!("Invalid --funding-catalog: {err}"))?;
+        let (plan, hash) = catalog
+            .funding_for_instrument(&instrument, from, to)
+            .map_err(|err| format!("Invalid --funding-catalog: {err}"))?;
+        single_file = single_file.with_settlements(plan);
+        funding_manifest = Some(serde_json::json!({
+            "version":1, "funding":args.funding, "funding_catalog_sha256":hash,
+            "instrument":instrument.id(), "from":from, "to":to,
+        }));
     }
 
     let risk_gate = RiskAdmissionGate::in_memory(args.max_order_notional, args.max_market_exposure);
@@ -406,7 +439,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     } else {
         BacktestHostHandle::spawn_with_options(
             sim_venue,
-            ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required),
+            single_file,
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
@@ -472,13 +505,22 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             })).collect();
             serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
         });
-        let ledger = dataset.as_ref().map(|_| snapshot.ledger);
-        let payload = BacktestJsonOutput {
+        let accounting = |manifest| AccountingOutput {
             manifest,
-            ledger,
-            attribution: dataset.as_ref().map(|_| snapshot.attribution),
+            ledger: snapshot.ledger,
+            attribution: snapshot.attribution,
+        };
+        let (accounting, funding_catalog) = match manifest {
+            Some(m) => (Some(accounting(m)), None),
+            None => (None, funding_manifest.map(accounting)),
+        };
+        let payload = BacktestJsonOutput {
+            accounting,
             status: status_label,
-            summary,
+            summary: JsonSummary {
+                metrics: summary,
+                funding_catalog,
+            },
             strategies,
             return_stats,
         };
