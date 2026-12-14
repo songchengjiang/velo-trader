@@ -1853,6 +1853,12 @@ async fn clipped_ioc_history_at_first_ready_keeps_proven_full_fill() {
 }
 
 async fn clipped_history_case(held: bool, amount: &str) {
+    for rows in [1, 1_999, 2_000] {
+        clipped_history_at_depth(held, amount, rows).await;
+    }
+}
+
+async fn clipped_history_at_depth(held: bool, amount: &str, rows: usize) {
     const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
@@ -1883,7 +1889,7 @@ async fn clipped_history_case(held: bool, amount: &str) {
     }
     daemon.crash();
     venue.hold_ioc_snapshots(false);
-    venue.clip_ioc_history(order.oid);
+    venue.clip_ioc_history(order.oid, rows, false);
     let mut trade = None;
     for restart in 1..=2 {
         let known = held && restart == 1;
@@ -1891,6 +1897,10 @@ async fn clipped_history_case(held: bool, amount: &str) {
         let daemon = case.spawn(&venue, LIMIT).await;
         let first = connect(&daemon, &path).await;
         assert_eq!(first.pending_count, 0);
+        assert_eq!(
+            ioc_pending(&daemon, &path, &order.cloid, first.pending_count).await,
+            IOC_CLEARED
+        );
         for replay in [false, true] {
             if replay {
                 venue.fills(vec![wire.clone()]);
@@ -1899,6 +1909,10 @@ async fn clipped_history_case(held: bool, amount: &str) {
             let report = cached_order(&daemon, &order.oid.to_string())
                 .await
                 .expect("visible immediately");
+            assert_eq!(report.venue_order_id.as_str(), order.oid.to_string());
+            assert_eq!(report.account_id.as_str(), ACCOUNT_ID);
+            assert_eq!(report.instrument_id.to_string(), BTC);
+            assert_eq!(report.order_side, Some(OrderSide::Sell));
             assert_eq!(report.filled_qty.as_decimal(), actual);
             assert_eq!(
                 report.client_order_id.unwrap().as_str(),
@@ -1916,12 +1930,29 @@ async fn clipped_history_case(held: bool, amount: &str) {
                 );
             } else {
                 assert_ne!(report.order_status, OrderStatus::Filled);
+                assert_eq!(report.order_status, OrderStatus::Canceled);
+                assert_eq!(report.quantity.as_decimal(), actual);
                 assert_eq!(
                     report.cancel_reason.as_deref(),
                     Some("original_quantity_unknown")
                 );
                 assert_eq!(report.price.unwrap().as_decimal(), order.price);
             }
+            let ExchangeResult::OrderHistory(history) =
+                exchange(&daemon, "query history for BTC").await
+            else {
+                panic!("order history reply")
+            };
+            let mut matches = history
+                .iter()
+                .filter(|o| o.venue_order_id == report.venue_order_id);
+            let entry = matches.next().expect("same order in history");
+            assert!(matches.next().is_none());
+            assert_eq!(entry.client_order_id, report.client_order_id);
+            assert_eq!(entry.order_status, report.order_status);
+            assert_eq!(entry.cancel_reason, report.cancel_reason);
+            assert_eq!(entry.quantity, report.quantity);
+            assert_eq!(entry.filled_qty, report.filled_qty);
             let fills = cached_fills(&daemon).await;
             let sells: Vec<_> = fills
                 .iter()
@@ -1931,11 +1962,23 @@ async fn clipped_history_case(held: bool, amount: &str) {
             let f = sells[0];
             assert_eq!(f.venue_order_id, report.venue_order_id);
             assert_eq!(f.client_order_id, report.client_order_id);
+            assert_eq!(f.account_id, report.account_id);
+            assert_eq!(f.instrument_id, report.instrument_id);
             assert_eq!(trade.get_or_insert(f.trade_id), &f.trade_id);
             assert_eq!(f.ts_event.as_millis(), wire["time"].as_u64().unwrap());
             assert_eq!(f.last_qty.as_decimal(), actual);
             assert_eq!(f.last_px.as_decimal(), order.price);
             assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+            assert_eq!(f.commission.currency.to_string(), wire["feeToken"]);
+            eprintln!(
+                "clipped rows={rows} held={held} restart={restart} replay={replay} status={:?} reason={:?} qty={} cumulative={} cid={:?} trade={} wire={wire}",
+                report.order_status,
+                report.cancel_reason,
+                report.quantity,
+                report.filled_qty,
+                report.client_order_id,
+                f.trade_id
+            );
             assert_eq!(
                 ioc_pending(
                     &daemon,
@@ -1950,6 +1993,77 @@ async fn clipped_history_case(held: bool, amount: &str) {
             assert_sends(&venue, 1, 1);
         }
         daemon.crash();
+    }
+}
+
+#[tokio::test]
+async fn capped_ioc_history_retains_intent_without_terminal_or_complete_trades() {
+    for (omit_order, omit_fills) in [(false, true), (true, true), (true, false)] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let path = case.db_path();
+        venue.seed_position(quantity("0.01000"));
+        let daemon = case.spawn(&venue, &[]).await;
+        connect(&daemon, &path).await;
+        venue.partial_next_ioc(quantity("0.00500"));
+        if omit_fills {
+            venue.split_ioc_without_fill_history();
+        }
+        venue.lose_next_order_reply();
+        venue.hold_ioc_snapshots(true);
+        let _task = daemon.begin("close").await;
+        venue.wait_count("sent", |c| c.order_attempts == 1).await;
+        let order = venue.orders().remove(0);
+        let intent = ioc_intent(&path, &order.cloid).unwrap();
+        let wire = (!omit_fills)
+            .then(|| venue.book_fill(order.oid, order.oid + 100_000, quantity("0.00500")));
+        daemon.crash();
+        venue.hold_ioc_snapshots(false);
+        venue.clip_ioc_history(order.oid, 2_000, omit_order);
+        if !omit_order {
+            venue.truncate_oldest_fill();
+        }
+        let mut trade = None;
+        for restart in 1..=2 {
+            let daemon = case.spawn(&venue, &[]).await;
+            let first = connect(&daemon, &path).await;
+            let pending = ioc_pending(&daemon, &path, &order.cloid, first.pending_count).await;
+            let report = cached_order(&daemon, &order.oid.to_string()).await;
+            let fills = cached_fills(&daemon).await;
+            let sells: Vec<_> = fills
+                .iter()
+                .filter(|f| f.order_side == OrderSide::Sell)
+                .collect();
+            eprintln!(
+                "incomplete history restart={restart} omit_order={omit_order} omit_fills={omit_fills} pending={pending:?} report={report:?} sells={sells:?}"
+            );
+            assert_eq!(pending, (1, true, true));
+            assert_eq!(ioc_intent(&path, &order.cloid).as_ref(), Some(&intent));
+            if let Some(wire) = &wire {
+                // An actual trade may attach to the known local order. It
+                // cannot prove a terminal outcome when the order is absent.
+                let partial = report.expect("real trade on restored intent");
+                assert_eq!(partial.client_order_id.unwrap().as_str(), intent.0);
+                assert_eq!(partial.order_status, OrderStatus::PartiallyFilled);
+                assert_eq!(partial.quantity.as_decimal(), quantity("0.01000"));
+                assert_eq!(partial.filled_qty.as_decimal(), quantity("0.00500"));
+                assert_eq!(sells.len(), 1);
+                assert_eq!(sells[0].client_order_id, partial.client_order_id);
+                assert_eq!(sells[0].venue_order_id, partial.venue_order_id);
+                assert_eq!(sells[0].last_qty, partial.filled_qty);
+                assert_eq!(sells[0].last_px.as_decimal(), order.price);
+                assert_eq!(
+                    sells[0].ts_event.as_millis(),
+                    wire["time"].as_u64().unwrap()
+                );
+                assert_eq!(trade.get_or_insert(sells[0].trade_id), &sells[0].trade_id);
+            } else {
+                assert!(report.is_none());
+                assert!(sells.is_empty());
+            }
+            assert_sends(&venue, 1, 1);
+            daemon.crash();
+        }
     }
 }
 

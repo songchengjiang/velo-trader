@@ -594,10 +594,36 @@ impl Venue {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
     }
 
-    pub fn clip_ioc_history(&self, oid: u64) {
+    pub fn clip_ioc_history(&self, oid: u64, rows: usize, omit_order: bool) {
         let mut ledger = self.ledger.lock().unwrap();
         let order = ledger.orders.get_mut(&oid).unwrap();
         *order = order.clipped_ioc();
+        let mut prior = order.clone();
+        if omit_order {
+            ledger.orders.remove(&oid);
+        }
+        // Only older, unfilled GTC cancellations pad the history window.
+        prior.tif = "Gtc".into();
+        prior.reduce_only = false;
+        prior.status = "canceled";
+        prior.remaining = prior.quantity;
+        for id in 1..=(rows - ledger.orders.len()) as u64 {
+            assert_ne!(id, oid);
+            prior.oid = id;
+            prior.cloid = format!("0x{id:032x}");
+            prior.time -= 2;
+            let mut row = prior.update();
+            row["statusTimestamp"] = json!(prior.time + 1);
+            ledger.historical_sample.push(row);
+        }
+        assert_eq!(ledger.orders.len() + ledger.historical_sample.len(), rows);
+    }
+
+    pub fn truncate_oldest_fill(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        assert_eq!(ledger.fills.len(), 2);
+        ledger.fills.pop_first();
+        ledger.hide_fills = false;
     }
 
     pub fn set_fill_fee(&self, fee: &'static str) {

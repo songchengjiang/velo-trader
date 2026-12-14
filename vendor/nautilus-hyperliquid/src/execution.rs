@@ -2959,6 +2959,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             // A Filled IOC can describe only the venue-accepted leg. Validate it
             // before clamping or letting reconciliation resize the submitted order.
             let mut invalid = ahash::AHashSet::new();
+            let mut verified = ahash::AHashSet::new();
             historical_reports.retain_mut(|report| {
                 if report.order_status != OrderStatus::Filled
                     || !report.reduce_only
@@ -2968,29 +2969,31 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     return true;
                 }
                 let oid = report.venue_order_id;
-                let result = if history_capped {
-                    Err(anyhow::anyhow!("capped history"))
-                } else {
-                    self.prepare_filled_ioc(
-                        report,
-                        &historical_orders,
-                        &fills_response,
-                        &fill_reports,
-                        &order_reports,
-                    )
-                };
-                if let Err(err) = result {
+                // A bounded account snapshot cannot prove absence. A present
+                // terminal leg can still account for every unit via unique trades.
+                if let Err(err) = self.prepare_filled_ioc(
+                    report,
+                    &historical_orders,
+                    &fills_response,
+                    &fill_reports,
+                    &order_reports,
+                ) {
                     log::warn!("Deferring reduce-only IOC {oid}: {err}");
                     invalid.insert(oid);
                     return false;
                 }
+                verified.insert(oid);
                 true
             });
-            if !invalid.is_empty() {
-                // Do not let a rejected leg's trades create standalone filled orders.
-                reports_complete = false;
-                fill_reports.retain(|fill| !invalid.contains(&fill.venue_order_id));
-            }
+            reports_complete &= invalid.is_empty();
+            // Drop rejected legs and emit each validated trade only once. Leave
+            // unrelated trades (including those outside order history) untouched.
+            let mut emitted = ahash::AHashSet::new();
+            fill_reports.retain(|fill| {
+                let oid = fill.venue_order_id;
+                !invalid.contains(&oid)
+                    && (!verified.contains(&oid) || emitted.insert((oid, fill.trade_id)))
+            });
 
             if let Some(fill_totals) = &fill_totals {
                 clamp_filled_reports_to_fills(

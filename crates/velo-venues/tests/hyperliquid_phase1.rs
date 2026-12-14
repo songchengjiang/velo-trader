@@ -2526,6 +2526,110 @@ async fn filled_ioc_mass_status_requires_matching_trades_before_restoring_the_li
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn bounded_history_keeps_complete_iocs_and_rejects_only_unproven_legs() {
+    use nautilus_hyperliquid::common::parse::make_fill_trade_id;
+
+    // Test each endpoint independently, including a clean run where saturation
+    // alone must flip reports_complete. All padding is older, valid BTC data.
+    const CAP: usize = 2_000;
+    const TS: u64 = 1_795_000_002_000;
+    let cloid = |oid: u64| format!("0x{oid:032x}");
+    let order = |oid| {
+        make_historical_row(
+            oid,
+            &cloid(oid),
+            "Limit",
+            "Ioc",
+            true,
+            ("0.00500", "0", "48500.0"),
+            ("filled", TS),
+        )
+    };
+    let trade = |oid, tid| {
+        let mut fill = make_fill_row(oid, tid, "0.00250", "48501.0", TS + tid);
+        fill["cloid"] = json!(cloid(oid));
+        fill
+    };
+    for (order_count, fill_count) in [(CAP - 1, CAP - 1), (CAP, 2), (1, CAP), (CAP, CAP)] {
+        for damaged in [false, true] {
+            let target = 30_000;
+            let mut orders = vec![order(target)];
+            let mut fills = vec![trade(target, 1), trade(target, 2)];
+            if damaged {
+                fills.push(trade(target, 1)); // exact repeat, not a third trade
+                orders.extend((30_001..=30_004).map(order));
+                fills.push(trade(30_001, 3)); // first half fell outside the window
+                let mut wrong = trade(30_002, 4);
+                wrong["cloid"] = json!(cloid(40_000));
+                fills.extend([wrong, trade(30_002, 5)]);
+                let mut conflict = trade(30_003, 6);
+                conflict["fee"] = json!("0.02");
+                fills.extend([trade(30_003, 6), trade(30_003, 7), conflict]);
+                // No trades for 30_004. No order or trades for 30_005.
+            }
+            while orders.len() < order_count {
+                let id = 10_000 + orders.len() as u64;
+                orders.push(make_historical_row(
+                    id,
+                    &cloid(id),
+                    "Limit",
+                    "Gtc",
+                    false,
+                    ("0.001", "0.001", "47000.0"),
+                    ("canceled", TS - id),
+                ));
+            }
+            let n = fills.len();
+            while fills.len() < fill_count {
+                let id = 20_000 + fills.len() as u64;
+                fills.push(make_fill_row(id, id, "0.001", "48000.0", TS - id));
+            }
+            let url = spawn_reconcile_mock_info_server(
+                json!([]),
+                Value::Array(orders),
+                Value::Array(fills),
+                Default::default(),
+            )
+            .await;
+            let client = make_reconcile_exec_client(url);
+            let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+            assert_eq!(
+                mass.reports_complete(),
+                !damaged && order_count < CAP && fill_count < CAP
+            );
+            let reports = mass.order_reports();
+            let by_oid = mass.fill_reports();
+            let oid = VenueOrderId::new(target.to_string());
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[&oid].price, Some(Price::from("48500.0")));
+            assert_eq!(reports[&oid].filled_qty, Quantity::from("0.00500"));
+            assert_eq!(by_oid.len(), 1 + fill_count.saturating_sub(n));
+            assert_eq!(by_oid[&oid].len(), 2);
+            for tid in [1, 2] {
+                let id = make_fill_trade_id(
+                    &format!("0x{tid:064x}"),
+                    target,
+                    "48501.0".parse().unwrap(),
+                    "0.00250".parse().unwrap(),
+                    TS + tid,
+                    "0.1".parse().unwrap(),
+                );
+                let f = by_oid[&oid].iter().find(|f| f.trade_id == id).unwrap();
+                assert_eq!(f.ts_event.as_millis(), TS + tid);
+                assert_eq!(f.order_side, OrderSide::Sell);
+                assert_eq!(f.last_qty, Quantity::from("0.00250"));
+                assert_eq!(f.last_px, Price::from("48501.0"));
+                assert_eq!(f.commission.as_decimal(), Decimal::new(1, 2));
+            }
+            for id in 30_001..=30_005 {
+                let id = VenueOrderId::new(id.to_string());
+                assert!(!reports.contains_key(&id) && !by_oid.contains_key(&id));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_and_order_status() {
     use nautilus_common::messages::execution::GenerateOrderStatusReport;
     use nautilus_model::enums::OrderStatus;
