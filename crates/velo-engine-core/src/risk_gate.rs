@@ -1893,12 +1893,13 @@ impl RiskAdmissionGate {
             return AmendEventMatch::NoReservation;
         };
 
-        if let Some(expected_cmd) = res.modify_command_id {
-            match event.causation_id {
-                Some(ev_cmd) if ev_cmd != expected_cmd => return AmendEventMatch::Mismatch,
-                None if !event.reconciliation => return AmendEventMatch::Mismatch,
-                _ => {}
-            }
+        // A reconciliation snapshot can repeat the target price and size from a much
+        // older OID (A -> B -> A). Only the bound command identifies this generation.
+        if res
+            .modify_command_id
+            .is_some_and(|id| event.causation_id != Some(id))
+        {
+            return AmendEventMatch::Mismatch;
         }
 
         if event.quantity.as_decimal().normalize() != res.target_total_qty {
@@ -3507,6 +3508,37 @@ fn validate_opening_price_protection_locked(
     Ok(())
 }
 
+/// Remaining lifetime for cache reuse, admission and the monotonic pre-wire deadline.
+/// Measure venue skew at receipt so a bad future timestamp cannot become valid by waiting.
+/// Even tolerated skew cannot extend the local receipt lifetime.
+pub fn remaining_quote_freshness(
+    quote: &QuoteTick,
+    now_ns: u64,
+    budget: Duration,
+) -> Result<Duration, CommandError> {
+    const MAX_VENUE_CLOCK_SKEW_NS: u64 = 250_000_000;
+    let event = quote.ts_event.as_u64();
+    let received = quote.ts_init.as_u64();
+    if received > now_ns || event.saturating_sub(received) > MAX_VENUE_CLOCK_SKEW_NS {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            "Orderbook quote timestamp is in the future (reason=future_quote)",
+        ));
+    }
+    let age = Duration::from_nanos(now_ns - event.min(received));
+    if event == 0 || received == 0 || age >= budget {
+        return Err(CommandError::new(
+            "risk_price_guard",
+            format!(
+                "Orderbook quote is stale (age_ms={} budget_ms={} reason=stale_quote)",
+                age.as_millis(),
+                budget.as_millis()
+            ),
+        ));
+    }
+    Ok(budget - age)
+}
+
 /// Common to all opening orders, including venue-native TWAPs. No mark-price fallback.
 fn validate_opening_book_locked(
     guard: &RiskGateState,
@@ -3565,19 +3597,7 @@ fn validate_opening_book_locked(
         ));
     }
 
-    let quote_ts_ns = quote.ts_event.as_u64();
-    let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
-    let age_ns = book.now_ns.saturating_sub(quote_ts_ns);
-    if quote_ts_ns == 0 || age_ns > budget_ns {
-        return Err(CommandError::new(
-            "risk_price_guard",
-            format!(
-                "Orderbook quote is stale (age_ms={} budget_ms={} reason=stale_quote)",
-                age_ns / 1_000_000,
-                budget.as_millis()
-            ),
-        ));
-    }
+    let remaining = remaining_quote_freshness(&quote, book.now_ns, budget)?;
 
     // Exact division-free Decimal arithmetic (zero floating-point drift):
     // spread / mid > max_spread_bps / 10_000  <=>  (ask - bid) * 20_000 > max_spread_bps * (bid + ask)
@@ -3599,7 +3619,7 @@ fn validate_opening_book_locked(
         ));
     }
 
-    Ok((quote, Duration::from_nanos(budget_ns - age_ns)))
+    Ok((quote, remaining))
 }
 
 fn observed_signed_position_qty(cache: &Cache, instrument_id: InstrumentId) -> Decimal {
@@ -6036,6 +6056,44 @@ mod tests {
     }
 
     #[test]
+    fn opening_quote_skew_is_bounded_at_receipt_and_never_extends_freshness() {
+        let gate = RiskAdmissionGate::in_memory(None, None);
+        let btc = make_perp_instrument("BTC-USD-PERP");
+        let mut cache = Cache::default();
+        cache.add_instrument(btc.clone()).unwrap();
+        let order = OpeningPriceCheck {
+            instrument_id: btc.id(),
+            side: OrderSide::Buy,
+            quantity: Decimal::new(1, 1),
+            worst_exec_price: Decimal::from(50_010),
+            reduce_only: false,
+        };
+        let t = 120_000_000_000u64;
+        let check = |event, now| {
+            let mut quote = make_quote(btc.id(), "50000.0", "50010.0", event);
+            quote.ts_init = t.into();
+            gate.check_opening_price_protection(
+                &cache,
+                &order,
+                &OrderBookFreshness::healthy(Some(quote), now),
+                None,
+            )
+        };
+        for (event, now, reason) in [
+            (t + 60_000_000_000, t, "future_quote"),
+            (t + 60_000_000_000, t + 30_000_000_000, "future_quote"),
+            (t + 100_000_000, t + 10_000_000_000, "stale_quote"),
+            (t - 60_000_000_000, t, "stale_quote"),
+        ] {
+            let err = check(event, now).unwrap_err();
+            assert_eq!(err.code, "risk_price_guard");
+            assert!(has_tag(&err.message, &format!("reason={reason}")), "{err}");
+        }
+        check(t + 100_000_000, t).unwrap();
+        check(t + 100_000_000, t + 9_999_999_999).unwrap();
+    }
+
+    #[test]
     fn p1_concurrent_and_timed_out_amend_never_shrinks_reservation_or_corrupts_waiters() {
         let btc = make_perp_instrument("BTC-USD-PERP");
         let eth = make_perp_instrument("ETH-USD-PERP");
@@ -6161,6 +6219,221 @@ mod tests {
         let _rx2 = waiters
             .try_register_modify(cid)
             .expect("modify waiter after settlement must succeed");
+    }
+
+    #[test]
+    fn bound_manual_and_strategy_amends_ignore_aba_and_missing_oid_reconciliation() {
+        use crate::{
+            bridge::{BridgeLiveWaiters, BridgeSubscriptions, VeloStrategyBridge},
+            manual_desk::{
+                MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualDeskWaiters, VeloManualDesk,
+            },
+        };
+        use nautilus_model::{
+            events::{OrderAccepted, OrderEventAny, OrderPendingUpdate},
+            orders::{LimitOrder, OrderAny},
+        };
+        use nautilus_trading::strategy::Strategy;
+        use tokio::sync::{mpsc, oneshot};
+
+        fn exercise(
+            mut desk: impl Strategy,
+            mut rx: oneshot::Receiver<ManualActionAck>,
+            gate: &RiskAdmissionGate,
+            strategy: StrategyId,
+            pre_oid: Option<VenueOrderId>,
+            reserve: bool,
+        ) {
+            let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let cid = ClientOrderId::from("BOUND-AMEND");
+            let mut cache = Cache::default();
+            cache
+                .add_instrument(make_perp_instrument("BTC-USD-PERP"))
+                .unwrap();
+            let trader = TraderId::from("TRADER-001");
+            let account = AccountId::from("HYPERLIQUID-001");
+            let oid_a = VenueOrderId::from("10");
+            let qty = Quantity::from("0.080");
+            let price = Price::from("50000.0");
+            let update = |oid, qty, price, reconciliation| {
+                OrderUpdated::new(
+                    trader,
+                    strategy,
+                    inst,
+                    cid,
+                    qty,
+                    UUID4::new(),
+                    3.into(),
+                    3.into(),
+                    reconciliation,
+                    Some(oid),
+                    Some(account),
+                    Some(price),
+                    None,
+                    None,
+                    false,
+                )
+            };
+            if let Some(oid_b) = pre_oid {
+                // The cached order actually moved from A (10) to B (11) on the same CID.
+                let mut order = OrderAny::Limit(LimitOrder::new(
+                    trader,
+                    strategy,
+                    inst,
+                    cid,
+                    OrderSide::Buy,
+                    qty,
+                    price,
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    1.into(),
+                ));
+                order
+                    .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        trader,
+                        strategy,
+                        inst,
+                        cid,
+                        oid_a,
+                        account,
+                        UUID4::new(),
+                        2.into(),
+                        2.into(),
+                        false,
+                    )))
+                    .unwrap();
+                order
+                    .apply(OrderEventAny::Updated(update(
+                        oid_b,
+                        Quantity::from("0.010"),
+                        Price::from("49000.0"),
+                        false,
+                    )))
+                    .unwrap();
+                assert_eq!(order.venue_order_id(), pre_oid);
+                cache.add_order(order, None, None, false).unwrap();
+            }
+            if reserve {
+                gate.reserve_amend_overlap_with_token(
+                    &cache,
+                    cid,
+                    inst,
+                    OrderSide::Buy,
+                    qty.as_decimal(),
+                    price.as_decimal(),
+                    false,
+                    None,
+                )
+                .unwrap();
+            }
+            let command = UUID4::new();
+            let mut pending = OrderPendingUpdate::new(
+                trader,
+                strategy,
+                inst,
+                cid,
+                Some(account),
+                UUID4::new(),
+                4.into(),
+                4.into(),
+                false,
+                pre_oid,
+            );
+            pending.causation_id = Some(command);
+            desk.on_order_pending_update(pending);
+            desk.on_order_updated(update(oid_a, qty, price, true));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let opening = ProposedRiskOrder {
+                client_order_id: ClientOrderId::from("EXCESS"),
+                instrument_id: inst,
+                reduce_only: false,
+                notional: Some(Decimal::from(4_000)),
+            };
+            if reserve {
+                assert_eq!(
+                    gate.admit(&cache, std::slice::from_ref(&opening))
+                        .unwrap_err()
+                        .code,
+                    "risk_account_limit"
+                );
+            }
+            let mut confirmed = update(VenueOrderId::from("12"), qty, price, false);
+            confirmed.causation_id = Some(command);
+            desk.on_order_updated(confirmed);
+            assert!(matches!(rx.try_recv(), Ok(ManualActionAck::Confirmed)));
+            assert_eq!(
+                gate.try_release_amend_overlap_for_update(&confirmed),
+                AmendEventMatch::NoReservation
+            );
+            gate.admit(&cache, &[opening]).unwrap();
+        }
+
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid = ClientOrderId::from("BOUND-AMEND");
+        let new_gate = || {
+            RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+                max_account_exposure: Some(Decimal::from(6_000)),
+                ..AccountRiskSettings::default()
+            })
+        };
+        // Also exercise the no-reservation fallback in both waiters.
+        for (pre_oid, reserve) in [
+            (Some(VenueOrderId::from("11")), true),
+            (None, true),
+            (None, false),
+        ] {
+            let manual = ManualDeskWaiters::new();
+            let rx = manual.try_register_modify(cid).unwrap();
+            let gate = new_gate();
+            exercise(
+                VeloManualDesk::new(manual, gate.clone(), None),
+                rx,
+                &gate,
+                StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                pre_oid,
+                reserve,
+            );
+
+            let strategy = StrategyId::from("VELO-STRAT-TEST-1");
+            let live = BridgeLiveWaiters::new();
+            let rx = live.try_register_modify(cid).unwrap();
+            let gate = new_gate();
+            let bridge = VeloStrategyBridge::new_live(
+                strategy,
+                BridgeSubscriptions {
+                    instrument_id: inst,
+                    quotes: false,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                mpsc::channel(1).0,
+                mpsc::unbounded_channel().0,
+                live,
+                gate.clone(),
+                None,
+                Default::default(),
+            );
+            exercise(bridge, rx, &gate, strategy, pre_oid, reserve);
+        }
     }
 
     #[test]

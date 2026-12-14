@@ -202,10 +202,10 @@ impl ManualDeskWaiters {
         let matches = inner
             .modify_acks
             .get(&event.client_order_id)
-            .is_some_and(|waiter| match (waiter.command_id, event.causation_id) {
-                (Some(expected), Some(ev)) => expected == ev,
-                (Some(_), None) => event.reconciliation,
-                (None, _) => true,
+            .is_some_and(|waiter| {
+                waiter
+                    .command_id
+                    .is_none_or(|id| event.causation_id == Some(id))
             });
         if matches && let Some(waiter) = inner.modify_acks.remove(&event.client_order_id) {
             let _ = waiter.tx.send(ManualActionAck::Confirmed);

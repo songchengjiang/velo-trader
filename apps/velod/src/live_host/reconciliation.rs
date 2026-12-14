@@ -412,6 +412,8 @@ impl LiveNodeContext {
         // the quote freshness budget or while spread/connection/exposure changes. Re-validate
         // strictly BEFORE calling the venue so stale/wide/disconnected/over-limit opening TWAPs
         // perform ZERO venue sends and cleanly resolve their persisted native attempt row.
+        // Anchor before sampling the wall clock. The gate returns the smaller of the
+        // venue and receipt lifetimes, and time spent validating must count against it.
         let checked_at = Instant::now();
         let pre_send = self.check_execution_connection().and_then(|()| {
             let cache = self.cache.borrow();

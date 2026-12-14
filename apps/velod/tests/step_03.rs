@@ -426,6 +426,51 @@ fn scenario_3_incomplete_schema_and_identity_mismatch_fail_closed_with_zero_writ
 }
 
 #[test]
+fn legacy_v3_with_smart_order_parents_remains_unsupported() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("legacy-v3.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(include_str!("fixtures/p0_2_legacy_v2.sql"))
+        .unwrap();
+    // Historical v3 migration and its ledger entry, before db_meta.format_version.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS smart_order_parents (
+    parent_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    instrument_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    side TEXT NOT NULL,
+    reduce_only INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    total_qty TEXT NOT NULL,
+    filled_qty TEXT NOT NULL,
+    remaining_qty TEXT NOT NULL,
+    price_bound TEXT,
+    deadline_ms INTEGER,
+    owner_epoch INTEGER NOT NULL,
+    run_epoch INTEGER NOT NULL,
+    seed INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_smart_order_parents_account_status_updated
+    ON smart_order_parents (account_id, status, updated_at_ms);
+INSERT INTO schema_migrations VALUES (3, '46cb07c2c6d8939259e9306c7bcd7184cbc3b0474f83e49769ca123a04e0c28e', 1700000000000);").unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    let err = VeloIntentDatabase::open(
+        &path,
+        Environment::Testnet,
+        AccountId::from("HYPERLIQUID-001"),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "db_schema_version_unsupported");
+    assert!(err.to_string().contains("reason=legacy_schema"));
+    assert!(err.to_string().contains("actual=3"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn scenario_4_corrupt_db_and_legacy_v2_refusal_with_zero_writes() {
     let dir = TempDir::new().unwrap();
     let account_id = AccountId::from("HYPERLIQUID-001");

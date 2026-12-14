@@ -413,6 +413,22 @@ impl VeloIntentDatabase {
         environment: Environment,
         account_id: AccountId,
     ) -> Result<Self, IntentDbError> {
+        Self::open_with_permissions(
+            path,
+            environment,
+            account_id,
+            velo_command::data_dir::ensure_private_file,
+            velo_command::data_dir::ensure_private_file_if_exists,
+        )
+    }
+
+    fn open_with_permissions(
+        path: &Path,
+        environment: Environment,
+        account_id: AccountId,
+        private_file: fn(&Path) -> io::Result<()>,
+        private_sidecar: fn(&Path) -> io::Result<()>,
+    ) -> Result<Self, IntentDbError> {
         let is_memory = path.to_string_lossy() == ":memory:";
 
         // 0. For all file-backed databases, validate and resolve ONE canonical path (rejecting
@@ -477,6 +493,24 @@ impl VeloIntentDatabase {
 
         // 2. Open read-write ONLY after precheck confirms either brand-new absence (zero sidecars)
         //    or a valid, complete, identity-matching CURRENT_FORMAT_VERSION database.
+        // The main file helper can create a file, so it must run only after precheck.
+        // Protect existing sidecars before SQLite can recover, truncate or remove them.
+        let permission_error = |path: &Path, source| IntentDbError::Io {
+            context: format!("failed to secure SQLite file '{}'", path.display()),
+            source,
+        };
+        let secure_sidecars = || {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = lock::sqlite_sidecar_path(effective_path, suffix);
+                private_sidecar(&sidecar).map_err(|err| permission_error(&sidecar, err))?;
+            }
+            Ok::<_, IntentDbError>(())
+        };
+        if !is_memory {
+            private_file(effective_path).map_err(|err| permission_error(effective_path, err))?;
+            secure_sidecars()?;
+        }
+
         let mut conn =
             Connection::open(effective_path).map_err(|source| IntentDbError::Sqlite {
                 context: format!(
@@ -493,11 +527,7 @@ impl VeloIntentDatabase {
 
         let meta = match precheck {
             PrecheckOutcome::CreateNew => {
-                let created = initialize_new_db_in_single_tx(&mut conn, environment, account_id)?;
-                if !is_memory {
-                    let _ = velo_command::data_dir::ensure_private_file(effective_path);
-                }
-                created
+                initialize_new_db_in_single_tx(&mut conn, environment, account_id)?
             }
             PrecheckOutcome::ExistingValid(meta) => meta,
         };
@@ -521,10 +551,8 @@ impl VeloIntentDatabase {
             }
         }
         if !is_memory {
-            for suffix in ["-wal", "-shm"] {
-                let sidecar = lock::sqlite_sidecar_path(effective_path, suffix);
-                let _ = velo_command::data_dir::ensure_private_file_if_exists(&sidecar);
-            }
+            // WAL setup can create new sidecars.
+            secure_sidecars()?;
         }
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|source| IntentDbError::Sqlite {

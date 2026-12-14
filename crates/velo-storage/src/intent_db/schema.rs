@@ -102,21 +102,20 @@ CREATE INDEX idx_smart_order_parents_account_status_updated
 CREATE INDEX idx_smart_order_parents_owner
     ON smart_order_parents (account_id, owner_strategy_id, owner_epoch, run_epoch);";
 
+const DB_META_COLUMNS: &[&str] = &[
+    "id",
+    "format_version",
+    "environment",
+    "account_id",
+    "owner_epoch",
+    "restored_requires_reconcile",
+    "last_backup_ms",
+    "last_backup_path",
+];
+
 /// Canonical table and column inventory required for [`CURRENT_FORMAT_VERSION`].
 pub(super) const REQUIRED_TABLES: &[(&str, &[&str])] = &[
-    (
-        "db_meta",
-        &[
-            "id",
-            "format_version",
-            "environment",
-            "account_id",
-            "owner_epoch",
-            "restored_requires_reconcile",
-            "last_backup_ms",
-            "last_backup_path",
-        ],
-    ),
+    ("db_meta", DB_META_COLUMNS),
     (
         "order_intents",
         &[
@@ -403,6 +402,22 @@ fn table_has_unique_constraint(
     Ok(false)
 }
 
+fn validate_required_columns(
+    table: &str,
+    required: &[&str],
+    existing: &HashSet<String>,
+) -> Result<(), IntentDbError> {
+    for &column in required {
+        if !existing.contains(column) {
+            return Err(IntentDbError::SchemaIncomplete {
+                reason: "missing_column",
+                target: format!("{table}.{column}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates physical integrity, application-owned `db_meta.format_version`, complete table/column
 /// structure, and (ONLY AFTER structure and version pass) optional `(environment, account_id)`
 /// identity on a read-only / staged WAL-consistent SQLite connection.
@@ -416,7 +431,7 @@ pub(super) fn validate_connection_schema_and_identity(
 
     if !tables.contains("db_meta") {
         // Detect retired legacy v1 schema (3 original tables, no db_meta / no schema_migrations).
-        if !tables.contains("schema_migrations")
+        if tables.len() == 3
             && tables.contains("order_intents")
             && tables.contains("account_risk_settings")
             && tables.contains("native_order_attempts")
@@ -434,43 +449,38 @@ pub(super) fn validate_connection_schema_and_identity(
     }
 
     let (db_meta_cols, db_meta_pk) = inspect_table_columns_and_pk(conn, path, "db_meta")?;
-    if !db_meta_cols.contains("format_version") {
-        // Detect retired legacy v2/v3 databases (had `db_meta` without `format_version` +
-        // populated `schema_migrations`).
-        if tables.contains("schema_migrations") {
-            let max_legacy_ver: Option<i64> = conn
-                .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(|err| IntentDbError::IntegrityCheckFailed {
-                    path: path.to_path_buf(),
-                    reason: "integrity_check_failed",
-                    detail: format!("failed to inspect legacy schema_migrations: {err}"),
-                })?
-                .flatten();
-            if let Some(raw_ver) = max_legacy_ver
-                && raw_ver > 0
-            {
-                let legacy_ver = u32::try_from(raw_ver).unwrap_or(u32::MAX);
-                if legacy_ver > CURRENT_FORMAT_VERSION {
-                    return Err(IntentDbError::SchemaVersionTooNew {
-                        db_version: legacy_ver,
-                        binary_version: CURRENT_FORMAT_VERSION,
-                    });
-                }
-                return Err(IntentDbError::SchemaVersionUnsupported {
-                    reason: "legacy_schema",
-                    actual: legacy_ver.to_string(),
-                    expected: CURRENT_FORMAT_VERSION,
+    // Retired v2/v3 databases had a migration ledger but no format_version.
+    if !db_meta_cols.contains("format_version") && tables.contains("schema_migrations") {
+        let max_legacy_ver: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|err| IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                reason: "integrity_check_failed",
+                detail: format!("failed to inspect legacy schema_migrations: {err}"),
+            })?
+            .flatten();
+        if let Some(raw_ver) = max_legacy_ver
+            && raw_ver > 0
+        {
+            let legacy_ver = u32::try_from(raw_ver).unwrap_or(u32::MAX);
+            if legacy_ver > CURRENT_FORMAT_VERSION {
+                return Err(IntentDbError::SchemaVersionTooNew {
+                    db_version: legacy_ver,
+                    binary_version: CURRENT_FORMAT_VERSION,
                 });
             }
+            return Err(IntentDbError::SchemaVersionUnsupported {
+                reason: "legacy_schema",
+                actual: legacy_ver.to_string(),
+                expected: CURRENT_FORMAT_VERSION,
+            });
         }
-        return Err(IntentDbError::SchemaIncomplete {
-            reason: "missing_column",
-            target: "db_meta.format_version".to_owned(),
-        });
     }
+    // Validate the singleton key and every projected column before querying the row.
+    validate_required_columns("db_meta", DB_META_COLUMNS, &db_meta_cols)?;
 
     let raw_version: Option<rusqlite::types::Value> = conn
         .query_row(
@@ -548,26 +558,19 @@ pub(super) fn validate_connection_schema_and_identity(
     // UNIQUE constraint BEFORE identity checks.
     let mut table_pks: std::collections::HashMap<&str, Vec<String>> =
         std::collections::HashMap::with_capacity(REQUIRED_TABLES.len());
+    table_pks.insert("db_meta", db_meta_pk);
     for &(table, columns) in REQUIRED_TABLES {
+        if table == "db_meta" {
+            continue;
+        }
         if !tables.contains(table) {
             return Err(IntentDbError::SchemaIncomplete {
                 reason: "missing_table",
                 target: table.to_owned(),
             });
         }
-        let (existing_cols, pk_cols) = if table == "db_meta" {
-            (db_meta_cols.clone(), db_meta_pk.clone())
-        } else {
-            inspect_table_columns_and_pk(conn, path, table)?
-        };
-        for &col in columns {
-            if !existing_cols.contains(col) {
-                return Err(IntentDbError::SchemaIncomplete {
-                    reason: "missing_column",
-                    target: format!("{table}.{col}"),
-                });
-            }
-        }
+        let (existing_cols, pk_cols) = inspect_table_columns_and_pk(conn, path, table)?;
+        validate_required_columns(table, columns, &existing_cols)?;
         table_pks.insert(table, pk_cols);
     }
 

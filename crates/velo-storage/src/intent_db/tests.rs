@@ -1346,6 +1346,172 @@ fn clean_single_ddl_initializes_format_version_risk_columns_and_smart_order_owne
 }
 
 #[test]
+fn incomplete_db_meta_is_read_only_in_checkpointed_and_wal_only_databases() {
+    let account = AccountId::from("HYPERLIQUID-001");
+    for (sql, reason, tag) in [
+        ("DROP TABLE db_meta", "missing_table", "table=db_meta"),
+        (
+            "ALTER TABLE db_meta RENAME COLUMN id TO renamed_id",
+            "missing_column",
+            "column=db_meta.id",
+        ),
+        (
+            "ALTER TABLE db_meta RENAME COLUMN owner_epoch TO renamed_epoch",
+            "missing_column",
+            "column=db_meta.owner_epoch",
+        ),
+    ] {
+        for wal_only in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("state.sqlite3");
+            drop(VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap());
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let base = fs::read(&path).unwrap();
+            conn.execute_batch(sql).unwrap();
+            verify_integrity_check(&conn, &path).unwrap();
+            if wal_only {
+                assert_eq!(fs::read(&path).unwrap(), base);
+                for suffix in ["-wal", "-shm"] {
+                    assert!(
+                        fs::metadata(sqlite_sidecar_path(&path, suffix))
+                            .unwrap()
+                            .len()
+                            > 0
+                    );
+                }
+            } else {
+                drop(conn);
+                assert_ne!(fs::read(&path).unwrap(), base);
+                assert!(!sqlite_sidecar_path(&path, "-wal").exists());
+            }
+            let snapshot = || {
+                ["", "-wal", "-shm", "-journal"].map(|suffix| {
+                    let file = sqlite_sidecar_path(&path, suffix);
+                    if file.try_exists().unwrap() {
+                        Some(fs::read(file).unwrap())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let before = snapshot();
+            assert!(before[0].is_some());
+            let err = VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap_err();
+            assert_eq!(err.code(), "db_schema_incomplete", "{err}");
+            assert!(
+                has_marker(&err.to_string(), &format!("reason={reason}")),
+                "{err}"
+            );
+            assert!(has_marker(&err.to_string(), tag), "{err}");
+            assert_eq!(snapshot(), before);
+        }
+    }
+}
+
+#[test]
+fn private_file_failures_propagate_only_after_precheck_for_new_existing_and_sidecars() {
+    use std::io;
+    use velo_command::data_dir::{ensure_private_file, ensure_private_file_if_exists};
+
+    fn deny(_: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+    fn unexpected(_: &Path) -> io::Result<()> {
+        panic!("precheck rejection must not invoke permission hardening")
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+    let open = |main, sidecar| {
+        VeloIntentDatabase::open_with_permissions(
+            &path,
+            Environment::Testnet,
+            account,
+            main,
+            sidecar,
+        )
+    };
+    let assert_denied = |err, file: &Path| {
+        let super::IntentDbError::Io { context, source } = err else {
+            panic!("expected file hardening failure: {err}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            context.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{context}"
+        );
+    };
+
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    fs::write(&wal, b"orphan").unwrap();
+    assert!(open(unexpected, unexpected).is_err());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&wal).unwrap(), b"orphan");
+    fs::remove_file(&wal).unwrap();
+
+    assert_denied(open(deny, unexpected).unwrap_err(), &path);
+    assert!(!path.exists());
+    drop(VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap());
+    let before = fs::read(&path).unwrap();
+    assert_denied(open(deny, unexpected).unwrap_err(), &path);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sqlite_sidecar_path(&path, suffix);
+        fs::write(&sidecar, []).unwrap();
+        let err = open(ensure_private_file, |file| {
+            if file.exists() {
+                deny(file)
+            } else {
+                ensure_private_file_if_exists(file)
+            }
+        })
+        .unwrap_err();
+        assert_denied(err, &sidecar);
+        fs::remove_file(sidecar).unwrap();
+    }
+    fs::write(&path, b"invalid").unwrap();
+    assert!(open(unexpected, unexpected).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"invalid");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_and_reopened_databases_and_live_sidecars_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+    let open = || VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap();
+    let assert_private = |file: &Path| {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        )
+    };
+    let db = open();
+    assert_private(&path);
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("UPDATE db_meta SET owner_epoch = 2;")
+        .unwrap();
+    let files = [
+        path.clone(),
+        sqlite_sidecar_path(&path, "-wal"),
+        sqlite_sidecar_path(&path, "-shm"),
+    ];
+    for file in &files {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let _db = open();
+    for file in &files {
+        assert_private(file);
+    }
+}
+
+#[test]
 fn locked_readonly_precheck_enforces_exact_codes_tags_and_zero_byte_mutation_including_wal() {
     use sha2::{Digest, Sha256};
 
