@@ -92,7 +92,7 @@ jobs:
             --test step_01 --test step_02 --test step_03 --test step_06 --test step_10 \
             --test t1_1_smart_orders --test t1_2_strategy_controls \
             --test pr4_single_entry_daemon --test live_shutdown_regression \
-            --test candle_burst_observability \
+            --test candle_burst_observability --test p0_1_safety_hardening \
             -- --test-threads=1 || test_status=$?
           # Run the two startup IOC reconciliation fixtures from the live-node suite.
           cargo test --locked --offline --no-fail-fast -p velod \

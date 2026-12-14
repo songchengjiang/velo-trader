@@ -623,6 +623,8 @@ export interface OrderBatchResult {
 }
 
 export interface TwapPlacedResult {
+  /** Native execution-price limitation and the LocalTwap alternative. */
+  readonly price_protection: string;
   readonly instrument: string;
   readonly side: OrderSide;
   readonly quantity: DecimalString;
@@ -890,6 +892,11 @@ export interface StrategyTrading {
    * independently on the venue (not all-or-nothing atomic execution).
    */
   batch(options: TradeBatchOptions): Promise<TradeResult>;
+  /**
+   * Hyperliquid native twapOrder has no limit-price field. max_adverse_price_bps does not apply.
+   * Opening requests still require a fresh two-sided book within max_spread_bps.
+   * Use ctx.trade.localTwap (LocalTwap) for per-slice adverse-price protection.
+   */
   twap(options: TradeTwapOptions): Promise<TradeResult>;
   trailing(options: TradeTrailingOptions): Promise<TradeResult>;
   /** Cancel a specific order, including from `on_stop`. */
@@ -899,6 +906,7 @@ export interface StrategyTrading {
   cancelTwap(options: TradeCancelTwapOptions): Promise<TradeResult>;
   chase(options: TradeChaseOptions): Promise<TradeResult>;
   swarm(options: TradeSwarmOptions): Promise<TradeResult>;
+  /** Schedule LocalTwap slices locally. Each opening slice checks max_adverse_price_bps and max_spread_bps. */
   localTwap(options: TradeLocalTwapOptions): Promise<TradeResult>;
   cancelAlgo(options: TradeCancelAlgoOptions): Promise<TradeResult>;
   close(options?: TradeCloseOptions): Promise<TradeResult>;

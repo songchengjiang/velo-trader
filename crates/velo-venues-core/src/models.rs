@@ -161,3 +161,13 @@ pub struct VenueOpenOrder {
     pub filled_qty: Decimal,
     pub reduce_only: bool,
 }
+
+/// Best-effort emergency open-orders snapshot with explicit DEX discovery and per-DEX
+/// coverage diagnostics so emergency `nuke` can cancel every authoritatively observed open
+/// order on reachable DEXes even when full DEX discovery or another DEX is degraded, while
+/// never mistaking partial coverage for a clean account-wide sweep.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmergencyOpenOrdersSnapshot {
+    pub orders: Vec<VenueOpenOrder>,
+    pub coverage_errors: Vec<String>,
+}

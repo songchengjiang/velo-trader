@@ -24,8 +24,8 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use velo_command::{
     protocol::{
-        CommandError, ExchangeResult, NukeTaskState, PendingOrders, RecoveryState, RecoveryStatus,
-        SmartOrderSummary,
+        CommandError, Environment, ExchangeResult, NukeTaskState, PendingOrders, RecoveryState,
+        RecoveryStatus, SmartOrderSummary,
     },
     strategy::{HANDOVER_DAEMON_TIMEOUT, StrategyState, StrategyStatus},
 };
@@ -2153,8 +2153,12 @@ async fn s6_reduce_only_ioc_with_live_terminal_ws_clears_before_and_after_restar
 }
 
 fn init_db(path: &Path) -> VeloIntentDatabase {
-    VeloIntentDatabase::open(path, AccountId::from("HYPERLIQUID-001"))
-        .expect("seed with current real schema")
+    VeloIntentDatabase::open(
+        path,
+        Environment::Testnet,
+        AccountId::from("HYPERLIQUID-001"),
+    )
+    .expect("seed with current real schema")
 }
 
 #[tokio::test]
@@ -2309,6 +2313,269 @@ fn fixture_wal_writer(path: &Path) -> Connection {
     db
 }
 
+mod wal_shape {
+    use super::*;
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::{
+        enums::{OrderSide, TimeInForce},
+        identifiers::{InstrumentId, StrategyId, TraderId},
+        orders::LimitOrder,
+        types::{Price, Quantity},
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ShapeContents {
+        schema: String,
+        format_version: u32,
+        seed: (String, String),
+        intent: (String, String),
+    }
+
+    fn shape_contents(case: &Case, snapshot: &DatabaseFiles) -> ShapeContents {
+        let isolated = tempfile::tempdir_in(case.root()).unwrap();
+        let copy = isolated.path().join("inspect.db");
+        snapshot.copy_to(&copy);
+        let db = read_db(&copy);
+        let schema = db
+        .query_row(
+            "SELECT group_concat(sql, char(10)) FROM (SELECT sql FROM sqlite_schema ORDER BY name)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+        let format_version = db
+            .query_row(
+                "SELECT format_version FROM db_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let seed = db.query_row(
+        "SELECT max_order_notional, max_market_exposure FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+        let intent = db
+        .query_row(
+            "SELECT client_order_id, cloid FROM order_intents WHERE account_id = 'HYPERLIQUID-001'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+        ShapeContents {
+            schema,
+            format_version,
+            seed,
+            intent,
+        }
+    }
+
+    fn shape_fixture_writer(path: &Path) -> Connection {
+        let db = fixture_wal_writer(path);
+        db.execute_batch(
+            "INSERT OR REPLACE INTO account_risk_settings (
+                account_id, max_order_notional, max_market_exposure, paused
+             ) VALUES ('HYPERLIQUID-001', '1350', '2750', 1);",
+        )
+        .unwrap();
+        let cid = ClientOrderId::from("P02-SHAPE-SEED");
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let order = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-P02"),
+            StrategyId::from("STRAT-P02"),
+            instrument,
+            cid,
+            OrderSide::Buy,
+            Quantity::from("0.00100"),
+            Price::from("49000.0"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1_700_000_000_000_000_000_u64),
+        ));
+        db.execute(
+        "INSERT INTO order_intents (
+            account_id, client_order_id, cloid, instrument_id, side, qty, price,
+            order_type, reduce_only, client_id, order_json
+         ) VALUES ('HYPERLIQUID-001', ?1, ?2, ?3, 'BUY', '0.00100', '49000.0', 'LIMIT', 0, NULL, ?4)",
+        rusqlite::params![
+            cid.as_str(), deterministic_cloid_hex(cid), instrument.to_string(),
+            serde_json::to_string(&order).unwrap()
+        ],
+    ).unwrap();
+        db
+    }
+
+    fn visible_shape(case: &Case, snapshot: &DatabaseFiles) -> (bool, bool) {
+        let dir = tempfile::tempdir_in(case.root()).unwrap();
+        let copy = dir.path().join("shape.db");
+        snapshot.copy_to(&copy);
+        read_db(&copy).query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='nuke_tasks'),
+                EXISTS (SELECT 1 FROM pragma_table_info('account_risk_settings') WHERE name='paused')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap()
+    }
+
+    async fn compare_shape_refusal(
+        case: &Case,
+        venue: &Venue,
+        writer: Connection,
+        shape: (bool, bool),
+        markers: &[&str],
+    ) -> bool {
+        assert!(
+            writer.is_autocommit(),
+            "shape and seeds must commit before copying"
+        );
+        let path = case.db_path();
+        let probe_case = Case::new();
+        let probe_path = probe_case.db_path();
+        let native_path = case.root().join("control.sqlite3");
+        let seeded = DatabaseFiles::read(&path);
+        assert!(seeded.wal.as_ref().is_some_and(|bytes| bytes.len() > 32));
+        for target in [&native_path, &probe_path] {
+            seeded.copy_to(target);
+            assert!(DatabaseFiles::read(target) == seeded);
+        }
+        let native_keeper = fixture_wal_writer(&native_path);
+        let probe_keeper = fixture_wal_writer(&probe_path);
+        assert!(native_keeper.is_autocommit() && probe_keeper.is_autocommit());
+
+        let capture = |stage: &str| {
+            [
+                (&path, "execution connect"),
+                (&native_path, "native only"),
+                (&probe_path, "daemon probe only"),
+            ]
+            .map(|(source, label)| {
+                let bytes = DatabaseFiles::read(source);
+                assert!(
+                    bytes == DatabaseFiles::read(source),
+                    "unstable main/WAL for {label} at {stage}"
+                );
+                bytes.log(source, label, stage);
+                bytes
+            })
+        };
+        let initial = capture("before startup");
+        assert!(initial.iter().all(|copy| *copy == seeded));
+        let probe_venue = Venue::new(probe_case.root()).await;
+        let probe = probe_case.spawn(&probe_venue, &[]).await;
+        let daemon = case.spawn(venue, &[]).await;
+        let reply = daemon.command("connect").await;
+        let enabled = daemon.info().await.execute_enabled;
+        let probe_enabled = probe.info().await.execute_enabled;
+        let refused = capture("connect returned");
+        daemon.crash();
+        probe.crash();
+        let reaped = capture("after reap");
+        eprintln!(
+            "shape connect reply={reply:?}, expected code=db_schema_incomplete, markers={markers:?}, execution enabled={enabled}, probe execution enabled={probe_enabled}"
+        );
+        assert_sends(venue, 0, 0);
+        assert_sends(&probe_venue, 0, 0);
+
+        let main_only = DatabaseFiles {
+            main: seeded.main.clone(),
+            wal: None,
+        };
+        let initial_main_shape = visible_shape(case, &main_only);
+        let logical_shape = visible_shape(case, &seeded);
+        eprintln!(
+            "SQLite shape (nuke_tasks, paused): main only={initial_main_shape:?}, restored main/WAL={logical_shape:?}"
+        );
+        assert_eq!(initial_main_shape, (true, true));
+        assert_eq!(logical_shape, shape);
+        let logical = shape_contents(case, &seeded);
+        assert_eq!(logical.seed, ("1350".to_owned(), "2750".to_owned()));
+        assert_eq!(
+            logical.intent,
+            (
+                "P02-SHAPE-SEED".to_owned(),
+                deterministic_cloid_hex(ClientOrderId::from("P02-SHAPE-SEED"))
+            )
+        );
+        let stages = [initial, refused, reaped];
+        let logical_results = stages.each_ref().map(|stage| {
+            stage
+                .each_ref()
+                .map(|file| shape_contents(case, file) == logical)
+        });
+        eprintln!(
+            "SQLite snapshot copies: format_version={}, seed={:?}, CID/cloid={:?}, logic unchanged per stage [execution/native/probe]={logical_results:?}",
+            logical.format_version, logical.seed, logical.intent
+        );
+        assert!(
+            stages
+                .iter()
+                .all(|stage| stage[1] == seeded && stage[2] == seeded),
+            "native-only and probe-only controls must keep their starting bytes while held"
+        );
+        drop(writer);
+        drop(native_keeper);
+        drop(probe_keeper);
+        capture("after closing keepers");
+        rejects_with(reply.as_ref().err(), "db_schema_incomplete", markers)
+            && !enabled
+            && !probe_enabled
+            && stages.iter().all(|stage| stage[0] == seeded)
+            && logical_results.into_iter().flatten().all(|ok| ok)
+    }
+
+    #[tokio::test]
+    async fn same_version_shape_wal_is_preserved_on_refusal() {
+        let mut modified = Vec::new();
+        for (label, ddl, shape, markers) in [
+            (
+                "missing table",
+                "DROP TABLE nuke_tasks;",
+                (false, true),
+                ["reason=missing_table", "table=nuke_tasks"],
+            ),
+            (
+                "missing column",
+                "ALTER TABLE account_risk_settings RENAME COLUMN paused TO wrong_paused;",
+                (true, false),
+                [
+                    "reason=missing_column",
+                    "column=account_risk_settings.paused",
+                ],
+            ),
+        ] {
+            let case = Case::new();
+            let venue = Venue::new(case.root()).await;
+            let path = case.db_path();
+            drop(init_db(&path));
+            let writer = shape_fixture_writer(&path);
+            writer.execute_batch(ddl).unwrap();
+            eprintln!("invalid WAL-only database fault={label}");
+            if !compare_shape_refusal(&case, &venue, writer, shape, &markers).await {
+                modified.push(label);
+            }
+        }
+        assert!(
+            modified.is_empty(),
+            "item 142 e2516: preflight refusal and byte preservation must both hold for {modified:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn incompatible_database_is_refused_and_preserved() {
     let case = Case::new();
@@ -2318,13 +2585,140 @@ async fn incompatible_database_is_refused_and_preserved() {
     let fixture_writer = fixture_wal_writer(&path);
     fixture_writer
         .execute(
-            "INSERT INTO schema_migrations VALUES (?1, 'future schema', 1)",
+            "UPDATE db_meta SET format_version = ?1 WHERE id = 1",
             [CURRENT_SCHEMA_VERSION + 1],
         )
         .unwrap();
     assert!(
         refuses_and_preserves(&case, &venue, "db_schema_version_too_new", &[]).await,
         "future schema refusal must preserve main file and WAL"
+    );
+}
+
+#[tokio::test]
+async fn supported_old_database_is_refused_and_preserved() {
+    const V1_CHECKSUM: &str = "b5ccc99f255092c16cefc6da846b232e72ff1f499dd97d4c5e4309a07703b31a";
+    const V2_CHECKSUM: &str = "2ea4779affc7acb01b1478006a1bba449d167957a20078bb56bdd41967bf1269";
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    // The historical schema is checkpointed into the main file. The seed transaction
+    // is committed afterwards, with autocheckpoint disabled and the idle keeper held.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(include_str!("fixtures/p0_2_legacy_v2.sql"))
+        .unwrap();
+    let seed_writer = fixture_wal_writer(&path);
+    seed_writer
+        .execute_batch(
+            "INSERT INTO account_risk_settings VALUES ('HYPERLIQUID-001', '1350', '2750', 1);",
+        )
+        .unwrap();
+    assert!(seed_writer.is_autocommit());
+
+    let inspect = |files: &DatabaseFiles| {
+        let directory = tempfile::tempdir_in(case.root()).unwrap();
+        let copy = directory.path().join("inspect.db");
+        files.copy_to(&copy);
+        let db = read_db(&copy);
+        let inventory: Vec<String> = db
+            .prepare("SELECT type || ':' || name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let migrations: Vec<(u32, String)> = db
+            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let meta: (u32, bool) = db
+            .query_row(
+                "SELECT owner_epoch, restored_requires_reconcile FROM db_meta WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let seed: Option<(String, String, bool)> = db.query_row(
+            "SELECT max_order_notional, max_market_exposure, paused FROM account_risk_settings WHERE account_id = 'HYPERLIQUID-001'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().unwrap();
+        (inventory, migrations, meta, seed)
+    };
+
+    let original = DatabaseFiles::read(&path);
+    original.log(&path, "legacy v2", "before startup");
+    assert!(original.wal.as_ref().is_some_and(|wal| wal.len() > 32));
+    let baseline = inspect(&original);
+    assert_eq!(
+        baseline.0,
+        [
+            "index:idx_native_attempts_pending",
+            "index:idx_order_intents_account_cloid",
+            "table:account_risk_settings",
+            "table:db_meta",
+            "table:native_order_attempts",
+            "table:nuke_tasks",
+            "table:order_intents",
+            "table:schema_migrations",
+        ]
+    );
+    assert_eq!(
+        baseline.1,
+        [(1, V1_CHECKSUM.into()), (2, V2_CHECKSUM.into())]
+    );
+    assert_eq!(baseline.2, (1, false));
+    assert_eq!(baseline.3, Some(("1350".into(), "2750".into(), true)));
+    let main_only = DatabaseFiles {
+        main: original.main.clone(),
+        wal: None,
+    };
+    assert!(
+        inspect(&main_only).3.is_none(),
+        "committed seed must exist only in the WAL at startup"
+    );
+
+    let daemon = case.spawn(&venue, &[]).await;
+    let reply = daemon.command("connect").await;
+    let enabled = daemon.info().await.execute_enabled;
+    let refused = DatabaseFiles::read(&path);
+    refused.log(&path, "legacy v2", "connect returned");
+    daemon.crash();
+    let reaped = DatabaseFiles::read(&path);
+    reaped.log(&path, "legacy v2", "after reap");
+
+    let while_running = inspect(&refused);
+    let after_reap = inspect(&reaped);
+    eprintln!(
+        "P0-1 v2 reply={reply:?}, execution enabled={enabled}, inventory={:?}, historical migrations={:?}, seed={:?}; migrations after connect={:?}, after reap={:?}, bytes unchanged={}/{}",
+        baseline.0,
+        baseline.1,
+        baseline.3,
+        while_running.1,
+        after_reap.1,
+        original == refused,
+        original == reaped
+    );
+    assert_sends(&venue, 0, 0);
+    assert!(
+        rejects_with(
+            reply.as_ref().err(),
+            "db_schema_version_unsupported",
+            &[
+                "reason=legacy_schema",
+                "actual=2",
+                &format!("expected={CURRENT_SCHEMA_VERSION}")
+            ]
+        ) && !enabled
+            && while_running == baseline
+            && after_reap == baseline
+            && original == refused
+            && original == reaped,
+        "v5 must refuse old schema with a database schema error and preserve original v2 contents (P0-1 item 142)"
     );
 }
 
@@ -2336,42 +2730,228 @@ async fn interrupted_database_creation_is_refused_and_preserved() {
     let fixture_writer = fixture_wal_writer(&case.db_path());
     fixture_writer.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);").unwrap();
     assert!(
-        refuses_and_preserves(&case, &venue, "db_migration_checksum_mismatch", &[]).await,
+        refuses_and_preserves(
+            &case,
+            &venue,
+            "db_schema_incomplete",
+            &["reason=missing_table", "table=db_meta"],
+        )
+        .await,
         "partial-create residue refusal must preserve main file and WAL"
     );
 }
 
 #[tokio::test]
 async fn corrupt_database_and_missing_same_version_shape_are_refused_and_preserved() {
+    let mut failures = Vec::new();
     for fault in ["truncated database", "missing table", "missing column"] {
         let case = Case::new();
         let venue = Venue::new(case.root()).await;
         let path = case.db_path();
         drop(init_db(&path));
-        let error =
+        let (code, markers): (&str, &[&str]) =
             match fault {
                 "truncated database" => {
                     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
                     file.set_len(64).unwrap();
-                    "db_integrity_check_failed"
+                    (
+                        "db_integrity_check_failed",
+                        &["reason=integrity_check_failed"],
+                    )
                 }
                 "missing table" => {
                     Connection::open(&path)
                         .unwrap()
                         .execute_batch("DROP TABLE nuke_tasks;")
                         .unwrap();
-                    "testnet_execution_init_failed"
+                    (
+                        "db_schema_incomplete",
+                        &["reason=missing_table", "table=nuke_tasks"],
+                    )
                 }
                 _ => {
                     Connection::open(&path).unwrap().execute_batch(
                     "ALTER TABLE account_risk_settings RENAME COLUMN paused TO wrong_paused;",
                 ).unwrap();
-                    "testnet_execution_init_failed"
+                    (
+                        "db_schema_incomplete",
+                        &[
+                            "reason=missing_column",
+                            "column=account_risk_settings.paused",
+                        ],
+                    )
                 }
             };
         eprintln!("invalid checkpointed database fault={fault}");
-        assert!(refuses_and_preserves(&case, &venue, error, &[]).await);
+        if !refuses_and_preserves(&case, &venue, code, markers).await {
+            failures.push(fault);
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "exact preflight refusal and byte preservation must both hold for: {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    venue.seed_external_order(EXTERNAL_CLOID);
+    let original = venue.orders().pop().expect("seeded external order");
+    assert_eq!(original.cloid, EXTERNAL_CLOID);
+    let path = case.db_path();
+    let daemon = case.spawn(&venue, &[]).await;
+    assert!(!path.exists());
+    assert!(!daemon.info().await.execute_enabled);
+    assert!(!matches!(
+        daemon.command(BUY).await,
+        Ok(Some(ExchangeResult::Order(_)))
+    ));
+    assert_sends(&venue, 0, 0);
+    daemon
+        .command("connect")
+        .await
+        .expect("read venue state on connect");
+    // Read the wire response so the existing build can finish the entire probe
+    // even though the 142 recovery field is not yet in its Rust protocol type.
+    let mut connection = daemon.begin("query recovery").await;
+    let reply: serde_json::Value = tokio::time::timeout(
+        process::WAIT,
+        velo_command::ipc::read_frame(&mut connection),
+    )
+    .await
+    .expect("recovery reply deadline")
+    .expect("recovery reply frame")
+    .expect("recovery reply");
+    assert_eq!(reply["event"], "command_result");
+    let exchange_data = &reply["result"]["exchange"];
+    assert_eq!(exchange_data["kind"], "recovery_status");
+    let data = &exchange_data["data"];
+    let status: RecoveryStatus = serde_json::from_value(data.clone()).unwrap();
+    let orphan_count = data["orphan_open_order_count"]
+        .as_u64()
+        .and_then(|count| u32::try_from(count).ok());
+    assert_orphan_seen(&daemon, &venue).await;
+    let pending_claimed = |pending: PendingOrders| {
+        pending
+            .orders
+            .iter()
+            .any(|row| row.cloid.as_deref() == Some(EXTERNAL_CLOID))
+    };
+    let pending_before = pending_claimed(pending_orders(&daemon).await);
+    let read_risk = async || {
+        let ExchangeResult::RiskStatus(status) = exchange(&daemon, "query risk").await else {
+            panic!("risk status reply");
+        };
+        status
+    };
+    let read_persisted_pause = || {
+        read_db(&path)
+            .query_row(
+                "SELECT paused FROM account_risk_settings WHERE account_id = ?1",
+                ["HYPERLIQUID-001"],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .expect("read account pause from independent SQLite connection")
+    };
+    let risk_before = read_risk().await;
+    let persisted_before = read_persisted_pause();
+    let attempt = daemon.command(BUY).await;
+    if matches!(attempt, Ok(Some(ExchangeResult::Order(_)))) {
+        venue
+            .wait_count("opening admitted next to an orphan order", |counts| {
+                counts.order_attempts != 0
+            })
+            .await;
+    }
+    let persisted_after_open = read_persisted_pause();
+    let after_open = read_risk().await;
+    let halt = daemon.command("halt").await;
+    let persisted_after_halt = read_persisted_pause();
+    let after_halt = read_risk().await;
+    let resume = daemon.command("resume").await;
+    let persisted_after_resume = read_persisted_pause();
+    let after_resume = read_risk().await;
+    let pending_after = pending_claimed(pending_orders(&daemon).await);
+    eprintln!(
+        "external OID={} recovery={status:?}, wire orphan count={orphan_count:?}, opening={attempt:?}, halt={halt:?}, resume={resume:?}",
+        original.oid
+    );
+    let adopted_before_reap = intents(&path).contains(EXTERNAL_CLOID);
+    daemon.crash();
+    let persisted_after_reap = read_persisted_pause();
+    let ipc_pause = [
+        risk_before.paused,
+        after_open.paused,
+        after_halt.paused,
+        after_resume.paused,
+    ];
+    eprintln!(
+        "orphan pause IPC before/open/halt/resume={ipc_pause:?}, SQLite before/open/halt/resume/reaped={:?}",
+        [
+            persisted_before,
+            persisted_after_open,
+            persisted_after_halt,
+            persisted_after_resume,
+            persisted_after_reap,
+        ]
+    );
+    let adopted_after_reap = intents(&path).contains(EXTERNAL_CLOID);
+    let order_open = venue.orders().iter().any(|order| {
+        order.oid == original.oid && order.cloid == EXTERNAL_CLOID && order.status == "open"
+    });
+    let sends = venue.counts();
+    eprintln!(
+        "orphan after reap: external OID={} still open={order_open}, adopted={adopted_before_reap}/{adopted_after_reap}, sends={}/{}",
+        original.oid, sends.order_attempts, sends.accepted_cloids
+    );
+    assert!(!pending_before && !pending_after && !adopted_before_reap && !adopted_after_reap);
+    assert!(order_open, "original external order must remain open");
+    assert!(risk_before.max_market_exposure.is_none());
+    let marker = "reason=orphan_open_orders";
+    assert_eq!(
+        (
+            status.state,
+            status.execution_connected,
+            orphan_count,
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|error| has_marker(error, marker)),
+            rejects_with(attempt.as_ref().err(), "reconciliation_required", &[marker]),
+            matches!(&halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused),
+            rejects_with(resume.as_ref().err(), "reconciliation_required", &[marker]),
+            ipc_pause,
+            [
+                persisted_before.unwrap_or_default(),
+                persisted_after_open.unwrap_or_default(),
+            ],
+            [
+                persisted_after_halt,
+                persisted_after_resume,
+                persisted_after_reap,
+            ],
+            sends.order_attempts,
+            sends.accepted_cloids,
+        ),
+        (
+            RecoveryState::WaitingForReconciliation,
+            true,
+            Some(1),
+            true,
+            true,
+            true,
+            true,
+            [false, false, true, true],
+            [false, false],
+            [Some(true); 3],
+            0,
+            0,
+        ),
+        "orphan reconciliation must reject openings before halt, preserve the committed halt on rejected resume, and send nothing"
+    );
 }
 
 async fn assert_orphan_seen(daemon: &Daemon, venue: &Venue) {
@@ -2421,8 +3001,8 @@ async fn orphan_seen_while_reconciling_and_opening_denied_without_dispatch() {
         .command(BUY)
         .await
         .expect_err("opening while unresolved must be denied");
-    assert_eq!(refusal.code, "risk_market_limit");
-    assert!(refusal.message.contains("TWAP") && refusal.message.contains("reconcil"));
+    assert_eq!(refusal.code, "reconciliation_required");
+    assert!(refusal.message.to_ascii_lowercase().contains("reconcil"));
     assert!(!intents(&case.db_path()).contains(EXTERNAL_CLOID));
     venue.hold_position_snapshot(false);
     daemon.crash();
@@ -2461,8 +3041,19 @@ async fn restored_old_backup_books_late_fill_without_resubmission() {
     assert_eq!(refusal.code, "reconciliation_required");
     assert_sends(&venue, 1, 1);
     venue.hold_position_snapshot(false);
-    ready(&after).await;
-    assert!(after.status().await.db.unwrap().owner_epoch > owner_epoch);
+    let post_reconcile = until("post-restore orphan detection", || async {
+        let status = after.status().await;
+        (status.state == RecoveryState::WaitingForReconciliation
+            && status.orphan_open_order_count == 1
+            && status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| has_marker(e, "reason=orphan_open_orders")))
+        .then_some(status)
+    })
+    .await;
+    assert!(post_reconcile.execution_connected);
+    assert!(post_reconcile.db.unwrap().owner_epoch > owner_epoch);
     let fill = venue.book_fill(order.oid, 501, quantity("0.00200"));
     venue.fills(vec![fill.clone(), fill]);
     assert_fills(&after, &venue, &[501], "0.00200").await;
@@ -2470,6 +3061,14 @@ async fn restored_old_backup_books_late_fill_without_resubmission() {
     assert!(
         intents(&path).is_empty(),
         "stale backup must not claim the orphan intent"
+    );
+    assert_eq!(
+        after
+            .command(BUY)
+            .await
+            .expect_err("opening must remain blocked while orphan order is open")
+            .code,
+        "reconciliation_required"
     );
     assert_sends(&venue, 1, 1);
     after.crash();

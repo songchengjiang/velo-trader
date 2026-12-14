@@ -27,7 +27,7 @@ use velo_venues::derive_cloid_hex;
 
 use super::{IntentDbError, VeloIntentDatabase, writer::DbCommand};
 
-pub use velo_engine_core::AccountRiskSettings;
+pub use velo_engine_core::{AccountRiskSettings, RiskLimitUpdate};
 
 /// Persisted native venue extension attempt (`native_order_attempts`), e.g. native TWAP.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,23 +116,46 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Atomically updates persisted `max_order_notional` and/or `max_market_exposure` for this
-    /// account inside the FIFO writer thread without touching `paused` on conflict.
+    /// Atomically updates persisted risk limits and price-guard overrides for this account inside
+    /// the FIFO writer thread without touching `paused` on conflict.
     ///
     /// # Errors
     ///
-    /// Returns an error if the SQLite write fails.
+    /// Returns an error if validating or persisting the settings fails.
     pub fn configure_risk_limits(
         &self,
-        max_order_notional: Option<Decimal>,
-        max_market_exposure: Option<Decimal>,
+        update: RiskLimitUpdate,
     ) -> anyhow::Result<AccountRiskSettings> {
+        AccountRiskSettings {
+            paused: false,
+            max_order_notional: update.max_order_notional,
+            max_market_exposure: update.max_market_exposure,
+            max_account_exposure: update.max_account_exposure,
+            max_adverse_price_bps: update.max_adverse_price_bps,
+            max_spread_bps: update.max_spread_bps,
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::ConfigureRiskLimits {
+        self.send_cmd(DbCommand::ConfigureRiskLimits { seq, update, reply })?;
+        self.inner.write_count.fetch_add(1, Ordering::AcqRel);
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
+    }
+
+    /// Durably persists a complete validated [`AccountRiskSettings`] snapshot for this account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails or the SQLite write fails.
+    pub fn save_risk_settings(&self, settings: &AccountRiskSettings) -> anyhow::Result<()> {
+        settings.validate().map_err(anyhow::Error::msg)?;
+        let seq = self.inner.fence.allocate_seq();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(DbCommand::SaveRiskSettings {
             seq,
-            max_order_notional,
-            max_market_exposure,
+            settings: settings.clone(),
             reply,
         })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
@@ -140,16 +163,42 @@ impl VeloIntentDatabase {
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
     }
 
-    /// Atomically clears stored notional limits inside the FIFO writer thread without touching
-    /// `paused` on conflict.
+    /// Atomically clears stored notional and exposure limits inside the FIFO writer thread while
+    /// preserving `paused` and price-guard overrides on conflict.
     ///
     /// # Errors
     ///
     /// Returns an error if the SQLite write fails.
     pub fn clear_risk_limits(&self) -> anyhow::Result<AccountRiskSettings> {
+        self.clear_risk_limits_with_price_guard(None, None)
+    }
+
+    /// Atomically clears stored notional and exposure limits AND applies optional opening
+    /// price-guard bps overrides inside a single FIFO SQLite transaction without touching `paused`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation or the SQLite transaction fails (rolling back all changes).
+    pub fn clear_risk_limits_with_price_guard(
+        &self,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        AccountRiskSettings {
+            max_adverse_price_bps,
+            max_spread_bps,
+            ..AccountRiskSettings::default()
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
         let seq = self.inner.fence.allocate_seq();
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::ClearRiskLimits { seq, reply })?;
+        self.send_cmd(DbCommand::ClearRiskLimits {
+            seq,
+            max_adverse_price_bps,
+            max_spread_bps,
+            reply,
+        })?;
         self.inner.write_count.fetch_add(1, Ordering::AcqRel);
         rx.recv()
             .map_err(|_| anyhow::anyhow!("VeloIntentDatabase writer stopped"))?
@@ -566,31 +615,94 @@ pub(super) fn query_load_index_order_client(
     Ok(map)
 }
 
+fn parse_persisted_positive_decimal(
+    raw: Option<String>,
+    column: &str,
+) -> anyhow::Result<Option<Decimal>> {
+    match raw {
+        None => Ok(None),
+        Some(text) => velo_command::protocol::parse_risk_decimal(&text)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid persisted {column} value {text:?}: expected positive exact decimal (fail-closed)"
+                )
+            }),
+    }
+}
+
 pub(super) fn query_load_risk_settings(
     conn: &Connection,
     account_id: AccountId,
 ) -> anyhow::Result<AccountRiskSettings> {
-    let row: Option<(Option<String>, Option<String>, i64)> = conn
+    type RawRiskRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let row: Option<RawRiskRow> = conn
         .query_row(
-            "SELECT max_order_notional, max_market_exposure, paused
+            "SELECT max_order_notional, max_market_exposure, max_account_exposure,
+                    max_adverse_price_bps, max_spread_bps, paused
              FROM account_risk_settings
              WHERE account_id = ?1",
             params![account_id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()?;
     match row {
-        Some((max_order, max_market, paused)) => Ok(AccountRiskSettings {
-            paused: paused != 0,
-            max_order_notional: max_order
-                .as_deref()
-                .map(Decimal::from_str_exact)
-                .transpose()?,
-            max_market_exposure: max_market
-                .as_deref()
-                .map(Decimal::from_str_exact)
-                .transpose()?,
-        }),
+        Some((max_order, max_market, max_account, max_adverse_bps, max_spread_bps, paused)) => {
+            if paused != 0 && paused != 1 {
+                anyhow::bail!("invalid persisted account_risk_settings.paused value {paused}");
+            }
+            let max_order_notional = parse_persisted_positive_decimal(
+                max_order,
+                "account_risk_settings.max_order_notional",
+            )?;
+            let max_market_exposure = parse_persisted_positive_decimal(
+                max_market,
+                "account_risk_settings.max_market_exposure",
+            )?;
+            let max_account_exposure = parse_persisted_positive_decimal(
+                max_account,
+                "account_risk_settings.max_account_exposure",
+            )?;
+            let max_adverse_price_bps = max_adverse_bps
+                .map(|raw| {
+                    velo_command::protocol::parse_adverse_price_bps(&raw).map_err(|e| {
+                        anyhow::anyhow!("invalid persisted max_adverse_price_bps: {e}")
+                    })
+                })
+                .transpose()?;
+            let max_spread_bps = max_spread_bps
+                .map(|raw| {
+                    velo_command::protocol::parse_spread_bps(&raw)
+                        .map_err(|e| anyhow::anyhow!("invalid persisted max_spread_bps: {e}"))
+                })
+                .transpose()?;
+            let settings = AccountRiskSettings {
+                paused: paused != 0,
+                max_order_notional,
+                max_market_exposure,
+                max_account_exposure,
+                max_adverse_price_bps,
+                max_spread_bps,
+            };
+            settings.validate().map_err(anyhow::Error::msg)?;
+            Ok(settings)
+        }
         None => Ok(AccountRiskSettings::default()),
     }
 }

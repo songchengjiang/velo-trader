@@ -110,14 +110,17 @@ fn spawn_ready_watcher(
                         // remain available as soon as `recovery_gate` opens.
                         if ready_ctx.live_execution_enabled {
                             ready_ctx.freeze_startup_reconciliation_capture();
-                            let needs_blocking_reconcile = ready_ctx
-                                .risk_gate
-                                .settings()
-                                .max_market_exposure
-                                .is_some()
+                            if ready_ctx.extension(None).is_some() {
+                                ready_ctx.risk_gate.set_orphan_reconcile_required(true);
+                            }
+                            let settings = ready_ctx.risk_gate.settings();
+                            let needs_twap_reconcile = settings.max_market_exposure.is_some()
+                                || settings.max_account_exposure.is_some()
                                 || ready_ctx.risk_gate.restored_reconcile_required();
-                            if needs_blocking_reconcile {
+                            if needs_twap_reconcile {
                                 ready_ctx.risk_gate.set_twap_reconcile_required(true);
+                            }
+                            if ready_ctx.risk_gate.account_reconcile_blocking() {
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
                             } else if ready_ctx.risk_gate.startup_intent_cleanup_blocked()

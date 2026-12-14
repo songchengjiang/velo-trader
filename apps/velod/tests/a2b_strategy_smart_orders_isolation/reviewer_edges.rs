@@ -75,14 +75,14 @@ fn check_edge(edge: Edge) {
 
         let raw = rusqlite::Connection::open(&db_path).unwrap();
         let committed_parent = || {
-            let state_json: String = raw
-                .query_row(
-                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
-                    [parent_id],
-                    |row| row.get(0),
-                )
+            let db = ctx.intent_db().unwrap();
+            let row = db
+                .load_smart_order_parents(1_000)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == parent_id)
                 .unwrap();
-            serde_json::from_str::<SmartOrderParent>(&state_json).unwrap()
+            velod::persisted_to_parent(&row).unwrap()
         };
         wait_for(|| committed_parent().filled_qty == dec("0.005")).await;
         let previous = committed_parent();
@@ -447,16 +447,15 @@ fn cancel_parent_preserves_later_partial_fill_and_canceling_durability() {
         let parent_id = parent.parent_id.as_str();
         wait_for(|| !state.open_orders.lock().unwrap().is_empty()).await;
         let child_oid = state.open_orders.lock().unwrap()[0].oid;
-        let raw = rusqlite::Connection::open(&db_path).unwrap();
         let committed = || {
-            let data: String = raw
-                .query_row(
-                    "SELECT state_json FROM smart_order_parents WHERE parent_id=?1",
-                    [parent_id],
-                    |r| r.get(0),
-                )
+            let db = ctx.intent_db().unwrap();
+            let row = db
+                .load_smart_order_parents_readonly(1_000)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == parent_id)
                 .unwrap();
-            serde_json::from_str::<SmartOrderParent>(&data).unwrap()
+            velod::persisted_to_parent(&row).unwrap()
         };
         state.inject_fill_by_oid(child_oid, dec("0.005"), 1_700_000_020_000);
         wait_for(|| committed().filled_qty == dec("0.005")).await;
@@ -678,14 +677,14 @@ fn degraded_non_terminal_partial_fill_advances_committed_snapshot_before_termina
 
         let raw = rusqlite::Connection::open(&db_path).unwrap();
         let committed_parent = || {
-            let state_json: String = raw
-                .query_row(
-                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
-                    [parent_id],
-                    |row| row.get(0),
-                )
+            let db = ctx.intent_db().unwrap();
+            let row = db
+                .load_smart_order_parents_readonly(1_000)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == parent_id)
                 .unwrap();
-            serde_json::from_str::<SmartOrderParent>(&state_json).unwrap()
+            velod::persisted_to_parent(&row).unwrap()
         };
         wait_for(|| committed_parent().active_child_id.is_some()).await;
         assert_eq!(committed_parent().filled_qty, dec("0"));
@@ -962,14 +961,13 @@ fn r4_double_failed_concurrent_cancels_roll_back_to_active() {
             .unwrap()
         };
         let durable_parent = || {
-            let state_json: String = raw
-                .query_row(
-                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
-                    [parent_id.as_str()],
-                    |row| row.get(0),
-                )
+            let row = db
+                .load_smart_order_parents_readonly(1_000)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == parent_id)
                 .unwrap();
-            serde_json::from_str::<SmartOrderParent>(&state_json).unwrap()
+            velod::persisted_to_parent(&row).unwrap()
         };
         wait_for(|| durable_parent().active_child_id.is_some()).await;
 
@@ -1172,14 +1170,13 @@ fn r4_deadline_expiry_during_db_lock_submits_zero_children() {
         let raw = rusqlite::Connection::open(&db_path).unwrap();
 
         let durable_row = |pid: &str| {
-            let state_json: String = raw
-                .query_row(
-                    "SELECT state_json FROM smart_order_parents WHERE parent_id = ?1",
-                    [pid],
-                    |row| row.get(0),
-                )
+            let row = db
+                .load_smart_order_parents_readonly(1_000)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.parent_id == pid)
                 .unwrap();
-            let parsed = serde_json::from_str::<SmartOrderParent>(&state_json).unwrap();
+            let parsed = velod::persisted_to_parent(&row).unwrap();
             (parsed.status.as_str().to_owned(), parsed.active_child_id)
         };
 
@@ -1393,7 +1390,7 @@ fn r4_pause_resume_reused_cid_stale_submit_task_cannot_steal_slot() {
     run_isolated_local_test(|| async {
         let tmp = TempDir::new().unwrap();
         let db_path = tmp.path().join("r4-stale-submit-token.sqlite");
-        let state = MockVenueState::new("49000", "50010");
+        let state = MockVenueState::new("50000", "50010");
         let (http_addr, http_task) = spawn_mock_http_server(Arc::clone(&state)).await;
         let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
         let host = build_mock_live_host(http_addr, ws_addr, &db_path, Some(dec("10000")));
@@ -1997,13 +1994,17 @@ fn run_r7_parked_halt_scenario(outcome: R7ParkedHaltOutcome) {
         let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
         let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+        let push_bbo = |bid: &str, ask: &str, _time_ms: u64| {
+            let live_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
             *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
             let _ = state.ws_push_tx.send(json!({
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": time_ms,
+                    "time": live_ms,
                     "bbo": [
                         { "px": bid, "sz": "5.0", "n": 1 },
                         { "px": ask, "sz": "5.0", "n": 1 }
@@ -2239,13 +2240,17 @@ fn r8_dropped_committed_halt_applies_pause_keeps_opening_blocked_and_pauses_pare
         let (ws_addr, ws_task) = spawn_mock_ws_server(Arc::clone(&state)).await;
         let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
-        let push_bbo = |bid: &str, ask: &str, time_ms: u64| {
+        let push_bbo = |bid: &str, ask: &str, _time_ms: u64| {
+            let live_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
             *state.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
             let _ = state.ws_push_tx.send(json!({
                 "channel": "bbo",
                 "data": {
                     "coin": "BTC",
-                    "time": time_ms,
+                    "time": live_ms,
                     "bbo": [
                         { "px": bid, "sz": "5.0", "n": 1 },
                         { "px": ask, "sz": "5.0", "n": 1 }
@@ -2515,7 +2520,10 @@ fn r8_dropped_earlier_halt_superseded_by_newer_resume_completes_deferred_recover
             "channel": "bbo",
             "data": {
                 "coin": "BTC",
-                "time": 1_700_000_008_000_u64,
+                "time": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
                 "bbo": [
                     { "px": "50020.0", "sz": "5.0", "n": 1 },
                     { "px": "50022.0", "sz": "5.0", "n": 1 }

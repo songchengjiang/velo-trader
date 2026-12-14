@@ -129,6 +129,10 @@ pub struct ModifyIntent {
     pub target_qty: Quantity,
     /// Exact venue request sent, used to size a corrective reduce.
     pub sent_request: Option<HyperliquidExchangePlaceOrderRequest>,
+    /// Command causation ID correlating the promoted `OrderUpdated` back to its originating
+    /// `ModifyOrder` command (or a distinct synthetic UUID for internal corrective shrinks /
+    /// OUO sibling resizes so they can never spoof confirmation of a user amend).
+    pub causation_id: Option<UUID4>,
 }
 
 /// A corrective reduce queued for the WebSocket consumer loop to post.
@@ -440,6 +444,25 @@ impl WsDispatchState {
         old_venue_order_id: VenueOrderId,
         target_qty: Quantity,
     ) -> u64 {
+        self.mark_pending_modify_with_causation(
+            client_order_id,
+            old_venue_order_id,
+            target_qty,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::mark_pending_modify`] that records an explicit causation ID on the
+    /// queued [`ModifyIntent`] so the promoted [`OrderUpdated`] event can be strictly correlated
+    /// back to the originating `ModifyOrder` command (and distinguished from internal corrective
+    /// shrinks or sibling resizes).
+    pub fn mark_pending_modify_with_causation(
+        &self,
+        client_order_id: ClientOrderId,
+        old_venue_order_id: VenueOrderId,
+        target_qty: Quantity,
+        causation_id: Option<UUID4>,
+    ) -> u64 {
         let mut chain = self
             .pending_modify_chains
             .entry(client_order_id)
@@ -451,6 +474,7 @@ impl WsDispatchState {
             old_venue_order_id: Some(old_venue_order_id),
             target_qty,
             sent_request: None,
+            causation_id,
         });
 
         if chain.intents.len() > MAX_PENDING_MODIFY_INTENTS {
@@ -1162,9 +1186,9 @@ fn promote_cancel_replace(
     state.update_context_quantity(&client_order_id, quantity);
     state.update_context_price(&client_order_id, Some(price));
     // Claim the front intent; the next queued modify advances to this replacement
-    state.claim_front_modify(&client_order_id, venue_order_id);
+    let claimed_intent = state.claim_front_modify(&client_order_id, venue_order_id);
 
-    let updated = OrderUpdated::new(
+    let mut updated = OrderUpdated::new(
         emitter.trader_id(),
         context.identity.strategy_id,
         context.identity.instrument_id,
@@ -1183,6 +1207,7 @@ fn promote_cancel_replace(
         None,
         false,
     );
+    updated.causation_id = claimed_intent.and_then(|intent| intent.causation_id);
     emitter.send_order_event(OrderEventAny::Updated(updated));
 
     // Drain fills buffered before the binding advanced. Bypasses
@@ -1297,7 +1322,14 @@ fn maybe_queue_corrective_reduce(
         let mut corrective = sent_request;
         corrective.size = remaining;
 
-        let generation = state.mark_pending_modify(client_order_id, venue_order_id, target);
+        // Assign a fresh synthetic causation ID distinct from any user `ModifyOrder::command_id`
+        // so this compensating shrink can never spoof confirmation of a subsequent user amend.
+        let generation = state.mark_pending_modify_with_causation(
+            client_order_id,
+            venue_order_id,
+            target,
+            Some(UUID4::new()),
+        );
         state.stash_modify_request(client_order_id, corrective.clone());
         state.queue_corrective(
             client_order_id,
@@ -2492,5 +2524,122 @@ mod tests {
         assert!(released_cancels(&state).is_empty());
         assert!(!state.pending_rejections.lock().contains_key(&cid));
         assert!(state.lookup_context(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_corrective_reduce_assigns_distinct_causation_id_from_user_modify() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-CORRECTIVE-CAUSATION");
+        let context = make_context(cid);
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+
+        let user_cmd_id = UUID4::new();
+        state.mark_pending_modify_with_causation(
+            cid,
+            VenueOrderId::new("100"),
+            Quantity::from("0.0100"),
+            Some(user_cmd_id),
+        );
+        state.stash_modify_request(
+            cid,
+            HyperliquidExchangePlaceOrderRequest {
+                asset: 0,
+                is_buy: true,
+                price: rust_decimal_macros::dec!(50000),
+                size: rust_decimal_macros::dec!(0.0100),
+                reduce_only: false,
+                kind: crate::http::models::HyperliquidExchangeOrderKind::Limit {
+                    limit: crate::http::models::HyperliquidExchangeLimitOrder {
+                        tif: crate::http::models::HyperliquidExchangeTimeInForce::Gtc,
+                    },
+                },
+                cloid: None,
+            },
+        );
+        // Partial fill of 0.0020 on the old leg before the replacement lands.
+        let fill = FillReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            VenueOrderId::new("100"),
+            TradeId::new("T-PARTIAL-1"),
+            OrderSide::Buy,
+            Quantity::from("0.0020"),
+            Price::from("50000.0"),
+            Money::from("0.00 USD"),
+            LiquiditySide::Maker,
+            Some(cid),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        assert_eq!(
+            dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked
+        );
+        let _ = rx.try_recv().unwrap();
+
+        // Replacement leg 101 arrives -> promotes user modify with `user_cmd_id` AND queues a
+        // corrective reduce carrying a fresh distinct causation_id.
+        let rep1 = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Some(cid),
+            VenueOrderId::new("101"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.0100"),
+            Quantity::from("0.0000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+        .with_price(Price::from("50000.0"));
+        assert_eq!(
+            dispatch_order_event(&rep1, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked
+        );
+        let ExecutionEvent::Order(OrderEventAny::Updated(user_updated)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected user modify OrderUpdated");
+        };
+        assert_eq!(user_updated.causation_id, Some(user_cmd_id));
+        assert!(state.take_corrective(&cid).is_some());
+
+        // Corrective shrink replacement leg 102 arrives -> its OrderUpdated MUST carry a
+        // causation_id distinct from `user_cmd_id` (and distinct from any subsequent user amend).
+        let rep2 = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Some(cid),
+            VenueOrderId::new("102"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("0.0080"),
+            Quantity::from("0.0000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+        .with_price(Price::from("50000.0"));
+        assert_eq!(
+            dispatch_order_event(&rep2, &state, &emitter, UnixNanos::default()),
+            DispatchOutcome::Tracked
+        );
+        let ExecutionEvent::Order(OrderEventAny::Updated(shrink_updated)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected corrective reduce OrderUpdated");
+        };
+        assert!(shrink_updated.causation_id.is_some());
+        assert_ne!(shrink_updated.causation_id, Some(user_cmd_id));
     }
 }

@@ -1,6 +1,4 @@
 use std::{
-    collections::HashSet,
-    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -10,12 +8,13 @@ use std::{
     time::Duration,
 };
 
+use nautilus_model::identifiers::AccountId;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
 };
-use velo_command::data_dir::{
-    backups_dir_in, ensure_private_dir, ensure_private_file,
-    pre_migration_backup_filename_for_stem, pre_migration_backup_prefix_for_stem,
+use velo_command::{
+    data_dir::{ensure_private_dir, ensure_private_file},
+    protocol::Environment,
 };
 
 use super::{
@@ -25,15 +24,18 @@ use super::{
         check_db_and_sidecars_not_hard_linked, db_parent_dir, resolve_canonical_db_path,
         same_resolved_db_path, sqlite_sidecar_path, validate_db_file_path,
     },
-    migration::{
-        CURRENT_SCHEMA_VERSION, MIGRATIONS, MigrationStep, apply_pending_migrations_in_tx,
-        inspect_connection_schema_version, migration_checksum,
+    schema::{
+        CURRENT_FORMAT_VERSION, DbMetaRow, list_table_names,
+        validate_connection_schema_and_identity, verify_integrity_check,
     },
     writer::DbCommand,
 };
 
-/// Number of most recent pre-migration backups retained per database stem.
-pub const PRE_MIGRATION_BACKUP_RETENTION: usize = 10;
+/// Result of locked read-only WAL-consistent precheck before any read-write open.
+pub(super) enum PrecheckOutcome {
+    CreateNew,
+    ExistingValid(DbMetaRow),
+}
 
 /// Receipt returned after an integrity-verified online SQLite backup completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,10 +136,12 @@ impl VeloIntentDatabase {
         };
         check_db_and_sidecars_not_hard_linked(&src_resolved.canonical_path, "source database file")
             .map_err(|err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: src_resolved.canonical_path.clone(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: src_resolved.canonical_path.clone(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
                     IntentDbError::BackupFailed {
                         dest_path: dest_path.to_path_buf(),
@@ -154,10 +158,12 @@ impl VeloIntentDatabase {
             })?;
         let dest_resolved =
             resolve_canonical_db_path(dest_path, true).map_err(|err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: dest_path.to_path_buf(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: dest_path.to_path_buf(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
                     IntentDbError::BackupFailed {
                         dest_path: dest_path.to_path_buf(),
@@ -189,7 +195,7 @@ impl VeloIntentDatabase {
         let bytes = online_backup_file_to_dest(
             src_resolved,
             &dest_resolved,
-            Some((schema_version, MIGRATIONS)),
+            Some(schema_version),
             false,
             post_copy_hook,
             before_publish_hook,
@@ -328,10 +334,12 @@ impl VeloIntentDatabase {
         // 1. Resolve canonical backup_path and validate it exists as a non-empty regular file.
         let backup_resolved =
             resolve_canonical_db_path(backup_path, false).map_err(|err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: backup_path.to_path_buf(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: backup_path.to_path_buf(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
                     restore_err("backup path must be a regular non-symlink file".into())
                 }
@@ -340,10 +348,12 @@ impl VeloIntentDatabase {
         let backup_canonical = backup_resolved.canonical_path.as_path();
         check_db_and_sidecars_not_hard_linked(backup_canonical, "backup database file").map_err(
             |err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: backup_path.to_path_buf(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: backup_path.to_path_buf(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
                     restore_err("backup path must be a regular non-symlink file".into())
                 }
@@ -361,23 +371,24 @@ impl VeloIntentDatabase {
             return Err(restore_err("backup file is empty".into()));
         }
 
-        // Fail-closed read-only integrity + schema version + checksum validation on backup_path.
-        let backup_version =
-            inspect_existing_db_readonly(backup_canonical, MIGRATIONS, CURRENT_SCHEMA_VERSION)
-                .map_err(|e| restore_err(e.to_string()))?;
-        if backup_version == 0 {
-            return Err(restore_err(
-                "backup file does not contain Velo intent database tables".into(),
-            ));
-        }
+        // Fail-closed read-only integrity + format version + full schema validation on backup_path.
+        let backup_meta_row = {
+            let opened = open_source_db_for_readonly_or_staged_recovery(backup_canonical, true)
+                .map_err(|e| restore_err(format!("cannot open backup read-only: {e}")))?;
+            validate_connection_schema_and_identity(&opened.conn, backup_canonical, None)
+                .map_err(|e| restore_err(e.to_string()))?
+        };
+        let _backup_version = backup_meta_row.format_version;
 
         // Resolve canonical target_path (refusing symlinks/directories, preparing target dir).
         let target_resolved =
             resolve_canonical_db_path(target_path, true).map_err(|err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: target_path.to_path_buf(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: target_path.to_path_buf(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(_) => restore_err("refusing to restore over a symlink".into()),
                 DbPathError::NotRegularFile(_) => {
                     restore_err("refusing to restore over a directory".into())
@@ -413,10 +424,12 @@ impl VeloIntentDatabase {
         // Re-verify backup source link count under the restore lock before opening SQLite.
         check_db_and_sidecars_not_hard_linked(backup_canonical, "backup database file").map_err(
             |err| match err {
-                DbPathError::InvalidPath(detail) => IntentDbError::InvalidPath {
-                    path: backup_path.to_path_buf(),
-                    detail,
-                },
+                DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
+                    IntentDbError::InvalidPath {
+                        path: backup_path.to_path_buf(),
+                        detail,
+                    }
+                }
                 DbPathError::Symlink(_) | DbPathError::NotRegularFile(_) => {
                     restore_err("backup path must be a regular non-symlink file".into())
                 }
@@ -454,27 +467,11 @@ impl VeloIntentDatabase {
             }
             drop(src);
 
-            // Upgrade staged copy to CURRENT_SCHEMA_VERSION if backup was v1.
+            // Increment owner_epoch strictly above both target and backup floors, and arm
+            // `restored_requires_reconcile = 1` atomically in one `BEGIN IMMEDIATE` transaction.
             let tx = staged_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| restore_err(format!("failed to start staged restore tx: {e}")))?;
-            let now_ms = i64::try_from(current_unix_ms()).unwrap_or(i64::MAX);
-            if backup_version < CURRENT_SCHEMA_VERSION {
-                apply_pending_migrations_in_tx(
-                    &tx,
-                    backup_version,
-                    CURRENT_SCHEMA_VERSION,
-                    MIGRATIONS,
-                    now_ms,
-                )
-                .map_err(|e| restore_err(e.to_string()))?;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO db_meta (id, owner_epoch, restored_requires_reconcile)
-                 VALUES (1, 1, 0)",
-                [],
-            )
-            .map_err(|e| restore_err(format!("failed to initialize staged db_meta: {e}")))?;
             let raw_backup_epoch: i64 = tx
                 .query_row("SELECT owner_epoch FROM db_meta WHERE id = 1", [], |row| {
                     row.get(0)
@@ -501,7 +498,7 @@ impl VeloIntentDatabase {
 
             // Keep restored image as a clean single-file DELETE-mode SQLite file before move.
             switch_connection_to_delete_journal_mode(&staged_conn).map_err(restore_err)?;
-            verify_integrity_check(&staged_conn, &staged_path)
+            validate_connection_schema_and_identity(&staged_conn, &staged_path, None)
                 .map_err(|e| restore_err(e.to_string()))?;
             (floor, next_u64)
         };
@@ -536,17 +533,12 @@ impl VeloIntentDatabase {
         Ok(DbRestoreReceipt {
             target_path: target_path.to_path_buf(),
             backup_path: backup_path.to_path_buf(),
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: CURRENT_FORMAT_VERSION,
             previous_owner_epoch,
             new_owner_epoch,
             restored_requires_reconcile: true,
         })
     }
-}
-
-pub(super) struct PreMigrationBackupInfo {
-    pub(super) path: PathBuf,
-    pub(super) ts_ms: u64,
 }
 
 struct TempFileGuard {
@@ -588,23 +580,6 @@ fn unique_temp_path(parent: &Path, target: &Path, tag: &str) -> PathBuf {
     parent.join(format!(".{name}.{tag}.{}.{seq}.tmp", std::process::id()))
 }
 
-pub(super) fn default_backup_dir_for_db(db_path: &Path) -> PathBuf {
-    if let Some(parent) = db_path.parent()
-        && parent.file_name() == Some(OsStr::new("state"))
-        && let Some(data_root) = parent.parent()
-    {
-        return backups_dir_in(data_root);
-    }
-    if let Some(override_dir) = std::env::var_os("VELO_DATA_DIR").filter(|v| !v.is_empty()) {
-        return backups_dir_in(&PathBuf::from(override_dir));
-    }
-    db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("backups")
-}
-
 fn sync_and_secure_file(path: &Path) -> io::Result<()> {
     ensure_private_file(path)?;
     let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
@@ -623,45 +598,6 @@ fn sync_dir_best_effort(dir: &Path) {
     {
         let _ = dir;
     }
-}
-
-pub(super) fn verify_integrity_check(conn: &Connection, path: &Path) -> Result<(), IntentDbError> {
-    let result: String = conn
-        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-        .map_err(|err| IntentDbError::IntegrityCheckFailed {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-    if !result.eq_ignore_ascii_case("ok") {
-        return Err(IntentDbError::IntegrityCheckFailed {
-            path: path.to_path_buf(),
-            detail: result,
-        });
-    }
-    Ok(())
-}
-
-fn list_table_names(conn: &Connection, path: &Path) -> Result<HashSet<String>, IntentDbError> {
-    let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .map_err(|err| IntentDbError::IntegrityCheckFailed {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|err| IntentDbError::IntegrityCheckFailed {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        })?;
-    let mut names = HashSet::new();
-    for row in rows {
-        names.insert(row.map_err(|err| IntentDbError::IntegrityCheckFailed {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        })?);
-    }
-    Ok(names)
 }
 
 struct OpenedSourceDb {
@@ -1008,18 +944,10 @@ fn consolidate_dest_and_clear_sidecars(dest_path: &Path) -> Result<(), String> {
 }
 
 fn needs_staged_recovery(path: &Path) -> bool {
-    let journal_path = sqlite_sidecar_path(path, "-journal");
-    if fs::symlink_metadata(&journal_path).is_ok_and(|meta| meta.is_file()) {
+    if any_sqlite_sidecar_exists(path).unwrap_or(true) {
         return true;
     }
-    let wal_path = sqlite_sidecar_path(path, "-wal");
-    let has_nonempty_wal =
-        fs::symlink_metadata(&wal_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-    if has_nonempty_wal {
-        return true;
-    }
-    let shm_path = sqlite_sidecar_path(path, "-shm");
-    file_has_wal_header(path) && !shm_path.exists()
+    file_has_wal_header(path)
 }
 
 /// Opens `path` read-only when possible, or stages `(db + -journal + -wal)` into a private
@@ -1100,14 +1028,38 @@ fn switch_connection_to_delete_journal_mode(conn: &Connection) -> Result<(), Str
     Ok(())
 }
 
-pub(super) fn inspect_existing_db_readonly(
+/// Locked read-only WAL-consistent precheck called strictly while holding [`DbFileLock`].
+///
+/// - Returns [`PrecheckOutcome::CreateNew`] ONLY when `path` does not exist AND zero lingering
+///   `-wal`/`-shm`/`-journal` sidecars exist.
+/// - For ANY existing file (including 0-byte, non-regular/symlink, corrupt, legacy v1/v2,
+///   mismatched format version, future format version, missing table/column — including WAL-only
+///   drops — or mismatched `(environment, account_id)`), inspects through a read-only / staged
+///   WAL-consistent view WITHOUT ever opening the original database read-write.
+pub(super) fn precheck_db_path_readonly_locked(
     path: &Path,
-    migrations: &[MigrationStep],
-    target_version: u32,
-) -> Result<u32, IntentDbError> {
+    environment: Environment,
+    account_id: AccountId,
+) -> Result<PrecheckOutcome, IntentDbError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let lingering = any_sqlite_sidecar_exists(path).map_err(|detail| {
+                IntentDbError::IntegrityCheckFailed {
+                    path: path.to_path_buf(),
+                    reason: "integrity_check_failed",
+                    detail,
+                }
+            })?;
+            if lingering {
+                return Err(IntentDbError::IntegrityCheckFailed {
+                    path: path.to_path_buf(),
+                    reason: "integrity_check_failed",
+                    detail: "lingering SQLite sidecar (-wal/-shm/-journal) exists while main database file is absent".into(),
+                });
+            }
+            return Ok(PrecheckOutcome::CreateNew);
+        }
         Err(source) => {
             return Err(IntentDbError::Io {
                 context: format!("failed to inspect database path '{}'", path.display()),
@@ -1115,115 +1067,49 @@ pub(super) fn inspect_existing_db_readonly(
             });
         }
     };
+
     if meta.file_type().is_symlink() {
         return Err(IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
+            reason: "invalid_file_type",
             detail: "refusing to open symlink as SQLite intent database".into(),
         });
     }
     if !meta.is_file() {
         return Err(IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
+            reason: "invalid_file_type",
             detail: "database path is not a regular file".into(),
         });
     }
     if meta.len() == 0 {
-        return Ok(0);
+        let has_sidecar_data = ["-journal", "-wal"].iter().any(|suffix| {
+            let sidecar = sqlite_sidecar_path(path, suffix);
+            fs::symlink_metadata(&sidecar).is_ok_and(|m| m.is_file() && m.len() > 0)
+        });
+        if !has_sidecar_data {
+            return Err(IntentDbError::IntegrityCheckFailed {
+                path: path.to_path_buf(),
+                reason: "unexpected_empty_file",
+                detail: "existing database file is 0 bytes; refusing to overwrite or initialize"
+                    .into(),
+            });
+        }
     }
 
     let opened = open_source_db_for_readonly_or_staged_recovery(path, true).map_err(|detail| {
         IntentDbError::IntegrityCheckFailed {
             path: path.to_path_buf(),
+            reason: "integrity_check_failed",
             detail,
         }
     })?;
-    let conn = &opened.conn;
-
-    verify_integrity_check(conn, path)?;
-    let tables = list_table_names(conn, path)?;
-
-    if tables.contains("schema_migrations") {
-        let mut stmt = conn
-            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version ASC")
-            .map_err(|err| IntentDbError::IntegrityCheckFailed {
-                path: path.to_path_buf(),
-                detail: format!("failed to query schema_migrations: {err}"),
-            })?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|err| IntentDbError::IntegrityCheckFailed {
-                path: path.to_path_buf(),
-                detail: format!("failed to read schema_migrations: {err}"),
-            })?;
-
-        let mut recorded: Vec<(u32, String)> = Vec::new();
-        for row in rows {
-            let (raw_ver, checksum) = row.map_err(|err| IntentDbError::IntegrityCheckFailed {
-                path: path.to_path_buf(),
-                detail: format!("corrupt schema_migrations row: {err}"),
-            })?;
-            let version =
-                u32::try_from(raw_ver).map_err(|_| IntentDbError::MigrationChecksumMismatch {
-                    version: 0,
-                    expected: "positive schema version".into(),
-                    actual: raw_ver.to_string(),
-                })?;
-            recorded.push((version, checksum));
-        }
-
-        if recorded.is_empty() {
-            return Err(IntentDbError::MigrationChecksumMismatch {
-                version: 0,
-                expected: "at least one recorded migration row".into(),
-                actual: "<empty schema_migrations>".into(),
-            });
-        }
-
-        let max_version = recorded.iter().map(|(v, _)| *v).max().unwrap_or(0);
-        if max_version > target_version {
-            return Err(IntentDbError::SchemaVersionTooNew {
-                db_version: max_version,
-                binary_version: target_version,
-            });
-        }
-
-        for (version, actual_checksum) in &recorded {
-            let Some(step) = migrations.iter().find(|m| m.version == *version) else {
-                return Err(IntentDbError::MigrationChecksumMismatch {
-                    version: *version,
-                    expected: "<unknown migration version>".into(),
-                    actual: actual_checksum.clone(),
-                });
-            };
-            let expected = migration_checksum(step.sql);
-            if actual_checksum != &expected {
-                return Err(IntentDbError::MigrationChecksumMismatch {
-                    version: *version,
-                    expected,
-                    actual: actual_checksum.clone(),
-                });
-            }
-        }
-        return Ok(max_version);
-    }
-
-    if tables.contains("order_intents")
-        || tables.contains("account_risk_settings")
-        || tables.contains("native_order_attempts")
-    {
-        return Ok(1);
-    }
-
-    if tables.is_empty() {
-        return Ok(0);
-    }
-
-    Err(IntentDbError::IntegrityCheckFailed {
-        path: path.to_path_buf(),
-        detail: "unrecognized SQLite database schema (missing Velo intent tables)".into(),
-    })
+    let db_meta = validate_connection_schema_and_identity(
+        &opened.conn,
+        path,
+        Some((environment, account_id)),
+    )?;
+    Ok(PrecheckOutcome::ExistingValid(db_meta))
 }
 
 /// Strictly establishes the existing target's committed `owner_epoch` floor under the restore
@@ -1291,27 +1177,15 @@ fn read_target_owner_epoch_strict(path: &Path) -> Result<u64, IntentDbError> {
         });
     }
 
-    if tables.contains("order_intents")
-        || tables.contains("account_risk_settings")
-        || tables.contains("native_order_attempts")
-    {
-        return Ok(1);
-    }
-
-    if tables.is_empty() {
-        return Ok(0);
-    }
-
     Err(target_err(
-        "existing target is an unrecognized SQLite database (missing db_meta and Velo intent tables)"
-            .into(),
+        "existing target is missing db_meta; refusing to guess owner_epoch".into(),
     ))
 }
 
 fn online_backup_file_to_dest<F, B>(
     src_resolved: &ResolvedDbPath,
     dest_resolved: &ResolvedDbPath,
-    expected_schema: Option<(u32, &[MigrationStep])>,
+    expected_format_version: Option<u32>,
     allow_staged_wal: bool,
     post_copy_hook: Option<F>,
     before_publish_hook: Option<B>,
@@ -1345,7 +1219,7 @@ where
 
     check_db_and_sidecars_not_hard_linked(src_path, "source database file").map_err(
         |err| match err {
-            DbPathError::InvalidPath(detail) => {
+            DbPathError::InvalidPath(detail) | DbPathError::HardLink(detail) => {
                 BackupOpError::InvalidPath(src_resolved.canonical_path.clone(), detail)
             }
             DbPathError::Symlink(detail) | DbPathError::NotRegularFile(detail) => {
@@ -1395,12 +1269,13 @@ where
         switch_connection_to_delete_journal_mode(&dst_conn).map_err(BackupOpError::Failed)?;
         verify_integrity_check(&dst_conn, &temp_path)
             .map_err(|e| BackupOpError::Failed(e.to_string()))?;
-        if let Some((expected_ver, migrations)) = expected_schema {
-            let ver = inspect_connection_schema_version(&dst_conn, migrations)
-                .map_err(BackupOpError::Failed)?;
-            if ver != expected_ver {
+        if let Some(expected_ver) = expected_format_version {
+            let meta = validate_connection_schema_and_identity(&dst_conn, &temp_path, None)
+                .map_err(|e| BackupOpError::Failed(e.to_string()))?;
+            if meta.format_version != expected_ver {
                 return Err(BackupOpError::Failed(format!(
-                    "backup schema version mismatch: expected v{expected_ver}, got v{ver}"
+                    "backup schema format version mismatch: expected v{expected_ver}, got v{}",
+                    meta.format_version
                 )));
             }
         }
@@ -1434,126 +1309,4 @@ where
     guard.disarm();
     sync_dir_best_effort(parent);
     Ok(bytes)
-}
-
-pub(super) fn create_pre_migration_backup(
-    src_resolved: &ResolvedDbPath,
-    backup_dir: &Path,
-    target_version: u32,
-) -> Result<PreMigrationBackupInfo, IntentDbError> {
-    let src_path = src_resolved.canonical_path.as_path();
-    ensure_private_dir(backup_dir).map_err(|err| IntentDbError::PreMigrationBackupFailed {
-        source_path: src_path.to_path_buf(),
-        backup_path: Some(backup_dir.to_path_buf()),
-        detail: format!("failed to prepare backup directory: {err}"),
-    })?;
-
-    let stem = src_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "velo-intent".to_owned());
-
-    let mut ts_ms = current_unix_ms();
-    let dest_path = loop {
-        let candidate = backup_dir.join(pre_migration_backup_filename_for_stem(
-            &stem,
-            target_version,
-            ts_ms,
-        ));
-        if !candidate.exists() {
-            break candidate;
-        }
-        ts_ms = ts_ms.saturating_add(1);
-    };
-    let dest_resolved = resolve_canonical_db_path(&dest_path, true).map_err(|err| match err {
-        DbPathError::InvalidPath(detail)
-        | DbPathError::Symlink(detail)
-        | DbPathError::NotRegularFile(detail) => IntentDbError::PreMigrationBackupFailed {
-            source_path: src_path.to_path_buf(),
-            backup_path: Some(dest_path.clone()),
-            detail,
-        },
-        DbPathError::Io(e) => IntentDbError::PreMigrationBackupFailed {
-            source_path: src_path.to_path_buf(),
-            backup_path: Some(dest_path.clone()),
-            detail: format!("failed to resolve pre-migration backup path: {e}"),
-        },
-    })?;
-
-    online_backup_file_to_dest(
-        src_resolved,
-        &dest_resolved,
-        None,
-        true,
-        None::<fn(&Path) -> Result<(), String>>,
-        None::<fn(&Path) -> Result<(), String>>,
-    )
-    .map_err(|err| match err {
-        BackupOpError::InUse(detail) => IntentDbError::DatabaseInUse {
-            path: dest_resolved.canonical_path.clone(),
-            detail,
-        },
-        BackupOpError::InvalidPath(path, detail) => IntentDbError::InvalidPath { path, detail },
-        BackupOpError::Failed(detail) => IntentDbError::PreMigrationBackupFailed {
-            source_path: src_path.to_path_buf(),
-            backup_path: Some(dest_path.clone()),
-            detail,
-        },
-    })?;
-
-    prune_pre_migration_backups(
-        backup_dir,
-        &stem,
-        &dest_path,
-        PRE_MIGRATION_BACKUP_RETENTION,
-    );
-
-    Ok(PreMigrationBackupInfo {
-        path: dest_path,
-        ts_ms,
-    })
-}
-
-pub(super) fn prune_pre_migration_backups(
-    backup_dir: &Path,
-    stem: &str,
-    just_created: &Path,
-    max_keep: usize,
-) {
-    let prefix = pre_migration_backup_prefix_for_stem(stem);
-    let Ok(entries) = fs::read_dir(backup_dir) else {
-        return;
-    };
-    let mut others: Vec<(u64, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == just_created {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(&prefix) || !name.ends_with(".sqlite3") {
-            continue;
-        }
-        let ts = parse_pre_migration_backup_ts(&name).unwrap_or(0);
-        others.push((ts, name, path));
-    }
-    // Keep the newest `max_keep - 1` older backups alongside `just_created`.
-    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let keep_old = max_keep.saturating_sub(1);
-    for (_, _, stale_path) in others.into_iter().skip(keep_old) {
-        let _ = fs::remove_file(stale_path);
-    }
-}
-
-fn parse_pre_migration_backup_ts(filename: &str) -> Option<u64> {
-    let without_ext = filename.strip_suffix(".sqlite3")?;
-    let (_, ts_str) = without_ext.rsplit_once('-')?;
-    ts_str.parse::<u64>().ok()
 }

@@ -2005,6 +2005,55 @@ impl HyperliquidHttpClient {
         self.inner.load_all_perp_metas().await
     }
 
+    /// Independently fetches the authoritative account-wide perpetual DEX list directly from
+    /// Hyperliquid (`allPerpMetas` + `perpDexs`) without falling back to default-DEX `meta`.
+    ///
+    /// Returns `Ok(dex_names)` where `None` represents the default perp DEX (index 0) and
+    /// `Some(name)` represents each HIP-3 perp DEX. Fails closed if `allPerpMetas` or `perpDexs`
+    /// fails, returns an empty list, or contains a HIP-3 DEX whose name cannot be resolved.
+    pub async fn info_authoritative_perp_dex_names(&self) -> Result<Vec<Option<String>>> {
+        let all_metas = self.inner.load_all_perp_metas().await?;
+        if all_metas.is_empty() {
+            return Err(Error::decode(
+                "allPerpMetas returned an empty DEX metadata array",
+            ));
+        }
+
+        let perp_dexs = self.inner.load_perp_dexs().await?;
+        if perp_dexs.is_empty() {
+            return Err(Error::decode("perpDexs returned an empty DEX list"));
+        }
+
+        let mut names = std::collections::BTreeSet::new();
+        names.insert(None);
+        for (idx, maybe_dex) in perp_dexs.iter().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if let Some(dex) = maybe_dex {
+                let trimmed = dex.name.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::decode(format!(
+                        "perpDexs entry {idx} has an empty DEX name",
+                    )));
+                }
+                names.insert(Some(trimmed.to_owned()));
+            }
+        }
+
+        for (dex_index, meta) in all_metas.iter().enumerate().skip(1) {
+            let dex_name = resolve_perp_dex_name(dex_index, meta, Some(&perp_dexs));
+            if dex_name.trim().is_empty() {
+                return Err(Error::decode(format!(
+                    "Unable to resolve HIP-3 perp DEX name for allPerpMetas index {dex_index}",
+                )));
+            }
+            names.insert(Some(dex_name));
+        }
+
+        Ok(names.into_iter().collect())
+    }
+
     /// Gets spot metadata for internal use.
     #[allow(dead_code)]
     pub(crate) async fn get_spot_meta(&self) -> Result<SpotMeta> {

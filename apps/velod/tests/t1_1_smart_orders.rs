@@ -163,13 +163,17 @@ impl MockVenueState {
         })
     }
 
-    fn push_bbo(&self, coin: &str, bid: &str, ask: &str, time_ms: u64) {
+    fn push_bbo(&self, coin: &str, bid: &str, ask: &str, _time_ms: u64) {
+        let live_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         *self.current_bid_ask.lock().unwrap() = (bid.to_owned(), ask.to_owned());
         let msg = json!({
             "channel": "bbo",
             "data": {
                 "coin": coin,
-                "time": time_ms,
+                "time": live_ms,
                 "bbo": [
                     { "px": bid, "sz": "5.0", "n": 1 },
                     { "px": ask, "sz": "5.0", "n": 1 }
@@ -299,7 +303,10 @@ async fn spawn_mock_http_server(
                     }),
                     "l2Book" => json!({
                         "coin": "BTC",
-                        "time": 1_700_000_000_000u64,
+                        "time": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64,
                         "levels": [
                             [{ "px": bid, "sz": "5.0", "n": 1 }],
                             [{ "px": ask, "sz": "5.0", "n": 1 }]
@@ -1177,6 +1184,9 @@ fn mock_live_chase_cancel_confirm_partial_fill_during_cancel_and_strict_price_bo
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -1243,14 +1253,15 @@ fn mock_live_chase_cancel_confirm_partial_fill_during_cancel_and_strict_price_bo
             *state.mid_cancel_partial_fill_qty.lock().unwrap() = Some(dec("0.004"));
             *state.current_bid_ask.lock().unwrap() = ("50080.0".into(), "50082.0".into());
 
+            let now_ns = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
             let next_quote = QuoteTick::new(
                 btc_id,
                 Price::from("50080.0"),
                 Price::from("50082.0"),
                 Quantity::from("5.0000"),
                 Quantity::from("5.0000"),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
+                now_ns,
+                now_ns,
             );
             ctx.cache.borrow_mut().add_quote(next_quote).unwrap();
             msgbus::publish_quote(get_quotes_topic(btc_id), &next_quote);
@@ -1577,7 +1588,8 @@ fn live_owner_epoch_bump_on_restore_halts_recovered_smart_orders_fail_closed() {
 
         // 1. Seed an active LocalTwap at owner_epoch = 1 and take an online backup.
         let parent_id = {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             assert_eq!(db.owner_epoch(), 1);
             let parent = smart_orders::SmartOrderParent::new_local_twap(
                 smart_orders::SmartOrderParams {
@@ -1818,7 +1830,7 @@ fn live_recovery_reconciles_open_chase_partial_fill_at_tight_exposure_and_halts_
 
         let chase_cid_str = smart_orders::child_client_order_id("ALGO-RECOVER-CHASE", 0, 0);
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id).unwrap();
 
             // 1. Active Chase parent (total_qty = 0.020 at $50,000 = $1,000 == exact max_market_exposure!)
             //    whose child is already open on the venue and received an offline 0.005 partial fill.
@@ -2113,6 +2125,9 @@ fn mock_live_chase_cancel_before_late_fill_waits_and_submits_exact_remaining() {
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -2171,14 +2186,15 @@ fn mock_live_chase_cancel_before_late_fill_waits_and_submits_exact_remaining() {
             *state.cancel_before_fill_delay_ms.lock().unwrap() = Some(150);
             *state.current_bid_ask.lock().unwrap() = ("50020.0".into(), "50022.0".into());
 
+            let now_ns = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
             let moved_quote = QuoteTick::new(
                 btc_id,
                 Price::from("50020.0"),
                 Price::from("50022.0"),
                 Quantity::from("5.0000"),
                 Quantity::from("5.0000"),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
-                UnixNanos::from(1_700_000_001_000_000_000u64),
+                now_ns,
+                now_ns,
             );
             ctx.cache.borrow_mut().add_quote(moved_quote).unwrap();
             msgbus::publish_quote(get_quotes_topic(btc_id), &moved_quote);
@@ -2280,6 +2296,9 @@ fn mock_live_market_buy_smart_order_respects_admitted_budget_price_cap_after_quo
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -2474,6 +2493,9 @@ fn mock_live_standalone_chase_subscribes_upstream_quotes_and_repegs_from_ws_bbo(
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -2639,7 +2661,8 @@ fn live_recovery_reconciles_closed_twap_slice_0_and_submits_rescheduled_slice_1(
         // Seed 3-slice LocalTwap (0.009 total over 30s -> slices at 100k, 110k, 120k; deadline 130k)
         // with slice 0 (0.003) still recorded as active in SQLite.
         let slice0_cid_str = {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id)
+                .unwrap();
             let mut twap = smart_orders::SmartOrderParent::new_local_twap(
                 smart_orders::SmartOrderParams {
                     parent_id: "ALGO-REC-SLICE0".into(),
@@ -2848,6 +2871,9 @@ fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cance
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -2898,7 +2924,7 @@ fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cance
                 let rows = db.load_active_smart_order_parents().unwrap();
                 let row = rows.into_iter().find(|r| r.parent_id == pid1).unwrap();
                 let mut parent: smart_orders::SmartOrderParent =
-                    serde_json::from_str(&row.state_json).unwrap();
+                    velod::persisted_to_parent(&row).unwrap();
                 parent.status = smart_orders::SmartOrderStatus::Canceling;
                 parent.cancel_target_status = Some(smart_orders::SmartOrderStatus::Canceled);
                 parent.awaiting_cancel_confirm = true;
@@ -2952,7 +2978,7 @@ fn mock_live_recovery_redrives_persisted_canceling_and_clears_stale_active_cance
                 let rows = db.load_active_smart_order_parents().unwrap();
                 let row = rows.into_iter().find(|r| r.parent_id == pid2).unwrap();
                 let mut parent: smart_orders::SmartOrderParent =
-                    serde_json::from_str(&row.state_json).unwrap();
+                    velod::persisted_to_parent(&row).unwrap();
                 assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
                 parent.awaiting_cancel_confirm = true;
                 db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
@@ -3424,6 +3450,9 @@ fn mock_live_recovery_cancels_open_child_of_persisted_halted_parent_and_clears_a
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -3471,7 +3500,7 @@ fn mock_live_recovery_cancels_open_child_of_persisted_halted_parent_and_clears_a
                 let rows = db.load_active_smart_order_parents().unwrap();
                 let row = rows.into_iter().find(|r| r.parent_id == parent_id).unwrap();
                 let mut parent: smart_orders::SmartOrderParent =
-                    serde_json::from_str(&row.state_json).unwrap();
+                    velod::persisted_to_parent(&row).unwrap();
                 assert!(parent.active_child_id.is_some());
                 let _ = parent.halt(1_700_000_000_500, "Simulated pre-crash halt");
                 db.upsert_smart_order_parent(&velo_storage::parent_to_persisted(&parent).unwrap())
@@ -3513,7 +3542,7 @@ fn mock_live_recovery_cancels_open_child_of_persisted_halted_parent_and_clears_a
                 .unwrap();
             assert_eq!(final_row.status, "halted");
             let final_parent: smart_orders::SmartOrderParent =
-                serde_json::from_str(&final_row.state_json).unwrap();
+                velod::persisted_to_parent(&final_row).unwrap();
             assert!(
                 final_parent.active_child_id.is_none(),
                 "SQLite persisted Halted parent must have active_child_id cleared after cancel"
@@ -3636,6 +3665,9 @@ fn live_background_tick_retries_terminal_persist_and_releases_budget_without_can
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: Some(Decimal::from(600)),
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -3832,6 +3864,9 @@ fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -3908,8 +3943,7 @@ fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or
                 .find(|r| r.parent_id == pid1)
                 .unwrap();
             assert_eq!(row1.status, "halted");
-            let p1: smart_orders::SmartOrderParent =
-                serde_json::from_str(&row1.state_json).unwrap();
+            let p1: smart_orders::SmartOrderParent = velod::persisted_to_parent(&row1).unwrap();
             assert!(p1.active_child_id.is_none());
 
             // --- Case B: Active Chase with open child halted on startup by `owner_epoch` bump ---
@@ -3945,7 +3979,7 @@ fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or
                     .find(|r| r.parent_id == pid2)
                     .unwrap();
                 let mut parent: smart_orders::SmartOrderParent =
-                    serde_json::from_str(&row.state_json).unwrap();
+                    velod::persisted_to_parent(&row).unwrap();
                 assert_eq!(parent.status, smart_orders::SmartOrderStatus::Active);
                 assert!(parent.active_child_id.is_some());
                 parent.owner_epoch = ctx.owner_epoch().saturating_sub(1);
@@ -3979,8 +4013,7 @@ fn mock_live_recovery_cancels_open_child_on_same_startup_when_halted_by_pause_or
                 .find(|r| r.parent_id == pid2)
                 .unwrap();
             assert_eq!(row2.status, "halted");
-            let p2: smart_orders::SmartOrderParent =
-                serde_json::from_str(&row2.state_json).unwrap();
+            let p2: smart_orders::SmartOrderParent = velod::persisted_to_parent(&row2).unwrap();
             assert!(p2.active_child_id.is_none());
             assert!(
                 p2.last_error
@@ -4406,7 +4439,7 @@ fn live_recovery_halt_arms_retry_on_sqlite_failure_and_blocks_later_restart_resu
         //    (slice 0 filled, `active_child_id = None`, remaining 0.0075 BTC ~= $375 at $50k).
         let twap_id = "ALGO-REC-HALT-RETRY".to_owned();
         {
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(&db_path, velod::Environment::Testnet, account_id).unwrap();
             let mut twap = smart_orders::SmartOrderParent::new_local_twap(
                 smart_orders::SmartOrderParams {
                     parent_id: twap_id.clone(),
@@ -4673,6 +4706,9 @@ fn mock_live_recovery_open_child_halt_still_cancels_and_repairs_sqlite_after_wri
                 preopened_intent_db: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 defer_risk_limit_commit: false,
                 max_order_submit_rate: None,
@@ -4773,7 +4809,7 @@ fn mock_live_recovery_open_child_halt_still_cancels_and_repairs_sqlite_after_wri
                         .find(|r| r.parent_id == pid)
                         .unwrap();
                     let parsed: smart_orders::SmartOrderParent =
-                        serde_json::from_str(&row.state_json).unwrap();
+                        velod::persisted_to_parent(&row).unwrap();
                     if row.status == "halted"
                         && parsed.active_child_id.is_none()
                         && db.load_active_smart_order_parents().unwrap().is_empty()
@@ -4835,6 +4871,9 @@ fn transient_slow_startup_reconcile_preserves_opening_chase_and_resumes_on_ready
             preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: Some(Decimal::from(30_000)),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: None,
@@ -5143,6 +5182,9 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
             preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: Some(Decimal::from(30_000)),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: None,
@@ -5418,6 +5460,9 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             preopened_intent_db: None,
             max_order_notional: None,
             max_market_exposure: Some(Decimal::from(30_000)),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             defer_risk_limit_commit: false,
             max_order_submit_rate: None,
@@ -5595,6 +5640,204 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             })
             .await
             .expect("Chase preserved across resume-driven reconciliation did not re-peg to 50020");
+
+            mgr.shutdown().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        http_srv.abort();
+        ws_srv.abort();
+    }));
+}
+
+/// Finding #3(b) [P1]: Smart child slice passing initial price/book check before SQLite commit,
+/// then book turns wide/adverse during SQLite lock wait -> rejected after commit with 0 venue
+/// submits and parent rolled back cleanly.
+#[test]
+fn p1_smart_child_revalidates_price_and_book_after_sqlite_wait_with_zero_venue_submits() {
+    let _guard = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("smart_child_post_sqlite_recheck.sqlite3");
+        let state = MockVenueState::new("50000.0", "50002.0");
+        let (http_addr, http_srv) = spawn_mock_http_server(Arc::clone(&state)).await;
+        let (ws_addr, ws_srv) = spawn_mock_ws_server(Arc::clone(&state)).await;
+        let registry = VenueRegistry::with_defaults();
+
+        let cfg = LiveNodeHostConfig {
+            trader_id: TraderId::from("TRADER-RECHECK-P3B"),
+            venue: Venue::from("HYPERLIQUID"),
+            venue_env: VenueEnvironment::Testnet,
+            account_id: AccountId::from("HYPERLIQUID-001"),
+            live_options: VenueLiveOptions {
+                environment: VenueEnvironment::Testnet,
+                account_id: Some(AccountId::from("HYPERLIQUID-001")),
+                connect_execution: true,
+                base_url_http: Some(format!("http://{http_addr}")),
+                base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                ..VenueLiveOptions::default()
+            },
+            credentials: Some(test_credentials()),
+            intent_db_path: Some(db_path.clone()),
+            preopened_intent_db: None,
+            max_order_notional: None,
+            max_market_exposure: Some(Decimal::from(30_000)),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
+            clear_risk_limits: false,
+            defer_risk_limit_commit: false,
+            max_order_submit_rate: None,
+            max_order_modify_rate: None,
+        };
+
+        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let state_run = Arc::clone(&state);
+        let db_path_run = db_path.clone();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(10))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while ctx.recovery_gate.as_ref().is_some_and(|g| !g.state().ready)
+                    || ctx.recovery_status().state != velo_command::protocol::RecoveryState::Ready
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("live host did not reach Ready");
+
+            let mgr = Rc::new(SmartOrderManager::new());
+            mgr.attach_context(&ctx);
+            let inst = ctx.resolve_instrument("BTC").unwrap();
+
+            state_run.push_bbo("BTC", "50000.0", "50002.0", 0);
+            let initial_quote = ctx.query_quote(&inst).await.unwrap();
+            let _ = ctx.cache.borrow_mut().add_quote(initial_quote);
+
+            // Slice 1 of a 2-slice local TWAP fills immediately via IOC so parent creation is
+            // committed in SQLite.
+            mgr.set_test_clock_ms(Some(100_000));
+            let cmd = parse_command("twap buy 0.010 into 2 over 2 for BTC").unwrap();
+            let res = ctx
+                .execute_manual_command(&cmd, Some("BTC"))
+                .await
+                .expect("submit 2-slice local twap");
+            let Some(ExchangeResult::SmartOrder(summary)) = res.exchange else {
+                panic!("expected SmartOrder summary");
+            };
+            let parent_id = summary.parent_id;
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p.parent_id == parent_id)
+                        .unwrap();
+                    if p.filled_qty == Decimal::from_str_exact("0.005").unwrap()
+                        && p.active_child_id.is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("slice 1 fill must settle before slice 2");
+            let oid_after_slice1 = state_run.next_oid.load(Ordering::SeqCst);
+            let db = ctx.intent_db().unwrap().clone();
+            // Ensure slice 1's fill persistence has already committed before arming the lock.
+            let fence = db.persistence_fence();
+            fence.wait_persisted(fence.current_seq()).await.unwrap();
+
+            // Hold a SQLite write lock so slice 2 passes pre-SQLite price guard with the healthy
+            // 50000/50002 book, then waits on SQLite commit.
+            let lock_conn = rusqlite::Connection::open(&db_path_run).unwrap();
+            lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+            let writes_before = db.write_count();
+            // LocalTwap `over 2` is 2 seconds (slice 0 @ 100_000, slice 1 @ 101_000, deadline @
+            // 102_000). Advance clock to 101_000 ms so slice 2 fires before deadline!
+            mgr.set_test_clock_ms(Some(101_000));
+            state_run.push_bbo("BTC", "50000.0", "50002.0", 0);
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p.parent_id == parent_id)
+                        .unwrap();
+                    if p.active_child_id.is_some() && db.write_count() > writes_before {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(
+                "slice 2 must pass pre-SQLite check and enqueue SQLite write while lock is held",
+            );
+
+            // While slice 2 waits on SQLite commit, widen live orderbook to 400 bps (49000/51000).
+            state_run.push_bbo("BTC", "49000.0", "51000.0", 0);
+            let wide_ts = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+            let wide_quote = nautilus_model::data::QuoteTick::new(
+                nautilus_model::instruments::Instrument::id(&inst),
+                nautilus_model::types::Price::from("49000.0"),
+                nautilus_model::types::Price::from("51000.0"),
+                nautilus_model::types::Quantity::from("5.0000"),
+                nautilus_model::types::Quantity::from("5.0000"),
+                wide_ts,
+                wide_ts,
+            );
+            let _ = ctx.cache.borrow_mut().add_quote(wide_quote);
+
+            // Release SQLite lock so commit completes and post-SQLite continuation re-validates.
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+            drop(lock_conn);
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let p = mgr
+                        .query_parents(Some("BTC"))
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p.parent_id == parent_id)
+                        .unwrap();
+                    if p.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("reason=wide_spread"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("slice 2 must be denied post-SQLite with reason=wide_spread");
+
+            assert_eq!(
+                state_run.next_oid.load(Ordering::SeqCst),
+                oid_after_slice1,
+                "ZERO venue submits allowed for slice 2 after book turned wide during SQLite wait"
+            );
+            assert!(
+                state_run.open_orders.lock().unwrap().is_empty(),
+                "no new open order may exist on venue"
+            );
 
             mgr.shutdown().await;
             Ok(())

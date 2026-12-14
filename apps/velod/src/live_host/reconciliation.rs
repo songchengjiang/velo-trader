@@ -1,15 +1,31 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
+use nautilus_common::{
+    cache::Cache,
+    msgbus::{self, switchboard, typed_handler::TypedHandler},
+};
+use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_model::{
+    data::QuoteTick,
     enums::OrderSide,
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
+    orders::{Order, OrderAny},
     types::Quantity,
 };
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
-use velo_command::protocol::{CommandError, RecoveryStatus, TwapCancelResult, TwapPlacedResult};
-use velo_venues::VenueTwapParams;
+use velo_command::protocol::{
+    CommandError, NATIVE_TWAP_PRICE_NOTICE, RecoveryStatus, TwapCancelResult, TwapPlacedResult,
+};
+use velo_engine_core::risk_gate::{
+    NativeTwap, OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks,
+};
+use velo_storage::{deterministic_cloid_hex, persisted_to_parent};
+use velo_venues::{OrderDenial, OrderGate, OrderGuard, VenueTwapParams};
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, venue_err_to_cmd};
 
@@ -74,6 +90,48 @@ pub(crate) fn position_snapshot_timeout_for_dexes(dex_count: usize) -> Duration 
 
 pub(crate) fn position_snapshot_timeout_for_instruments(instruments: &[InstrumentAny]) -> Duration {
     super::position_snapshot_timeout_for_dexes(super::count_clearinghouse_dexes(instruments))
+}
+
+/// Invalidate the queued request on a bad quote, even if a tight quote follows it.
+/// The local message bus owns the callback and only the thread-safe gate crosses to the writer.
+struct NativeTwapBookWatch {
+    topic: String,
+    handler: TypedHandler<QuoteTick>,
+    gate: OrderGate,
+}
+
+impl NativeTwapBookWatch {
+    fn subscribe(instrument_id: InstrumentId, risk: RiskAdmissionGate) -> Self {
+        let gate = OrderGate::new(OrderDenial::BookInvalidated);
+        gate.open(gate.state().generation);
+        let update_gate = gate.clone();
+        let handler = TypedHandler::from(move |quote: &QuoteTick| {
+            let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+            let book = OrderBookFreshness::healthy(Some(*quote), now);
+            if risk.check_native_twap_book(instrument_id, &book).is_err() {
+                update_gate.close();
+            }
+        });
+        let topic = switchboard::get_quotes_topic(instrument_id).to_string();
+        msgbus::subscribe_quotes(topic.as_str().into(), handler.clone(), None);
+        Self {
+            topic,
+            handler,
+            gate,
+        }
+    }
+}
+
+impl Drop for NativeTwapBookWatch {
+    fn drop(&mut self) {
+        msgbus::unsubscribe_quotes(self.topic.as_str().into(), &self.handler);
+    }
+}
+
+pub(super) fn native_twap_diagnostic(mut err: CommandError) -> CommandError {
+    err.message.push(' ');
+    err.message.push_str(NATIVE_TWAP_PRICE_NOTICE);
+    err
 }
 
 impl LiveNodeContext {
@@ -207,6 +265,78 @@ impl LiveNodeContext {
         Ok(self.recovery_status_async().await)
     }
 
+    /// Persists a confirmed zero-send or venue-rejected native TWAP rejection to SQLite,
+    /// strictly awaiting and verifying that `resolve_native_rejected` committed to that exact
+    /// SQLite row BEFORE clearing `strategy_pending_native_twaps` and releasing `twap_cid`.
+    ///
+    /// If `resolve_native_rejected` fails to commit even after bounded retry, preserves
+    /// `OutcomeUnknown` pending reconciliation (keeping `strategy_pending_native_twaps` and
+    /// fail-closed unknown TWAP risk exposure intact) instead of silently ignoring the write
+    /// error.
+    #[expect(clippy::too_many_arguments)]
+    async fn finalize_confirmed_rejected_native_twap(
+        &self,
+        inst: &InstrumentAny,
+        twap_cid: ClientOrderId,
+        attempt_seq: Option<i64>,
+        qty: Quantity,
+        exposure_price: Option<Decimal>,
+        reduce_only: bool,
+        reason: &str,
+    ) -> Result<(), String> {
+        const MAX_REJECT_PERSIST_ATTEMPTS: usize = 3;
+        if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
+            let mut last_err = None;
+            for attempt in 0..MAX_REJECT_PERSIST_ATTEMPTS {
+                let res = {
+                    let _guard = self.enter_blocking_db_op();
+                    let db_for_write = db.clone();
+                    let reason_owned = reason.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        db_for_write.resolve_native_rejected(seq, &reason_owned)
+                    })
+                    .await
+                };
+                match res {
+                    Ok(Ok(())) => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        last_err = Some(err.to_string());
+                    }
+                    Err(join_err) => {
+                        last_err = Some(format!("rejection persistence task failed: {join_err}"));
+                    }
+                }
+                if attempt + 1 < MAX_REJECT_PERSIST_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            if let Some(err_msg) = last_err {
+                // Fail-closed: SQLite did NOT commit the rejection row, so preserve
+                // `OutcomeUnknown` pending reconciliation and keep exposure reserved.
+                if !reduce_only {
+                    let unknown_cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str());
+                    self.risk_gate.mark_reserved_native_twap_unknown(
+                        twap_cid,
+                        crate::risk_gate::UnknownNativeTwapInput {
+                            cid: unknown_cid,
+                            attempt_seq: Some(seq),
+                            instrument_id: inst.id(),
+                            qty: Some(qty.as_decimal()),
+                            fallback_ref_px: exposure_price.expect("opening TWAP has a valuation"),
+                        },
+                    );
+                }
+                return Err(err_msg);
+            }
+            self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+        }
+        self.risk_gate.release(&twap_cid);
+        Ok(())
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(super) async fn execute_native_twap(
         &self,
@@ -220,26 +350,23 @@ impl LiveNodeContext {
     ) -> Result<TwapPlacedResult, CommandError> {
         let ext = self.require_extension(inst.id().venue)?;
         let quote = self.query_quote(inst).await.ok();
-        let ref_px = quote
-            .map(|q| match side {
-                OrderSide::Buy => q.ask_price,
-                _ => q.bid_price,
-            })
-            .unwrap_or_else(|| inst.price_increment());
-
-        // Check risk + per-leg submit rate limit BEFORE recording a native recovery
-        // attempt so denied TWAPs never leave stale unconfirmed rows in `query recovery`.
-        // Uses optimistic in-memory check first and only reconciles `twapHistory` on
-        // demand if blocked by an active native TWAP reservation.
         let twap_cid =
             ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
-        let proposed = crate::risk_gate::ProposedRiskOrder {
+        let twap = NativeTwap {
             client_order_id: twap_cid,
             instrument_id: inst.id(),
+            side,
+            quantity: qty.as_decimal(),
             reduce_only,
-            notional: Some((qty.as_decimal() * ref_px.as_decimal()).normalize()),
         };
-        self.admit_with_twap_reconcile(inst, &[proposed], 1).await?;
+        // Only native twapOrder lacks a limit-price field. Quote prices value exposure only.
+        let admitted = self
+            .admit_core_with_reconcile(inst, !reduce_only, |cache| {
+                let book = self.order_book_freshness(inst.id(), quote);
+                self.risk_gate.admit_native_twap(cache, &twap, &book)
+            })
+            .await?;
+        let mut exposure_price = admitted.map(|v| v.exposure_price);
 
         // Persist native attempt before dispatch for crash recovery, offloaded onto
         // `spawn_blocking` so the single-threaded `LocalSet` stays responsive while strictly
@@ -281,8 +408,64 @@ impl LiveNodeContext {
                 .insert(seq, (owner, inst.id()));
         }
 
+        // Post-SQLite pre-send re-validation: SQLite WAL write contention can delay commit past
+        // the quote freshness budget or while spread/connection/exposure changes. Re-validate
+        // strictly BEFORE calling the venue so stale/wide/disconnected/over-limit opening TWAPs
+        // perform ZERO venue sends and cleanly resolve their persisted native attempt row.
+        // Anchor before sampling the wall clock. The gate returns the smaller of the
+        // venue and receipt lifetimes, and time spent validating must count against it.
+        let checked_at = Instant::now();
+        let pre_send = self.check_execution_connection().and_then(|()| {
+            let cache = self.cache.borrow();
+            let book = self.order_book_freshness(inst.id(), cache.quote(&inst.id()).copied());
+            let Some(valuation) = self
+                .risk_gate
+                .recheck_native_twap_pre_send(&cache, &twap, &book)?
+            else {
+                return Ok(None);
+            };
+            exposure_price = Some(valuation.exposure_price);
+            let watch = NativeTwapBookWatch::subscribe(inst.id(), self.risk_gate.clone());
+            let deadline = checked_at
+                .checked_add(valuation.remaining_freshness)
+                .unwrap_or(checked_at);
+            let gates = std::iter::once(watch.gate.clone()).chain(self.market_gate.clone());
+            let guard = OrderGuard::acquire(gates)
+                .and_then(|g| g.with_pre_send_deadline(deadline, OrderDenial::QuoteStale))
+                .map_err(|err| venue_err_to_cmd(err.into()))?;
+            Ok(Some((watch, guard)))
+        });
+        let (_book_watch, pre_send_guard) = match pre_send {
+            Ok(Some((watch, guard))) => (Some(watch), Some(guard)),
+            Ok(None) => (None, None),
+            Err(err) => {
+                let reason = format!("pre_send_rejected:{}:{}", err.code, err.message);
+                if let Err(journal_err) = self
+                    .finalize_confirmed_rejected_native_twap(
+                        inst,
+                        twap_cid,
+                        attempt_seq,
+                        qty,
+                        exposure_price,
+                        reduce_only,
+                        &reason,
+                    )
+                    .await
+                {
+                    return Err(CommandError::new(
+                        "journal_error",
+                        format!(
+                            "Native TWAP was not sent ({}) but failed to persist rejection to SQLite; preserving OutcomeUnknown pending reconciliation: {journal_err}",
+                            err.message
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+
         match ext
-            .submit_native_twap(
+            .submit_native_twap_with_pre_send_guard(
                 inst,
                 VenueTwapParams {
                     side,
@@ -291,6 +474,7 @@ impl LiveNodeContext {
                     reduce_only,
                     randomize,
                 },
+                pre_send_guard,
             )
             .await
         {
@@ -312,7 +496,7 @@ impl LiveNodeContext {
                         twap_id,
                         inst.id(),
                         qty.as_decimal(),
-                        ref_px.as_decimal(),
+                        exposure_price.expect("opening TWAP has a valuation"),
                     );
                 }
                 if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
@@ -324,6 +508,7 @@ impl LiveNodeContext {
                     .await;
                 }
                 Ok(TwapPlacedResult {
+                    price_protection: NATIVE_TWAP_PRICE_NOTICE.into(),
                     twap_id,
                     instrument: inst.id(),
                     side,
@@ -342,34 +527,42 @@ impl LiveNodeContext {
                         let unknown_cid = attempt_seq
                             .map(|seq| ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str()))
                             .unwrap_or(twap_cid);
-                        if unknown_cid != twap_cid {
-                            self.risk_gate.release(&twap_cid);
-                        }
-                        self.risk_gate.mark_native_twap_unknown(
+                        self.risk_gate.mark_reserved_native_twap_unknown(
+                            twap_cid,
                             crate::risk_gate::UnknownNativeTwapInput {
                                 cid: unknown_cid,
                                 attempt_seq,
                                 instrument_id: inst.id(),
                                 qty: Some(qty.as_decimal()),
-                                fallback_ref_px: ref_px.as_decimal(),
+                                fallback_ref_px: exposure_price
+                                    .expect("opening TWAP has a valuation"),
                             },
                         );
                     }
+                    Err(venue_err_to_cmd(err))
                 } else {
-                    if let Some(seq) = attempt_seq {
-                        self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                    let reason = err.to_string();
+                    if let Err(journal_err) = self
+                        .finalize_confirmed_rejected_native_twap(
+                            inst,
+                            twap_cid,
+                            attempt_seq,
+                            qty,
+                            exposure_price,
+                            reduce_only,
+                            &reason,
+                        )
+                        .await
+                    {
+                        return Err(CommandError::new(
+                            "journal_error",
+                            format!(
+                                "Native TWAP was rejected ({reason}) but failed to persist rejection to SQLite; preserving OutcomeUnknown pending reconciliation: {journal_err}"
+                            ),
+                        ));
                     }
-                    self.risk_gate.release(&twap_cid);
-                    if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
-                        let _guard = self.enter_blocking_db_op();
-                        let reason = err.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            db.resolve_native_rejected(seq, &reason)
-                        })
-                        .await;
-                    }
+                    Err(venue_err_to_cmd(err))
                 }
-                Err(venue_err_to_cmd(err))
             }
         }
     }
@@ -413,50 +606,74 @@ impl LiveNodeContext {
         }
     }
 
-    /// Shared optimistic admission across manual, native TWAP, and TS strategy single/batch paths.
-    ///
-    /// Performs ZERO HTTP calls on the hot path; only queries `twapHistory` on demand when an
-    /// opening order is actually blocked by `max_market_exposure` AND an active native TWAP
-    /// reservation (or failed startup TWAP reconciliation) exists.
-    pub(super) async fn admit_with_twap_reconcile(
+    /// Manual and strategy orders with execution prices must pass both price and spread checks.
+    pub(super) async fn admit_with_price_guard_and_reconcile(
         &self,
         inst: &InstrumentAny,
+        orders: &[OrderAny],
+        params: Option<&Params>,
+        quote: Option<QuoteTick>,
         risk: &[crate::risk_gate::ProposedRiskOrder],
         leg_count: usize,
     ) -> Result<(), CommandError> {
-        let first_attempt = {
-            let cache = self.cache.borrow();
-            self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+        let price_checks = extract_opening_price_checks(orders, params, inst, quote);
+        self.admit_core_with_reconcile(inst, risk.iter().any(|r| !r.reduce_only), |cache| {
+            let book = self.order_book_freshness(inst.id(), quote);
+            self.risk_gate
+                .admit_with_price_guard(cache, risk, &price_checks, &book, leg_count)
+        })
+        .await
+    }
+
+    fn check_execution_connection(&self) -> Result<(), CommandError> {
+        if self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| !g.state().ready)
+        {
+            return Err(CommandError::new(
+                "execution_disconnected",
+                "Execution client is disconnected; refusing order submission.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn admit_core_with_reconcile<T>(
+        &self,
+        inst: &InstrumentAny,
+        opening: bool,
+        admit: impl Fn(&Cache) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        let try_admit = || {
+            self.check_execution_connection()?;
+            admit(&self.cache.borrow())
         };
+        let first_attempt = try_admit();
         match first_attempt {
-            Ok(()) => Ok(()),
+            Ok(result) => Ok(result),
             Err(err)
                 if err.code == "reconciliation_required"
-                    && risk.iter().any(|r| !r.reduce_only)
+                    && opening
                     && self.live_execution_enabled =>
             {
                 // Reachable on-demand account-wide recovery retry when no reconciliation sweep is
                 // currently in flight; fails closed immediately if background reconciliation is
                 // already running.
                 let _ = self.try_reconcile_account_recovery_if_needed().await;
-                let cache = self.cache.borrow();
-                self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+                try_admit()
             }
             Err(err)
-                if err.code == "risk_market_limit"
-                    && risk.iter().any(|r| !r.reduce_only)
+                if (err.code == "risk_market_limit" || err.code == "risk_account_limit")
+                    && opening
                     && self.risk_gate.has_active_native_twaps(inst.id()) =>
             {
                 if self.risk_gate.needs_account_twap_reconcile() {
-                    // Account-wide recovery MUST be resolved by a full account-wide reconciliation
-                    // before clearing the account-level block; if background reconciliation is
-                    // already in flight, fail closed immediately without blocking the order path.
                     let _ = self.try_reconcile_account_recovery_if_needed().await;
                 } else {
                     self.reconcile_active_native_twaps(inst).await;
                 }
-                let cache = self.cache.borrow();
-                self.risk_gate.admit_with_leg_count(&cache, risk, leg_count)
+                try_admit()
             }
             Err(err) => Err(err),
         }
@@ -491,6 +708,7 @@ impl LiveNodeContext {
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
             && !self.risk_gate.startup_intent_cleanup_blocked()
+            && !self.risk_gate.orphan_reconcile_required()
         {
             return Ok(());
         }
@@ -504,6 +722,7 @@ impl LiveNodeContext {
         if !self.risk_gate.restored_reconcile_required()
             && !self.risk_gate.needs_account_twap_reconcile()
             && !self.risk_gate.startup_intent_cleanup_blocked()
+            && !self.risk_gate.orphan_reconcile_required()
         {
             return Ok(());
         }
@@ -514,13 +733,15 @@ impl LiveNodeContext {
         if !self.live_execution_enabled {
             return Ok(());
         }
-        let all_instrument_ids: Vec<InstrumentId> = {
+        let (all_instrument_ids, all_instruments): (Vec<InstrumentId>, Vec<InstrumentAny>) = {
             let cache = self.cache.borrow();
-            cache
+            let insts: Vec<InstrumentAny> = cache
                 .instruments(&self.primary_venue, None)
                 .into_iter()
-                .map(Instrument::id)
-                .collect()
+                .cloned()
+                .collect();
+            let ids = insts.iter().map(Instrument::id).collect();
+            (ids, insts)
         };
         if self.risk_gate.startup_intent_cleanup_blocked()
             && let Err(err) = self.cleanup_startup_terminal_order_intents().await
@@ -530,14 +751,23 @@ impl LiveNodeContext {
             *self.last_reconcile_error.borrow_mut() = Some(err.clone());
             return Err(err);
         }
-        match self
-            .reconcile_startup_native_twaps(&all_instrument_ids)
-            .await
-        {
-            Ok(()) => {
+
+        // Run both independent account-wide reconciliations concurrently so healthy open-order
+        // orphan reconciliation completes immediately even when post-TWAP `clearinghouseState` is
+        // slow/held AND high-fan-out sweeps overlap rate-limiter pacing with network latency
+        // instead of stacking end-to-end.
+        let (orphan_result, twap_result) = tokio::join!(
+            self.reconcile_startup_open_orders(&all_instruments),
+            self.reconcile_startup_native_twaps(&all_instrument_ids),
+        );
+
+        match (orphan_result, twap_result) {
+            (Ok(()), Ok(())) => {
                 if self.risk_gate.restored_reconcile_required() {
-                    if self.risk_gate.needs_account_twap_reconcile() {
-                        let msg = "account TWAP reconciliation is still required".to_owned();
+                    if self.risk_gate.needs_account_twap_reconcile()
+                        || self.risk_gate.orphan_reconcile_required()
+                    {
+                        let msg = "account reconciliation is still required".to_owned();
                         *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
                         return Err(msg);
                     }
@@ -576,13 +806,218 @@ impl LiveNodeContext {
                 }
                 Ok(())
             }
-            Err(err) => {
+            (Err(orphan_err), Err(twap_err)) => {
+                let err = if self.risk_gate.orphan_open_order_count() > 0 {
+                    orphan_err
+                } else {
+                    twap_err
+                };
+                self.risk_gate
+                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
+                *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+                Err(err)
+            }
+            (Err(err), Ok(())) | (Ok(()), Err(err)) => {
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = Some(err.clone());
                 Err(err)
             }
         }
+    }
+
+    /// Independent authoritative account-wide open-order reconciliation detecting external/orphan
+    /// venue open orders strictly by `(account, venue, client_order_id/cloid/venue_order_id)`
+    /// against local SQLite `order_intents`, `smart_order_parents`, and `native_order_attempts`.
+    ///
+    /// - NEVER bypassed when `max_market_exposure`/`max_account_exposure` is unset or DB is fresh.
+    /// - NEVER heuristically claims orders by symbol/qty/price, and NEVER adopts or persists them.
+    /// - Clears the orphan latch ONLY when a full authoritative query confirms orphan count == 0.
+    async fn reconcile_startup_open_orders(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> Result<(), String> {
+        if !self.live_execution_enabled {
+            return Ok(());
+        }
+        let Ok(ext) = self.require_extension(self.primary_venue) else {
+            // Pure offline simulated test harnesses without a venue extension skip venue query.
+            if self.extensions.is_empty() {
+                return Ok(());
+            }
+            self.risk_gate.set_orphan_reconcile_required(true);
+            return Err("Venue extension unavailable during open-order reconciliation".to_owned());
+        };
+
+        let open_orders_budget = position_snapshot_timeout_for_instruments(instruments);
+        let open_orders = match timeout(open_orders_budget, ext.query_open_orders(instruments))
+            .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                self.risk_gate.set_orphan_reconcile_required(true);
+                let count = self.risk_gate.orphan_open_order_count();
+                if count > 0 {
+                    return Err(format!(
+                        "Venue open-order reconciliation failed while external orphan open orders remain active (reason=orphan_open_orders count={count}): {err}"
+                    ));
+                }
+                return Err(format!(
+                    "Venue open-order query failed during reconciliation: {err}"
+                ));
+            }
+            Err(_) => {
+                self.risk_gate.set_orphan_reconcile_required(true);
+                let count = self.risk_gate.orphan_open_order_count();
+                if count > 0 {
+                    return Err(format!(
+                        "Venue open-order reconciliation timed out while external orphan open orders remain active (reason=orphan_open_orders count={count})"
+                    ));
+                }
+                return Err(format!(
+                    "Venue open-order query timed out during reconciliation (budget {}s across {} instruments)",
+                    open_orders_budget.as_secs(),
+                    instruments.len()
+                ));
+            }
+        };
+
+        let primary_open_orders: Vec<_> = open_orders
+            .into_iter()
+            .filter(|order| order.instrument_id.venue == self.primary_venue)
+            .collect();
+
+        // When the authoritative venue open-order query confirms ZERO open orders on
+        // `self.primary_venue`, external orphan open-order count is provably 0 without reading
+        // local SQLite intent tables. Skipping unnecessary SQLite reads avoids spuriously failing
+        // open-order reconciliation during transient SQLite `order_intents` read faults so
+        // deferred smart-order startup recovery can run and observe the fault cleanly.
+        if primary_open_orders.is_empty() {
+            self.risk_gate.apply_authoritative_orphan_open_orders(0);
+            return Ok(());
+        }
+
+        // Collect strictly same-type reliable regular-order identifiers from SQLite
+        // (`order_intents` and `smart_order_parents`) scoped to `(environment, account, venue)`.
+        // NEVER mix native TWAP `twapId` receipts from `native_order_attempts` into regular
+        // `frontendOpenOrders` `oid` attribution — those live in separate venue ID namespaces.
+        let primary_venue = self.primary_venue;
+        let (known_regular_cloids, known_regular_cids) = if let Some(db) = self.intent_db.clone() {
+            let _guard = self.enter_blocking_db_op();
+            let load_res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let mut known_cloids: HashSet<String> = HashSet::new();
+                let mut known_cids: HashSet<ClientOrderId> = HashSet::new();
+                let intents = db.list_order_intents().map_err(|err| {
+                    format!(
+                        "Failed to read local order_intents during orphan reconciliation: {err}"
+                    )
+                })?;
+                for intent in intents {
+                    if intent.instrument_id.venue != primary_venue {
+                        continue;
+                    }
+                    known_cids.insert(intent.client_order_id);
+                    known_cloids.insert(intent.cloid.to_ascii_lowercase());
+                    known_cloids.insert(
+                        deterministic_cloid_hex(intent.client_order_id).to_ascii_lowercase(),
+                    );
+                }
+                let parents = db.load_smart_order_parents(usize::MAX).map_err(|err| {
+                    format!(
+                        "Failed to read local smart_order_parents during orphan reconciliation: {err}"
+                    )
+                })?;
+                for row in parents {
+                    if !row
+                        .instrument_id
+                        .parse::<InstrumentId>()
+                        .is_ok_and(|id| id.venue == primary_venue)
+                    {
+                        continue;
+                    }
+                    if let Ok(parent) = persisted_to_parent(&row)
+                        && let Some(active_cid) = parent.active_child_id.as_deref()
+                    {
+                        let cid = ClientOrderId::from(active_cid);
+                        known_cids.insert(cid);
+                        known_cloids.insert(deterministic_cloid_hex(cid).to_ascii_lowercase());
+                    }
+                }
+                Ok((known_cloids, known_cids))
+            })
+            .await;
+            match load_res {
+                Ok(Ok(sets)) => sets,
+                Ok(Err(err)) => {
+                    self.risk_gate.set_orphan_reconcile_required(true);
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    self.risk_gate.set_orphan_reconcile_required(true);
+                    return Err(format!(
+                        "Local orphan reconciliation SQLite task failed: {join_err}"
+                    ));
+                }
+            }
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
+
+        let known_regular_venue_oids: HashSet<String> = {
+            let cache = self.cache.borrow();
+            known_regular_cids
+                .iter()
+                .filter_map(|cid| cache.order(cid))
+                .filter(|order| {
+                    order.instrument_id().venue == self.primary_venue
+                        && order.account_id() == Some(self.account_id)
+                })
+                .filter_map(|order| order.venue_order_id().map(|oid| oid.to_string()))
+                .collect()
+        };
+
+        // Deduplicate venue open orders strictly by `(venue, account_id, venue_order_id)`
+        // (falling back to normalized cloid only if venue_order_id is empty).
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut orphan_count: u32 = 0;
+        for order in primary_open_orders {
+            let dedup_key = if !order.venue_order_id.is_empty() {
+                format!(
+                    "{}:{}:oid:{}",
+                    self.primary_venue, self.account_id, order.venue_order_id
+                )
+            } else if let Some(cloid) = &order.cloid {
+                format!(
+                    "{}:{}:cloid:{}",
+                    self.primary_venue,
+                    self.account_id,
+                    cloid.to_ascii_lowercase()
+                )
+            } else {
+                continue;
+            };
+            if !seen_keys.insert(dedup_key) {
+                continue;
+            }
+            let matched_cloid = order
+                .cloid
+                .as_deref()
+                .is_some_and(|c| known_regular_cloids.contains(&c.to_ascii_lowercase()));
+            let matched_oid = !order.venue_order_id.is_empty()
+                && known_regular_venue_oids.contains(&order.venue_order_id);
+            if !matched_cloid && !matched_oid {
+                orphan_count = orphan_count.saturating_add(1);
+            }
+        }
+
+        self.risk_gate
+            .apply_authoritative_orphan_open_orders(orphan_count);
+        if orphan_count > 0 {
+            return Err(format!(
+                "External orphan open orders detected on venue (reason=orphan_open_orders count={orphan_count})"
+            ));
+        }
+        Ok(())
     }
 
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
@@ -663,7 +1098,9 @@ impl LiveNodeContext {
         if !self.live_execution_enabled {
             return Ok(());
         }
-        let has_exposure_limit = self.risk_gate.settings().max_market_exposure.is_some();
+        let risk_settings = self.risk_gate.settings();
+        let has_exposure_limit = risk_settings.max_market_exposure.is_some()
+            || risk_settings.max_account_exposure.is_some();
         let restored_required = self.risk_gate.restored_reconcile_required();
         let pending_attempts = match self.intent_db.clone() {
             Some(db) => {
