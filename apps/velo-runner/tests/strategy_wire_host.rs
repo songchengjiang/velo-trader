@@ -656,3 +656,68 @@ async fn subprocess_ignores_previous_session_receipt_when_id_is_reused() {
         child.kill().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn indicator_aliases_are_validated_before_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("aliases.ts");
+    let duplicate =
+        r#"{ avg:{kind:"ema",input:"quote",period:2}, avg:{kind:"ema",input:"trade",period:3} }"#;
+    let good = r#"{ avg:{kind:"ema",input:"quote",period:2} }"#;
+    let cases = [
+        (
+            format!("const indicators={duplicate}; export default {{ indicators }};"),
+            false,
+        ),
+        (
+            format!("const defs={duplicate}; export default {{ indicators:defs }};"),
+            false,
+        ),
+        (format!("export default {{indicators:{duplicate}}};"), false),
+        (
+            format!("const indicators={good}; export default {{ indicators }};"),
+            true,
+        ),
+        (
+            format!("const indicators={duplicate}; export default {{ indicators:{good} }};"),
+            true,
+        ),
+        (
+            format!(
+                "const defs={duplicate} as const; const indicators=defs; export default {{ indicators }};"
+            ),
+            false,
+        ),
+        (
+            format!("const defs={good}; export default {{ indicators: defs }};"),
+            true,
+        ),
+        (
+            format!(
+                "const defs={duplicate}; function make() {{ const defs={good}; return {{indicators:defs}}; }} export default make();"
+            ),
+            true,
+        ),
+    ];
+    for (i, (source, valid)) in cases.into_iter().enumerate() {
+        fs::write(&path, source).unwrap();
+        let (_, mut child, mut reader, _writer) =
+            spawn_runner(&path, &format!("aliases-{i}")).await;
+        let reply = timeout(Duration::from_secs(5), reader.read_reply())
+            .await
+            .unwrap()
+            .unwrap();
+        if valid {
+            assert!(
+                matches!(reply, Some(WireReply::Ready { .. })),
+                "{i} {reply:?}"
+            );
+        } else {
+            assert!(
+                matches!(reply,Some(WireReply::Failed{ref message}) if message.contains("Duplicate or empty indicator alias")),
+                "{i} {reply:?}"
+            );
+        }
+        let _ = child.kill().await;
+    }
+}
