@@ -291,6 +291,46 @@ fn run_test(future: impl std::future::Future<Output = ()>) {
 }
 
 #[test]
+fn manual_latency_starts_at_window_open_then_tracks_active_replay_time() {
+    run_test(async {
+        let venue = Venue::from("HYPERLIQUID");
+        let balance = Money::new(10_000.0, Currency::USDC());
+        let mut cfg = test_run_config(venue, balance);
+        cfg.from_ms = 1000;
+        cfg.to_ms = 2000;
+        cfg.latency_ms = 500;
+        cfg.mode = BacktestRunMode::Replay {
+            speed: Decimal::new(5, 1),
+        };
+        let mut books = Books::timed(
+            &[BTC],
+            [100, 1300, 1500, 1800].into_iter().map(|t| (t, [100.; 2])),
+        );
+        books.warmup_before = cfg.from_ms;
+        let mut host =
+            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
+                .unwrap();
+        assert_eq!(host.pause().await.unwrap().frames, 0);
+        let first = submit(&host, "buy 0.0100", BTC).await;
+        host.resume().await.unwrap();
+        pause_after(&host, 1).await;
+        assert!(host.snapshot().fills.is_empty(), "too early at 1300 ms");
+        let second = submit(&host, "buy 0.0100", BTC).await;
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        let snap = host.snapshot();
+        assert_eq!(snap.orders.len(), 2);
+        assert_eq!(snap.fills.len(), 2);
+        for (i, cid, decision, fill) in [(0, first, 1000, 1500), (1, second, 1300, 1800)] {
+            assert_eq!(snap.orders[i].client_order_id, Some(cid));
+            assert_eq!(snap.orders[i].ts_accepted.as_millis(), decision);
+            assert_eq!(snap.fills[i].client_order_id, Some(cid));
+            assert_eq!(snap.fills[i].ts_event.as_millis(), fill);
+        }
+    });
+}
+
+#[test]
 fn paused_single_cancel_releases_once_and_never_dispatches() {
     run_test(async {
         let (mut host, gate) = paused_replay().await;

@@ -348,6 +348,63 @@ fn warmup_does_not_trade_or_change_validation_and_holdout_ranking() {
 }
 
 #[test]
+fn catalog_on_start_uses_each_backtest_and_opt_window_open_for_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rows: Vec<_> = [900, 1000, 1050, 1100, 1200, 1250, 1300]
+        .into_iter()
+        .map(|t| (t, "49999", "50001"))
+        .collect();
+    let mut btc = books(root, "BTC", &["BTC"], &rows);
+    btc["shards"][0]["from"] = json!(900);
+    catalog(root, &[btc]);
+    fs::write(
+        root.join("alpha.ts"),
+        r#"
+export default {
+  params: { qty: {type:"decimal", default:"0.01", min:"0.001", max:"0.10"} },
+  on_start(ctx) {
+    void ctx.trade.limit({side:"BUY",amount:ctx.params.qty,price:"50001"});
+  }
+};"#,
+    )
+    .unwrap();
+    let check_order = |report: &Value, decision_ms: u64, fill_ms: u64| {
+        let ledger = report["ledger"].as_array().unwrap();
+        for (event, expected_ms) in [
+            ("Initialized", decision_ms),
+            ("Submitted", fill_ms),
+            ("Filled", fill_ms),
+        ] {
+            let times: Vec<_> = ledger
+                .iter()
+                .filter(|e| e["event"] == event)
+                .map(|e| e["time_ns"].as_u64().unwrap())
+                .collect();
+            assert_eq!(times, [expected_ms * 1_000_000], "{event} {report}");
+        }
+    };
+    for (latency, expected_ms) in [(0, 1050), (100, 1100)] {
+        for warmup in [0, 100] {
+            let file = run_file(root, 1000, 1400, warmup, &["BTC"]);
+            let mut run: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            run["latency_ms"] = json!(latency);
+            fs::write(&file, run.to_string()).unwrap();
+            check_order(
+                &run_headless_backtest_json(&["--manifest", file.to_str().unwrap()]),
+                1000,
+                expected_ms,
+            );
+            let opt = optimize(&file, "50/50");
+            for trial in opt["trials"].as_array().unwrap() {
+                check_order(&trial["train"], 1000, expected_ms);
+                check_order(&trial["validate"], 1200, expected_ms + 200);
+            }
+        }
+    }
+}
+
+#[test]
 fn warmup_initializes_indicators_before_exact_open_and_excludes_the_end() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

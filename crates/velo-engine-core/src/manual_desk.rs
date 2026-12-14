@@ -5,7 +5,7 @@
 //! `RiskEngine` / `ExecutionEngine` / `Cache` / `Portfolio` pipeline as TS strategies.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
@@ -241,6 +241,7 @@ enum Deferred {
 }
 #[derive(Default)]
 struct ReplayQueue {
+    control_time: Rc<Cell<UnixNanos>>,
     latency_ns: u64,
     pending: HashMap<InstrumentId, std::collections::VecDeque<(u64, Deferred)>>,
 }
@@ -293,8 +294,10 @@ impl VeloManualDesk {
         mut self,
         ids: impl Iterator<Item = InstrumentId>,
         latency_ms: u64,
+        control_time: Rc<Cell<UnixNanos>>,
     ) -> Self {
         self.replay = Some(ReplayQueue {
+            control_time,
             latency_ns: latency_ms.saturating_mul(1_000_000),
             pending: ids.map(|id| (id, Default::default())).collect(),
         });
@@ -302,9 +305,8 @@ impl VeloManualDesk {
     }
 
     fn enqueue(&mut self, id: InstrumentId, cmd: Deferred) -> anyhow::Result<()> {
-        let now = self.clock_rc().borrow().timestamp_ns().as_u64();
         let queue = self.replay.as_mut().unwrap();
-        let due = crate::bridge::eligible_at(now, queue.latency_ns);
+        let due = crate::bridge::eligible_at(queue.control_time.get().as_u64(), queue.latency_ns);
         queue
             .pending
             .get_mut(&id)

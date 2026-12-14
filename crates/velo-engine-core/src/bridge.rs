@@ -592,6 +592,8 @@ pub enum BridgeMode {
     /// Synchronous deterministic backtest/replay mode hosted inside `BacktestEngine`.
     Backtest {
         handler: Box<dyn BacktestStepHandler>,
+        /// Preserve the hook's decision time even when activation delays its drain.
+        startup_decision: Option<UnixNanos>,
         /// Optional simulated submission latency in nanoseconds (default `0`).
         latency_ns: u64,
         /// Strict next-frame command buffer (flushed in Phase A of subsequent frames).
@@ -797,6 +799,7 @@ impl VeloStrategyBridge {
             warming_up: false,
             mode: BridgeMode::Backtest {
                 handler,
+                startup_decision: Some(UnixNanos::default()),
                 latency_ns: latency_ms.saturating_mul(1_000_000),
                 next_frame_buffer: VecDeque::new(),
                 pending_child_actions: VecDeque::new(),
@@ -845,14 +848,28 @@ impl VeloStrategyBridge {
         Ok(())
     }
 
-    pub(crate) fn open_trading_window(&mut self) -> io::Result<()> {
-        if let BridgeMode::Backtest { handler, .. } = &mut self.mode {
-            handler.open_trading_window()?;
-        }
+    pub(crate) fn open_trading_window(&mut self, start: UnixNanos) -> io::Result<()> {
+        // Eager hooks ran before playback and can trade on frame zero. Only the
+        // deferred hook decides at the active window boundary.
+        self.ensure_backtest_started();
+        self.start_handler_at(start)?;
         if self.warming_up {
             self.warming_up = false;
             // Nautilus already started this actor while processing pre-roll.
-            self.drain_committed_startup_commands();
+            self.ensure_backtest_started();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_handler_at(&mut self, start: UnixNanos) -> io::Result<()> {
+        if let BridgeMode::Backtest {
+            handler,
+            startup_decision,
+            ..
+        } = &mut self.mode
+        {
+            handler.open_trading_window()?;
+            *startup_decision = Some(start);
         }
         Ok(())
     }
@@ -1738,23 +1755,35 @@ impl VeloStrategyBridge {
         }
     }
 
-    /// Drains any startup commands emitted by the strategy's `on_start` once the bridge is committed.
-    fn drain_committed_startup_commands(&mut self) {
+    /// A pending mount can commit between any two events. Drain before the
+    /// step handler can fold startup commands into a later decision.
+    fn ensure_backtest_started(&mut self) -> bool {
         if !self.is_backtest_activated() {
-            return;
+            return false;
         }
-        let startup_cmds = match &mut self.mode {
+        self.drain_committed_startup_commands();
+        true
+    }
+
+    fn drain_committed_startup_commands(&mut self) {
+        let (decision, startup_cmds) = match &mut self.mode {
             BridgeMode::Backtest {
                 handler,
+                startup_decision,
                 faulted: false,
                 frozen: false,
                 ..
-            } => handler.take_startup_commands(),
-            _ => Vec::new(),
+            } => {
+                let Some(decision) = startup_decision.take() else {
+                    return;
+                };
+                (decision, handler.take_startup_commands())
+            }
+            _ => return,
         };
         if !startup_cmds.is_empty() {
             self.enqueue_backtest_output(
-                0,
+                decision.as_u64(),
                 BacktestStepOutput {
                     commands: startup_cmds,
                     faulted: None,
@@ -1821,13 +1850,12 @@ impl VeloStrategyBridge {
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
-        if !self.is_backtest_activated() {
+        if !self.ensure_backtest_started() {
             return;
         }
         if self.is_backtest_paused() {
             return;
         }
-        self.drain_committed_startup_commands();
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
@@ -2352,7 +2380,7 @@ impl VeloStrategyBridge {
     /// Runs any pending out-of-band controls (such as `strat set` or `strat cmd`) on a mounted
     /// backtest/replay strategy strictly between frames.
     pub fn poll_backtest_controls(&mut self, ts_ns: u64) {
-        if !self.is_backtest_activated() {
+        if !self.ensure_backtest_started() {
             return;
         }
         let cache_rc = self.core.cache_rc();
@@ -2476,7 +2504,7 @@ impl DataActor for VeloStrategyBridge {
             self.subscribe_bars(bar_type, None, None);
         }
         if !self.warming_up {
-            self.drain_committed_startup_commands();
+            self.ensure_backtest_started();
         }
         Ok(())
     }
@@ -2620,7 +2648,7 @@ impl DataActor for VeloStrategyBridge {
                     }
                     _ => None,
                 };
-                if blocked || !self.is_backtest_activated() {
+                if blocked || !self.ensure_backtest_started() {
                     return Ok(());
                 }
                 let wants_deltas = self.subscriptions.book_deltas;
@@ -2688,7 +2716,7 @@ impl DataActor for VeloStrategyBridge {
                 if !self.subscriptions.trades {
                     return Ok(());
                 }
-                if !self.is_backtest_activated() {
+                if !self.ensure_backtest_started() {
                     return Ok(());
                 }
                 let ts_ns = tick.ts_init.as_u64();
@@ -2750,7 +2778,7 @@ impl DataActor for VeloStrategyBridge {
                 }
             }
             BridgeMode::Backtest { .. } => {
-                if !self.is_backtest_activated() {
+                if !self.ensure_backtest_started() {
                     return Ok(());
                 }
                 if bar.ts_init < bar.ts_event {

@@ -121,6 +121,10 @@ first dispatch on a book for its own instrument at time T when
 `T > D && T >= D + latency`. This rule also applies across chunk and shard
 boundaries. A delayed bar uses publication time for D. Quotes, trades
 and bars can produce decisions. Only the target book advances matching.
+For a deferred `on_start`, D is the opening time of that Backtest, Opt or
+Replay window, even when there are no warm-up events. Before the first
+active Replay frame, manual orders use the same opening time for admission
+and scheduling. Subsequent controls use the current Replay clock.
 
 ## Bindings and transport
 
