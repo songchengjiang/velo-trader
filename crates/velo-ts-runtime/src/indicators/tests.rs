@@ -305,3 +305,77 @@ fn invalid_declarations_do_not_use_slots_or_panic() {
     );
     assert!(indicators.get(MAX_INDICATORS as u32).is_err());
 }
+
+#[test]
+fn book_holes_inside_and_between_batches_block_only_that_book_until_snapshot() {
+    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let mut indicators = IndicatorRegistry::default();
+    let [left, right] = [btc(), eth].map(|id| {
+        indicators
+            .add(json!({"kind":"imbalance","input":"book_deltas"}), id, None)
+            .unwrap()
+    });
+    let snapshot = |id, seq| {
+        let mut levels = initial_book().deltas;
+        for delta in &mut levels {
+            delta.instrument_id = id;
+            delta.sequence = seq;
+        }
+        OrderBookDeltas::new(id, levels)
+    };
+    let updates = |sequences: &[u64]| {
+        OrderBookDeltas::new(
+            btc(),
+            sequences
+                .iter()
+                .map(|seq| {
+                    let mut d = order_delta(OrderSide::Buy, BookAction::Update, "4");
+                    d.sequence = *seq;
+                    d
+                })
+                .collect(),
+        )
+    };
+    let check = |registry: &IndicatorRegistry, index, count| {
+        let output = registry.get(index).unwrap().unwrap();
+        assert_eq!(output["count"], count);
+        assert_eq!(output["initialized"], true);
+    };
+    for id in [btc(), eth] {
+        indicators
+            .update(Input::BookDeltas(&snapshot(id, 10)))
+            .unwrap();
+    }
+    check(&indicators, left, 1);
+    let hole = updates(&[11, 13]);
+    assert_eq!(
+        indicators.discontinuity(Input::BookDeltas(&hole)),
+        Some((btc(), InputGap::BookDeltas))
+    );
+    for bad in [hole, updates(&[15])] {
+        let input = Input::BookDeltas(&bad);
+        indicators.update(input).unwrap();
+        assert!(indicators.waiting_for_snapshot(input));
+        assert!(indicators.get(left).unwrap().is_none());
+        assert!(
+            !indicators.slots[left as usize]
+                .indicator
+                .native()
+                .initialized()
+        );
+        check(&indicators, right, 1);
+    }
+    indicators
+        .update(Input::BookDeltas(&snapshot(btc(), 20)))
+        .unwrap();
+    check(&indicators, left, 1);
+    indicators
+        .update(Input::BookDeltas(&updates(&[21, 21, 22])))
+        .unwrap();
+    check(&indicators, left, 2);
+    indicators
+        .update(Input::BookDeltas(&updates(&[24])))
+        .unwrap();
+    assert!(indicators.get(left).unwrap().is_none());
+    check(&indicators, right, 1);
+}

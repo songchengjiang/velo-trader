@@ -129,10 +129,18 @@ impl IndicatorRegistry {
                 (last.checked_add(dt) != Some(bar.ts_event.as_u64()))
                     .then_some((bt.instrument_id(), InputGap::Bar(bt)))
             }
-            Input::BookDeltas(d) if !snapshot(d) && d.sequence != 0 => {
-                let last = self.last_book.get(&d.instrument_id)?;
-                (d.deltas.first()?.sequence > last.saturating_add(1))
-                    .then_some((d.instrument_id, InputGap::BookDeltas))
+            Input::BookDeltas(d) if !snapshot(d) => {
+                // Several levels may share one sequence. Validate every
+                // transition before applying any part of the batch.
+                let mut previous = self.last_book.get(&d.instrument_id).copied();
+                for delta in &d.deltas {
+                    let seq = delta.sequence;
+                    if previous.is_some_and(|last| seq < last || seq > last.saturating_add(1)) {
+                        return Some((d.instrument_id, InputGap::BookDeltas));
+                    }
+                    previous = Some(seq);
+                }
+                None
             }
             _ => None,
         }
@@ -200,12 +208,16 @@ impl IndicatorRegistry {
         if let Some((id, gap)) = self.discontinuity(input) {
             self.invalidate(id, gap)
         }
+        if self.waiting_for_snapshot(input) {
+            return Ok(());
+        }
         if let Input::Bar(b) = input {
             self.last_bar.insert(b.bar_type, b.ts_event.as_u64());
         }
         if let Input::BookDeltas(d) = input {
             if snapshot(d) {
                 self.waiting.remove(&d.instrument_id);
+                self.last_book.remove(&d.instrument_id);
             }
             if d.sequence > 0 {
                 self.last_book.insert(d.instrument_id, d.sequence);
