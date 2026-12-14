@@ -1788,6 +1788,7 @@ impl<'a> NukeManager<'a> {
             };
 
             let close_cmd = CompiledCommand {
+                account_scope: false,
                 action: Action::Close { amount: None },
                 instrument: Some(inst.id().to_string()),
                 condition: None,

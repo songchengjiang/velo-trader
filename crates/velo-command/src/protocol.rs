@@ -888,7 +888,9 @@ pub struct MarginAdjustment {
     pub margin_used: Option<Money>,
 }
 
-/// Identifies an order whose cancellation was acknowledged by the venue.
+/// A completed cancellation, either acknowledged by the venue or withdrawn
+/// locally before submission. Replay reports a queued single cancellation
+/// as a one-item [`CancelBatchResult`] with [`CancelBatchStatus::Unknown`].
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CancelResult {
     pub order_id: String,

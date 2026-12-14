@@ -68,6 +68,16 @@ struct ReplayBacktestStream<D: HistoricalDataDecoder> {
 impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
     fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
         Ok(self.batcher.next_batch()?.map(|batch| BacktestDataBatch {
+            quote_frames: batch
+                .data
+                .iter()
+                .filter_map(|d| match d {
+                    nautilus_model::data::Data::BookDeltas(b) => {
+                        Some((b.instrument_id, b.sequence))
+                    }
+                    _ => None,
+                })
+                .collect(),
             data: batch.data,
             first_time_ms: batch.first_time_ms,
             last_time_ms: batch.last_time_ms,
@@ -81,6 +91,7 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
             .next_decoded_frame()?
             .map(|frame| BacktestDecodedFrame {
                 time_ms: frame.time_ms,
+                quote_frames: vec![(frame.quote.instrument_id, frame.sequence)],
                 data: frame_to_nautilus_data(frame),
             }))
     }

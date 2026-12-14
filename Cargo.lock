@@ -7109,6 +7109,7 @@ dependencies = [
 name = "velo-replay"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-schema",
  "nautilus-core",
@@ -7119,6 +7120,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "velo-command",
+ "velo-engine-core",
  "velo-venues-core",
 ]
 
@@ -7256,6 +7259,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "smart-orders",
  "tempfile",
  "thiserror",

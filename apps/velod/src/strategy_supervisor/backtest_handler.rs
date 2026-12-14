@@ -10,7 +10,7 @@ use std::{
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data},
     identifiers::StrategyId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -506,6 +506,7 @@ impl Drop for SubprocessWireHost {
 /// Internally owns a lightweight single-threaded Tokio runtime driving `AsyncWireReader` /
 /// `AsyncWireWriter` over the accepted one-shot local IPC connection (identical on Unix and Windows).
 pub struct SubprocessBacktestStepHandler {
+    warming_up: bool,
     _staged: StagedStrategy,
     host: SubprocessWireHost,
     core: BacktestStrategyCore,
@@ -654,7 +655,22 @@ impl SubprocessBacktestStepHandler {
         let indicators = handshake.indicators;
         let execution_callbacks = handshake.execution_callbacks;
         let param_schema = handshake.param_schema;
-        let initial_params = handshake.initial_params;
+        let mut initial_params = handshake.initial_params;
+        initial_params.extend(status_tx.borrow().params.clone());
+        let mut indicator_bars = indicator_bars;
+        let interval = status_tx.borrow().candle_interval.clone();
+        let mut bar_type = bar_type;
+        if let Some(interval) = interval {
+            bar_type = Some(
+                velod::paper_sim::parse_candle_bar_type(instrument.id(), &interval)
+                    .map_err(|e| io::Error::other(e.message))?,
+            );
+        }
+        for period in &indicators.timeframes {
+            let bt = velod::paper_sim::parse_candle_bar_type(instrument.id(), period)
+                .map_err(|e| io::Error::other(e.message))?;
+            indicator_bars.insert(period.clone(), bt);
+        }
         let registered_commands = handshake.commands;
         let smart_orders_allowed = handshake.smart_orders_allowed;
         let run_epoch = status_tx.borrow().run_epoch.max(1);
@@ -685,12 +701,13 @@ impl SubprocessBacktestStepHandler {
 
         status_tx.send_modify(|s| {
             s.param_version = 1;
-            s.params = initial_params;
+            s.params = initial_params.clone();
             s.param_schema = param_schema;
             s.commands = registered_commands;
         });
 
         let mut handler = Self {
+            warming_up: false,
             _staged: staged,
             host,
             core: BacktestStrategyCore::new(strategy_id, instrument)
@@ -719,7 +736,7 @@ impl SubprocessBacktestStepHandler {
                 bar_type,
                 indicator_bars,
                 bar_type_table: bar_type_table.clone(),
-                initial_params: BTreeMap::new(),
+                initial_params,
             },
             None,
             0,
@@ -805,6 +822,33 @@ impl SubprocessBacktestStepHandler {
 }
 
 impl BacktestStepHandler for SubprocessBacktestStepHandler {
+    fn warmup(&mut self, data: &Data) -> io::Result<()> {
+        let request = match data {
+            Data::BookDeltas(d) if self.callbacks.book_deltas => WireRequest::BookDeltas(d.clone()),
+            Data::Quote(q) if self.callbacks.quote => WireRequest::Quote(*q),
+            Data::Trade(t) if self.callbacks.trade => WireRequest::TradeTick(*t),
+            Data::Bar(b) if self.callbacks.bar => WireRequest::Bar(*b),
+            _ => return Ok(()),
+        };
+        if !self.warming_up {
+            self.host.exchange_frame(WireRequest::Warmup(true), None)?;
+            self.warming_up = true;
+        }
+        let outcome = self.host.exchange_frame(request, None)?;
+        if !outcome.queued_trades.is_empty() {
+            return Err(io::Error::other("unexpected trade during indicator warmup"));
+        }
+        Ok(())
+    }
+
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        if self.warming_up {
+            self.host.exchange_frame(WireRequest::Warmup(false), None)?;
+            self.warming_up = false;
+        }
+        Ok(())
+    }
+
     fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
         BacktestStepOutput::default()
     }

@@ -261,9 +261,9 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
     // 6 frames across 3 streaming chunks (chunk_frames = 2):
     // Frame 0: t=1000, ask=50001.0  -> emit ORD-F0 (must fill on Frame 1 @ 50010.0, NOT 50001.0!)
     // Frame 1: t=1500, ask=50010.0  -> emit ORD-CROSSBATCH (last frame of Chunk 1 -> must fill on Frame 2 of Chunk 2 @ 50020.0!)
-    // Frame 2: t=2000, ask=50020.0  -> same-ms row A! emit ORD-SAMEMS (must fill on Frame 3 same-ms row B @ 50030.0!)
+    // Frame 2: t=2000, ask=50020.0  -> same-ms row A! emit ORD-SAMEMS (must skip same-ms row B and fill on Frame 4 @ 50040.0)
     // Frame 3: t=2000, ask=50030.0  -> same-ms row B! emit TWO orders (ORD-RISK1 ok, ORD-RISK2 denied by max_market_exposure!)
-    // Frame 4: t=3000, ask=50040.0  -> receives ORD-RISK1 fill @ 50040.0
+    // Frame 4: t=3000, ask=50040.0  -> receives ORD-SAMEMS and ORD-RISK1 fills @ 50040.0
     // Frame 5: t=4000, ask=50050.0  -> FINAL FRAME! emit ORD-FINAL (must NOT submit or phantom-fill!)
     let parquet = write_l2_parquet(
         dir.path(),
@@ -310,7 +310,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
                 "0.10000".to_owned(),
                 Decimal::from(5_000),
             ),
-            // At frame 3, existing open position is 0.3 BTC (~15,000 USD). With max_market_exposure = 22,000:
+            // At frame 3, open position plus the pending order totals 0.3 BTC (~15,000 USD). With max_market_exposure = 22,000:
             // ORD-RISK1 (5,000 -> total 20,000 <= 22,000) is ADMITTED and reserved;
             // ORD-RISK2 (5,000 -> total 25,000 > 22,000) MUST BE DENIED by RiskAdmissionGate reservation!
             (
@@ -410,7 +410,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         vec![
             ("ORD-F0".to_owned(), Decimal::from(50010)),
             ("ORD-CROSSBATCH".to_owned(), Decimal::from(50020)),
-            ("ORD-SAMEMS".to_owned(), Decimal::from(50030)),
+            ("ORD-SAMEMS".to_owned(), Decimal::from(50040)),
             ("ORD-RISK1".to_owned(), Decimal::from(50040)),
         ],
         "Expected strict next-frame fills (no Frame 0 fill, no ORD-RISK2, no ORD-FINAL phantom fill)"
@@ -438,30 +438,40 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
 
 #[test]
 fn backtest_drawdown_counts_intrachunk_price_changes() {
-    let dir = TempDir::new().unwrap();
-    let parquet = write_l2_parquet(
-        dir.path(),
-        "drawdown.parquet",
-        &[
-            (1000, "50000.0", "50001.0"),
-            (1500, "50000.0", "50001.0"),
-            (2000, "60000.0", "60001.0"),
-            (2000, "40000.0", "40001.0"),
-            (2500, "50000.0", "50001.0"),
-        ],
+    let run = |low_ms| {
+        let dir = TempDir::new().unwrap();
+        let parquet = write_l2_parquet(
+            dir.path(),
+            "drawdown.parquet",
+            &[
+                (1000, "50000.0", "50001.0"),
+                (1500, "50000.0", "50001.0"),
+                (2000, "60000.0", "60001.0"),
+                (low_ms, "40000.0", "40001.0"),
+                (2500, "50000.0", "50001.0"),
+            ],
+        );
+        let summary = run_drawdown_fixture(
+            &VenueRegistry::with_defaults(),
+            parquet,
+            vec![(
+                0,
+                "ORD-DD".to_owned(),
+                "0.1".to_owned(),
+                Decimal::from(5001),
+            )],
+        );
+        assert_eq!(summary.fill_count, 1);
+        summary
+    };
+    assert_eq!(run(2001).max_drawdown, Decimal::from(2000));
+    // At equal visibility time the intermediate 60,000 bid cannot set a peak.
+    // The loss from initial equity is 0.1 * (50,001 - 40,000) plus the entry fee.
+    let same_time = run(2000);
+    assert_eq!(
+        same_time.max_drawdown,
+        Decimal::new(10001, 1) + same_time.total_fees
     );
-    let summary = run_drawdown_fixture(
-        &VenueRegistry::with_defaults(),
-        parquet,
-        vec![(
-            0,
-            "ORD-DD".to_owned(),
-            "0.1".to_owned(),
-            Decimal::from(5001),
-        )],
-    );
-    assert_eq!(summary.fill_count, 1);
-    assert_eq!(summary.max_drawdown, Decimal::from(2000));
 }
 
 #[derive(Debug)]
@@ -506,7 +516,7 @@ fn backtest_drawdown_revalues_after_fills_at_the_same_quote() {
     let parquet = write_l2_parquet(
         dir.path(),
         "drawdown-unchanged-mark.parquet",
-        &[(1000, "50000.0", "50001.0"); 3],
+        &[1000, 1001, 1002].map(|t| (t, "50000.0", "50001.0")),
     );
     let mut registry = VenueRegistry::new();
     registry.register(Arc::new(ZeroFeeFixtureVenue));

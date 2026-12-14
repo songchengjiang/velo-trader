@@ -69,6 +69,7 @@ const TYPE_TRADE_TICK: u8 = 0x02;
 const TYPE_BOOK_DELTAS: u8 = 0x03;
 const TYPE_BAR: u8 = 0x04;
 const TYPE_INPUT_GAP: u8 = 0x05;
+const TYPE_WARMUP: u8 = 0x06;
 const TYPE_COMPLETED_EMPTY: u8 = 0x10;
 const TYPE_COMPLETED_WITH_LOGS: u8 = 0x11;
 const TYPE_START: u8 = 0x20;
@@ -390,6 +391,8 @@ impl InputGap {
 /// Messages sent from `velod` to `velo-runner` (`strategy-host`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireRequest {
+    /// Switch historical market frames between indicators-only and normal callbacks.
+    Warmup(bool),
     Start {
         session: Session,
         bar_type: Option<BarType>,
@@ -611,6 +614,11 @@ pub fn encode_request_frame(
     let mut pending_bind = None;
 
     let (msg_type, flags) = match request {
+        WireRequest::Warmup(enabled) => {
+            context.session()?;
+            buf.push(u8::from(*enabled));
+            (TYPE_WARMUP, FLAG_COMPACT)
+        }
         WireRequest::Start {
             session,
             bar_type,
@@ -738,7 +746,7 @@ pub fn encode_request_frame(
 
     if matches!(
         msg_type,
-        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR
+        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR | TYPE_WARMUP
     ) {
         buf.extend_from_slice(&context.stamp)
     }
@@ -889,7 +897,7 @@ pub fn decode_request_payload(
 ) -> Result<WireRequest, WireError> {
     let payload = if matches!(
         msg_type,
-        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR
+        TYPE_QUOTE | TYPE_TRADE_TICK | TYPE_BOOK_DELTAS | TYPE_BAR | TYPE_WARMUP
     ) {
         context.session()?;
         payload
@@ -899,6 +907,13 @@ pub fn decode_request_payload(
         payload
     };
     match msg_type {
+        TYPE_WARMUP => {
+            expect_flags(msg_type, flags, FLAG_COMPACT)?;
+            match payload {
+                [enabled @ 0..=1] => Ok(WireRequest::Warmup(*enabled != 0)),
+                _ => Err(WireError::Protocol("invalid warmup mode")),
+            }
+        }
         TYPE_INPUT_GAP => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
             let (idx, source, stamp): (u16, InputGap, [u8; 8]) = decode_msgpack_exact(payload)?;
@@ -1818,6 +1833,27 @@ mod tests {
         assert_eq!(decode_token_hex(&hex.to_ascii_uppercase()).unwrap(), token);
         assert!(decode_token_hex("abcd").is_err());
         assert!(decode_token_hex(&"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn warmup_control_requires_the_bound_session_and_a_boolean() {
+        let mut ctx = WireContext::default();
+        let mut frame = Vec::new();
+        assert!(encode_request_frame(&mut frame, &WireRequest::Warmup(true), &mut ctx).is_err());
+        ctx.install(Session::all(btc_id()), vec![]).unwrap();
+        for enabled in [true, false] {
+            let request = WireRequest::Warmup(enabled);
+            encode_request_frame(&mut frame, &request, &mut ctx).unwrap();
+            let decode = |frame: &[u8], ctx: &mut WireContext| {
+                decode_request_payload(frame[2], frame[3], &frame[WIRE_HEADER_BYTES..], ctx)
+            };
+            assert_eq!(decode(&frame, &mut ctx).unwrap(), request);
+            frame[WIRE_HEADER_BYTES] = 2;
+            assert!(decode(&frame, &mut ctx).is_err());
+            frame[WIRE_HEADER_BYTES] = 0;
+            *frame.last_mut().unwrap() ^= 1;
+            assert!(decode(&frame, &mut ctx).is_err());
+        }
     }
 
     #[test]

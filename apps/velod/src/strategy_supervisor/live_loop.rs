@@ -107,7 +107,7 @@ pub(super) async fn supervise_async(
             );
             status.send_modify(|current| {
                 current.param_version = 1;
-                current.params = initial_params;
+                current.params = initial_params.clone();
                 current.param_schema = param_schema;
                 current.commands = registered_commands;
                 current.run_epoch = run_epoch;
@@ -157,7 +157,7 @@ pub(super) async fn supervise_async(
                     bar_type: bound_bar_type,
                     indicator_bars,
                     bar_type_table,
-                    initial_params: BTreeMap::new(),
+                    initial_params,
                 })
                 .await
             {

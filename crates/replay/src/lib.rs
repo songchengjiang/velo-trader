@@ -15,5 +15,6 @@ pub use decode::{
 pub use reader::{BATCH_SIZE, Frame, Level, ReplayError, ReplayReader};
 
 pub mod catalog;
+pub mod run;
 pub use batch::{MarketEvent, MarketMerge, Payload};
 pub use catalog::{Catalog, RequiredSource, Source};

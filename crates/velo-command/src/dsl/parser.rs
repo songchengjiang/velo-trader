@@ -72,6 +72,10 @@ impl<'a> Parser<'a> {
         let mut reduce_only = false;
         let mut condition = None;
         let mut instrument = None;
+        let account_scope = matches!(action, Action::CloseAll) && self.accept("--account");
+        if account_scope {
+            self.expect_end()?;
+        }
         let accepts_instrument = action.supports_explicit_trade_instrument()
             || matches!(
                 action,
@@ -80,7 +84,39 @@ impl<'a> Parser<'a> {
                 } | Action::Handover { .. }
             );
         while let Some(token) = self.peek() {
-            if token.is("for") && instrument.is_none() && accepts_instrument {
+            let launch = match &mut action {
+                Action::Strategy {
+                    command: StrategyCommand::Start { launch, .. },
+                }
+                | Action::Handover { launch, .. } => Some(launch),
+                _ => None,
+            };
+            if token.is("--bind")
+                && let Some(launch) = launch
+            {
+                if !launch.roles.is_empty() || instrument.is_some() || !launch.params.is_empty() {
+                    return Err(unexpected(token));
+                }
+                self.advance();
+                let value = self.identifier("a symbol or comma-separated role=SYMBOL mappings")?;
+                match crate::binding::BindingSpec::parse(value)
+                    .map_err(|e| DslError::new("invalid_argument", token.start, e))?
+                {
+                    crate::binding::BindingSpec::Single(symbol) => instrument = Some(symbol),
+                    crate::binding::BindingSpec::Roles(pairs) => launch.roles = pairs,
+                }
+            } else if self
+                .tokens
+                .get(self.position + 1)
+                .is_some_and(|next| next.is("="))
+                && let Some(launch) = launch
+            {
+                launch.params = self.key_value_args(false)?.0;
+                self.expect_end()?;
+            } else if token.is("for") && instrument.is_none() && accepts_instrument {
+                if launch.is_some_and(|a| !a.roles.is_empty()) {
+                    return Err(unexpected(token));
+                }
                 self.advance();
                 instrument = Some(self.venue_symbol()?.to_owned());
             } else if token.is("candle")
@@ -115,6 +151,21 @@ impl<'a> Parser<'a> {
                 return Err(unexpected(token));
             }
         }
+        if let Action::Strategy {
+            command: StrategyCommand::Start { target, launch, .. },
+        } = &action
+            && instrument.is_none()
+            && launch.roles.is_empty()
+            && !target.split_once('-').is_some_and(|(p, n)| {
+                p.parse::<u32>().is_ok() && n.len() >= 19 && n.parse::<u128>().is_ok()
+            })
+        {
+            return Err(DslError::new(
+                "instrument_required",
+                self.input.len(),
+                "strat start requires for <SYMBOL> or --bind <SYMBOL>",
+            ));
+        }
         reduce_only |= matches!(
             &action,
             Action::Close { .. }
@@ -129,6 +180,7 @@ impl<'a> Parser<'a> {
 
         Ok(CompiledCommand {
             action,
+            account_scope,
             instrument,
             condition,
             dependencies: self.dependencies.into_iter().collect(),
@@ -363,7 +415,11 @@ impl<'a> Parser<'a> {
                     .to_owned();
                 self.expect("to")?;
                 let to = self.identifier("a target strategy name")?.to_owned();
-                Action::Handover { from, to }
+                Action::Handover {
+                    from,
+                    to,
+                    launch: Default::default(),
+                }
             }
             ActionKind::CustomStrategyCommand => {
                 unreachable!("CustomStrategyCommand is parsed outside BUILTIN_ACTIONS")
@@ -865,8 +921,14 @@ impl<'a> Parser<'a> {
     }
 
     fn replay(&mut self) -> Result<ReplayCommand, DslError> {
-        let operation = self.next("input, account, start, pause, resume, stop, or status")?;
-        let command = if operation.is("input") {
+        let operation = self.next("load, input, account, start, pause, resume, stop, or status")?;
+        let command = if operation.is("load") {
+            ReplayCommand::Load {
+                path: self
+                    .identifier("a catalog directory or run manifest")?
+                    .into(),
+            }
+        } else if operation.is("input") {
             let path = self.next("a quoted Parquet path")?;
             if path.kind != Kind::Quoted || path.text.is_empty() {
                 return Err(DslError::new(
@@ -1011,6 +1073,7 @@ impl<'a> Parser<'a> {
         let target = self.identifier(expected)?.to_owned();
         Ok(match operation.text {
             "start" => StrategyCommand::Start {
+                launch: Default::default(),
                 target,
                 candle_interval: None,
             },

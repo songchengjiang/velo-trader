@@ -26,17 +26,22 @@ use std::{
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
     engine::BacktestEngine,
+    modules::{
+        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
+        SimulationModuleResult,
+    },
 };
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
-    msgbus::{self, TypedHandler, switchboard},
+    msgbus::{self, TypedHandler},
 };
+use nautilus_core::UnixNanos;
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::Account,
-    data::{Data, QuoteTick},
+    data::{Data, HasTsInit, QuoteTick},
     enums::{AccountType, BookType, OmsType, OrderSide, OrderStatus, PositionSide},
-    events::{AccountState, OrderEventAny, PositionEvent},
+    events::{AccountState, OrderEventAny},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
@@ -74,6 +79,8 @@ pub struct SimulatedVenueSpec {
 #[derive(Clone, Debug)]
 pub struct BacktestDataBatch {
     pub data: Vec<Data>,
+    /// Sequence metadata in quote delivery order (QuoteTick has no sequence field).
+    pub quote_frames: Vec<(InstrumentId, u64)>,
     pub first_time_ms: u64,
     pub last_time_ms: u64,
     pub frames: u64,
@@ -84,10 +91,17 @@ pub struct BacktestDataBatch {
 pub struct BacktestDecodedFrame {
     pub time_ms: u64,
     pub data: Vec<Data>,
+    /// Sequence metadata in quote delivery order (QuoteTick has no sequence field).
+    pub quote_frames: Vec<(InstrumentId, u64)>,
 }
 
 /// Streaming historical market-data reader consumed on `BacktestEngine`'s dedicated OS thread.
 pub trait BacktestDataStream {
+    /// Drain optional indicator history before reading the active stream.
+    fn next_warmup_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+        Ok(None)
+    }
+
     /// Reads the next chunked batch for full-speed batch backtesting.
     ///
     /// # Errors
@@ -107,6 +121,15 @@ pub trait BacktestDataStream {
 pub trait BacktestDataSource: Send + 'static {
     /// Returns the Nautilus instrument definition associated with this historical dataset.
     fn instrument(&self) -> &InstrumentAny;
+    fn instruments(&self) -> Vec<InstrumentAny> {
+        vec![self.instrument().clone()]
+    }
+    fn record_ledger(&self) -> bool {
+        false
+    }
+    fn validate_subscription(&self, _: &BridgeSubscriptions) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Opens a streaming reader over `parquet_path` in `[from_ms, to_ms)` with `chunk_frames`.
     ///
@@ -425,6 +448,8 @@ impl ReturnBucketAccumulator {
 pub struct BacktestSnapshot {
     pub instrument: Option<InstrumentAny>,
     pub quote: Option<QuoteTick>,
+    pub quotes: BTreeMap<InstrumentId, QuoteTick>,
+    pub ledger: Vec<serde_json::Value>,
     pub account: Option<AccountState>,
     pub orders: Vec<OrderStatusReport>,
     pub fills: Vec<FillReport>,
@@ -538,7 +563,9 @@ impl BacktestHostHandle {
         {
             anyhow::bail!("return_bucket_ms must be greater than zero");
         }
-        validate_spawn_config(&venue_cfg, source.instrument(), &cfg)?;
+        for inst in source.instruments() {
+            validate_spawn_config(&venue_cfg, &inst, &cfg)?;
+        }
 
         let initial_status = BacktestRunStatus {
             state: ReplayState::Running,
@@ -886,6 +913,13 @@ fn run_engine_thread(
         sim_cfg.maker_fee,
         sim_cfg.taker_fee,
     ));
+    let equity = Rc::new(PortfolioSampler::new(
+        &engine,
+        venue,
+        cfg.initial_balance.as_decimal(),
+        return_bucket_ms,
+        cfg.from_ms,
+    ));
     let nautilus_venue_cfg = NautilusSimulatedVenueConfig::builder()
         .venue(sim_cfg.venue)
         .oms_type(sim_cfg.oms_type)
@@ -894,16 +928,29 @@ fn run_engine_thread(
         .starting_balances(sim_cfg.starting_balances)
         .maybe_base_currency(sim_cfg.base_currency)
         .default_leverage(sim_cfg.default_leverage)
+        .bar_execution(false)
+        .trade_execution(false)
         .fee_model(fee_model)
+        .modules(vec![SimulationModuleHandle::from_rc(equity.clone())])
         .build();
     engine.add_venue(nautilus_venue_cfg?)?;
 
     let instrument = source.instrument().clone();
-    engine.add_instrument(&instrument)?;
+    let instruments = source.instruments();
+    for inst in &instruments {
+        engine.add_instrument(inst)?;
+    }
 
-    // Pre-mount permanent VeloManualDesk so interactive manual orders work inside replay.
+    // Pre-roll moves the kernel clock but cannot advance the active decision clock.
+    // Admission and every deferred desk action share this engine-thread timestamp.
+    let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
+    let control_time = Rc::new(Cell::new(window_open));
     let manual_desk = VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone(), None);
-    engine.add_strategy(manual_desk)?;
+    engine.add_strategy(manual_desk.with_replay(
+        instruments.iter().map(Instrument::id),
+        cfg.latency_ms,
+        Rc::clone(&control_time),
+    ))?;
 
     let replay_smart_orders: SharedReplaySmartOrders =
         Rc::new(RefCell::new(ReplaySmartOrders::new(cfg.risk_gate.clone())));
@@ -937,6 +984,13 @@ fn run_engine_thread(
                 factory.build_on_engine_thread_with_stop_flag(cache_rc, Arc::clone(stop_flag))
             }
         };
+        let built = built.and_then(|(mut handler, subs)| {
+            if let Err(e) = source.validate_subscription(&subs) {
+                handler.on_finish_with_context(Vec::new(), Vec::new());
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            Ok((handler, subs))
+        });
         let mount_res: anyhow::Result<()> = match built {
             Ok((mut handler, subscriptions)) => {
                 let run_epoch = handler.run_epoch();
@@ -999,6 +1053,31 @@ fn run_engine_thread(
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
         BacktestRunMode::Replay { .. } => 1,
     };
+    let ledger = Rc::new(RefCell::new(Vec::new()));
+    if source.record_ledger() {
+        let events = ledger.clone();
+        let mut order_ids = HashMap::new();
+        let mut next = 0u64;
+        let ids = RefCell::new(move |cid| {
+            *order_ids.entry(cid).or_insert_with(|| {
+                next += 1;
+                next
+            })
+        });
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |e: &OrderEventAny| {
+                let id = ids.borrow_mut()(e.client_order_id());
+                let mut entry = serde_json::json!({"time_ns":e.ts_event().as_u64(),"instrument":e.instrument_id(),"strategy":e.strategy_id(),"order":id,"event":format!("{:?}",e.event_type())});
+                if let OrderEventAny::Filled(f) = e {
+                    entry["fill"] =
+                        serde_json::json!([f.order_side, f.last_qty, f.last_px, f.commission]);
+                }
+                events.borrow_mut().push(entry);
+            }),
+            None,
+        );
+    }
     let mut batcher =
         match source.open_stream(&cfg.parquet_path, cfg.from_ms, cfg.to_ms, chunk_size) {
             Ok(stream) => stream,
@@ -1018,12 +1097,6 @@ fn run_engine_thread(
     let mut total_frames = 0u64;
     let mut first_time_ms: Option<u64> = None;
     let mut last_time_ms: Option<u64> = None;
-    let (max_drawdown, return_tracker) = track_drawdown(
-        &engine,
-        instrument.id(),
-        cfg.initial_balance.as_decimal(),
-        return_bucket_ms,
-    );
     let mut stopped_reply: Option<oneshot::Sender<Result<BacktestRunStatus, CommandError>>> = None;
     let mut was_stopped = false;
     let mut ran_any_chunk = false;
@@ -1041,7 +1114,37 @@ fn run_engine_thread(
         );
     }
 
+    // Pre-roll runs at full speed before any controls, manual dispatch, strategy
+    // callbacks or scorekeeping. Feed the same ordered data to indicators and
+    // the exchange so the first active event sees the warmed market state.
+    let warmup = (|| -> anyhow::Result<()> {
+        while let Some(batch) = batcher.next_warmup_batch()? {
+            if stop_flag.load(Ordering::Acquire) {
+                was_stopped = true;
+                break;
+            }
+            anyhow::ensure!(
+                batch.last_time_ms < cfg.from_ms,
+                "warmup crossed trading start"
+            );
+            for id in &mounted_strategy_ids {
+                let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
+                    .ok_or_else(|| anyhow::anyhow!("missing warmup strategy {id}"))?;
+                bridge.warmup(&batch.data)?;
+            }
+            engine.add_data(batch.data, None, false, true)?;
+            engine.run(None, None, None, true)?;
+            engine.clear_data();
+            ran_any_chunk = true;
+        }
+        Ok(())
+    })();
+    if let Err(err) = warmup {
+        run_error = Some(err);
+    }
+
     match &cfg.mode {
+        _ if run_error.is_some() || was_stopped => {}
         BacktestRunMode::Batch { .. } => loop {
             let batch = match batcher.next_batch() {
                 Ok(Some(batch)) => batch,
@@ -1106,7 +1209,14 @@ fn run_engine_thread(
                 break;
             }
 
+            if total_frames == 0
+                && let Err(err) = open_trading_window(&mounted_strategy_ids, window_open)
+            {
+                run_error = Some(err);
+                break;
+            }
             // Rust's sort_by_key is stable: preserves [BookDeltas, Quote] and equal-ms file order.
+            stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
             if let Err(err) = engine.add_data(batch.data, None, false, true) {
                 run_error = Some(err);
                 break;
@@ -1142,6 +1252,11 @@ fn run_engine_thread(
                     None
                 }
             };
+            if pending_frame.is_some()
+                && let Err(err) = open_trading_window(&mounted_strategy_ids, window_open)
+            {
+                run_error = Some(err);
+            }
 
             while run_error.is_none() {
                 if stop_flag.load(Ordering::Acquire) {
@@ -1231,7 +1346,7 @@ fn run_engine_thread(
                                         stamps: Rc::clone(&order_instance_stamps),
                                         smart_orders_allowed,
                                     };
-                                    let bridge =
+                                    let mut bridge =
                                         VeloStrategyBridge::new_backtest_with_activation_gate(
                                             id,
                                             subscriptions,
@@ -1243,6 +1358,15 @@ fn run_engine_thread(
                                         )
                                         .with_instance_filter(filter)
                                         .with_replay_smart_orders(Rc::clone(&replay_smart_orders));
+                                    // A new mount decides at the current Replay control time.
+                                    if let Err(err) = bridge.start_handler_at(control_time.get()) {
+                                        bridge.finish_unstarted_backtest();
+                                        let _ = reply.send(Err(CommandError::new(
+                                            "strategy_attach_failed",
+                                            err.to_string(),
+                                        )));
+                                        continue;
+                                    }
                                     engine.add_strategy(bridge).map_err(|e| {
                                         CommandError::new("strategy_attach_failed", e.to_string())
                                     })
@@ -1263,11 +1387,10 @@ fn run_engine_thread(
                             let _ = reply.send(res);
                         }
                         BacktestControl::PollStrategyControls { strategy_id, reply } => {
-                            let ts_ns = engine.kernel().clock.borrow().timestamp_ns().as_u64();
                             if let Some(mut bridge) =
                                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
                             {
-                                bridge.poll_backtest_controls(ts_ns);
+                                bridge.poll_backtest_controls(control_time.get().as_u64());
                                 let _ = reply.send(Ok(()));
                             } else {
                                 let _ = reply.send(Err(CommandError::new(
@@ -1282,18 +1405,12 @@ fn run_engine_thread(
                                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
                             {
                                 let (owner_epoch, run_epoch) = bridge.backtest_instance_epochs();
-                                let now_ms = if ran_any_chunk {
-                                    engine.kernel().clock.borrow().timestamp_ns().as_u64()
-                                        / 1_000_000
-                                } else {
-                                    last_time_ms.unwrap_or(cfg.from_ms)
-                                };
                                 let paused =
                                     replay_smart_orders.borrow_mut().pause_strategy_parents(
                                         strategy_id,
                                         owner_epoch,
                                         run_epoch,
-                                        now_ms,
+                                        control_time.get().as_millis(),
                                     );
                                 paused_any = !paused.is_empty();
                             }
@@ -1306,7 +1423,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1320,18 +1437,12 @@ fn run_engine_thread(
                                 try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
                             {
                                 let (owner_epoch, run_epoch) = bridge.backtest_instance_epochs();
-                                let now_ms = if ran_any_chunk {
-                                    engine.kernel().clock.borrow().timestamp_ns().as_u64()
-                                        / 1_000_000
-                                } else {
-                                    last_time_ms.unwrap_or(cfg.from_ms)
-                                };
                                 let summaries =
                                     replay_smart_orders.borrow_mut().resume_strategy_parents(
                                         strategy_id,
                                         owner_epoch,
                                         run_epoch,
-                                        now_ms,
+                                        control_time.get().as_millis(),
                                         &cfg.risk_gate,
                                     );
                                 resumed_any = !summaries.is_empty();
@@ -1348,7 +1459,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1444,7 +1555,7 @@ fn run_engine_thread(
                                             first_time_ms,
                                             last_time_ms,
                                             total_frames,
-                                            max_drawdown.get(),
+                                            equity.max_drawdown.get(),
                                             &telemetries,
                                             replay_smart_orders.borrow().summaries(),
                                         );
@@ -1519,7 +1630,7 @@ fn run_engine_thread(
                                     first_time_ms,
                                     last_time_ms,
                                     total_frames,
-                                    max_drawdown.get(),
+                                    equity.max_drawdown.get(),
                                     &telemetries,
                                     replay_smart_orders.borrow().summaries(),
                                 );
@@ -1533,16 +1644,42 @@ fn run_engine_thread(
                             instrument: inst_q,
                             reply,
                         } => {
-                            let now_ms = last_time_ms.unwrap_or(cfg.from_ms);
+                            let parent_instrument = match &command.action {
+                                Action::CancelAlgo { parent_id } => replay_smart_orders
+                                    .borrow()
+                                    .parents
+                                    .get(parent_id)
+                                    .map(|p| p.instrument_id.clone()),
+                                _ => None,
+                            };
+                            let selected = command
+                                .instrument
+                                .as_deref()
+                                .or(inst_q.as_deref())
+                                .or(parent_instrument.as_deref())
+                                .and_then(|q| {
+                                    instruments.iter().find(|inst| {
+                                        validate_historical_instrument(inst, q).is_ok()
+                                    })
+                                });
+                            if selected.is_none()
+                                && !matches!(command.action, Action::Halt | Action::Resume)
+                            {
+                                let _ = reply.send(Err(CommandError::new(
+                                    "instrument_required",
+                                    "Select a valid replay instrument",
+                                )));
+                                continue;
+                            }
                             let res = execute_backtest_manual_command(
                                 &mut engine,
                                 venue,
-                                &instrument,
+                                selected.unwrap_or(&instrument),
                                 &cfg.risk_gate,
                                 &replay_smart_orders,
                                 &pending_algo_events,
-                                now_ms,
-                                ran_any_chunk,
+                                control_time.get(),
+                                total_frames > 0,
                                 &command,
                                 inst_q.as_deref(),
                             );
@@ -1554,7 +1691,7 @@ fn run_engine_thread(
                                 first_time_ms,
                                 last_time_ms,
                                 total_frames,
-                                max_drawdown.get(),
+                                equity.max_drawdown.get(),
                                 &telemetries,
                                 replay_smart_orders.borrow().summaries(),
                             );
@@ -1594,6 +1731,8 @@ fn run_engine_thread(
                 }
 
                 let frame_time_ms = frame.time_ms;
+                stage_quote_frames(&mounted_strategy_ids, &frame.quote_frames);
+                let target = frame.quote_frames.first().map(|(id, _)| *id);
                 let data = frame.data;
                 if let Err(err) = engine.add_data(data, None, false, true) {
                     run_error = Some(err);
@@ -1611,16 +1750,21 @@ fn run_engine_thread(
                 }
                 last_time_ms = Some(frame_time_ms);
                 total_frames += 1;
+                control_time.set(engine.kernel().clock.borrow().timestamp_ns());
 
-                drive_manual_replay_smart_orders(
-                    &replay_smart_orders,
-                    &mut engine,
-                    &instrument,
-                    &cfg.risk_gate,
-                    &pending_algo_events,
-                    frame_time_ms,
-                    true,
-                );
+                if let Some(target) =
+                    target.and_then(|id| instruments.iter().find(|i| i.id() == id))
+                {
+                    drive_manual_replay_smart_orders(
+                        &replay_smart_orders,
+                        &mut engine,
+                        target,
+                        &cfg.risk_gate,
+                        &pending_algo_events,
+                        control_time.get(),
+                        true,
+                    );
+                }
 
                 let live_snap = capture_snapshot(
                     &engine,
@@ -1630,7 +1774,7 @@ fn run_engine_thread(
                     first_time_ms,
                     last_time_ms,
                     total_frames,
-                    max_drawdown.get(),
+                    equity.max_drawdown.get(),
                     &telemetries,
                     replay_smart_orders.borrow().summaries(),
                 );
@@ -1678,14 +1822,21 @@ fn run_engine_thread(
         first_time_ms,
         last_time_ms,
         total_frames,
-        max_drawdown.get(),
+        equity.max_drawdown.get(),
         &telemetries,
         replay_smart_orders.borrow().summaries(),
     );
-    if let Some(tracker) = return_tracker.as_ref() {
-        let final_equity = final_snap.summary.final_equity.map(|m| m.as_decimal());
-        final_snap.return_stats = Some(tracker.borrow_mut().finalize(final_equity));
+    // end() settles trailing fills and fees. Use that same closing equity for
+    // the final observation, including when the entire run had just one timestamp.
+    if let (Some(ts), Some(closing)) = (equity.pending_ts.take(), final_snap.summary.final_equity) {
+        equity.record(ts, closing.as_decimal());
+        final_snap.summary.max_drawdown = equity.max_drawdown.get().normalize();
     }
+    final_snap.return_stats = equity
+        .returns
+        .take()
+        .map(|mut tracker| tracker.finalize(None));
+    final_snap.ledger = std::mem::take(&mut *ledger.borrow_mut());
     let summary = final_snap.summary.clone();
     *snapshot.lock().unwrap() = final_snap;
 
@@ -1736,105 +1887,120 @@ fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
     }
 }
 
-fn track_drawdown(
-    engine: &BacktestEngine,
-    instrument_id: InstrumentId,
-    initial_equity: Decimal,
-    return_bucket_ms: Option<u64>,
-) -> (
-    Rc<Cell<Decimal>>,
-    Option<Rc<RefCell<ReturnBucketAccumulator>>>,
-) {
-    let cache = engine.kernel().cache.clone();
-    let portfolio = engine.kernel().portfolio.clone();
-    let peak_equity = Cell::new(initial_equity);
-    let max_drawdown = Rc::new(Cell::new(Decimal::ZERO));
-    let drawdown = max_drawdown.clone();
-    let last_sample = Rc::new(Cell::new(None));
-    let last_equity = Cell::new(initial_equity);
-    let return_tracker = return_bucket_ms.map(|ms| {
-        Rc::new(RefCell::new(ReturnBucketAccumulator::new(
-            ms,
-            initial_equity,
-        )))
-    });
-    let tracker_cb = return_tracker.clone();
-    let venue = instrument_id.venue;
-    let currency = Currency::USDC();
-    let position_sample = last_sample.clone();
-    msgbus::subscribe_position_events(
-        "events.position.*".into(),
-        TypedHandler::from(move |event: &PositionEvent| {
-            if event.instrument_id() == instrument_id {
-                position_sample.set(None);
-            }
-        }),
-        None,
-    );
-    let handler = TypedHandler::from(move |quote: &QuoteTick| {
-        // The historical engine has one simulated account and one instrument. Only its
-        // current quote prices, position changes and total cash can change its equity.
-        let (account_id, balance, has_positions) = {
-            let cache = cache.borrow();
-            let Some(account) = cache.account_for_venue(&venue) else {
-                return;
-            };
-            (
-                account.id(),
-                account.balance_total(Some(currency)),
-                cache.positions_open_count(None, None, None, None, None) > 0,
-            )
-        };
-        let mark = has_positions.then_some((
-            quote.bid_price,
-            quote.ask_price,
-            quote.bid_size.is_positive(),
-            quote.ask_size.is_positive(),
-        ));
-        let sample = (balance, mark);
-        if last_sample.get() == Some(sample) {
-            if let Some(tracker) = tracker_cb.as_ref() {
-                tracker
-                    .borrow_mut()
-                    .record_equity(quote.ts_event.as_u64() / 1_000_000, last_equity.get());
-            }
-            return;
-        }
+fn open_trading_window(ids: &[StrategyId], start: UnixNanos) -> anyhow::Result<()> {
+    for id in ids {
+        let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
+            .ok_or_else(|| anyhow::anyhow!("missing strategy {id} at window open"))?;
+        bridge.open_trading_window(start)?;
+    }
+    Ok(())
+}
 
-        let unreal = if has_positions {
-            portfolio.borrow_mut().unrealized_pnl_for_account(
-                &instrument_id,
-                None,
-                Some(&account_id),
-                None,
-            )
-        } else {
-            Some(Money::zero(currency))
-        };
-        // Recheck valuation on the next quote when the portfolio could not price the position.
-        last_sample.set(unreal.map(|_| sample));
-        let unreal = unreal
-            .filter(|pnl| pnl.currency == currency)
-            .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
-        let total = balance.map_or(Decimal::ZERO, |cash| cash.as_decimal());
-        let equity = total + unreal;
-        last_equity.set(equity);
-        let peak = peak_equity.get().max(equity);
-        peak_equity.set(peak);
-        drawdown.set(drawdown.get().max(peak - equity));
-        if let Some(tracker) = tracker_cb.as_ref() {
-            tracker
-                .borrow_mut()
-                .record_equity(quote.ts_event.as_u64() / 1_000_000, equity);
+fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
+    for id in ids {
+        if let Some(mut bridge) = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner()) {
+            bridge.stage_quote_frames(frames);
         }
-    });
-    // Each quote follows its book and runs after the portfolio's priority-10 quote handler.
-    msgbus::subscribe_quotes(
-        switchboard::get_quotes_topic(instrument_id).into(),
-        handler,
-        None,
-    );
-    (max_drawdown, return_tracker)
+    }
+}
+
+/// Streaming runs can end a chunk in the middle of a portfolio timestamp.
+/// Retain only its time, never a partially marked equity or an intra-timestamp peak.
+struct PortfolioSampler {
+    from_ms: u64,
+    pending_ts: Cell<Option<UnixNanos>>,
+    current_equity: Box<dyn Fn() -> Option<Decimal>>,
+    peak_equity: Cell<Decimal>,
+    max_drawdown: Cell<Decimal>,
+    returns: RefCell<Option<ReturnBucketAccumulator>>,
+}
+
+impl PortfolioSampler {
+    fn new(
+        engine: &BacktestEngine,
+        venue: Venue,
+        initial_equity: Decimal,
+        return_bucket_ms: Option<u64>,
+        from_ms: u64,
+    ) -> Self {
+        let cache = engine.kernel().cache.clone();
+        let portfolio = engine.kernel().portfolio.clone();
+        let currency = Currency::USDC();
+        let current_equity = move || {
+            let cache = cache.borrow();
+            let account = cache.account_for_venue(&venue)?;
+            let balance = account.balance_total(Some(currency))?.as_decimal();
+            if cache.positions_open_count(None, None, None, None, None) == 0 {
+                return Some(balance);
+            }
+            let unreal = portfolio
+                .borrow_mut()
+                .unrealized_pnls(&venue, Some(&account.id()), None)
+                .and_then(|p| p.get(&currency).copied())
+                .map_or(Decimal::ZERO, |pnl| pnl.as_decimal());
+            Some(balance + unreal)
+        };
+        Self {
+            from_ms,
+            pending_ts: Cell::new(None),
+            current_equity: Box::new(current_equity),
+            peak_equity: Cell::new(initial_equity),
+            max_drawdown: Cell::new(Decimal::ZERO),
+            returns: RefCell::new(
+                return_bucket_ms.map(|ms| ReturnBucketAccumulator::new(ms, initial_equity)),
+            ),
+        }
+    }
+
+    fn record(&self, ts: UnixNanos, equity: Decimal) {
+        let peak = self.peak_equity.get().max(equity);
+        self.peak_equity.set(peak);
+        self.max_drawdown
+            .set(self.max_drawdown.get().max(peak - equity));
+        if let Some(tracker) = self.returns.borrow_mut().as_mut() {
+            tracker.record_equity(ts.as_u64() / 1_000_000, equity);
+        }
+    }
+}
+
+impl SimulationModule for PortfolioSampler {
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        // The venue sees every book, quote, trade and bar before matching or
+        // updating the cache. ts_init is visibility time, including delayed bars.
+        let next = data.ts_init();
+        if next.as_millis() < self.from_ms {
+            return Ok(());
+        }
+        if let Some(previous) = self.pending_ts.get() {
+            if next <= previous {
+                return Ok(());
+            }
+            if let Some(equity) = (self.current_equity)() {
+                self.record(previous, equity);
+            }
+        }
+        self.pending_ts.set(Some(next));
+        Ok(())
+    }
+
+    fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
+        // Nautilus also calls process on chunk exhaustion, even if the next
+        // chunk continues this timestamp. This observer never adjusts cash.
+        Ok(SimulationModuleResult::NotReady)
+    }
+
+    fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self) -> anyhow::Result<()> {
+        self.pending_ts.set(None);
+        Ok(())
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1855,6 +2021,11 @@ fn capture_snapshot(
     let mut portfolio = kernel.portfolio.borrow_mut();
     let ts_now = kernel.clock.borrow().timestamp_ns();
 
+    let quotes = cache
+        .instruments(&venue, None)
+        .into_iter()
+        .filter_map(|inst| cache.quote(&inst.id()).map(|q| (inst.id(), *q)))
+        .collect();
     let quote = cache.quote(&instrument.id()).copied();
     let account_obj = cache.account_for_venue(&venue);
     let default_account_id = account_obj
@@ -1998,6 +2169,8 @@ fn capture_snapshot(
     BacktestSnapshot {
         instrument: Some(instrument.clone()),
         quote,
+        quotes,
+        ledger: Vec::new(),
         account,
         orders,
         fills,
@@ -2015,17 +2188,21 @@ pub fn validate_historical_instrument(
 ) -> Result<(), CommandError> {
     let trimmed = query.trim();
     let id = instrument.id();
-    if instrument
-        .raw_symbol()
-        .as_str()
-        .eq_ignore_ascii_case(trimmed)
-        || id.to_string().eq_ignore_ascii_case(trimmed)
-        || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
-        || id
-            .symbol
+    // A canonical selection must not match a different market by case or raw symbol.
+    let matches = if trimmed.contains('.') {
+        id.to_string() == query
+    } else {
+        instrument
+            .raw_symbol()
             .as_str()
-            .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
-    {
+            .eq_ignore_ascii_case(trimmed)
+            || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
+            || id
+                .symbol
+                .as_str()
+                .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
+    };
+    if matches {
         return Ok(());
     }
     Err(CommandError::new(
@@ -2894,8 +3071,9 @@ impl ReplaySmartOrders {
         instrument: &InstrumentAny,
         risk_gate: &RiskAdmissionGate,
         pending_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
-        now_ms: u64,
+        decision: UnixNanos,
     ) -> bool {
+        let now_ms = decision.as_millis();
         let mut acted = false;
         let quote_tick = engine
             .kernel()
@@ -3040,7 +3218,7 @@ impl ReplaySmartOrders {
                 self.release_reserved_parent(risk_gate, &parent_id);
             }
             if self.execute_actions(
-                engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
+                engine, instrument, risk_gate, &parent_id, actions, quote_tick, decision,
             ) {
                 acted = true;
             }
@@ -3053,7 +3231,7 @@ impl ReplaySmartOrders {
         engine: &BacktestEngine,
         instrument: &InstrumentAny,
         risk_gate: &RiskAdmissionGate,
-        now_ms: u64,
+        decision: UnixNanos,
     ) -> bool {
         let quote_tick = engine
             .kernel()
@@ -3065,13 +3243,17 @@ impl ReplaySmartOrders {
         let ids: Vec<String> = self
             .parents
             .iter()
-            .filter(|(_, p)| p.status == SmartOrderStatus::Active && !p.is_strategy_owned())
+            .filter(|(_, p)| {
+                p.status == SmartOrderStatus::Active
+                    && !p.is_strategy_owned()
+                    && p.instrument_id == instrument.id().to_string()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut acted = false;
         for parent_id in ids {
             let (actions, release_parent) = if let Some(parent) = self.parents.get_mut(&parent_id) {
-                let actions = parent.on_tick(now_ms, market_quote);
+                let actions = parent.on_tick(decision.as_millis(), market_quote);
                 (actions, parent.status.is_terminal() && !parent.reduce_only)
             } else {
                 (Vec::new(), false)
@@ -3080,7 +3262,7 @@ impl ReplaySmartOrders {
                 self.release_reserved_parent(risk_gate, &parent_id);
             }
             if self.execute_actions(
-                engine, instrument, risk_gate, &parent_id, actions, quote_tick, now_ms,
+                engine, instrument, risk_gate, &parent_id, actions, quote_tick, decision,
             ) {
                 acted = true;
             }
@@ -3097,14 +3279,14 @@ impl ReplaySmartOrders {
         parent_id: &str,
         actions: Vec<SmartOrderAction>,
         quote_tick: Option<QuoteTick>,
-        now_ms: u64,
+        decision: UnixNanos,
     ) -> bool {
         if actions.is_empty() {
             return false;
         }
         let mut acted = false;
         let kernel = engine.kernel();
-        let ts_now = kernel.clock.borrow().timestamp_ns();
+        let now_ms = decision.as_millis();
         let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
 
         for action in actions {
@@ -3127,7 +3309,7 @@ impl ReplaySmartOrders {
                         instrument,
                         &action,
                         quote_tick,
-                        ts_now,
+                        decision,
                     );
                     let (order, params, notional) = match built {
                         Ok(v) => v,
@@ -3239,7 +3421,11 @@ impl ReplaySmartOrders {
                 SmartOrderAction::CancelChild { client_order_id } => {
                     let cid = ClientOrderId::from(client_order_id.as_str());
                     let existing = kernel.cache.borrow().order(&cid).map(|o| (*o).clone());
-                    let Some(order) = existing else {
+                    let withdrawn = existing.is_none();
+                    let Some(order) = existing.or_else(|| {
+                        try_get_actor_unchecked::<VeloManualDesk>(&key)?
+                            .withdraw_replay_child(instrument.id(), cid)
+                    }) else {
                         if let Some(parent) = self.parents.get_mut(parent_id) {
                             parent.awaiting_cancel_confirm = false;
                             parent.last_error = Some(format!(
@@ -3249,7 +3435,7 @@ impl ReplaySmartOrders {
                         }
                         continue;
                     };
-                    if order.is_closed() {
+                    if withdrawn || order.is_closed() {
                         if let Some(track) = self.children.remove(&cid) {
                             let unfilled = (track.allocated_notional - track.filled_notional)
                                 .max(Decimal::ZERO);
@@ -3281,7 +3467,7 @@ impl ReplaySmartOrders {
                         if !follow.is_empty() {
                             acted |= self.execute_actions(
                                 engine, instrument, risk_gate, parent_id, follow, quote_tick,
-                                now_ms,
+                                decision,
                             );
                         }
                         continue;
@@ -3343,20 +3529,21 @@ fn drive_manual_replay_smart_orders(
     instrument: &InstrumentAny,
     risk_gate: &RiskAdmissionGate,
     pending_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
-    now_ms: u64,
-    ran_any_chunk: bool,
+    decision: UnixNanos,
+    has_active_frame: bool,
 ) {
     for _ in 0..4 {
         let did_work = {
             let mut so = replay_smart_orders.borrow_mut();
-            let mut acted = so.drain_events(engine, instrument, risk_gate, pending_events, now_ms);
-            acted |= so.tick_active(engine, instrument, risk_gate, now_ms);
+            let mut acted =
+                so.drain_events(engine, instrument, risk_gate, pending_events, decision);
+            acted |= so.tick_active(engine, instrument, risk_gate, decision);
             acted
         };
         if !did_work {
             break;
         }
-        if ran_any_chunk {
+        if has_active_frame {
             settle_replay_at_current_ts(engine);
         } else {
             break;
@@ -3367,8 +3554,29 @@ fn drive_manual_replay_smart_orders(
         instrument,
         risk_gate,
         pending_events,
-        now_ms,
+        decision,
     );
+}
+
+// A resting order can fill before the desk dispatches the cancel on an
+// eligible book. Use the same unconfirmed receipt for one or many orders.
+fn queued_replay_cancels(order_ids: impl IntoIterator<Item = String>) -> CancelBatchResult {
+    let items: Vec<_> = order_ids
+        .into_iter()
+        .map(|order_id| CancelBatchItem {
+            order_id,
+            status: CancelBatchStatus::Unknown,
+            message: Some("Replay cancel queued for the next eligible book".into()),
+        })
+        .collect();
+    CancelBatchResult {
+        canceled: 0,
+        rejected: 0,
+        unknown: items.len(),
+        not_sent: 0,
+        omitted: 0,
+        items,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3379,11 +3587,12 @@ fn execute_backtest_manual_command(
     risk_gate: &RiskAdmissionGate,
     replay_smart_orders: &SharedReplaySmartOrders,
     pending_algo_events: &Rc<RefCell<VecDeque<OrderEventAny>>>,
-    now_ms: u64,
-    ran_any_chunk: bool,
+    decision: UnixNanos,
+    has_active_frame: bool,
     command: &CompiledCommand,
     instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
+    let now_ms = decision.as_millis();
     if let Some(query) = command.instrument.as_deref().or(instrument_query) {
         validate_historical_instrument(instrument, query)?;
     }
@@ -3413,8 +3622,8 @@ fn execute_backtest_manual_command(
                 instrument,
                 risk_gate,
                 pending_algo_events,
-                now_ms,
-                ran_any_chunk,
+                decision,
+                has_active_frame,
             );
             result.exchange = Some(ExchangeResult::RiskStatus(status));
             return Ok(result);
@@ -3434,6 +3643,12 @@ fn execute_backtest_manual_command(
                         format!("Smart order {parent_id:?} not found"),
                     )
                 })?;
+                if parent.instrument_id != instrument.id().to_string() {
+                    return Err(CommandError::new(
+                        "instrument_mismatch",
+                        "Different smart order instrument",
+                    ));
+                }
                 let actions = parent.request_cancel(now_ms);
                 (
                     actions,
@@ -3448,16 +3663,16 @@ fn execute_backtest_manual_command(
                     .release_reserved_parent(risk_gate, parent_id);
             }
             let acted = replay_smart_orders.borrow_mut().execute_actions(
-                engine, instrument, risk_gate, parent_id, actions, quote_tick, now_ms,
+                engine, instrument, risk_gate, parent_id, actions, quote_tick, decision,
             );
-            if acted && ran_any_chunk {
+            if acted && has_active_frame {
                 settle_replay_at_current_ts(engine);
                 let _ = replay_smart_orders.borrow_mut().drain_events(
                     engine,
                     instrument,
                     risk_gate,
                     pending_algo_events,
-                    now_ms,
+                    decision,
                 );
             }
             let summary = replay_smart_orders
@@ -3468,7 +3683,7 @@ fn execute_backtest_manual_command(
             return Ok(result);
         }
         Action::Chase { .. } | Action::Swarm { .. } | Action::Twap { .. } => {
-            let (quote, avail_balance, open_pos, ts_now) = {
+            let (quote, avail_balance, open_pos) = {
                 let kernel = engine.kernel();
                 let cache = kernel.cache.borrow();
                 let quote = cache.quote(&instrument.id()).copied();
@@ -3487,7 +3702,7 @@ fn execute_backtest_manual_command(
                         };
                         (side, p.quantity.as_decimal().abs())
                     });
-                (quote, avail, pos, kernel.clock.borrow().timestamp_ns())
+                (quote, avail, pos)
             };
             let plan_ctx = PlanContext {
                 trader_id: engine.trader_id(),
@@ -3497,7 +3712,7 @@ fn execute_backtest_manual_command(
                 mark_price: None,
                 available_quote_balance: avail_balance,
                 open_position_qty: open_pos,
-                ts_init: ts_now,
+                ts_init: decision,
             };
             let parent_id = replay_smart_orders.borrow_mut().next_parent_id();
             let account_id = format!("{venue}-001");
@@ -3545,8 +3760,8 @@ fn execute_backtest_manual_command(
                 instrument,
                 risk_gate,
                 pending_algo_events,
-                now_ms,
-                ran_any_chunk,
+                decision,
+                has_active_frame,
             );
             let summary = replay_smart_orders
                 .borrow()
@@ -3557,9 +3772,9 @@ fn execute_backtest_manual_command(
         }
         Action::Cancel { order_id } => {
             let kernel = engine.kernel();
+            let cid = ClientOrderId::from(order_id.as_str());
             let order = {
                 let cache = kernel.cache.borrow();
-                let cid = ClientOrderId::from(order_id.as_str());
                 cache
                     .order(&cid)
                     .or_else(|| {
@@ -3567,9 +3782,6 @@ fn execute_backtest_manual_command(
                         cache.order(cache.client_order_id(&venue_id)?)
                     })
                     .map(|o| (*o).clone())
-                    .ok_or_else(|| {
-                        CommandError::new("order_not_found", format!("Order {order_id} not found"))
-                    })?
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
@@ -3578,10 +3790,39 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            drop(
-                desk.cancel_manual_order(&order, None)
-                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
-            );
+            if let Some(order) = order {
+                if order.instrument_id() != instrument.id() {
+                    return Err(CommandError::new(
+                        "instrument_mismatch",
+                        "Different order instrument",
+                    ));
+                }
+                if !order.is_closed() {
+                    drop(
+                        desk.cancel_manual_order(&order, None)
+                            .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
+                    );
+                    result.exchange = Some(ExchangeResult::CancelBatch(queued_replay_cancels([
+                        order_id.to_string(),
+                    ])));
+                    return Ok(result);
+                }
+                if order.status() != OrderStatus::Canceled {
+                    return Err(CommandError::new(
+                        "cancel_failed",
+                        format!("Order {order_id} is already {}", order.status()),
+                    ));
+                }
+            } else if replay_smart_orders.borrow().children.contains_key(&cid)
+                || desk
+                    .withdraw_replay_manual_orders(instrument.id(), |id| id == cid)
+                    .is_empty()
+            {
+                return Err(CommandError::new(
+                    "order_not_found",
+                    format!("Order {order_id} not found"),
+                ));
+            }
             result.exchange = Some(ExchangeResult::Cancel(CancelResult {
                 order_id: order_id.to_string(),
             }));
@@ -3589,13 +3830,14 @@ fn execute_backtest_manual_command(
         }
         Action::CancelAll => {
             let kernel = engine.kernel();
-            let cids: Vec<ClientOrderId> = {
+            let mut batch = {
                 let cache = kernel.cache.borrow();
-                cache
-                    .orders_open(None, Some(&instrument.id()), None, None, None)
-                    .into_iter()
-                    .map(|o| o.client_order_id())
-                    .collect()
+                queued_replay_cancels(
+                    cache
+                        .orders_open(None, Some(&instrument.id()), None, None, None)
+                        .into_iter()
+                        .map(|order| order.client_order_id().to_string()),
+                )
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
@@ -3604,31 +3846,30 @@ fn execute_backtest_manual_command(
                     "VeloManualDesk is not registered in BacktestEngine",
                 )
             })?;
-            desk.cancel_all_manual_orders(instrument.id(), None)
-                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
-            let items: Vec<CancelBatchItem> = cids
-                .into_iter()
-                .map(|cid| CancelBatchItem {
+            let smart_orders = replay_smart_orders.borrow();
+            let withdrawn = desk.withdraw_replay_manual_orders(instrument.id(), |cid| {
+                !smart_orders.children.contains_key(&cid)
+            });
+            if batch.unknown > 0 {
+                desk.cancel_all_manual_orders(instrument.id(), None)
+                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            }
+            batch.canceled = withdrawn.len();
+            batch
+                .items
+                .extend(withdrawn.into_iter().map(|cid| CancelBatchItem {
                     order_id: cid.to_string(),
                     status: CancelBatchStatus::Canceled,
                     message: None,
-                })
-                .collect();
-            result.exchange = Some(ExchangeResult::CancelBatch(CancelBatchResult {
-                canceled: items.len(),
-                rejected: 0,
-                unknown: 0,
-                not_sent: 0,
-                omitted: 0,
-                items,
-            }));
+                }));
+            result.exchange = Some(ExchangeResult::CancelBatch(batch));
             return Ok(result);
         }
         _ => {}
     }
 
     let kernel = engine.kernel();
-    let (quote, avail_balance, open_pos, ts_now) = {
+    let (quote, avail_balance, open_pos) = {
         let cache = kernel.cache.borrow();
         let quote = cache.quote(&instrument.id()).copied();
         let avail = cache
@@ -3646,7 +3887,7 @@ fn execute_backtest_manual_command(
                 };
                 (side, p.quantity.as_decimal().abs())
             });
-        (quote, avail, pos, kernel.clock.borrow().timestamp_ns())
+        (quote, avail, pos)
     };
 
     let plan_ctx = PlanContext {
@@ -3657,7 +3898,7 @@ fn execute_backtest_manual_command(
         mark_price: None,
         available_quote_balance: avail_balance,
         open_position_qty: open_pos,
-        ts_init: ts_now,
+        ts_init: decision,
     };
 
     let planned = OrderPlanner::plan(command, &plan_ctx)?;
@@ -3672,7 +3913,12 @@ fn execute_backtest_manual_command(
                 let cache = kernel.cache.borrow();
                 risk_gate.admit(&cache, &risk)?;
             }
-            let cid = order.client_order_id();
+            // A replay receipt confirms admission only. The desk owns the
+            // initialized order until its target market becomes eligible.
+            let report = crate::backtest_strategy_core::order_to_status_report(
+                &order,
+                AccountId::from(format!("{venue}-001").as_str()),
+            );
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
                 CommandError::new(
                     "internal",
@@ -3683,34 +3929,7 @@ fn execute_backtest_manual_command(
                 desk.submit_manual_order(order, None, None, params)
                     .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?,
             );
-            drop(desk);
-
-            let cache = kernel.cache.borrow();
-            if let Some(o) = cache.order(&cid) {
-                let acc_id = o
-                    .account_id()
-                    .unwrap_or_else(|| AccountId::from(format!("{venue}-001").as_str()));
-                let vid = o
-                    .venue_order_id()
-                    .unwrap_or_else(|| VenueOrderId::from(cid.as_str()));
-                let report = OrderStatusReport::new(
-                    acc_id,
-                    o.instrument_id(),
-                    Some(cid),
-                    vid,
-                    Some(o.order_side()),
-                    o.order_type(),
-                    o.time_in_force(),
-                    o.status(),
-                    o.quantity(),
-                    o.filled_qty(),
-                    o.init_event().ts_event,
-                    o.ts_last(),
-                    ts_now,
-                    None,
-                );
-                result.exchange = Some(ExchangeResult::Order(report));
-            }
+            result.exchange = report.map(ExchangeResult::Order);
         }
         PlannedSubmission::List {
             orders,
@@ -3721,7 +3940,11 @@ fn execute_backtest_manual_command(
                 let cache = kernel.cache.borrow();
                 risk_gate.admit(&cache, &risk)?;
             }
-            let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
+            let account = AccountId::from(format!("{venue}-001").as_str());
+            let reports = orders
+                .iter()
+                .filter_map(|o| crate::backtest_strategy_core::order_to_status_report(o, account))
+                .collect();
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
                 CommandError::new(
                     "internal",
@@ -3731,36 +3954,6 @@ fn execute_backtest_manual_command(
             let _ = desk
                 .submit_manual_order_list(orders, None, None, params)
                 .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
-            drop(desk);
-
-            let cache = kernel.cache.borrow();
-            let mut reports = Vec::new();
-            for cid in cids {
-                if let Some(o) = cache.order(&cid) {
-                    let acc_id = o
-                        .account_id()
-                        .unwrap_or_else(|| AccountId::from(format!("{venue}-001").as_str()));
-                    let vid = o
-                        .venue_order_id()
-                        .unwrap_or_else(|| VenueOrderId::from(cid.as_str()));
-                    reports.push(OrderStatusReport::new(
-                        acc_id,
-                        o.instrument_id(),
-                        Some(cid),
-                        vid,
-                        Some(o.order_side()),
-                        o.order_type(),
-                        o.time_in_force(),
-                        o.status(),
-                        o.quantity(),
-                        o.filled_qty(),
-                        o.init_event().ts_event,
-                        o.ts_last(),
-                        ts_now,
-                        None,
-                    ));
-                }
-            }
             result.exchange = Some(ExchangeResult::Orders(reports));
         }
     }
@@ -3774,6 +3967,8 @@ pub const BACKTEST_CHUNK_FRAMES: usize = 2_048;
 #[cfg(test)]
 mod return_stats_tests {
     use super::*;
+
+    mod replay;
 
     #[test]
     fn welford_return_stats_matches_exact_sample_sharpe() {

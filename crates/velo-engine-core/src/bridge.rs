@@ -40,7 +40,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{Bar, BarType, Data, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{BookType, OrderStatus},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
@@ -217,6 +217,15 @@ pub struct BacktestStepOutput {
 
 /// Synchronous callback interface driving a TS strategy (or test double) from `BridgeMode::Backtest`.
 pub trait BacktestStepHandler: 'static {
+    /// Indicator-only pre-roll. This path cannot return order commands.
+    fn warmup(&mut self, _data: &Data) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Processes one synchronous frame and returns commands to buffer for the next frame.
     fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput;
 
@@ -583,16 +592,17 @@ pub enum BridgeMode {
     /// Synchronous deterministic backtest/replay mode hosted inside `BacktestEngine`.
     Backtest {
         handler: Box<dyn BacktestStepHandler>,
+        /// Preserve the hook's decision time even when activation delays its drain.
+        startup_decision: Option<UnixNanos>,
         /// Optional simulated submission latency in nanoseconds (default `0`).
         latency_ns: u64,
         /// Strict next-frame command buffer (flushed in Phase A of subsequent frames).
         next_frame_buffer: VecDeque<ScheduledCommand>,
-        /// Latency-delayed `CancelChild` actions scheduled when a strategy faults with an open
-        /// smart-order child under `latency_ns > 0` (flushed strictly on frame arrival without
-        /// re-enabling callbacks or submitting any new slices).
-        pending_fault_cancels: VecDeque<(u64, String, SmartOrderAction)>,
+        /// Child requests from ticks, execution events or fault cleanup.
+        pending_child_actions: VecDeque<(u64, String, SmartOrderAction)>,
         /// Frame `k`'s book deltas cached during Phase A until Phase B (`on_quote`).
-        pending_deltas: Option<Box<OrderBookDeltas>>,
+        pending_deltas: Box<HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>>,
+        quote_frames: VecDeque<(InstrumentId, u64)>,
         /// Execution events emitted during Phase A (or resting fills) awaiting Phase B delivery.
         pending_exec_events: Vec<StrategyExecutionEvent>,
         /// Commands denied by `RiskAdmissionGate` or local submit failures awaiting Phase B delivery.
@@ -615,6 +625,7 @@ pub struct VeloStrategyBridge {
     core: StrategyCore,
     strategy_id: StrategyId,
     subscriptions: BridgeSubscriptions,
+    warming_up: bool,
     mode: BridgeMode,
     risk_gate: RiskAdmissionGate,
     intent_store: Option<Arc<dyn OrderIntentStore>>,
@@ -659,6 +670,7 @@ impl VeloStrategyBridge {
             core: StrategyCore::new(config),
             strategy_id,
             subscriptions,
+            warming_up: false,
             mode: BridgeMode::Live {
                 market_tx,
                 gaps: [false; 3],
@@ -784,12 +796,15 @@ impl VeloStrategyBridge {
             core: StrategyCore::new(config),
             strategy_id,
             subscriptions,
+            warming_up: false,
             mode: BridgeMode::Backtest {
                 handler,
+                startup_decision: Some(UnixNanos::default()),
                 latency_ns: latency_ms.saturating_mul(1_000_000),
                 next_frame_buffer: VecDeque::new(),
-                pending_fault_cancels: VecDeque::new(),
-                pending_deltas: None,
+                pending_child_actions: VecDeque::new(),
+                pending_deltas: Box::default(),
+                quote_frames: VecDeque::new(),
                 pending_exec_events: Vec::new(),
                 pending_command_rejections: Vec::new(),
                 pending_smart_order_outcomes: Vec::new(),
@@ -810,6 +825,71 @@ impl VeloStrategyBridge {
     #[must_use]
     pub const fn strategy_id(&self) -> StrategyId {
         self.strategy_id
+    }
+
+    pub(crate) fn warmup(&mut self, data: &[Data]) -> io::Result<()> {
+        self.warming_up = true;
+        let BridgeMode::Backtest { handler, .. } = &mut self.mode else {
+            unreachable!()
+        };
+        let sub = &self.subscriptions;
+        for event in data {
+            let subscribed = match event {
+                Data::BookDeltas(d) => sub.book_deltas && d.instrument_id == sub.instrument_id,
+                Data::Quote(q) => sub.quotes && q.instrument_id == sub.instrument_id,
+                Data::Trade(t) => sub.trades && t.instrument_id == sub.instrument_id,
+                Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
+                _ => false,
+            };
+            if subscribed {
+                handler.warmup(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_trading_window(&mut self, start: UnixNanos) -> io::Result<()> {
+        // Eager hooks ran before playback and can trade on frame zero. Only the
+        // deferred hook decides at the active window boundary.
+        self.ensure_backtest_started();
+        self.start_handler_at(start)?;
+        if self.warming_up {
+            self.warming_up = false;
+            // Nautilus already started this actor while processing pre-roll.
+            self.ensure_backtest_started();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_handler_at(&mut self, start: UnixNanos) -> io::Result<()> {
+        if let BridgeMode::Backtest {
+            handler,
+            startup_decision,
+            ..
+        } = &mut self.mode
+        {
+            handler.open_trading_window()?;
+            *startup_decision = Some(start);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_quote_frames(&mut self, frames: &[(InstrumentId, u64)]) {
+        if let BridgeMode::Backtest {
+            quote_frames,
+            pending_deltas,
+            ..
+        } = &mut self.mode
+        {
+            pending_deltas.clear();
+            quote_frames.clear();
+            quote_frames.extend(
+                frames
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| *id == self.subscriptions.instrument_id),
+            );
+        }
     }
 
     fn stamp_submitted_order(&self, cid: ClientOrderId) {
@@ -1602,9 +1682,7 @@ impl VeloStrategyBridge {
             if let Some(summary) = summary {
                 self.emit_smart_order_summary_event(summary);
             }
-            self.execute_backtest_smart_order_actions(
-                &parent_id, actions, quote_tick, ts_now, now_ms,
-            );
+            self.queue_child_actions(parent_id, actions, ts_now);
         }
     }
 
@@ -1650,9 +1728,7 @@ impl VeloStrategyBridge {
             } else {
                 actions
             };
-            self.execute_backtest_smart_order_actions(
-                &parent_id, actions, quote_tick, ts_now, now_ms,
-            );
+            self.queue_child_actions(parent_id, actions, ts_now);
         }
     }
 
@@ -1679,23 +1755,35 @@ impl VeloStrategyBridge {
         }
     }
 
-    /// Drains any startup commands emitted by the strategy's `on_start` once the bridge is committed.
-    fn drain_committed_startup_commands(&mut self) {
+    /// A pending mount can commit between any two events. Drain before the
+    /// step handler can fold startup commands into a later decision.
+    fn ensure_backtest_started(&mut self) -> bool {
         if !self.is_backtest_activated() {
-            return;
+            return false;
         }
-        let startup_cmds = match &mut self.mode {
+        self.drain_committed_startup_commands();
+        true
+    }
+
+    fn drain_committed_startup_commands(&mut self) {
+        let (decision, startup_cmds) = match &mut self.mode {
             BridgeMode::Backtest {
                 handler,
+                startup_decision,
                 faulted: false,
                 frozen: false,
                 ..
-            } => handler.take_startup_commands(),
-            _ => Vec::new(),
+            } => {
+                let Some(decision) = startup_decision.take() else {
+                    return;
+                };
+                (decision, handler.take_startup_commands())
+            }
+            _ => return,
         };
         if !startup_cmds.is_empty() {
             self.enqueue_backtest_output(
-                0,
+                decision.as_u64(),
                 BacktestStepOutput {
                     commands: startup_cmds,
                     faulted: None,
@@ -1704,19 +1792,34 @@ impl VeloStrategyBridge {
         }
     }
 
-    /// Flushes any latency-delayed post-fault smart-order `CancelChild` actions whose
-    /// `eligible_ts_ns <= current_ts_ns`, strictly without delivering callbacks or submitting new
-    /// child slices to the faulted strategy.
-    fn flush_pending_fault_cancels(&mut self, current_ts_ns: u64) {
-        let mut due = Vec::new();
+    fn queue_child_actions(
+        &mut self,
+        parent_id: String,
+        actions: Vec<SmartOrderAction>,
+        decision: UnixNanos,
+    ) {
         if let BridgeMode::Backtest {
-            pending_fault_cancels,
+            pending_child_actions,
+            latency_ns,
             ..
         } = &mut self.mode
         {
-            while let Some((eligible_ts_ns, _, _)) = pending_fault_cancels.front() {
+            let due = eligible_at(decision.as_u64(), *latency_ns);
+            pending_child_actions.extend(actions.into_iter().map(|a| (due, parent_id.clone(), a)));
+        }
+    }
+
+    /// Flush only on the target book. Fault cleanup can only cancel children.
+    fn flush_pending_child_actions(&mut self, current_ts_ns: u64) {
+        let mut due = Vec::new();
+        if let BridgeMode::Backtest {
+            pending_child_actions,
+            ..
+        } = &mut self.mode
+        {
+            while let Some((eligible_ts_ns, _, _)) = pending_child_actions.front() {
                 if *eligible_ts_ns <= current_ts_ns {
-                    if let Some((_, parent_id, action)) = pending_fault_cancels.pop_front() {
+                    if let Some((_, parent_id, action)) = pending_child_actions.pop_front() {
                         due.push((parent_id, action));
                     }
                 } else {
@@ -1747,13 +1850,12 @@ impl VeloStrategyBridge {
     /// Phase A helper for `BridgeMode::Backtest`: flushes every command in `next_frame_buffer`
     /// whose `eligible_ts_ns <= current_ts_ns` against frame `k`'s newly applied order book.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
-        if !self.is_backtest_activated() {
+        if !self.ensure_backtest_started() {
             return;
         }
         if self.is_backtest_paused() {
             return;
         }
-        self.drain_committed_startup_commands();
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
@@ -2104,7 +2206,7 @@ impl VeloStrategyBridge {
                     ..
                 } => {
                     *faulted = true;
-                    *pending_deltas = None;
+                    pending_deltas.clear();
                     pending_exec_events.clear();
                     pending_command_rejections.clear();
                     pending_smart_order_outcomes.clear();
@@ -2130,10 +2232,6 @@ impl VeloStrategyBridge {
                 };
                 let now_ms = ts_now.as_u64() / 1_000_000;
                 let (owner_epoch, run_epoch) = self.current_instance_epochs();
-                let quote_tick = DataActorNative::cache_rc(self)
-                    .borrow()
-                    .quote(&self.subscriptions.instrument_id)
-                    .copied();
                 let cancels = so.borrow_mut().fence_and_cancel_strategy_instance_parents(
                     self.strategy_id,
                     owner_epoch,
@@ -2141,17 +2239,17 @@ impl VeloStrategyBridge {
                     &self.risk_gate,
                     now_ms,
                 );
-                if latency_ns > 0 {
-                    let eligible_ts_ns = ts_now.as_u64().saturating_add(latency_ns);
+                {
+                    let eligible_ts_ns = eligible_at(ts_now.as_u64(), latency_ns);
                     if let BridgeMode::Backtest {
-                        pending_fault_cancels,
+                        pending_child_actions,
                         ..
                     } = &mut self.mode
                     {
                         for (parent_id, actions) in cancels {
                             for action in actions {
                                 if matches!(action, SmartOrderAction::CancelChild { .. }) {
-                                    pending_fault_cancels.push_back((
+                                    pending_child_actions.push_back((
                                         eligible_ts_ns,
                                         parent_id.clone(),
                                         action,
@@ -2159,12 +2257,6 @@ impl VeloStrategyBridge {
                                 }
                             }
                         }
-                    }
-                } else {
-                    for (parent_id, actions) in cancels {
-                        self.execute_backtest_smart_order_actions(
-                            &parent_id, actions, quote_tick, ts_now, now_ms,
-                        );
                     }
                 }
             }
@@ -2185,7 +2277,7 @@ impl VeloStrategyBridge {
             } => *latency_ns,
             _ => return,
         };
-        let eligible_ts_ns = frame_ts_ns.saturating_add(latency_ns);
+        let eligible_ts_ns = eligible_at(frame_ts_ns, latency_ns);
 
         for cmd in output.commands {
             // Check & reserve risk for order-creating commands BEFORE buffering into next_frame_buffer
@@ -2288,7 +2380,7 @@ impl VeloStrategyBridge {
     /// Runs any pending out-of-band controls (such as `strat set` or `strat cmd`) on a mounted
     /// backtest/replay strategy strictly between frames.
     pub fn poll_backtest_controls(&mut self, ts_ns: u64) {
-        if !self.is_backtest_activated() {
+        if !self.ensure_backtest_started() {
             return;
         }
         let cache_rc = self.core.cache_rc();
@@ -2317,14 +2409,14 @@ impl VeloStrategyBridge {
             BridgeMode::Backtest {
                 handler,
                 pending_deltas,
-                pending_fault_cancels,
+                pending_child_actions,
                 frozen,
                 smart_orders,
                 ..
             } => {
                 *frozen = true;
-                *pending_deltas = None;
-                pending_fault_cancels.clear();
+                pending_deltas.clear();
+                pending_child_actions.clear();
                 let _ = handler.take_startup_commands();
                 smart_orders.clone()
             }
@@ -2372,6 +2464,26 @@ impl VeloStrategyBridge {
     }
 }
 
+/// Strictly later than decision time even at zero latency.
+pub(crate) fn eligible_at(decision_ns: u64, latency_ns: u64) -> u64 {
+    decision_ns.saturating_add(latency_ns.max(1))
+}
+
+fn take_frame(
+    pending: &mut HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>,
+    key: (InstrumentId, u64),
+    quote: &QuoteTick,
+) -> Option<Box<OrderBookDeltas>> {
+    if key.0 != quote.instrument_id {
+        return None;
+    }
+    let book = pending.get(&key)?;
+    if book.instrument_id != key.0 || book.sequence != key.1 || book.ts_event != quote.ts_event {
+        return None;
+    }
+    pending.remove(&key)
+}
+
 impl DataActor for VeloStrategyBridge {
     fn on_start(&mut self) -> anyhow::Result<()> {
         let inst = self.subscriptions.instrument_id;
@@ -2391,7 +2503,9 @@ impl DataActor for VeloStrategyBridge {
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
         }
-        self.drain_committed_startup_commands();
+        if !self.warming_up {
+            self.ensure_backtest_started();
+        }
         Ok(())
     }
 
@@ -2401,12 +2515,12 @@ impl DataActor for VeloStrategyBridge {
 
         if let BridgeMode::Backtest {
             next_frame_buffer,
-            pending_fault_cancels,
+            pending_child_actions,
             ..
         } = &mut self.mode
         {
             // Final-frame guarantee: do NOT submit buffered commands when engine stops!
-            pending_fault_cancels.clear();
+            pending_child_actions.clear();
             self.telemetry
                 .pending_unsubmitted_commands
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
@@ -2441,7 +2555,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if deltas.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || deltas.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry
@@ -2468,8 +2582,8 @@ impl DataActor for VeloStrategyBridge {
                 let ts_ns = deltas.ts_event.as_u64();
                 let is_faulted = *faulted;
                 let is_frozen = *frozen;
-                if is_faulted && !is_frozen {
-                    self.flush_pending_fault_cancels(ts_ns);
+                if !is_frozen && (is_faulted || self.is_backtest_activated()) {
+                    self.flush_pending_child_actions(ts_ns);
                 }
                 if is_faulted || is_frozen {
                     return Ok(());
@@ -2479,8 +2593,17 @@ impl DataActor for VeloStrategyBridge {
                 }
                 // Phase A: flush prior-frame commands against frame k's newly applied book!
                 self.flush_backtest_next_frame_buffer(ts_ns);
-                if let BridgeMode::Backtest { pending_deltas, .. } = &mut self.mode {
-                    *pending_deltas = Some(Box::new(deltas.clone()));
+                if let BridgeMode::Backtest {
+                    pending_deltas,
+                    quote_frames,
+                    ..
+                } = &mut self.mode
+                    && !quote_frames.is_empty()
+                {
+                    pending_deltas.insert(
+                        (deltas.instrument_id, deltas.sequence),
+                        Box::new(deltas.clone()),
+                    );
                 }
             }
         }
@@ -2488,7 +2611,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if quote.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || quote.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
@@ -2506,37 +2629,37 @@ impl DataActor for VeloStrategyBridge {
             BridgeMode::Backtest {
                 faulted, frozen, ..
             } => {
-                let ts_ns = quote.ts_event.as_u64();
-                let is_faulted = *faulted;
-                let is_frozen = *frozen;
-                if is_faulted && !is_frozen {
-                    self.flush_pending_fault_cancels(ts_ns);
-                }
-                if is_faulted || is_frozen {
-                    return Ok(());
-                }
-                if !self.is_backtest_activated() {
+                let ts_ns = quote.ts_init.as_u64();
+                let blocked = *faulted || *frozen;
+                let paired = match &mut self.mode {
+                    BridgeMode::Backtest {
+                        pending_deltas,
+                        quote_frames,
+                        ..
+                    } => {
+                        let pair = quote_frames
+                            .front()
+                            .copied()
+                            .and_then(|key| take_frame(pending_deltas, key, quote));
+                        if pair.is_some() {
+                            quote_frames.pop_front();
+                        }
+                        pair
+                    }
+                    _ => None,
+                };
+                if blocked || !self.ensure_backtest_started() {
                     return Ok(());
                 }
                 let wants_deltas = self.subscriptions.book_deltas;
                 let wants_quotes = self.subscriptions.quotes;
-
-                // If a quote arrived without a preceding on_book_deltas (e.g. quote-only test),
-                // ensure any due buffered commands are still flushed first.
-                let had_deltas = match &self.mode {
-                    BridgeMode::Backtest { pending_deltas, .. } => pending_deltas.is_some(),
-                    BridgeMode::Live { .. } => false,
-                };
-                if !had_deltas {
-                    self.flush_backtest_next_frame_buffer(ts_ns);
+                if paired.is_some() {
+                    self.tick_backtest_smart_orders(quote.ts_event, Some(*quote));
                 }
-                self.tick_backtest_smart_orders(quote.ts_event, Some(*quote));
-
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
                         handler,
-                        pending_deltas,
                         pending_exec_events,
                         pending_command_rejections,
                         pending_smart_order_outcomes,
@@ -2547,7 +2670,7 @@ impl DataActor for VeloStrategyBridge {
                         if *faulted || *frozen {
                             return Ok(());
                         }
-                        let deltas_for_ts = pending_deltas.take().filter(|_| wants_deltas);
+                        let deltas_for_ts = paired.filter(|_| wants_deltas);
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
                         let smart_order_outcomes = std::mem::take(pending_smart_order_outcomes);
@@ -2574,7 +2697,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        if tick.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || tick.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
@@ -2593,10 +2716,10 @@ impl DataActor for VeloStrategyBridge {
                 if !self.subscriptions.trades {
                     return Ok(());
                 }
-                if !self.is_backtest_activated() {
+                if !self.ensure_backtest_started() {
                     return Ok(());
                 }
-                let ts_ns = tick.ts_event.as_u64();
+                let ts_ns = tick.ts_init.as_u64();
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
@@ -2636,7 +2759,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        if !self.subscriptions.bar_types.contains(&bar.bar_type) {
+        if self.warming_up || !self.subscriptions.bar_types.contains(&bar.bar_type) {
             return Ok(());
         }
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
@@ -2655,10 +2778,13 @@ impl DataActor for VeloStrategyBridge {
                 }
             }
             BridgeMode::Backtest { .. } => {
-                if !self.is_backtest_activated() {
+                if !self.ensure_backtest_started() {
                     return Ok(());
                 }
-                let ts_ns = bar.ts_event.as_u64();
+                if bar.ts_init < bar.ts_event {
+                    return Ok(());
+                }
+                let ts_ns = bar.ts_init.as_u64();
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
@@ -2963,6 +3089,44 @@ impl Drop for VeloStrategyBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_quote_cannot_consume_another_instruments_sequence() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut pending = HashMap::new();
+        for seq in [1, 2] {
+            let clear = nautilus_model::data::OrderBookDelta::clear(btc, seq, 10.into(), 10.into());
+            pending.insert((btc, seq), Box::new(OrderBookDeltas::new(btc, vec![clear])));
+        }
+        let clear = nautilus_model::data::OrderBookDelta::clear(eth, 1, 10.into(), 10.into());
+        pending.insert((eth, 1), Box::new(OrderBookDeltas::new(eth, vec![clear])));
+        assert!(take_frame(&mut pending, (eth, 2), &sample_quote(eth, 10)).is_none());
+        assert!(take_frame(&mut pending, (btc, 1), &sample_quote(btc, 9)).is_none());
+        assert!(take_frame(&mut pending, (btc, 1), &sample_quote(eth, 10)).is_none());
+        assert_eq!(
+            take_frame(&mut pending, (btc, 2), &sample_quote(btc, 10))
+                .unwrap()
+                .sequence,
+            2
+        );
+        assert!(take_frame(&mut pending, (btc, 2), &sample_quote(btc, 10)).is_none());
+        assert_eq!(
+            take_frame(&mut pending, (eth, 1), &sample_quote(eth, 10))
+                .unwrap()
+                .instrument_id,
+            eth
+        );
+        assert_eq!(
+            take_frame(&mut pending, (btc, 1), &sample_quote(btc, 10))
+                .unwrap()
+                .sequence,
+            1
+        );
+        assert!(pending.is_empty());
+        assert_eq!(eligible_at(10, 0), 11);
+        assert_eq!(eligible_at(10, 5), 15);
+    }
 
     fn sample_quote(inst: InstrumentId, ts: u64) -> QuoteTick {
         QuoteTick::new(

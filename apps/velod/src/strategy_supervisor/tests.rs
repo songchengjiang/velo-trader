@@ -1012,6 +1012,7 @@ export default VeloStrategy({ on_quote() {} });
 
         let err = supervisor
             .handover_with_options(
+                &Default::default(),
                 &run_id,
                 "target_ok",
                 None,
@@ -1270,6 +1271,7 @@ export default VeloStrategy({ on_quote() {} });
             // TWAP cancel latency) and confirm immediate fail-closed abort!
             let err = supervisor
                 .handover_with_options(
+                    &Default::default(),
                     &run_id,
                     "target_never_start",
                     None,
@@ -1443,6 +1445,7 @@ export default VeloStrategy({
             // fence/kill/reap target BEFORE returning `handover_target_start_failed`.
             let err = supervisor
                 .handover_with_options(
+                    &Default::default(),
                     &run_id,
                     "slow_start_trader",
                     None,
@@ -1578,6 +1581,7 @@ export default VeloStrategy({ on_quote() {} });
         let started = StdInstant::now();
         let err = supervisor
             .handover_with_options(
+                &Default::default(),
                 &run_id,
                 "slow_preflight",
                 None,
@@ -1949,6 +1953,7 @@ export default VeloStrategy({ on_quote() {} });
         let ho_task = tokio::task::spawn_local(async move {
             sup_for_ho
                 .handover_with_options(
+                &Default::default(),
                     &run_id_ho,
                     "contended_target",
                     None,
@@ -2546,6 +2551,7 @@ export default VeloStrategy({
 
         let e2e_err = supervisor
             .handover_with_options(
+                &Default::default(),
                 &src_run_id,
                 "replay_on_start_boom",
                 None,
@@ -3269,6 +3275,7 @@ export default VeloStrategy({
 
         let ho_ok = supervisor
             .handover_with_options(
+                &Default::default(),
                 &src_run_id,
                 "startup_order_then_quote_fault",
                 None,
