@@ -44,7 +44,14 @@ pub fn available_modules(workdir: Option<&Path>) -> io::Result<Vec<(String, Path
         typescript_files(Path::new("examples/indicators"), valid_name)?
             .into_iter()
             .collect();
-    modules.extend(typescript_files(Path::new(LOCAL_REGISTRY), valid_name)?);
+    for (name, path) in typescript_files(Path::new(LOCAL_REGISTRY), valid_name)? {
+        if modules.insert(name.clone(), path).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Duplicate indicator module {name}"),
+            ));
+        }
+    }
     Ok(modules.into_iter().collect())
 }
 

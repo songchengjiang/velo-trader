@@ -183,7 +183,7 @@ fn all_native_catalogue_entries_produce_outputs_after_warmup() {
             )))
             .unwrap();
         indicators
-            .update(Input::Bar(&bar(minute, mid, timestamp)))
+            .update(Input::Bar(&bar(minute, mid, timestamp * 60_000_000_000)))
             .unwrap();
     }
     for (kind, id, field) in expected {
@@ -234,7 +234,7 @@ fn indicator_inputs_are_explicit_and_isolated_by_bar_type() {
         .unwrap();
     assert!(indicators.get(bar_id).unwrap().is_none());
     indicators
-        .update(Input::Bar(&bar(minute, 102.0, 3)))
+        .update(Input::Bar(&bar(minute, 102.0, 60_000_000_001)))
         .unwrap();
     assert_eq!(indicators.get(bar_id).unwrap().unwrap()["value"], 101.0);
     assert!(indicators.get(quote_id).unwrap().is_none());
@@ -254,6 +254,17 @@ fn indicator_inputs_are_explicit_and_isolated_by_bar_type() {
     assert_eq!(indicators.get(book_id).unwrap().unwrap()["value"], 0.25);
     indicators.update(Input::BookDeltas(&updates)).unwrap();
     assert_eq!(indicators.get(book_id).unwrap().unwrap()["value"], 0.5);
+    indicators.invalidate(btc(), InputGap::BookDeltas);
+    indicators.update(Input::BookDeltas(&updates)).unwrap();
+    assert!(indicators.get(book_id).unwrap().is_none());
+    assert_eq!(indicators.get(quote_id).unwrap().unwrap()["value"], 100.0);
+    indicators
+        .update(Input::BookDeltas(&initial_book()))
+        .unwrap();
+    assert_eq!(indicators.get(book_id).unwrap().unwrap()["value"], 0.25);
+    indicators.invalidate(btc(), InputGap::Quote);
+    assert!(indicators.get(quote_id).unwrap().is_none());
+    assert_eq!(indicators.get(bar_id).unwrap().unwrap()["value"], 101.0);
 }
 
 #[test]
