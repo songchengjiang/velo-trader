@@ -15,20 +15,42 @@ pub struct Settlement {
     pub evidence: Value,
 }
 
-/// A missing record still schedules a check at the UTC hour. A known event
-/// uses its actual exchange timestamp, including any sub-second offset.
+/// Hyperliquid settles the venue together. Only the clock is shared. A rate
+/// or a price always belongs to exactly one instrument and one period.
 #[derive(Clone, Debug, Default)]
 pub struct FundingPlan {
+    times: BTreeMap<(u64, Venue), u64>,
     periods: BTreeMap<(u64, InstrumentId), Settlement>,
 }
 
 impl FundingPlan {
+    pub fn event_time(&self, venue: Venue, period_ms: u64) -> Option<u64> {
+        self.times.get(&(period_ms, venue)).copied()
+    }
+
+    /// Record a verified exchange event, including an event proving that a
+    /// period settles outside the window. Never infer this from an index alone.
+    pub fn record_time(&mut self, venue: Venue, event_ms: u64) -> Result<()> {
+        let period = event_ms / HOUR_MS * HOUR_MS;
+        let time = self.times.entry((period, venue)).or_insert(event_ms);
+        ensure!(
+            *time == event_ms,
+            "conflicting funding event times for {venue} period {period}: {time} and {event_ms}"
+        );
+        Ok(())
+    }
+
     pub fn insert(&mut self, id: InstrumentId, row: Settlement) -> Result<()> {
         let period_ms = row.event_ms / HOUR_MS * HOUR_MS;
+        ensure!(
+            row.hourly_rate.is_some() || row.oracle_price.is_some(),
+            "missing funding evidence for {id} period {period_ms}"
+        );
         ensure!(
             row.oracle_price.is_none_or(|p| p > Decimal::ZERO),
             "invalid settlement price"
         );
+        self.record_time(id.venue, row.event_ms)?;
         match self.periods.entry((period_ms, id)) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(row);
@@ -168,23 +190,32 @@ impl FundingClock {
                 break;
             }
             let period = cursor / HOUR_MS * HOUR_MS;
-            let mut next = period.saturating_add(HOUR_MS);
-            let mut due = Vec::new();
-            for &id in &self.instruments {
-                let row = self.plan.periods.get(&(period, id));
-                let time = row.map_or(period, |r| r.event_ms);
-                if time < cursor {
-                    continue;
+            let following = period.saturating_add(HOUR_MS);
+            let Some(next) = self.plan.event_time(self.venue, period) else {
+                // No timestamp can be inferred from a flat book at the hour.
+                // For a required boundary keep checking each interval up to
+                // its last possible pre-match millisecond, including at EOF.
+                // The epoch has no preceding hour to settle.
+                if period > 0 && period >= sampler.from_ms {
+                    let cache = self.cache.borrow();
+                    for &id in &self.instruments {
+                        ensure!(
+                            self.net_qty(&cache, id).is_zero(),
+                            "missing funding event time for {id} period {period} with open exposure"
+                        );
+                    }
+                    self.next_ms
+                        .set(following.min(through_ms.saturating_add(1)));
+                } else {
+                    self.next_ms.set(following);
                 }
-                if time < next {
-                    next = time;
-                    due.clear();
-                }
-                if time == next {
-                    due.push((id, row));
-                }
+                continue;
+            };
+            if next < cursor || next >= self.end_ms {
+                self.next_ms.set(following);
+                continue;
             }
-            if due.is_empty() || next > through_ms || next >= self.end_ms {
+            if next > through_ms {
                 self.next_ms.set(next);
                 continue;
             }
@@ -194,15 +225,12 @@ impl FundingClock {
             let mut amount = Decimal::ZERO;
             {
                 let cache = self.cache.borrow();
-                for (id, row) in due {
-                    let qty: Decimal = cache
-                        .positions_open(Some(&self.venue), Some(&id), None, None, None)
-                        .iter()
-                        .map(|p| p.signed_qty)
-                        .sum();
+                for &id in &self.instruments {
+                    let qty = self.net_qty(&cache, id);
                     if qty.is_zero() {
                         continue;
                     }
+                    let row = self.plan.periods.get(&(period, id));
                     let instrument = cache
                         .instrument(&id)
                         .context("unknown funding instrument")?;
@@ -244,9 +272,17 @@ impl FundingClock {
                     journal.funding(id, owner, flow, entry);
                 }
             }
-            self.next_ms.set(next + 1);
+            self.next_ms.set(following);
         }
         Ok(())
+    }
+
+    fn net_qty(&self, cache: &Cache, id: InstrumentId) -> Decimal {
+        cache
+            .positions_open(Some(&self.venue), Some(&id), None, None, None)
+            .iter()
+            .map(|p| p.signed_qty)
+            .sum()
     }
 
     fn post(&self, ts: UnixNanos, amount: Decimal) -> Result<()> {

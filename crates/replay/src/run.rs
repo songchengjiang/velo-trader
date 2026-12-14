@@ -192,11 +192,13 @@ impl BacktestDataSource for Dataset {
         }
         // Only a batch host requests settlement inputs. Keep Replay's market
         // subscriptions, warm-up window and control clock independent of funding.
-        let mut plan = FundingPlan::default();
-        for i in &self.instruments {
-            self.catalog
-                .load_funding(i.id(), self.from, self.to, i.size_precision(), &mut plan)?;
-        }
+        let plan = self.catalog.funding_plan(
+            self.instruments
+                .iter()
+                .map(|i| (i.id(), i.size_precision())),
+            self.from,
+            self.to,
+        )?;
         Ok(Some(plan))
     }
     fn record_ledger(&self) -> bool {

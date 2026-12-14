@@ -805,3 +805,98 @@ fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
         }
     }
 }
+
+struct BuyBeforeDelayedFunding(StrategyId, InstrumentAny);
+
+impl BacktestStepHandler for BuyBeforeDelayedFunding {
+    fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+        unreachable!()
+    }
+
+    fn on_step_with_cache(&mut self, step: BacktestStepInput, cache: &Cache) -> BacktestStepOutput {
+        if step.ts_event_ns != (funding::HOUR_MS + 1) * 1_000_000 || step.quote.is_none() {
+            return BacktestStepOutput::default();
+        }
+        let trade = StrategyTrade::Market {
+            instrument_id: self.1.id(),
+            side: OrderSide::Buy,
+            amount: "1.0000".into(),
+            slippage_bps: None,
+            sl: None,
+            tp: None,
+            reduce_only: false,
+        };
+        BacktestStepOutput {
+            commands: vec![
+                plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns).unwrap(),
+            ],
+            faulted: None,
+        }
+    }
+}
+
+#[test]
+fn review_missing_both_funding_inputs_must_fail_if_open_at_delayed_settlement() {
+    use funding::{HOUR_MS, Settlement};
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000., Currency::USDC());
+    let at = HOUR_MS + 6;
+    let mut results = Vec::new();
+    for include_btc in [true, false] {
+        let mut books = Books::timed(
+            &[BTC, ETH],
+            [HOUR_MS - 1, HOUR_MS + 1, HOUR_MS + 2, at, at + 1]
+                .into_iter()
+                .map(|ts| (ts, [100.; 2])),
+        );
+        let row = Settlement {
+            event_ms: at,
+            oracle_price: Some(Decimal::from(120)),
+            hourly_rate: Some(Decimal::new(1, 3)),
+            evidence: serde_json::json!({"synthetic": true}),
+        };
+        books
+            .funding
+            .insert(InstrumentId::from(ETH), row.clone())
+            .unwrap();
+        if include_btc {
+            books.funding.insert(InstrumentId::from(BTC), row).unwrap();
+        }
+        let mut cfg = test_run_config(venue, balance);
+        cfg.from_ms = HOUR_MS - 1;
+        cfg.to_ms = at + 2;
+        cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
+        let id = StrategyId::from("DELAYED-FUNDING-1");
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id: id,
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions {
+                    instrument_id: InstrumentId::from(BTC),
+                    quotes: true,
+                    trades: false,
+                    book_deltas: false,
+                    bar_types: vec![],
+                },
+                handler: Box::new(BuyBeforeDelayedFunding(id, books.instrument().clone())),
+            },
+            telemetry: BridgeTelemetry::default(),
+            activation_gate: MountActivationGate::committed(),
+        });
+        let mut host =
+            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
+                .unwrap();
+        let status = host.wait_blocking();
+        let snap = host.snapshot();
+        assert_eq!(snap.fills.len(), 1, "{status:?}");
+        assert_eq!(snap.fills[0].ts_event.as_millis(), HOUR_MS + 2);
+        eprintln!(
+            "btc_inputs={include_btc} fill_ms={} eth_settlement_ms={at} state={:?} cashflow={}",
+            snap.fills[0].ts_event.as_millis(),
+            status.state,
+            snap.summary.funding_cashflow
+        );
+        results.push((status.state, snap.summary.funding_cashflow));
+    }
+    assert_eq!(results[0], (ReplayState::Completed, Decimal::new(-12, 2)));
+    assert_eq!(results[1], (ReplayState::Failed, Decimal::ZERO));
+}

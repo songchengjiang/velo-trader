@@ -621,3 +621,250 @@ fn actual_event_after_nominal_hour_uses_the_position_opened_in_between() {
         T + 100
     );
 }
+
+fn remove_btc_inputs(dir: &Path) {
+    for source in ["funding", "settlement_oracle"] {
+        revise_btc(dir, source, |v| *v = json!([]));
+    }
+}
+
+fn assert_unranked(dir: &Path) {
+    let out = opt(dir, "2", &[]);
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["completed_trials"], 0, "{report}");
+    assert_eq!(report["top_trials"], json!([]));
+}
+
+#[test]
+fn delayed_eof_requires_every_open_leg_and_never_ranks_a_missing_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let times = [H + 1, H + 2];
+    fixture(dir, &times, T + 1, &[(T, "0.001", "0.002")]);
+    let full = run(dir, "1");
+    assert_eq!(full["summary"]["fill_count"], 2);
+    assert_eq!(full["summary"]["funding_cashflow"], "-0.448");
+    assert_eq!(full["summary"]["max_drawdown"], "0.753");
+    assert_eq!(full["summary"], run(dir, "128")["summary"]);
+    let ranked = opt(dir, "1", &[]);
+    assert!(ranked.status.success());
+    let ranked: Value = serde_json::from_slice(&ranked.stdout).unwrap();
+    assert_eq!(ranked["completed_trials"], 2);
+    assert_eq!(ranked["trials"][0]["train"]["funding_cashflow"], "-0.448");
+    assert_eq!(ranked["trials"][0]["train"]["net_pnl"], "-0.753");
+    revise(&dir.join("run.json"), |v| v["from"] = json!(H + 1));
+    assert_eq!(run(dir, "2")["summary"]["funding_cashflow"], "-0.448");
+
+    // Only ETH's event remains. BTC's long may not borrow either ETH input.
+    remove_btc_inputs(dir);
+    reject(dir, "missing fundingHistory rate for BTC");
+    assert_unranked(dir);
+
+    // Neither symbol supplies a clock. EOF, not a later quote, exposes
+    // the possible funding liability after both late fills.
+    fixture(dir, &times, T + 1, &[]);
+    revise(&dir.join("run.json"), |v| v["from"] = json!(H));
+    reject(dir, "missing funding event time");
+    assert_unranked(dir);
+
+    // No possible pre-match exposure if the fills occur at the very last
+    // included millisecond. Extend by one millisecond and ambiguity returns.
+    let manifest = dir.join("run.json");
+    revise(&manifest, |v| v["to"] = json!(H + 3));
+    let last = run(dir, "1");
+    assert_eq!(last["summary"]["fill_count"], 2);
+    assert_eq!(last["summary"]["funding_cashflow"], "0");
+    revise(&manifest, |v| v["to"] = json!(H + 4));
+    reject(dir, "missing funding event time");
+}
+
+#[test]
+fn shared_clock_checks_pre_match_exposure_not_peak_or_closing_exposure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let reset = |close, known| {
+        let events = [(T, "0.001", "0.002")];
+        fixture(
+            dir,
+            &[H + 1, H + 2, close, T + 1],
+            T + 2,
+            if known { &events } else { &[] },
+        );
+        if known {
+            remove_btc_inputs(dir);
+        }
+        fs::write(
+            dir.join("pair.ts"),
+            r#"
+let n=0;
+export default {on_quote(ctx,q){
+    if(!q.instrument_id.startsWith("BTC") || ++n>2)return;
+    void ctx.trade.market({side:n===1?"BUY":"SELL", amount:"0.01"});
+}};"#,
+        )
+        .unwrap();
+    };
+    reset(T - 1, true);
+    let flat = run(dir, "1");
+    assert_eq!(flat["summary"]["fill_count"], 2);
+    assert_eq!(flat["summary"]["funding_cashflow"], "0");
+    reset(T, true);
+    reject(dir, "missing fundingHistory rate for BTC");
+    reset(T - 1, false);
+    reject(dir, "missing funding event time");
+
+    fixture(dir, &[H + 1, T, T + 1], T + 2, &[(T, "0.001", "0.002")]);
+    remove_btc_inputs(dir);
+    let opened = run(dir, "1");
+    assert_eq!(opened["summary"]["fill_count"], 2);
+    assert_eq!(opened["summary"]["funding_cashflow"], "0");
+
+    // Even independently valid rate timestamps must agree for this venue.
+    revise_btc(dir, "funding", |v| {
+        *v = json!([
+            {"coin":"BTC","time":T+1,"fundingRate":"0.001","premium":"0"}
+        ])
+    });
+    reject(dir, "conflicting funding event times");
+}
+
+#[test]
+fn excluding_a_delayed_settlement_requires_bound_time_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let reset = || {
+        fixture(dir, &[H - 2, H - 1], T + 1, &[(T, "0.001", "0")]);
+        revise(&dir.join("run.json"), |v| {
+            v["symbols"] = json!(["BTC"]);
+            v["to"] = json!(H + 3);
+        });
+        revise_btc(dir, "funding", |v| *v = json!([]));
+    };
+    let receipt = dir.join(format!("BTC-{T}.json"));
+    reset();
+    let confirmed = run(dir, "1");
+    assert_eq!(confirmed["summary"]["fill_count"], 1);
+    assert_eq!(confirmed["summary"]["funding_cashflow"], "0");
+    fs::remove_file(&receipt).unwrap();
+    reject(dir, "missing funding source");
+    revise_btc(dir, "settlement_oracle", |v| {
+        v[0]["basis"] = json!("nearest_snapshot")
+    });
+    reject(dir, "settlement event provenance");
+    reset();
+    fs::write(&receipt, "{}").unwrap();
+    reject(dir, "funding source hash mismatch");
+    for (key, value) in [
+        ("event_ns", json!((T + 1) * 1_000_000)),
+        ("block", json!(0)),
+        ("instrument", json!("ETH-USD-PERP.HYPERLIQUID")),
+        ("currency", json!("EUR")),
+    ] {
+        reset();
+        let hash = revise(&receipt, |v| v[key] = value);
+        revise_btc(dir, "settlement_oracle", |v| v[0]["sha256"] = json!(hash));
+        reject(dir, "receipt identity");
+    }
+    reset();
+    revise_btc(dir, "settlement_oracle", |v| {
+        v[0]["visible_ms"] = json!(T - 1)
+    });
+    reject(dir, "visibility time");
+    reset();
+    revise_btc(dir, "funding", |v| {
+        *v = json!([
+            {"coin":"BTC","time":T,"fundingRate":"NaN"}
+        ])
+    });
+    reject(dir, "invalid hourly funding rate");
+
+    // A validated ETH rate independently excludes this venue event. BTC's
+    // missing holdout receipt must not affect either instrument order.
+    reset();
+    fs::remove_file(&receipt).unwrap();
+    for symbols in [["BTC", "ETH"], ["ETH", "BTC"]] {
+        revise(&dir.join("run.json"), |v| v["symbols"] = json!(symbols));
+        let confirmed = run(dir, "1");
+        assert_eq!(confirmed["summary"]["fill_count"], 2);
+        assert_eq!(confirmed["summary"]["funding_cashflow"], "0");
+    }
+}
+
+#[test]
+fn event_shard_start_does_not_change_cutoff_or_adjacent_window_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let manifest = dir.join("run.json");
+    let mut outcomes = vec![];
+    let mut hashes = vec![];
+    for start in [H - 1, T] {
+        fixture(
+            dir,
+            &[H - 2, H - 1, T, T + 1],
+            T + H + 1,
+            &[(T, "0.001", "0.002"), (T + H, "-0.001", "0")],
+        );
+        revise(&dir.join("catalog.json"), |v| {
+            for instrument in v["instruments"].as_array_mut().unwrap() {
+                for shard in instrument["shards"].as_array_mut().unwrap() {
+                    if shard["source"] != "l2_book" {
+                        shard["from"] = json!(start);
+                    }
+                }
+            }
+        });
+        let receipt = dir.join(format!("BTC-{T}.json"));
+        let bytes = fs::read(&receipt).unwrap();
+        fs::remove_file(&receipt).unwrap();
+        for end in [H + 3, T] {
+            revise(&manifest, |v| v["to"] = json!(end));
+            let excluded = run(dir, "1");
+            assert_eq!(excluded["summary"]["fill_count"], 2);
+            assert_eq!(excluded["summary"]["funding_cashflow"], "0");
+            let ranked = opt(dir, "2", &[]);
+            assert!(
+                ranked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ranked.stderr)
+            );
+            let mut ranked: Value = serde_json::from_slice(&ranked.stdout).unwrap();
+            assert_eq!(ranked["completed_trials"], 2);
+            assert_eq!(ranked["trials"][0]["train"]["funding_cashflow"], "0");
+            // Different shard metadata must give different catalog digests.
+            // Check each against the matching runner before comparing trials.
+            let hash = &excluded["manifest"]["catalog_sha256"];
+            assert_eq!(hash.as_str().unwrap().len(), 64);
+            hashes.push(hash.clone());
+            for trial in ranked["trials"].as_array_mut().unwrap() {
+                assert_eq!(trial["train"]["manifest"]["catalog_sha256"].take(), *hash);
+            }
+            outcomes.push((excluded["summary"].clone(), ranked["trials"].clone()));
+        }
+        revise(&manifest, |v| v["to"] = json!(T + 1));
+        reject(dir, "missing funding source");
+        fs::write(receipt, bytes).unwrap();
+        let included = run(dir, "1");
+        assert_eq!(included["summary"]["funding_cashflow"], "-0.448");
+        assert_eq!(included["ledger"], run(dir, "128")["ledger"]);
+        revise(&manifest, |v| {
+            v["from"] = json!(T);
+            v["to"] = json!(T + H + 1);
+        });
+        let adjacent = run(dir, "1");
+        assert_eq!(adjacent["summary"]["fill_count"], 2);
+        assert_eq!(adjacent["summary"]["funding_cashflow"], "0.51");
+        let postings: Vec<_> = adjacent["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "Funding")
+            .collect();
+        assert_eq!(postings.len(), 2);
+        assert!(postings.iter().all(|e| e["time_ns"] == (T + H) * 1_000_000));
+    }
+    assert_ne!(hashes[0], hashes[2]);
+    assert_eq!(hashes[0], hashes[1]);
+    assert_eq!(hashes[2], hashes[3]);
+    assert_eq!(outcomes[..2], outcomes[2..]);
+}
