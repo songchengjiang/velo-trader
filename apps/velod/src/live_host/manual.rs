@@ -99,6 +99,21 @@ impl LiveNodeContext {
                 {
                     let _ = self.try_reconcile_account_recovery_if_needed().await;
                 }
+                if self.risk_gate.orphan_open_order_count() > 0 {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        format!(
+                            "External orphan open orders must be reconciled before resuming (reason=orphan_open_orders count={})",
+                            self.risk_gate.orphan_open_order_count()
+                        ),
+                    ));
+                }
+                if self.risk_gate.orphan_reconcile_required() {
+                    return Err(CommandError::new(
+                        "reconciliation_required",
+                        "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
+                    ));
+                }
                 if self.risk_gate.restored_reconcile_required() {
                     return Err(CommandError::new(
                         "reconciliation_required",
@@ -491,7 +506,8 @@ impl LiveNodeContext {
                         command.reduce_only,
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(super::reconciliation::native_twap_diagnostic)?;
                 result.exchange = Some(ExchangeResult::TwapPlaced(placed));
                 return Ok(result);
             }
@@ -560,15 +576,18 @@ impl LiveNodeContext {
         if live_close && is_cancelled(&cancel) {
             return Err(close_disconnected_error());
         }
-        let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
-        let quote = match cached_quote {
-            Some(q) => Some(q),
-            None if live_close => tokio::select! {
-                biased;
-                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
-                quote = self.query_quote(&inst) => quote.ok(),
-            },
-            None => self.query_quote(&inst).await.ok(),
+        let quote = if live_close {
+            let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
+            match cached_quote {
+                Some(q) => Some(q),
+                None => tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+                    quote = self.query_quote(&inst) => quote.ok(),
+                },
+            }
+        } else {
+            self.query_quote(&inst).await.ok()
         };
 
         let avail_balance = self
@@ -627,12 +646,31 @@ impl LiveNodeContext {
                         "Close quantity exceeds the current venue position",
                     ));
                 }
-                self.admit_with_twap_reconcile(&inst, &risk, 1).await?;
+                self.admit_with_price_guard_and_reconcile(
+                    &inst,
+                    std::slice::from_ref(&order),
+                    params.as_ref(),
+                    quote,
+                    &risk,
+                    1,
+                )
+                .await?;
                 if live_close && is_cancelled(&cancel) {
+                    for r in &risk {
+                        self.risk_gate.release(&r.client_order_id);
+                    }
                     return Err(close_disconnected_error());
                 }
                 let cid = order.client_order_id();
-                let rx = self.submit_via_manual_desk(order, params)?;
+                let rx = match self.submit_via_manual_desk(order, params) {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        for r in &risk {
+                            self.risk_gate.release(&r.client_order_id);
+                        }
+                        return Err(err);
+                    }
+                };
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
@@ -660,9 +698,24 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                self.admit_with_twap_reconcile(&inst, &risk, orders.len())
-                    .await?;
-                let receivers = self.submit_list_via_manual_desk(orders, params)?;
+                self.admit_with_price_guard_and_reconcile(
+                    &inst,
+                    &orders,
+                    params.as_ref(),
+                    quote,
+                    &risk,
+                    orders.len(),
+                )
+                .await?;
+                let receivers = match self.submit_list_via_manual_desk(orders, params) {
+                    Ok(rxs) => rxs,
+                    Err(err) => {
+                        for r in &risk {
+                            self.risk_gate.release(&r.client_order_id);
+                        }
+                        return Err(err);
+                    }
+                };
                 let deadline = Instant::now() + ORDER_ACK_TIMEOUT;
                 let acks = join_all(
                     receivers
@@ -1010,13 +1063,52 @@ impl LiveNodeContext {
             })
             .transpose()?;
 
+        let effective_price = new_price
+            .or_else(|| order.price())
+            .or_else(|| order.trigger_price())
+            .map_or(Decimal::ZERO, |p| p.as_decimal());
+        let effective_leaves = new_qty.map_or_else(
+            || order.leaves_qty().as_decimal(),
+            |q| (q.as_decimal() - order.filled_qty().as_decimal()).max(Decimal::ZERO),
+        );
+        let amend_cid = order.client_order_id();
+        let quote = self.query_quote(&instrument).await.ok();
+        let amend_token = {
+            let book = self.order_book_freshness(instrument.id(), quote);
+            let cache = self.cache.borrow();
+            self.risk_gate.reserve_amend_overlap_with_token(
+                &cache,
+                amend_cid,
+                instrument.id(),
+                order.order_side(),
+                effective_leaves,
+                effective_price,
+                order.is_reduce_only(),
+                Some(&book),
+            )?
+        };
+
         let rx = {
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-                CommandError::new("internal", "VeloManualDesk strategy is not registered")
-            })?;
-            desk.modify_manual_order(&order, new_qty, new_price, None, None)
-                .map_err(|e| CommandError::new("amend_failed", e.to_string()))?
+            let mut desk = match try_get_actor_unchecked::<VeloManualDesk>(&key) {
+                Some(desk) => desk,
+                None => {
+                    self.risk_gate
+                        .release_amend_overlap_token(&amend_cid, amend_token);
+                    return Err(CommandError::new(
+                        "internal",
+                        "VeloManualDesk strategy is not registered",
+                    ));
+                }
+            };
+            match desk.modify_manual_order(&order, new_qty, new_price, None, None) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.risk_gate
+                        .release_amend_overlap_token(&amend_cid, amend_token);
+                    return Err(CommandError::new("amend_failed", e.to_string()));
+                }
+            }
         };
 
         match timeout(ORDER_ACK_TIMEOUT, rx)
@@ -1024,8 +1116,16 @@ impl LiveNodeContext {
             .map_err(|_| CommandError::new("amend_timeout", "Amend timed out"))?
             .map_err(|_| CommandError::new("amend_timeout", "Amend channel closed"))?
         {
-            ManualActionAck::Confirmed => Ok(()),
-            ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),
+            ManualActionAck::Confirmed => {
+                self.risk_gate
+                    .release_amend_overlap_token(&amend_cid, amend_token);
+                Ok(())
+            }
+            ManualActionAck::Rejected(reason) => {
+                self.risk_gate
+                    .release_amend_overlap_token(&amend_cid, amend_token);
+                Err(CommandError::new("amend_rejected", reason))
+            }
         }
     }
 

@@ -90,6 +90,12 @@ pub enum Action {
         max_order_notional: Option<Decimal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_market_exposure: Option<Decimal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_account_exposure: Option<Decimal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_adverse_price_bps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_spread_bps: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         clear_risk_limits: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

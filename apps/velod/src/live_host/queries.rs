@@ -16,6 +16,8 @@ use velo_command::{
     protocol::{CommandError, PositionDetails},
 };
 
+use velo_engine_core::risk_gate::remaining_quote_freshness;
+
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, order_to_status_report, venue_err_to_cmd};
 
 impl LiveNodeContext {
@@ -47,11 +49,22 @@ impl LiveNodeContext {
         ))
     }
 
-    /// Reads a cached quote when present, otherwise fetches and caches a venue snapshot
-    /// so `RiskEngine` and execution adapters have a reference price.
+    /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot
+    /// so `RiskEngine`, opening price protection, and execution adapters have a fresh two-sided
+    /// orderbook reference.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        if let Some(quote) = self.cache.borrow().quote(&instrument.id()).copied() {
-            return Ok(quote);
+        let cached = self.cache.borrow().quote(&instrument.id()).copied();
+        if let Some(quote) = cached {
+            let is_fresh = self
+                .risk_gate
+                .price_freshness_budget()
+                .is_some_and(|budget| {
+                    let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+                    remaining_quote_freshness(&quote, now_ns, budget).is_ok()
+                });
+            if is_fresh {
+                return Ok(quote);
+            }
         }
         let quote = self.query_venue_quote(instrument).await?;
         let _ = self.cache.borrow_mut().add_quote(quote);

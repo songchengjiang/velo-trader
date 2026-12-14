@@ -1806,8 +1806,8 @@ export default VeloStrategy({
     const batch = ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.01000" },
-        // Post-only (alo) buy far above ask is rejected by SimulatedExecutionClient -> partial batch failure!
-        { kind: "limit", side: "BUY", amount: "0.01000", price: "999999", tif: "alo" },
+        // Post-only (alo) buy above ask (within +500 bps price guard) is rejected by SimulatedExecutionClient -> partial batch failure!
+        { kind: "limit", side: "BUY", amount: "0.01000", price: "50100", tif: "alo" },
       ],
     });
     batch.then((reply) => {

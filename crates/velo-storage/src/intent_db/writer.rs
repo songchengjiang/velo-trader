@@ -10,12 +10,11 @@ use nautilus_model::{
     orders::{Order, OrderAny},
 };
 use rusqlite::{Connection, TransactionBehavior, params};
-use rust_decimal::Decimal;
 use velo_venues::IntentPersistenceWriter;
 
 use super::{
     AccountRiskSettings, DbHealthState, NativeOrderAttempt, PersistedNukeTask,
-    PersistedOrderIntent, PersistedSmartOrderParent,
+    PersistedOrderIntent, PersistedSmartOrderParent, RiskLimitUpdate,
     fence::{CheckpointNotifier, OrderListEntries, run_final_checkpoint},
     repo_intents::{
         insert_order_intent_row, query_known_native_venue_order_ids, query_load_index_order_client,
@@ -61,12 +60,18 @@ pub(super) enum DbCommand {
     },
     ConfigureRiskLimits {
         seq: u64,
-        max_order_notional: Option<Decimal>,
-        max_market_exposure: Option<Decimal>,
+        update: RiskLimitUpdate,
         reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
+    },
+    SaveRiskSettings {
+        seq: u64,
+        settings: AccountRiskSettings,
+        reply: SyncSender<anyhow::Result<()>>,
     },
     ClearRiskLimits {
         seq: u64,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
         reply: SyncSender<anyhow::Result<AccountRiskSettings>>,
     },
     SetRiskPaused {
@@ -526,24 +531,34 @@ fn execute_single_cmd(
             };
             let _ = reply.send(res);
         }
-        DbCommand::ConfigureRiskLimits {
-            seq,
-            max_order_notional,
-            max_market_exposure,
-            reply,
-        } => {
+        DbCommand::ConfigureRiskLimits { seq, update, reply } => {
             let res: anyhow::Result<AccountRiskSettings> = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
-                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
-                     VALUES (?1, ?2, ?3, 0)
+                    "INSERT INTO account_risk_settings (
+                        account_id, max_order_notional, max_market_exposure,
+                        max_account_exposure, max_adverse_price_bps, max_spread_bps, paused
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
                      ON CONFLICT(account_id) DO UPDATE SET
                         max_order_notional = COALESCE(excluded.max_order_notional, account_risk_settings.max_order_notional),
-                        max_market_exposure = COALESCE(excluded.max_market_exposure, account_risk_settings.max_market_exposure)",
+                        max_market_exposure = COALESCE(excluded.max_market_exposure, account_risk_settings.max_market_exposure),
+                        max_account_exposure = COALESCE(excluded.max_account_exposure, account_risk_settings.max_account_exposure),
+                        max_adverse_price_bps = COALESCE(excluded.max_adverse_price_bps, account_risk_settings.max_adverse_price_bps),
+                        max_spread_bps = COALESCE(excluded.max_spread_bps, account_risk_settings.max_spread_bps)",
                     params![
                         account_id.as_str(),
-                        max_order_notional.map(|d| d.normalize().to_string()),
-                        max_market_exposure.map(|d| d.normalize().to_string()),
+                        update
+                            .max_order_notional
+                            .map(|d| d.normalize().to_string()),
+                        update
+                            .max_market_exposure
+                            .map(|d| d.normalize().to_string()),
+                        update
+                            .max_account_exposure
+                            .map(|d| d.normalize().to_string()),
+                        update.max_adverse_price_bps.map(|v| v.to_string()),
+                        update.max_spread_bps.map(|v| v.to_string()),
                     ],
                 )?;
                 let updated = query_load_risk_settings(&tx, account_id)?;
@@ -566,16 +581,94 @@ fn execute_single_cmd(
             }
             let _ = reply.send(res);
         }
-        DbCommand::ClearRiskLimits { seq, reply } => {
-            let res: anyhow::Result<AccountRiskSettings> = (|| {
+        DbCommand::SaveRiskSettings {
+            seq,
+            settings,
+            reply,
+        } => {
+            let res: anyhow::Result<()> = (|| {
+                settings.validate().map_err(anyhow::Error::msg)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
-                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
-                     VALUES (?1, NULL, NULL, 0)
+                    "INSERT INTO account_risk_settings (
+                        account_id, max_order_notional, max_market_exposure,
+                        max_account_exposure, max_adverse_price_bps, max_spread_bps, paused
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                        max_order_notional = excluded.max_order_notional,
+                        max_market_exposure = excluded.max_market_exposure,
+                        max_account_exposure = excluded.max_account_exposure,
+                        max_adverse_price_bps = excluded.max_adverse_price_bps,
+                        max_spread_bps = excluded.max_spread_bps,
+                        paused = excluded.paused",
+                    params![
+                        account_id.as_str(),
+                        settings
+                            .max_order_notional
+                            .map(|d| d.normalize().to_string()),
+                        settings
+                            .max_market_exposure
+                            .map(|d| d.normalize().to_string()),
+                        settings
+                            .max_account_exposure
+                            .map(|d| d.normalize().to_string()),
+                        settings.max_adverse_price_bps.map(|v| v.to_string()),
+                        settings.max_spread_bps.map(|v| v.to_string()),
+                        i64::from(settings.paused),
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            match &res {
+                Ok(()) => {
+                    health.writable.store(true, Ordering::Release);
+                    committed_write_count.fetch_add(1, Ordering::AcqRel);
+                    fence_writer.mark_committed(seq);
+                    if let Some(n) = checkpoint_notifier {
+                        n.note_commits(1);
+                    }
+                }
+                Err(err) => {
+                    health.writable.store(false, Ordering::Release);
+                    fence_writer.mark_failed(seq, err.to_string());
+                }
+            }
+            let _ = reply.send(res);
+        }
+        DbCommand::ClearRiskLimits {
+            seq,
+            max_adverse_price_bps,
+            max_spread_bps,
+            reply,
+        } => {
+            let res: anyhow::Result<AccountRiskSettings> = (|| {
+                AccountRiskSettings {
+                    max_adverse_price_bps,
+                    max_spread_bps,
+                    ..AccountRiskSettings::default()
+                }
+                .validate()
+                .map_err(anyhow::Error::msg)?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO account_risk_settings (
+                        account_id, max_order_notional, max_market_exposure,
+                        max_account_exposure, max_adverse_price_bps, max_spread_bps, paused
+                     )
+                     VALUES (?1, NULL, NULL, NULL, ?2, ?3, 0)
                      ON CONFLICT(account_id) DO UPDATE SET
                         max_order_notional = NULL,
-                        max_market_exposure = NULL",
-                    params![account_id.as_str()],
+                        max_market_exposure = NULL,
+                        max_account_exposure = NULL,
+                        max_adverse_price_bps = COALESCE(excluded.max_adverse_price_bps, account_risk_settings.max_adverse_price_bps),
+                        max_spread_bps = COALESCE(excluded.max_spread_bps, account_risk_settings.max_spread_bps)",
+                    params![
+                        account_id.as_str(),
+                        max_adverse_price_bps.map(|v| v.to_string()),
+                        max_spread_bps.map(|v| v.to_string()),
+                    ],
                 )?;
                 let updated = query_load_risk_settings(&tx, account_id)?;
                 tx.commit()?;
@@ -601,8 +694,11 @@ fn execute_single_cmd(
             let res: anyhow::Result<(AccountRiskSettings, u64)> = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
-                    "INSERT INTO account_risk_settings (account_id, max_order_notional, max_market_exposure, paused)
-                     VALUES (?1, NULL, NULL, ?2)
+                    "INSERT INTO account_risk_settings (
+                        account_id, max_order_notional, max_market_exposure,
+                        max_account_exposure, max_adverse_price_bps, max_spread_bps, paused
+                     )
+                     VALUES (?1, NULL, NULL, NULL, NULL, NULL, ?2)
                      ON CONFLICT(account_id) DO UPDATE SET
                         paused = excluded.paused",
                     params![account_id.as_str(), i64::from(paused)],
@@ -703,11 +799,19 @@ fn execute_single_cmd(
                 .execute(
                     "UPDATE native_order_attempts
                      SET rejection = ?1
-                     WHERE sequence = ?2 AND account_id = ?3",
+                     WHERE sequence = ?2 AND account_id = ?3 AND venue_order_id IS NULL",
                     params![reason, sequence, account_id.as_str()],
                 )
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
+                .map_err(anyhow::Error::from)
+                .and_then(|updated| {
+                    if updated == 1 {
+                        Ok(())
+                    } else {
+                        anyhow::bail!(
+                            "Expected 1 native_order_attempts row to update for sequence {sequence}, updated {updated}"
+                        )
+                    }
+                });
             match &res {
                 Ok(()) => {
                     health.writable.store(true, Ordering::Release);
@@ -825,9 +929,10 @@ fn execute_single_cmd(
                     "INSERT INTO smart_order_parents (
                         parent_id, account_id, instrument_id, kind, side, reduce_only, status,
                         total_qty, filled_qty, remaining_qty, price_bound, deadline_ms,
-                        owner_epoch, run_epoch, seed, state_json, created_at_ms, updated_at_ms
+                        owner_strategy_id, owner_epoch, run_epoch, seed, state_json,
+                        created_at_ms, updated_at_ms
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                      ON CONFLICT(parent_id) DO UPDATE SET
                         account_id = excluded.account_id,
                         instrument_id = excluded.instrument_id,
@@ -840,6 +945,7 @@ fn execute_single_cmd(
                         remaining_qty = excluded.remaining_qty,
                         price_bound = excluded.price_bound,
                         deadline_ms = excluded.deadline_ms,
+                        owner_strategy_id = excluded.owner_strategy_id,
                         owner_epoch = excluded.owner_epoch,
                         run_epoch = excluded.run_epoch,
                         seed = excluded.seed,
@@ -858,6 +964,7 @@ fn execute_single_cmd(
                         row.remaining_qty,
                         row.price_bound,
                         deadline_ms,
+                        row.owner_strategy_id,
                         owner_epoch,
                         run_epoch,
                         seed,

@@ -1515,7 +1515,12 @@ mod tests {
             let dir = tempdir().unwrap();
             let db_path = dir.path().join("intents.sqlite");
             let account_id = test_account_id();
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )
+            .unwrap();
 
             // Old persisted row captured during startup
             let old_init = make_reduce_only_ioc_order("VELO-S6-OLD-1", "0.01000", "49900.0");
@@ -1659,7 +1664,12 @@ mod tests {
             let dir = tempdir().unwrap();
             let db_path = dir.path().join("intents_fail.sqlite");
             let account_id = test_account_id();
-            let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+            let db = VeloIntentDatabase::open(
+                &db_path,
+                velo_command::protocol::Environment::Testnet,
+                account_id,
+            )
+            .unwrap();
 
             let old_init = make_reduce_only_ioc_order("VELO-S6-FAIL-1", "0.01000", "49900.0");
             db.add_order(&old_init, None).unwrap();

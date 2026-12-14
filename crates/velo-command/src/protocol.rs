@@ -131,6 +131,12 @@ pub struct DaemonInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_market_exposure: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_adverse_price_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spread_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_submit_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_modify_rate: Option<String>,
@@ -174,6 +180,20 @@ pub fn lossy_log_path(path: &OsStr) -> Option<String> {
 /// Default Nautilus-format order submission/modification rate limit (`<limit>/<HH:MM:SS>`).
 pub const DEFAULT_ORDER_RATE_LIMIT: &str = "100/00:00:01";
 
+/// Default adverse price cap for priced opening orders and local slices (500 bps = 5%).
+/// Hyperliquid native TWAP has no execution-price field and is exempt.
+pub const DEFAULT_MAX_ADVERSE_PRICE_BPS: u32 = 500;
+
+/// Default abnormal wide-spread rejection threshold in basis points (200 bps = 2%).
+pub const DEFAULT_MAX_SPREAD_BPS: u32 = 200;
+
+/// Strict upper bound for adverse-direction deviation in basis points (must stay strictly below
+/// 10,000 bps so sell lower bounds remain strictly positive).
+pub const MAX_ADVERSE_PRICE_BPS_LIMIT: u32 = 9_999;
+
+/// Strict upper bound for abnormal spread threshold in basis points.
+pub const MAX_SPREAD_BPS_LIMIT: u32 = 10_000;
+
 /// Parses a positive risk-limit decimal string using the exact `rust_decimal::Decimal::from_str_exact`
 /// parser used by `velod` CLI flags (rejecting surrounding whitespace, scientific notation like
 /// `1e3`, and leading `_`).
@@ -181,6 +201,48 @@ pub fn parse_risk_decimal(input: &str) -> Option<Decimal> {
     Decimal::from_str_exact(input)
         .ok()
         .filter(|amount| *amount > Decimal::ZERO)
+}
+
+/// Parses an explicit opening adverse-direction price deviation limit in basis points (`1..=9999`),
+/// rejecting empty strings, whitespace, signs, decimals, zero, and out-of-range values fail-closed.
+pub fn parse_adverse_price_bps(input: &str) -> Result<u32, String> {
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid max-adverse-price-bps {input:?}: expected a positive integer in 1..={MAX_ADVERSE_PRICE_BPS_LIMIT}"
+        ));
+    }
+    let value = input.parse::<u32>().map_err(|_| {
+        format!(
+            "Invalid max-adverse-price-bps {input:?}: expected a positive integer in 1..={MAX_ADVERSE_PRICE_BPS_LIMIT}"
+        )
+    })?;
+    if !(1..=MAX_ADVERSE_PRICE_BPS_LIMIT).contains(&value) {
+        return Err(format!(
+            "Invalid max-adverse-price-bps {value}: expected a value in 1..={MAX_ADVERSE_PRICE_BPS_LIMIT}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses an explicit abnormal wide-spread threshold in basis points (`1..=10000`), rejecting
+/// empty strings, whitespace, signs, decimals, zero, and out-of-range values fail-closed.
+pub fn parse_spread_bps(input: &str) -> Result<u32, String> {
+    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid max-spread-bps {input:?}: expected a positive integer in 1..={MAX_SPREAD_BPS_LIMIT}"
+        ));
+    }
+    let value = input.parse::<u32>().map_err(|_| {
+        format!(
+            "Invalid max-spread-bps {input:?}: expected a positive integer in 1..={MAX_SPREAD_BPS_LIMIT}"
+        )
+    })?;
+    if !(1..=MAX_SPREAD_BPS_LIMIT).contains(&value) {
+        return Err(format!(
+            "Invalid max-spread-bps {value}: expected a value in 1..={MAX_SPREAD_BPS_LIMIT}"
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_ascii_uint<T: FromStr>(part: &str) -> Option<T> {
@@ -503,6 +565,8 @@ pub struct RecoveryStatus {
     pub state: RecoveryState,
     pub pending_count: u32,
     pub native_unconfirmed_count: u32,
+    #[serde(default)]
+    pub orphan_open_order_count: u32,
     pub account_configured: bool,
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,6 +811,12 @@ pub struct AccountConnectionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_market_exposure: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_adverse_price_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spread_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_action_inflight: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<DbHealthSummary>,
@@ -758,6 +828,12 @@ pub struct RiskStatus {
     pub paused: bool,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_account_exposure: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_adverse_price_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spread_bps: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -905,8 +981,17 @@ pub struct TwapCancelResult {
     pub twap_id: u64,
 }
 
+/// Shared by native receipts and submission diagnostics for manual and strategy clients.
+pub const NATIVE_TWAP_PRICE_NOTICE: &str = "Hyperliquid native twapOrder has no limit-price field. max_adverse_price_bps does not apply. Use LocalTwap for per-slice adverse-price protection.";
+
+fn native_twap_price_notice() -> String {
+    NATIVE_TWAP_PRICE_NOTICE.to_owned()
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct TwapPlacedResult {
+    #[serde(default = "native_twap_price_notice")]
+    pub price_protection: String,
     pub instrument: InstrumentId,
     pub side: OrderSide,
     pub quantity: Quantity,
@@ -1305,6 +1390,9 @@ mod tests {
             paused: true,
             max_order_notional: Some(limit),
             max_market_exposure: None,
+            max_account_exposure: Some(limit),
+            max_adverse_price_bps: Some(500),
+            max_spread_bps: Some(200),
         });
         let body = serde_json::to_value(result).unwrap();
         assert_eq!(body["kind"], "risk_status");
@@ -1369,6 +1457,9 @@ mod tests {
             log_path: Some("/tmp/velod-testnet.log".into()),
             max_order_notional: Some("5000".parse().unwrap()),
             max_market_exposure: None,
+            max_account_exposure: Some("15000".parse().unwrap()),
+            max_adverse_price_bps: Some(500),
+            max_spread_bps: Some(200),
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
@@ -1530,6 +1621,9 @@ mod tests {
             log_path: Some(encoded),
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
             ws_action_inflight: None,
@@ -1577,6 +1671,7 @@ mod tests {
             state: RecoveryState::Ready,
             pending_count: 1,
             native_unconfirmed_count: 0,
+            orphan_open_order_count: 0,
             account_configured: true,
             execution_connected: true,
             last_error: None,
@@ -1767,6 +1862,9 @@ mod tests {
             account_id: Some("HYPERLIQUID-001".into()),
             max_order_notional: Some("1000".parse().unwrap()),
             max_market_exposure: Some("5000".parse().unwrap()),
+            max_account_exposure: Some("10000".parse().unwrap()),
+            max_adverse_price_bps: Some(500),
+            max_spread_bps: Some(200),
             ws_action_inflight: Some(64),
             db: Some(db.clone()),
         });
@@ -1792,6 +1890,9 @@ mod tests {
             account_id: None,
             max_order_notional: None,
             max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             ws_action_inflight: None,
             db: None,
         });

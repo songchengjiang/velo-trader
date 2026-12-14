@@ -169,6 +169,9 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 log_path: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 max_order_submit_rate: None,
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
@@ -260,6 +263,9 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 log_path: None,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 max_order_submit_rate: None,
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
@@ -423,6 +429,9 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                 log_path: Some("velod-replay.log".into()),
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 max_order_submit_rate: Some("100/00:00:01".into()),
                 max_order_modify_rate: Some("100/00:00:01".into()),
                 ws_action_inflight: None,
@@ -582,6 +591,9 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         // Deliberately unset in static base to verify dynamic RiskAdmissionGate lookup.
         max_order_notional: None,
         max_market_exposure: None,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
         max_order_submit_rate: Some("100/00:00:01".into()),
         max_order_modify_rate: Some("100/00:00:01".into()),
         ws_action_inflight: None,
@@ -792,7 +804,7 @@ mod hot_swap_tests {
             }
             let venue = self.registry.default_venue();
             let account_id = AccountId::from(format!("{venue}-001").as_str());
-            let db = VeloIntentDatabase::open(&self.db_path, account_id)
+            let db = VeloIntentDatabase::open(&self.db_path, Environment::Testnet, account_id)
                 .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
             Ok(Some(db))
         }
@@ -858,6 +870,9 @@ mod hot_swap_tests {
                         preopened_intent_db: req.preopened_intent_db,
                         max_order_notional: req.max_order_notional,
                         max_market_exposure: req.max_market_exposure,
+                        max_account_exposure: req.max_account_exposure,
+                        max_adverse_price_bps: req.max_adverse_price_bps,
+                        max_spread_bps: req.max_spread_bps,
                         clear_risk_limits: req.clear_risk_limits,
                         defer_risk_limit_commit: req.defer_risk_limit_commit,
                         max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -994,6 +1009,9 @@ mod hot_swap_tests {
             ws_action_inflight: 24,
             max_order_notional: Some(Decimal::from(1000)),
             max_market_exposure: Some(Decimal::from(5000)),
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
             clear_risk_limits: false,
             max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
             max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
@@ -1011,6 +1029,9 @@ mod hot_swap_tests {
             log_path: None,
             max_order_notional: presets.max_order_notional,
             max_market_exposure: presets.max_market_exposure,
+            max_account_exposure: presets.max_account_exposure,
+            max_adverse_price_bps: presets.max_adverse_price_bps,
+            max_spread_bps: presets.max_spread_bps,
             max_order_submit_rate: Some(presets.max_order_submit_rate.clone()),
             max_order_modify_rate: Some(presets.max_order_modify_rate.clone()),
             ws_action_inflight: Some(presets.ws_action_inflight),
@@ -1197,6 +1218,9 @@ mod hot_swap_tests {
                         log_path: None,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         max_order_submit_rate: None,
                         max_order_modify_rate: None,
                         ws_action_inflight: None,
@@ -1262,6 +1286,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1388,7 +1415,7 @@ mod hot_swap_tests {
             assert_eq!(info1.db_health.as_ref().unwrap().owner_epoch, 1);
             let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
             assert!(
-                VeloIntentDatabase::open(&db_path, venue_acct).is_err(),
+                VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).is_err(),
                 "DbFileLock must be held while connected"
             );
 
@@ -1447,7 +1474,7 @@ mod hot_swap_tests {
 
             // Verify DbFileLock is 100% released immediately after disconnect!
             {
-                let check_db = VeloIntentDatabase::open(&db_path, venue_acct)
+                let check_db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                     .expect("DbFileLock must be released immediately after disconnect");
                 assert_eq!(check_db.health_snapshot().owner_epoch, 1);
             }
@@ -1474,7 +1501,7 @@ mod hot_swap_tests {
             assert_eq!(reconn_db.owner_epoch, 1);
             assert!(reconn_db.integrity_ok && reconn_db.writable);
             assert!(
-                VeloIntentDatabase::open(&db_path, venue_acct).is_err(),
+                VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).is_err(),
                 "DbFileLock must be held again after reconnect"
             );
 
@@ -1487,7 +1514,7 @@ mod hot_swap_tests {
                 .unwrap();
             hot_swap.shutdown_active_host().await.unwrap();
 
-            VeloIntentDatabase::open(&db_path, venue_acct)
+            VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                 .expect("DbFileLock must be released after daemon shutdown");
         }));
     }
@@ -1524,6 +1551,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1633,6 +1663,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1724,7 +1757,7 @@ mod hot_swap_tests {
             assert!(after_info.db_health.is_none());
             let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
             {
-                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                let _db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                     .expect("DbFileLock must be unlocked after failed connect rollback");
             }
             let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
@@ -1777,6 +1810,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1852,7 +1888,7 @@ mod hot_swap_tests {
             let _ = connect_task.await;
 
             let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
-            VeloIntentDatabase::open(&db_path, venue_acct)
+            VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                 .expect("DbFileLock must be unlocked after shutdown during transition");
         }));
     }
@@ -1890,6 +1926,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -1967,7 +2006,7 @@ mod hot_swap_tests {
             assert!(info.db_health.is_none());
             let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
             {
-                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                let _db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                     .expect("DbFileLock must be unlocked after early-exit rollback");
             }
             let Reply::CommandResult { .. } = send_ipc_cmd(&endpoint, "query instruments").await
@@ -2028,6 +2067,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -2154,7 +2196,7 @@ mod hot_swap_tests {
             // DbFileLock was released when live host was disposed prior to failed read-only build.
             let venue_acct = AccountId::from(format!("{}-001", registry.default_venue()).as_str());
             {
-                let _db = VeloIntentDatabase::open(&db_path, venue_acct)
+                let _db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct)
                     .expect("DbFileLock must be unlocked after failed disconnect rebuild");
             }
 
@@ -2199,6 +2241,9 @@ mod hot_swap_tests {
                 ws_action_inflight: 24,
                 max_order_notional: Some(Decimal::from(5000)),
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
                 max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
@@ -2219,6 +2264,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -2370,6 +2418,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -2526,9 +2577,9 @@ mod hot_swap_tests {
 
             // Pre-populate SQLite with existing risk limits: 5000 / 20000.
             {
-                let seed_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let seed_db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 seed_db
-                    .configure_risk_limits(Some(Decimal::from(5000)), Some(Decimal::from(20_000)))
+                    .configure_risk_limits(velod::risk_store::RiskLimitUpdate { max_order_notional: Some(Decimal::from(5000)), max_market_exposure: Some(Decimal::from(20_000)), ..velod::risk_store::RiskLimitUpdate::default() })
                     .unwrap();
             }
 
@@ -2538,6 +2589,9 @@ mod hot_swap_tests {
                 ws_action_inflight: 24,
                 max_order_notional: None,
                 max_market_exposure: None,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
                 clear_risk_limits: false,
                 max_order_submit_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
                 max_order_modify_rate: DEFAULT_ORDER_RATE_LIMIT.to_owned(),
@@ -2558,6 +2612,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -2620,7 +2677,7 @@ mod hot_swap_tests {
             };
             assert_eq!(error.code, "testnet_execution_init_failed");
             {
-                let check_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let check_db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 let saved = check_db.load_risk_settings().unwrap();
                 assert_eq!(
                     saved.max_order_notional,
@@ -2645,7 +2702,7 @@ mod hot_swap_tests {
             };
             assert_eq!(error.code, "testnet_execution_init_failed");
             {
-                let check_db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let check_db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 let saved = check_db.load_risk_settings().unwrap();
                 assert_eq!(saved.max_order_notional, Some(Decimal::from(5000)));
                 assert_eq!(saved.max_market_exposure, Some(Decimal::from(20_000)));
@@ -2712,6 +2769,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -2773,7 +2833,8 @@ mod hot_swap_tests {
             // (a) Busy/locked DB (external handle holds `<db>.velo.lock`):
             //     `connect` fails closed with `db_locked` while healthy RO host stays untouched!
             {
-                let _external_holder = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let _external_holder =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 let Reply::CommandError { error } = send_ipc_cmd(&endpoint, "connect").await else {
                     panic!("expected db_locked error when DB is held externally");
                 };
@@ -2889,6 +2950,9 @@ mod hot_swap_tests {
                         ws_action_inflight: presets.ws_action_inflight,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         clear_risk_limits: false,
                         defer_risk_limit_commit: false,
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -3178,7 +3242,7 @@ mod hot_swap_tests {
 
             // Pre-seed SQLite with a HaltedForManualReview nuke task + latched pause BEFORE `connect`.
             {
-                let db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 db.set_risk_paused(true).unwrap();
                 let seeded_report = NukeReport {
                     task_id: "nuke-seeded-hotswap-1".into(),
@@ -3235,6 +3299,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -3412,7 +3479,7 @@ mod hot_swap_tests {
             // Seed a structurally valid SQLite DB (`quick_check = ok`, `paused = 0`) whose latest
             // `nuke_tasks` row carries an unreadable/invalid state string.
             {
-                let db = VeloIntentDatabase::open(&db_path, venue_acct).unwrap();
+                let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, venue_acct).unwrap();
                 db.set_risk_paused(false).unwrap();
             }
             {
@@ -3442,6 +3509,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -3588,8 +3658,8 @@ mod hot_swap_tests {
             //         clearing operator risk limits!
             let halted_db_path = dir.path().join("velo-testnet-halted-paused-false.sqlite3");
             {
-                let db = VeloIntentDatabase::open(&halted_db_path, venue_acct).unwrap();
-                db.configure_risk_limits(Some(Decimal::from(5_000)), Some(Decimal::from(20_000)))
+                let db = VeloIntentDatabase::open(&halted_db_path, Environment::Testnet, venue_acct).unwrap();
+                db.configure_risk_limits(velod::risk_store::RiskLimitUpdate { max_order_notional: Some(Decimal::from(5_000)), max_market_exposure: Some(Decimal::from(20_000)), ..velod::risk_store::RiskLimitUpdate::default() })
                     .unwrap();
                 db.set_risk_paused(false).unwrap();
                 let seeded_report = NukeReport {
@@ -3648,6 +3718,9 @@ mod hot_swap_tests {
                         ws_action_inflight: presets.ws_action_inflight,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         clear_risk_limits: false,
                         defer_risk_limit_commit: false,
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -3751,7 +3824,7 @@ mod hot_swap_tests {
 
             // Confirm SQLite persisted `paused = true` and cleared limits after disconnect.
             {
-                let db = VeloIntentDatabase::open(&halted_db_path, venue_acct).unwrap();
+                let db = VeloIntentDatabase::open(&halted_db_path, Environment::Testnet, venue_acct).unwrap();
                 let settings = db.load_risk_settings().unwrap();
                 assert!(settings.paused);
                 assert_eq!(settings.max_order_notional, None);
@@ -3766,7 +3839,7 @@ mod hot_swap_tests {
             //             latch and rejects opening orders (`trading_paused`).
             let canceling_db_path = dir.path().join("velo-testnet-canceling-paused-false.sqlite3");
             {
-                let db = VeloIntentDatabase::open(&canceling_db_path, venue_acct).unwrap();
+                let db = VeloIntentDatabase::open(&canceling_db_path, Environment::Testnet, venue_acct).unwrap();
                 db.set_risk_paused(false).unwrap();
                 db.upsert_nuke_task(&PersistedNukeTask {
                     task_id: "nuke-canceling-paused-false-1".into(),
@@ -3810,7 +3883,7 @@ mod hot_swap_tests {
 
             // Reset `paused = false` to verify hot-swap `connect clear-risk-limits` end-to-end.
             {
-                let db = VeloIntentDatabase::open(&canceling_db_path, venue_acct).unwrap();
+                let db = VeloIntentDatabase::open(&canceling_db_path, Environment::Testnet, venue_acct).unwrap();
                 db.set_risk_paused(false).unwrap();
             }
             {
@@ -3834,6 +3907,9 @@ mod hot_swap_tests {
                         ws_action_inflight: presets.ws_action_inflight,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         clear_risk_limits: false,
                         defer_risk_limit_commit: false,
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -3974,6 +4050,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -4272,7 +4351,10 @@ mod hot_swap_tests {
                             ]),
                             "l2Book" => json!({
                                 "coin": "BTC",
-                                "time": 1_700_000_000_000u64,
+                                "time": std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_millis() as u64,
                                 "levels": [
                                     [{"px": "50000.0", "sz": "2.0", "n": 1}],
                                     [{"px": "50001.0", "sz": "2.0", "n": 1}]
@@ -4489,7 +4571,7 @@ mod hot_swap_tests {
                 ) -> Result<Option<VeloIntentDatabase>, CommandError> {
                     let venue = self.registry.default_venue();
                     let account_id = AccountId::from(format!("{venue}-001").as_str());
-                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                    let db = VeloIntentDatabase::open(&self.db_path, Environment::Testnet, account_id)
                         .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
                     Ok(Some(db))
                 }
@@ -4539,6 +4621,9 @@ mod hot_swap_tests {
                         preopened_intent_db: req.preopened_intent_db,
                         max_order_notional: req.max_order_notional,
                         max_market_exposure: req.max_market_exposure,
+                        max_account_exposure: req.max_account_exposure,
+                        max_adverse_price_bps: req.max_adverse_price_bps,
+                        max_spread_bps: req.max_spread_bps,
                         clear_risk_limits: req.clear_risk_limits,
                         defer_risk_limit_commit: req.defer_risk_limit_commit,
                         max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -4577,6 +4662,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -4672,7 +4760,13 @@ mod hot_swap_tests {
             else {
                 panic!("opening order must fail closed while WaitingForReconciliation");
             };
-            assert_eq!(open_err.code, "risk_market_limit", "{open_err}");
+            assert!(
+                matches!(
+                    open_err.code.as_str(),
+                    "reconciliation_required" | "risk_market_limit"
+                ),
+                "{open_err}"
+            );
 
             let Reply::CommandResult { .. } =
                 send_ipc_cmd(&endpoint, "limit sell 0.01 at 51000 reduce for BTC").await
@@ -4945,7 +5039,10 @@ mod hot_swap_tests {
                                 };
                                 json!({
                                     "coin": coin,
-                                    "time": 1_700_000_000_000u64,
+                                    "time": std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_millis() as u64,
                                     "levels": [
                                         [{"px": bid, "sz": "2.0", "n": 1}],
                                         [{"px": ask, "sz": "2.0", "n": 1}]
@@ -5182,7 +5279,7 @@ mod hot_swap_tests {
                 ) -> Result<Option<VeloIntentDatabase>, CommandError> {
                     let venue = self.registry.default_venue();
                     let account_id = AccountId::from(format!("{venue}-001").as_str());
-                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                    let db = VeloIntentDatabase::open(&self.db_path, Environment::Testnet, account_id)
                         .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
                     Ok(Some(db))
                 }
@@ -5232,6 +5329,9 @@ mod hot_swap_tests {
                         preopened_intent_db: req.preopened_intent_db,
                         max_order_notional: req.max_order_notional,
                         max_market_exposure: req.max_market_exposure,
+                        max_account_exposure: req.max_account_exposure,
+                        max_adverse_price_bps: req.max_adverse_price_bps,
+                        max_spread_bps: req.max_spread_bps,
                         clear_risk_limits: req.clear_risk_limits,
                         defer_risk_limit_commit: req.defer_risk_limit_commit,
                         max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -5269,6 +5369,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -5596,6 +5699,9 @@ mod hot_swap_tests {
                             ws_action_inflight: presets.ws_action_inflight,
                             max_order_notional: None,
                             max_market_exposure: None,
+                            max_account_exposure: None,
+                            max_adverse_price_bps: None,
+                            max_spread_bps: None,
                             clear_risk_limits: false,
                             defer_risk_limit_commit: false,
                             max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -6150,7 +6256,10 @@ mod hot_swap_tests {
                                 };
                                 json!({
                                     "coin": coin,
-                                    "time": 1_700_000_000_000u64,
+                                    "time": std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_millis() as u64,
                                     "levels": [
                                         [{"px": bid, "sz": "2.0", "n": 1}],
                                         [{"px": ask, "sz": "2.0", "n": 1}]
@@ -6413,7 +6522,7 @@ mod hot_swap_tests {
                 ) -> Result<Option<VeloIntentDatabase>, CommandError> {
                     let venue = self.registry.default_venue();
                     let account_id = AccountId::from(format!("{venue}-001").as_str());
-                    let db = VeloIntentDatabase::open(&self.db_path, account_id)
+                    let db = VeloIntentDatabase::open(&self.db_path, Environment::Testnet, account_id)
                         .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
                     Ok(Some(db))
                 }
@@ -6463,6 +6572,9 @@ mod hot_swap_tests {
                         preopened_intent_db: req.preopened_intent_db,
                         max_order_notional: req.max_order_notional,
                         max_market_exposure: req.max_market_exposure,
+                        max_account_exposure: req.max_account_exposure,
+                        max_adverse_price_bps: req.max_adverse_price_bps,
+                        max_spread_bps: req.max_spread_bps,
                         clear_risk_limits: req.clear_risk_limits,
                         defer_risk_limit_commit: req.defer_risk_limit_commit,
                         max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -6512,6 +6624,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -7644,7 +7759,7 @@ mod hot_swap_tests {
             let cid = ClientOrderId::from("VELO-IPC-SLOW-CLEANUP-1");
             let cloid = deterministic_cloid_hex(cid);
             {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
                 let order = OrderAny::Limit(LimitOrder::new(
                     TraderId::from("TRADER-SLOW-CLEANUP"),
                     StrategyId::from("VELO-MANUAL-001"),
@@ -7773,7 +7888,10 @@ mod hot_swap_tests {
                             ]),
                             "l2Book" => json!({
                                 "coin": "BTC",
-                                "time": 1_700_000_000_000u64,
+                                "time": std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_millis() as u64,
                                 "levels": [
                                     [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
                                     [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
@@ -7955,7 +8073,7 @@ mod hot_swap_tests {
                     &self,
                     _environment: Environment,
                 ) -> Result<Option<VeloIntentDatabase>, CommandError> {
-                    VeloIntentDatabase::open(&self.db_path, AccountId::from("HYPERLIQUID-001"))
+                    VeloIntentDatabase::open(&self.db_path, Environment::Testnet, AccountId::from("HYPERLIQUID-001"))
                         .map(Some)
                         .map_err(|e| CommandError::new("db_error", e.to_string()))
                 }
@@ -8007,6 +8125,9 @@ mod hot_swap_tests {
                         preopened_intent_db: req.preopened_intent_db,
                         max_order_notional: req.max_order_notional,
                         max_market_exposure: req.max_market_exposure,
+                        max_account_exposure: req.max_account_exposure,
+                        max_adverse_price_bps: req.max_adverse_price_bps,
+                        max_spread_bps: req.max_spread_bps,
                         clear_risk_limits: req.clear_risk_limits,
                         defer_risk_limit_commit: req.defer_risk_limit_commit,
                         max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -8080,6 +8201,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -8528,7 +8652,10 @@ mod hot_swap_tests {
                                 ]),
                                 "l2Book" => json!({
                                     "coin": "BTC",
-                                    "time": 1_700_000_000_000u64,
+                                    "time": std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_millis() as u64,
                                     "levels": [
                                         [{ "px": "49999.0", "sz": "2.0", "n": 1 }],
                                         [{ "px": "50001.0", "sz": "2.0", "n": 1 }]
@@ -8927,9 +9054,13 @@ mod hot_swap_tests {
             &self,
             _environment: Environment,
         ) -> Result<Option<VeloIntentDatabase>, CommandError> {
-            VeloIntentDatabase::open(&self.db_path, AccountId::from("HYPERLIQUID-001"))
-                .map(Some)
-                .map_err(|e| CommandError::new("db_error", e.to_string()))
+            VeloIntentDatabase::open(
+                &self.db_path,
+                Environment::Testnet,
+                AccountId::from("HYPERLIQUID-001"),
+            )
+            .map(Some)
+            .map_err(|e| CommandError::new("db_error", e.to_string()))
         }
 
         fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
@@ -8980,6 +9111,9 @@ mod hot_swap_tests {
                 preopened_intent_db: req.preopened_intent_db,
                 max_order_notional: req.max_order_notional,
                 max_market_exposure: req.max_market_exposure,
+                max_account_exposure: req.max_account_exposure,
+                max_adverse_price_bps: req.max_adverse_price_bps,
+                max_spread_bps: req.max_spread_bps,
                 clear_risk_limits: req.clear_risk_limits,
                 defer_risk_limit_commit: req.defer_risk_limit_commit,
                 max_order_submit_rate: Some(req.max_order_submit_rate),
@@ -9074,7 +9208,8 @@ mod hot_swap_tests {
             let account_id = AccountId::from("HYPERLIQUID-001");
 
             let cloid = {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
                 seed_terminal_ioc_intent(&db, "VELO-IPC-HALT-RACE-1")
             };
 
@@ -9107,6 +9242,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -9280,6 +9418,9 @@ mod hot_swap_tests {
                     ws_action_inflight: restart_presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: restart_presets.max_order_submit_rate.clone(),
@@ -9391,7 +9532,8 @@ mod hot_swap_tests {
             let account_id = AccountId::from("HYPERLIQUID-001");
 
             let cloid = {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
                 let cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-NUKE-SLOW-1");
                 let owner_epoch = db.owner_epoch();
                 let nuke_report = NukeReport {
@@ -9481,6 +9623,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -9689,7 +9834,8 @@ mod hot_swap_tests {
             let resting_cid = ClientOrderId::from("VELO-RESTING-OPEN-1");
             let resting_cloid = deterministic_cloid_hex(resting_cid);
             let terminal_cloid = {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
                 let terminal_cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-CANCEL-SLOW-TERM-1");
                 let resting_order = OrderAny::Limit(LimitOrder::new(
                     TraderId::from("TRADER-SLOW-CLEANUP"),
@@ -9762,6 +9908,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -9936,7 +10085,8 @@ mod hot_swap_tests {
                 let account_id = AccountId::from("HYPERLIQUID-001");
 
                 let cloid = {
-                    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id)
+                        .unwrap();
                     seed_terminal_ioc_intent(&db, "VELO-IPC-TWAP-SLOW-1")
                 };
 
@@ -9967,6 +10117,9 @@ mod hot_swap_tests {
                         ws_action_inflight: presets.ws_action_inflight,
                         max_order_notional: None,
                         max_market_exposure: None,
+                        max_account_exposure: None,
+                        max_adverse_price_bps: None,
+                        max_spread_bps: None,
                         clear_risk_limits: false,
                         defer_risk_limit_commit: false,
                         max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -10178,9 +10331,13 @@ mod hot_swap_tests {
 
             // Seed existing old cap (`250`) + terminal order_intent row.
             let cloid = {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
-                db.configure_risk_limits(Some(Decimal::from(250)), None)
-                    .unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+                db.configure_risk_limits(velod::risk_store::RiskLimitUpdate {
+                    max_order_notional: Some(Decimal::from(250)),
+                    ..velod::risk_store::RiskLimitUpdate::default()
+                })
+                .unwrap();
                 seed_terminal_ioc_intent(&db, "VELO-IPC-DISCONNECT-PRESET-1")
             };
 
@@ -10213,6 +10370,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -10422,7 +10582,8 @@ mod hot_swap_tests {
             let ro_parent_id = "ALGO-RO-RECOVER-LOCK-1";
 
             let cloid = {
-                let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
                 let cloid = seed_terminal_ioc_intent(&db, "VELO-IPC-RO-SMART-1");
                 let owner_epoch = db.owner_epoch();
                 let ro_parent = SmartOrderParent::new_swarm(
@@ -10481,6 +10642,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),
@@ -10618,9 +10782,11 @@ mod hot_swap_tests {
                                 |row| row.get(0),
                             )
                             .unwrap();
-                        let persisted: SmartOrderParent =
-                            serde_json::from_str(&state_json).unwrap();
-                        persisted.active_child_id.is_some()
+                        let payload: serde_json::Value = serde_json::from_str(&state_json).unwrap();
+                        payload
+                            .get("active_child_id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
                     };
                     if submitted >= 1 && has_active_child {
                         break true;
@@ -10648,7 +10814,8 @@ mod hot_swap_tests {
             let db_path_b = dir_b.path().join("ro_smart_parent_fail.sqlite3");
             let ro_fail_id = "ALGO-RO-RECOVER-FAIL-1";
             {
-                let db = VeloIntentDatabase::open(&db_path_b, account_id).unwrap();
+                let db =
+                    VeloIntentDatabase::open(&db_path_b, Environment::Testnet, account_id).unwrap();
                 let owner_epoch = db.owner_epoch();
                 let ro_parent = SmartOrderParent::new_swarm(
                     SmartOrderParams {
@@ -10715,6 +10882,9 @@ mod hot_swap_tests {
                     ws_action_inflight: presets.ws_action_inflight,
                     max_order_notional: None,
                     max_market_exposure: None,
+                    max_account_exposure: None,
+                    max_adverse_price_bps: None,
+                    max_spread_bps: None,
                     clear_risk_limits: false,
                     defer_risk_limit_commit: false,
                     max_order_submit_rate: presets.max_order_submit_rate.clone(),

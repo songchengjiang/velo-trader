@@ -43,61 +43,61 @@ use velo_venues::IntentPersistenceFence;
 mod backup;
 mod fence;
 mod lock;
-mod migration;
 mod repo_intents;
 mod repo_nuke;
 mod repo_smart_orders;
+mod schema;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
-pub use backup::{DbBackupReceipt, DbRestoreReceipt, PRE_MIGRATION_BACKUP_RETENTION};
+pub use backup::{DbBackupReceipt, DbRestoreReceipt};
 pub use fence::OrderListStageGuard;
-pub use migration::{
-    CURRENT_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, MIGRATIONS, MigrationStep, migration_checksum,
-};
 pub use repo_intents::{
-    AccountRiskSettings, NativeOrderAttempt, PersistedOrderIntent, deterministic_cloid_hex,
+    AccountRiskSettings, NativeOrderAttempt, PersistedOrderIntent, RiskLimitUpdate,
+    deterministic_cloid_hex,
 };
 pub use repo_nuke::PersistedNukeTask;
-pub use repo_smart_orders::{PersistedSmartOrderParent, parent_to_persisted};
-pub use velo_command::protocol::{DbHealthSummary, NukeTaskState};
+pub use repo_smart_orders::{PersistedSmartOrderParent, parent_to_persisted, persisted_to_parent};
+pub use schema::{
+    CLEAN_CREATE_SCHEMA_SQL, CURRENT_FORMAT_VERSION, CURRENT_SCHEMA_VERSION, LATEST_SCHEMA_VERSION,
+};
+pub use velo_command::protocol::{DbHealthSummary, Environment, NukeTaskState};
 
 use self::{
-    backup::{
-        create_pre_migration_backup, default_backup_dir_for_db, inspect_existing_db_readonly,
-    },
+    backup::{PrecheckOutcome, precheck_db_path_readonly_locked},
     fence::{CheckpointNotifier, StagedOrderList, run_checkpoint_loop},
     lock::{DbFileLock, DbLockError, DbPathError, ResolvedDbPath, resolve_canonical_db_path},
-    migration::apply_migrations_and_load_meta,
+    schema::initialize_new_db_in_single_tx,
     writer::{DbCommand, WriterState, run_writer_loop},
 };
 
-/// Structured fail-closed error type for [`VeloIntentDatabase`] open, migration, backup, and restore.
+/// Structured fail-closed error type for [`VeloIntentDatabase`] open, precheck, backup, and restore.
 #[derive(Debug)]
 pub enum IntentDbError {
     IntegrityCheckFailed {
         path: PathBuf,
+        reason: &'static str,
         detail: String,
+    },
+    SchemaVersionUnsupported {
+        reason: &'static str,
+        actual: String,
+        expected: u32,
     },
     SchemaVersionTooNew {
         db_version: u32,
         binary_version: u32,
     },
-    MigrationChecksumMismatch {
-        version: u32,
+    SchemaIncomplete {
+        reason: &'static str,
+        target: String,
+    },
+    IdentityMismatch {
+        reason: &'static str,
         expected: String,
         actual: String,
-    },
-    PreMigrationBackupFailed {
-        source_path: PathBuf,
-        backup_path: Option<PathBuf>,
-        detail: String,
-    },
-    MigrationFailed {
-        version: u32,
-        detail: String,
     },
     BackupFailed {
         dest_path: PathBuf,
@@ -145,10 +145,10 @@ impl IntentDbError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::IntegrityCheckFailed { .. } => "db_integrity_check_failed",
+            Self::SchemaVersionUnsupported { .. } => "db_schema_version_unsupported",
             Self::SchemaVersionTooNew { .. } => "db_schema_version_too_new",
-            Self::MigrationChecksumMismatch { .. } => "db_migration_checksum_mismatch",
-            Self::PreMigrationBackupFailed { .. } => "db_pre_migration_backup_failed",
-            Self::MigrationFailed { .. } => "db_migration_failed",
+            Self::SchemaIncomplete { .. } => "db_schema_incomplete",
+            Self::IdentityMismatch { .. } => "db_identity_mismatch",
             Self::BackupFailed { .. } => "db_backup_failed",
             Self::RestoreFailed { .. } => "db_restore_failed",
             Self::RestoreTargetUnreadable { .. } => "db_restore_target_unreadable",
@@ -166,51 +166,52 @@ impl IntentDbError {
 impl fmt::Display for IntentDbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IntegrityCheckFailed { path, detail } => write!(
+            Self::IntegrityCheckFailed {
+                path,
+                reason,
+                detail,
+            } => write!(
                 f,
-                "{}: SQLite integrity check failed for '{}': {detail}",
+                "{}: SQLite integrity check failed for '{}' (reason={reason}): {detail}",
                 self.code(),
                 path.display()
+            ),
+            Self::SchemaVersionUnsupported {
+                reason,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "{}: unsupported SQLite schema format (reason={reason} actual={actual} expected={expected})",
+                self.code()
             ),
             Self::SchemaVersionTooNew {
                 db_version,
                 binary_version,
             } => write!(
                 f,
-                "{}: database schema version v{db_version} is newer than binary schema version v{binary_version}; refusing downgrade",
+                "{}: database schema version v{db_version} is newer than binary schema version v{binary_version} (reason=format_version_too_new actual={db_version} expected={binary_version})",
                 self.code()
             ),
-            Self::MigrationChecksumMismatch {
-                version,
+            Self::SchemaIncomplete { reason, target } => {
+                let key = match *reason {
+                    "missing_column" => "column",
+                    "missing_primary_key" | "missing_unique_constraint" => "constraint",
+                    _ => "table",
+                };
+                write!(
+                    f,
+                    "{}: database schema is incomplete (reason={reason} {key}={target})",
+                    self.code()
+                )
+            }
+            Self::IdentityMismatch {
+                reason,
                 expected,
                 actual,
             } => write!(
                 f,
-                "{}: migration v{version} checksum mismatch (expected {expected}, found {actual})",
-                self.code()
-            ),
-            Self::PreMigrationBackupFailed {
-                source_path,
-                backup_path,
-                detail,
-            } => match backup_path {
-                Some(dst) => write!(
-                    f,
-                    "{}: failed to create pre-migration backup of '{}' at '{}': {detail}",
-                    self.code(),
-                    source_path.display(),
-                    dst.display()
-                ),
-                None => write!(
-                    f,
-                    "{}: failed to create pre-migration backup of '{}': {detail}",
-                    self.code(),
-                    source_path.display()
-                ),
-            },
-            Self::MigrationFailed { version, detail } => write!(
-                f,
-                "{}: schema migration to v{version} failed and was rolled back atomically: {detail}",
+                "{}: database identity mismatch (reason={reason} expected={expected} actual={actual})",
                 self.code()
             ),
             Self::BackupFailed { dest_path, detail } => write!(
@@ -389,72 +390,50 @@ impl fmt::Debug for VeloIntentDatabase {
 }
 
 impl VeloIntentDatabase {
-    /// Opens or creates the SQLite WAL database at `path`, scoped to `account_id`.
+    /// Opens an existing verified database or initializes a brand-new SQLite WAL database at
+    /// `path`, strictly scoped to `(environment, account_id)`.
     ///
-    /// Performs strict fail-closed startup guards before mutating disk:
-    /// 1. `PRAGMA integrity_check(1)` on existing databases.
-    /// 2. Schema downgrade refusal (`db_schema_version_too_new`) and checksum tamper refusal
-    ///    (`db_migration_checksum_mismatch`) on read-only handles with zero writes.
-    /// 3. Automatic integrity-verified pre-migration online backup under `<velo_data_dir>/backups`
-    ///    whenever upgrading an existing database (`v1 -> v2`, etc.).
-    /// 4. Atomic `BEGIN IMMEDIATE` schema migration transaction before enabling WAL mode and
-    ///    spawning the dedicated FIFO background writer and `PASSIVE` checkpointer threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns a structured [`IntentDbError`] if integrity, downgrade, checksum, pre-migration
-    /// backup, migration, or WAL setup fails.
-    pub fn open(path: &Path, account_id: AccountId) -> Result<Self, IntentDbError> {
-        Self::open_internal(path, account_id, None, MIGRATIONS)
-    }
-
-    /// Opens or creates the SQLite WAL database at `path`, directing automatic pre-migration
-    /// backups into `backup_dir` (useful in isolated tests).
+    /// Performs strict fail-closed locked read-only WAL-consistent startup prechecks BEFORE ever
+    /// opening the target path read-write:
+    /// 1. Acquires the exclusive ownership lock (`<canonical>.velo.lock` + in-process registry)
+    ///    after rejecting symlinks, non-regular files, hard-links, and ambiguous path aliases.
+    /// 2. Only initializes a new database when `path` does NOT exist AND zero lingering
+    ///    `-wal`/`-shm`/`-journal` sidecars exist.
+    /// 3. Inspects any existing file (including 0-byte, corrupt, legacy v1/v2, wrong format
+    ///    version, incomplete table/column — including WAL-only drops — or mismatched
+    ///    environment/account) through a read-only WAL-consistent view with ZERO byte mutation of
+    ///    the original database or its `-wal` file on rejection.
     ///
     /// # Errors
     ///
-    /// Returns a structured [`IntentDbError`] on guard, backup, migration, or SQLite failure.
-    pub fn open_with_backup_dir(
+    /// Returns a structured [`IntentDbError`] with exact machine-readable error code and
+    /// standalone `key=value` tags.
+    pub fn open(
         path: &Path,
+        environment: Environment,
         account_id: AccountId,
-        backup_dir: &Path,
     ) -> Result<Self, IntentDbError> {
-        Self::open_internal(path, account_id, Some(backup_dir), MIGRATIONS)
+        Self::open_with_permissions(
+            path,
+            environment,
+            account_id,
+            velo_command::data_dir::ensure_private_file,
+            velo_command::data_dir::ensure_private_file_if_exists,
+        )
     }
 
-    /// Opens or creates the SQLite WAL database with a custom migration table so integration
-    /// tests can deterministically verify atomic rollback on a failing migration step.
-    ///
-    /// # Errors
-    ///
-    /// Returns a structured [`IntentDbError`] if validation, backup, or any migration step fails.
-    #[doc(hidden)]
-    pub fn open_with_migrations_for_test(
+    fn open_with_permissions(
         path: &Path,
+        environment: Environment,
         account_id: AccountId,
-        backup_dir: Option<&Path>,
-        migrations: &[MigrationStep],
-    ) -> Result<Self, IntentDbError> {
-        Self::open_internal(path, account_id, backup_dir, migrations)
-    }
-
-    fn open_internal(
-        path: &Path,
-        account_id: AccountId,
-        explicit_backup_dir: Option<&Path>,
-        migrations: &[MigrationStep],
+        private_file: fn(&Path) -> io::Result<()>,
+        private_sidecar: fn(&Path) -> io::Result<()>,
     ) -> Result<Self, IntentDbError> {
         let is_memory = path.to_string_lossy() == ":memory:";
-        let target_version = migrations
-            .iter()
-            .map(|step| step.version)
-            .max()
-            .unwrap_or(CURRENT_SCHEMA_VERSION);
 
         // 0. For all file-backed databases, validate and resolve ONE canonical path (rejecting
-        //    ambiguous Windows filename aliases and symlinks before following anything), then
-        //    acquire the shared exclusive ownership lock (`<canonical>.velo.lock` + in-process
-        //    registry) BEFORE inspecting/opening SQLite, backing up, migrating, or spawning threads.
+        //    ambiguous Windows filename aliases, symlinks, non-regular files, and hard-links),
+        //    then acquire the shared exclusive ownership lock BEFORE inspecting or opening SQLite.
         let (resolved_path, db_lock) = if is_memory {
             (None, None)
         } else {
@@ -463,13 +442,12 @@ impl VeloIntentDatabase {
                     path: path.to_path_buf(),
                     detail,
                 },
-                DbPathError::Symlink(_) => IntentDbError::IntegrityCheckFailed {
+                DbPathError::Symlink(detail)
+                | DbPathError::NotRegularFile(detail)
+                | DbPathError::HardLink(detail) => IntentDbError::IntegrityCheckFailed {
                     path: path.to_path_buf(),
-                    detail: "refusing to open symlink as SQLite intent database".into(),
-                },
-                DbPathError::NotRegularFile(_) => IntentDbError::IntegrityCheckFailed {
-                    path: path.to_path_buf(),
-                    detail: "database path is not a regular file".into(),
+                    reason: "invalid_file_type",
+                    detail,
                 },
                 DbPathError::Io(source) => IntentDbError::Io {
                     context: format!("failed to inspect database path '{}'", path.display()),
@@ -487,6 +465,7 @@ impl VeloIntentDatabase {
                 },
                 DbLockError::InvalidLockFile(detail) => IntentDbError::IntegrityCheckFailed {
                     path: resolved.canonical_path.clone(),
+                    reason: "invalid_file_type",
                     detail,
                 },
                 DbLockError::Io(source) => IntentDbError::Io {
@@ -503,32 +482,35 @@ impl VeloIntentDatabase {
             .as_ref()
             .map_or(path, |r| r.canonical_path.as_path());
 
-        // 1. Fail-closed read-only inspection on existing non-empty database files BEFORE any
-        //    write-capable open or WAL PRAGMA mutation so downgrade/tamper/corrupt files stay
-        //    byte-for-byte untouched.
-        let detected_version = if is_memory {
-            0
+        // 1. Inside the SAME DbFileLock window, run the locked read-only WAL-consistent precheck
+        //    BEFORE ever opening the original database read-write! On ANY rejection, the original
+        //    main file and `-wal` stay 100% byte-for-byte identical.
+        let precheck = if is_memory {
+            PrecheckOutcome::CreateNew
         } else {
-            inspect_existing_db_readonly(effective_path, migrations, target_version)?
+            precheck_db_path_readonly_locked(effective_path, environment, account_id)?
         };
 
-        // 2. Automatic fail-closed pre-migration online backup for existing databases that need
-        //    schema upgrade (fresh/empty DBs do not produce spurious backups).
-        let pre_migration_backup = if let Some(src_resolved) = resolved_path.as_ref()
-            && detected_version > 0
-            && detected_version < target_version
-        {
-            let backup_dir = explicit_backup_dir
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_backup_dir_for_db(path));
-            let receipt = create_pre_migration_backup(src_resolved, &backup_dir, target_version)?;
-            Some(receipt)
-        } else {
-            None
+        // 2. Open read-write ONLY after precheck confirms either brand-new absence (zero sidecars)
+        //    or a valid, complete, identity-matching CURRENT_FORMAT_VERSION database.
+        // The main file helper can create a file, so it must run only after precheck.
+        // Protect existing sidecars before SQLite can recover, truncate or remove them.
+        let permission_error = |path: &Path, source| IntentDbError::Io {
+            context: format!("failed to secure SQLite file '{}'", path.display()),
+            source,
         };
+        let secure_sidecars = || {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = lock::sqlite_sidecar_path(effective_path, suffix);
+                private_sidecar(&sidecar).map_err(|err| permission_error(&sidecar, err))?;
+            }
+            Ok::<_, IntentDbError>(())
+        };
+        if !is_memory {
+            private_file(effective_path).map_err(|err| permission_error(effective_path, err))?;
+            secure_sidecars()?;
+        }
 
-        // 3. Open read-write and apply pending migrations atomically in one BEGIN IMMEDIATE tx
-        //    before enabling WAL mode so a rolled-back migration leaves the source file clean.
         let mut conn =
             Connection::open(effective_path).map_err(|source| IntentDbError::Sqlite {
                 context: format!(
@@ -543,17 +525,14 @@ impl VeloIntentDatabase {
                 source,
             })?;
 
-        let meta = apply_migrations_and_load_meta(
-            &mut conn,
-            effective_path,
-            account_id,
-            detected_version,
-            target_version,
-            migrations,
-            pre_migration_backup.as_ref(),
-        )?;
+        let meta = match precheck {
+            PrecheckOutcome::CreateNew => {
+                initialize_new_db_in_single_tx(&mut conn, environment, account_id)?
+            }
+            PrecheckOutcome::ExistingValid(meta) => meta,
+        };
 
-        // 4. Configure WAL mode and zero-hot-path-checkpoint pragmas after migration succeeds.
+        // 3. Configure WAL mode and zero-hot-path-checkpoint pragmas.
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(|source| IntentDbError::Sqlite {
@@ -570,6 +549,10 @@ impl VeloIntentDatabase {
             if !updated.eq_ignore_ascii_case("wal") && !is_memory {
                 return Err(IntentDbError::WalRequired { mode: updated });
             }
+        }
+        if !is_memory {
+            // WAL setup can create new sidecars.
+            secure_sidecars()?;
         }
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|source| IntentDbError::Sqlite {
@@ -589,8 +572,8 @@ impl VeloIntentDatabase {
         let write_count = Arc::new(AtomicU64::new(0));
         let committed_write_count = Arc::new(AtomicU64::new(0));
         let health = Arc::new(DbHealthState {
-            schema_version: target_version,
-            expected_schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: meta.format_version,
+            expected_schema_version: CURRENT_FORMAT_VERSION,
             integrity_ok: true,
             writable: AtomicBool::new(true),
             owner_epoch: AtomicU64::new(meta.owner_epoch),
@@ -810,6 +793,10 @@ impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
         Self::load_risk_settings(self)
     }
 
+    fn save_risk_settings(&self, settings: &AccountRiskSettings) -> anyhow::Result<()> {
+        Self::save_risk_settings(self, settings)
+    }
+
     fn owner_epoch(&self) -> u64 {
         Self::owner_epoch(self)
     }
@@ -848,12 +835,19 @@ impl velo_engine_core::RiskStateStore for VeloIntentDatabase {
         Self::clear_risk_limits(self)
     }
 
+    fn clear_risk_limits_with_price_guard(
+        &self,
+        max_adverse_price_bps: Option<u32>,
+        max_spread_bps: Option<u32>,
+    ) -> anyhow::Result<AccountRiskSettings> {
+        Self::clear_risk_limits_with_price_guard(self, max_adverse_price_bps, max_spread_bps)
+    }
+
     fn configure_risk_limits(
         &self,
-        max_order_notional: Option<rust_decimal::Decimal>,
-        max_market_exposure: Option<rust_decimal::Decimal>,
+        update: RiskLimitUpdate,
     ) -> anyhow::Result<AccountRiskSettings> {
-        Self::configure_risk_limits(self, max_order_notional, max_market_exposure)
+        Self::configure_risk_limits(self, update)
     }
 
     fn clear_restored_reconcile_flag(&self) -> anyhow::Result<()> {

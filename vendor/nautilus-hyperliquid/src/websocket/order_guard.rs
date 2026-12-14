@@ -19,6 +19,14 @@ pub enum OrderDenial {
         "The Hyperliquid WebSocket action deadline expired before dispatch. The action was not sent."
     )]
     PostQueueTimeout,
+    #[error(
+        "Orderbook quote became stale before dispatch (reason=stale_quote). The order was not sent."
+    )]
+    QuoteStale,
+    #[error(
+        "Orderbook failed validation before dispatch (reason=book_invalidated). The order was not sent."
+    )]
+    BookInvalidated,
 }
 
 impl OrderDenial {
@@ -30,6 +38,7 @@ impl OrderDenial {
             Self::RiskPaused => "risk_paused",
             Self::PostQueueFull => "execution_queue_full",
             Self::PostQueueTimeout => "execution_queue_timeout",
+            Self::QuoteStale | Self::BookInvalidated => "risk_price_guard",
         }
     }
 }
@@ -85,40 +94,74 @@ impl OrderGate {
 }
 
 #[derive(Clone, Debug)]
-pub struct OrderGuard(Vec<(OrderGate, u64)>);
+pub struct OrderGuard {
+    gates: Vec<(OrderGate, u64)>,
+    pre_send_deadline: Option<(tokio::time::Instant, OrderDenial)>,
+}
 
 impl OrderGuard {
-    pub(super) fn extend(&mut self, other: &Self) {
-        self.0.extend(other.0.iter().cloned());
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.gates.extend(other.gates.iter().cloned());
+        if let Some((other_deadline, other_denial)) = other.pre_send_deadline {
+            self.pre_send_deadline = match self.pre_send_deadline {
+                Some((cur_deadline, cur_denial)) if cur_deadline <= other_deadline => {
+                    Some((cur_deadline, cur_denial))
+                }
+                _ => Some((other_deadline, other_denial)),
+            };
+        }
     }
 
     pub fn acquire(gates: impl IntoIterator<Item = OrderGate>) -> Result<Self, OrderDenial> {
-        let guard = Self(
-            gates
+        let guard = Self {
+            gates: gates
                 .into_iter()
                 .map(|gate| {
                     let generation = gate.state().generation;
                     (gate, generation)
                 })
                 .collect(),
-        );
+            pre_send_deadline: None,
+        };
         guard.check()?;
         Ok(guard)
     }
 
+    /// Attaches an absolute pre-send deadline (e.g. quote freshness expiry) enforced at every
+    /// pre-dispatch wait point up to the final check before writing to the WebSocket.
+    pub fn with_pre_send_deadline(
+        mut self,
+        deadline: tokio::time::Instant,
+        denial: OrderDenial,
+    ) -> Result<Self, OrderDenial> {
+        self.pre_send_deadline = match self.pre_send_deadline {
+            Some((cur_deadline, cur_denial)) if cur_deadline <= deadline => {
+                Some((cur_deadline, cur_denial))
+            }
+            _ => Some((deadline, denial)),
+        };
+        self.check()?;
+        Ok(self)
+    }
+
     pub fn check(&self) -> Result<(), OrderDenial> {
-        for (gate, generation) in &self.0 {
+        for (gate, generation) in &self.gates {
             let state = gate.state();
             if !state.ready || state.generation != *generation {
                 return Err(gate.denial);
             }
+        }
+        if let Some((deadline, denial)) = self.pre_send_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            return Err(denial);
         }
         Ok(())
     }
 
     pub async fn invalidated(&self) -> OrderDenial {
         let mut pending = self
-            .0
+            .gates
             .iter()
             .map(|(gate, generation)| async move {
                 let mut state = gate.subscribe();
@@ -128,9 +171,21 @@ impl OrderGuard {
                 gate.denial
             })
             .collect::<FuturesUnordered<_>>();
-        match pending.next().await {
-            Some(denial) => denial,
-            None => std::future::pending().await,
+        let gate_wait = async {
+            match pending.next().await {
+                Some(denial) => denial,
+                None => std::future::pending().await,
+            }
+        };
+        match self.pre_send_deadline {
+            Some((deadline, denial)) => {
+                tokio::select! {
+                    biased;
+                    gate_denial = gate_wait => gate_denial,
+                    () = tokio::time::sleep_until(deadline) => denial,
+                }
+            }
+            None => gate_wait.await,
         }
     }
 }

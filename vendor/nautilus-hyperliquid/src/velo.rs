@@ -237,10 +237,41 @@ impl HyperliquidExecutionHandle {
         &self,
         action: &HyperliquidExchangeAction,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        self.post_extension_action_with_pre_send_guard(action, None)
+            .await
+    }
+
+    /// Posts a Hyperliquid extension action with an optional quote guard and deadline enforced at every
+    /// pre-dispatch wait point (persistence barriers, action queue, rate limiter, and final
+    /// pre-socket check) without shortening the post-dispatch venue receipt timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::http::error::Error::OrderNotSent`] immediately when gated or when
+    /// the quote guard expires before the WebSocket write, or transport/venue errors.
+    pub async fn post_extension_action_with_pre_send_guard(
+        &self,
+        action: &HyperliquidExchangeAction,
+        pre_send_guard: Option<OrderGuard>,
+    ) -> HyperliquidResult<HyperliquidExchangeResponse> {
         let ws = match action {
-            HyperliquidExchangeAction::TwapPlace { twap } => self
-                .guarded_ws_for_order(!twap.reduce_only)
-                .map_err(crate::http::error::Error::OrderNotSent)?,
+            HyperliquidExchangeAction::TwapPlace { twap } => {
+                let mut guard = self
+                    .gates
+                    .acquire_order_guard(!twap.reduce_only)
+                    .map_err(crate::http::error::Error::OrderNotSent)?;
+                if let Some(book_guard) = pre_send_guard {
+                    guard.extend(&book_guard);
+                    guard
+                        .check()
+                        .map_err(crate::http::error::Error::OrderNotSent)?;
+                }
+                let mut ws = self.ws_client.clone().with_order_guard(guard);
+                if !twap.reduce_only {
+                    ws = ws.with_opening_guard(OrderGuard::acquire([self.gates.opening.clone()]));
+                }
+                ws
+            }
             HyperliquidExchangeAction::TrailingStop { reduce_only, .. } => self
                 .guarded_ws_for_order(!*reduce_only)
                 .map_err(crate::http::error::Error::OrderNotSent)?,

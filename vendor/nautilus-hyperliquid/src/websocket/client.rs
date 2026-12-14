@@ -889,13 +889,6 @@ impl HyperliquidWebSocketClient {
         let payload = signer
             .sign_action_exec_request(action, expires_after)
             .map_err(PostRequestError::BeforeDispatch)?;
-        for barrier in &self.persistence_barriers {
-            barrier.wait().await.map_err(|reason| {
-                PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
-                    "Order intent persistence failed: {reason}"
-                )))
-            })?;
-        }
         let guard = match action {
             HyperliquidExchangeAction::Order { .. }
             | HyperliquidExchangeAction::Modify { .. }
@@ -920,6 +913,41 @@ impl HyperliquidWebSocketClient {
         } else {
             guard
         };
+        if let Some(guard) = guard {
+            guard.check().map_err(|denial| {
+                PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
+            })?;
+        }
+        for barrier in &self.persistence_barriers {
+            if let Some(guard) = guard {
+                tokio::select! {
+                    biased;
+                    denial = guard.invalidated() => {
+                        return Err(PostRequestError::BeforeDispatch(
+                            HyperliquidError::OrderNotSent(denial),
+                        ));
+                    }
+                    result = barrier.wait() => {
+                        result.map_err(|reason| {
+                            PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                                "Order intent persistence failed: {reason}"
+                            )))
+                        })?;
+                    }
+                }
+            } else {
+                barrier.wait().await.map_err(|reason| {
+                    PostRequestError::BeforeDispatch(HyperliquidError::transport(format!(
+                        "Order intent persistence failed: {reason}"
+                    )))
+                })?;
+            }
+        }
+        if let Some(guard) = guard {
+            guard.check().map_err(|denial| {
+                PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
+            })?;
+        }
         let response = self
             .send_post_request_checked(PostRequest::Action { payload }, timeout, guard)
             .await?;

@@ -3,7 +3,7 @@
 use std::{collections::HashSet, fmt::Debug, num::NonZeroU32};
 
 use async_trait::async_trait;
-use nautilus_hyperliquid::websocket::OrderGate;
+use nautilus_hyperliquid::websocket::{OrderGate, OrderGuard};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -15,8 +15,8 @@ use nautilus_model::{
 use crate::error::{VenueError, VenueResult};
 
 pub use velo_venues_core::{
-    VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueMarginSettings,
-    VenueOpenOrder, VenuePositionDetails, VenuePositionProtectionKind,
+    EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueFundingPayment, VenueMarginMode,
+    VenueMarginSettings, VenueOpenOrder, VenuePositionDetails, VenuePositionProtectionKind,
     VenuePositionProtectionOrder, VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams,
     VenueTwapStatus,
 };
@@ -91,6 +91,21 @@ pub trait VenueExtension: Debug + Send + Sync {
             self.venue(),
             "submit_native_twap",
         ))
+    }
+
+    /// Places a venue-native TWAP order with an book guard and absolute freshness deadline enforced up to
+    /// the last rejectable point before transmitting on the wire (without shortening the
+    /// post-dispatch venue receipt timeout).
+    async fn submit_native_twap_with_pre_send_guard(
+        &self,
+        instrument: &InstrumentAny,
+        params: VenueTwapParams,
+        pre_send_guard: Option<OrderGuard>,
+    ) -> VenueResult<u64> {
+        if let Some(guard) = pre_send_guard {
+            guard.check()?;
+        }
+        self.submit_native_twap(instrument, params).await
     }
 
     /// Cancels an active venue-native TWAP order.
@@ -212,6 +227,22 @@ pub trait VenueExtension: Debug + Send + Sync {
             self.venue(),
             "query_open_orders",
         ))
+    }
+
+    /// Queries open orders in emergency best-effort mode, returning all authoritatively observed
+    /// open orders on reachable DEXes alongside any DEX discovery or per-DEX `coverage_errors`.
+    ///
+    /// Callers (e.g. emergency `nuke`) MUST cancel every observed order AND treat any non-empty
+    /// `coverage_errors` as incomplete coverage (never `CompletedLatched`).
+    async fn query_open_orders_for_emergency(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<EmergencyOpenOrdersSnapshot> {
+        let orders = self.query_open_orders(instruments).await?;
+        Ok(EmergencyOpenOrdersSnapshot {
+            orders,
+            coverage_errors: Vec::new(),
+        })
     }
 
     /// Cancels an uncached resting order directly on the venue by its venue order ID.

@@ -21,24 +21,29 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 use ustr::Ustr;
-use velo_command::data_dir::{
-    pre_migration_backup_filename_for_stem, pre_migration_backup_prefix_for_stem,
-};
+use velo_command::protocol::Environment;
+use velo_engine_core::risk_store::RiskLimitUpdate;
 use velo_venues::IntentPersistenceFence;
 
 #[cfg(windows)]
 use super::lock::{same_resolved_db_path, validate_windows_path_components};
 use super::{
-    CURRENT_SCHEMA_VERSION, MIGRATIONS, NukeTaskState, PRE_MIGRATION_BACKUP_RETENTION,
-    PersistedNukeTask, PersistedSmartOrderParent, VeloIntentDatabase,
-    backup::{prune_pre_migration_backups, verify_integrity_check},
+    CURRENT_FORMAT_VERSION, CURRENT_SCHEMA_VERSION, NukeTaskState, PersistedNukeTask,
+    PersistedSmartOrderParent, VeloIntentDatabase,
     lock::{
         DbPathError, db_lock_path, resolve_canonical_db_path, sqlite_sidecar_path,
         validate_windows_path_component,
     },
-    migration::inspect_connection_schema_version,
+    parent_to_persisted, persisted_to_parent,
+    schema::verify_integrity_check,
     writer::{DbCommand, commit_async_batch},
 };
+
+fn has_marker(message: &str, marker: &str) -> bool {
+    message
+        .split(|c: char| c.is_ascii_whitespace() || ",;[](){}|".contains(c))
+        .any(|token| token == marker)
+}
 
 fn sample_limit_order(cid: &str) -> OrderAny {
     OrderAny::Limit(LimitOrder::new(
@@ -75,7 +80,7 @@ fn cloid_matches_canonical_hyperliquid_derivation_and_lookup_by_cloid() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("cloid.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     let cid = ClientOrderId::from("VELO-LMT-CLOID-MATCH-1");
     let expected_cloid = velo_venues::Cloid::from_client_order_id(cid).to_hex();
@@ -97,48 +102,11 @@ fn cloid_matches_canonical_hyperliquid_derivation_and_lookup_by_cloid() {
 }
 
 #[test]
-fn legacy_non_canonical_cloid_rows_are_backfilled_on_reopen() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("legacy-cloid.sqlite3");
-    let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
-
-    let cid = ClientOrderId::from("VELO-LMT-LEGACY-1");
-    let expected_cloid = velo_venues::Cloid::from_client_order_id(cid).to_hex();
-    let order = sample_limit_order(cid.as_str());
-    db.add_order(&order, None).unwrap();
-    drop(db);
-
-    // Simulate a legacy row whose cloid was derived with a different hash (e.g. SHA-256).
-    let legacy_cloid = "0xdeadbeefdeadbeefdeadbeefdeadbeef";
-    assert_ne!(legacy_cloid, expected_cloid);
-    {
-        let raw = Connection::open(&db_path).unwrap();
-        raw.execute(
-            "UPDATE order_intents SET cloid = ?1 WHERE account_id = ?2 AND client_order_id = ?3",
-            params![legacy_cloid, account_id.as_str(), cid.as_str()],
-        )
-        .unwrap();
-    }
-
-    let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
-    let intents = reopened.list_order_intents().unwrap();
-    assert_eq!(intents.len(), 1);
-    assert_eq!(intents[0].cloid, expected_cloid);
-    assert!(
-        reopened
-            .find_order_intent_by_cloid(&expected_cloid)
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[test]
 fn rapid_add_and_delete_preserves_fifo_with_no_residual_rows() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("fifo.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     for i in 0..500 {
         let cid = ClientOrderId::from(format!("VELO-LMT-FIFO-{i:04}").as_str());
@@ -172,7 +140,7 @@ fn high_volume_async_writes_avoid_caller_spikes_and_pass_integrity_check() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("burst.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     let mut max_enqueue = Duration::ZERO;
     for i in 0..2_500 {
@@ -210,7 +178,7 @@ fn persistence_fence_commits_normally_and_propagates_sqlite_failure() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("fence.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     let fence = db.persistence_fence();
 
     let ok_order = sample_limit_order("VELO-LMT-FENCE-OK");
@@ -310,7 +278,7 @@ fn fallback_retry_all_succeeded_does_not_fail_flush_writes() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("retry_ok.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
 
     let mut conn = Connection::open(&db_path).unwrap();
     // `total_changes()` increments on the first row inside the multi-op batch (`== 1`) and
@@ -373,7 +341,7 @@ fn order_list_fallback_retry_is_atomic_on_child_failure() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("list_atomic.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
 
     let mut conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(
@@ -468,7 +436,7 @@ fn order_list_crossing_64_op_slice_boundary_rolls_back_atomically_on_child_failu
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("cross_64_boundary.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     let fence = db.persistence_fence();
 
     // Install trigger failing ONLY the SL child of our cross-boundary OrderList.
@@ -695,7 +663,7 @@ fn health_snapshot_is_zero_io_and_reflects_writer_faults_and_recovery() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("health.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     let snap = db.health_snapshot();
     assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
@@ -737,55 +705,6 @@ fn health_snapshot_is_zero_io_and_reflects_writer_faults_and_recovery() {
     let ok_seq = fence.current_seq();
     rt.block_on(fence.wait_persisted(ok_seq)).unwrap();
     assert!(db.health_snapshot().writable);
-}
-
-#[test]
-fn pre_migration_backup_retention_keeps_most_recent_ten_and_never_deletes_newest() {
-    let dir = TempDir::new().unwrap();
-    let stem = "velo-testnet.0123456789abcdef";
-    for i in 1u64..=12 {
-        let name = pre_migration_backup_filename_for_stem(stem, 2, 1_700_000_000_000 + i);
-        fs::write(dir.path().join(name), format!("backup-{i}")).unwrap();
-    }
-    // Unrelated stem must never be pruned.
-    let other = dir
-        .path()
-        .join(pre_migration_backup_filename_for_stem("velo-mainnet", 2, 1));
-    fs::write(&other, b"other-env").unwrap();
-
-    let newest = dir.path().join(pre_migration_backup_filename_for_stem(
-        stem,
-        2,
-        1_700_000_000_013,
-    ));
-    fs::write(&newest, b"newest").unwrap();
-    // Persistent `.velo.lock` sidecar files must be ignored by backup retention pruning.
-    let lock_file = db_lock_path(&newest);
-    fs::write(&lock_file, b"").unwrap();
-
-    prune_pre_migration_backups(dir.path(), stem, &newest, PRE_MIGRATION_BACKUP_RETENTION);
-
-    assert!(newest.is_file());
-    assert!(other.is_file());
-    assert!(
-        lock_file.is_file(),
-        "backup retention pruning must ignore .velo.lock files"
-    );
-    let kept: Vec<String> = fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| {
-            n.starts_with(&pre_migration_backup_prefix_for_stem(stem)) && n.ends_with(".sqlite3")
-        })
-        .collect();
-    assert_eq!(kept.len(), PRE_MIGRATION_BACKUP_RETENTION);
-    // Oldest 3 (..001, ..002, ..003) should have been pruned; ..004..=..013 remain.
-    for dropped_i in 1u64..=3 {
-        let dropped =
-            pre_migration_backup_filename_for_stem(stem, 2, 1_700_000_000_000 + dropped_i);
-        assert!(!kept.contains(&dropped), "expected {dropped} to be pruned");
-    }
 }
 
 #[test]
@@ -959,8 +878,12 @@ fn resolve_canonical_db_path_unifies_missing_existing_and_platform_aliases() {
         fs::create_dir_all(&deep).unwrap();
         let long_db = deep.join("long_state.sqlite3");
         let long_before = resolve_canonical_db_path(&long_db, false).unwrap();
-        let long_handle =
-            VeloIntentDatabase::open(&long_db, AccountId::from("HYPERLIQUID-001")).unwrap();
+        let long_handle = VeloIntentDatabase::open(
+            &long_db,
+            Environment::Testnet,
+            AccountId::from("HYPERLIQUID-001"),
+        )
+        .unwrap();
         let long_after = resolve_canonical_db_path(&long_db, false).unwrap();
         assert_eq!(long_before, long_after);
         assert!(
@@ -972,8 +895,12 @@ fn resolve_canonical_db_path_unifies_missing_existing_and_platform_aliases() {
             long_after.canonical_path.display()
         );
         let long_upper = deep.join("LONG_STATE.SQLITE3");
-        let long_err = VeloIntentDatabase::open(&long_upper, AccountId::from("HYPERLIQUID-001"))
-            .expect_err("case variant of long live path must fail with db_locked");
+        let long_err = VeloIntentDatabase::open(
+            &long_upper,
+            Environment::Testnet,
+            AccountId::from("HYPERLIQUID-001"),
+        )
+        .expect_err("case variant of long live path must fail with db_locked");
         assert_eq!(long_err.code(), "db_locked");
         drop(long_handle);
     }
@@ -995,7 +922,7 @@ fn hard_linked_db_and_lock_files_are_rejected_and_recover_after_unlink() {
     let dir = TempDir::new().unwrap();
     let account_id = AccountId::from("HYPERLIQUID-001");
     let db_path = dir.path().join("hardlink-src.sqlite3");
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
 
     let hardlink_path = dir.path().join("hardlink-alias.sqlite3");
     if fs::hard_link(&db_path, &hardlink_path).is_err() {
@@ -1006,15 +933,19 @@ fn hard_linked_db_and_lock_files_are_rejected_and_recover_after_unlink() {
     // Both names of the multiply-linked DB fail closed before touching locks or SQLite.
     assert!(matches!(
         resolve_canonical_db_path(&db_path, false),
-        Err(DbPathError::InvalidPath(_))
+        Err(DbPathError::HardLink(_))
     ));
     assert!(matches!(
         resolve_canonical_db_path(&hardlink_path, false),
-        Err(DbPathError::InvalidPath(_))
+        Err(DbPathError::HardLink(_))
     ));
-    let err_alias = VeloIntentDatabase::open(&hardlink_path, account_id)
+    let err_alias = VeloIntentDatabase::open(&hardlink_path, Environment::Testnet, account_id)
         .expect_err("hard-linked DB alias open must fail closed");
-    assert_eq!(err_alias.code(), "db_invalid_path");
+    assert_eq!(err_alias.code(), "db_integrity_check_failed");
+    assert!(has_marker(
+        &err_alias.to_string(),
+        "reason=invalid_file_type"
+    ));
     assert!(
         !db_lock_path(&hardlink_path).exists(),
         "hard-linked DB refusal must not create a second .velo.lock"
@@ -1026,7 +957,7 @@ fn hard_linked_db_and_lock_files_are_rejected_and_recover_after_unlink() {
 
     // Removing the extra hard link restores nlink == 1 so open succeeds cleanly.
     fs::remove_file(&hardlink_path).unwrap();
-    let live = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let live = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     // Creating a hard link while live is caught before backup_to opens source SQLite.
     fs::hard_link(&db_path, &hardlink_path).unwrap();
@@ -1039,16 +970,20 @@ fn hard_linked_db_and_lock_files_are_rejected_and_recover_after_unlink() {
     fs::remove_file(&hardlink_path).unwrap();
     drop(live);
 
-    // Hard-linked `.velo.lock` file must also fail closed with `db_invalid_path`.
+    // Hard-linked `.velo.lock` file must also fail closed with `db_integrity_check_failed`.
     let lock_path = db_lock_path(&db_path);
     let lock_alias = dir.path().join("hardlink-lock-alias.velo.lock");
     fs::hard_link(&lock_path, &lock_alias).unwrap();
-    let lock_err = VeloIntentDatabase::open(&db_path, account_id)
+    let lock_err = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id)
         .expect_err("hard-linked .velo.lock must fail closed");
-    assert_eq!(lock_err.code(), "db_invalid_path");
+    assert_eq!(lock_err.code(), "db_integrity_check_failed");
+    assert!(has_marker(
+        &lock_err.to_string(),
+        "reason=invalid_file_type"
+    ));
     fs::remove_file(&lock_alias).unwrap();
 
-    drop(VeloIntentDatabase::open(&db_path, account_id).unwrap());
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
 }
 
 #[test]
@@ -1057,7 +992,7 @@ fn nuke_tasks_upsert_load_active_and_load_latest_persist_across_reopen() {
     let db_path = dir.path().join("nuke-tasks.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(db.load_active_nuke_task().unwrap(), None);
     assert_eq!(db.load_latest_nuke_task().unwrap(), None);
 
@@ -1125,7 +1060,7 @@ fn nuke_tasks_upsert_load_active_and_load_latest_persist_across_reopen() {
 
     // Reopen across simulated restart -> HaltedForManualReview persists cleanly.
     drop(db);
-    let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let reopened = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     assert_eq!(reopened.load_active_nuke_task().unwrap(), None);
     assert_eq!(reopened.load_latest_nuke_task().unwrap(), Some(halted));
 
@@ -1259,91 +1194,108 @@ fn persisted_nuke_task_requires_startup_latch_respects_explicit_resume_and_fails
 }
 
 #[test]
-fn v2_to_v3_migration_creates_pre_migration_backup_preserves_v2_tables_and_supports_smart_orders_crud()
- {
+fn clean_single_ddl_initializes_format_version_risk_columns_and_smart_order_owner_columns() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("state").join("velo-v2.sqlite3");
+    let db_path = dir.path().join("state").join("velo-clean.sqlite3");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let backup_dir = dir.path().join("backups");
     let account_id = AccountId::from("HYPERLIQUID-001");
 
-    // 1. Seed a genuine v2 database using only MIGRATIONS[..2] and populate all v2 tables.
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+    let health = db.health_snapshot();
+    assert_eq!(health.schema_version, CURRENT_FORMAT_VERSION);
+    assert_eq!(health.expected_schema_version, CURRENT_FORMAT_VERSION);
+    assert!(health.integrity_ok);
+    assert!(health.writable);
+    assert_eq!(health.owner_epoch, 1);
+
+    // Verify clean single-DDL tables & zero legacy `schema_migrations` table.
     {
-        let v2_db = VeloIntentDatabase::open_with_migrations_for_test(
-            &db_path,
-            account_id,
-            Some(&backup_dir),
-            &MIGRATIONS[..2],
-        )
-        .unwrap();
-        assert_eq!(v2_db.health_snapshot().schema_version, 2);
-        v2_db
-            .configure_risk_limits(Some(Decimal::from(1_500)), Some(Decimal::from(5_000)))
-            .unwrap();
-        let seq = v2_db
-            .record_native_attempt(
-                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-                "twap buy 0.01 over 10",
+        let raw = Connection::open(&db_path).unwrap();
+        let has_legacy_migrations: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |r| r.get(0),
             )
             .unwrap();
-        assert!(seq > 0);
-        v2_db
-            .upsert_nuke_task(&PersistedNukeTask {
-                task_id: "nuke-v2-row".into(),
-                account_id: account_id.to_string(),
-                state: NukeTaskState::CompletedLatched,
-                force_close_all: false,
-                created_at_ms: 1_700_000_000_000,
-                updated_at_ms: 1_700_000_000_100,
-                report_json: None,
-            })
+        assert_eq!(has_legacy_migrations, 0);
+
+        let (fmt, env, acc): (u32, String, String) = raw
+            .query_row(
+                "SELECT format_version, environment, account_id FROM db_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
+        assert_eq!(fmt, CURRENT_FORMAT_VERSION);
+        assert_eq!(env, "testnet");
+        assert_eq!(acc, account_id.as_str());
     }
 
-    // 2. Reopen with full v3 binary migrations -> must create verified pre-migration online
-    //    backup in `backup_dir` and upgrade cleanly to v3 while preserving all v2 rows.
-    let v3_db =
-        VeloIntentDatabase::open_with_backup_dir(&db_path, account_id, &backup_dir).unwrap();
-    let health = v3_db.health_snapshot();
-    assert_eq!(health.schema_version, 3);
-    assert_eq!(health.expected_schema_version, 3);
-    assert!(health.integrity_ok);
-    assert!(health.last_backup_ms.is_some());
-
-    let backups: Vec<_> = fs::read_dir(&backup_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.contains("pre-v3") && name.ends_with(".sqlite3")
-        })
-        .collect();
-    assert_eq!(
-        backups.len(),
-        1,
-        "expected exactly one pre-v3 pre-migration backup in backup_dir"
-    );
-    // Verify pre-migration backup is a valid self-contained v2 SQLite DB.
-    let backup_conn = Connection::open_with_flags(
-        backups[0].path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    // Verify risk settings persistence including max_account_exposure and price protection bps.
+    db.configure_risk_limits(RiskLimitUpdate {
+        max_order_notional: Some(Decimal::from(1_500)),
+        max_market_exposure: Some(Decimal::from(5_000)),
+        max_account_exposure: Some(Decimal::from(12_500)),
+        max_adverse_price_bps: Some(350),
+        max_spread_bps: Some(125),
+    })
     .unwrap();
-    verify_integrity_check(&backup_conn, &backups[0].path()).unwrap();
-    let backup_ver = inspect_connection_schema_version(&backup_conn, &MIGRATIONS[..2]).unwrap();
-    assert_eq!(backup_ver, 2);
-
-    // Verify all v2 tables & rows survived migration untouched.
-    let risk = v3_db.load_risk_settings().unwrap();
+    let risk = db.load_risk_settings().unwrap();
     assert_eq!(risk.max_order_notional, Some(Decimal::from(1_500)));
     assert_eq!(risk.max_market_exposure, Some(Decimal::from(5_000)));
-    assert_eq!(v3_db.pending_native_attempts().unwrap().len(), 1);
-    assert_eq!(
-        v3_db.load_latest_nuke_task().unwrap().unwrap().task_id,
-        "nuke-v2-row"
+    assert_eq!(risk.max_account_exposure, Some(Decimal::from(12_500)));
+    assert_eq!(risk.max_adverse_price_bps, Some(350));
+    assert_eq!(risk.max_spread_bps, Some(125));
+    assert_eq!(risk.effective_max_adverse_price_bps(), 350);
+    assert_eq!(risk.effective_max_spread_bps(), 125);
+
+    // Exercise smart_order_parents CRUD including first-class owner columns and algorithm-only state_json.
+    let strat_parent = smart_orders::SmartOrderParent::new_local_twap(
+        smart_orders::SmartOrderParams {
+            parent_id: "ALGO-STRAT-1".into(),
+            account_id: account_id.to_string(),
+            instrument_id: "BTC-USD-PERP.HYPERLIQUID".into(),
+            side: OrderSide::Buy,
+            reduce_only: false,
+            total_qty: Decimal::new(10, 3),
+            size_increment: Decimal::new(1, 3),
+            price_increment: Decimal::new(1, 1),
+            deadline_ms: Some(1_700_000_060_000),
+            price_bound: Some(Decimal::from(50_000)),
+            owner_epoch: health.owner_epoch,
+            run_epoch: 7,
+            seed: u64::MAX - 42,
+            now_ms: 1_700_000_000_000,
+        },
+        2,
+        60_000,
+    )
+    .unwrap()
+    .with_owner_strategy_id(Some("STRAT-ALPHA".into()));
+
+    let persisted = parent_to_persisted(&strat_parent).unwrap();
+    assert_eq!(persisted.owner_strategy_id.as_deref(), Some("STRAT-ALPHA"));
+    assert_eq!(persisted.owner_epoch, health.owner_epoch);
+    assert_eq!(persisted.run_epoch, 7);
+    let payload_val: serde_json::Value = serde_json::from_str(&persisted.state_json).unwrap();
+    assert!(
+        payload_val.get("owner_strategy_id").is_none()
+            && payload_val.get("owner_epoch").is_none()
+            && payload_val.get("run_epoch").is_none(),
+        "state_json must hold ONLY internal algorithm state, got: {}",
+        persisted.state_json
     );
 
-    // 3. Exercise smart_order_parents CRUD including full 64-bit seed round-trip.
+    db.upsert_smart_order_parent(&persisted).unwrap();
+    let loaded = db.load_active_smart_order_parents().unwrap();
+    assert_eq!(loaded, vec![persisted.clone()]);
+    let round_tripped = persisted_to_parent(&loaded[0]).unwrap();
+    assert_eq!(round_tripped, strat_parent);
+
+    // Halted rows with a non-null `active_child_id` MUST be returned by
+    // `load_active_smart_order_parents` for startup cancel/reconcile, while halted rows
+    // with `"active_child_id":null` are skipped.
     let active_row = PersistedSmartOrderParent {
         parent_id: "ALGO-TEST-1".into(),
         account_id: account_id.to_string(),
@@ -1357,41 +1309,18 @@ fn v2_to_v3_migration_creates_pre_migration_backup_preserves_v2_tables_and_suppo
         remaining_qty: "0.006".into(),
         price_bound: Some("50000".into()),
         deadline_ms: Some(1_700_000_060_000),
+        owner_strategy_id: None,
         owner_epoch: health.owner_epoch,
         run_epoch: 1,
         seed: u64::MAX - 42,
-        state_json: r#"{"parent_id":"ALGO-TEST-1"}"#.into(),
+        state_json: r#"{"active_child_id":null}"#.into(),
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_010_000,
     };
-    let completed_row = PersistedSmartOrderParent {
-        parent_id: "ALGO-TEST-2".into(),
-        status: "completed".into(),
-        filled_qty: "0.010".into(),
-        remaining_qty: "0".into(),
-        updated_at_ms: 1_700_000_020_000,
-        ..active_row.clone()
-    };
-    v3_db.upsert_smart_order_parent(&active_row).unwrap();
-    v3_db.upsert_smart_order_parent(&completed_row).unwrap();
-
-    let active = v3_db.load_active_smart_order_parents().unwrap();
-    assert_eq!(active, vec![active_row.clone()]);
-
-    let all = v3_db.load_smart_order_parents(10).unwrap();
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[0].parent_id, "ALGO-TEST-2");
-    assert_eq!(all[1].parent_id, "ALGO-TEST-1");
-    assert_eq!(all[1].seed, u64::MAX - 42);
-
-    // 4. Halted rows with a non-null `active_child_id` MUST be returned by
-    //    `load_active_smart_order_parents` for startup cancel/reconcile, while halted rows
-    //    with `"active_child_id":null` are skipped.
     let halted_with_child = PersistedSmartOrderParent {
         parent_id: "ALGO-TEST-HALTED-OPEN".into(),
         status: "halted".into(),
-        state_json: r#"{"parent_id":"ALGO-TEST-HALTED-OPEN","active_child_id":"VELO-ALGO-1"}"#
-            .into(),
+        state_json: r#"{"active_child_id":"VELO-ALGO-1"}"#.into(),
         created_at_ms: 1_700_000_005_000,
         updated_at_ms: 1_700_000_030_000,
         ..active_row.clone()
@@ -1399,16 +1328,486 @@ fn v2_to_v3_migration_creates_pre_migration_backup_preserves_v2_tables_and_suppo
     let halted_clean = PersistedSmartOrderParent {
         parent_id: "ALGO-TEST-HALTED-CLEAN".into(),
         status: "halted".into(),
-        state_json: r#"{"parent_id":"ALGO-TEST-HALTED-CLEAN","active_child_id":null}"#.into(),
+        state_json: r#"{"active_child_id":null}"#.into(),
         created_at_ms: 1_700_000_006_000,
         updated_at_ms: 1_700_000_031_000,
         ..active_row.clone()
     };
-    v3_db.upsert_smart_order_parent(&halted_with_child).unwrap();
-    v3_db.upsert_smart_order_parent(&halted_clean).unwrap();
+    db.upsert_smart_order_parent(&active_row).unwrap();
+    db.upsert_smart_order_parent(&halted_with_child).unwrap();
+    db.upsert_smart_order_parent(&halted_clean).unwrap();
 
-    let recoverable = v3_db.load_active_smart_order_parents().unwrap();
-    assert_eq!(recoverable, vec![active_row, halted_with_child]);
+    let recoverable = db.load_active_smart_order_parents().unwrap();
+    let ids: Vec<&str> = recoverable.iter().map(|r| r.parent_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["ALGO-STRAT-1", "ALGO-TEST-1", "ALGO-TEST-HALTED-OPEN"]
+    );
+}
+
+#[test]
+fn incomplete_db_meta_is_read_only_in_checkpointed_and_wal_only_databases() {
+    let account = AccountId::from("HYPERLIQUID-001");
+    for (sql, reason, tag) in [
+        ("DROP TABLE db_meta", "missing_table", "table=db_meta"),
+        (
+            "ALTER TABLE db_meta RENAME COLUMN id TO renamed_id",
+            "missing_column",
+            "column=db_meta.id",
+        ),
+        (
+            "ALTER TABLE db_meta RENAME COLUMN owner_epoch TO renamed_epoch",
+            "missing_column",
+            "column=db_meta.owner_epoch",
+        ),
+    ] {
+        for wal_only in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("state.sqlite3");
+            drop(VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap());
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            let base = fs::read(&path).unwrap();
+            conn.execute_batch(sql).unwrap();
+            verify_integrity_check(&conn, &path).unwrap();
+            if wal_only {
+                assert_eq!(fs::read(&path).unwrap(), base);
+                for suffix in ["-wal", "-shm"] {
+                    assert!(
+                        fs::metadata(sqlite_sidecar_path(&path, suffix))
+                            .unwrap()
+                            .len()
+                            > 0
+                    );
+                }
+            } else {
+                drop(conn);
+                assert_ne!(fs::read(&path).unwrap(), base);
+                assert!(!sqlite_sidecar_path(&path, "-wal").exists());
+            }
+            let snapshot = || {
+                ["", "-wal", "-shm", "-journal"].map(|suffix| {
+                    let file = sqlite_sidecar_path(&path, suffix);
+                    if file.try_exists().unwrap() {
+                        Some(fs::read(file).unwrap())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let before = snapshot();
+            assert!(before[0].is_some());
+            let err = VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap_err();
+            assert_eq!(err.code(), "db_schema_incomplete", "{err}");
+            assert!(
+                has_marker(&err.to_string(), &format!("reason={reason}")),
+                "{err}"
+            );
+            assert!(has_marker(&err.to_string(), tag), "{err}");
+            assert_eq!(snapshot(), before);
+        }
+    }
+}
+
+#[test]
+fn private_file_failures_propagate_only_after_precheck_for_new_existing_and_sidecars() {
+    use std::io;
+    use velo_command::data_dir::{ensure_private_file, ensure_private_file_if_exists};
+
+    fn deny(_: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+    fn unexpected(_: &Path) -> io::Result<()> {
+        panic!("precheck rejection must not invoke permission hardening")
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+    let open = |main, sidecar| {
+        VeloIntentDatabase::open_with_permissions(
+            &path,
+            Environment::Testnet,
+            account,
+            main,
+            sidecar,
+        )
+    };
+    let assert_denied = |err, file: &Path| {
+        let super::IntentDbError::Io { context, source } = err else {
+            panic!("expected file hardening failure: {err}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            context.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{context}"
+        );
+    };
+
+    let wal = sqlite_sidecar_path(&path, "-wal");
+    fs::write(&wal, b"orphan").unwrap();
+    assert!(open(unexpected, unexpected).is_err());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&wal).unwrap(), b"orphan");
+    fs::remove_file(&wal).unwrap();
+
+    assert_denied(open(deny, unexpected).unwrap_err(), &path);
+    assert!(!path.exists());
+    drop(VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap());
+    let before = fs::read(&path).unwrap();
+    assert_denied(open(deny, unexpected).unwrap_err(), &path);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sqlite_sidecar_path(&path, suffix);
+        fs::write(&sidecar, []).unwrap();
+        let err = open(ensure_private_file, |file| {
+            if file.exists() {
+                deny(file)
+            } else {
+                ensure_private_file_if_exists(file)
+            }
+        })
+        .unwrap_err();
+        assert_denied(err, &sidecar);
+        fs::remove_file(sidecar).unwrap();
+    }
+    fs::write(&path, b"invalid").unwrap();
+    assert!(open(unexpected, unexpected).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"invalid");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_and_reopened_databases_and_live_sidecars_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+    let open = || VeloIntentDatabase::open(&path, Environment::Testnet, account).unwrap();
+    let assert_private = |file: &Path| {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        )
+    };
+    let db = open();
+    assert_private(&path);
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("UPDATE db_meta SET owner_epoch = 2;")
+        .unwrap();
+    let files = [
+        path.clone(),
+        sqlite_sidecar_path(&path, "-wal"),
+        sqlite_sidecar_path(&path, "-shm"),
+    ];
+    for file in &files {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let _db = open();
+    for file in &files {
+        assert_private(file);
+    }
+}
+
+#[test]
+fn locked_readonly_precheck_enforces_exact_codes_tags_and_zero_byte_mutation_including_wal() {
+    use sha2::{Digest, Sha256};
+
+    let dir = TempDir::new().unwrap();
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    let expected_tag = format!("expected={CURRENT_FORMAT_VERSION}");
+
+    let sha256_of = |p: &Path| -> Option<(u64, String)> {
+        let bytes = fs::read(p).ok()?;
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        Some((bytes.len() as u64, format!("{:x}", h.finalize())))
+    };
+
+    // 1. Existing 0-byte file -> db_integrity_check_failed + reason=unexpected_empty_file, unchanged.
+    let empty_path = dir.path().join("empty.sqlite3");
+    fs::write(&empty_path, b"").unwrap();
+    let before = sha256_of(&empty_path);
+    let err = VeloIntentDatabase::open(&empty_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_integrity_check_failed");
+    assert!(
+        has_marker(&err.to_string(), "reason=unexpected_empty_file"),
+        "{err}"
+    );
+    assert_eq!(sha256_of(&empty_path), before);
+    assert!(!sqlite_sidecar_path(&empty_path, "-wal").exists());
+
+    // 2. Truncated/corrupt file -> db_integrity_check_failed + reason=integrity_check_failed, unchanged.
+    let corrupt_path = dir.path().join("corrupt.sqlite3");
+    fs::write(&corrupt_path, b"not-a-valid-sqlite-database-header-at-all").unwrap();
+    let before = sha256_of(&corrupt_path);
+    let err =
+        VeloIntentDatabase::open(&corrupt_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_integrity_check_failed");
+    assert!(
+        has_marker(&err.to_string(), "reason=integrity_check_failed"),
+        "{err}"
+    );
+    assert_eq!(sha256_of(&corrupt_path), before);
+
+    // 3. Directory path (non-regular file) -> db_integrity_check_failed + reason=invalid_file_type.
+    let dir_path = dir.path().join("not-a-file.sqlite3");
+    fs::create_dir(&dir_path).unwrap();
+    let err = VeloIntentDatabase::open(&dir_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_integrity_check_failed");
+    assert!(
+        has_marker(&err.to_string(), "reason=invalid_file_type"),
+        "{err}"
+    );
+
+    // 4. Empty `schema_migrations` table only (missing `db_meta`) -> db_schema_incomplete + reason=missing_table table=db_meta.
+    let empty_mig = dir.path().join("empty-mig.sqlite3");
+    {
+        let conn = Connection::open(&empty_mig).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+    }
+    let before = sha256_of(&empty_mig);
+    let err = VeloIntentDatabase::open(&empty_mig, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_incomplete");
+    assert!(
+        has_marker(&err.to_string(), "reason=missing_table"),
+        "{err}"
+    );
+    assert!(has_marker(&err.to_string(), "table=db_meta"), "{err}");
+    assert_eq!(sha256_of(&empty_mig), before);
+
+    // 5. Real legacy v2 DB with WAL-only data -> db_schema_version_unsupported + reason=legacy_schema actual=2 expected=<N>, DB+WAL untouched!
+    let v2_live = dir.path().join("v2-live.sqlite3");
+    let v2_path = dir.path().join("v2-wal.sqlite3");
+    let v2_wal = sqlite_sidecar_path(&v2_path, "-wal");
+    {
+        let conn = Connection::open(&v2_live).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE db_meta (id INTEGER PRIMARY KEY CHECK (id = 1), owner_epoch INTEGER NOT NULL, restored_requires_reconcile INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO db_meta (id, owner_epoch, restored_requires_reconcile) VALUES (1, 1, 0);
+             INSERT INTO schema_migrations (version, checksum, applied_at_ms) VALUES (1, 'v1', 1000), (2, 'v2', 2000);",
+        )
+        .unwrap();
+        fs::copy(&v2_live, &v2_path).unwrap();
+        fs::copy(sqlite_sidecar_path(&v2_live, "-wal"), &v2_wal).unwrap();
+    }
+    let before_db = sha256_of(&v2_path);
+    let before_wal = sha256_of(&v2_wal);
+    assert!(before_wal.as_ref().unwrap().0 > 0);
+    let err = VeloIntentDatabase::open(&v2_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_version_unsupported");
+    assert!(
+        has_marker(&err.to_string(), "reason=legacy_schema"),
+        "{err}"
+    );
+    assert!(has_marker(&err.to_string(), "actual=2"), "{err}");
+    assert!(has_marker(&err.to_string(), &expected_tag), "{err}");
+    assert_eq!(sha256_of(&v2_path), before_db);
+    assert_eq!(sha256_of(&v2_wal), before_wal);
+
+    // 6. Older format_version (3) & missing format_version & future format_version (99).
+    let older_path = dir.path().join("older-fmt.sqlite3");
+    drop(VeloIntentDatabase::open(&older_path, Environment::Testnet, account_id).unwrap());
+    {
+        let conn = Connection::open(&older_path).unwrap();
+        conn.execute("UPDATE db_meta SET format_version = '3' WHERE id = 1", [])
+            .unwrap();
+    }
+    let before = sha256_of(&older_path);
+    let err = VeloIntentDatabase::open(&older_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_version_unsupported");
+    assert!(
+        has_marker(&err.to_string(), "reason=format_version_mismatch"),
+        "{err}"
+    );
+    assert!(has_marker(&err.to_string(), "actual=3"), "{err}");
+    assert!(has_marker(&err.to_string(), &expected_tag), "{err}");
+    assert_eq!(sha256_of(&older_path), before);
+
+    {
+        let conn = Connection::open(&older_path).unwrap();
+        conn.execute("UPDATE db_meta SET format_version = '' WHERE id = 1", [])
+            .unwrap();
+    }
+    let err = VeloIntentDatabase::open(&older_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_version_unsupported");
+    assert!(
+        has_marker(&err.to_string(), "reason=format_version_mismatch"),
+        "{err}"
+    );
+    assert!(has_marker(&err.to_string(), "actual=missing"), "{err}");
+
+    {
+        let conn = Connection::open(&older_path).unwrap();
+        conn.execute("UPDATE db_meta SET format_version = '99' WHERE id = 1", [])
+            .unwrap();
+    }
+    let err = VeloIntentDatabase::open(&older_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_version_too_new");
+    assert!(has_marker(&err.to_string(), "actual=99"), "{err}");
+    assert!(has_marker(&err.to_string(), &expected_tag), "{err}");
+
+    // 7. WAL-only missing table (`nuke_tasks`) -> db_schema_incomplete + reason=missing_table table=nuke_tasks, DB+WAL untouched!
+    let drop_tbl_live = dir.path().join("drop-tbl-live.sqlite3");
+    let drop_tbl_path = dir.path().join("drop-tbl-wal.sqlite3");
+    let drop_tbl_wal = sqlite_sidecar_path(&drop_tbl_path, "-wal");
+    drop(VeloIntentDatabase::open(&drop_tbl_live, Environment::Testnet, account_id).unwrap());
+    {
+        let conn = Connection::open(&drop_tbl_live).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch("DROP TABLE nuke_tasks;").unwrap();
+        fs::copy(&drop_tbl_live, &drop_tbl_path).unwrap();
+        fs::copy(sqlite_sidecar_path(&drop_tbl_live, "-wal"), &drop_tbl_wal).unwrap();
+    }
+    let before_db = sha256_of(&drop_tbl_path);
+    let before_wal = sha256_of(&drop_tbl_wal);
+    let err =
+        VeloIntentDatabase::open(&drop_tbl_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_incomplete");
+    assert!(
+        has_marker(&err.to_string(), "reason=missing_table"),
+        "{err}"
+    );
+    assert!(has_marker(&err.to_string(), "table=nuke_tasks"), "{err}");
+    assert_eq!(sha256_of(&drop_tbl_path), before_db);
+    assert_eq!(sha256_of(&drop_tbl_wal), before_wal);
+
+    // 8. WAL-only missing column (`account_risk_settings.paused`) -> db_schema_incomplete + reason=missing_column column=account_risk_settings.paused, DB+WAL untouched!
+    let drop_col_live = dir.path().join("drop-col-live.sqlite3");
+    let drop_col_path = dir.path().join("drop-col-wal.sqlite3");
+    let drop_col_wal = sqlite_sidecar_path(&drop_col_path, "-wal");
+    drop(VeloIntentDatabase::open(&drop_col_live, Environment::Testnet, account_id).unwrap());
+    {
+        let conn = Connection::open(&drop_col_live).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch("ALTER TABLE account_risk_settings RENAME COLUMN paused TO paused_old;")
+            .unwrap();
+        fs::copy(&drop_col_live, &drop_col_path).unwrap();
+        fs::copy(sqlite_sidecar_path(&drop_col_live, "-wal"), &drop_col_wal).unwrap();
+    }
+    let before_db = sha256_of(&drop_col_path);
+    let before_wal = sha256_of(&drop_col_wal);
+    let err =
+        VeloIntentDatabase::open(&drop_col_path, Environment::Testnet, account_id).unwrap_err();
+    assert_eq!(err.code(), "db_schema_incomplete");
+    assert!(
+        has_marker(&err.to_string(), "reason=missing_column"),
+        "{err}"
+    );
+    assert!(
+        has_marker(&err.to_string(), "column=account_risk_settings.paused"),
+        "{err}"
+    );
+    assert_eq!(sha256_of(&drop_col_path), before_db);
+    assert_eq!(sha256_of(&drop_col_wal), before_wal);
+
+    // 9. Environment & account identity mismatch -> db_identity_mismatch + exact reason tags.
+    let id_path = dir.path().join("identity.sqlite3");
+    drop(VeloIntentDatabase::open(&id_path, Environment::Testnet, account_id).unwrap());
+    let before = sha256_of(&id_path);
+    let env_err = VeloIntentDatabase::open(&id_path, Environment::Mainnet, account_id).unwrap_err();
+    assert_eq!(env_err.code(), "db_identity_mismatch");
+    assert!(
+        has_marker(&env_err.to_string(), "reason=environment_mismatch"),
+        "{env_err}"
+    );
+    assert_eq!(sha256_of(&id_path), before);
+
+    let acc_err = VeloIntentDatabase::open(
+        &id_path,
+        Environment::Testnet,
+        AccountId::from("HYPERLIQUID-999"),
+    )
+    .unwrap_err();
+    assert_eq!(acc_err.code(), "db_identity_mismatch");
+    assert!(
+        has_marker(&acc_err.to_string(), "reason=account_mismatch"),
+        "{acc_err}"
+    );
+    assert_eq!(sha256_of(&id_path), before);
+}
+
+#[test]
+fn persisted_risk_settings_fail_closed_on_empty_or_invalid_values() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("bad-risk.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    drop(VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap());
+
+    for (col, bad_val) in [
+        ("max_order_notional", ""),
+        ("max_order_notional", "0"),
+        ("max_market_exposure", "-5"),
+        ("max_account_exposure", ""),
+        ("max_account_exposure", "not-a-number"),
+        ("max_adverse_price_bps", ""),
+        ("max_adverse_price_bps", "0"),
+        ("max_adverse_price_bps", "10000"),
+        ("max_spread_bps", ""),
+        ("max_spread_bps", "0"),
+        ("max_spread_bps", "10001"),
+    ] {
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO account_risk_settings (account_id, paused) VALUES (?1, 0)",
+                params![account_id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                &format!("UPDATE account_risk_settings SET {col} = ?1 WHERE account_id = ?2"),
+                params![bad_val, account_id.as_str()],
+            )
+            .unwrap();
+        }
+        let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+        let err = db.load_risk_settings().expect_err(&format!(
+            "persisted {col}={bad_val:?} must fail closed and never degrade to unlimited"
+        ));
+        assert!(
+            err.to_string().contains(col),
+            "expected column name {col} in error: {err}"
+        );
+    }
+
+    // Online backup and restore sanity check with WAL writes.
+    let ok_path = dir.path().join("backup-src.sqlite3");
+    let backup_path = dir.path().join("backup-copy.sqlite3");
+    let restored_path = dir.path().join("restored.sqlite3");
+    {
+        let db = VeloIntentDatabase::open(&ok_path, Environment::Testnet, account_id).unwrap();
+        db.configure_risk_limits(RiskLimitUpdate {
+            max_account_exposure: Some(Decimal::from(8_000)),
+            ..RiskLimitUpdate::default()
+        })
+        .unwrap();
+        let receipt = db.backup_to(&backup_path).unwrap();
+        assert_eq!(receipt.schema_version, CURRENT_FORMAT_VERSION);
+        let raw = Connection::open_with_flags(
+            &backup_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        verify_integrity_check(&raw, &backup_path).unwrap();
+    }
+    let restore = VeloIntentDatabase::restore_from_backup(&backup_path, &restored_path).unwrap();
+    assert!(restore.restored_requires_reconcile);
+    let restored =
+        VeloIntentDatabase::open(&restored_path, Environment::Testnet, account_id).unwrap();
+    assert_eq!(
+        restored.load_risk_settings().unwrap().max_account_exposure,
+        Some(Decimal::from(8_000))
+    );
 }
 
 #[test]
@@ -1416,7 +1815,7 @@ fn add_order_skips_closed_and_reconciliation_orders_leaving_zero_unconfirmed_int
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("reconcile-filter.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     let ts = UnixNanos::from(1_700_000_000_000_000_000u64);
     let inst_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
@@ -1591,7 +1990,7 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
     //    MUST fail closed in BOTH `with_store` and `with_store_staged_limits`.
     let corrupt_path = dir.path().join("corrupt-nuke-state.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&corrupt_path, Environment::Testnet, account_id).unwrap();
         db.set_risk_paused(false).unwrap();
     }
     {
@@ -1604,10 +2003,14 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
         .unwrap();
     }
     {
-        let db = VeloIntentDatabase::open(&corrupt_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&corrupt_path, Environment::Testnet, account_id).unwrap();
         assert!(
-            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), false, None, None)
-                .is_err(),
+            RiskAdmissionGate::with_store_staged_limits(
+                Arc::new(db.clone()),
+                false,
+                RiskLimitUpdate::default(),
+            )
+            .is_err(),
             "with_store_staged_limits must fail closed on unreadable nuke_tasks.state"
         );
         assert!(
@@ -1622,9 +2025,13 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
     //    even after `commit_staged_risk_limits()` clears the operator caps.
     let halted_path = dir.path().join("halted-latch.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
-        db.configure_risk_limits(Some(Decimal::from(5_000)), Some(Decimal::from(20_000)))
-            .unwrap();
+        let db = VeloIntentDatabase::open(&halted_path, Environment::Testnet, account_id).unwrap();
+        db.configure_risk_limits(RiskLimitUpdate {
+            max_order_notional: Some(Decimal::from(5_000)),
+            max_market_exposure: Some(Decimal::from(20_000)),
+            ..RiskLimitUpdate::default()
+        })
+        .unwrap();
         db.set_risk_paused(false).unwrap();
         let report = NukeReport {
             task_id: "nuke-halted-1".into(),
@@ -1661,10 +2068,13 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
         .unwrap();
     }
     {
-        let db = VeloIntentDatabase::open(&halted_path, account_id).unwrap();
-        let gate =
-            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), true, None, None)
-                .unwrap();
+        let db = VeloIntentDatabase::open(&halted_path, Environment::Testnet, account_id).unwrap();
+        let gate = RiskAdmissionGate::with_store_staged_limits(
+            Arc::new(db.clone()),
+            true,
+            RiskLimitUpdate::default(),
+        )
+        .unwrap();
         assert!(gate.status().paused, "startup latch must pause account");
         assert!(!gate.is_nuke_in_progress());
         // Staged clear-risk-limits must NOT have mutated SQLite caps yet!
@@ -1720,7 +2130,8 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
     //    must initialize BOTH `paused = true` AND `is_nuke_in_progress() == true`.
     let canceling_path = dir.path().join("canceling-latch.sqlite3");
     {
-        let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
+        let db =
+            VeloIntentDatabase::open(&canceling_path, Environment::Testnet, account_id).unwrap();
         db.set_risk_paused(false).unwrap();
         db.upsert_nuke_task(&PersistedNukeTask {
             task_id: "nuke-canceling-1".into(),
@@ -1734,10 +2145,14 @@ fn with_database_staged_limits_rejects_corrupt_nuke_state_and_enforces_startup_l
         .unwrap();
     }
     {
-        let db = VeloIntentDatabase::open(&canceling_path, account_id).unwrap();
-        let gate =
-            RiskAdmissionGate::with_store_staged_limits(Arc::new(db.clone()), true, None, None)
-                .unwrap();
+        let db =
+            VeloIntentDatabase::open(&canceling_path, Environment::Testnet, account_id).unwrap();
+        let gate = RiskAdmissionGate::with_store_staged_limits(
+            Arc::new(db.clone()),
+            true,
+            RiskLimitUpdate::default(),
+        )
+        .unwrap();
         assert!(gate.status().paused);
         assert!(
             gate.is_nuke_in_progress(),
@@ -1752,7 +2167,7 @@ fn remove_order_intent_committed_direct_ack_cannot_be_stolen_by_concurrent_flush
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("delete_committed_race.sqlite3");
     let account_id = AccountId::from("HYPERLIQUID-001");
-    let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
     // 1. Strict FIFO ordering + idempotency on happy path: add_order followed immediately by
     //    remove_order_intent_committed deletes the row (Ok(true)) and second call returns Ok(false).
@@ -1859,6 +2274,158 @@ fn remove_order_intent_committed_direct_ack_cannot_be_stolen_by_concurrent_flush
 }
 
 #[test]
+fn p1_clear_risk_limits_with_price_guard_is_single_atomic_tx() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("atomic_clear_with_bps.sqlite3");
+    let account_id = AccountId::from("HYPERLIQUID-001");
+
+    {
+        let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+        db.configure_risk_limits(RiskLimitUpdate {
+            max_order_notional: Some(Decimal::from(500)),
+            max_market_exposure: Some(Decimal::from(1_000)),
+            max_account_exposure: Some(Decimal::from(5_000)),
+            max_adverse_price_bps: Some(300),
+            max_spread_bps: None,
+        })
+        .unwrap();
+        db.set_risk_paused(true).unwrap();
+
+        // Inject a SQLite failure triggered by the bps override portion of the combined update.
+        // Because clear + bps MUST run inside ONE atomic SQLite transaction, the failure must
+        // roll back cleanly leaving ALL prior limits intact!
+        let fault_conn = Connection::open(&db_path).unwrap();
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_combined_bps_update
+                 BEFORE UPDATE ON account_risk_settings
+                 WHEN NEW.max_spread_bps = '150'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected combined bps failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = db
+            .clear_risk_limits_with_price_guard(Some(400), Some(150))
+            .expect_err("injected trigger failure must abort combined clear + bps transaction");
+        assert!(
+            err.to_string().contains("injected combined bps failure"),
+            "{err}"
+        );
+
+        let after_abort = db.load_risk_settings().unwrap();
+        assert_eq!(after_abort.max_order_notional, Some(Decimal::from(500)));
+        assert_eq!(after_abort.max_market_exposure, Some(Decimal::from(1_000)));
+        assert_eq!(after_abort.max_account_exposure, Some(Decimal::from(5_000)));
+        assert_eq!(after_abort.max_adverse_price_bps, Some(300));
+        assert_eq!(after_abort.max_spread_bps, None);
+        assert!(after_abort.paused, "paused must remain intact on rollback");
+
+        drop(fault_conn);
+    }
+
+    // Reopen across restart to prove prior persisted limits survived durably in SQLite.
+    {
+        let reopened =
+            VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+        let persisted = reopened.load_risk_settings().unwrap();
+        assert_eq!(persisted.max_order_notional, Some(Decimal::from(500)));
+        assert_eq!(persisted.max_market_exposure, Some(Decimal::from(1_000)));
+        assert_eq!(persisted.max_account_exposure, Some(Decimal::from(5_000)));
+        assert_eq!(persisted.max_adverse_price_bps, Some(300));
+        assert_eq!(persisted.max_spread_bps, None);
+        assert!(persisted.paused);
+
+        let cleanup_conn = Connection::open(&db_path).unwrap();
+        cleanup_conn
+            .execute_batch("DROP TRIGGER fail_combined_bps_update;")
+            .unwrap();
+        drop(cleanup_conn);
+
+        // Once healthy, combined clear + bps commits atomically while preserving `paused = true`.
+        let committed = reopened
+            .clear_risk_limits_with_price_guard(Some(400), Some(150))
+            .unwrap();
+        assert_eq!(committed.max_order_notional, None);
+        assert_eq!(committed.max_market_exposure, None);
+        assert_eq!(committed.max_account_exposure, None);
+        assert_eq!(committed.max_adverse_price_bps, Some(400));
+        assert_eq!(committed.max_spread_bps, Some(150));
+        assert!(
+            committed.paused,
+            "paused must stay true on atomic clear+bps"
+        );
+    }
+
+    let final_reopen =
+        VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
+    let final_loaded = final_reopen.load_risk_settings().unwrap();
+    assert_eq!(final_loaded.max_account_exposure, None);
+    assert_eq!(final_loaded.max_adverse_price_bps, Some(400));
+    assert_eq!(final_loaded.max_spread_bps, Some(150));
+    assert!(final_loaded.paused);
+}
+
+#[test]
+fn p2_precheck_rejects_missing_primary_key_and_preserves_db_and_wal_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("missing_pk_wal_preserved.sqlite3");
+    let account = AccountId::from("HYPERLIQUID-001");
+
+    // Build a v4 DB missing `account_risk_settings.account_id PRIMARY KEY`, with active WAL frames
+    // held open via a keeper connection so the WAL file exists and is non-empty.
+    let ddl = super::CLEAN_CREATE_SCHEMA_SQL.replace(
+        "CREATE TABLE account_risk_settings (\n    account_id TEXT PRIMARY KEY,",
+        "CREATE TABLE account_risk_settings (\n    account_id TEXT NOT NULL,",
+    );
+    assert_ne!(ddl, super::CLEAN_CREATE_SCHEMA_SQL);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&ddl).unwrap();
+        conn.execute(
+            "INSERT INTO db_meta(id, format_version, environment, account_id) VALUES (1, ?1, 'testnet', ?2)",
+            params![CURRENT_FORMAT_VERSION, account.as_str()],
+        )
+        .unwrap();
+    }
+    let wal_keeper = Connection::open(&db_path).unwrap();
+    wal_keeper
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    wal_keeper
+        .execute(
+            "INSERT INTO account_risk_settings (account_id, max_account_exposure, paused) VALUES (?1, '9999', 1)",
+            params![account.as_str()],
+        )
+        .unwrap();
+
+    let wal_path = super::lock::sqlite_sidecar_path(&db_path, "-wal");
+    let before_main = std::fs::read(&db_path).unwrap();
+    let before_wal = std::fs::read(&wal_path).unwrap();
+    assert!(before_wal.len() > 32, "expected non-empty WAL sidecar");
+
+    let err = VeloIntentDatabase::open(&db_path, Environment::Testnet, account)
+        .expect_err("v4 precheck must reject missing PRIMARY KEY constraint");
+    assert_eq!(err.code(), "db_schema_incomplete");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("reason=missing_primary_key")
+            && msg.contains("account_risk_settings(account_id)"),
+        "unexpected error: {msg}"
+    );
+
+    let after_main = std::fs::read(&db_path).unwrap();
+    let after_wal = std::fs::read(&wal_path).unwrap();
+    assert_eq!(
+        before_main, after_main,
+        "main DB bytes must remain invariant"
+    );
+    assert_eq!(before_wal, after_wal, "WAL bytes must remain invariant");
+    drop(wal_keeper);
+}
+
+#[test]
 fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() {
     use std::{
         sync::mpsc,
@@ -1872,11 +2439,15 @@ fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() 
     let account_id = AccountId::from("HYPERLIQUID-001");
 
     {
-        let db = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+        let db = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
 
         // 1. Sequential field-level preservation checks.
         let initial = db
-            .configure_risk_limits(Some(Decimal::from(1000)), Some(Decimal::from(5000)))
+            .configure_risk_limits(RiskLimitUpdate {
+                max_order_notional: Some(Decimal::from(1000)),
+                max_market_exposure: Some(Decimal::from(5000)),
+                ..RiskLimitUpdate::default()
+            })
             .unwrap();
         assert!(!initial.paused);
         assert_eq!(initial.max_order_notional, Some(Decimal::from(1000)));
@@ -1889,7 +2460,10 @@ fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() 
 
         // Partial limit update must preserve both `paused = true` and the untouched limit column.
         let partial = db
-            .configure_risk_limits(Some(Decimal::from(2000)), None)
+            .configure_risk_limits(RiskLimitUpdate {
+                max_order_notional: Some(Decimal::from(2000)),
+                ..RiskLimitUpdate::default()
+            })
             .unwrap();
         assert!(partial.paused);
         assert_eq!(partial.max_order_notional, Some(Decimal::from(2000)));
@@ -1924,7 +2498,11 @@ fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() 
         let db_halt = db.clone();
         let halt_thread = std::thread::spawn(move || db_halt.set_risk_paused(true));
         let preset_thread = std::thread::spawn(move || {
-            db_preset.configure_risk_limits(Some(Decimal::from(1234)), Some(Decimal::from(5678)))
+            db_preset.configure_risk_limits(RiskLimitUpdate {
+                max_order_notional: Some(Decimal::from(1234)),
+                max_market_exposure: Some(Decimal::from(5678)),
+                ..RiskLimitUpdate::default()
+            })
         });
 
         let enqueue_deadline = Instant::now() + Duration::from_secs(5);
@@ -2004,12 +2582,16 @@ fn risk_settings_field_updates_are_atomic_and_never_clobber_concurrent_paused() 
         assert_eq!(loaded2.max_market_exposure, None);
 
         // Re-apply limits while paused so reopen check verifies both fields persist across restart.
-        db.configure_risk_limits(Some(Decimal::from(777)), Some(Decimal::from(8888)))
-            .unwrap();
+        db.configure_risk_limits(RiskLimitUpdate {
+            max_order_notional: Some(Decimal::from(777)),
+            max_market_exposure: Some(Decimal::from(8888)),
+            ..RiskLimitUpdate::default()
+        })
+        .unwrap();
     }
 
     // 4. Full reopen verifies both `paused == true` and risk limits survive restart.
-    let reopened = VeloIntentDatabase::open(&db_path, account_id).unwrap();
+    let reopened = VeloIntentDatabase::open(&db_path, Environment::Testnet, account_id).unwrap();
     let after_restart = reopened.load_risk_settings().unwrap();
     assert!(after_restart.paused);
     assert_eq!(after_restart.max_order_notional, Some(Decimal::from(777)));
