@@ -100,7 +100,8 @@ use crate::{
 /// Creates a deterministic [`TradeId`] from fill fields common to both WS and HTTP responses.
 ///
 /// Uses FNV-1a hash of `(hash, oid, px, sz, time, start_position)` to produce a unique
-/// identifier consistent across both data sources for the same physical fill.
+/// identifier for the original wire representation. Keep this public hash stable:
+/// the execution client's FillIds binds alternate decimal scales to the first ID.
 /// Includes `start_position` (running position before each fill) to disambiguate
 /// multiple partial fills within the same transaction at the same price/size.
 /// Format: `{fnv_hex}-{oid_hex}` (exactly 33 chars, within 36-char limit).

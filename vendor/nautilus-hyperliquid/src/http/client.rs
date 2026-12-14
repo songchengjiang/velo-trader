@@ -1009,6 +1009,7 @@ pub struct HyperliquidHttpClient {
     /// Mapping from spot fill coin (`@{pair_index}`) to instrument symbol.
     spot_fill_coins: Arc<AtomicMap<Ustr, Ustr>>,
     client_order_id_cloids: Arc<Mutex<AHashMap<ClientOrderId, Cloid>>>,
+    pub(crate) fill_ids: crate::common::fills::FillIds,
     account_id: Option<AccountId>,
     /// Optional override address for queries (agent wallet / API sub-key support).
     /// When set, used for balance queries, position reports, and WS subscriptions
@@ -1070,6 +1071,7 @@ impl HyperliquidHttpClient {
             asset_indices: Arc::new(AtomicMap::new()),
             spot_fill_coins: Arc::new(AtomicMap::new()),
             client_order_id_cloids: Arc::new(Mutex::new(AHashMap::new())),
+            fill_ids: Default::default(),
             account_id: None,
             account_address: None,
             normalize_prices: true,
@@ -1176,6 +1178,7 @@ impl HyperliquidHttpClient {
             asset_indices: Arc::new(AtomicMap::new()),
             spot_fill_coins: Arc::new(AtomicMap::new()),
             client_order_id_cloids: Arc::new(Mutex::new(AHashMap::new())),
+            fill_ids: Default::default(),
             account_id: None,
             account_address: None,
             normalize_prices: true,
@@ -1255,6 +1258,7 @@ impl HyperliquidHttpClient {
                     asset_indices: Arc::new(AtomicMap::new()),
                     spot_fill_coins: Arc::new(AtomicMap::new()),
                     client_order_id_cloids: Arc::new(Mutex::new(AHashMap::new())),
+                    fill_ids: Default::default(),
                     account_id: None,
                     account_address,
                     normalize_prices: true,
@@ -1300,6 +1304,7 @@ impl HyperliquidHttpClient {
             asset_indices: Arc::new(AtomicMap::new()),
             spot_fill_coins: Arc::new(AtomicMap::new()),
             client_order_id_cloids: Arc::new(Mutex::new(AHashMap::new())),
+            fill_ids: Default::default(),
             account_id: None,
             account_address: None,
             normalize_prices: true,
@@ -2794,6 +2799,16 @@ impl HyperliquidHttpClient {
         entries: Vec<HyperliquidOrderStatusEntry>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<OrderStatusReport>> {
+        self.checked_historical_reports(entries, instrument_id, |_| {})
+    }
+
+    // Inspect each leg before choosing the most advanced report per OID.
+    pub(crate) fn checked_historical_reports(
+        &self,
+        entries: Vec<HyperliquidOrderStatusEntry>,
+        instrument_id: Option<InstrumentId>,
+        mut inspect: impl FnMut(&OrderStatusReport),
+    ) -> Result<ReportSweep<OrderStatusReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -2867,6 +2882,7 @@ impl HyperliquidHttpClient {
                 Ok(mut report) => {
                     report.order_type = historical_order_type;
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
+                    inspect(&report);
                     reports.push(report);
                 }
                 Err(e) => {
@@ -3173,7 +3189,10 @@ impl HyperliquidHttpClient {
             ));
         }
 
-        Ok(sweep.reports)
+        let mut reports = sweep.reports;
+        let mut seen = AHashSet::new();
+        reports.retain(|r| seen.insert((r.venue_order_id, r.trade_id)));
+        Ok(reports)
     }
 
     pub(crate) fn fill_reports_from_response(
@@ -3191,7 +3210,7 @@ impl HyperliquidHttpClient {
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
 
-        let mut reports = Vec::new();
+        let mut batch = crate::common::fills::FillBatch::default();
         let mut complete = true;
         let ts_init = self.clock.get_time_ns();
 
@@ -3206,6 +3225,7 @@ impl HyperliquidHttpClient {
                 Some(inst) => inst,
                 // get_or_create_instrument warns with the coin
                 None => {
+                    batch.reject(fill.oid);
                     complete = false;
                     continue;
                 }
@@ -3220,15 +3240,20 @@ impl HyperliquidHttpClient {
 
             // Parse to FillReport
             match parse_fill_report(&fill, &instrument, account_id, ts_init) {
-                Ok(report) => reports.push(report),
+                Ok(report) => batch.http(&fill, report, instrument.size_precision()),
                 Err(e) => {
                     log::error!("Failed to parse fill report: {e}");
+                    batch.reject(fill.oid);
                     complete = false;
                 }
             }
         }
 
-        Ok(ReportSweep { reports, complete })
+        let (reports, valid) = self.fill_ids.resolve(batch);
+        Ok(ReportSweep {
+            reports,
+            complete: complete && valid,
+        })
     }
 
     /// Request position status reports for a user.

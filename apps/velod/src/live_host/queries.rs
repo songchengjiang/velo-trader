@@ -7,7 +7,7 @@ use nautilus_model::{
     events::AccountState,
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
 };
 use tokio::time::timeout;
@@ -199,18 +199,31 @@ impl LiveNodeContext {
             .collect()
     }
 
+    fn recovered_order_report(&self, order: &OrderAny) -> Option<OrderStatusReport> {
+        if let Some(oid) = order.venue_order_id()
+            && let Some(outcome) = self.startup_intent_cleanup.borrow().venue_only_iocs.get(&(
+                order.instrument_id(),
+                order.client_order_id(),
+                oid,
+            ))
+        {
+            return Some(outcome.clone());
+        }
+        order_to_status_report(order, self.account_id)
+    }
+
     pub(super) fn query_order_from_cache(&self, id: &str) -> Option<OrderStatusReport> {
         let cache = self.cache.borrow();
         let cid = ClientOrderId::from(id);
         if let Some(o) = cache.order(&cid) {
-            return order_to_status_report(&o, self.account_id);
+            return self.recovered_order_report(&o);
         }
         let vid = VenueOrderId::from(id);
         cache
             .orders(None, None, None, None, None)
             .into_iter()
             .find(|o| o.venue_order_id() == Some(vid))
-            .and_then(|o| order_to_status_report(&o, self.account_id))
+            .and_then(|o| self.recovered_order_report(&o))
     }
 
     pub(super) fn query_order_history_from_cache(
@@ -221,7 +234,7 @@ impl LiveNodeContext {
         let mut out: Vec<OrderStatusReport> = cache
             .orders(None, instrument_id.as_ref(), None, None, None)
             .into_iter()
-            .filter_map(|o| order_to_status_report(&o, self.account_id))
+            .filter_map(|o| self.recovered_order_report(&o))
             .collect();
         out.sort_by_key(|r| r.ts_last);
         out

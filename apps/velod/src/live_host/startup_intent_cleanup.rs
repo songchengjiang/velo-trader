@@ -41,7 +41,7 @@ use nautilus_common::{
     },
 };
 use nautilus_model::{
-    enums::OrderStatus,
+    enums::{OrderStatus, OrderType, TimeInForce},
     events::OrderEventAny,
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::Instrument,
@@ -144,6 +144,10 @@ pub struct StartupIntentCleanupDiagnostics {
 /// Per-`LiveNodeContext` startup terminal `order_intents` cleanup state.
 #[derive(Default)]
 pub(crate) struct StartupIntentCleanupState {
+    // Nautilus tracks the venue leg. Velo also needs to distinguish it from
+    // a recovered submission, even after the FIFO cleanup has completed.
+    pub(super) venue_only_iocs:
+        HashMap<(InstrumentId, ClientOrderId, VenueOrderId), OrderStatusReport>,
     candidates: Vec<PersistedOrderIntent>,
     snapshot_error: Option<String>,
     capture: Rc<RefCell<StartupReconciliationCapture>>,
@@ -337,6 +341,18 @@ fn verify_single_candidate(
     if !cached_order.is_closed() || cached_order.status() != report.order_status {
         return Err(StartupIntentRetentionReason::CacheStatusMismatch);
     }
+    if row.reduce_only
+        && cached_order.time_in_force() == TimeInForce::Ioc
+        && (!cached_order.is_reduce_only()
+            || !report.reduce_only
+            || report.time_in_force != TimeInForce::Ioc
+            || Decimal::from_str_exact(&row.qty).ok() != Some(report.quantity.as_decimal())
+            || cached_order.quantity() != report.quantity
+            || report.order_side != Some(cached_order.order_side())
+            || row.side != cached_order.order_side().to_string())
+    {
+        return Err(StartupIntentRetentionReason::IncompleteOrMismatchedFills);
+    }
     if cached_order.venue_order_id() != Some(oid) {
         return Err(StartupIntentRetentionReason::CacheVenueOrderIdMismatch);
     }
@@ -368,7 +384,10 @@ fn verify_single_candidate(
         if fill.venue_order_id != oid {
             continue;
         }
-        if fill.account_id != account_id || fill.instrument_id != row.instrument_id {
+        if fill.account_id != account_id
+            || fill.instrument_id != row.instrument_id
+            || fill.order_side != cached_order.order_side()
+        {
             return Err(StartupIntentRetentionReason::MismatchedFillAttribution);
         }
         if let Some(fill_cid) = fill.client_order_id
@@ -481,6 +500,7 @@ impl LiveNodeContext {
         };
 
         let mut state = self.startup_intent_cleanup.borrow_mut();
+        state.venue_only_iocs.clear();
         state.subscriptions = None;
         state.in_flight = false;
         state.deferred_staged_risk_limit_commit = false;
@@ -606,6 +626,38 @@ impl LiveNodeContext {
             .map(|ext| ext.reconciliation_clamped_order_raw_filled_qty())
             .unwrap_or_default();
         let mut state = self.startup_intent_cleanup.borrow_mut();
+        // A reconciliation-initialized order has no submitted quantity. Even
+        // complete trades prove only that the venue leg executed. A reloaded
+        // intent retains its local Initialized event and never enters this set.
+        let cache = self.cache.borrow();
+        for order in cache.orders(
+            Some(&self.primary_venue),
+            None,
+            None,
+            Some(&self.account_id),
+            None,
+        ) {
+            if self.primary_venue
+                == velo_venues::VenuePlugin::venue(&velo_venues::HyperliquidPlugin)
+                && order.init_event().reconciliation
+                && order.is_reduce_only()
+                && order.time_in_force() == TimeInForce::Ioc
+                && order.order_type() == OrderType::Limit
+                && order.status() == OrderStatus::Filled
+                && let Some(oid) = order.venue_order_id()
+                && let Some(mut outcome) = super::order_to_status_report(&order, self.account_id)
+            {
+                // The v7 terminal representation for an IOC with an unknown
+                // submitted size. Any unexecuted remainder is canceled.
+                outcome.order_status = OrderStatus::Canceled;
+                outcome.cancel_reason =
+                    Some(velo_command::protocol::ORIGINAL_QUANTITY_UNKNOWN.into());
+                state.venue_only_iocs.insert(
+                    (order.instrument_id(), order.client_order_id(), oid),
+                    outcome,
+                );
+            }
+        }
         {
             let mut capture = state.capture.borrow_mut();
             capture.clamped_raw_filled_qty = clamped_raw_filled_qty;
@@ -1041,6 +1093,7 @@ mod tests {
             ts,
             None,
         )
+        .with_reduce_only(true)
     }
 
     fn make_fill_report(
@@ -1105,6 +1158,21 @@ mod tests {
             "0.00743",
         )];
 
+        for (reduce_only, tif) in [(false, TimeInForce::Ioc), (true, TimeInForce::Gtc)] {
+            let mut conflict = order_reports[0].clone();
+            conflict.reduce_only = reduce_only;
+            conflict.time_in_force = tif;
+            let rejected = evaluate_startup_terminal_order_intents(
+                account_id,
+                std::slice::from_ref(&row),
+                &[conflict],
+                &fill_reports,
+                &HashMap::new(),
+                &cache,
+            );
+            assert!(rejected.verified.is_empty());
+            assert_eq!(rejected.retained.len(), 1);
+        }
         let eval = evaluate_startup_terminal_order_intents(
             account_id,
             &[row],

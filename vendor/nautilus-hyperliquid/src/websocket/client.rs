@@ -174,6 +174,7 @@ pub struct HyperliquidWebSocketClient {
     asset_context_subs: Arc<DashMap<Ustr, AHashSet<AssetContextDataType>>>,
     all_dex_asset_ctxs_instrument_ids: Arc<AtomicMap<Ustr, Vec<Option<InstrumentId>>>>,
     cloid_cache: CloidCache,
+    pub(crate) fill_ids: crate::common::fills::FillIds,
     post_router: Arc<PostRouter>,
     post_ids: Arc<PostIds>,
     rate_limits: Arc<WebSocketRateLimits>,
@@ -217,6 +218,7 @@ impl Clone for HyperliquidWebSocketClient {
             asset_context_subs: Arc::clone(&self.asset_context_subs),
             all_dex_asset_ctxs_instrument_ids: Arc::clone(&self.all_dex_asset_ctxs_instrument_ids),
             cloid_cache: Arc::clone(&self.cloid_cache),
+            fill_ids: self.fill_ids.clone(),
             post_router: Arc::clone(&self.post_router),
             post_ids: Arc::clone(&self.post_ids),
             rate_limits: Arc::clone(&self.rate_limits),
@@ -299,6 +301,7 @@ impl HyperliquidWebSocketClient {
             asset_context_subs: Arc::new(DashMap::new()),
             all_dex_asset_ctxs_instrument_ids: Arc::new(AtomicMap::new()),
             cloid_cache: Arc::new(Mutex::new(FifoCacheMap::new())),
+            fill_ids: Default::default(),
             post_router: PostRouter::with_inflight(Arc::clone(&rate_limits.post_slots)),
             post_ids: Arc::new(PostIds::new(1)),
             rate_limits,
@@ -566,6 +569,7 @@ impl HyperliquidWebSocketClient {
         let book_streams = self.book_streams.clone();
         let cmd_tx_for_reconnect = cmd_tx.clone();
         let cloid_cache = Arc::clone(&self.cloid_cache);
+        let fill_ids = self.fill_ids.clone();
         let post_router = Arc::clone(&self.post_router);
         let rate_limits = Arc::clone(&self.rate_limits);
         let client_id = self.client_id;
@@ -587,6 +591,7 @@ impl HyperliquidWebSocketClient {
                 client_id,
             );
 
+            handler.user_fills.ids = fill_ids;
             let resubscribe_all = || {
                 let topics = subscriptions.all_topics();
                 if topics.is_empty() {

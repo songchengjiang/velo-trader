@@ -22,6 +22,7 @@ pub mod models;
 pub mod parse;
 pub mod types;
 
+pub(crate) mod fills;
 pub(crate) mod rate_limits;
 pub(crate) mod status;
 

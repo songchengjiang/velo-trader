@@ -30,7 +30,7 @@ use nautilus_core::{AtomicTime, Params, nanos::UnixNanos, time::get_atomic_clock
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType},
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
     types::Price,
 };
@@ -272,9 +272,15 @@ pub(super) struct FeedHandler {
     all_dex_asset_ctxs_instrument_ids: AHashMap<Ustr, Vec<Option<InstrumentId>>>,
     depth_subs: AHashSet<Ustr>,
     compact_books: AHashMap<Ustr, CompactBookStream>,
-    processed_trade_ids: FifoCache<(Ustr, u64), 10_000>,
+    pub(super) user_fills: UserFills,
     processed_public_trade_ids: FifoCache<(Ustr, u64), 10_000>,
     asset_context_caches: AssetContextCaches,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UserFills {
+    pub(super) ids: crate::common::fills::FillIds,
+    seen: FifoCache<TradeId, 10_000>,
 }
 
 impl FeedHandler {
@@ -327,7 +333,7 @@ impl FeedHandler {
             all_dex_asset_ctxs_instrument_ids: AHashMap::new(),
             depth_subs: AHashSet::new(),
             compact_books: AHashMap::new(),
-            processed_trade_ids: FifoCache::new(),
+            user_fills: UserFills::default(),
             processed_public_trade_ids: FifoCache::new(),
             asset_context_caches: AssetContextCaches::default(),
         }
@@ -660,7 +666,7 @@ impl FeedHandler {
                                         &self.asset_context_subs,
                                         &self.trade_subs,
                                         &self.depth_subs,
-                                        &mut self.processed_trade_ids,
+                                        &mut self.user_fills,
                                         &mut self.processed_public_trade_ids,
                                         &mut self.asset_context_caches,
                                         &self.all_dex_asset_ctxs_instrument_ids,
@@ -1058,7 +1064,7 @@ impl FeedHandler {
         asset_context_subs: &AHashMap<Ustr, AHashSet<AssetContextDataType>>,
         trade_subs: &AHashMap<Ustr, TradeStreamUses>,
         depth_subs: &AHashSet<Ustr>,
-        processed_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
+        user_fills: &mut UserFills,
         processed_public_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
         asset_context_caches: &mut AssetContextCaches,
         all_dex_asset_ctxs_instrument_ids: &AHashMap<Ustr, Vec<Option<InstrumentId>>>,
@@ -1101,7 +1107,7 @@ impl FeedHandler {
                                 cloid_cache,
                                 account_id,
                                 ts_init,
-                                processed_trade_ids,
+                                user_fills,
                             ) {
                                 log::debug!("Successfully created fill message");
                                 result.push(msg);
@@ -1138,7 +1144,7 @@ impl FeedHandler {
                         cloid_cache,
                         account_id,
                         ts_init,
-                        processed_trade_ids,
+                        user_fills,
                     )
                 {
                     result.push(msg);
@@ -1298,55 +1304,36 @@ impl FeedHandler {
         cloid_cache: &CloidCache,
         account_id: AccountId,
         ts_init: UnixNanos,
-        processed_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
+        user_fills: &mut UserFills,
     ) -> Option<NautilusWsMessage> {
-        let mut exec_reports = Vec::new();
-
+        let mut batch = crate::common::fills::FillBatch::default();
         for fill in fills {
-            let key = (fill.coin, fill.tid);
-            if processed_trade_ids.contains(&key) {
-                log::debug!(
-                    "Skipping duplicate fill: coin={}, tid={}",
-                    fill.coin,
-                    fill.tid
-                );
-                continue;
-            }
-
-            let instrument = instruments.get(&fill.coin);
-            if let Some(instrument) = instrument {
-                match parse_ws_fill_report(fill, instrument, account_id, ts_init) {
-                    Ok(mut report) => {
-                        // Mark processed only after successful parse
-                        processed_trade_ids.add(key);
-
-                        if let Some(cloid) = &fill.cloid {
-                            let cloid_ustr = Ustr::from(cloid.as_str());
-                            let resolved = cloid_cache.lock().get(&cloid_ustr).copied();
-
-                            if let Some(real_client_order_id) = resolved {
-                                log::debug!(
-                                    "Resolved fill cloid {cloid} -> {real_client_order_id}"
-                                );
-                                report.client_order_id = Some(real_client_order_id);
-                            }
-                        }
-                        log::debug!(
-                            "Parsed fill report: venue_order_id={:?}, trade_id={:?}",
-                            report.venue_order_id,
-                            report.trade_id
-                        );
-                        exec_reports.push(ExecutionReport::Fill(report));
-                    }
-                    Err(_) => {
-                        context.log_conversion_error("fill", log::Level::Error);
-                    }
-                }
-            } else {
-                // Not marked as processed so fill is retried if instrument loads later
+            let Some(instrument) = instruments.get(&fill.coin) else {
+                batch.reject(fill.oid);
                 context.log_conversion_error("fill_instrument", log::Level::Warn);
+                continue;
+            };
+            match parse_ws_fill_report(fill, instrument, account_id, ts_init) {
+                Ok(mut report) => {
+                    if let Some(cloid) = &fill.cloid {
+                        let key = Ustr::from(&cloid.to_ascii_lowercase());
+                        report.client_order_id = cloid_cache.lock().get(&key).copied();
+                    }
+                    batch.ws(fill, report, instrument.size_precision());
+                }
+                Err(_) => {
+                    batch.reject(fill.oid);
+                    context.log_conversion_error("fill", log::Level::Error);
+                }
             }
         }
+
+        let (reports, _) = user_fills.ids.resolve(batch);
+        let exec_reports: Vec<_> = reports
+            .into_iter()
+            .filter(|r| user_fills.seen.insert(r.trade_id))
+            .map(ExecutionReport::Fill)
+            .collect();
 
         if exec_reports.is_empty() {
             None

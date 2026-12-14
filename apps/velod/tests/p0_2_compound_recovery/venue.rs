@@ -594,6 +594,95 @@ impl Venue {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
     }
 
+    pub fn clip_ioc_history(&self, oid: u64, rows: usize, omit_order: bool) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        *order = order.clipped_ioc();
+        let mut prior = order.clone();
+        if omit_order {
+            ledger.orders.remove(&oid);
+        }
+        // Only older, unfilled GTC cancellations pad the history window.
+        // Keep padding outside the reconnect margin. Replaying 1,998
+        // unrelated cancellations would exceed the history IPC response cap.
+        if ledger.orders.len() > 1 {
+            prior.time -= 120_000;
+        }
+        prior.tif = "Gtc".into();
+        prior.reduce_only = false;
+        prior.status = "canceled";
+        prior.remaining = prior.quantity;
+        for id in 1..=(rows - ledger.orders.len()) as u64 {
+            assert_ne!(id, oid);
+            prior.oid = id;
+            prior.cloid = format!("0x{id:032x}");
+            prior.time -= 2;
+            let mut row = prior.update();
+            row["statusTimestamp"] = json!(prior.time + 1);
+            ledger.historical_sample.push(row);
+        }
+        assert_eq!(ledger.orders.len() + ledger.historical_sample.len(), rows);
+    }
+
+    // Change only what the historical endpoints return, never book another
+    // execution or mutate clearinghouse balances for a duplicate.
+    pub fn replace_fill_row(&self, tid: u64, row: Value) -> Value {
+        self.ledger.lock().unwrap().fills.insert(tid, row).unwrap()
+    }
+
+    pub fn seed_opening_fill(&self, cloid: &str, tid: u64) -> u64 {
+        self.seed_external_order(cloid);
+        let mut ledger = self.ledger.lock().unwrap();
+        let (&oid, order) = ledger.orders.first_key_value().unwrap();
+        let size = order.quantity;
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        order.quantity += size;
+        order.remaining += size;
+        ledger.fill(oid, tid, size);
+        ledger.terminal(oid, "canceled");
+        oid
+    }
+
+    pub fn toggle_fill(&self, row: &Value, visible: bool) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let tid = row["tid"].as_u64().unwrap();
+        if visible {
+            assert!(ledger.fills.insert(tid, row.clone()).is_none());
+        } else {
+            assert_eq!(ledger.fills.remove(&tid).as_ref(), Some(row));
+        }
+    }
+
+    // A contradictory historical IOC whose subsequent stream traffic must
+    // churn the parser FIFO without affecting either real order.
+    pub fn rejected_stream(&self, mut order: Order, mut row: Value) -> Value {
+        let mut ledger = self.ledger.lock().unwrap();
+        order.oid += 1_000;
+        order.cloid = format!("0x{:032x}", order.oid);
+        ledger.historical_sample.push(order.clipped_ioc().update());
+        row["oid"] = json!(order.oid);
+        row["cloid"] = json!(order.cloid);
+        row["startPosition"] = json!("0.005001");
+        ledger.fills.insert(9_000_000, row.clone());
+        row["startPosition"] = json!("0.00500");
+        row["sz"] = json!("0.00001");
+        row
+    }
+
+    pub fn set_ioc_attributes(&self, oid: u64, reduce_only: bool, tif: &str) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        order.reduce_only = reduce_only;
+        order.tif = tif.into();
+    }
+
+    pub fn truncate_oldest_fill(&self) {
+        let mut ledger = self.ledger.lock().unwrap();
+        assert_eq!(ledger.fills.len(), 2);
+        ledger.fills.pop_first();
+        ledger.hide_fills = false;
+    }
+
     pub fn set_fill_fee(&self, fee: &'static str) {
         self.ledger.lock().unwrap().fill_fee = fee;
     }

@@ -348,6 +348,11 @@ impl From<Result<CommandResult, CommandError>> for Reply {
     }
 }
 
+/// A terminal IOC whose venue-accepted leg is known but whose submitted size is not.
+/// On the v7 wire, Canceled means any remainder is dead, quantity is the venue
+/// size only and filled_qty is the actual execution. Never infer a full close.
+pub const ORIGINAL_QUANTITY_UNKNOWN: &str = "original_quantity_unknown";
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CommandResult {
     pub command: CompiledCommand,
