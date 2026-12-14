@@ -74,6 +74,8 @@ impl Cli {
 
 #[test]
 fn removed_entries_and_incompatible_connect_flags_fail_before_touching_service() {
+    use std::io::Write;
+
     let cli = Cli::new("invalid");
     for (args, hint) in [
         (&[][..], "velo start --environment paper"),
@@ -184,6 +186,22 @@ fn removed_entries_and_incompatible_connect_flags_fail_before_touching_service()
         String::from_utf8_lossy(&alias.stderr)
             .contains("velo start --environment mainnet --connect")
     );
+    let mut script = cli
+        .command()
+        .args(["--environment", "testnet", "--stdin"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    script
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"connect\n")
+        .unwrap();
+    let out = script.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interactive testnet or mainnet prompt"));
     let quoted = cli.run(&[
         "alias",
         "echo_flag",
@@ -221,10 +239,14 @@ enum Activation {
 
 fn account_connection(info: &DaemonInfo, already_in_state: bool) -> Reply {
     command_result(
-        "connect",
+        if info.execute_enabled {
+            "connect"
+        } else {
+            "disconnect"
+        },
         ExchangeResult::AccountConnection(AccountConnectionStatus {
             environment: info.environment,
-            connected: true,
+            connected: info.execute_enabled,
             already_in_state,
             account_id: None,
             max_order_notional: info.max_order_notional,
@@ -278,6 +300,7 @@ fn mock_daemon(
                 }
                 IpcRequest::Command(request) if request.expression == "connect" => {
                     assert!(ready_observed, "connect only after DaemonInfo readiness");
+                    assert!(!info.execute_enabled, "reuse must be guarded");
                     assert!(request.instrument.is_none() && request.workdir.is_none());
                     server_attempts.fetch_add(1, Ordering::Relaxed);
                     match activation {
@@ -290,9 +313,11 @@ fn mock_daemon(
                         Activation::Success
                         | Activation::ReadOnlyAfterReply
                         | Activation::ChangedRiskAfterReply => {
-                            info.execute_enabled =
-                                !matches!(activation, Activation::ReadOnlyAfterReply);
+                            info.execute_enabled = true;
                             let reply = account_connection(&info, false);
+                            if matches!(activation, Activation::ReadOnlyAfterReply) {
+                                info.execute_enabled = false;
+                            }
                             if matches!(activation, Activation::ChangedRiskAfterReply) {
                                 info.max_order_notional = None;
                             }
@@ -301,9 +326,15 @@ fn mock_daemon(
                     }
                 }
                 IpcRequest::GuardedCommand(request) => {
-                    assert_eq!(request.guarded_command.expression, "connect");
                     assert!(request.expected_execute_mode && info.execute_enabled);
-                    account_connection(&info, true)
+                    match request.guarded_command.expression.as_str() {
+                        "connect" => account_connection(&info, true),
+                        "disconnect" => {
+                            info.execute_enabled = false;
+                            account_connection(&info, false)
+                        }
+                        other => panic!("unexpected guarded command: {other}"),
+                    }
                 }
                 IpcRequest::Command(request) if request.expression == "query instrument" => {
                     use velo_command::protocol::{InstrumentInfo, MarketProduct};
@@ -448,6 +479,10 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
 
     let cli = Cli::new("tty");
     let (server, attempts) = mock_daemon(&cli, Environment::Mainnet, Activation::Success);
+    let (denied_server, denied_attempts) =
+        mock_daemon(&cli, Environment::Testnet, Activation::Denied);
+    let mut denied_cmd = cli.command();
+    denied_cmd.args(["start", "--environment", "testnet"]);
     let workspace = cli.root.path().join("workspace");
     fs::create_dir_all(workspace.join("strategies")).unwrap();
     fs::write(workspace.join("strategies/fixture.ts"), "").unwrap();
@@ -460,17 +495,22 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
         "--instrument",
         "INVALID_123",
     ]);
-    let mut cmd = cli.command();
-    cmd.args([
-        "start",
-        "--environment",
-        "mainnet",
-        "--connect",
-        "--instrument",
-        "BTC",
-        "--workdir",
-    ])
-    .arg(&workspace);
+    let session = || {
+        let mut cmd = cli.command();
+        cmd.args([
+            "start",
+            "--environment",
+            "mainnet",
+            "--instrument",
+            "BTC",
+            "--workdir",
+        ])
+        .arg(&workspace);
+        cmd
+    };
+    let cmd = session();
+    let mut startup_cmd = session();
+    startup_cmd.arg("--connect");
 
     tokio::task::spawn_blocking(move || {
         let open_terminal = |mut cmd: Command| {
@@ -496,7 +536,7 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
                 .unwrap();
             (master, child)
         };
-        let read_until = |master: &mut File, needle: &str| {
+        let read_until = |master: &mut File, needles: &[&str]| {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut seen = Vec::new();
             while Instant::now() < deadline {
@@ -516,12 +556,16 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
                     Ok(0) | Err(_) => break,
                     Ok(n) => seen.extend_from_slice(&buf[..n]),
                 }
-                if String::from_utf8_lossy(&seen).contains(needle) {
+                let output = String::from_utf8_lossy(&seen);
+                if needles.iter().all(|&needle| output.contains(needle)) {
                     return true;
                 }
             }
-            eprintln!("missing {needle:?} in {}", String::from_utf8_lossy(&seen));
+            eprintln!("missing {needles:?} in {}", String::from_utf8_lossy(&seen));
             false
+        };
+        let enter = |master: &mut File, line: &str, expected: &[&str]| {
+            writeln!(master, "{line}").is_ok() && read_until(master, expected)
         };
         let wait_for_exit = |mut child: std::process::Child, expect_exit: bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -536,27 +580,55 @@ async fn interactive_start_keeps_workspace_instrument_and_live_prompt_in_same_se
             panic!("session did not complete");
         };
         let (mut invalid_master, invalid_child) = open_terminal(invalid_cmd);
-        let rejected = read_until(&mut invalid_master, "unknown_instrument");
+        let rejected = read_until(&mut invalid_master, &["unknown_instrument"]);
         assert!(!wait_for_exit(invalid_child, rejected).success());
+        let (mut denied, denied_child) = open_terminal(denied_cmd);
+        let testnet = "velo[testnet:ro]> ";
+        let stayed_read_only = read_until(&mut denied, &[testnet])
+            && enter(
+                &mut denied,
+                "connect",
+                &["active_strategies_present", testnet],
+            )
+            && enter(
+                &mut denied,
+                "help connect",
+                &["interactive prompt", testnet],
+            )
+            && denied.write_all(b"exit\n").is_ok();
+        assert!(wait_for_exit(denied_child, stayed_read_only).success());
         let (mut master, child) = open_terminal(cmd);
-        let live_prompt = read_until(&mut master, "velo[mainnet:LIVE BTC-USD-PERP.HYPERLIQUID]> ");
-        let listed = live_prompt
-            && master.write_all(b"strat list\n").is_ok()
-            && read_until(&mut master, "fixture  strategies/fixture.ts");
-        let migrated = listed
-            && master.write_all(b"connect\n").is_ok()
-            && read_until(&mut master, "velo start --environment mainnet --connect");
-        let cleared = migrated
-            && master.write_all(b"use --clear\n").is_ok()
-            && read_until(&mut master, "velo[mainnet:LIVE]> ");
-        if cleared {
-            master.write_all(b"exit\n").unwrap();
-        }
-        assert!(wait_for_exit(child, cleared).success());
+        let ro = "velo[mainnet:ro BTC-USD-PERP.HYPERLIQUID]> ";
+        let live = "velo[mainnet:LIVE BTC-USD-PERP.HYPERLIQUID]> ";
+        let reconnected = read_until(&mut master, &[ro])
+            && enter(&mut master, "connect", &["Connected", live])
+            && enter(
+                &mut master,
+                "strat list",
+                &["fixture  strategies/fixture.ts", live],
+            )
+            && enter(&mut master, "connect", &["Already connected", live])
+            && enter(&mut master, "disconnect", &["Disconnected", ro])
+            && enter(&mut master, "CoNnEcT", &["Connected", live])
+            && enter(&mut master, "use --clear", &["velo[mainnet:LIVE]> "])
+            && master.write_all(b"exit\n").is_ok();
+        assert!(wait_for_exit(child, reconnected).success());
+        let (mut startup, startup_child) = open_terminal(startup_cmd);
+        let reused = read_until(&mut startup, &[live])
+            && enter(
+                &mut startup,
+                "strat list",
+                &["fixture  strategies/fixture.ts", live],
+            )
+            && startup.write_all(b"exit\n").is_ok();
+        assert!(wait_for_exit(startup_child, reused).success());
     })
     .await
     .unwrap();
-    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(denied_attempts.load(Ordering::Relaxed), 1);
+    denied_server.abort();
+    assert!(denied_server.await.unwrap_err().is_cancelled());
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }

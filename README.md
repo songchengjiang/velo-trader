@@ -85,12 +85,26 @@ replay status
 
 只在需要启用对应网络的账户查询和交易时配置凭据。启动服务的目录下，测试网用 `.env` 中的 `HYPERLIQUID_TESTNET_PK` 和 `HYPERLIQUID_ACCOUNT_ADDRESS`，主网用 `.env.mainnet` 中的 `HYPERLIQUID_PK` 和 `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`。分别填 API 钱包私钥和交易账户的公开地址，同名环境变量优先。保管好私钥，避免将它提交到仓库。
 
-启用交易时，从系统终端运行以下命令。主网用 `mainnet` 替换 `testnet`。
+可以先进入交互会话，再连接当前网络的账户。以下命令在系统终端运行，主网用 `mainnet` 替换 `testnet`。
+
+```sh
+./target/debug/velo start --environment testnet
+```
+
+看到 `velo[testnet:ro]>` 后输入 `connect`。连接和对账成功后，提示符变为 `velo[testnet:LIVE]>`，当前品种和工作目录不变。以下三行演示在同一会话中连接、切回只读和再次连接。
+
+```text
+connect
+disconnect
+connect
+```
+
+也可以在系统终端加上 `--connect`，启动时就连接账户，确认成功后进入交互会话。
 
 ```sh
 ./target/debug/velo start --environment testnet --connect
 ```
 
-`--connect` 复用同环境的服务，完成账户连接和对账后进入会话，提示符显示 `LIVE`。若服务已处于 `LIVE`，会沿用当前连接。服务正在切换时，启动会返回错误，可用 `velo status --environment <网络>` 查询状态。原来的 `connect` 命令已迁移到这个启动选项。`paper`、`replay` 和 `--offline` 均不支持 `--connect`。用 `--connect -d` 可在连接成功后直接返回系统终端。显式提供 `--instrument` 时，即使分离启动或重定向输入输出，Velo 也会在连接前核对品种。
+两种方式都复用同环境的服务。若服务已处于 `LIVE`，会沿用当前连接。服务正在切换时，连接会返回错误，可用 `velo status --environment <网络>` 查询状态。`paper`、`replay` 和 `--offline` 均不支持连接交易账户。`connect` 只在交互提示符下直接输入，不带参数。用 `--connect -d` 可在连接成功后直接返回系统终端。显式提供 `--instrument` 时，即使分离启动或重定向输入输出，Velo 也会在连接前核对品种。
 
 主网委托会动用真实资金。先停止运行的策略和撤销仍在运行的算法单，再用 `disconnect` 切回只读。退出会话或停掉本地服务后，交易所已有的委托和持仓需要另行处理。

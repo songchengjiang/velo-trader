@@ -2372,9 +2372,17 @@ fn scenario_1_cli_surface_hygiene_binary_isolation_and_diagnostics() {
             && dsl_help.contains("nuke"),
         "velo help must list DSL commands:\n{dsl_help}"
     );
-    let help_lower = dsl_help.to_ascii_lowercase();
-    assert!(!help_lower.contains("run connect") && !help_lower.contains("run `connect`"));
-    assert!(!help_lower.contains("  connect ["));
+    for help in [dsl_help, env.run_velo_ok(&["help", "connect"])] {
+        assert!(
+            help.lines().any(|line| line.starts_with("  connect ")),
+            "{help}"
+        );
+        assert!(
+            help.contains("interactive prompt") && help.contains("--connect"),
+            "{help}"
+        );
+        assert!(!help.contains("  connect [") && !help.contains("now a startup option"));
+    }
 
     let status_offline = env.run_velo_ok(&["status", "--environment", "paper"]);
     assert!(
