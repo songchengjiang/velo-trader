@@ -698,10 +698,51 @@ async fn indicator_aliases_are_validated_before_ready() {
             ),
             true,
         ),
+        (
+            format!(r#"const names={{"":"fallback",trend:"up"}};const ui={{indicators:names}};
+                export default {{indicators:{good},on_start(ctx){{ctx.log(ui.indicators[""]);}}}};"#),
+            true,
+        ),
+        (
+            format!(r#"const indicators={good};
+                function label(){{ const indicators={{"":"none",x:"x"}};return {{indicators}}; }}
+                export default {{indicators,on_start(ctx){{ctx.log(label().indicators[""]);}}}};"#),
+            true,
+        ),
+        (
+            format!("const indicators={good};function run(){{const indicators={duplicate};return {{indicators}};}} export default run();"),
+            false,
+        ),
+        (
+            format!("const defs={good};function run(){{const defs={duplicate};return {{indicators:defs}};}} export default run();"),
+            false,
+        ),
+        (
+            format!("const defs={duplicate};const build=()=>({{indicators:defs}});export default build();"),
+            false,
+        ),
+        (
+            format!("const strategy={{indicators:{duplicate}}};export {{strategy as default}};"),
+            false,
+        ),
+        (
+            format!(r#"import {{VeloStrategy as make}} from "@velo/strategy-sdk";
+                const strategy = make({{indicators:{duplicate}}}); export default strategy;"#),
+            false,
+        ),
+        (
+            format!(r#"import * as sdk from "@velo/strategy-sdk";
+                export default sdk.VeloStrategy({{indicators:{duplicate}}});"#),
+            false,
+        ),
+        (
+            r#"const indicators={"":{kind:"ema",input:"quote",period:2}};export default {indicators};"#.into(),
+            false,
+        ),
     ];
     for (i, (source, valid)) in cases.into_iter().enumerate() {
         fs::write(&path, source).unwrap();
-        let (_, mut child, mut reader, _writer) =
+        let (_, mut child, mut reader, mut writer) =
             spawn_runner(&path, &format!("aliases-{i}")).await;
         let reply = timeout(Duration::from_secs(5), reader.read_reply())
             .await
@@ -709,8 +750,28 @@ async fn indicator_aliases_are_validated_before_ready() {
             .unwrap();
         if valid {
             assert!(
-                matches!(reply, Some(WireReply::Ready { .. })),
+                matches!(&reply, Some(WireReply::Ready { indicators, .. }) if indicators.inputs.quote && !indicators.inputs.trade),
                 "{i} {reply:?}"
+            );
+            writer
+                .write_request(&WireRequest::Start {
+                    session: velo_command::strategy_wire::Session::all(
+                        "BTC-USD-PERP.HYPERLIQUID".into(),
+                    ),
+                    bar_type: None,
+                    indicator_bars: BTreeMap::new(),
+                    bar_type_table: vec![],
+                    initial_params: BTreeMap::new(),
+                })
+                .await
+                .unwrap();
+            let started = timeout(Duration::from_secs(5), reader.read_reply())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(started, Some(WireReply::Completed { .. })),
+                "{i} {started:?}"
             );
         } else {
             assert!(

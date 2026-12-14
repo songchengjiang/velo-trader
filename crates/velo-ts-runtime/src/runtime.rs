@@ -770,8 +770,8 @@ impl StrategyRuntime {
         ),
         String,
     > {
-        let source = transpile(path, source)?;
-        let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE)?;
+        let source = transpile(path, source, true)?;
+        let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE, false)?;
         let heap_limit_bytes = guard_config
             .as_ref()
             .map_or(HEAP_LIMIT_BYTES, |cfg| cfg.heap_limit_bytes);
@@ -1668,7 +1668,9 @@ fn as_function(
     Ok(v8::Global::new(scope, function))
 }
 
-fn transpile(path: &Path, source: &str) -> Result<String, String> {
+mod aliases;
+
+fn transpile(path: &Path, source: &str, strategy: bool) -> Result<String, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
     if let Some(error) = parsed.errors.first() {
@@ -1682,59 +1684,8 @@ fn transpile(path: &Path, source: &str) -> Result<String, String> {
         return Err(format!("TypeScript syntax error: {error}"));
     }
 
-    // Duplicate keys disappear when V8 constructs the object. Inspect literal
-    // declarations while the TypeScript tree still contains every occurrence.
-    use oxc::ast::{
-        AstKind,
-        ast::{Expression, ObjectPropertyKind, VariableDeclarationKind},
-    };
-    for node in analysis.semantic.nodes().iter() {
-        let AstKind::ObjectProperty(prop) = node.kind() else {
-            continue;
-        };
-        if prop.key.static_name().as_deref() != Some("indicators") {
-            continue;
-        }
-        // Shorthand and explicit properties both expose the identifier as
-        // their value. Follow lexical bindings, never unrelated same-name
-        // literals. Stop on cycles, mutable bindings and dynamic expressions.
-        let mut value = prop.value.get_inner_expression();
-        let mut visited = std::collections::HashSet::new();
-        while let Expression::Identifier(reference) = value {
-            let Some(symbol) = reference
-                .reference_id
-                .get()
-                .and_then(|id| analysis.semantic.scoping().get_reference(id).symbol_id())
-            else {
-                break;
-            };
-            if !visited.insert(symbol) {
-                break;
-            }
-            let AstKind::VariableDeclarator(declaration) =
-                analysis.semantic.symbol_declaration(symbol).kind()
-            else {
-                break;
-            };
-            if declaration.kind != VariableDeclarationKind::Const
-                || declaration.id.get_binding_identifier().is_none()
-            {
-                break;
-            }
-            let Some(init) = &declaration.init else { break };
-            value = init.get_inner_expression();
-        }
-        if let Expression::ObjectExpression(obj) = value {
-            let mut seen = std::collections::BTreeSet::new();
-            for property in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = property
-                    && let Some(key) = p.key.static_name()
-                    && (key.is_empty() || !seen.insert(key.clone()))
-                {
-                    return Err(format!("Duplicate or empty indicator alias '{key}'"));
-                }
-            }
-        }
+    if strategy {
+        aliases::validate(&program, &analysis.semantic)?;
     }
     let result = Transformer::new(&allocator, path, &TransformOptions::default())
         .build_with_scoping(analysis.semantic.into_scoping(), &mut program);
@@ -1806,7 +1757,7 @@ impl ModuleLoader for StrategyLoader {
                     let path = directory.join(format!("{name}.ts"));
                     read_module(&path)
                         .map_err(|error| error.to_string())
-                        .and_then(|source| transpile(&path, &source))
+                        .and_then(|source| transpile(&path, &source, false))
                         .map_err(|error| format!("Indicator '{name}': {error}"))
                 })
         } else {
