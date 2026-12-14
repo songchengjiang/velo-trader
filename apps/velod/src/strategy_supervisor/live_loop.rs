@@ -145,15 +145,19 @@ pub(super) async fn supervise_async(
             let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
             let all_bars = bar_type_table.clone();
 
-            let start_capabilities = host.start_capabilities();
             let startup_logs = match host
                 .callback(WireRequest::Start {
-                    instrument_id,
+                    session: velo_command::strategy_wire::Session::single(
+                        instrument_id,
+                        StrategyMarketCallbacks {
+                            bar: !bar_type_table.is_empty(),
+                            ..subscribed
+                        },
+                    ),
                     bar_type: bound_bar_type,
                     indicator_bars,
                     bar_type_table,
                     initial_params: BTreeMap::new(),
-                    capabilities: start_capabilities,
                 })
                 .await
             {
@@ -211,7 +215,7 @@ pub(super) async fn supervise_async(
                         identity: identity.clone(),
                         frozen: Arc::clone(&frozen_flag),
                         stamps: ctx.order_instance_stamps(),
-                        smart_orders_negotiated: host.smart_orders_negotiated,
+                        smart_orders_allowed: host.smart_orders_allowed,
                     });
                     if let Some(tx) = bar_tx {
                         bridge = bridge.with_live_bar_sender(tx);
@@ -223,7 +227,7 @@ pub(super) async fn supervise_async(
                     ctx.register_strategy_instance(ActiveStrategyInstance {
                         identity,
                         frozen: Arc::clone(&frozen_flag),
-                        smart_orders_negotiated: host.smart_orders_negotiated,
+                        smart_orders_allowed: host.smart_orders_allowed,
                         exec_tx: execution_callbacks.then_some(exec_tx_for_ctx),
                     });
                     if let Err(e) = ctx.attach_strategy(bridge) {
@@ -250,6 +254,7 @@ pub(super) async fn supervise_async(
                     let filtered: VecDeque<BridgeMarketEvent> = ticks
                         .into_iter()
                         .filter(|ev| match ev {
+                            BridgeMarketEvent::AfterGap(_) => false,
                             BridgeMarketEvent::Quote(_) => subscribed.quote,
                             BridgeMarketEvent::Trade(_) => subscribed.trade,
                             BridgeMarketEvent::BookDeltas(_) => subscribed.book_deltas,
@@ -610,7 +615,21 @@ pub(super) async fn supervise_async(
                     let Some(event) = mkt_ev else {
                         return Ok(None);
                     };
+                    let event = if let BridgeMarketEvent::AfterGap(inner) = event {
+                        use velo_command::strategy_wire::InputGap;
+                        let (instrument_id, source) = match &*inner {
+                            BridgeMarketEvent::Quote(q) => (q.instrument_id, InputGap::Quote),
+                            BridgeMarketEvent::Trade(t) => (t.instrument_id, InputGap::Trade),
+                            BridgeMarketEvent::BookDeltas(d) => (d.instrument_id, InputGap::BookDeltas),
+                            _ => return Err(io::Error::other("invalid market gap")),
+                        };
+                        host.callback(WireRequest::InputGap { instrument_id, source }).await?;
+                        *inner
+                    } else {
+                        event
+                    };
                     let req = match &event {
+                        BridgeMarketEvent::AfterGap(_) => unreachable!(),
                         BridgeMarketEvent::Quote(q) => {
                             host.last_quote = Some(*q);
                             WireRequest::Quote(*q)
@@ -623,6 +642,7 @@ pub(super) async fn supervise_async(
                     publish_strategy_status(status, &mut logs, output, |current| {
                         current.last_error = None;
                         match event {
+                            BridgeMarketEvent::AfterGap(_) => unreachable!(),
                             BridgeMarketEvent::Quote(_) => current.quotes_processed += 1,
                             BridgeMarketEvent::Trade(_) => current.trades_processed += 1,
                             BridgeMarketEvent::BookDeltas(_) => current.book_updates_processed += 1,

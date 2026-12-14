@@ -162,13 +162,13 @@ pub struct BacktestCallbackOutcome {
     pub queued_trades: Vec<(u32, Option<u32>, StrategyTrade)>,
 }
 
-/// Canonical host-side error returned when a peer without negotiated `smart_orders` capability
+/// Canonical host-side error returned when a peer without smart-order permission
 /// attempts any smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`) or `Algos` query.
 #[must_use]
-pub fn unsupported_smart_orders_capability_error() -> CommandError {
+pub fn smart_orders_disabled_error() -> CommandError {
     CommandError::new(
         "unsupported_capability",
-        "Smart orders require negotiated `smart_orders` capability",
+        "Smart orders are disabled by host policy",
     )
 }
 
@@ -178,7 +178,7 @@ pub fn unsupported_smart_orders_capability_error() -> CommandError {
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
     instrument: InstrumentAny,
-    smart_orders_negotiated: bool,
+    smart_orders_allowed: bool,
     recent_logs: VecDeque<String>,
     settled_trade_ok: BoundedTradeOutcomeHistory,
     queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
@@ -194,7 +194,7 @@ impl BacktestStrategyCore {
         Self {
             strategy_id,
             instrument,
-            smart_orders_negotiated: true,
+            smart_orders_allowed: true,
             recent_logs: VecDeque::new(),
             settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
             queued_trades: VecDeque::new(),
@@ -205,22 +205,23 @@ impl BacktestStrategyCore {
         }
     }
 
-    /// Configures whether the strategy peer negotiated the `smart_orders` capability.
+    /// Configures whether the host allows the `smart_orders` capability.
     #[must_use]
-    pub const fn with_smart_orders_negotiated(mut self, negotiated: bool) -> Self {
-        self.smart_orders_negotiated = negotiated;
+    pub const fn with_smart_orders_allowed(mut self, allowed: bool) -> Self {
+        self.smart_orders_allowed = allowed;
         self
     }
 
-    /// Returns whether the strategy peer negotiated the `smart_orders` capability.
+    /// Returns whether the host allows the `smart_orders` capability.
     #[must_use]
-    pub const fn smart_orders_negotiated(&self) -> bool {
-        self.smart_orders_negotiated
+    pub const fn smart_orders_allowed(&self) -> bool {
+        self.smart_orders_allowed
     }
 
     fn check_trade_capability(&self, trade: &StrategyTrade) -> Result<(), CommandError> {
-        if !self.smart_orders_negotiated && trade.requires_smart_orders_capability() {
-            Err(unsupported_smart_orders_capability_error())
+        trade.check_target(self.instrument.id())?;
+        if !self.smart_orders_allowed && trade.is_smart_order() {
+            Err(smart_orders_disabled_error())
         } else {
             Ok(())
         }
@@ -483,7 +484,7 @@ impl BacktestStrategyCore {
         let mut commands = Vec::new();
 
         while let Some(ready_idx) = self.queued_trades.iter().position(|(_, after, trade)| {
-            (!self.smart_orders_negotiated && trade.requires_smart_orders_capability())
+            (!self.smart_orders_allowed && trade.is_smart_order())
                 || after.is_none_or(|dep| !self.is_trade_pending(dep))
         }) {
             let (id, after, trade) = self
@@ -857,10 +858,9 @@ pub fn answer_backtest_query_with_smart_orders(
     cache: Option<&Cache>,
     smart_orders: Option<(&SharedReplaySmartOrders, StrategyId, u64, u64)>,
 ) -> Result<Value, CommandError> {
+    query.check_target(instrument.id())?;
     let selector = match &query {
-        StrategyQuery::Quote { instrument }
-        | StrategyQuery::Instrument { instrument }
-        | StrategyQuery::Balance { instrument }
+        StrategyQuery::Balance { instrument }
         | StrategyQuery::Positions { instrument }
         | StrategyQuery::Orders { instrument }
         | StrategyQuery::Order { instrument, .. }
@@ -1513,6 +1513,9 @@ mod tests {
             sid,
             &inst,
             StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 10,
@@ -1534,6 +1537,9 @@ mod tests {
             sid,
             &inst,
             StrategyTrade::CancelTwap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 twap_id: "42".into(),
             },
             None,
@@ -1574,8 +1580,8 @@ mod tests {
                 .unwrap(),
         );
         let sid = StrategyId::from("STRAT-NO-SMART-CAP");
-        let mut core = BacktestStrategyCore::new(sid, inst).with_smart_orders_negotiated(false);
-        assert!(!core.smart_orders_negotiated());
+        let mut core = BacktestStrategyCore::new(sid, inst).with_smart_orders_allowed(false);
+        assert!(!core.smart_orders_allowed());
 
         // Queue initial Chase (1), plain Limit (10), dependent plain Limit (11 after 10),
         // and dependent plain Limit (12 after 1 — must fail dependency because 1 is rejected!).
@@ -1584,6 +1590,9 @@ mod tests {
                 1,
                 None,
                 StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     target: "50000".into(),
@@ -1596,6 +1605,9 @@ mod tests {
                 10,
                 None,
                 StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     price: "50000".into(),
@@ -1609,6 +1621,9 @@ mod tests {
                 11,
                 Some(10),
                 StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     price: "49900".into(),
@@ -1622,6 +1637,9 @@ mod tests {
                 12,
                 Some(1),
                 StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01".into(),
                     price: "49800".into(),
@@ -1647,6 +1665,9 @@ mod tests {
                         2,
                         None,
                         StrategyTrade::Swarm {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.02".into(),
                             slices: 2,
@@ -1662,6 +1683,9 @@ mod tests {
                             3,
                             None,
                             StrategyTrade::LocalTwap {
+                                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                    "BTC-USD-PERP.HYPERLIQUID",
+                                ),
                                 side: OrderSide::Buy,
                                 amount: "0.02".into(),
                                 slices: 2,
@@ -1674,6 +1698,9 @@ mod tests {
                             4,
                             None,
                             StrategyTrade::CancelAlgo {
+                                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                    "BTC-USD-PERP.HYPERLIQUID",
+                                ),
                                 parent_id: "ALGO-R1".into(),
                             },
                         ),
@@ -1732,6 +1759,9 @@ mod tests {
                         20,
                         None,
                         StrategyTrade::Chase {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.01".into(),
                             target: "50000".into(),

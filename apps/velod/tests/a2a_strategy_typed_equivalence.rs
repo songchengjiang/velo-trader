@@ -685,6 +685,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "zero_qty",
             StrategyTrade::Market {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0".into(),
                 slippage_bps: None,
@@ -697,6 +700,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "dsl_injection",
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01; cancel all".into(),
                 price: "49000".into(),
@@ -710,6 +716,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "price_dollar_suffix",
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 price: "49000$".into(),
@@ -723,6 +732,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "bad_slippage",
             StrategyTrade::Market {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 slippage_bps: Some(10_001),
@@ -735,6 +747,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "bad_slices",
             StrategyTrade::Scale {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.05".into(),
                 slices: 1,
@@ -747,12 +762,20 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         ),
         (
             "empty_batch",
-            StrategyTrade::Batch { orders: vec![] },
+            StrategyTrade::Batch {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
+                orders: vec![],
+            },
             "invalid_input",
         ),
         (
             "empty_amend",
             StrategyTrade::Amend {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 order_id: "VELO-LMT-1".into(),
                 price: None,
                 amount: None,
@@ -762,6 +785,9 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
         (
             "bad_cancel_id",
             StrategyTrade::Cancel {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 order_id: "bad id".into(),
             },
             "invalid_argument",
@@ -773,6 +799,9 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
     vec![
         // 1. High-precision ALO limit order (tests exact Decimal quantization, post_only, TIF)
         StrategyTrade::Limit {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             side: OrderSide::Buy,
             amount: "0.01234999".into(),
             price: "49123.456789".into(),
@@ -783,6 +812,9 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
         },
         // 2. High-precision Stop-Limit order (tests trigger + limit quantization)
         StrategyTrade::Stop {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             side: OrderSide::Buy,
             amount: Some("0.010009".into()),
             trigger: "51123.4567".into(),
@@ -791,6 +823,9 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
         },
         // 3. Batch order with high-precision Limit + Stop legs
         StrategyTrade::Batch {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             orders: vec![
                 StrategyBatchOrder::Limit {
                     side: OrderSide::Buy,
@@ -978,6 +1013,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 // Risk admission: max_order_notional ($4,900 > $2,500)
                 let big_order = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.10000".into(),
                     price: "49000.0".into(),
@@ -997,6 +1035,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 // Risk admission: max_market_exposure (existing ~$1,146 + $2,400 = $3,546 > $3,000)
                 let exposure_order = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.04800".into(),
                     price: "50000.0".into(),
@@ -1019,6 +1060,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 ctx.execute_strategy_trade(
                     sid,
                     &StrategyTrade::Market {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.01000".into(),
                         slippage_bps: None,
@@ -1048,6 +1092,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .set_paused(true, Some(&ctx.risk_engine))
                     .unwrap();
                 let open_while_paused = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01000".into(),
                     price: "48000.0".into(),
@@ -1066,6 +1113,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .push(("paused_open", err.code));
 
                 let reduce_while_paused = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Sell,
                     amount: "0.01000".into(),
                     price: "52000.0".into(),
@@ -1184,6 +1234,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 // Risk admission parity
                 let big_order = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.10000".into(),
                     price: "49000.0".into(),
@@ -1202,6 +1255,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .push(("max_order_notional", err.code));
 
                 let exposure_order = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.04800".into(),
                     price: "50000.0".into(),
@@ -1224,6 +1280,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 ctx.execute_strategy_trade(
                     sid,
                     &StrategyTrade::Market {
+                        instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                            "BTC-USD-PERP.HYPERLIQUID",
+                        ),
                         side: OrderSide::Buy,
                         amount: "0.01000".into(),
                         slippage_bps: None,
@@ -1240,6 +1299,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .set_paused(true, Some(&ctx.risk_engine))
                     .unwrap();
                 let open_while_paused = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.01000".into(),
                     price: "48000.0".into(),
@@ -1258,6 +1320,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .push(("paused_open", err.code));
 
                 let reduce_while_paused = StrategyTrade::Limit {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Sell,
                     amount: "0.01000".into(),
                     price: "52000.0".into(),
@@ -1279,6 +1344,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .execute_strategy_trade(
                         sid,
                         &StrategyTrade::Twap {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             side: OrderSide::Buy,
                             amount: "0.01".into(),
                             minutes: 10,
@@ -1356,6 +1424,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             hist_sid,
             &btc_hist,
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.10000".into(),
                 price: "49000.0".into(),
@@ -1380,6 +1451,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             hist_sid,
             &btc_hist,
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.04800".into(),
                 price: "50000.0".into(),
@@ -1405,6 +1479,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             hist_sid,
             &btc_hist,
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01000".into(),
                 price: "48000.0".into(),
@@ -1429,6 +1506,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             hist_sid,
             &btc_hist,
             StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Sell,
                 amount: "0.01000".into(),
                 price: "52000.0".into(),

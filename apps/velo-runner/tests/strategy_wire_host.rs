@@ -1,4 +1,4 @@
-//! End-to-end `strategy_wire` v1 transport tests against the real `velo-runner` binary
+//! End-to-end `strategy_wire` v2 transport tests against the real `velo-runner` binary
 //! (`VELO_RUNNER_MODE=strategy-host`), including >128 KiB `OrderBookDeltas` & `QueryResult`
 //! payloads over the one-shot local IPC transport.
 
@@ -111,6 +111,9 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(received_token, token);
 
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+        .await
+        .unwrap();
     let (read_half, write_half) = tokio::io::split(conn);
     let mut reader = AsyncWireReader::new(read_half);
     let mut writer = AsyncWireWriter::new(write_half);
@@ -140,12 +143,11 @@ export default VeloStrategy({
     // 1. Start
     writer
         .write_request(&WireRequest::Start {
-            instrument_id,
+            session: velo_command::strategy_wire::Session::all(instrument_id),
             bar_type: Some(bt_1m),
             indicator_bars,
             bar_type_table,
             initial_params: BTreeMap::new(),
-            capabilities: std::collections::BTreeSet::new(),
         })
         .await
         .unwrap();
@@ -318,11 +320,10 @@ export default VeloStrategy({
 }
 
 #[tokio::test]
-async fn strategy_wire_host_capability_negotiation_new_and_legacy_host() {
-    use std::collections::BTreeSet;
+async fn strategy_wire_host_rejects_v1_before_ready_and_runs_v2() {
     use velo_command::strategy::{
-        CAPABILITY_SMART_ORDERS, SmartOrderEvent, StrategyExecutionEvent, StrategyQuery,
-        StrategyQueryResult, StrategyTrade, StrategyTradeResult, host_default_capabilities,
+        SmartOrderEvent, StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        StrategyTradeResult,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -372,7 +373,6 @@ export default {
         tokio::process::Child,
         AsyncWireReader<tokio::io::ReadHalf<velo_command::ipc::LocalConnection>>,
         AsyncWireWriter<tokio::io::WriteHalf<velo_command::ipc::LocalConnection>>,
-        BTreeSet<String>,
     ) {
         let ep = Endpoint::with_namespace(
             velo_command::protocol::Environment::Paper,
@@ -397,110 +397,42 @@ export default {
         let mut got = [0u8; WIRE_TOKEN_BYTES];
         conn.read_exact(&mut got).await.unwrap();
         assert_eq!(got, token);
+        let version = if ns_suffix == "legacy-host" { 1 } else { 2 };
+        tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x56, version])
+            .await
+            .unwrap();
         let (rh, wh) = tokio::io::split(conn);
-        let mut reader = AsyncWireReader::new(rh);
-        let writer = AsyncWireWriter::new(wh);
-        let ready = reader.read_reply().await.unwrap().expect("Ready");
-        let caps = match ready {
-            WireReply::Ready { capabilities, .. } => capabilities,
-            other => panic!("Expected Ready, got {other:?}"),
-        };
-        (cmd, child, reader, writer, caps)
+        (
+            cmd,
+            child,
+            AsyncWireReader::new(rh),
+            AsyncWireWriter::new(wh),
+        )
     }
 
-    // 1. (old host, new runner): host omits `capabilities` -> runner rejects locally with `unsupported_capability`
+    let (_, mut old, mut old_reader, _old_writer) =
+        spawn_runner(&strategy_path, "legacy-host").await;
+    assert!(
+        !timeout(Duration::from_secs(5), old.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!matches!(old_reader.read_reply().await, Ok(Some(_))));
     {
-        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
-            spawn_runner(&strategy_path, "legacy-host").await;
-        assert!(
-            runner_caps.contains(CAPABILITY_SMART_ORDERS),
-            "new runner must advertise smart_orders capability"
-        );
+        let (_, mut child, mut reader, mut writer) = spawn_runner(&strategy_path, "new-host").await;
+        assert!(matches!(
+            reader.read_reply().await,
+            Ok(Some(WireReply::Ready { .. }))
+        ));
         writer
             .write_request(&WireRequest::Start {
-                instrument_id,
+                session: velo_command::strategy_wire::Session::all(instrument_id),
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),
                 bar_type_table: Vec::new(),
                 initial_params: BTreeMap::new(),
-                capabilities: BTreeSet::new(), // legacy host omits capabilities
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed { logs: Vec::new() })
-        );
-
-        writer
-            .write_request(&WireRequest::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from("50000.0"),
-                Price::from("50001.0"),
-                Quantity::from("1.0"),
-                Quantity::from("1.0"),
-                100u64.into(),
-                101u64.into(),
-            )))
-            .await
-            .unwrap();
-        // Runner must NEVER emit any Query/Trade frame for smart orders when capability is absent!
-        let reply = reader.read_reply().await.unwrap().expect("Completed");
-        match reply {
-            WireReply::Completed { logs } => {
-                assert!(
-                    logs.contains(&"algos_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"chase_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"swarm_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"local_twap_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-                assert!(
-                    logs.contains(&"cancel_algo_err:unsupported_capability".to_owned()),
-                    "logs={logs:?}"
-                );
-            }
-            other => panic!("Expected direct Completed with local rejections, got {other:?}"),
-        }
-
-        writer.write_request(&WireRequest::Stop).await.unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        writer
-            .write_request(&WireRequest::FinishStop)
-            .await
-            .unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        assert!(
-            timeout(Duration::from_secs(3), child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
-    }
-
-    // 2. (new host, new runner): both confirm `smart_orders` -> typed Query(Algos), Trade(Chase/Swarm/LocalTwap/CancelAlgo), and SmartOrderUpdated work!
-    {
-        let (_cmd, mut child, mut reader, mut writer, runner_caps) =
-            spawn_runner(&strategy_path, "new-host").await;
-        assert!(runner_caps.contains(CAPABILITY_SMART_ORDERS));
-        writer
-            .write_request(&WireRequest::Start {
-                instrument_id,
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: Vec::new(),
-                initial_params: BTreeMap::new(),
-                capabilities: host_default_capabilities(),
             })
             .await
             .unwrap();

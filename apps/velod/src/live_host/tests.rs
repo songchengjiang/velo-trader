@@ -354,6 +354,9 @@ fn handover_cancels_or_holds_accepted_strategy_native_twap_with_empty_order_cach
 
             // Submit accepted native TWAP via the typed strategy execution path.
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 10,
@@ -527,6 +530,9 @@ fn handover_tracks_strategy_native_twap_across_outcome_unknown_and_resolve_twap(
 
             // 1. Strategy submits native TWAP and gets `OutcomeUnknown`.
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 10,
@@ -719,6 +725,9 @@ fn handover_sees_terminal_twap_beyond_default_50_row_history_limit() {
             let strat_a = StrategyId::from("VELO-STRAT-OLD-TWAP");
 
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,
@@ -871,6 +880,9 @@ fn handover_cancels_multiple_slow_twaps_concurrently_within_budget() {
             let strat_a = StrategyId::from("VELO-STRAT-MULTI-TWAP");
 
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,
@@ -1068,6 +1080,9 @@ fn handover_catches_native_twap_resolved_during_in_flight_handover() {
             let inst = ctx.resolve_instrument("btc").unwrap();
             let strat_a = StrategyId::from("VELO-STRAT-RACE-TWAP");
             let trade = StrategyTrade::Twap {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.01".into(),
                 minutes: 5,

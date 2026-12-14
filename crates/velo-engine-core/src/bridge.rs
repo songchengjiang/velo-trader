@@ -85,10 +85,25 @@ pub struct BridgeSubscriptions {
 /// Market event pushed non-blockingly from `VeloStrategyBridge (Live)` to its supervisor.
 #[derive(Clone, Debug)]
 pub enum BridgeMarketEvent {
+    /// The first successfully queued event after a source-local overflow.
+    AfterGap(Box<BridgeMarketEvent>),
     Quote(QuoteTick),
     Trade(TradeTick),
     BookDeltas(Box<OrderBookDeltas>),
     Bar(Bar),
+}
+fn enqueue_market(
+    tx: &mpsc::Sender<BridgeMarketEvent>,
+    gap: &mut bool,
+    event: BridgeMarketEvent,
+) -> bool {
+    let event = if *gap {
+        BridgeMarketEvent::AfterGap(Box::new(event))
+    } else {
+        event
+    };
+    *gap = tx.try_send(event).is_err();
+    *gap
 }
 
 /// Command rejected in backtest/replay before reaching `SimulatedExchange`
@@ -114,13 +129,13 @@ pub type SharedOrderInstanceStamps = Rc<RefCell<HashMap<ClientOrderId, StrategyI
 
 /// Per-bridge execution-event isolation filter ensuring events are ONLY delivered to the
 /// currently active AND unfrozen instance matching all three of `(owner_strategy_id,
-/// owner_epoch, run_epoch)` and gating parent smart-order events on negotiated `smart_orders`.
+/// owner_epoch, run_epoch)` and gating parent smart-order events on host policy.
 #[derive(Clone)]
 pub struct InstanceEventFilter {
     pub identity: StrategyInstanceIdentity,
     pub frozen: Arc<AtomicBool>,
     pub stamps: SharedOrderInstanceStamps,
-    pub smart_orders_negotiated: bool,
+    pub smart_orders_allowed: bool,
 }
 
 /// Outcome of a buffered historical smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`).
@@ -247,8 +262,8 @@ pub trait BacktestStepHandler: 'static {
         1
     }
 
-    /// Returns whether the `smart_orders` wire capability was negotiated with this strategy.
-    fn smart_orders_negotiated(&self) -> bool {
+    /// Returns whether the host permits smart orders for this strategy.
+    fn smart_orders_allowed(&self) -> bool {
         true
     }
 
@@ -479,6 +494,7 @@ pub enum BridgeMode {
     /// Asynchronous live/paper mode hosted inside `LiveNode`.
     Live {
         market_tx: mpsc::Sender<BridgeMarketEvent>,
+        gaps: [bool; 3],
         bar_tx: Option<mpsc::Sender<Bar>>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
@@ -564,6 +580,7 @@ impl VeloStrategyBridge {
             subscriptions,
             mode: BridgeMode::Live {
                 market_tx,
+                gaps: [false; 3],
                 bar_tx: None,
                 exec_tx,
                 waiters,
@@ -730,13 +747,13 @@ impl VeloStrategyBridge {
         }
     }
 
-    fn smart_orders_negotiated(&self) -> bool {
+    fn smart_orders_allowed(&self) -> bool {
         let filter_ok = self
             .instance_filter
             .as_ref()
-            .is_none_or(|f| f.smart_orders_negotiated);
+            .is_none_or(|f| f.smart_orders_allowed);
         let handler_ok = match &self.mode {
-            BridgeMode::Backtest { handler, .. } => handler.smart_orders_negotiated(),
+            BridgeMode::Backtest { handler, .. } => handler.smart_orders_allowed(),
             BridgeMode::Live { .. } => true,
         };
         filter_ok && handler_ok
@@ -760,7 +777,7 @@ impl VeloStrategyBridge {
         }
         match event {
             StrategyExecutionEvent::SmartOrderUpdated(e) => {
-                filter.smart_orders_negotiated
+                filter.smart_orders_allowed
                     && e.parent.owner_strategy_id.as_deref()
                         == Some(filter.identity.owner_strategy_id.as_str())
                     && e.parent.owner_epoch == filter.identity.owner_epoch
@@ -1071,7 +1088,7 @@ impl VeloStrategyBridge {
         ) {
             return;
         }
-        if !self.smart_orders_negotiated() {
+        if !self.smart_orders_allowed() {
             return;
         }
         let Ok(inst_id) = summary.instrument_id.parse::<InstrumentId>() else {
@@ -1610,6 +1627,44 @@ impl VeloStrategyBridge {
                     }
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
+                    if instrument_id != self.subscriptions.instrument_id {
+                        continue;
+                    }
+                    if let BridgeMode::Backtest {
+                        smart_orders: Some(orders),
+                        ..
+                    } = &self.mode
+                    {
+                        let orders = orders.clone();
+                        let (owner, run) = self.current_instance_epochs();
+                        let parents = orders.borrow().query_strategy_parents(
+                            self.strategy_id,
+                            owner,
+                            run,
+                            Some(&instrument_id.to_string()),
+                        );
+                        let now = current_ts_ns / 1_000_000;
+                        for parent in parents {
+                            let result = orders.borrow_mut().cancel_strategy_parent(
+                                self.strategy_id,
+                                owner,
+                                run,
+                                &parent.parent_id,
+                                &self.risk_gate,
+                                now,
+                            );
+                            if let Ok(actions) = result {
+                                self.execute_backtest_smart_order_actions(
+                                    &parent.parent_id,
+                                    actions,
+                                    None,
+                                    UnixNanos::from(current_ts_ns),
+                                    now,
+                                );
+                            }
+                        }
+                    }
+
                     if let Err(err) =
                         Strategy::cancel_all_orders(self, instrument_id, None, None, false, None)
                     {
@@ -1639,7 +1694,7 @@ impl VeloStrategyBridge {
                     }
                 }
                 BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan } => {
-                    if !self.smart_orders_negotiated() {
+                    if !self.smart_orders_allowed() {
                         if let BridgeMode::Backtest {
                             pending_smart_order_outcomes,
                             ..
@@ -1648,7 +1703,7 @@ impl VeloStrategyBridge {
                             pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
                                 trade_id,
                                 result: Err(
-                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                    crate::backtest_strategy_core::smart_orders_disabled_error(),
                                 ),
                             });
                         }
@@ -1728,7 +1783,7 @@ impl VeloStrategyBridge {
                     trade_id,
                     parent_id,
                 } => {
-                    if !self.smart_orders_negotiated() {
+                    if !self.smart_orders_allowed() {
                         if let BridgeMode::Backtest {
                             pending_smart_order_outcomes,
                             ..
@@ -1737,7 +1792,7 @@ impl VeloStrategyBridge {
                             pending_smart_order_outcomes.push(BacktestSmartOrderOutcome {
                                 trade_id,
                                 result: Err(
-                                    crate::backtest_strategy_core::unsupported_smart_orders_capability_error(),
+                                    crate::backtest_strategy_core::smart_orders_disabled_error(),
                                 ),
                             });
                         }
@@ -2169,11 +2224,15 @@ impl DataActor for VeloStrategyBridge {
             .fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.book_deltas
-                    && market_tx
-                        .try_send(BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())))
-                        .is_err()
+                    && enqueue_market(
+                        market_tx,
+                        &mut gaps[0],
+                        BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())),
+                    )
                 {
                     self.record_market_event_drop("book_deltas");
                 }
@@ -2210,11 +2269,11 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.quotes
-                    && market_tx
-                        .try_send(BridgeMarketEvent::Quote(*quote))
-                        .is_err()
+                    && enqueue_market(market_tx, &mut gaps[1], BridgeMarketEvent::Quote(*quote))
                 {
                     self.record_market_event_drop("quote");
                 }
@@ -2296,9 +2355,11 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live { market_tx, .. } => {
+            BridgeMode::Live {
+                market_tx, gaps, ..
+            } => {
                 if self.subscriptions.trades
-                    && market_tx.try_send(BridgeMarketEvent::Trade(*tick)).is_err()
+                    && enqueue_market(market_tx, &mut gaps[2], BridgeMarketEvent::Trade(*tick))
                 {
                     self.record_market_event_drop("trade");
                 }

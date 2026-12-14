@@ -385,7 +385,7 @@ impl LiveNodeContext {
                 let inst_id = instrument_query
                     .map(|q| self.resolve_instrument(q).map(|i| i.id()))
                     .transpose()?;
-                let summary = self.cancel_all(inst_id).await;
+                let summary = self.cancel_all(inst_id, None).await;
                 result.exchange = Some(ExchangeResult::CancelBatch(summary));
                 return Ok(result);
             }
@@ -801,7 +801,11 @@ impl LiveNodeContext {
             .map_err(|_| CommandError::new("cancel_timeout", "Cancel channel closed"))
     }
 
-    async fn cancel_all(&self, instrument_id: Option<InstrumentId>) -> CancelBatchResult {
+    pub(super) async fn cancel_all(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        instance: Option<&crate::bridge::StrategyInstanceIdentity>,
+    ) -> CancelBatchResult {
         // Snapshot the exact orders and keep their command IDs for denial/rejection correlation.
         let mut pending = HashMap::new();
         let mut receivers = Vec::new();
@@ -812,11 +816,16 @@ impl LiveNodeContext {
             for order in cache.orders_open(
                 None,
                 instrument_id.as_ref(),
-                None,
+                instance.map(|s| &s.owner_strategy_id),
                 Some(&self.account_id),
                 None,
             ) {
                 let cid = order.client_order_id();
+                if instance
+                    .is_some_and(|s| self.order_instance_stamps.borrow().get(&cid) != Some(s))
+                {
+                    continue;
+                }
                 let command_id = nautilus_core::UUID4::new();
                 let (tx, rx) = oneshot::channel();
                 pending.insert(cid, (command_id, tx));
@@ -905,7 +914,10 @@ impl LiveNodeContext {
                 let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
                     self.trader_id,
                     None,
-                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    instance.map_or_else(
+                        || StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        |s| s.owner_strategy_id,
+                    ),
                     inst_id,
                     chunk.to_vec(),
                     nautilus_core::UUID4::new(),

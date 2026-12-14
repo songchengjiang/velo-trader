@@ -1952,6 +1952,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
             .unwrap();
             let order = parse_command("limit buy 0.1 at 49000").unwrap();
             let strategy_order = velo_command::strategy::StrategyTrade::Limit {
+                instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                    "BTC-USD-PERP.HYPERLIQUID",
+                ),
                 side: OrderSide::Buy,
                 amount: "0.1".into(),
                 price: "49000".into(),
@@ -2014,6 +2017,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                     (
                         "size 0.05",
                         velo_command::strategy::StrategyTrade::Amend {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             order_id: order_id.clone(),
                             price: None,
                             amount: Some("0.05".into()),
@@ -2023,6 +2029,9 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                     (
                         "at 48000",
                         velo_command::strategy::StrategyTrade::Amend {
+                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                                "BTC-USD-PERP.HYPERLIQUID",
+                            ),
                             order_id: order_id.clone(),
                             price: Some("48000".into()),
                             amount: None,
@@ -4197,7 +4206,7 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
                     //     MUST succeed with ZERO synchronous `twapHistory` HTTP calls!
                     let http_before = state2.twap_history_http_count.load(Ordering::SeqCst);
                     for px in ["48000", "48010", "48020"] {
-                        let trade = velo_command::strategy::StrategyTrade::Limit {
+                        let trade = velo_command::strategy::StrategyTrade::Limit { instrument_id:nautilus_model::identifiers::InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                             side: OrderSide::Buy,
                             amount: "0.01".into(),
                             price: px.into(),
@@ -4218,7 +4227,7 @@ fn native_twap_restart_recovery_unknown_receipt_and_ts_hot_path_no_http() {
 
                     // 2b. Over-limit TS opening order ($10k -> $5k + $20k + $1.44k + $10k > $30k)
                     //     AND over-limit manual opening TWAP MUST BOTH be rejected after restart!
-                    let big_ts = velo_command::strategy::StrategyTrade::Limit {
+                    let big_ts = velo_command::strategy::StrategyTrade::Limit { instrument_id:nautilus_model::identifiers::InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
                         side: OrderSide::Buy,
                         amount: "0.2".into(),
                         price: "50000".into(),

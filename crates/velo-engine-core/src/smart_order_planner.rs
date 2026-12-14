@@ -188,6 +188,7 @@ pub fn plan_strategy_smart_order(
 
     match trade {
         StrategyTrade::Chase {
+            instrument_id: _,
             side,
             amount,
             target,
@@ -232,6 +233,7 @@ pub fn plan_strategy_smart_order(
             })
         }
         StrategyTrade::Swarm {
+            instrument_id: _,
             side,
             amount,
             slices,
@@ -293,6 +295,7 @@ pub fn plan_strategy_smart_order(
             })
         }
         StrategyTrade::LocalTwap {
+            instrument_id: _,
             side,
             amount,
             slices,

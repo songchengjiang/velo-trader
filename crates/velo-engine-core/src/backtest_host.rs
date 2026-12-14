@@ -940,7 +940,7 @@ fn run_engine_thread(
         let mount_res: anyhow::Result<()> = match built {
             Ok((mut handler, subscriptions)) => {
                 let run_epoch = handler.run_epoch();
-                let smart_orders_negotiated = handler.smart_orders_negotiated();
+                let smart_orders_allowed = handler.smart_orders_allowed();
                 handler.attach_replay_smart_orders(
                     Rc::clone(&replay_smart_orders),
                     owner_epoch,
@@ -954,7 +954,7 @@ fn run_engine_thread(
                     },
                     frozen: Arc::new(AtomicBool::new(false)),
                     stamps: Rc::clone(&order_instance_stamps),
-                    smart_orders_negotiated,
+                    smart_orders_allowed,
                 };
                 let bridge = VeloStrategyBridge::new_backtest_with_activation_gate(
                     strat.strategy_id,
@@ -1215,7 +1215,7 @@ fn run_engine_thread(
                             let res = match built {
                                 Ok((mut handler, subscriptions)) => {
                                     let run_epoch = handler.run_epoch();
-                                    let smart_orders_negotiated = handler.smart_orders_negotiated();
+                                    let smart_orders_allowed = handler.smart_orders_allowed();
                                     handler.attach_replay_smart_orders(
                                         Rc::clone(&replay_smart_orders),
                                         owner_epoch,
@@ -1229,7 +1229,7 @@ fn run_engine_thread(
                                         },
                                         frozen: Arc::new(AtomicBool::new(false)),
                                         stamps: Rc::clone(&order_instance_stamps),
-                                        smart_orders_negotiated,
+                                        smart_orders_allowed,
                                     };
                                     let bridge =
                                         VeloStrategyBridge::new_backtest_with_activation_gate(

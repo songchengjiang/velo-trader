@@ -1121,6 +1121,9 @@ export default VeloStrategy({
             .unwrap();
         assert_eq!(received_token, token);
 
+        tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+            .await
+            .unwrap();
         let (read_half, write_half) = tokio::io::split(conn);
         let mut reader = AsyncWireReader::new(read_half);
         let writer = AsyncWireWriter::new(write_half);
@@ -1175,12 +1178,11 @@ export default VeloStrategy({
     let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
     let start_logs = handler.exchange_frame(
         WireRequest::Start {
-            instrument_id: inst_id,
+            session: velo_command::strategy_wire::Session::all(inst_id),
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
             initial_params: BTreeMap::new(),
-            capabilities: std::collections::BTreeSet::new(),
         },
         None,
     );

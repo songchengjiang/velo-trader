@@ -2,14 +2,13 @@
 //!
 //! Connects synchronously via `velo_command::ipc::connect_sync` to the one-shot endpoint
 //! created by `velod`, authenticates with the 32-byte raw token, and drives `StrategyRuntime`
-//! over `strategy_wire` v1 (`SyncWireReader` / `SyncWireWriter`).
+//! over `strategy_wire` v2 (`SyncWireReader` / `SyncWireWriter`).
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     env,
     error::Error,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
@@ -17,11 +16,9 @@ use std::{
 
 use velo_command::{
     ipc::{Endpoint, SyncLocalClient, connect_sync},
-    protocol::CommandError,
     strategy::{
-        CAPABILITY_SMART_ORDERS, LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES,
-        STRATEGY_PENDING_TRADES_ENV, StrategyQuery, StrategyQueryResult, StrategyTrade,
-        negotiate_capabilities, runner_default_capabilities,
+        LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyQuery,
+        StrategyQueryResult, StrategyTrade,
     },
     strategy_wire::{
         STRATEGY_ENDPOINT_ENV, STRATEGY_INDICATORS_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV,
@@ -49,7 +46,6 @@ struct WireChannel {
     writer: SyncWireWriter<SyncLocalClient>,
     next_id: u32,
     pending_trade_limit: usize,
-    negotiated_capabilities: BTreeSet<String>,
 }
 
 impl WireChannel {
@@ -63,17 +59,7 @@ impl WireChannel {
             writer: SyncWireWriter::new(write_stream),
             next_id: 1,
             pending_trade_limit,
-            negotiated_capabilities: BTreeSet::new(),
         }
-    }
-
-    fn set_negotiated_capabilities(&mut self, capabilities: BTreeSet<String>) {
-        self.negotiated_capabilities = capabilities;
-    }
-
-    fn has_smart_orders(&self) -> bool {
-        self.negotiated_capabilities
-            .contains(CAPABILITY_SMART_ORDERS)
     }
 
     fn receive(&mut self) -> Result<Option<WireRequest>, WireError> {
@@ -99,14 +85,6 @@ impl StrategyHostChannel for WireChannel {
     }
 
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
-        if query.requires_smart_orders_capability() && !self.has_smart_orders() {
-            return Ok(StrategyQueryResult::Error {
-                error: CommandError::new(
-                    "unsupported_capability",
-                    "Smart orders capability ('smart_orders') was not negotiated with host",
-                ),
-            });
-        }
         let id = self.allocate_id()?;
         self.send(&WireReply::Query { id, query })
             .map_err(io::Error::other)?;
@@ -127,11 +105,14 @@ impl StrategyHostChannel for WireChannel {
     }
 
     fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
-        if trade.requires_smart_orders_capability() && !self.has_smart_orders() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Smart orders capability ('smart_orders') was not negotiated with host",
-            ));
+        if !self
+            .reader
+            .context()
+            .session()
+            .map_err(io::Error::other)?
+            .authorize(&trade)
+        {
+            return Err(io::Error::other("unauthorized instrument"));
         }
         let id = self.allocate_id()?;
         self.send(&WireReply::Trade { id, trade, after })
@@ -167,6 +148,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut stream = connect_sync(&endpoint)?;
     stream.write_all(&token)?;
     stream.flush()?;
+    let mut preface = [0; 2];
+    stream.read_exact(&mut preface)?;
+    if preface != velo_command::strategy_wire::PREFACE {
+        return Err("strategy wire version mismatch".into());
+    }
     let write_stream = stream.try_clone()?;
 
     let connection = Rc::new(RefCell::new(WireChannel::new(
@@ -196,7 +182,6 @@ async fn run_loop(
         }
     };
 
-    let runner_caps = runner_default_capabilities();
     connection.borrow_mut().send(&WireReply::Ready {
         callbacks,
         indicators,
@@ -204,10 +189,9 @@ async fn run_loop(
         param_schema: runtime.param_schema().clone(),
         initial_params: runtime.params().clone(),
         commands: runtime.commands().to_vec(),
-        capabilities: runner_caps.clone(),
     })?;
 
-    let mut bound_instrument = None;
+    let mut bound: Option<velo_command::strategy_wire::Session> = None;
     let mut stopping = false;
     loop {
         let request = connection.borrow_mut().receive()?;
@@ -244,7 +228,11 @@ async fn run_loop(
             },
             other => {
                 let result = match other {
-                    WireRequest::TradeResult { id, result } if bound_instrument.is_some() => {
+                    WireRequest::InputGap {
+                        instrument_id,
+                        source,
+                    } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
+                    WireRequest::TradeResult { id, result } if bound.is_some() => {
                         runtime.complete_trade(id, &result).await
                     }
                     WireRequest::FinishStop if stopping => Ok(Vec::new()),
@@ -252,48 +240,57 @@ async fn run_loop(
                         Err("Unexpected request while the strategy is stopping".to_owned())
                     }
                     WireRequest::Start {
-                        instrument_id,
+                        session,
                         bar_type,
                         indicator_bars,
-                        bar_type_table: _,
+                        bar_type_table,
                         initial_params,
-                        capabilities,
-                    } if bound_instrument.is_none() => {
-                        bound_instrument = Some(instrument_id);
-                        let negotiated = negotiate_capabilities(&capabilities, &runner_caps);
-                        connection
-                            .borrow_mut()
-                            .set_negotiated_capabilities(negotiated.clone());
+                    } if bound.is_none() => {
+                        bound = Some(session.clone());
                         runtime
-                            .start_with_params_and_capabilities(
-                                instrument_id,
+                            .start_session(
+                                session,
                                 bar_type,
                                 indicator_bars,
+                                bar_type_table,
                                 initial_params,
-                                &negotiated,
                             )
                             .await
                     }
-                    WireRequest::Quote(quote) if bound_instrument == Some(quote.instrument_id) => {
+                    WireRequest::Quote(quote)
+                        if bound
+                            .as_ref()
+                            .is_some_and(|s| s.instrument_table.contains(&quote.instrument_id)) =>
+                    {
                         runtime.invoke_market(MarketEvent::Quote(&quote)).await
                     }
                     WireRequest::TradeTick(trade)
-                        if bound_instrument == Some(trade.instrument_id) =>
+                        if bound
+                            .as_ref()
+                            .is_some_and(|s| s.instrument_table.contains(&trade.instrument_id)) =>
                     {
                         runtime.invoke_market(MarketEvent::Trade(&trade)).await
                     }
                     WireRequest::BookDeltas(deltas)
-                        if bound_instrument == Some(deltas.instrument_id) =>
+                        if bound.as_ref().is_some_and(|s| {
+                            s.instrument_table.contains(&deltas.instrument_id)
+                        }) =>
                     {
                         runtime
                             .invoke_market(MarketEvent::BookDeltas(&deltas))
                             .await
                     }
-                    WireRequest::Bar(bar) if bound_instrument == Some(bar.instrument_id()) => {
+                    WireRequest::Bar(bar)
+                        if bound
+                            .as_ref()
+                            .is_some_and(|s| s.instrument_table.contains(&bar.instrument_id())) =>
+                    {
                         runtime.invoke_market(MarketEvent::Bar(&bar)).await
                     }
                     WireRequest::Execution(execution)
-                        if bound_instrument == Some(execution.owner().1) =>
+                        if bound
+                            .as_ref()
+                            .is_some_and(|s| s.instrument_table.contains(&execution.owner().1)) =>
                     {
                         runtime.invoke_execution(&execution).await
                     }
@@ -306,7 +303,7 @@ async fn run_loop(
                     | WireRequest::Bar(_) => {
                         Err("Market event does not match the strategy's instrument".to_owned())
                     }
-                    WireRequest::Stop if bound_instrument.is_some() => {
+                    WireRequest::Stop if bound.is_some() => {
                         stopping = true;
                         runtime.invoke("on_stop", None).await
                     }

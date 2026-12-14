@@ -53,6 +53,9 @@ fn check_edge(edge: Edge) {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -430,6 +433,9 @@ fn cancel_parent_preserves_later_partial_fill_and_canceling_durability() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -564,6 +570,9 @@ fn stop_and_handover_offload_cancel_persistence_while_db_locked() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -658,6 +667,9 @@ fn degraded_non_terminal_partial_fill_advances_committed_snapshot_before_termina
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -811,6 +823,9 @@ fn r4_failed_older_cancel_never_rolls_back_newer_committed_cancel() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -934,6 +949,9 @@ fn r4_double_failed_concurrent_cancels_roll_back_to_active() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -1046,6 +1064,9 @@ fn r4_multi_parent_handover_preserves_concurrent_partial_fill() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: target.into(),
@@ -1189,6 +1210,9 @@ fn r4_deadline_expiry_during_db_lock_submits_zero_children() {
         let writes_a = db.write_count();
         raw.execute_batch("BEGIN IMMEDIATE").unwrap();
         let chase = StrategyTrade::Chase {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             side: OrderSide::Buy,
             amount: "0.02".into(),
             target: "49000".into(),
@@ -1229,6 +1253,9 @@ fn r4_deadline_expiry_during_db_lock_submits_zero_children() {
         // pre-dispatch persistence write awaits a DB lock in `execute_actions` -> slice #1 is
         // rolled back cleanly, 0 venue orders sent for slice #1, and parent expires cleanly.
         let twap = StrategyTrade::LocalTwap {
+            instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                "BTC-USD-PERP.HYPERLIQUID",
+            ),
             side: OrderSide::Buy,
             amount: "0.002".into(),
             duration_ms: Some(10_000),
@@ -1303,6 +1330,9 @@ fn r4_superseded_halt_and_resume_skip_stale_side_effects() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -1412,6 +1442,9 @@ fn r4_pause_resume_reused_cid_stale_submit_task_cannot_steal_slot() {
                 sid,
                 1,
                 &StrategyTrade::LocalTwap {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.002".into(),
                     slices: 2,
@@ -1522,6 +1555,9 @@ fn r5_resume_after_superseded_halt_completes_when_old_halt_latch_releases() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -1652,6 +1688,9 @@ fn r5_newer_halt_during_or_after_resume_keeps_parent_paused_with_zero_new_slices
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),
@@ -1827,6 +1866,9 @@ fn r6_deferred_resume_waits_for_twap_reconciliation_and_respects_newer_halt() {
                 sid,
                 1,
                 &StrategyTrade::Chase {
+                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
+                        "BTC-USD-PERP.HYPERLIQUID",
+                    ),
                     side: OrderSide::Buy,
                     amount: "0.02".into(),
                     target: "49000".into(),

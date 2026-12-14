@@ -121,6 +121,9 @@ impl StrategyHostChannel for InProcessChannel {
     }
 
     fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+        trade
+            .check_target(self.instrument.id())
+            .map_err(|e| io::Error::other(e.message))?;
         let id = self.allocate_id()?;
         self.emitted_trades.borrow_mut().push((id, after, trade));
         Ok(id)
@@ -458,10 +461,17 @@ impl InProcessBacktestStepHandler {
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
         let mut logs = self
             .tokio_rt
-            .block_on(self.runtime.start_with_params(
-                instrument_id,
+            .block_on(self.runtime.start_session(
+                velo_command::strategy_wire::Session::single(
+                    instrument_id,
+                    velo_command::strategy::StrategyMarketCallbacks {
+                        bar: bar_type.is_some() || !indicator_bars.is_empty(),
+                        ..self.callbacks
+                    },
+                ),
                 bar_type,
-                indicator_bars,
+                indicator_bars.clone(),
+                build_bar_type_table(bar_type, &indicator_bars),
                 initial_params,
             ))
             .map_err(io::Error::other)?;

@@ -178,7 +178,7 @@ pub struct LiveNodeContext {
 pub struct ActiveStrategyInstance {
     pub identity: crate::bridge::StrategyInstanceIdentity,
     pub frozen: Arc<AtomicBool>,
-    pub smart_orders_negotiated: bool,
+    pub smart_orders_allowed: bool,
     pub exec_tx:
         Option<tokio::sync::mpsc::UnboundedSender<velo_command::strategy::StrategyExecutionEvent>>,
 }
