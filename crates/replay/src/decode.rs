@@ -59,6 +59,11 @@ fn size(row: &Row<'_>, name: &str, sz: u8) -> Result<Quantity, ReplayError> {
     Quantity::from_decimal_dp(d, sz).map_err(invalid)
 }
 
+fn bar_anchor(ms: i64) -> i64 {
+    // Monday UTC for weeks, Unix epoch for other fixed periods.
+    if ms == 604_800_000 { 345_600_000 } else { 0 }
+}
+
 impl SourceStream {
     pub fn new(
         key: Key,
@@ -69,8 +74,7 @@ impl SourceStream {
         points: &[i64],
     ) -> Result<Self, ReplayError> {
         let next_close = key.2.map(|ms| {
-            // Monday UTC anchor for weeks, Unix epoch for other fixed periods.
-            let anchor = if ms == 604_800_000 { 345_600_000 } else { 0 };
+            let anchor = bar_anchor(ms);
             let start = from.max(ms);
             start + (anchor - start).rem_euclid(ms)
         });
@@ -140,6 +144,8 @@ impl SourceStream {
                         let v = r.time("ts_visible")?;
                         if open < 0
                             || open.checked_add(ms) != Some(close)
+                            || (close - bar_anchor(ms)).rem_euclid(ms) != 0
+                            || self.last == Some(close)
                             || v < close
                             || !r.closed()?
                         {
@@ -167,7 +173,18 @@ impl SourceStream {
             }
             self.last = Some(time);
             self.last_visible = Some(visible);
-            if !(self.from..self.to).contains(&time) {
+            // Require all closes in the requested range independently of
+            // visibility. Delivery uses the publication clock exclusively.
+            if let Some(ms) = interval
+                && (self.from..self.to).contains(&time)
+            {
+                if self.next_close != Some(time) {
+                    return Err(invalid("noncontiguous bar"));
+                }
+                self.next_close = Some(time + ms);
+            }
+            let deliver = (self.from..self.to).contains(&visible);
+            if !(deliver || interval.is_some() && (self.from..self.to).contains(&time)) {
                 continue;
             }
 
@@ -179,13 +196,6 @@ impl SourceStream {
                 .sz;
             let ts = nanos(time)?;
             let payload = if let Some(mut f) = frame {
-                if f.levels
-                    .iter()
-                    .flatten()
-                    .any(|x| !valid_perp_price(x.px, sz) || !valid_perp_size(x.sz, sz))
-                {
-                    return Err(invalid("L2 off grid"));
-                }
                 if self.book.as_ref().is_none_or(|b| b.0 != sz) {
                     self.book = Some((sz, HyperliquidL2ParquetDecoder::perpetual(id, sz)?))
                 }
@@ -197,10 +207,6 @@ impl SourceStream {
             } else {
                 let r = row.unwrap();
                 if let Some(ms) = interval {
-                    if self.next_close != Some(time) {
-                        return Err(invalid("noncontiguous bar"));
-                    }
-                    self.next_close = Some(time + ms);
                     let bt: BarType = format!("{id}-{}-LAST-EXTERNAL", interval_name(ms)?)
                         .parse()
                         .map_err(invalid)?;
@@ -246,7 +252,7 @@ impl SourceStream {
                     Payload::Trade(trade)
                 }
             };
-            if visible >= self.to {
+            if !deliver {
                 continue;
             }
             self.points.remove(&time);

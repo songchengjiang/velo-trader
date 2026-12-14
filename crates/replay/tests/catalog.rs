@@ -7,8 +7,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 type FixtureLevel = (&'static str, &'static str, i32);
-type FixtureRow = (i64, &'static [FixtureLevel], &'static [FixtureLevel]);
-fn write_fixture(path: &Path, rows: &[FixtureRow]) {
+type FixtureRow<'a> = (i64, &'a [FixtureLevel], &'a [FixtureLevel]);
+fn write_fixture(path: &Path, rows: &[FixtureRow<'_>]) {
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
         vec![
             Field::new("px", DataType::Utf8, false),
@@ -337,4 +337,84 @@ fn bar_requires_every_close_and_is_never_emitted_early() {
     v["instruments"][0]["shards"][0]["to"] = json!(120001);
     v["instruments"][0]["specs"][0]["to"] = json!(120001);
     assert!(load(root, &v).unwrap().open(1, 120001, &[bars]).is_err());
+}
+
+#[test]
+fn direct_and_catalog_l2_apply_the_same_perpetual_rules() {
+    use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder, ReplayReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut v = fixture(root);
+    let path = root.join("0.pq");
+    let decoder =
+        HyperliquidL2ParquetDecoder::perpetual("BTC-USD-PERP.HYPERLIQUID".into(), 5).unwrap();
+    for (bid, ok) in [("10000.1", false), ("9999.9", true), ("123456", true)] {
+        write_fixture(&path, &[(59999, &[(bid, "1", 1)], &[("123457", "1", 1)])]);
+        let frame = ReplayReader::open(&path, 1, 120000)
+            .unwrap()
+            .next_frame()
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoder.decode_frame(&frame).is_ok(), ok);
+        v["instruments"][0]["shards"][4]["sha256"] = json!(hash(&path));
+        assert_eq!(
+            load(root, &v)
+                .unwrap()
+                .open(1, 120000, &[req("BTC", Source::L2Book)])
+                .is_ok(),
+            ok
+        );
+    }
+}
+
+#[test]
+fn adjacent_visibility_windows_retain_delayed_bar_from_a_previous_close_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut v = fixture(root);
+    for split in [false, true] {
+        if split {
+            let old = &mut v["instruments"][0]["shards"][0];
+            old["to"] = json!(60001);
+            let path = root.join("second.pq");
+            // A future close in the next shard proves the previous row is
+            // still published when reading only the second visibility window.
+            let mut cols: Vec<(&str, arrow_array::ArrayRef)> = vec![
+                ("t", Arc::new(Int64Array::from(vec![60000]))),
+                ("T", Arc::new(Int64Array::from(vec![119999]))),
+                ("ts_visible", Arc::new(Int64Array::from(vec![120000]))),
+                ("closed", Arc::new(BooleanArray::from(vec![true]))),
+            ];
+            for k in ["o", "h", "l", "c", "v"] {
+                cols.push((k, Arc::new(StringArray::from(vec!["2"]))));
+            }
+            write(&path, RecordBatch::try_from_iter(cols).unwrap());
+            v["instruments"][0]["shards"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "source":"bars","interval_ms":60000,"time_unit":"ms","from":60001,"to":120001,
+                    "path":"second.pq","sha256":hash(&path)
+                }));
+            v["instruments"][0]["specs"][0]["to"] = json!(120001);
+        }
+        let catalog = load(root, &v).unwrap();
+        let read = |from, to| {
+            let mut stream = catalog.open(from, to, &[req("BTC", Source::Bars)]).unwrap();
+            let mut result = Vec::new();
+            while let Some(e) = stream.next_event().unwrap() {
+                result.push((e.time_ms, e.visible_ms));
+            }
+            result
+        };
+        let whole = read(1, 120000);
+        assert_eq!(whole, [(60000, 60001)]);
+        let mut windows = read(1, 60001);
+        assert!(windows.is_empty());
+        windows.extend(read(60001, 120000));
+        assert_eq!(windows, whole);
+        if split {
+            assert_eq!(read(60001, 120001), [(60000, 60001), (120000, 120000)]);
+        }
+    }
 }

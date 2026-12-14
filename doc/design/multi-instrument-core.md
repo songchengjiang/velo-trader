@@ -34,8 +34,10 @@ precision follows the effective specification. Noninteger prices allow up to
 five significant digits and at most `6 - szDecimals` decimal places.
 
 Bar coverage uses close times. A close inside the window must have a row,
-even if publication is delayed beyond the upper bound. Weekly boundaries
-use Monday UTC. Other periods use the Unix epoch. Trade shards can be empty.
+even if publication is delayed beyond the upper bound. Delivery windows use
+visibility. Since v1 has no upper bound on publication lag, readers check
+earlier close shards of required bar streams for pending publications.
+Weekly boundaries use Monday UTC. Other periods use the Unix epoch. Trade shards can be empty.
 For L2 and trades, rows exactly at an adjacent shard boundary may span both
 files. Read the predecessor at the lower edge to retain those rows. Deduplicate
 trades within a stream by timestamp and ID, rejecting conflicting values.

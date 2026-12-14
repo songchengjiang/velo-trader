@@ -196,7 +196,7 @@ impl Catalog {
     }
 
     /// Preflight streams to EOF before exposing any event. Reopen for bounded
-    /// memory playback. Only referenced shards intersecting the window are read.
+    /// memory playback. Bar streams also scan earlier close shards for delayed publication.
     pub fn open(
         &self,
         from: i64,
@@ -227,16 +227,13 @@ impl Catalog {
                     s.source == req.source
                         && s.interval_ms == req.interval_ms
                         && s.from < to
-                        && s.to >= from
+                        // A bar's publication lag is unbounded in v1. A prior
+                        // close shard may still contain a visible event.
+                        && (s.source == Source::Bars || s.to >= from)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
             shards.sort_by_key(|s| s.from);
-            // Read a predecessor at the lower edge only for sources that can
-            // physically split a timestamp across adjacent files.
-            if req.source == Source::Bars {
-                shards.retain(|s| s.to > from)
-            }
             let mut edge = from;
             let starts: BTreeSet<_> = e
                 .shards
@@ -244,12 +241,14 @@ impl Catalog {
                 .filter(|next| next.source == req.source && next.interval_ms == req.interval_ms)
                 .map(|s| s.from)
                 .collect();
-            for (i, s) in shards.iter_mut().enumerate() {
+            let mut prior_end = None;
+            for s in &mut shards {
                 s.boundary = starts.contains(&s.to) && s.source != Source::Bars;
-                if (i == 0 && s.from > from) || (i != 0 && s.from != edge) {
+                if prior_end.is_some_and(|t| t > s.from) || s.from > edge {
                     return Err(invalid("gap or overlap in coverage"));
                 }
-                edge = s.to;
+                prior_end = Some(s.to);
+                edge = edge.max(s.to);
                 let mut pos = s.from.max(from);
                 for spec in &e.specs {
                     if spec.from <= pos && pos < spec.to {

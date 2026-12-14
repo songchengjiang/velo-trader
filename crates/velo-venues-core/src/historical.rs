@@ -169,20 +169,8 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
         let instrument = &self.instrument;
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        validate_levels(
-            instrument.raw_symbol().as_str(),
-            bids,
-            price_precision,
-            size_precision,
-        )
-        .map_err(invalid)?;
-        validate_levels(
-            instrument.raw_symbol().as_str(),
-            asks,
-            price_precision,
-            size_precision,
-        )
-        .map_err(invalid)?;
+        validate_levels(instrument.raw_symbol().as_str(), bids, size_precision).map_err(invalid)?;
+        validate_levels(instrument.raw_symbol().as_str(), asks, size_precision).map_err(invalid)?;
 
         if bids.windows(2).any(|pair| pair[0].px <= pair[1].px)
             || asks.windows(2).any(|pair| pair[0].px >= pair[1].px)
@@ -259,17 +247,9 @@ impl HistoricalDataDecoder for HyperliquidL2ParquetDecoder {
     }
 }
 
-fn validate_levels(
-    symbol: &str,
-    levels: &[Level],
-    price_precision: u8,
-    size_precision: u8,
-) -> Result<(), String> {
+fn validate_levels(symbol: &str, levels: &[Level], size_precision: u8) -> Result<(), String> {
     for level in levels {
-        if level.px.normalize().scale() > u32::from(price_precision)
-            || level.sz.normalize().scale() > u32::from(size_precision)
-            || level.px <= Decimal::ZERO
-            || level.sz <= Decimal::ZERO
+        if !valid_perp_price(level.px, size_precision) || !valid_perp_size(level.sz, size_precision)
         {
             return Err(format!(
                 "invalid price or size at the {symbol} replay precision"
