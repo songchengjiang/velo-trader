@@ -520,6 +520,12 @@ pub struct BacktestSummary {
     pub frames: u64,
     pub initial_balance: Option<Money>,
     pub final_balance: Option<Money>,
+    #[serde(default)]
+    pub final_available_balance: Option<Money>,
+    #[serde(default)]
+    pub funding_cashflow: Decimal,
+    #[serde(default)]
+    pub funding_disabled: bool,
     pub final_equity: Option<Money>,
     pub realized_pnl: Decimal,
     pub unrealized_pnl: Decimal,

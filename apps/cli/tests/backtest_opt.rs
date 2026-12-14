@@ -1,3 +1,9 @@
+// Synthetic fundingHistory proves settlement before the short BTC windows.
+const FUNDING_CATALOG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/replay/tests/fixtures/short-funding"
+);
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -67,6 +73,8 @@ export default VeloStrategy({
             .args([
                 alias,
                 "opt",
+                "--funding-catalog",
+                FUNDING_CATALOG,
                 "--parquet",
                 parquet.to_str().unwrap(),
                 "--from",
@@ -110,6 +118,25 @@ export default VeloStrategy({
     assert_eq!(report_j1["total_trials"], 4);
     assert_eq!(report_j1["completed_trials"], 4);
     assert_eq!(report_j1["failed_trials"], 0);
+    assert_eq!(report_j1["trials"][0]["train"]["funding_cashflow"], "0");
+    assert_eq!(
+        report_j1["trials"][0]["train"]["manifest"]["funding"],
+        "required"
+    );
+    let no_clock = Command::new(velo_bin())
+        .env("VELO_RUNNER", runner_bin())
+        .args(["bt", "opt", "--parquet"])
+        .arg(&parquet)
+        .args(["--from", &from_s, "--to", &to_s, "--strategy"])
+        .arg(&strat)
+        .args(["--param", "bias=1,2", "--jobs", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(!no_clock.status.success());
+    let rejected: Value = serde_json::from_slice(&no_clock.stdout).unwrap();
+    assert_eq!(rejected["completed_trials"], 0);
+    assert_eq!(rejected["top_trials"], serde_json::json!([]));
+    assert!(rejected.to_string().contains("1704081600000"));
     assert_eq!(report_j1["windows"]["train"]["from_ms"], T0);
     assert_eq!(report_j1["windows"]["train"]["to_ms"], T0 + 18_000);
     assert_eq!(report_j1["windows"]["validate"]["from_ms"], T0 + 18_000);
@@ -186,6 +213,8 @@ export default VeloStrategy({
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -261,6 +290,8 @@ export default VeloStrategy({
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -456,6 +487,8 @@ export default VeloStrategy({{
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -512,6 +545,8 @@ export default VeloStrategy({{
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -578,6 +613,8 @@ export default VeloStrategy({{
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",
@@ -625,6 +662,8 @@ export default VeloStrategy({{
         .args([
             "backtest",
             "opt",
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet.to_str().unwrap(),
             "--from",

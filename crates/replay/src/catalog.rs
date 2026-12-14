@@ -14,6 +14,8 @@ use nautilus_model::identifiers::InstrumentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod funding;
+
 pub(crate) fn invalid(reason: impl ToString) -> ReplayError {
     ReplayError::Batch(reason.to_string())
 }
@@ -25,6 +27,7 @@ pub enum Source {
     Trades,
     Bars,
     Funding,
+    SettlementOracle,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,7 +246,7 @@ impl Catalog {
             .entry(id)?
             .shards
             .iter()
-            .filter(|s| s.source != Source::Funding)
+            .filter(|s| !matches!(s.source, Source::Funding | Source::SettlementOracle))
             .map(|s| (s.source, s.interval_ms))
             .collect())
     }
@@ -296,7 +299,7 @@ impl Catalog {
         for req in required {
             let id = self.resolve(&req.instrument)?;
             let key = (req.source, id, req.interval_ms);
-            if req.source == Source::Funding
+            if matches!(req.source, Source::Funding | Source::SettlementOracle)
                 || !seen.insert(key)
                 || req.points_ms.iter().any(|p| !(from..to).contains(p))
             {
