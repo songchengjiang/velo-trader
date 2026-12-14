@@ -3461,7 +3461,7 @@ impl HyperliquidExecutionClient {
                 tokio::sync::mpsc::unbounded_channel::<FollowUpHistory>();
 
             loop {
-                let event = next_execution_event(
+                let (event, source) = next_execution_event(
                     &mut recovered_reports,
                     &mut recovery_window,
                     &mut follow_up_rx,
@@ -3501,7 +3501,9 @@ impl HyperliquidExecutionClient {
                                     update.price = None;
                                 }
 
-                                if let Some(ts) = ts_venue(&report) {
+                                if source == ReportSource::Account
+                                    && let Some(ts) = ts_venue(&report)
+                                {
                                     ts_last_report = ts_last_report.max(ts);
                                 }
 
@@ -3838,6 +3840,16 @@ async fn refresh_scheduled_cancel(
     Ok(())
 }
 
+// Only the private stream and its account-wide history reads cover the account
+// up to a venue timestamp. A held terminal was already observed on first delivery;
+// releasing it after a fill must not promote an order query to account progress.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportSource {
+    Account,
+    OrderQuery,
+    ReleasedTerminal,
+}
+
 async fn next_execution_event(
     recovered_reports: &mut Option<Vec<ExecutionReport>>,
     recovery_window: &mut Option<RecoveryWindow>,
@@ -3845,26 +3857,26 @@ async fn next_execution_event(
     ws_client: &mut HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
-) -> Option<NautilusWsMessage> {
+) -> (Option<NautilusWsMessage>, ReportSource) {
     // Recovered reports take the live path ahead of the messages queued behind the
     // reconnect, so dispatch sees events in venue order.
     if let Some(reports) = recovered_reports.take() {
-        return Some(NautilusWsMessage::ExecutionReports(reports));
+        return (
+            Some(NautilusWsMessage::ExecutionReports(reports)),
+            ReportSource::Account,
+        );
     }
 
     // Released terminal reports take the same path, so bracket siblings react to them.
     // Follow-up history is built here, against the dispatch state it replays into
-    let mut event = tokio::select! {
-        event = ws_client.next_event() => event,
-        fills = dispatch_state.recv_query_fills() => {
-            Some(NautilusWsMessage::ExecutionReports(
-                fills.into_iter().map(ExecutionReport::Fill).collect(),
-            ))
+    let (mut event, source) = tokio::select! {
+        event = ws_client.next_event() => (event, ReportSource::Account),
+        reports = dispatch_state.recv_query_reports() => {
+            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::OrderQuery)
         }
         released = dispatch_state.recv_released_cancels() => {
-            Some(NautilusWsMessage::ExecutionReports(
-                released.into_iter().map(ExecutionReport::Order).collect(),
-            ))
+            let reports = released.into_iter().map(ExecutionReport::Order).collect();
+            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::ReleasedTerminal)
         }
         Some((orders, fills, window)) = follow_up_rx.recv() => {
             let reports = reconnect_reports_from_history(
@@ -3888,7 +3900,7 @@ async fn next_execution_event(
             })
             .inspect_err(|e| log::error!("Failed the follow-up history read: {e:#}"))
             .unwrap_or_default();
-            Some(NautilusWsMessage::ExecutionReports(reports))
+            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::Account)
         }
     };
 
@@ -3901,7 +3913,7 @@ async fn next_execution_event(
         });
     }
 
-    event
+    (event, source)
 }
 
 fn ts_venue(report: &ExecutionReport) -> Option<UnixNanos> {
@@ -4340,12 +4352,12 @@ async fn recover_close_ioc(
     if report.order_status == OrderStatus::Canceled {
         // Park the terminal even if the trade read fails. A later WS fill
         // can then complete the order without a second status update.
-        state.release_cancel(&cid, report.clone());
+        state.queue_query_reports([ExecutionReport::Order(report.clone())]);
     }
     let fills =
         collect_query_order_fills(http_client, account_address, &report, context, cloid).await?;
     if still_bound(&report) {
-        state.queue_query_fills(fills);
+        state.queue_query_reports(fills.into_iter().map(ExecutionReport::Fill));
     }
     Ok(())
 }
@@ -4431,8 +4443,14 @@ async fn collect_query_order_fills(
     }
 
     let mut fills = http_client.info_user_fills(account_address).await?;
-    fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
     let oid = report.venue_order_id.as_str().parse::<u64>()?;
+    if context.is_reduce_only && context.time_in_force == TimeInForce::Ioc {
+        // Resolve every row for this IOC, independent of unrelated markets
+        // in userFills. A scoped-out row on the target OID must still fail.
+        fills.retain(|fill| fill.oid == oid);
+    } else {
+        fills.retain(|fill| http_client.allows_venue_coin(&fill.coin));
+    }
 
     if let Some(fill) = fills
         .iter()
@@ -4459,7 +4477,7 @@ async fn collect_query_order_fills(
 
     let mut sweep = http_client.fill_reports_from_response(fills.clone(), None)?;
 
-    if !sweep.complete {
+    if !sweep.complete || sweep.reports.len() != fills.len() {
         anyhow::bail!("fill history could not be fully resolved or parsed");
     }
 

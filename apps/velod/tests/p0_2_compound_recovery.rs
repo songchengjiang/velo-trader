@@ -1601,6 +1601,179 @@ async fn late_ioc_fill_is_booked_once_before_and_after_restarts() {
 }
 
 #[tokio::test]
+async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    venue.seed_position(quantity("0.01000"));
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    connect(&daemon, &case.db_path()).await;
+
+    let buy = "limit buy 0.004 at 49000 for BTC";
+    let submitting = daemon.begin(buy).await;
+    venue
+        .wait_count("ordinary buy", |c| c.order_attempts == 1)
+        .await;
+    let old = venue.orders().remove(0);
+    venue.order_update(old.oid);
+    Daemon::finish(buy, submitting).await.unwrap();
+    let missed = venue.book_fill(old.oid, 180_000, quantity("0.00200"));
+
+    // Only account history knows about this trade. Make it older than the
+    // reconnect overlap before querying a different order, without a POST
+    // reply, so the HTTP cancellation itself is parked and later released.
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    assert_fills(&daemon, &venue, &[], "0").await;
+    venue.lose_next_order_reply();
+    venue.partial_next_ioc(quantity("0.00500"));
+    let ExchangeResult::Order(closed) = exchange(&daemon, "close").await else {
+        panic!("missing IOC receipt")
+    };
+    assert_eq!(closed.order_status, OrderStatus::Canceled);
+    assert_eq!(closed.filled_qty.as_decimal(), quantity("0.00500"));
+    let ioc = venue.orders().pop().unwrap();
+    let tid = ioc.oid + 100_000;
+    assert_eq!(closed.venue_order_id.as_str(), ioc.oid.to_string());
+    assert!(venue.fill_key(tid).2 > venue.fill_key(180_000).2 + 30_000);
+    let initial = assert_fills(&daemon, &venue, &[tid], "0.00500").await;
+
+    let reads = || {
+        venue
+            .trace()
+            .iter()
+            .filter(|row| {
+                row["event"] == "fill_snapshot"
+                    && row["feed"] == "userFills"
+                    && row["fill_ids"] == json!([tid, 180_000])
+            })
+            .count()
+    };
+    let before = reads();
+    assert!(before > 0);
+    let subscriptions = venue.counts().fill_subscriptions;
+    venue.disconnect_execution();
+    venue
+        .wait_count("execution resubscribed", |c| {
+            c.fill_subscriptions > subscriptions
+        })
+        .await;
+    until("initial and follow-up account reads", || async {
+        (reads() >= before + 2).then_some(())
+    })
+    .await;
+    let both = assert_fills(&daemon, &venue, &[180_000, tid], "0.00700").await;
+    assert!(initial.is_subset(&both));
+    eprintln!(
+        "IOC {} 0.00500 ids={initial:?}, after reconnect with {} 0.00200 ids={both:?}",
+        ioc.oid, old.oid
+    );
+    let duplicate = venue.book_fill(ioc.oid, tid, quantity("0.00500"));
+    let sentinel = venue.book_fill(old.oid, 180_001, quantity("0.00100"));
+    venue.fills(vec![duplicate, missed, sentinel]);
+    let replayed = assert_fills(&daemon, &venue, &[180_000, tid, 180_001], "0.00800").await;
+    assert!(both.is_subset(&replayed));
+    assert_sends(&venue, 2, 2);
+}
+
+#[tokio::test]
+async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    venue.seed_position(quantity("0.01000"));
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    connect(&daemon, &path).await;
+
+    // No POST or order update can close the order. Hold the inflight query
+    // until WS has delivered the execution, then let HTTP confirm the remainder.
+    venue.lose_next_order_reply();
+    venue.partial_next_ioc(quantity("0.00500"));
+    venue.hold_ioc_snapshots(true);
+    let submitting = daemon.begin("close").await;
+    venue
+        .wait_count("inflight IOC query", |c| c.ioc_snapshot_holds > 0)
+        .await;
+    let order = venue.orders().remove(0);
+    let tid = order.oid + 100_000;
+    let fill = venue.book_fill(order.oid, tid, quantity("0.00500"));
+    venue.fills(vec![fill.clone(), fill]);
+    let first = assert_fills(&daemon, &venue, &[tid], "0.00500").await;
+    venue.hold_ioc_snapshots(false);
+    Daemon::finish("close", submitting).await.unwrap();
+    let terminal = until("HTTP cancellation", || async {
+        cached_order(&daemon, &order.oid.to_string())
+            .await
+            .filter(|report| report.order_status == OrderStatus::Canceled)
+    })
+    .await;
+    assert_eq!(terminal.filled_qty.as_decimal(), quantity("0.00500"));
+    until("HTTP trade replay", || async {
+        venue
+            .trace()
+            .iter()
+            .any(|row| {
+                row["event"] == "fill_snapshot"
+                    && row["feed"] == "userFills"
+                    && row["fill_ids"] == json!([tid])
+            })
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        assert_fills(&daemon, &venue, &[tid], "0.00500").await,
+        first
+    );
+    check_close_exposure(&daemon, quantity("0.00500")).await;
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
+async fn close_ioc_requires_complete_history_only_for_its_own_oid() {
+    for unlisted_oid in [91_234, 10_000] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let path = case.db_path();
+        venue.seed_position(quantity("0.01000"));
+        let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+        connect(&daemon, &path).await;
+        venue.add_unlisted_fill(unlisted_oid);
+        venue.partial_next_ioc(quantity("0.00500"));
+        let receipt = daemon.command("close").await;
+        let order = venue.orders().remove(0);
+        let tid = order.oid + 100_000;
+        assert_eq!(order.oid, 10_000);
+        assert!(venue.trace().iter().any(|row| {
+            row["event"] == "fill_snapshot"
+                && row["feed"] == "userFills"
+                && row["fill_ids"] == json!([tid, unlisted_oid + 200_000])
+        }));
+        if unlisted_oid == order.oid {
+            assert_eq!(receipt.unwrap_err().code, "order_outcome_unknown");
+            assert!(ioc_intent(&path, &order.cloid).is_some());
+            assert_fills(&daemon, &venue, &[], "0").await;
+            check_close_exposure(&daemon, quantity("0.01000")).await;
+            let actual = venue.book_fill(order.oid, tid, quantity("0.00500"));
+            venue.fills(vec![actual.clone(), actual]);
+        } else {
+            let Some(ExchangeResult::Order(report)) = receipt.unwrap() else {
+                panic!("unrelated history blocked the close")
+            };
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.filled_qty.as_decimal(), quantity("0.00500"));
+        }
+        assert_eq!(
+            observe_ioc_cleanup(&daemon, &path, &order.cloid, "complete").await,
+            IOC_CLEARED
+        );
+        assert_fills(&daemon, &venue, &[tid], "0.00500").await;
+        let terminal = cached_order(&daemon, &order.oid.to_string()).await.unwrap();
+        assert_eq!(terminal.order_status, OrderStatus::Canceled);
+        assert_eq!(terminal.filled_qty.as_decimal(), quantity("0.00500"));
+        check_close_exposure(&daemon, quantity("0.00500")).await;
+        assert_sends(&venue, 1, 1);
+    }
+}
+
+#[tokio::test]
 async fn ioc_status_without_trades_keeps_intent_until_both_distinct_fills_arrive() {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;

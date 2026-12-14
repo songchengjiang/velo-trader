@@ -635,6 +635,24 @@ impl Venue {
         self.ledger.lock().unwrap().hide_fills = false;
     }
 
+    pub fn add_unlisted_fill(&self, oid: u64) {
+        let tid = oid + 200_000;
+        let fill = json!({
+            "coin": "retired:OLD", "px": "5.0", "sz": "1.0", "side": "B",
+            "time": now_ms(), "startPosition": "0", "dir": "Open Long",
+            "closedPnl": "0.0", "hash": format!("0x{tid:064x}"), "oid": oid,
+            "crossed": true, "fee": "0.00123", "tid": tid, "feeToken": "USDC"
+        });
+        assert!(
+            self.ledger
+                .lock()
+                .unwrap()
+                .fills
+                .insert(tid, fill)
+                .is_none()
+        );
+    }
+
     pub fn hold_ioc_ack(&self, hold: bool) {
         self.ioc_ack_hold.send_replace(hold);
     }
