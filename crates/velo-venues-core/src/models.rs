@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderType, TimeInForce},
     identifiers::InstrumentId,
     reports::{OrderStatusReport, PositionStatusReport},
     types::{Money, Price, Quantity},
@@ -159,6 +159,12 @@ pub struct VenueOpenOrder {
     pub side: OrderSide,
     pub quantity: Decimal,
     pub filled_qty: Decimal,
+    pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    pub post_only: bool,
+    pub ts_accepted: UnixNanos,
+    pub limit_price: Option<Decimal>,
+    pub trigger_price: Option<Decimal>,
     pub reduce_only: bool,
 }
 

@@ -25,5 +25,5 @@ velo-venues-core.workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time", "test-util"] }
 tokio-tungstenite = "0.30"

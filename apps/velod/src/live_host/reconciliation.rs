@@ -10,11 +10,12 @@ use nautilus_common::{
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::QuoteTick,
-    enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId},
+    enums::{OrderSide, OrderStatus},
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
-    types::Quantity,
+    reports::OrderStatusReport,
+    types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
@@ -22,7 +23,8 @@ use velo_command::protocol::{
     CommandError, NATIVE_TWAP_PRICE_NOTICE, RecoveryStatus, TwapCancelResult, TwapPlacedResult,
 };
 use velo_engine_core::risk_gate::{
-    NativeTwap, OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks,
+    AccountPositionSync, NativeTwap, OrderBookFreshness, RiskAdmissionGate,
+    extract_opening_price_checks,
 };
 use velo_storage::{deterministic_cloid_hex, persisted_to_parent};
 use velo_venues::{OrderDenial, OrderGate, OrderGuard, VenueTwapParams};
@@ -752,17 +754,44 @@ impl LiveNodeContext {
             return Err(err);
         }
 
-        // Run both independent account-wide reconciliations concurrently so healthy open-order
-        // orphan reconciliation completes immediately even when post-TWAP `clearinghouseState` is
-        // slow/held AND high-fan-out sweeps overlap rate-limiter pacing with network latency
-        // instead of stacking end-to-end.
-        let (orphan_result, twap_result) = tokio::join!(
+        // Only release the startup latch after all three components have succeeded.
+        let generation = self
+            .connection_gate
+            .as_ref()
+            .map(|gate| gate.state().generation);
+        let started = get_atomic_clock_realtime().get_time_ns();
+        let (orders, positions, account) = tokio::join!(
             self.reconcile_startup_open_orders(&all_instruments),
-            self.reconcile_startup_native_twaps(&all_instrument_ids),
+            self.reconcile_startup_native_twaps(&all_instruments),
+            self.fetch_account_balance(),
         );
-
-        match (orphan_result, twap_result) {
-            (Ok(()), Ok(())) => {
+        let complete = orders.and_then(|orders| {
+            let positions = positions?;
+            let account = account?;
+            if let Some(gate) = &self.connection_gate {
+                let now = gate.state();
+                if !now.ready || Some(now.generation) != generation {
+                    return Err("Connection changed during account reconciliation".into());
+                }
+            }
+            if !self.risk_gate.apply_account_snapshot(
+                &self.cache.borrow(),
+                started,
+                orders,
+                positions,
+            ) {
+                self.risk_gate.set_twap_reconcile_required(true);
+                return Err(
+                    "Local position cache drifted during reconciliation snapshot".to_owned(),
+                );
+            }
+            Ok(account)
+        });
+        match complete {
+            Ok(account) => {
+                if let Some(state) = account {
+                    self.portfolio.borrow_mut().update_account(&state);
+                }
                 if self.risk_gate.restored_reconcile_required() {
                     if self.risk_gate.needs_account_twap_reconcile()
                         || self.risk_gate.orphan_reconcile_required()
@@ -806,18 +835,8 @@ impl LiveNodeContext {
                 }
                 Ok(())
             }
-            (Err(orphan_err), Err(twap_err)) => {
-                let err = if self.risk_gate.orphan_open_order_count() > 0 {
-                    orphan_err
-                } else {
-                    twap_err
-                };
-                self.risk_gate
-                    .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
-                *self.last_reconcile_error.borrow_mut() = Some(err.clone());
-                Err(err)
-            }
-            (Err(err), Ok(())) | (Ok(()), Err(err)) => {
+            Err(err) => {
+                self.risk_gate.set_orphan_reconcile_required(true);
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = Some(err.clone());
@@ -826,35 +845,45 @@ impl LiveNodeContext {
         }
     }
 
-    /// Independent authoritative account-wide open-order reconciliation detecting external/orphan
-    /// venue open orders strictly by `(account, venue, client_order_id/cloid/venue_order_id)`
-    /// against local SQLite `order_intents`, `smart_order_parents`, and `native_order_attempts`.
-    ///
-    /// - NEVER bypassed when `max_market_exposure`/`max_account_exposure` is unset or DB is fresh.
-    /// - NEVER heuristically claims orders by symbol/qty/price, and NEVER adopts or persists them.
-    /// - Clears the orphan latch ONLY when a full authoritative query confirms orphan count == 0.
+    pub(super) async fn fetch_account_balance(
+        &self,
+    ) -> Result<Option<nautilus_model::events::AccountState>, String> {
+        if self.extensions.is_empty() {
+            return Ok(None);
+        }
+        let ext = self
+            .require_extension(self.primary_venue)
+            .map_err(|e| e.to_string())?;
+        let state = timeout(VENUE_QUERY_TIMEOUT, ext.query_account_state())
+            .await
+            .map_err(|_| "Account balance query timed out".to_owned())?
+            .map_err(|e| format!("Account balance query failed: {e}"))?;
+        if state.account_id != self.account_id || state.balances.is_empty() {
+            return Err("Missing or mismatched account balance snapshot".into());
+        }
+        Ok(Some(state))
+    }
+
+    /// One account-wide open-order snapshot. Intent identity only matters when recovering
+    /// from a restored database or a latched emergency operation.
     async fn reconcile_startup_open_orders(
         &self,
         instruments: &[InstrumentAny],
-    ) -> Result<(), String> {
-        if !self.live_execution_enabled {
-            return Ok(());
-        }
+    ) -> Result<Vec<OrderStatusReport>, String> {
         let Ok(ext) = self.require_extension(self.primary_venue) else {
             // Pure offline simulated test harnesses without a venue extension skip venue query.
             if self.extensions.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             self.risk_gate.set_orphan_reconcile_required(true);
             return Err("Venue extension unavailable during open-order reconciliation".to_owned());
         };
 
-        let open_orders_budget = position_snapshot_timeout_for_instruments(instruments);
-        let open_orders = match timeout(open_orders_budget, ext.query_open_orders(instruments))
-            .await
-        {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(err)) => {
+        // The venue bounds discovery and each batch of requests. Only it knows the full
+        // DEX set (which may exceed the cache) and the cost of open orders vs positions.
+        let open_orders = match ext.query_open_orders(instruments).await {
+            Ok(rows) => rows,
+            Err(err) => {
                 self.risk_gate.set_orphan_reconcile_required(true);
                 let count = self.risk_gate.orphan_open_order_count();
                 if count > 0 {
@@ -866,43 +895,31 @@ impl LiveNodeContext {
                     "Venue open-order query failed during reconciliation: {err}"
                 ));
             }
-            Err(_) => {
-                self.risk_gate.set_orphan_reconcile_required(true);
-                let count = self.risk_gate.orphan_open_order_count();
-                if count > 0 {
-                    return Err(format!(
-                        "Venue open-order reconciliation timed out while external orphan open orders remain active (reason=orphan_open_orders count={count})"
-                    ));
-                }
-                return Err(format!(
-                    "Venue open-order query timed out during reconciliation (budget {}s across {} instruments)",
-                    open_orders_budget.as_secs(),
-                    instruments.len()
-                ));
-            }
         };
 
-        let primary_open_orders: Vec<_> = open_orders
-            .into_iter()
-            .filter(|order| order.instrument_id.venue == self.primary_venue)
-            .collect();
-
-        // When the authoritative venue open-order query confirms ZERO open orders on
-        // `self.primary_venue`, external orphan open-order count is provably 0 without reading
-        // local SQLite intent tables. Skipping unnecessary SQLite reads avoids spuriously failing
-        // open-order reconciliation during transient SQLite `order_intents` read faults so
-        // deferred smart-order startup recovery can run and observe the fault cleanly.
-        if primary_open_orders.is_empty() {
-            self.risk_gate.apply_authoritative_orphan_open_orders(0);
-            return Ok(());
+        if open_orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        if open_orders
+            .iter()
+            .any(|o| o.instrument_id.venue != self.primary_venue)
+        {
+            return Err("Open-order snapshot contains a different venue".into());
         }
 
+        let strict = self.risk_gate.restored_reconcile_required()
+            || self.is_nuke_in_progress()
+            || self
+                .latest_nuke_report()
+                .is_some_and(|report| report.latched);
         // Collect strictly same-type reliable regular-order identifiers from SQLite
         // (`order_intents` and `smart_order_parents`) scoped to `(environment, account, venue)`.
         // NEVER mix native TWAP `twapId` receipts from `native_order_attempts` into regular
         // `frontendOpenOrders` `oid` attribution — those live in separate venue ID namespaces.
         let primary_venue = self.primary_venue;
-        let (known_regular_cloids, known_regular_cids) = if let Some(db) = self.intent_db.clone() {
+        let (known_regular_cloids, known_regular_cids) = if let Some(db) =
+            self.intent_db.clone().filter(|_| strict)
+        {
             let _guard = self.enter_blocking_db_op();
             let load_res = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let mut known_cloids: HashSet<String> = HashSet::new();
@@ -963,61 +980,114 @@ impl LiveNodeContext {
             (HashSet::new(), HashSet::new())
         };
 
-        let known_regular_venue_oids: HashSet<String> = {
-            let cache = self.cache.borrow();
-            known_regular_cids
-                .iter()
-                .filter_map(|cid| cache.order(cid))
-                .filter(|order| {
-                    order.instrument_id().venue == self.primary_venue
-                        && order.account_id() == Some(self.account_id)
-                })
-                .filter_map(|order| order.venue_order_id().map(|oid| oid.to_string()))
-                .collect()
-        };
-
-        // Deduplicate venue open orders strictly by `(venue, account_id, venue_order_id)`
-        // (falling back to normalized cloid only if venue_order_id is empty).
-        let mut seen_keys: HashSet<String> = HashSet::new();
+        let cache = self.cache.borrow();
+        let mut seen = HashSet::new();
+        let mut reports = Vec::with_capacity(open_orders.len());
         let mut orphan_count: u32 = 0;
-        for order in primary_open_orders {
-            let dedup_key = if !order.venue_order_id.is_empty() {
-                format!(
-                    "{}:{}:oid:{}",
-                    self.primary_venue, self.account_id, order.venue_order_id
-                )
-            } else if let Some(cloid) = &order.cloid {
-                format!(
-                    "{}:{}:cloid:{}",
-                    self.primary_venue,
-                    self.account_id,
-                    cloid.to_ascii_lowercase()
-                )
-            } else {
+        for order in open_orders {
+            let oid = VenueOrderId::new_checked(&order.venue_order_id)
+                .map_err(|err| format!("Invalid venue order ID: {err}"))?;
+            if !seen.insert(oid) {
+                return Err(format!("Duplicate open order {oid}"));
+            }
+            let cached = cache
+                .client_order_id(&oid)
+                .and_then(|cid| cache.order(cid))
+                .filter(|o| {
+                    o.account_id() == Some(self.account_id)
+                        && o.instrument_id() == order.instrument_id
+                        && o.venue_order_id() == Some(oid)
+                });
+            if strict
+                && !cached
+                    .as_ref()
+                    .is_some_and(|o| known_regular_cids.contains(&o.client_order_id()))
+                && !order
+                    .cloid
+                    .as_ref()
+                    .is_some_and(|id| known_regular_cloids.contains(&id.to_ascii_lowercase()))
+            {
+                orphan_count = orphan_count.saturating_add(1);
+                continue;
+            }
+            let Some(inst) = cache.instrument(&order.instrument_id) else {
+                orphan_count = orphan_count.saturating_add(1);
                 continue;
             };
-            if !seen_keys.insert(dedup_key) {
+            let remaining = order
+                .quantity
+                .checked_sub(order.filled_qty)
+                .ok_or_else(|| format!("Invalid remaining quantity for {oid}"))?;
+            let priced = order
+                .limit_price
+                .max(order.trigger_price)
+                .is_some_and(|price| {
+                    price > Decimal::ZERO && remaining.checked_mul(price).is_some()
+                });
+            if order.filled_qty < Decimal::ZERO
+                || remaining < Decimal::ZERO
+                || (!order.reduce_only && (!priced || remaining.is_zero()))
+            {
+                orphan_count = orphan_count.saturating_add(1);
                 continue;
             }
-            let matched_cloid = order
-                .cloid
-                .as_deref()
-                .is_some_and(|c| known_regular_cloids.contains(&c.to_ascii_lowercase()));
-            let matched_oid = !order.venue_order_id.is_empty()
-                && known_regular_venue_oids.contains(&order.venue_order_id);
-            if !matched_cloid && !matched_oid {
-                orphan_count = orphan_count.saturating_add(1);
-            }
+            let quantity = |value: Decimal| {
+                Quantity::from_decimal_dp(value, inst.size_precision())
+                    .ok()
+                    .filter(|qty| qty.as_decimal() == value)
+                    .ok_or_else(|| format!("Invalid quantity for {oid}: {value}"))
+            };
+            let price = |value: Decimal| {
+                Price::from_decimal_dp(value, inst.price_precision())
+                    .ok()
+                    .filter(|px| px.as_decimal() == value && value > Decimal::ZERO)
+                    .ok_or_else(|| format!("Invalid price for {oid}: {value}"))
+            };
+            let cid = match cached {
+                Some(local) => Some(local.client_order_id()),
+                None => order
+                    .cloid
+                    .as_deref()
+                    .map(ClientOrderId::new_checked)
+                    .transpose()
+                    .map_err(|err| format!("Invalid CLOID for {oid}: {err}"))?,
+            };
+            let status = if order.filled_qty.is_zero() {
+                OrderStatus::Accepted
+            } else {
+                OrderStatus::PartiallyFilled
+            };
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let mut report = OrderStatusReport::new(
+                self.account_id,
+                order.instrument_id,
+                cid,
+                oid,
+                Some(order.side),
+                order.order_type,
+                order.time_in_force,
+                status,
+                quantity(order.quantity)?,
+                quantity(order.filled_qty)?,
+                order.ts_accepted,
+                now,
+                now,
+                None,
+            )
+            .with_reduce_only(order.reduce_only)
+            .with_post_only(order.post_only);
+            report.price = order.limit_price.map(price).transpose()?;
+            report.trigger_price = order.trigger_price.map(price).transpose()?;
+            reports.push(report);
         }
-
-        self.risk_gate
-            .apply_authoritative_orphan_open_orders(orphan_count);
         if orphan_count > 0 {
+            self.risk_gate
+                .apply_authoritative_orphan_open_orders(orphan_count);
             return Err(format!(
-                "External orphan open orders detected on venue (reason=orphan_open_orders count={orphan_count})"
+                "Unresolved open orders detected on venue (reason=orphan_open_orders count={orphan_count})"
             ));
         }
-        Ok(())
+        Ok(reports)
     }
 
     async fn reconcile_active_native_twaps(&self, inst: &InstrumentAny) {
@@ -1093,15 +1163,11 @@ impl LiveNodeContext {
     /// regardless of whether `max_market_exposure` is configured.
     async fn reconcile_startup_native_twaps(
         &self,
-        instrument_ids: &[InstrumentId],
-    ) -> Result<(), String> {
-        if !self.live_execution_enabled {
-            return Ok(());
+        instruments: &[InstrumentAny],
+    ) -> Result<Option<AccountPositionSync>, String> {
+        if !self.live_execution_enabled || self.extensions.is_empty() {
+            return Ok(None);
         }
-        let risk_settings = self.risk_gate.settings();
-        let has_exposure_limit = risk_settings.max_market_exposure.is_some()
-            || risk_settings.max_account_exposure.is_some();
-        let restored_required = self.risk_gate.restored_reconcile_required();
         let pending_attempts = match self.intent_db.clone() {
             Some(db) => {
                 let res = if self.is_blocking_db_op_in_flight() {
@@ -1118,20 +1184,13 @@ impl LiveNodeContext {
                 match res {
                     Ok(rows) => rows,
                     Err(err) => {
-                        if has_exposure_limit {
-                            self.risk_gate.set_twap_reconcile_required(true);
-                        }
+                        self.risk_gate.set_twap_reconcile_required(true);
                         return Err(format!("Failed to read pending native attempts: {err}"));
                     }
                 }
             }
             None => Vec::new(),
         };
-        if !has_exposure_limit && pending_attempts.is_empty() && !restored_required {
-            self.risk_gate.set_twap_reconcile_required(false);
-            return Ok(());
-        }
-
         // 1. Load any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed.
         //    These are NEVER heuristically auto-claimed from `twapHistory`; operators explicitly
         //    resolve them via `resolve twap <seq> <twap-id|none>`.
@@ -1154,45 +1213,27 @@ impl LiveNodeContext {
                 });
         }
 
-        let instruments: Vec<InstrumentAny> = {
-            let cache = self.cache.borrow();
-            instrument_ids
-                .iter()
-                .filter_map(|id| cache.instrument(id).cloned())
-                .collect()
-        };
-
         // 2. Fetch account-wide `twapHistory` across ALL supported clearinghouses (default + HIP-3).
         let ext = match self.require_extension(self.primary_venue) {
             Ok(ext) => ext,
             Err(err) => {
-                if has_exposure_limit {
-                    self.risk_gate.set_twap_reconcile_required(true);
-                }
+                self.risk_gate.set_twap_reconcile_required(true);
                 return Err(format!(
                     "Venue extension unavailable during reconciliation: {err}"
                 ));
             }
         };
-        let rows = match timeout(
-            VENUE_QUERY_TIMEOUT,
-            ext.query_all_twap_history(&instruments),
-        )
-        .await
+        let rows = match timeout(VENUE_QUERY_TIMEOUT, ext.query_all_twap_history(instruments)).await
         {
             Ok(Ok(rows)) => rows,
             Ok(Err(err)) => {
-                if has_exposure_limit {
-                    self.risk_gate.set_twap_reconcile_required(true);
-                }
+                self.risk_gate.set_twap_reconcile_required(true);
                 return Err(format!(
                     "Venue twapHistory query failed during reconciliation: {err}"
                 ));
             }
             Err(_) => {
-                if has_exposure_limit {
-                    self.risk_gate.set_twap_reconcile_required(true);
-                }
+                self.risk_gate.set_twap_reconcile_required(true);
                 return Err(format!(
                     "Venue twapHistory query timed out during reconciliation (budget {}s)",
                     VENUE_QUERY_TIMEOUT.as_secs()
@@ -1242,12 +1283,6 @@ impl LiveNodeContext {
         }
 
         let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
-        if !has_exposure_limit && !restored_required {
-            self.risk_gate
-                .complete_account_twap_reconciliation_without_limit(&restored, &statuses);
-            return Ok(());
-        }
-
         // Stage active TWAPs & terminal transitions BEFORE capturing position-sync targets so
         // the post-`twapHistory` authoritative position snapshot causally covers them.
         self.risk_gate
@@ -1260,7 +1295,7 @@ impl LiveNodeContext {
             let mut cache_before_by_inst = HashMap::with_capacity(instruments.len());
             {
                 let cache = self.cache.borrow();
-                for inst in &instruments {
+                for inst in instruments {
                     let id = inst.id();
                     captured_by_inst.insert(id, self.risk_gate.capture_position_sync_targets(id));
                     cache_before_by_inst
@@ -1268,26 +1303,22 @@ impl LiveNodeContext {
                 }
             }
 
-            let snapshot_budget = position_snapshot_timeout_for_instruments(&instruments);
+            let snapshot_budget = position_snapshot_timeout_for_instruments(instruments);
             let snapshot = match timeout(
                 snapshot_budget,
-                ext.query_all_position_snapshots(&instruments),
+                ext.query_all_position_snapshots(instruments),
             )
             .await
             {
                 Ok(Ok(snapshot)) => snapshot,
                 Ok(Err(err)) => {
-                    if has_exposure_limit {
-                        self.risk_gate.set_twap_reconcile_required(true);
-                    }
+                    self.risk_gate.set_twap_reconcile_required(true);
                     return Err(format!(
                         "Venue position snapshot failed during reconciliation: {err}"
                     ));
                 }
                 Err(_) => {
-                    if has_exposure_limit {
-                        self.risk_gate.set_twap_reconcile_required(true);
-                    }
+                    self.risk_gate.set_twap_reconcile_required(true);
                     return Err(format!(
                         "Venue position snapshot timed out during reconciliation (budget {}s across {} instruments)",
                         snapshot_budget.as_secs(),
@@ -1300,16 +1331,19 @@ impl LiveNodeContext {
                 HashMap::new();
             for d in snapshot.positions {
                 let id = d.position.instrument_id;
+                if d.position.account_id != self.account_id
+                    || id.venue != self.primary_venue
+                    || !snapshot.covered_instruments.contains(&id)
+                    || venue_by_inst.contains_key(&id)
+                {
+                    return Err(format!("Unexpected or duplicate position for {id}"));
+                }
                 let px = d
                     .mark_price
                     .map(|p| p.as_decimal())
                     .or(d.position.avg_px_open)
                     .filter(|p| *p > Decimal::ZERO);
-                let entry = venue_by_inst.entry(id).or_insert((Decimal::ZERO, None));
-                entry.0 += d.position.signed_decimal_qty;
-                if entry.1.is_none() {
-                    entry.1 = px;
-                }
+                venue_by_inst.insert(id, (d.position.signed_decimal_qty, px));
             }
 
             // Completeness check: ONLY treat an instrument as flat if its clearinghouse snapshot
@@ -1325,7 +1359,7 @@ impl LiveNodeContext {
             let mut synced_captured_by_inst = HashMap::new();
             let mut position_lags = Vec::new();
             let cache = self.cache.borrow();
-            for inst in &instruments {
+            for inst in instruments {
                 let id = inst.id();
                 if !snapshot.covered_instruments.contains(&id) {
                     // Uncovered clearinghouse -> NEVER treat as flat or release pre-captured targets!
@@ -1345,67 +1379,64 @@ impl LiveNodeContext {
                     {
                         synced_captured_by_inst.insert(id, captured);
                     }
-                } else {
-                    let lag_qty = (venue_qty - before_qty).abs();
-                    let fallback_ref_px = cache
-                        .quote(&id)
-                        .map(|q| {
-                            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                }
+                if before_qty != venue_qty {
+                    let fallback_ref_px = venue_px
+                        .or_else(|| {
+                            cache
+                                .quote(&id)
+                                .map(|q| {
+                                    (q.bid_price.as_decimal() + q.ask_price.as_decimal())
+                                        / Decimal::TWO
+                                })
+                                .filter(|p| *p > Decimal::ZERO)
                         })
-                        .or(venue_px)
-                        .unwrap_or(Decimal::ONE);
+                        .or_else(|| venue_qty.is_zero().then_some(Decimal::ZERO))
+                        .ok_or_else(|| format!("Missing reference price for position on {id}"))?;
                     position_lags.push(crate::risk_gate::StartupPositionLagInput {
                         instrument_id: id,
-                        lag_qty,
+                        venue_qty,
                         fallback_ref_px,
                     });
                 }
             }
 
-            if self
-                .risk_gate
-                .complete_account_twap_position_reconciliation(
-                    &cache,
-                    &cache_before_by_inst,
-                    &synced_captured_by_inst,
-                    &position_lags,
-                    complete_coverage,
-                )
-            {
-                if !complete_coverage {
-                    // Partial/incomplete clearinghouse coverage: keep account-level reconciliation
-                    // required fail-closed while retaining any lags discovered above.
-                    if has_exposure_limit {
-                        self.risk_gate.set_twap_reconcile_required(true);
-                    }
-                    let detail = if !snapshot.failed_clearinghouses.is_empty() {
-                        format!(
-                            "failed {} clearinghouse(s): {}",
-                            snapshot.failed_clearinghouses.len(),
-                            snapshot.failed_clearinghouses.join(", ")
-                        )
-                    } else {
-                        let uncovered = instruments
-                            .iter()
-                            .filter(|i| {
-                                matches!(i, InstrumentAny::CryptoPerpetual(_))
-                                    && !snapshot.covered_instruments.contains(&i.id())
-                            })
-                            .count();
-                        format!("{uncovered} perpetual instrument(s) uncovered")
-                    };
-                    return Err(format!(
-                        "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
-                    ));
-                }
-                return Ok(());
+            if cache_before_by_inst.iter().any(|(&id, &before)| {
+                self.risk_gate.observed_signed_position_qty(&cache, id) != before
+            }) {
+                continue;
             }
+            if !complete_coverage {
+                self.risk_gate.set_twap_reconcile_required(true);
+                let detail = if !snapshot.failed_clearinghouses.is_empty() {
+                    format!(
+                        "failed {} clearinghouse(s): {}",
+                        snapshot.failed_clearinghouses.len(),
+                        snapshot.failed_clearinghouses.join(", ")
+                    )
+                } else {
+                    let uncovered = instruments
+                        .iter()
+                        .filter(|i| {
+                            matches!(i, InstrumentAny::CryptoPerpetual(_))
+                                && !snapshot.covered_instruments.contains(&i.id())
+                        })
+                        .count();
+                    format!("{uncovered} perpetual instrument(s) uncovered")
+                };
+                return Err(format!(
+                    "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
+                ));
+            }
+            return Ok(Some(AccountPositionSync {
+                cache_before: cache_before_by_inst,
+                synced_targets: synced_captured_by_inst,
+                differences: position_lags,
+            }));
         }
 
         // If `Cache` kept drifting across both attempts, remain fail-closed until next retry.
-        if has_exposure_limit {
-            self.risk_gate.set_twap_reconcile_required(true);
-        }
+        self.risk_gate.set_twap_reconcile_required(true);
         Err("Local position cache drifted during reconciliation snapshot".to_owned())
     }
 

@@ -4,14 +4,8 @@
 //!    (before startup, after rejection, after daemon exit) byte & SHA-256 invariance of BOTH DB
 //!    and `-wal` (including legacy v2 WAL, empty 0-byte DB, WAL-only missing table `nuke_tasks`,
 //!    and WAL-only missing column `account_risk_settings.paused`).
-//! 2. Pillar 2 — Independent external orphan open-order latch (fresh DB, `max_market_exposure = None`):
-//!    single `query recovery` reports `WaitingForReconciliation`, `execution_connected = true`,
-//!    `orphan_open_order_count = 1`, `last_error` containing `reason=orphan_open_orders`; opening
-//!    order rejected while `paused = false`; `halt` persists `paused = true` in IPC + SQLite;
-//!    `resume` rejected with `code = "reconciliation_required"` + `reason=orphan_open_orders`
-//!    preserving `paused = true` across IPC & SQLite before rejection, after rejection, and post-exit;
-//!    0/0 venue submits and original external order untouched; authoritative zero-orphan reconciliation
-//!    unlocks cleanly.
+//! 2. Pillar 2: verified external orders are visible, counted once for exposure and never
+//!    treated as local pending submissions. Explicit pause and resume remain independent.
 //! 3. Pillar 3 — Opening adverse-direction price protection (`500 bps` default) & abnormal wide-spread
 //!    guard (`200 bps` default) + explicit overrides, fail-closed invalid override rejection, and
 //!    confirmed non-reversing `reduce_only` exemption.
@@ -955,7 +949,7 @@ async fn pillar1_velod_connect_precheck_preserves_db_and_wal_bytes_across_3_chec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zero_orphans() {
+async fn pillar2_external_order_counts_toward_exposure_and_preserves_explicit_pause() {
     let mock = MockVenueState::new();
     mock.open_orders.lock().unwrap().push(MockOpenOrder {
         oid: 9000,
@@ -972,16 +966,12 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
     let ns = next_ns("p2-orphan");
     let db_path = intent_db_path_in(dir.path(), Environment::Testnet, Some(&ns)).unwrap();
 
-    // Fresh DB, NO max_market_exposure, NO max_account_exposure!
     let daemon = SpawnedVelod::spawn(dir.path(), &ns, http_addr, ws_addr, &[]).await;
-    let connect_reply = daemon.send_cmd("connect").await;
+    let connect_reply = daemon.send_cmd("connect max-account-exposure 500").await;
     assert!(
         matches!(connect_reply, Reply::CommandResult { .. }),
-        "connect must succeed into WaitingForReconciliation with orphan latch: {connect_reply:?}"
+        "{connect_reply:?}"
     );
-
-    // 1. Single `query status` (recovery) simultaneously reports WaitingForReconciliation,
-    //    execution_connected=true, orphan_open_order_count=1, last_error containing reason=orphan_open_orders.
     let status_reply = daemon.send_cmd("query status").await;
     let Reply::CommandResult { result, .. } = status_reply else {
         panic!("expected query status result: {status_reply:?}");
@@ -989,16 +979,10 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
     let Some(ExchangeResult::RecoveryStatus(rec)) = result.exchange else {
         panic!("expected RecoveryStatus");
     };
-    assert_eq!(rec.state, RecoveryState::WaitingForReconciliation);
+    assert_eq!(rec.state, RecoveryState::Ready, "{rec:?}");
     assert!(rec.execution_connected);
-    assert_eq!(rec.orphan_open_order_count, 1);
-    assert!(
-        rec.last_error
-            .as_deref()
-            .is_some_and(|e| has_marker(e, "reason=orphan_open_orders")),
-        "last_error missing reason=orphan_open_orders: {:?}",
-        rec.last_error
-    );
+    assert_eq!(rec.orphan_open_order_count, 0);
+    assert!(rec.last_error.is_none());
 
     // 2. `query orders` sees OID 9000; `query pending` does NOT claim it.
     let orders_reply = daemon.send_cmd("query orders for BTC").await;
@@ -1009,9 +993,14 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
         panic!("expected query orders result: {orders_reply:?}");
     };
     let Some(ExchangeResult::Orders(orders)) = orders_res.exchange else {
-        panic!("expected Orders");
+        panic!("expected open orders");
     };
-    assert!(orders.iter().any(|o| o.venue_order_id.as_str() == "9000"));
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].venue_order_id.as_str(), "9000");
+    assert_eq!(
+        orders[0].price.unwrap().as_decimal(),
+        rust_decimal::Decimal::from(48000)
+    );
 
     let pending_reply = daemon.send_cmd("query pending").await;
     let Reply::CommandResult {
@@ -1026,17 +1015,12 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
     };
     assert_eq!(pending.total, 0);
 
-    // 3. Valid opening BUY rejected with reconciliation_required + reason=orphan_open_orders; paused stays false.
+    // Either order alone fits the limit. Their combined remaining notional does not.
     let buy_reply = daemon.send_cmd("limit buy 0.01 at 49000 for BTC").await;
     let Reply::CommandError { error } = buy_reply else {
-        panic!("opening order under orphan latch must be rejected: {buy_reply:?}");
+        panic!("combined exposure must be rejected: {buy_reply:?}");
     };
-    assert_eq!(error.code, "reconciliation_required");
-    assert!(
-        has_marker(&error.message, "reason=orphan_open_orders"),
-        "{}",
-        error.message
-    );
+    assert_eq!(error.code, "risk_account_limit");
 
     let risk_reply = daemon.send_cmd("query risk").await;
     let Reply::CommandResult {
@@ -1051,8 +1035,7 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
     assert!(!risk.paused);
     assert!(!read_paused_from_sqlite(&db_path));
 
-    // 4. Real `halt` persists paused=true; `resume` rejected with reconciliation_required + reason=orphan_open_orders
-    //    AND paused stays true in IPC + SQLite before, after, and post-exit!
+    // Manual halt and resume still persist independently of external orders.
     let halt_reply = daemon.send_cmd("halt").await;
     assert!(
         matches!(halt_reply, Reply::CommandResult { .. }),
@@ -1060,16 +1043,15 @@ async fn pillar2_orphan_open_order_gate_preserves_paused_and_unlocks_only_on_zer
     );
     assert!(read_paused_from_sqlite(&db_path));
 
-    let resume_reply = daemon.send_cmd("resume").await;
-    let Reply::CommandError { error } = resume_reply else {
-        panic!("resume under orphan latch must be rejected: {resume_reply:?}");
-    };
-    assert_eq!(error.code, "reconciliation_required");
-    assert!(
-        has_marker(&error.message, "reason=orphan_open_orders"),
-        "{}",
-        error.message
-    );
+    assert!(matches!(
+        daemon.send_cmd("resume").await,
+        Reply::CommandResult { .. }
+    ));
+    assert!(!read_paused_from_sqlite(&db_path));
+    assert!(matches!(
+        daemon.send_cmd("halt").await,
+        Reply::CommandResult { .. }
+    ));
 
     let risk_after = daemon.send_cmd("query risk").await;
     let Reply::CommandResult {
