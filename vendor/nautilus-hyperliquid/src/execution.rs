@@ -4358,7 +4358,13 @@ async fn recover_close_ioc(
     let fills =
         collect_query_order_fills(http_client, account_address, &report, context, cloid).await?;
     if still_bound(&report) {
-        state.queue_query_reports(fills.into_iter().map(ExecutionReport::Fill));
+        // A venue Filled marker can cover only the clipped origSz. Replay it
+        // after the verified trades in the same batch so the WS consumer can
+        // cancel the submitted remainder using the original order context.
+        let clipped = (report.order_status == OrderStatus::Filled
+            && report.filled_qty < context.quantity)
+            .then_some(ExecutionReport::Order(report));
+        state.queue_query_reports(fills.into_iter().map(ExecutionReport::Fill).chain(clipped));
     }
     Ok(())
 }
