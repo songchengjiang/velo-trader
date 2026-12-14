@@ -580,13 +580,13 @@ pub struct HyperliquidFill {
     /// Fill price.
     #[serde(
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub px: Decimal,
     /// Fill size.
     #[serde(
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub sz: Decimal,
     /// Order side (buy/sell).
@@ -597,7 +597,7 @@ pub struct HyperliquidFill {
     #[serde(
         rename = "startPosition",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub start_position: Decimal,
     /// Fill direction (open/close).
@@ -606,7 +606,7 @@ pub struct HyperliquidFill {
     #[serde(
         rename = "closedPnl",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub closed_pnl: Decimal,
     /// Hash reference.
@@ -618,7 +618,7 @@ pub struct HyperliquidFill {
     /// Fee paid for this fill.
     #[serde(
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub fee: Decimal,
     /// Official venue trade identifier from `userFills`.
@@ -633,7 +633,7 @@ pub struct HyperliquidFill {
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_optional_decimal_as_str",
-        deserialize_with = "deserialize_optional_decimal_from_str"
+        deserialize_with = "crate::common::fills::optional_decimal"
     )]
     pub builder_fee: Option<Decimal>,
     /// Optional client order ID (hex representation of the venue CLOID).

@@ -619,6 +619,12 @@ impl Venue {
         assert_eq!(ledger.orders.len() + ledger.historical_sample.len(), rows);
     }
 
+    // Change only what the historical endpoints return, never book another
+    // execution or mutate clearinghouse balances for a duplicate.
+    pub fn replace_fill_row(&self, tid: u64, row: Value) -> Value {
+        self.ledger.lock().unwrap().fills.insert(tid, row).unwrap()
+    }
+
     pub fn truncate_oldest_fill(&self) {
         let mut ledger = self.ledger.lock().unwrap();
         assert_eq!(ledger.fills.len(), 2);

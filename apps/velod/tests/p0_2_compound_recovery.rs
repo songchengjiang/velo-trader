@@ -161,6 +161,57 @@ async fn assert_fills(
 }
 
 #[tokio::test]
+async fn s1_ws_same_tid_distinct_start_positions_survive_alias_replay() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    exchange(&daemon, "limit buy 0.01000 at 50000 for BTC").await;
+    let oid = venue.orders()[0].oid;
+    let first = venue.book_fill(oid, 211, quantity("0.002"));
+    let second = venue.book_same_transaction_fill(oid, 212, quantity("0.002"), 211);
+    assert_eq!(first["tid"], second["tid"]);
+    assert_ne!(first["startPosition"], second["startPosition"]);
+    venue.fills(vec![first.clone(), second.clone()]);
+    let ids = assert_fills(&daemon, &venue, &[211, 212], "0.004").await;
+    // HTTP backfill after reconnect uses different scales from the WS originals.
+    venue.replace_fill_row(211, equivalent_fill(first.clone()));
+    venue.replace_fill_row(212, equivalent_fill(second.clone()));
+    let reads = || {
+        venue
+            .trace()
+            .iter()
+            .filter(|row| row["event"] == "fill_snapshot" && row["fill_ids"] == json!([211, 212]))
+            .count()
+    };
+    let before = reads();
+    let subscriptions = venue.counts().fill_subscriptions;
+    venue.disconnect_execution();
+    venue
+        .wait_count("execution resubscribed", |c| {
+            c.fill_subscriptions > subscriptions
+        })
+        .await;
+    until("reconnect reads alternate decimals", || async {
+        (reads() > before).then_some(())
+    })
+    .await;
+    assert_eq!(
+        ids,
+        assert_fills(&daemon, &venue, &[211, 212], "0.004").await
+    );
+    let sentinel = venue.book_fill(oid, 213, quantity("0.001"));
+    venue.fills(vec![
+        equivalent_fill(first),
+        equivalent_fill(second),
+        sentinel,
+    ]);
+    assert!(ids.is_subset(&assert_fills(&daemon, &venue, &[211, 212, 213], "0.005").await));
+    assert_positions(&daemon, &venue, "0", "0.005").await;
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
 async fn s1_same_transaction_fill_identity_survives_http_then_ws_replay() {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
@@ -1735,6 +1786,26 @@ async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
 
 #[tokio::test]
 async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
+    ws_before_http(false).await;
+}
+
+#[tokio::test]
+async fn ioc_ws_alias_before_http_query_uses_one_trade_and_fee() {
+    ws_before_http(true).await;
+}
+
+fn equivalent_fill(mut row: serde_json::Value) -> serde_json::Value {
+    for field in ["px", "sz", "startPosition"] {
+        let value = row[field].as_str().unwrap();
+        let suffix = if value.contains('.') { "0" } else { ".0" };
+        let alias = format!("{value}{suffix}");
+        assert_eq!(quantity(value), quantity(&alias));
+        row[field] = json!(alias);
+    }
+    row
+}
+
+async fn ws_before_http(alias: bool) {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     let path = case.db_path();
@@ -1744,6 +1815,7 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
 
     // No POST or order update can close the order. Hold the inflight query
     // until WS has delivered the execution, then let HTTP confirm the remainder.
+    venue.set_fill_fee("0.00123");
     venue.lose_next_order_reply();
     venue.partial_next_ioc(quantity("0.00500"));
     venue.hold_ioc_snapshots(true);
@@ -1754,7 +1826,11 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
     let order = venue.orders().remove(0);
     let tid = order.oid + 100_000;
     let fill = venue.book_fill(order.oid, tid, quantity("0.00500"));
-    venue.fills(vec![fill.clone(), fill]);
+    if alias {
+        venue.fills(vec![equivalent_fill(fill.clone()), fill.clone()]);
+    } else {
+        venue.fills(vec![fill.clone(), fill.clone()]);
+    }
     let first = assert_fills(&daemon, &venue, &[tid], "0.00500").await;
     venue.hold_ioc_snapshots(false);
     Daemon::finish("close", submitting).await.unwrap();
@@ -1781,6 +1857,88 @@ async fn close_ioc_ws_fill_during_order_query_releases_the_http_cancel_once() {
         assert_fills(&daemon, &venue, &[tid], "0.00500").await,
         first
     );
+    venue.fills(vec![equivalent_fill(fill.clone()), fill]);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        assert_fills(&daemon, &venue, &[tid], "0.00500").await,
+        first
+    );
+    let fees: Vec<_> = cached_fills(&daemon)
+        .await
+        .into_iter()
+        .filter(|f| f.venue_order_id == terminal.venue_order_id)
+        .map(|f| f.commission.as_decimal())
+        .collect();
+    assert_eq!(fees, [quantity("0.00123")]);
+    check_close_exposure(&daemon, quantity("0.00500")).await;
+    assert_sends(&venue, 1, 1);
+}
+
+#[tokio::test]
+async fn ioc_query_duplicate_scale_stays_pending_until_the_real_split_arrives() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    venue.seed_position(quantity("0.01000"));
+    let daemon = case.spawn(&venue, &["--max-market-exposure", "4000"]).await;
+    connect(&daemon, &path).await;
+    venue.partial_next_ioc(quantity("0.00500"));
+    venue.split_ioc_without_fill_history();
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let submitting = daemon.begin("close").await;
+    venue
+        .wait_count("held query", |c| c.ioc_snapshot_holds > 0)
+        .await;
+    let order = venue.orders().remove(0);
+    let row = ioc_intent(&path, &order.cloid).unwrap();
+    let tid = order.oid + 100_000;
+    let first = venue.book_fill(order.oid, tid, quantity("0.00250"));
+    let alias = equivalent_fill(first.clone());
+    let second = venue.replace_fill_row(tid + 1, alias.clone());
+    venue.restore_fill_history();
+    venue.hold_ioc_snapshots(false);
+    assert_eq!(
+        Daemon::finish("close", submitting).await.unwrap_err().code,
+        "order_outcome_unknown"
+    );
+    assert!(venue.trace().iter().any(|r| r["event"] == "fill_snapshot"
+        && r["feed"] == "userFills"
+        && r["fill_ids"] == json!([tid, tid + 1])));
+    assert_fills(&daemon, &venue, &[], "0").await;
+    assert_eq!(
+        ioc_pending(
+            &daemon,
+            &path,
+            &order.cloid,
+            daemon.status().await.pending_count
+        )
+        .await,
+        (1, true, true)
+    );
+    assert_eq!(ioc_intent(&path, &order.cloid), Some(row));
+    check_close_exposure(&daemon, quantity("0.01000")).await;
+    venue.fills(vec![alias.clone(), first.clone()]);
+    let one = assert_fills(&daemon, &venue, &[tid], "0.00250").await;
+    assert!(ioc_intent(&path, &order.cloid).is_some());
+    check_close_exposure(&daemon, quantity("0.00750")).await;
+    venue.replace_fill_row(tid + 1, second.clone());
+    venue.fills(vec![second.clone(), first, alias, equivalent_fill(second)]);
+    assert_eq!(
+        observe_ioc_cleanup(&daemon, &path, &order.cloid, "complete").await,
+        IOC_CLEARED
+    );
+    assert!(one.is_subset(&assert_fills(&daemon, &venue, &[tid, tid + 1], "0.00500").await));
+    let terminal = cached_order(&daemon, &order.oid.to_string()).await.unwrap();
+    assert_eq!(terminal.order_status, OrderStatus::Canceled);
+    assert_eq!(terminal.filled_qty.as_decimal(), quantity("0.00500"));
+    for f in cached_fills(&daemon)
+        .await
+        .into_iter()
+        .filter(|f| f.venue_order_id == terminal.venue_order_id)
+    {
+        assert_eq!(f.commission.as_decimal(), quantity("0.00123"));
+    }
     check_close_exposure(&daemon, quantity("0.00500")).await;
     assert_sends(&venue, 1, 1);
 }

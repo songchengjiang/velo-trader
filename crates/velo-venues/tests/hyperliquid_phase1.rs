@@ -2526,6 +2526,114 @@ async fn filled_ioc_mass_status_requires_matching_trades_before_restoring_the_li
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn numeric_fill_identity_preserves_real_splits_and_rejects_false_totals() {
+    use nautilus_hyperliquid::common::parse::make_fill_trade_id;
+
+    const TS: u64 = 1_795_000_002_000;
+    let mut orders = Vec::new();
+    let mut fills = Vec::new();
+    for oid in 101..=114 {
+        let cloid = format!("0x{oid:032x}");
+        orders.push(make_historical_row(
+            oid,
+            &cloid,
+            "Limit",
+            "Ioc",
+            true,
+            ("0.00500", "0", "48500.0"),
+            ("filled", TS),
+        ));
+        let first = make_fill_row(oid, 7, "0.00250", "48501.0", TS);
+        let mut alias = first.clone();
+        let mut second = first.clone();
+        second["startPosition"] = json!("0.09750");
+        match oid {
+            // No second execution. None of these representations can supply it.
+            101 => alias["px"] = json!("48501.00"),
+            102 => alias["sz"] = json!("0.002500"),
+            103 => alias["startPosition"] = json!("0.1000"),
+            104 => alias["startPosition"] = json!("0.100001"),
+            105 => alias["sz"] = json!("0.0025001"),
+            106 => alias["px"] = json!("48501.000001"),
+            _ => {
+                alias["sz"] = json!("0.002500");
+                match oid {
+                    107 => alias["fee"] = json!("0.02"),
+                    108 => alias["tid"] = json!(8),
+                    109 => alias["crossed"] = json!(false),
+                    110 => alias["fee"] = json!("0.010000001"),
+                    111 => alias["side"] = json!("B"),
+                    // Real same-tid split even with exactly the same timestamp,
+                    // and two unrelated OIDs with otherwise identical terms.
+                    112 | 113 => (),
+                    114 => second = make_fill_row(oid, 8, "0.00250", "48501.0", TS),
+                    _ => unreachable!(),
+                }
+                fills.push(second);
+            }
+        }
+        fills.extend([first, alias]);
+    }
+    let url = spawn_reconcile_mock_info_server(
+        json!([]),
+        json!(orders),
+        json!(fills),
+        Default::default(),
+    )
+    .await;
+    let client = make_reconcile_exec_client(url);
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(!mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 3);
+    assert_eq!(mass.fill_reports().len(), 3);
+    for oid in 112..=114 {
+        let key = VenueOrderId::new(oid.to_string());
+        let trades = &mass.fill_reports()[&key];
+        assert_eq!(
+            mass.order_reports()[&key].filled_qty,
+            Quantity::from("0.00500")
+        );
+        assert_eq!(trades.len(), 2);
+        assert_ne!(trades[0].trade_id, trades[1].trade_id);
+        for (tid, start) in [
+            (7, "0.1"),
+            if oid == 114 {
+                (8, "0.1")
+            } else {
+                (7, "0.09750")
+            },
+        ] {
+            let expected = make_fill_trade_id(
+                &format!("0x{tid:064x}"),
+                oid,
+                "48501.0".parse().unwrap(),
+                "0.00250".parse().unwrap(),
+                TS,
+                start.parse().unwrap(),
+            );
+            let trade = trades.iter().find(|f| f.trade_id == expected).unwrap();
+            assert_eq!(trade.last_qty, Quantity::from("0.00250"));
+            assert_eq!(trade.commission.as_decimal(), Decimal::new(1, 2));
+        }
+    }
+}
+
+#[test]
+fn fill_wire_decimal_must_be_exact_before_identity_comparison() {
+    use nautilus_hyperliquid::{http::models::HyperliquidFill, websocket::messages::WsFillData};
+
+    let fill = make_fill_row(11, 13, "0.00250", "48501.0", 1_795_000_002_000);
+    assert!(serde_json::from_value::<HyperliquidFill>(fill.clone()).is_ok());
+    assert!(serde_json::from_value::<WsFillData>(fill.clone()).is_ok());
+    for field in ["px", "sz", "startPosition", "fee", "builderFee"] {
+        let mut invalid = fill.clone();
+        invalid[field] = json!("0.00250000000000000000000000001");
+        assert!(serde_json::from_value::<HyperliquidFill>(invalid.clone()).is_err());
+        assert!(serde_json::from_value::<WsFillData>(invalid).is_err());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bounded_history_keeps_complete_iocs_and_rejects_only_unproven_legs() {
     use nautilus_hyperliquid::common::parse::make_fill_trade_id;
 
