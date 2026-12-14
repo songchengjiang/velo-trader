@@ -2002,10 +2002,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // Register on the command thread so concurrent tasks cannot stash a request
         // onto another modify intent. Failed admission clears only this generation.
         let modify_generation = old_venue_order_id.map(|old_venue_order_id| {
-            let generation = dispatch_state.mark_pending_modify(
+            let generation = dispatch_state.mark_pending_modify_with_causation(
                 client_order_id,
                 old_venue_order_id,
                 target_total_qty,
+                Some(cmd.command_id),
             );
             // The promotion uses this request to reduce a replacement after an in-flight fill
             dispatch_state.stash_modify_request(client_order_id, hyperliquid_order.clone());
@@ -5249,8 +5250,14 @@ fn spawn_active_sibling_resize(
         return;
     };
 
-    let generation =
-        dispatch_state.mark_pending_modify(client_order_id, old_venue_order_id, target_total_qty);
+    // Tag OUO sibling resize with a fresh synthetic causation ID distinct from any user
+    // `ModifyOrder::command_id` so it cannot spoof confirmation of a user amend.
+    let generation = dispatch_state.mark_pending_modify_with_causation(
+        client_order_id,
+        old_venue_order_id,
+        target_total_qty,
+        Some(UUID4::new()),
+    );
     dispatch_state.stash_modify_request(client_order_id, order.clone());
     let action = HyperliquidExchangeAction::Modify {
         modify: HyperliquidExchangeModifyOrderRequest {

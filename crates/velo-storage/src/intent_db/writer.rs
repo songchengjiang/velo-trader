@@ -799,11 +799,19 @@ fn execute_single_cmd(
                 .execute(
                     "UPDATE native_order_attempts
                      SET rejection = ?1
-                     WHERE sequence = ?2 AND account_id = ?3",
+                     WHERE sequence = ?2 AND account_id = ?3 AND venue_order_id IS NULL",
                     params![reason, sequence, account_id.as_str()],
                 )
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
+                .map_err(anyhow::Error::from)
+                .and_then(|updated| {
+                    if updated == 1 {
+                        Ok(())
+                    } else {
+                        anyhow::bail!(
+                            "Expected 1 native_order_attempts row to update for sequence {sequence}, updated {updated}"
+                        )
+                    }
+                });
             match &res {
                 Ok(()) => {
                     health.writable.store(true, Ordering::Release);

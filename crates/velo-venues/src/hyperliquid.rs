@@ -39,7 +39,9 @@ use nautilus_hyperliquid::{
         HyperliquidExecutionVeloConfig, HyperliquidPositionProtectionKind, MAX_LEVERAGE_INFO_KEY,
         parse_frontend_position_tpsl_orders,
     },
-    websocket::{OrderGate, messages::WsTwapHistoryData, parse::parse_ws_twap_history_row},
+    websocket::{
+        OrderDenial, OrderGate, messages::WsTwapHistoryData, parse::parse_ws_twap_history_row,
+    },
 };
 use nautilus_live::node::{LiveNodeBuilder, config::RoutingConfig};
 use nautilus_model::{
@@ -58,9 +60,10 @@ use crate::{
     credentials::{VenueCredentials, VenueEnvironment},
     error::{VenueError, VenueResult},
     extension::{
-        VenueActiveAssetData, VenueExtension, VenueFundingPayment, VenueMarginMode, VenueOpenOrder,
-        VenuePositionDetails, VenuePositionProtectionKind, VenuePositionProtectionOrder,
-        VenuePositionSnapshot, VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
+        EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueExtension, VenueFundingPayment,
+        VenueMarginMode, VenueOpenOrder, VenuePositionDetails, VenuePositionProtectionKind,
+        VenuePositionProtectionOrder, VenuePositionSnapshot, VenueTwapHistoryEntry,
+        VenueTwapParams, VenueTwapStatus,
     },
     plugin::{
         BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueLiveOptions,
@@ -470,6 +473,16 @@ impl VenueExtension for HyperliquidExtension {
         instrument: &InstrumentAny,
         params: VenueTwapParams,
     ) -> VenueResult<u64> {
+        self.submit_native_twap_with_pre_send_deadline(instrument, params, None)
+            .await
+    }
+
+    async fn submit_native_twap_with_pre_send_deadline(
+        &self,
+        instrument: &InstrumentAny,
+        params: VenueTwapParams,
+        pre_send_deadline: Option<Duration>,
+    ) -> VenueResult<u64> {
         if !matches!(
             instrument,
             InstrumentAny::CryptoPerpetual(_) | InstrumentAny::CurrencyPair(_)
@@ -506,8 +519,16 @@ impl VenueExtension for HyperliquidExtension {
                 randomize: params.randomize,
             },
         };
+        let ws_deadline = pre_send_deadline.map(|remaining| {
+            let instant = tokio::time::Instant::now()
+                .checked_add(remaining)
+                .unwrap_or_else(tokio::time::Instant::now);
+            (instant, OrderDenial::QuoteStale)
+        });
         let response = post_native_action_response(
-            handle.post_extension_action(&action).await,
+            handle
+                .post_extension_action_with_pre_send_deadline(&action, ws_deadline)
+                .await,
             "twapOrder",
             "twap_order_rejected",
             twap_submit_unknown,
@@ -1169,6 +1190,112 @@ impl VenueExtension for HyperliquidExtension {
             open_orders.extend(parsed);
         }
         Ok(open_orders)
+    }
+
+    async fn query_open_orders_for_emergency(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<EmergencyOpenOrdersSnapshot> {
+        let handle = self.require_exec_handle()?;
+        let http = self.http_client();
+
+        let mut coverage_errors = Vec::new();
+        let mut dexes: std::collections::BTreeSet<Option<String>> =
+            std::collections::BTreeSet::new();
+        // Always probe default DEX ("") plus every known cached perp DEX even if full DEX
+        // discovery (`allPerpMetas` / `perpDexs`) is degraded during an emergency nuke.
+        dexes.insert(None);
+        let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
+            std::collections::HashMap::with_capacity(instruments.len());
+        for inst in instruments {
+            if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                dexes.insert(Self::dex_for_instrument(inst));
+            }
+            by_coin.insert(inst.raw_symbol().inner(), inst);
+        }
+
+        match timeout(
+            OPEN_ORDERS_DEX_TIMEOUT,
+            http.info_authoritative_perp_dex_names(),
+        )
+        .await
+        {
+            Ok(Ok(authoritative_dexes)) => {
+                dexes.extend(authoritative_dexes);
+            }
+            Ok(Err(err)) => {
+                coverage_errors.push(format!(
+                    "Authoritative venue open-orders DEX discovery failed: {}",
+                    map_transport_error(err)
+                ));
+            }
+            Err(_) => {
+                coverage_errors
+                    .push("Authoritative venue open-orders DEX discovery timed out".to_owned());
+            }
+        }
+
+        let per_dex_timeout = if dexes.len() > 40 {
+            OPEN_ORDERS_DEX_TIMEOUT + Duration::from_secs(OPEN_ORDERS_MAX_CONCURRENCY as u64)
+        } else {
+            OPEN_ORDERS_DEX_TIMEOUT
+        };
+        let mut results: Vec<(Option<String>, VenueResult<Value>)> =
+            stream::iter(dexes.into_iter().map(|dex| {
+                let handle = &handle;
+                async move {
+                    let dex_label = dex.clone().unwrap_or_else(|| "default".to_owned());
+                    let res = match timeout(
+                        per_dex_timeout,
+                        handle.frontend_open_orders(dex.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(err)) => Err(map_transport_error(err)),
+                        Err(_) => Err(VenueError::Transport {
+                            venue: *HYPERLIQUID_VENUE,
+                            message: format!(
+                                "Hyperliquid frontendOpenOrders query timed out for dex '{dex_label}'"
+                            ),
+                        }),
+                    };
+                    (dex, res)
+                }
+            }))
+            .buffer_unordered(OPEN_ORDERS_MAX_CONCURRENCY)
+            .collect()
+            .await;
+
+        results.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut open_orders = Vec::new();
+        let mut seen_oids = HashSet::new();
+        for (dex, res) in results {
+            let dex_label = dex.as_deref().unwrap_or("default");
+            match res {
+                Ok(response) => {
+                    match parse_frontend_open_orders(response, &by_coin, &mut seen_oids) {
+                        Ok(parsed) => open_orders.extend(parsed),
+                        Err(err) => {
+                            coverage_errors.push(format!(
+                                "Authoritative venue open-orders parse failed for dex '{dex_label}': {err}"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    coverage_errors.push(format!(
+                        "Authoritative venue open-orders query failed for dex '{dex_label}': {err}"
+                    ));
+                }
+            }
+        }
+
+        Ok(EmergencyOpenOrdersSnapshot {
+            orders: open_orders,
+            coverage_errors,
+        })
     }
 
     async fn cancel_venue_order(

@@ -13,13 +13,13 @@ use std::{
 };
 
 use nautilus_common::actor::{DataActor, DataActorNative};
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
-        OrderRejected, OrderUpdated,
+        OrderPendingUpdate, OrderRejected, OrderUpdated,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
     orders::{Order, OrderAny},
@@ -31,7 +31,10 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{risk_gate::RiskAdmissionGate, risk_store::OrderIntentStore};
+use crate::{
+    risk_gate::{AmendEventMatch, RiskAdmissionGate},
+    risk_store::OrderIntentStore,
+};
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
@@ -77,11 +80,16 @@ pub struct ManualDeskWaiters {
     inner: Rc<RefCell<WaitersInner>>,
 }
 
+struct PendingModifyWaiter {
+    tx: oneshot::Sender<ManualActionAck>,
+    command_id: Option<UUID4>,
+}
+
 #[derive(Default)]
 struct WaitersInner {
     order_acks: HashMap<ClientOrderId, oneshot::Sender<ManualOrderAck>>,
     cancel_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
-    modify_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
+    modify_acks: HashMap<ClientOrderId, PendingModifyWaiter>,
 }
 
 impl fmt::Debug for ManualDeskWaiters {
@@ -130,10 +138,13 @@ impl ManualDeskWaiters {
         client_order_id: ClientOrderId,
     ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .borrow_mut()
-            .modify_acks
-            .insert(client_order_id, tx);
+        self.inner.borrow_mut().modify_acks.insert(
+            client_order_id,
+            PendingModifyWaiter {
+                tx,
+                command_id: None,
+            },
+        );
         rx
     }
 
@@ -148,8 +159,20 @@ impl ManualDeskWaiters {
             );
         }
         let (tx, rx) = oneshot::channel();
-        inner.modify_acks.insert(client_order_id, tx);
+        inner.modify_acks.insert(
+            client_order_id,
+            PendingModifyWaiter {
+                tx,
+                command_id: None,
+            },
+        );
         Ok(rx)
+    }
+
+    pub fn bind_modify_command_id(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
+        if let Some(waiter) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id) {
+            waiter.command_id = Some(command_id);
+        }
     }
 
     pub fn cancel_modify(&self, client_order_id: &ClientOrderId) {
@@ -169,8 +192,42 @@ impl ManualDeskWaiters {
     }
 
     pub fn resolve_modify(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
-        if let Some(tx) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
-            let _ = tx.send(ack);
+        if let Some(waiter) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
+            let _ = waiter.tx.send(ack);
+        }
+    }
+
+    pub fn resolve_modify_for_update(&self, event: &OrderUpdated) {
+        let mut inner = self.inner.borrow_mut();
+        let matches = inner
+            .modify_acks
+            .get(&event.client_order_id)
+            .is_some_and(|waiter| match (waiter.command_id, event.causation_id) {
+                (Some(expected), Some(ev)) => expected == ev,
+                (Some(_), None) => event.reconciliation,
+                (None, _) => true,
+            });
+        if matches && let Some(waiter) = inner.modify_acks.remove(&event.client_order_id) {
+            let _ = waiter.tx.send(ManualActionAck::Confirmed);
+        }
+    }
+
+    pub fn resolve_modify_for_reject(
+        &self,
+        client_order_id: &ClientOrderId,
+        causation_id: Option<UUID4>,
+        ack: ManualActionAck,
+    ) {
+        let mut inner = self.inner.borrow_mut();
+        let matches = inner
+            .modify_acks
+            .get(client_order_id)
+            .is_some_and(|waiter| match waiter.command_id {
+                Some(expected) => causation_id == Some(expected),
+                None => true,
+            });
+        if matches && let Some(waiter) = inner.modify_acks.remove(client_order_id) {
+            let _ = waiter.tx.send(ack);
         }
     }
 }
@@ -533,25 +590,67 @@ nautilus_strategy!(VeloManualDesk, {
         );
     }
 
+    fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
+        if let Some(command_id) = event.causation_id {
+            self.risk_gate
+                .bind_amend_command_id(&event.client_order_id, command_id);
+            self.waiters
+                .bind_modify_command_id(&event.client_order_id, command_id);
+        }
+    }
+
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        self.risk_gate.release_amend_overlap(&event.client_order_id);
-        self.waiters
-            .resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
+        match self.risk_gate.try_release_amend_overlap_for_update(&event) {
+            AmendEventMatch::Matched => {
+                self.waiters
+                    .resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
+            }
+            AmendEventMatch::Mismatch => {}
+            AmendEventMatch::NoReservation => {
+                self.waiters.resolve_modify_for_update(&event);
+            }
+        }
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
-        self.risk_gate.release_amend_overlap(&event.client_order_id);
-        self.waiters.resolve_modify(
+        let ack = ManualActionAck::Rejected(event.reason.to_string());
+        match self.risk_gate.try_release_amend_overlap_for_reject(
             &event.client_order_id,
-            ManualActionAck::Rejected(event.reason.to_string()),
-        );
+            event.causation_id,
+            event.venue_order_id,
+        ) {
+            AmendEventMatch::Matched => {
+                self.waiters.resolve_modify(&event.client_order_id, ack);
+            }
+            AmendEventMatch::Mismatch => {}
+            AmendEventMatch::NoReservation => {
+                self.waiters.resolve_modify_for_reject(
+                    &event.client_order_id,
+                    event.causation_id,
+                    ack,
+                );
+            }
+        }
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
-        self.risk_gate.release_amend_overlap(&event.client_order_id);
-        self.waiters.resolve_modify(
+        let ack = ManualActionAck::Rejected(event.reason.to_string());
+        match self.risk_gate.try_release_amend_overlap_for_reject(
             &event.client_order_id,
-            ManualActionAck::Rejected(event.reason.to_string()),
-        );
+            event.causation_id,
+            event.venue_order_id,
+        ) {
+            AmendEventMatch::Matched => {
+                self.waiters.resolve_modify(&event.client_order_id, ack);
+            }
+            AmendEventMatch::Mismatch => {}
+            AmendEventMatch::NoReservation => {
+                self.waiters.resolve_modify_for_reject(
+                    &event.client_order_id,
+                    event.causation_id,
+                    ack,
+                );
+            }
+        }
     }
 });

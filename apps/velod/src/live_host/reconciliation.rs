@@ -215,6 +215,80 @@ impl LiveNodeContext {
         Ok(self.recovery_status_async().await)
     }
 
+    /// Persists a confirmed zero-send or venue-rejected native TWAP rejection to SQLite,
+    /// strictly awaiting and verifying that `resolve_native_rejected` committed to that exact
+    /// SQLite row BEFORE clearing `strategy_pending_native_twaps` and releasing `twap_cid`.
+    ///
+    /// If `resolve_native_rejected` fails to commit even after bounded retry, preserves
+    /// `OutcomeUnknown` pending reconciliation (keeping `strategy_pending_native_twaps` and
+    /// fail-closed unknown TWAP risk exposure intact) instead of silently ignoring the write
+    /// error.
+    #[expect(clippy::too_many_arguments)]
+    async fn finalize_confirmed_rejected_native_twap(
+        &self,
+        inst: &InstrumentAny,
+        twap_cid: ClientOrderId,
+        attempt_seq: Option<i64>,
+        qty: Quantity,
+        ref_px: nautilus_model::types::Price,
+        reduce_only: bool,
+        reason: &str,
+    ) -> Result<(), String> {
+        const MAX_REJECT_PERSIST_ATTEMPTS: usize = 3;
+        if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
+            let mut last_err = None;
+            for attempt in 0..MAX_REJECT_PERSIST_ATTEMPTS {
+                let res = {
+                    let _guard = self.enter_blocking_db_op();
+                    let db_for_write = db.clone();
+                    let reason_owned = reason.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        db_for_write.resolve_native_rejected(seq, &reason_owned)
+                    })
+                    .await
+                };
+                match res {
+                    Ok(Ok(())) => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        last_err = Some(err.to_string());
+                    }
+                    Err(join_err) => {
+                        last_err = Some(format!("rejection persistence task failed: {join_err}"));
+                    }
+                }
+                if attempt + 1 < MAX_REJECT_PERSIST_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            if let Some(err_msg) = last_err {
+                // Fail-closed: SQLite did NOT commit the rejection row, so preserve
+                // `OutcomeUnknown` pending reconciliation and keep exposure reserved.
+                if !reduce_only {
+                    let unknown_cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str());
+                    if unknown_cid != twap_cid {
+                        self.risk_gate.release(&twap_cid);
+                    }
+                    self.risk_gate.mark_native_twap_unknown(
+                        crate::risk_gate::UnknownNativeTwapInput {
+                            cid: unknown_cid,
+                            attempt_seq: Some(seq),
+                            instrument_id: inst.id(),
+                            qty: Some(qty.as_decimal()),
+                            fallback_ref_px: ref_px.as_decimal(),
+                        },
+                    );
+                }
+                return Err(err_msg);
+            }
+            self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+        }
+        self.risk_gate.release(&twap_cid);
+        Ok(())
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(super) async fn execute_native_twap(
         &self,
@@ -232,13 +306,15 @@ impl LiveNodeContext {
             OrderSide::Buy => q.ask_price,
             _ => q.bid_price,
         });
-        let ref_px = ref_px_opt.unwrap_or_else(|| inst.price_increment());
+        let mut ref_px = ref_px_opt.unwrap_or_else(|| inst.price_increment());
 
         // Check risk, fresh two-sided orderbook / wide-spread price protection, and per-leg
         // submit rate limit BEFORE recording a native recovery attempt so denied TWAPs never
         // leave stale unconfirmed rows in `query recovery`. Opening native TWAPs MUST NOT bypass
         // quote freshness or wide-spread checks via a fallback price (confirmed non-reversing
         // `reduce_only` TWAPs remain exempt inside `check_opening_price_protection`).
+        // Note: current Velo native `twapOrder` requests do not carry a limit price field and
+        // cannot prove enforcement of the user-configured adverse deviation cap.
         let twap_cid =
             ClientOrderId::from(format!("TWAP-{}", nautilus_core::UUID4::new()).as_str());
         let proposed = crate::risk_gate::ProposedRiskOrder {
@@ -303,8 +379,71 @@ impl LiveNodeContext {
                 .insert(seq, (owner, inst.id()));
         }
 
+        // Post-SQLite pre-send re-validation: SQLite WAL write contention can delay commit past
+        // the quote freshness budget or while spread/connection/exposure changes. Re-validate
+        // strictly BEFORE calling the venue so stale/wide/disconnected/over-limit opening TWAPs
+        // perform ZERO venue sends and cleanly resolve their persisted native attempt row.
+        let pre_send_freshness = if self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| !g.state().ready)
+        {
+            Err(CommandError::new(
+                "execution_disconnected",
+                "Execution client is disconnected; refusing order submission.",
+            ))
+        } else {
+            let post_quote = self.cache.borrow().quote(&inst.id()).copied().or(quote);
+            let post_ref_px_opt = post_quote.map(|q| match side {
+                OrderSide::Buy => q.ask_price,
+                _ => q.bid_price,
+            });
+            if let Some(px) = post_ref_px_opt {
+                ref_px = px;
+            }
+            let post_book = self.order_book_freshness(inst.id(), post_quote);
+            let cache = self.cache.borrow();
+            self.risk_gate.recheck_native_twap_pre_send(
+                &cache,
+                twap_cid,
+                inst.id(),
+                side,
+                qty.as_decimal(),
+                post_ref_px_opt.map(|px| px.as_decimal()),
+                reduce_only,
+                &post_book,
+            )
+        };
+        let remaining_freshness = match pre_send_freshness {
+            Ok(remaining) => remaining,
+            Err(err) => {
+                let reason = format!("pre_send_rejected:{}:{}", err.code, err.message);
+                if let Err(journal_err) = self
+                    .finalize_confirmed_rejected_native_twap(
+                        inst,
+                        twap_cid,
+                        attempt_seq,
+                        qty,
+                        ref_px,
+                        reduce_only,
+                        &reason,
+                    )
+                    .await
+                {
+                    return Err(CommandError::new(
+                        "journal_error",
+                        format!(
+                            "Native TWAP was not sent ({}) but failed to persist rejection to SQLite; preserving OutcomeUnknown pending reconciliation: {journal_err}",
+                            err.message
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+
         match ext
-            .submit_native_twap(
+            .submit_native_twap_with_pre_send_deadline(
                 inst,
                 VenueTwapParams {
                     side,
@@ -313,6 +452,7 @@ impl LiveNodeContext {
                     reduce_only,
                     randomize,
                 },
+                remaining_freshness,
             )
             .await
         {
@@ -377,21 +517,30 @@ impl LiveNodeContext {
                             },
                         );
                     }
+                    Err(venue_err_to_cmd(err))
                 } else {
-                    if let Some(seq) = attempt_seq {
-                        self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
+                    let reason = err.to_string();
+                    if let Err(journal_err) = self
+                        .finalize_confirmed_rejected_native_twap(
+                            inst,
+                            twap_cid,
+                            attempt_seq,
+                            qty,
+                            ref_px,
+                            reduce_only,
+                            &reason,
+                        )
+                        .await
+                    {
+                        return Err(CommandError::new(
+                            "journal_error",
+                            format!(
+                                "Native TWAP was rejected ({reason}) but failed to persist rejection to SQLite; preserving OutcomeUnknown pending reconciliation: {journal_err}"
+                            ),
+                        ));
                     }
-                    self.risk_gate.release(&twap_cid);
-                    if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
-                        let _guard = self.enter_blocking_db_op();
-                        let reason = err.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            db.resolve_native_rejected(seq, &reason)
-                        })
-                        .await;
-                    }
+                    Err(venue_err_to_cmd(err))
                 }
-                Err(venue_err_to_cmd(err))
             }
         }
     }

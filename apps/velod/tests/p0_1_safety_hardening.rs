@@ -806,6 +806,8 @@ fn read_paused_from_sqlite(db_path: &Path) -> bool {
 
 #[path = "p0_1_safety_hardening/round1_regressions.rs"]
 mod round1_regressions;
+#[path = "p0_1_safety_hardening/round2_regressions.rs"]
+mod round2_regressions;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pillar1_velod_connect_precheck_preserves_db_and_wal_bytes_across_3_checkpoints() {

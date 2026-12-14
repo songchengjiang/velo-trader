@@ -20,11 +20,12 @@ use std::{
 };
 
 use nautilus_common::cache::Cache;
-use nautilus_core::Params;
+use nautilus_core::{Params, UUID4};
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TradingState},
-    identifiers::{ClientOrderId, InstrumentId},
+    events::OrderUpdated,
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
 };
@@ -41,6 +42,32 @@ use crate::{
     },
     risk_store::{AccountRiskSettings, RiskLimitUpdate, RiskStateStore},
 };
+
+/// Result of correlating an `OrderUpdated` / `OrderModifyRejected` / `OrderModifyDenied` event
+/// against an active in-flight amend overlap reservation in [`RiskAdmissionGate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmendEventMatch {
+    /// Event strictly matched the active in-flight amend target/command; overlap reservation was
+    /// released and the modify waiter may be settled.
+    Matched,
+    /// An active in-flight amend exists for this `client_order_id`, but the event describes an
+    /// unrelated/stale state or different modify command (e.g. reconciliation for pre-amend order,
+    /// compensating shrink, or stale rejection); keep both reservation and waiter intact.
+    Mismatch,
+    /// No active amend overlap reservation exists for this `client_order_id`.
+    NoReservation,
+}
+
+#[derive(Clone, Debug)]
+struct AmendOverlapReservation {
+    instrument_id: InstrumentId,
+    overlap_notional: Decimal,
+    token: u64,
+    target_total_qty: Decimal,
+    target_price: Option<Decimal>,
+    pre_amend_venue_order_id: Option<VenueOrderId>,
+    modify_command_id: Option<UUID4>,
+}
 
 /// Default quote freshness budget for live opening price protection (10 seconds).
 pub const DEFAULT_QUOTE_FRESHNESS_BUDGET: Duration = Duration::from_secs(10);
@@ -482,9 +509,10 @@ struct RiskGateState {
     /// In-flight or backtest-buffered opening reservations keyed by `ClientOrderId`.
     reservations: HashMap<ClientOrderId, (InstrumentId, Decimal)>,
     /// Worst-case simultaneous cancel-replace / amend overlap exposure reservations keyed by
-    /// `ClientOrderId`, tagged with a unique monotonic amend sequence token so concurrent amends
-    /// on the same CID are strictly serialized and stale callers can never release a newer amend.
-    amend_overlaps: HashMap<ClientOrderId, (InstrumentId, Decimal, u64)>,
+    /// `ClientOrderId`, tagged with a unique monotonic amend sequence token, target post-amend
+    /// state, pre-amend venue order ID, and originating `ModifyOrder` command ID so unrelated
+    /// updates/rejections can never prematurely release exposure or settle the wrong modify.
+    amend_overlaps: HashMap<ClientOrderId, AmendOverlapReservation>,
     /// Monotonic token counter for serialized per-CID amend overlap reservations.
     next_amend_overlap_seq: u64,
     /// Opening local smart-order parent budget pools keyed by `parent_id`.
@@ -1679,6 +1707,14 @@ impl RiskAdmissionGate {
         }
         let settings = guard.config.settings.clone();
 
+        let existing_order = cache.order(&client_order_id);
+        let pre_amend_filled = existing_order
+            .as_ref()
+            .map_or(Decimal::ZERO, |o| o.filled_qty().as_decimal());
+        let pre_amend_venue_order_id = existing_order.as_deref().and_then(Order::venue_order_id);
+        let target_total_qty = (pre_amend_filled + new_leaves_qty).normalize();
+        let target_price = (new_price > Decimal::ZERO).then(|| new_price.normalize());
+
         let confirmed_reduce = reduce_only
             && is_confirmed_non_reversing_reduce_only(
                 cache,
@@ -1690,9 +1726,18 @@ impl RiskAdmissionGate {
         if confirmed_reduce {
             guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
             let token = guard.next_amend_overlap_seq;
-            guard
-                .amend_overlaps
-                .insert(client_order_id, (instrument_id, Decimal::ZERO, token));
+            guard.amend_overlaps.insert(
+                client_order_id,
+                AmendOverlapReservation {
+                    instrument_id,
+                    overlap_notional: Decimal::ZERO,
+                    token,
+                    target_total_qty,
+                    target_price,
+                    pre_amend_venue_order_id,
+                    modify_command_id: None,
+                },
+            );
             return Ok(token);
         }
 
@@ -1710,9 +1755,18 @@ impl RiskAdmissionGate {
         if reduce_only {
             guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
             let token = guard.next_amend_overlap_seq;
-            guard
-                .amend_overlaps
-                .insert(client_order_id, (instrument_id, Decimal::ZERO, token));
+            guard.amend_overlaps.insert(
+                client_order_id,
+                AmendOverlapReservation {
+                    instrument_id,
+                    overlap_notional: Decimal::ZERO,
+                    token,
+                    target_total_qty,
+                    target_price,
+                    pre_amend_venue_order_id,
+                    modify_command_id: None,
+                },
+            );
             return Ok(token);
         }
 
@@ -1782,10 +1836,98 @@ impl RiskAdmissionGate {
 
         guard.next_amend_overlap_seq = guard.next_amend_overlap_seq.saturating_add(1);
         let token = guard.next_amend_overlap_seq;
-        guard
-            .amend_overlaps
-            .insert(client_order_id, (instrument_id, new_notional, token));
+        guard.amend_overlaps.insert(
+            client_order_id,
+            AmendOverlapReservation {
+                instrument_id,
+                overlap_notional: new_notional,
+                token,
+                target_total_qty,
+                target_price,
+                pre_amend_venue_order_id,
+                modify_command_id: None,
+            },
+        );
         Ok(token)
+    }
+
+    /// Binds the originating Nautilus `ModifyOrder` command ID (from `OrderPendingUpdate`) onto
+    /// the active in-flight amend overlap reservation for strict event correlation.
+    pub fn bind_amend_command_id(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        if let Some(entry) = guard.amend_overlaps.get_mut(client_order_id) {
+            entry.modify_command_id = Some(command_id);
+        }
+    }
+
+    /// Strictly correlates an incoming [`OrderUpdated`] against the active in-flight amend overlap
+    /// reservation on `event.client_order_id`, releasing it ONLY when the update actually matches
+    /// the in-flight amend's target post-modify state and originating command identity.
+    pub fn try_release_amend_overlap_for_update(&self, event: &OrderUpdated) -> AmendEventMatch {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(res) = guard.amend_overlaps.get(&event.client_order_id) else {
+            return AmendEventMatch::NoReservation;
+        };
+
+        if let Some(expected_cmd) = res.modify_command_id {
+            match event.causation_id {
+                Some(ev_cmd) if ev_cmd != expected_cmd => return AmendEventMatch::Mismatch,
+                None if !event.reconciliation => return AmendEventMatch::Mismatch,
+                _ => {}
+            }
+        }
+
+        if event.quantity.as_decimal().normalize() != res.target_total_qty {
+            return AmendEventMatch::Mismatch;
+        }
+
+        if let Some(target_px) = res.target_price {
+            let event_px = event
+                .price
+                .or(event.trigger_price)
+                .map(|p| p.as_decimal().normalize());
+            if event_px != Some(target_px) {
+                return AmendEventMatch::Mismatch;
+            }
+        }
+
+        if event.reconciliation
+            && res.pre_amend_venue_order_id.is_some()
+            && event.venue_order_id == res.pre_amend_venue_order_id
+        {
+            return AmendEventMatch::Mismatch;
+        }
+
+        guard.amend_overlaps.remove(&event.client_order_id);
+        AmendEventMatch::Matched
+    }
+
+    /// Strictly correlates an incoming `OrderModifyRejected` or `OrderModifyDenied` against the
+    /// active in-flight amend overlap reservation on `client_order_id`, releasing it ONLY when
+    /// the rejection matches the active modify command/generation.
+    pub fn try_release_amend_overlap_for_reject(
+        &self,
+        client_order_id: &ClientOrderId,
+        causation_id: Option<UUID4>,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> AmendEventMatch {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let Some(res) = guard.amend_overlaps.get(client_order_id) else {
+            return AmendEventMatch::NoReservation;
+        };
+
+        if let Some(expected_cmd) = res.modify_command_id {
+            if causation_id != Some(expected_cmd) {
+                return AmendEventMatch::Mismatch;
+            }
+        } else if let (Some(ev_voi), Some(pre_voi)) = (venue_order_id, res.pre_amend_venue_order_id)
+            && ev_voi != pre_voi
+        {
+            return AmendEventMatch::Mismatch;
+        }
+
+        guard.amend_overlaps.remove(client_order_id);
+        AmendEventMatch::Matched
     }
 
     /// Releases a previously reserved cancel-replace / amend overlap ONLY if the active reservation
@@ -1796,7 +1938,7 @@ impl RiskAdmissionGate {
         if guard
             .amend_overlaps
             .get(client_order_id)
-            .is_some_and(|(_, _, active_token)| *active_token == token)
+            .is_some_and(|entry| entry.token == token)
         {
             guard.amend_overlaps.remove(client_order_id);
         }
@@ -1836,6 +1978,145 @@ impl RiskAdmissionGate {
             book,
             bracket_entry,
         )
+    }
+
+    /// Re-validates an already-admitted native TWAP reservation (`client_order_id`) after SQLite
+    /// persistence commits and strictly before venue dispatch:
+    /// - Re-validates fresh two-sided orderbook quote (`ts_event` age, feed connected, sequence
+    ///   recovered, `max_spread_bps`, zero `mark_price` fallback), keeping confirmed non-reversing
+    ///   `reduce_only` TWAPs exempt against the latest `Cache`.
+    /// - Re-checks opening latches and per-order / market / account exposure for THAT same
+    ///   reservation without double-counting `client_order_id` or double-deducting the submit
+    ///   rate limiter, refreshing `reservations[client_order_id]` with the latest quote notional.
+    /// - Returns the remaining quote freshness lifetime (`Some(Duration)`) so the WebSocket
+    ///   dispatch layer enforces it up to the final pre-socket check.
+    ///
+    /// Note: current Velo native `twapOrder` requests do not carry a limit price field and cannot
+    /// prove enforcement of the user-configured adverse deviation cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if the orderbook became stale/wide/missing/crossed/disconnected,
+    /// an opening latch engaged while blocked on SQLite, or market/account exposure would exceed
+    /// configured limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recheck_native_twap_pre_send(
+        &self,
+        cache: &Cache,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        quantity: Decimal,
+        ref_price: Option<Decimal>,
+        reduce_only: bool,
+        book: &OrderBookFreshness,
+    ) -> Result<Option<Duration>, CommandError> {
+        let mut guard = self.state.lock().expect("risk gate state poisoned");
+        let settings = guard.config.settings.clone();
+        let confirmed_reduce = reduce_only
+            && is_confirmed_non_reversing_reduce_only(cache, instrument_id, side, quantity, None);
+        let price_check = OpeningPriceCheck {
+            instrument_id,
+            side,
+            quantity,
+            worst_exec_price: ref_price.unwrap_or(Decimal::ZERO),
+            reduce_only,
+        };
+        validate_opening_price_protection_locked(
+            &guard,
+            &settings,
+            cache,
+            &price_check,
+            book,
+            None,
+        )?;
+        if confirmed_reduce {
+            return Ok(None);
+        }
+
+        let remaining_freshness = guard.price_freshness_budget.and_then(|budget| {
+            let quote = book.quote?;
+            let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+            let age_ns = book.now_ns.saturating_sub(quote.ts_event.as_u64());
+            Some(Duration::from_nanos(budget_ns.saturating_sub(age_ns)))
+        });
+
+        if reduce_only {
+            return Ok(remaining_freshness);
+        }
+
+        Self::check_opening_latches_locked(&guard)?;
+
+        let new_notional = ref_price
+            .map(|px| (quantity * px).normalize())
+            .filter(|n| *n > Decimal::ZERO)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "risk_price_unbounded",
+                    "Opening native TWAP notional must be positive",
+                )
+            })?;
+
+        if let Some(limit) = settings.max_order_notional
+            && new_notional > limit
+        {
+            return Err(CommandError::new(
+                "risk_order_limit",
+                format!("Order notional {new_notional} exceeds the per-order limit {limit}"),
+            ));
+        }
+
+        if Self::has_any_exposure_limit(&settings) && guard.twap_reconcile_required {
+            return Err(CommandError::new(
+                "risk_market_limit",
+                "Unable to verify active native TWAP exposure from venue; refusing opening native TWAP until TWAP history reconciles",
+            ));
+        }
+
+        if let Some(limit) = settings.max_market_exposure {
+            let (observed, mut active_cids) = observed_market_exposure(cache, instrument_id);
+            active_cids.insert(client_order_id);
+            let reserved =
+                compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id, None)?;
+            let total = observed
+                .checked_add(reserved)
+                .and_then(|v| v.checked_add(new_notional))
+                .ok_or_else(|| CommandError::new("risk_unavailable", "Market exposure overflow"))?;
+            if total > limit {
+                return Err(CommandError::new(
+                    "risk_market_limit",
+                    format!(
+                        "Market exposure exceeds {limit} (venue {observed}, reserved {reserved}, order {new_notional})"
+                    ),
+                ));
+            }
+        }
+
+        if let Some(limit) = settings.max_account_exposure {
+            let (observed, mut active_cids) = observed_account_exposure(cache)?;
+            active_cids.insert(client_order_id);
+            let reserved =
+                compute_total_account_reserved_exposure(&guard, cache, &active_cids, None)?;
+            let total = observed
+                .checked_add(reserved)
+                .and_then(|v| v.checked_add(new_notional))
+                .ok_or_else(|| {
+                    CommandError::new("risk_unavailable", "Account exposure overflow")
+                })?;
+            if total > limit {
+                return Err(CommandError::new(
+                    "risk_account_limit",
+                    format!(
+                        "Account exposure exceeds {limit} (venue {observed}, reserved {reserved}, order {new_notional})"
+                    ),
+                ));
+            }
+        }
+
+        guard
+            .reservations
+            .insert(client_order_id, (instrument_id, new_notional));
+        Ok(remaining_freshness)
     }
 
     /// Records an in-flight or backtest-buffered opening order reservation.
@@ -3525,8 +3806,8 @@ fn compute_total_reserved_exposure(
     let amend_overlap: Decimal = guard
         .amend_overlaps
         .values()
-        .filter(|(inst, _, _)| *inst == instrument_id)
-        .map(|(_, notional, _)| *notional)
+        .filter(|entry| entry.instrument_id == instrument_id)
+        .map(|entry| entry.overlap_notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
     let twap_reserved = compute_twap_exposure(guard, cache, instrument_id)?;
     let parent_reserved =
@@ -3555,7 +3836,7 @@ fn compute_total_account_reserved_exposure(
     let amend_overlap: Decimal = guard
         .amend_overlaps
         .values()
-        .map(|(_, notional, _)| *notional)
+        .map(|entry| entry.overlap_notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
 
     let mut twap_instruments: HashSet<InstrumentId> = HashSet::new();
@@ -5789,5 +6070,267 @@ mod tests {
         let _rx2 = waiters
             .try_register_modify(cid)
             .expect("modify waiter after settlement must succeed");
+    }
+
+    #[test]
+    fn r2_p1_unrelated_order_updated_and_stale_reject_do_not_settle_inflight_amend() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            events::{OrderModifyRejected, OrderPendingUpdate, OrderUpdated},
+            identifiers::VenueOrderId,
+        };
+        use nautilus_trading::strategy::Strategy;
+
+        let btc = make_perp_instrument("BTC-USD-PERP");
+        let mut cache = Cache::default();
+        cache.add_instrument(btc.clone()).unwrap();
+        add_open_long_position(&mut cache, &btc, "0.100", "50000.0");
+
+        let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+            max_account_exposure: Some(Decimal::from(10_000)),
+            ..AccountRiskSettings::default()
+        });
+        let cid = ClientOrderId::from("VELO-R2-AMEND");
+        gate.reserve_amend_overlap_with_token(
+            &cache,
+            cid,
+            btc.id(),
+            OrderSide::Buy,
+            Decimal::new(8, 2),
+            Decimal::from(50_000),
+            false,
+            None,
+        )
+        .unwrap();
+
+        let waiters = crate::manual_desk::ManualDeskWaiters::new();
+        let mut rx = waiters.try_register_modify(cid).unwrap();
+        let mut desk = crate::manual_desk::VeloManualDesk::new(waiters, gate.clone(), None);
+
+        let active_cmd_id = UUID4::new();
+        let mut pending_update = OrderPendingUpdate::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+            btc.id(),
+            cid,
+            Some(AccountId::from("HYPERLIQUID-001")),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            false,
+            Some(VenueOrderId::from("10")),
+        );
+        pending_update.causation_id = Some(active_cmd_id);
+        desk.on_order_pending_update(pending_update);
+
+        // 1. Stale reconciliation OrderUpdated describing pre-amend order (0.010 @ 50000, oid 10)
+        desk.on_order_updated(OrderUpdated::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+            btc.id(),
+            cid,
+            Quantity::from("0.010"),
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            true,
+            Some(VenueOrderId::from("10")),
+            Some(AccountId::from("HYPERLIQUID-001")),
+            Some(Price::from("50000.0")),
+            None,
+            None,
+            false,
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // 2. Compensating shrink OrderUpdated carrying a distinct causation_id (even with same
+        //    qty/price) MUST NOT settle the active user amend.
+        let mut shrink_update = OrderUpdated::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+            btc.id(),
+            cid,
+            Quantity::from("0.080"),
+            UUID4::new(),
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+            false,
+            Some(VenueOrderId::from("11")),
+            Some(AccountId::from("HYPERLIQUID-001")),
+            Some(Price::from("50000.0")),
+            None,
+            None,
+            false,
+        );
+        shrink_update.causation_id = Some(UUID4::new());
+        desk.on_order_updated(shrink_update);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // 3. Stale OrderModifyRejected from an earlier modify (different causation_id) MUST NOT
+        //    settle the active amend or release its overlap reservation.
+        let mut stale_reject = OrderModifyRejected::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+            btc.id(),
+            cid,
+            ustr::Ustr::from("stale modify rejected"),
+            UUID4::new(),
+            UnixNanos::from(4),
+            UnixNanos::from(4),
+            false,
+            Some(VenueOrderId::from("10")),
+            Some(AccountId::from("HYPERLIQUID-001")),
+        );
+        stale_reject.causation_id = Some(UUID4::new());
+        desk.on_order_modify_rejected(stale_reject);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Overlap reservation MUST still block an over-limit opening order (5000 pos + 4000 amend
+        // overlap + 4000 new = 13000 > 10000).
+        let over_limit = ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("VELO-R2-NEW"),
+            instrument_id: btc.id(),
+            reduce_only: false,
+            notional: Some(Decimal::from(4_000)),
+        };
+        assert_eq!(
+            gate.admit(&cache, std::slice::from_ref(&over_limit))
+                .unwrap_err()
+                .code,
+            "risk_account_limit"
+        );
+
+        // 4. Matching OrderUpdated for `active_cmd_id` with target (0.080 @ 50000, oid 12) settles
+        //    the waiter and releases the overlap reservation cleanly.
+        let mut matching_update = OrderUpdated::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID),
+            btc.id(),
+            cid,
+            Quantity::from("0.080"),
+            UUID4::new(),
+            UnixNanos::from(5),
+            UnixNanos::from(5),
+            false,
+            Some(VenueOrderId::from("12")),
+            Some(AccountId::from("HYPERLIQUID-001")),
+            Some(Price::from("50000.0")),
+            None,
+            None,
+            false,
+        );
+        matching_update.causation_id = Some(active_cmd_id);
+        desk.on_order_updated(matching_update);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::manual_desk::ManualActionAck::Confirmed)
+        ));
+        gate.admit(&cache, &[over_limit])
+            .expect("capacity must be restored after correlated amend settles");
+    }
+
+    #[test]
+    fn r2_p1_recheck_native_twap_pre_send_does_not_double_count_limits_or_rate_limit() {
+        let btc = make_perp_instrument("BTC-USD-PERP");
+        let mut cache = Cache::default();
+        cache.add_instrument(btc.clone()).unwrap();
+        let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+            max_market_exposure: Some(Decimal::from(600)),
+            max_account_exposure: Some(Decimal::from(600)),
+            ..AccountRiskSettings::default()
+        });
+        gate.set_order_submit_rate("1/00:00:01").unwrap();
+        let now_ns = 1_700_000_000_000_000_000u64;
+        let fresh_quote = QuoteTick::new(
+            btc.id(),
+            Price::from("49999.0"),
+            Price::from("50001.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            UnixNanos::from(now_ns - 2_000_000_000),
+            UnixNanos::from(now_ns),
+        );
+        let fresh_book = OrderBookFreshness {
+            quote: Some(fresh_quote),
+            now_ns,
+            feed_connected: true,
+            sequence_recovered: true,
+        };
+        let cid = ClientOrderId::from("TWAP-R2-RECHECK");
+        let proposed = ProposedRiskOrder {
+            client_order_id: cid,
+            instrument_id: btc.id(),
+            reduce_only: false,
+            notional: Some(Decimal::from(500)),
+        };
+        let check = OpeningPriceCheck {
+            instrument_id: btc.id(),
+            side: OrderSide::Buy,
+            quantity: Decimal::new(1, 2),
+            worst_exec_price: Decimal::from(50_001),
+            reduce_only: false,
+        };
+        gate.admit_with_price_guard(&cache, &[proposed], &[check], &fresh_book, 1)
+            .expect("initial admission should succeed and spend the single 1/s rate-limit slot");
+
+        // Re-check 1s later with a still-fresh quote MUST NOT double-count `cid`'s own 500
+        // reservation against the 600 limit and MUST NOT fail the 1/s rate limit.
+        let later_fresh_book = OrderBookFreshness {
+            quote: Some(fresh_quote),
+            now_ns: now_ns + 1_000_000_000,
+            feed_connected: true,
+            sequence_recovered: true,
+        };
+        let remaining = gate
+            .recheck_native_twap_pre_send(
+                &cache,
+                cid,
+                btc.id(),
+                OrderSide::Buy,
+                Decimal::new(1, 2),
+                Some(Decimal::from(50_001)),
+                false,
+                &later_fresh_book,
+            )
+            .expect("pre-send recheck must not double-count limits or rate limit");
+        assert!(
+            remaining.is_some_and(|d| d >= Duration::from_secs(6) && d <= Duration::from_secs(8)),
+            "expected ~7s remaining quote freshness, got {remaining:?}"
+        );
+
+        // Once the quote ages past 10s, pre-send recheck MUST reject with reason=stale_quote.
+        let stale_book = OrderBookFreshness {
+            quote: Some(fresh_quote),
+            now_ns: now_ns + 9_000_000_000,
+            feed_connected: true,
+            sequence_recovered: true,
+        };
+        let err = gate
+            .recheck_native_twap_pre_send(
+                &cache,
+                cid,
+                btc.id(),
+                OrderSide::Buy,
+                Decimal::new(1, 2),
+                Some(Decimal::from(50_001)),
+                false,
+                &stale_book,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "risk_price_guard");
+        assert!(
+            err.message.contains("reason=stale_quote"),
+            "{}",
+            err.message
+        );
     }
 }
