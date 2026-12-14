@@ -989,17 +989,60 @@ impl VeloStrategyBridge {
         Ok(rx)
     }
 
-    /// Cancels all open orders owned by this live strategy for `instrument_id`.
+    /// Cancels orders owned by this strategy instance for `instrument_id`.
     ///
     /// # Errors
     ///
-    /// Returns an error if Nautilus `Strategy::cancel_all_orders` fails.
+    /// Returns an error on an unbound target or if any cancellation fails.
     pub fn cancel_all_strategy_orders(
         &mut self,
         instrument_id: InstrumentId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        Strategy::cancel_all_orders(self, instrument_id, None, client_id, false, None)
+        anyhow::ensure!(
+            instrument_id == self.subscriptions.instrument_id,
+            "Instrument outside the strategy binding"
+        );
+        // A venue CancelAllOrders is scoped only to account and instrument.
+        // Without epochs, Nautilus strategy_only resolves individual order IDs.
+        if self.instance_filter.is_none() {
+            return Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None);
+        }
+        // A replacement can share its predecessor's StrategyId. Restrict the
+        // active cache sets by the submission stamp before dispatching by ID.
+        let mut routes = {
+            let cache_rc = DataActorNative::cache_rc(self);
+            let cache = cache_rc.borrow();
+            let id = Some(&instrument_id);
+            let owner = Some(&self.strategy_id);
+            cache
+                .orders_open(None, id, owner, None, None)
+                .into_iter()
+                .chain(cache.orders_inflight(None, id, owner, None, None))
+                .chain(cache.orders_emulated(None, id, owner, None, None))
+                .chain(cache.orders_active_local(None, id, owner, None, None))
+                .filter_map(|order| {
+                    let cid = order.client_order_id();
+                    let route = cache.client_id(&cid).copied();
+                    if matches!((client_id, route), (Some(a), Some(b)) if a != b) {
+                        return None;
+                    }
+                    Some((cid, client_id.or(route)))
+                })
+                .collect::<Vec<_>>()
+        };
+        routes.sort_unstable_by_key(|(cid, _)| *cid);
+        routes.dedup_by_key(|(cid, _)| *cid);
+        let mut errors = Vec::new();
+        for (cid, route) in routes {
+            if self.owns_order(instrument_id, cid)
+                && let Err(err) = Strategy::cancel_order(self, cid, route, None)
+            {
+                errors.push(format!("{cid}: {err}"));
+            }
+        }
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
     }
 
     /// Modifies an open order owned by this live strategy.
@@ -1699,9 +1742,7 @@ impl VeloStrategyBridge {
                         }
                     }
 
-                    if let Err(err) =
-                        Strategy::cancel_all_orders(self, instrument_id, None, None, false, None)
-                    {
+                    if let Err(err) = self.cancel_all_strategy_orders(instrument_id, None) {
                         eprintln!(
                             "velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}"
                         );
