@@ -3489,6 +3489,27 @@ fn drive_manual_replay_smart_orders(
     );
 }
 
+// A resting order can fill before the desk dispatches the cancel on an
+// eligible book. Use the same unconfirmed receipt for one or many orders.
+fn queued_replay_cancels(order_ids: impl IntoIterator<Item = String>) -> CancelBatchResult {
+    let items: Vec<_> = order_ids
+        .into_iter()
+        .map(|order_id| CancelBatchItem {
+            order_id,
+            status: CancelBatchStatus::Unknown,
+            message: Some("Replay cancel queued for the next eligible book".into()),
+        })
+        .collect();
+    CancelBatchResult {
+        canceled: 0,
+        rejected: 0,
+        unknown: items.len(),
+        not_sent: 0,
+        omitted: 0,
+        items,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_backtest_manual_command(
     engine: &mut BacktestEngine,
@@ -3706,10 +3727,22 @@ fn execute_backtest_manual_command(
                         "Different order instrument",
                     ));
                 }
-                drop(
-                    desk.cancel_manual_order(&order, None)
-                        .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
-                );
+                if !order.is_closed() {
+                    drop(
+                        desk.cancel_manual_order(&order, None)
+                            .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
+                    );
+                    result.exchange = Some(ExchangeResult::CancelBatch(queued_replay_cancels([
+                        order_id.to_string(),
+                    ])));
+                    return Ok(result);
+                }
+                if order.status() != OrderStatus::Canceled {
+                    return Err(CommandError::new(
+                        "cancel_failed",
+                        format!("Order {order_id} is already {}", order.status()),
+                    ));
+                }
             } else if replay_smart_orders.borrow().children.contains_key(&cid)
                 || desk
                     .withdraw_replay_manual_orders(instrument.id(), |id| id == cid)
@@ -3727,19 +3760,14 @@ fn execute_backtest_manual_command(
         }
         Action::CancelAll => {
             let kernel = engine.kernel();
-            // Resting orders can still fill before the next eligible book
-            // dispatches CancelAll. Only local withdrawals are final here.
-            let mut items: Vec<CancelBatchItem> = {
+            let mut batch = {
                 let cache = kernel.cache.borrow();
-                cache
-                    .orders_open(None, Some(&instrument.id()), None, None, None)
-                    .into_iter()
-                    .map(|order| CancelBatchItem {
-                        order_id: order.client_order_id().to_string(),
-                        status: CancelBatchStatus::Unknown,
-                        message: Some("Replay cancel queued for the next eligible book".into()),
-                    })
-                    .collect()
+                queued_replay_cancels(
+                    cache
+                        .orders_open(None, Some(&instrument.id()), None, None, None)
+                        .into_iter()
+                        .map(|order| order.client_order_id().to_string()),
+                )
             };
             let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
             let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
@@ -3752,25 +3780,19 @@ fn execute_backtest_manual_command(
             let withdrawn = desk.withdraw_replay_manual_orders(instrument.id(), |cid| {
                 !smart_orders.children.contains_key(&cid)
             });
-            let unknown = items.len();
-            if unknown > 0 {
+            if batch.unknown > 0 {
                 desk.cancel_all_manual_orders(instrument.id(), None)
                     .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
             }
-            let canceled = withdrawn.len();
-            items.extend(withdrawn.into_iter().map(|cid| CancelBatchItem {
-                order_id: cid.to_string(),
-                status: CancelBatchStatus::Canceled,
-                message: None,
-            }));
-            result.exchange = Some(ExchangeResult::CancelBatch(CancelBatchResult {
-                canceled,
-                rejected: 0,
-                unknown,
-                not_sent: 0,
-                omitted: 0,
-                items,
-            }));
+            batch.canceled = withdrawn.len();
+            batch
+                .items
+                .extend(withdrawn.into_iter().map(|cid| CancelBatchItem {
+                    order_id: cid.to_string(),
+                    status: CancelBatchStatus::Canceled,
+                    message: None,
+                }));
+            result.exchange = Some(ExchangeResult::CancelBatch(batch));
             return Ok(result);
         }
         _ => {}

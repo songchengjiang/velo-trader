@@ -195,8 +195,9 @@ async fn cancel_batch(
     canceled: &[ClientOrderId],
     pending: &[ClientOrderId],
 ) {
-    let ExchangeResult::CancelBatch(report) = command(host, expr).await.unwrap() else {
-        panic!()
+    let receipt = command(host, expr).await.unwrap();
+    let ExchangeResult::CancelBatch(report) = receipt else {
+        panic!("expected cancellation statuses for {expr}, got {receipt:?}")
     };
     assert_eq!(report.canceled, canceled.len());
     assert_eq!(report.unknown, pending.len());
@@ -257,6 +258,7 @@ async fn paused_replay() -> (BacktestHostHandle, RiskAdmissionGate) {
                 (151, [100.0; 2]),
                 (226, [80.0, 100.0]),
                 (301, [80.0, 100.0]),
+                (376, [80.0, 100.0]),
             ],
         ),
         cfg,
@@ -308,6 +310,75 @@ fn paused_single_cancel_releases_once_and_never_dispatches() {
         gate.release(&cid);
         assert!(budget_available(&gate, BTC));
     });
+}
+
+#[test]
+fn paused_single_resting_cancel_can_lose_to_a_fill_before_the_deadline() {
+    run_test(async {
+        let (mut host, cid) = queue_resting_cancel(90).await;
+        host.resume().await.unwrap();
+        pause_after(&host, 6).await; // 226 ms, before the cancel is eligible at 251 ms.
+        assert_eq!(host.snapshot().orders[0].order_status, OrderStatus::Filled);
+        assert_eq!(
+            command(&host, &format!("cancel {cid}"))
+                .await
+                .unwrap_err()
+                .code,
+            "cancel_failed"
+        );
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        let snapshot = host.snapshot();
+        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Filled);
+        assert_eq!(snapshot.fills.len(), 1);
+        assert_eq!(snapshot.fills[0].client_order_id, Some(cid));
+    });
+}
+
+#[test]
+fn paused_single_resting_cancel_waits_for_an_eligible_book() {
+    run_test(async {
+        let (mut host, cid) = queue_resting_cancel(70).await;
+        host.resume().await.unwrap();
+        pause_after(&host, 6).await; // 226 ms, still inside the 100 ms latency window.
+        assert_eq!(
+            host.snapshot().orders[0].order_status,
+            OrderStatus::Accepted
+        );
+        host.resume().await.unwrap();
+        pause_after(&host, 8).await; // 301 ms, first book after the 251 ms deadline.
+        assert_eq!(
+            host.snapshot().orders[0].order_status,
+            OrderStatus::Canceled
+        );
+        let ExchangeResult::Cancel(confirmed) =
+            command(&host, &format!("cancel {cid}")).await.unwrap()
+        else {
+            panic!("expected an acknowledged cancellation")
+        };
+        assert_eq!(confirmed.order_id, cid.to_string());
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        let snapshot = host.snapshot();
+        assert_eq!(snapshot.orders[0].client_order_id, Some(cid));
+        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Canceled);
+        assert!(snapshot.fills.is_empty());
+    });
+}
+
+async fn queue_resting_cancel(limit: u64) -> (BacktestHostHandle, ClientOrderId) {
+    let (host, _) = paused_replay().await;
+    let cid = submit(&host, &format!("limit buy 0.0100 at {limit}"), BTC).await;
+    host.resume().await.unwrap();
+    pause_after(&host, 4).await; // 151 ms
+    let resting = host.snapshot();
+    assert_eq!(resting.orders[0].client_order_id, Some(cid));
+    assert_eq!(resting.orders[0].order_status, OrderStatus::Accepted);
+    cancel_batch(&host, &format!("cancel {cid}"), &[], &[cid]).await;
+    let queued = host.snapshot();
+    assert_eq!(queued.orders[0].order_status, OrderStatus::Accepted);
+    assert!(queued.fills.is_empty());
+    (host, cid)
 }
 
 #[test]

@@ -947,7 +947,26 @@ fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
         assert!(Instant::now() < deadline, "order was not accepted: {event}");
         std::thread::sleep(Duration::from_millis(25));
     };
-    daemon.cli(&format!("cancel {venue_id} for btc"));
+    let output = daemon.run_cli(&format!("cancel {venue_id} for btc"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stdout.contains("velo: incomplete"), "{stdout}");
+    assert!(
+        stdout.contains("UNKNOWN") && !stdout.contains("CANCELED"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Replay cancel queued"), "{stdout}");
+    assert!(
+        stderr.contains("Some cancellations did not complete"),
+        "{stderr}"
+    );
+    let receipt = daemon.event("command_result");
+    let batch = &receipt["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], 0, "{receipt}");
+    assert_eq!(batch["unknown"], 1, "{receipt}");
+    assert_eq!(batch["items"][0]["order_id"], venue_id, "{receipt}");
+    assert_eq!(batch["items"][0]["status"], "unknown", "{receipt}");
     let finished = daemon.event("replay_finished");
     assert_eq!(finished["status"]["state"], "completed", "{finished}");
     let (_, queried) = daemon.cli(&format!("query order {venue_id} for btc"));
