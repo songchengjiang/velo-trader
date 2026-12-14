@@ -977,8 +977,8 @@ pub fn decode_request_payload(
         }
         TYPE_QUERY_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            context.session()?;
             let parsed: WireQueryResultPayload = decode_msgpack_exact(payload)?;
+            context.session()?;
             if parsed.stamp != context.stamp {
                 return Err(WireError::StaleResult);
             }
@@ -989,8 +989,8 @@ pub fn decode_request_payload(
         }
         TYPE_TRADE_RESULT => {
             expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            context.session()?;
             let parsed: WireTradeResultPayload = decode_msgpack_exact(payload)?;
+            context.session()?;
             if parsed.stamp != context.stamp {
                 return Err(WireError::StaleResult);
             }
@@ -3332,6 +3332,10 @@ mod tests {
             let decode = |buf: &[u8], ctx: &mut WireContext| {
                 decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], ctx)
             };
+            assert!(matches!(
+                decode(&raw, &mut WireContext::default()),
+                Err(WireError::NotBound)
+            ));
             assert!(matches!(
                 decode(&raw, &mut current),
                 Err(WireError::StaleResult)
