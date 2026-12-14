@@ -17,17 +17,19 @@ use std::{
 };
 use velo_command::{
     binding::{BindingInput, BindingSpec, Role, Targets, normalize_bindings},
-    manifest::RunFile,
+    manifest::{FundingMode, RunFile},
 };
 use velo_engine_core::{
     backtest_host::{
         BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
+        funding::FundingPlan,
     },
     bridge::BridgeSubscriptions,
 };
 
 #[derive(Clone, Debug)]
 pub struct Dataset {
+    funding: FundingMode,
     catalog: Arc<Catalog>,
     pub instruments: Vec<InstrumentAny>,
     pub bindings: Vec<(String, InstrumentId)>,
@@ -113,6 +115,7 @@ impl Dataset {
         ensure!(from < to, "empty trading window");
         catalog.open(data_from.try_into()?, to.try_into()?, &required)?;
         let mut instruments = Vec::new();
+        let funding = run.map_or(FundingMode::Required, |r| r.funding);
         for id in ids {
             let sz = catalog.precision(id, data_from as i64, to as i64)?;
             instruments.push(
@@ -122,6 +125,7 @@ impl Dataset {
             );
         }
         Ok(Self {
+            funding,
             catalog,
             instruments,
             bindings,
@@ -179,6 +183,24 @@ impl Dataset {
 }
 
 impl BacktestDataSource for Dataset {
+    fn binding_ids(&self) -> Vec<String> {
+        self.bindings.iter().map(|(key, _)| key.clone()).collect()
+    }
+    fn funding(&self) -> Result<Option<FundingPlan>> {
+        if self.funding == FundingMode::Disabled {
+            return Ok(None);
+        }
+        // Only a batch host requests settlement inputs. Keep Replay's market
+        // subscriptions, warm-up window and control clock independent of funding.
+        let plan = self.catalog.funding_plan(
+            self.instruments
+                .iter()
+                .map(|i| (i.id(), i.size_precision())),
+            self.from,
+            self.to,
+        )?;
+        Ok(Some(plan))
+    }
     fn record_ledger(&self) -> bool {
         !self.bindings.is_empty()
     }

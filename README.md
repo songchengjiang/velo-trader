@@ -69,6 +69,8 @@ strat status
 
 换用自己的数据时，`--parquet` 指向 Velo 支持的历史 L2 盘口 Parquet 文件，`--strategy` 指向策略 `.ts` 文件。起止时间用 Unix 毫秒，包含起点，截止时间不计入。用 `./target/debug/velo backtest run --help` 查看其他选项。
 
+跨小时持仓的正式回测和寻优需要[离线资金费与结算预言机价表](doc/implementation/hourly-funding.md)。用 `--data-dir` 和 `--symbols BTC,ETH` 或 `--manifest` 提供目录。单个 L2 文件不包含结算证据。仅做免资金费实验时，可给 `bt run` 加 `--funding disabled`，该模式不能参加 `bt opt` 排名。
+
 想边播边看时，在系统终端运行 `./target/debug/velo start --environment replay`，然后在交互窗口输入以下命令。
 
 ```text

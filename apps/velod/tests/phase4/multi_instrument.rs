@@ -4,6 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod boundaries;
+mod funding;
 
 const SOURCE: &str = r#"
 let sent = false;

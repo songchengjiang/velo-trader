@@ -6,7 +6,7 @@ use nautilus_model::{enums::BookType, instruments::InstrumentAny, types::Money};
 use rust_decimal::Decimal;
 use velo_engine_core::backtest_host::{
     BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
-    SimulatedVenueSpec,
+    SimulatedVenueSpec, funding::FundingPlan,
 };
 use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
@@ -52,12 +52,30 @@ pub fn hyperliquid_simulated_venue_spec(
 /// Wraps any [`HistoricalDataDecoder`] as a [`BacktestDataSource`] for `BacktestHostHandle`.
 pub struct ReplayBacktestSource<D> {
     decoder: D,
+    funding: bool,
+    settlements: Option<FundingPlan>,
 }
 
 impl<D: HistoricalDataDecoder + 'static> ReplayBacktestSource<D> {
     #[must_use]
     pub const fn new(decoder: D) -> Self {
-        Self { decoder }
+        Self {
+            decoder,
+            funding: true,
+            settlements: None,
+        }
+    }
+    #[must_use]
+    pub const fn with_funding(mut self, enabled: bool) -> Self {
+        self.funding = enabled;
+        self
+    }
+
+    /// Supply independently verified settlement evidence without replacing L2.
+    #[must_use]
+    pub fn with_settlements(mut self, plan: FundingPlan) -> Self {
+        self.settlements = Some(plan);
+        self
     }
 }
 
@@ -98,6 +116,14 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
 }
 
 impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSource<D> {
+    fn funding(&self) -> anyhow::Result<Option<FundingPlan>> {
+        Ok(self
+            .funding
+            .then(|| self.settlements.clone().unwrap_or_default()))
+    }
+    fn record_ledger(&self) -> bool {
+        self.settlements.is_some()
+    }
     fn instrument(&self) -> &InstrumentAny {
         self.decoder.instrument()
     }

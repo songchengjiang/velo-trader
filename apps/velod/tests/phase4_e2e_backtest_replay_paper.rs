@@ -2,6 +2,12 @@
 //! across headless backtest (`velo-runner run` / `velo backtest run`), `--environment replay`,
 //! and `--environment paper` (`LiveNode` + `add_simulated_exec_client`).
 
+// Synthetic fundingHistory proves settlement before the short BTC windows.
+const FUNDING_CATALOG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/replay/tests/fixtures/short-funding"
+);
+
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -699,6 +705,8 @@ export default VeloStrategy({
     let json = run_cli_bt_json(
         "bt",
         &[
+            "--funding-catalog",
+            FUNDING_CATALOG,
             "--parquet",
             parquet_path.to_str().unwrap(),
             "--from",
@@ -1775,6 +1783,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 3000).to_string();
     let bt_json = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -2000,6 +2010,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -2173,6 +2185,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_po = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -2203,6 +2217,8 @@ export default VeloStrategy({
     assert!(!bt_po_logs.contains(&"post_only_dep_unexpected_ok"));
 
     let bt_risk = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -2409,6 +2425,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_start_final.to_str().unwrap(),
         "--from",
@@ -2717,6 +2735,8 @@ export default VeloStrategy({
     let zfrom_s = (T0 + 10_000).to_string();
     let zto_s = (T0 + 20_000).to_string();
     let bt1 = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -2931,6 +2951,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_ioc = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet_path.to_str().unwrap(),
         "--from",
@@ -3171,6 +3193,8 @@ export default VeloStrategy({
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let in_proc = run_headless_backtest_json(&[
+        "--funding-catalog",
+        FUNDING_CATALOG,
         "--parquet",
         parquet.to_str().unwrap(),
         "--from",

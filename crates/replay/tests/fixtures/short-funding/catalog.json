@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "instruments": [
+    {
+      "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+      "aliases": [
+        "BTC"
+      ],
+      "specs": [
+        {
+          "version": 1,
+          "szDecimals": 5,
+          "from": 1699999200000,
+          "to": 1704085200000
+        }
+      ],
+      "shards": [
+        {
+          "source": "funding",
+          "time_unit": "ms",
+          "path": "BTC-funding.json",
+          "sha256": "1ff18b2dddf472380ba18640c6e1e667dfe793d9cfde0624627caa3a1a78ecc0",
+          "from": 1699999200000,
+          "to": 1704085200000
+        }
+      ]
+    }
+  ]
+}

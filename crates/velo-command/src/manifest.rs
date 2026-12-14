@@ -1,15 +1,36 @@
 //! File entry point shared by the optimizer, runner and replay.
 use crate::binding::BindingSpec;
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FundingMode {
+    #[default]
+    Required,
+    Disabled,
+}
+
+impl std::str::FromStr for FundingMode {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "required" => Ok(Self::Required),
+            "disabled" => Ok(Self::Disabled),
+            _ => Err("funding must be required or disabled".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunFile {
+    #[serde(default)]
+    pub funding: FundingMode,
     pub version: u32,
     pub data_dir: PathBuf,
     pub strategy: PathBuf,
