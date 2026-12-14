@@ -4,7 +4,10 @@
 
 `Catalog::load` reads a JSON object with `version: 1` and an `instruments` array.
 Each entry declares one canonical Hyperliquid perpetual ID, globally unique
-aliases, effective specifications and shards. The synthetic fixture in
+aliases, effective specifications and shards. Full canonical IDs are reserved.
+A legacy alias shaped like an absent market's canonical ID cannot select
+another instrument. An alias that duplicates an entry in the same catalog
+invalidates the load. The synthetic fixture in
 `crates/replay/tests/catalog.rs` writes a complete example including the
 Parquet files and their SHA-256 digests.
 
@@ -75,7 +78,13 @@ The corresponding v1 run file resolves paths relative to its own directory.
 The runner also accepts `params` as an array of `KEY=VALUE` strings,
 `indicators`, `balance`, `max_order_notional`, `max_market_exposure`,
 `latency_ms`, `seed` and `warmup_ms`. Warm-up extends the playback window
-backwards. Supply both time bounds for optimization. The output manifest
+backwards for market state and indicators only. The interval
+`[from - warmup_ms, from)` updates the exchange, books, quotes, trades, bars
+and native and custom indicators without market callbacks or order dispatch.
+Only events visible in `[from, to)` count toward frames, trading, fees,
+equity samples and drawdown. Each train, validation and holdout window
+starts with its own account and pre-roll. Supply both time bounds for
+optimization. The output manifest
 reports normalized bindings in binding ID order and a SHA-256 digest of the
 parsed catalog in canonical order, including each shard digest. Changing
 the order of symbols or catalog instruments leaves these values unchanged.
@@ -92,6 +101,10 @@ the instances for controls such as `handover <run-id> to beta for ETH`.
 Each session owns its selection. `use BTC` sets it, `use --clear` clears
 it, and `for ETH` overrides it for one command. Replay keeps the canonical
 ID so a replacement catalog cannot silently redirect an old selection.
+If that ID leaves the run, implicit instrument queries and trades return
+`unknown_instrument` until the user reselects or clears it. A mounted
+strategy whose exact ID or subscriptions would be lost blocks the load.
+The previous dataset, job state and bindings remain available on failure.
 Use `velo --environment replay --stdin` to read a session from a pipe.
 It continues after command errors and returns a failing status at EOF if
 any command failed. A new strategy requires its own explicit market.
@@ -127,6 +140,9 @@ Quote, trade and book payloads begin with a little-endian u16 instrument
 index. Bar payloads begin with a little-endian u16 bar type index. All four
 end with the first eight bytes of SHA-256 over the named MessagePack encoding
 of the session and bar table. This stamp detects stale routing information.
+Replay uses a compact warmup control (type `0x06`, one byte `1` to enter
+or `0` to leave, followed by the same stamp). Between these controls the
+runner updates indicators without invoking market callbacks.
 TradeResult and QueryResult carry the same stamp in their named payloads.
 The runner discards stale results before resolving any promise or query.
 An in-process trade queue carries the originating session ID into settlement.

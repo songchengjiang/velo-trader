@@ -151,10 +151,8 @@ impl VeloStrategySupervisor {
         };
         let from_strategy_id = StrategyId::from(format!("VELO-STRAT-{from_run_id}").as_str());
 
-        let target_selector = explicit_instrument
-            .map(str::to_owned)
-            .unwrap_or_else(|| from_instrument_id.to_string());
-        let target_instrument = self.resolve_instrument(&target_selector)?;
+        let target_instrument =
+            self.resolve_target(explicit_instrument, Some(from_instrument_id))?;
         let target_instrument_id = target_instrument.id();
 
         let target_candle = from_candle_interval.clone();

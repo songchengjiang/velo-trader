@@ -110,6 +110,21 @@ fn range(from: i64, to: i64) -> Result<(), ReplayError> {
 }
 
 impl Catalog {
+    /// Recognize a v1 canonical ID independently of membership in this catalog.
+    /// This namespace stays reserved even when the market has been removed.
+    pub fn canonical_id(name: &str) -> Option<InstrumentId> {
+        let base = name.strip_suffix("-USD-PERP.HYPERLIQUID")?;
+        if base.is_empty()
+            || !base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'_')
+        {
+            return None;
+        }
+        let id = InstrumentId::from_str(name).ok()?;
+        (id.to_string() == name).then_some(id)
+    }
+
     pub fn load(path: &Path) -> Result<Self, ReplayError> {
         let path = path.canonicalize()?;
         let root = path
@@ -124,20 +139,12 @@ impl Catalog {
         let mut entries = BTreeMap::new();
         let mut paths = BTreeSet::new();
         for mut e in raw.instruments {
-            let id = InstrumentId::from_str(&e.instrument_id).map_err(invalid)?;
-            let base = e
-                .instrument_id
-                .strip_suffix("-USD-PERP.HYPERLIQUID")
-                .unwrap_or_default();
-            if base.is_empty()
-                || !base
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'_')
-                || id.to_string() != e.instrument_id
-            {
-                return Err(invalid("noncanonical perpetual"));
+            let id = Self::canonical_id(&e.instrument_id)
+                .ok_or_else(|| invalid("noncanonical perpetual"))?;
+            if entries.contains_key(&id) {
+                return Err(invalid("duplicate instrument"));
             }
-            for name in std::iter::once(&e.instrument_id).chain(&e.aliases) {
+            for name in &e.aliases {
                 if name.is_empty()
                     || name.trim() != name
                     || name.contains('*')
@@ -183,6 +190,15 @@ impl Catalog {
             e.shards.sort_by_key(|s| (s.source, s.interval_ms, s.from));
             entries.insert(id, e);
         }
+        // Older catalogs may list an absent market's full ID as an alias.
+        // Such names are inert in resolve(). Collisions with entries in this
+        // catalog remain invalid regardless of declaration order.
+        if entries
+            .keys()
+            .any(|id| aliases.contains_key(&id.to_string()))
+        {
+            return Err(invalid("ambiguous instrument or alias"));
+        }
         Ok(Self {
             root,
             aliases,
@@ -201,13 +217,15 @@ impl Catalog {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
+    fn entry(&self, id: InstrumentId) -> Result<&Entry, ReplayError> {
+        self.entries
+            .get(&id)
+            .ok_or_else(|| invalid(format!("unknown instrument {id}")))
+    }
+
     pub(crate) fn bounds(&self, id: InstrumentId) -> Result<(i64, i64), ReplayError> {
-        let books = || {
-            self.entries[&id]
-                .shards
-                .iter()
-                .filter(|s| s.source == Source::L2Book)
-        };
+        let entry = self.entry(id)?;
+        let books = || entry.shards.iter().filter(|s| s.source == Source::L2Book);
         Ok((
             books()
                 .map(|s| s.from)
@@ -217,13 +235,17 @@ impl Catalog {
         ))
     }
 
-    pub(crate) fn streams(&self, id: InstrumentId) -> BTreeSet<(Source, Option<i64>)> {
-        self.entries[&id]
+    pub(crate) fn streams(
+        &self,
+        id: InstrumentId,
+    ) -> Result<BTreeSet<(Source, Option<i64>)>, ReplayError> {
+        Ok(self
+            .entry(id)?
             .shards
             .iter()
             .filter(|s| s.source != Source::Funding)
             .map(|s| (s.source, s.interval_ms))
-            .collect()
+            .collect())
     }
 
     pub(crate) fn precision(
@@ -232,7 +254,8 @@ impl Catalog {
         from: i64,
         to: i64,
     ) -> Result<u8, ReplayError> {
-        let sizes = self.entries[&id]
+        let sizes = self
+            .entry(id)?
             .specs
             .iter()
             .filter(|s| s.to > from && s.from < to)
@@ -246,11 +269,13 @@ impl Catalog {
         Ok(*sizes.first().unwrap())
     }
 
+    /// Resolve fresh input. A full ID can only name its own entry.
     pub fn resolve(&self, name: &str) -> Result<InstrumentId, ReplayError> {
-        self.aliases
-            .get(name)
-            .copied()
-            .ok_or_else(|| invalid(format!("unknown instrument {name}")))
+        match Self::canonical_id(name) {
+            Some(id) => self.entries.contains_key(&id).then_some(id),
+            None => self.aliases.get(name).copied(),
+        }
+        .ok_or_else(|| invalid(format!("unknown instrument {name}")))
     }
 
     /// Preflight streams to EOF before exposing any event. Reopen for bounded
@@ -277,7 +302,7 @@ impl Catalog {
             {
                 return Err(invalid("invalid source requirement"));
             }
-            let e = &self.entries[&id];
+            let e = self.entry(id)?;
             let mut shards = e
                 .shards
                 .iter()

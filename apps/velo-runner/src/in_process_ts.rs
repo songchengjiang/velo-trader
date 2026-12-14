@@ -22,7 +22,7 @@ use std::{
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data},
     identifiers::StrategyId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -218,6 +218,7 @@ pub struct InProcessBacktestStepHandlerFactory {
     catalog_bars: BTreeMap<String, BarType>,
     pending_trade_limit: usize,
     guard_config: RuntimeGuardConfig,
+    deferred_start_ns: Option<u64>,
     status_tx: watch::Sender<StrategyStatus>,
 }
 
@@ -240,6 +241,7 @@ impl InProcessBacktestStepHandlerFactory {
             initial_raw_params: BTreeMap::new(),
             catalog_bars: BTreeMap::new(),
             pending_trade_limit: SIMULATED_PENDING_TRADES,
+            deferred_start_ns: None,
             guard_config,
             status_tx,
         }
@@ -255,6 +257,11 @@ impl InProcessBacktestStepHandlerFactory {
 
     pub fn with_catalog_bars(mut self, bars: BTreeMap<String, BarType>) -> Self {
         self.catalog_bars = bars;
+        self
+    }
+
+    pub fn with_catalog_start(mut self, from_ms: Option<u64>) -> Self {
+        self.deferred_start_ns = from_ms.map(|ms| ms * 1_000_000);
         self
     }
 
@@ -367,6 +374,7 @@ impl InProcessBacktestStepHandlerFactory {
         let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
 
         let mut handler = InProcessBacktestStepHandler {
+            deferred_start_ns: self.deferred_start_ns,
             _staged: self.staged,
             runtime,
             emitted_trades,
@@ -454,6 +462,7 @@ impl BacktestStepHandlerFactory for InProcessBacktestStepHandlerFactory {
 
 /// In-process V8 [`BacktestStepHandler`] living strictly on `BacktestEngine`'s OS thread.
 pub struct InProcessBacktestStepHandler {
+    deferred_start_ns: Option<u64>,
     _staged: StagedStrategy,
     // Drop order: `runtime` drops on `BacktestEngine`'s OS thread BEFORE `tokio_rt` and `_staged`.
     runtime: StrategyRuntime,
@@ -496,25 +505,34 @@ impl InProcessBacktestStepHandler {
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = self
+        let logs = self
             .tokio_rt
-            .block_on(self.runtime.start_session(
+            .block_on(self.runtime.initialize_session(
                 session,
                 bar_type,
                 indicator_bars.clone(),
                 build_bar_type_table(bar_type, &indicator_bars),
                 initial_params,
+                self.deferred_start_ns.is_some(),
             ))
             .map_err(io::Error::other)?;
+        self.collect_startup(logs)
+    }
+
+    fn collect_startup(
+        &mut self,
+        mut logs: Vec<String>,
+    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
         let queued = self.drain_emitted_trades();
         self.core.extend_queued_trades(queued);
         let runtime = &mut self.runtime;
         let tokio_rt = &self.tokio_rt;
         let emitted = &self.emitted_trades;
-        let (drain_logs, commands) =
-            self.core.drain_queued_trades(None, 0, &mut |id, result| {
-                Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-            })?;
+        let (drain_logs, commands) = self.core.drain_queued_trades(
+            None,
+            self.deferred_start_ns.unwrap_or_default(),
+            &mut |id, result| Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result),
+        )?;
         logs.extend(drain_logs);
         Ok((logs, commands))
     }
@@ -586,6 +604,34 @@ impl InProcessBacktestStepHandler {
 }
 
 impl BacktestStepHandler for InProcessBacktestStepHandler {
+    fn warmup(&mut self, data: &Data) -> io::Result<()> {
+        let event = match data {
+            Data::BookDeltas(d) if self.callbacks.book_deltas => MarketEvent::BookDeltas(d),
+            Data::Quote(q) if self.callbacks.quote => MarketEvent::Quote(q),
+            Data::Trade(t) if self.callbacks.trade => MarketEvent::Trade(t),
+            Data::Bar(b) if self.callbacks.bar => MarketEvent::Bar(b),
+            _ => return Ok(()),
+        };
+        self.tokio_rt
+            .block_on(self.runtime.process_market(event, true))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        if self.deferred_start_ns.is_some() {
+            let logs = self
+                .tokio_rt
+                .block_on(self.runtime.invoke("on_start", None))
+                .map_err(io::Error::other)?;
+            let (logs, commands) = self.collect_startup(logs)?;
+            self.core.set_startup_commands(commands);
+            self.core.publish_status(&self.status_tx, logs, |_| {});
+            self.deferred_start_ns = None;
+        }
+        Ok(())
+    }
+
     fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
         BacktestStepOutput::default()
     }
@@ -726,6 +772,12 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         trailing_exec_events: Vec<StrategyExecutionEvent>,
         trailing_rejections: Vec<BacktestCommandRejection>,
     ) {
+        if self.deferred_start_ns.is_some() {
+            self.finished = true;
+            self.status_tx
+                .send_modify(|s| s.state = StrategyState::Stopped);
+            return;
+        }
         // Never invoke JS (`on_stop` or trade receipts) after OOM, timeout, cancellation, or fault.
         if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
             return;

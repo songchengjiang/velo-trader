@@ -17,6 +17,7 @@ const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
 struct Books {
     instruments: Vec<InstrumentAny>,
     frames: VecDeque<BacktestDecodedFrame>,
+    warmup_before: u64,
     chunk: usize,
 }
 
@@ -72,6 +73,7 @@ impl Books {
         Self {
             instruments,
             frames,
+            warmup_before: 0,
             chunk: 1,
         }
     }
@@ -97,6 +99,18 @@ impl BacktestDataSource for Books {
 }
 
 impl BacktestDataStream for Books {
+    fn next_warmup_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+        if self
+            .frames
+            .front()
+            .is_some_and(|frame| frame.time_ms < self.warmup_before)
+        {
+            assert_eq!(self.chunk, 1);
+            return self.next_batch();
+        }
+        Ok(None)
+    }
+
     fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
         Ok(self.frames.pop_front())
     }
@@ -454,6 +468,64 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
 }
 
 struct BuyOnce(StrategyId, InstrumentAny);
+
+#[test]
+fn full_id_is_exact_even_when_another_markets_short_name_matches() {
+    let other = test_perp_instrument("btc-USD-PERP.HYPERLIQUID", Currency::USDC());
+    assert!(validate_historical_instrument(&other, "BTC").is_ok());
+    assert!(validate_historical_instrument(&other, BTC).is_err());
+}
+
+#[test]
+fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    cfg.from_ms = 100;
+    cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
+    cfg.risk_gate = RiskAdmissionGate::in_memory(None, Some(Decimal::from(10)));
+    let gate = cfg.risk_gate.clone();
+    let id = StrategyId::from("WARM-1");
+    let mut books = Books::timed(
+        &[BTC],
+        [(1, [5.; 2]), (99, [4.; 2]), (100, [3.; 2]), (200, [3.; 2])],
+    );
+    books.warmup_before = cfg.from_ms;
+    // BuyOnce would submit at 1 ms and fill at 99 ms if pre-roll leaked.
+    cfg.strategies.push(MountedBacktestStrategy {
+        strategy_id: id,
+        handler: MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions {
+                instrument_id: InstrumentId::from(BTC),
+                quotes: true,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![],
+            },
+            handler: Box::new(BuyOnce(id, books.instrument().clone())),
+        },
+        telemetry: BridgeTelemetry::default(),
+        activation_gate: MountActivationGate::committed(),
+    });
+    let mut host = BacktestHostHandle::spawn_with_options(
+        test_simulated_venue_spec(venue, balance),
+        books,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Some(100),
+    )
+    .unwrap();
+    assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+    let snap = host.snapshot();
+    assert_eq!(snap.summary.start_time_ms, Some(100));
+    assert_eq!(snap.summary.frames, 2);
+    assert!(snap.orders.is_empty() && snap.fills.is_empty() && snap.positions.is_empty());
+    assert_eq!(snap.summary.pending_unsubmitted_commands, 0);
+    assert_eq!(snap.summary.total_fees, Decimal::ZERO);
+    assert_eq!(snap.summary.max_drawdown, Decimal::ZERO);
+    assert_eq!(snap.return_stats.unwrap().sample_count, 2);
+    assert!(budget_available(&gate, BTC));
+}
 
 impl BacktestStepHandler for BuyOnce {
     fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {

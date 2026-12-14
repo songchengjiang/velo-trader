@@ -200,6 +200,7 @@ async fn run_loop(
 
     let mut bound: Option<velo_command::strategy_wire::Session> = None;
     let mut stopping = false;
+    let mut warming_up = false;
     loop {
         let request = connection.borrow_mut().receive()?;
         let Some(request) = request else { break };
@@ -265,19 +266,27 @@ async fn run_loop(
                             )
                             .await
                     }
+                    WireRequest::Warmup(enabled) if bound.is_some() && enabled != warming_up => {
+                        warming_up = enabled;
+                        Ok(Vec::new())
+                    }
                     WireRequest::Quote(quote)
                         if bound
                             .as_ref()
                             .is_some_and(|s| s.instrument_table.contains(&quote.instrument_id)) =>
                     {
-                        runtime.invoke_market(MarketEvent::Quote(&quote)).await
+                        runtime
+                            .process_market(MarketEvent::Quote(&quote), warming_up)
+                            .await
                     }
                     WireRequest::TradeTick(trade)
                         if bound
                             .as_ref()
                             .is_some_and(|s| s.instrument_table.contains(&trade.instrument_id)) =>
                     {
-                        runtime.invoke_market(MarketEvent::Trade(&trade)).await
+                        runtime
+                            .process_market(MarketEvent::Trade(&trade), warming_up)
+                            .await
                     }
                     WireRequest::BookDeltas(deltas)
                         if bound.as_ref().is_some_and(|s| {
@@ -285,7 +294,7 @@ async fn run_loop(
                         }) =>
                     {
                         runtime
-                            .invoke_market(MarketEvent::BookDeltas(&deltas))
+                            .process_market(MarketEvent::BookDeltas(&deltas), warming_up)
                             .await
                     }
                     WireRequest::Bar(bar)
@@ -293,7 +302,9 @@ async fn run_loop(
                             .as_ref()
                             .is_some_and(|s| s.instrument_table.contains(&bar.instrument_id())) =>
                     {
-                        runtime.invoke_market(MarketEvent::Bar(&bar)).await
+                        runtime
+                            .process_market(MarketEvent::Bar(&bar), warming_up)
+                            .await
                     }
                     WireRequest::Execution(execution)
                         if bound

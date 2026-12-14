@@ -10,7 +10,7 @@ use std::{
 use futures_util::future::join_all;
 use nautilus_model::{
     data::BarType,
-    identifiers::StrategyId,
+    identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
 use tokio::{
@@ -499,14 +499,11 @@ impl VeloStrategySupervisor {
                     ),
                 ));
             }
-            let saved_instrument = instrument.map(|id| id.to_string());
-            let selector = explicit_instrument
-                .or(saved_instrument.as_deref())
-                .ok_or_else(instrument_required)?;
+            let instrument = self.resolve_target(explicit_instrument, instrument)?;
             let interval = candle_interval.or(previous_interval.as_deref());
             let start_workdir = previous_workdir.or_else(|| workdir.map(Path::to_path_buf));
             return self
-                .start(&name, selector, interval, start_workdir, launch)
+                .start(&name, instrument, interval, start_workdir, launch)
                 .await;
         }
 
@@ -517,15 +514,29 @@ impl VeloStrategySupervisor {
             ));
         }
 
-        let selector = explicit_instrument.ok_or_else(instrument_required)?;
         self.start(
             target,
-            selector,
+            self.resolve_target(explicit_instrument, None)?,
             candle_interval,
             workdir.map(Path::to_path_buf),
             launch,
         )
         .await
+    }
+
+    pub(super) fn resolve_target(
+        &self,
+        explicit: Option<&str>,
+        bound: Option<InstrumentId>,
+    ) -> Result<InstrumentAny, CommandError> {
+        if let Some(symbol) = explicit {
+            return self.resolve_instrument(symbol);
+        }
+        let id = bound.ok_or_else(instrument_required)?;
+        if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
+            return jobs.resolve_bound(id);
+        }
+        self.resolve_instrument(&id.to_string())
     }
 
     pub(super) fn resolve_instrument(&self, selector: &str) -> Result<InstrumentAny, CommandError> {
@@ -624,12 +635,11 @@ impl VeloStrategySupervisor {
     async fn start(
         &self,
         target: &str,
-        selector: &str,
+        instrument: InstrumentAny,
         candle_interval: Option<&str>,
         workdir: Option<PathBuf>,
         launch: &Launch,
     ) -> Result<StrategyStatus, CommandError> {
-        let instrument = self.resolve_instrument(selector)?;
         let instrument_id = instrument.id();
 
         if matches!(&self.backend,SupervisorBackend::Backtest{jobs,..} if !jobs.has_catalog())

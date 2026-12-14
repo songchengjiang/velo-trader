@@ -1969,7 +1969,7 @@ async fn dispatch_request(
     match backend {
         LocalBackend::Historical(jobs) => {
             let res = jobs
-                .execute_command(&result.command, explicit_or_session)
+                .execute_command(&result.command, request.instrument.as_deref())
                 .await?;
             let simulated = result.command.action.creates_order()
                 || matches!(

@@ -97,6 +97,11 @@ pub struct BacktestDecodedFrame {
 
 /// Streaming historical market-data reader consumed on `BacktestEngine`'s dedicated OS thread.
 pub trait BacktestDataStream {
+    /// Drain optional indicator history before reading the active stream.
+    fn next_warmup_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+        Ok(None)
+    }
+
     /// Reads the next chunked batch for full-speed batch backtesting.
     ///
     /// # Errors
@@ -913,6 +918,7 @@ fn run_engine_thread(
         venue,
         cfg.initial_balance.as_decimal(),
         return_bucket_ms,
+        cfg.from_ms,
     ));
     let nautilus_venue_cfg = NautilusSimulatedVenueConfig::builder()
         .venue(sim_cfg.venue)
@@ -1103,7 +1109,37 @@ fn run_engine_thread(
         );
     }
 
+    // Pre-roll runs at full speed before any controls, manual dispatch, strategy
+    // callbacks or scorekeeping. Feed the same ordered data to indicators and
+    // the exchange so the first active event sees the warmed market state.
+    let warmup = (|| -> anyhow::Result<()> {
+        while let Some(batch) = batcher.next_warmup_batch()? {
+            if stop_flag.load(Ordering::Acquire) {
+                was_stopped = true;
+                break;
+            }
+            anyhow::ensure!(
+                batch.last_time_ms < cfg.from_ms,
+                "warmup crossed trading start"
+            );
+            for id in &mounted_strategy_ids {
+                let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
+                    .ok_or_else(|| anyhow::anyhow!("missing warmup strategy {id}"))?;
+                bridge.warmup(&batch.data)?;
+            }
+            engine.add_data(batch.data, None, false, true)?;
+            engine.run(None, None, None, true)?;
+            engine.clear_data();
+            ran_any_chunk = true;
+        }
+        Ok(())
+    })();
+    if let Err(err) = warmup {
+        run_error = Some(err);
+    }
+
     match &cfg.mode {
+        _ if run_error.is_some() || was_stopped => {}
         BacktestRunMode::Batch { .. } => loop {
             let batch = match batcher.next_batch() {
                 Ok(Some(batch)) => batch,
@@ -1168,6 +1204,12 @@ fn run_engine_thread(
                 break;
             }
 
+            if total_frames == 0
+                && let Err(err) = open_trading_window(&mounted_strategy_ids)
+            {
+                run_error = Some(err);
+                break;
+            }
             // Rust's sort_by_key is stable: preserves [BookDeltas, Quote] and equal-ms file order.
             stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
             if let Err(err) = engine.add_data(batch.data, None, false, true) {
@@ -1205,6 +1247,11 @@ fn run_engine_thread(
                     None
                 }
             };
+            if pending_frame.is_some()
+                && let Err(err) = open_trading_window(&mounted_strategy_ids)
+            {
+                run_error = Some(err);
+            }
 
             while run_error.is_none() {
                 if stop_flag.load(Ordering::Acquire) {
@@ -1839,6 +1886,15 @@ fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
     }
 }
 
+fn open_trading_window(ids: &[StrategyId]) -> anyhow::Result<()> {
+    for id in ids {
+        let mut bridge = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
+            .ok_or_else(|| anyhow::anyhow!("missing strategy {id} at window open"))?;
+        bridge.open_trading_window()?;
+    }
+    Ok(())
+}
+
 fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
     for id in ids {
         if let Some(mut bridge) = try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner()) {
@@ -1850,6 +1906,7 @@ fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
 /// Streaming runs can end a chunk in the middle of a portfolio timestamp.
 /// Retain only its time, never a partially marked equity or an intra-timestamp peak.
 struct PortfolioSampler {
+    from_ms: u64,
     pending_ts: Cell<Option<UnixNanos>>,
     current_equity: Box<dyn Fn() -> Option<Decimal>>,
     peak_equity: Cell<Decimal>,
@@ -1863,6 +1920,7 @@ impl PortfolioSampler {
         venue: Venue,
         initial_equity: Decimal,
         return_bucket_ms: Option<u64>,
+        from_ms: u64,
     ) -> Self {
         let cache = engine.kernel().cache.clone();
         let portfolio = engine.kernel().portfolio.clone();
@@ -1882,6 +1940,7 @@ impl PortfolioSampler {
             Some(balance + unreal)
         };
         Self {
+            from_ms,
             pending_ts: Cell::new(None),
             current_equity: Box::new(current_equity),
             peak_equity: Cell::new(initial_equity),
@@ -1908,6 +1967,9 @@ impl SimulationModule for PortfolioSampler {
         // The venue sees every book, quote, trade and bar before matching or
         // updating the cache. ts_init is visibility time, including delayed bars.
         let next = data.ts_init();
+        if next.as_millis() < self.from_ms {
+            return Ok(());
+        }
         if let Some(previous) = self.pending_ts.get() {
             if next <= previous {
                 return Ok(());
@@ -2125,17 +2187,21 @@ pub fn validate_historical_instrument(
 ) -> Result<(), CommandError> {
     let trimmed = query.trim();
     let id = instrument.id();
-    if instrument
-        .raw_symbol()
-        .as_str()
-        .eq_ignore_ascii_case(trimmed)
-        || id.to_string().eq_ignore_ascii_case(trimmed)
-        || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
-        || id
-            .symbol
+    // A canonical selection must not match a different market by case or raw symbol.
+    let matches = if trimmed.contains('.') {
+        id.to_string() == query
+    } else {
+        instrument
+            .raw_symbol()
             .as_str()
-            .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
-    {
+            .eq_ignore_ascii_case(trimmed)
+            || id.symbol.as_str().eq_ignore_ascii_case(trimmed)
+            || id
+                .symbol
+                .as_str()
+                .eq_ignore_ascii_case(&format!("{trimmed}-USD-PERP"))
+    };
+    if matches {
         return Ok(());
     }
     Err(CommandError::new(

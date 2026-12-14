@@ -3,6 +3,8 @@ use arrow_array::{BooleanArray, StringArray};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod boundaries;
+
 const SOURCE: &str = r#"
 let sent = false;
 export default {

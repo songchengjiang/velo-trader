@@ -16,7 +16,7 @@ use std::{
 };
 
 use nautilus_model::{
-    identifiers::{TraderId, Venue},
+    identifiers::{InstrumentId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     types::{Currency, Money},
 };
@@ -29,7 +29,7 @@ use velo_command::{
         MarketProduct, PendingOrders, RecoveryState, RecoveryStatus, ReplayState, ReplayStatus,
     },
 };
-use velo_replay::{ReplayReader, run::Dataset};
+use velo_replay::{Catalog, ReplayReader, run::Dataset};
 use velo_venues::VenueRegistry;
 use velo_venues_core::default_decoder_for_venue;
 
@@ -112,7 +112,7 @@ impl ReplayJobManager {
         })
     }
 
-    /// Resolves a symbol query against the configured historical instrument.
+    /// Resolve a fresh selector (use, for, --bind or --instrument).
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
         if let Some(ds) = self.dataset.read().unwrap().as_ref() {
             return ds
@@ -122,6 +122,40 @@ impl ReplayJobManager {
         }
         validate_historical_instrument(&self.default_instrument, query)?;
         Ok(self.default_instrument.clone())
+    }
+
+    pub fn resolve_bound(&self, id: InstrumentId) -> Result<InstrumentAny, CommandError> {
+        if let Some(ds) = self.dataset.read().unwrap().as_ref() {
+            return ds
+                .instrument_by_id(id)
+                .cloned()
+                .map_err(|e| CommandError::new("unknown_instrument", e.to_string()));
+        }
+        if self.default_instrument.id() == id {
+            return Ok(self.default_instrument.clone());
+        }
+        Err(CommandError::new(
+            "unknown_instrument",
+            format!("Instrument {id} is unavailable"),
+        ))
+    }
+
+    fn resolve_selection(
+        &self,
+        explicit: Option<&str>,
+        selection: Option<&str>,
+    ) -> Result<Option<InstrumentAny>, CommandError> {
+        if let Some(symbol) = explicit {
+            return self.resolve_instrument(symbol).map(Some);
+        }
+        // Replay sessions store canonical IDs. The same IPC field also carries
+        // fresh --instrument names, which can never occupy the ID namespace.
+        selection
+            .map(|name| match Catalog::canonical_id(name) {
+                Some(id) => self.resolve_bound(id),
+                None => self.resolve_instrument(name),
+            })
+            .transpose()
     }
 
     pub fn has_catalog(&self) -> bool {
@@ -888,16 +922,17 @@ impl ReplayJobManager {
             } => {
                 // Snapshot and alias resolution must describe the same dataset.
                 let _transition = self.transition.lock().await;
-                let effective = instrument.as_deref().or(instrument_query);
                 let target = target.as_str();
+                let selected = match target {
+                    "instruments" | "status" | "risk" | "recovery" | "pending" => None,
+                    _ => self.resolve_selection(
+                        instrument.as_deref().or(command.instrument.as_deref()),
+                        instrument_query,
+                    )?,
+                };
                 let mut snap = self.latest_snapshot().await;
-                if let Some(query) = effective.filter(|_| {
-                    !matches!(
-                        target,
-                        "instruments" | "status" | "risk" | "recovery" | "pending"
-                    )
-                }) {
-                    let id = self.resolve_instrument(query)?.id();
+                if let Some(inst) = &selected {
+                    let id = inst.id();
                     snap.orders.retain(|o| o.instrument_id == id);
                     snap.fills.retain(|o| o.instrument_id == id);
                     snap.positions.retain(|p| p.instrument_id == id);
@@ -912,13 +947,12 @@ impl ReplayJobManager {
                 }
                 match target {
                     "instrument" => {
-                        let q = effective.ok_or_else(|| {
+                        let inst = selected.ok_or_else(|| {
                             CommandError::new(
                                 "instrument_required",
                                 "Select an instrument first with `use <symbol>` or run `query instruments`.",
                             )
                         })?;
-                        let inst = self.resolve_instrument(q)?;
                         result.exchange =
                             Some(ExchangeResult::Instrument(to_instrument_info(&inst)));
                     }
@@ -1049,17 +1083,15 @@ impl ReplayJobManager {
             drop(_guard);
             return handle.execute_manual_command(command.clone(), None).await;
         }
-        let query = command
-            .instrument
-            .as_deref()
-            .or(instrument_query)
+        let instrument = self
+            .resolve_selection(command.instrument.as_deref(), instrument_query)?
             .ok_or_else(|| {
                 CommandError::new(
                     "instrument_required",
                     "Select a replay instrument with use or for",
                 )
             })?;
-        let id = self.resolve_instrument(query)?.id();
+        let id = instrument.id();
         let handle = self.active_handle().await?;
         drop(_guard);
         let mut canonical = command.clone();
@@ -1167,6 +1199,90 @@ mod tests {
             ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
+    }
+
+    #[test]
+    fn stale_session_rejection_preserves_the_full_risk_budget() {
+        use nautilus_common::cache::Cache;
+        use nautilus_model::identifiers::ClientOrderId;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use velod::risk_gate::ProposedRiskOrder;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        LocalSet::new().block_on(&rt, async {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("book.parquet");
+            write_test_l2_parquet(&path, &[(1000, "49999", "50001"), (3000, "49999", "50001")]);
+            let hash = format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+            let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+            let writer = Reporter::start().unwrap();
+            let cap = dec("600");
+            let mgr = ReplayJobManager::new(
+                Arc::new(VenueRegistry::with_defaults()),
+                writer.sender(),
+                None,
+                Some(cap),
+            )
+            .unwrap();
+            let check_budget = || {
+                // A full-cap admission against an empty cache isolates the ledger.
+                for instrument_id in [btc, eth] {
+                    let probe = ProposedRiskOrder {
+                        instrument_id,
+                        client_order_id: ClientOrderId::from("BUDGET-PROBE"),
+                        reduce_only: false,
+                        notional: Some(cap),
+                    };
+                    mgr.risk_gate
+                        .admit(&Cache::default(), std::slice::from_ref(&probe))
+                        .unwrap();
+                    mgr.risk_gate.release(&probe.client_order_id);
+                }
+            };
+            for aliases in [json!(["BTC"]), json!(["BTC", eth]), json!(["BTC", "ETH"])] {
+                let doc = json!({"version":1,"instruments":[{
+                    "instrument_id":btc,"aliases":aliases,
+                    "specs":[{"version":1,"from":1000,"to":4000,"szDecimals":5}],
+                    "shards":[{"source":"l2_book","from":1000,"to":4000,
+                        "time_unit":"ms","path":"book.parquet","sha256":hash}]
+                }]});
+                std::fs::write(dir.path().join("catalog.json"), doc.to_string()).unwrap();
+                mgr.load_catalog(dir.path()).await.unwrap();
+                mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while mgr.current_replay_status().await.frames == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+                check_budget();
+                for expr in [
+                    "query instrument",
+                    "buy 0.01",
+                    "limit sell 0.01 at 50001",
+                    "cancel all",
+                ] {
+                    let err = mgr
+                        .execute_command(&parse_command(expr).unwrap(), Some(&eth.to_string()))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, "unknown_instrument", "{expr}");
+                }
+                check_budget();
+                let snap = mgr.latest_snapshot().await;
+                assert!(
+                    snap.orders.is_empty() && snap.fills.is_empty() && snap.positions.is_empty()
+                );
+                mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
+            }
+        });
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub struct Dataset {
     pub from: u64,
     pub to: u64,
     pub warmup_ms: u64,
+    data_from: u64,
     pub catalog_hash: String,
     required: Vec<RequiredSource>,
 }
@@ -94,7 +95,7 @@ impl Dataset {
             let (a, b) = catalog.bounds(id)?;
             start = start.max(a);
             end = end.min(b);
-            for (source, interval_ms) in catalog.streams(id) {
+            for (source, interval_ms) in catalog.streams(id)? {
                 required.push(RequiredSource {
                     instrument: id.to_string(),
                     source,
@@ -104,16 +105,16 @@ impl Dataset {
             }
         }
         let warmup_ms = run.map_or(0, |r| r.warmup_ms);
-        let from = run
-            .and_then(|r| r.from)
-            .unwrap_or(start as u64)
+        let from = run.and_then(|r| r.from).unwrap_or(start as u64);
+        let data_from = from
             .checked_sub(warmup_ms)
             .ok_or_else(|| anyhow::anyhow!("invalid warmup"))?;
         let to = run.and_then(|r| r.to).unwrap_or(end as u64);
-        catalog.open(from.try_into()?, to.try_into()?, &required)?;
+        ensure!(from < to, "empty trading window");
+        catalog.open(data_from.try_into()?, to.try_into()?, &required)?;
         let mut instruments = Vec::new();
         for id in ids {
-            let sz = catalog.precision(id, from as i64, to as i64)?;
+            let sz = catalog.precision(id, data_from as i64, to as i64)?;
             instruments.push(
                 HyperliquidL2ParquetDecoder::perpetual(id, sz)?
                     .instrument()
@@ -127,22 +128,29 @@ impl Dataset {
             from,
             to,
             warmup_ms,
+            data_from,
             catalog_hash,
             required,
         })
     }
 
     pub fn resolve(&self, name: &str) -> Result<&InstrumentAny> {
-        let id = self.catalog.resolve(name)?;
+        self.instrument_by_id(self.catalog.resolve(name)?)
+    }
+
+    /// Revalidate an existing binding against the selected run, bypassing aliases.
+    pub fn instrument_by_id(&self, id: InstrumentId) -> Result<&InstrumentAny> {
         self.instruments
             .iter()
             .find(|i| i.id() == id)
             .ok_or_else(|| anyhow::anyhow!("instrument {id} is outside this run"))
     }
 
-    pub fn bars(&self, id: InstrumentId) -> BTreeMap<String, BarType> {
-        self.catalog
-            .streams(id)
+    pub fn bars(&self, id: InstrumentId) -> Result<BTreeMap<String, BarType>> {
+        self.instrument_by_id(id)?;
+        Ok(self
+            .catalog
+            .streams(id)?
             .into_iter()
             .filter_map(|(_, ms)| {
                 let ms = ms?;
@@ -153,17 +161,16 @@ impl Dataset {
                     format!("{id}-{period}-LAST-EXTERNAL").parse().ok()?,
                 ))
             })
-            .collect()
+            .collect())
     }
 
     pub fn check_inputs(&self, sub: &BridgeSubscriptions) -> Result<()> {
         let id = sub.instrument_id;
-        self.resolve(&id.to_string())?;
+        let bars = self.bars(id)?;
         ensure!(
-            !sub.trades || self.catalog.streams(id).contains(&(Source::Trades, None)),
+            !sub.trades || self.catalog.streams(id)?.contains(&(Source::Trades, None)),
             "missing trades for {id}"
         );
-        let bars = self.bars(id);
         for bt in &sub.bar_types {
             ensure!(bars.values().any(|b| b == bt), "missing bars for {bt}")
         }
@@ -195,11 +202,12 @@ impl BacktestDataSource for Dataset {
             (from, to) == (self.from, self.to),
             "catalog window changed after validation"
         );
-        let merge = self
-            .catalog
-            .open(from.try_into()?, to.try_into()?, &self.required)?;
+        let merge =
+            self.catalog
+                .open(self.data_from.try_into()?, to.try_into()?, &self.required)?;
         Ok(Box::new(Stream {
             merge,
+            from,
             chunk: chunk.max(1),
             pending: VecDeque::new(),
             lookahead: None,
@@ -209,11 +217,28 @@ impl BacktestDataSource for Dataset {
 
 struct Stream {
     merge: MarketMerge,
+    from: u64,
     chunk: usize,
     pending: VecDeque<crate::MarketEvent>,
     lookahead: Option<crate::MarketEvent>,
 }
 impl BacktestDataStream for Stream {
+    fn next_warmup_batch(&mut self) -> Result<Option<BacktestDataBatch>> {
+        // Keep the first active event in lookahead. Never split a visibility
+        // group, even when the requested chunk spans the trading boundary.
+        if self.lookahead.is_none() {
+            self.lookahead = self.merge.next_event()?;
+        }
+        if self
+            .lookahead
+            .as_ref()
+            .is_none_or(|e| e.visible_ms as u64 >= self.from)
+        {
+            return Ok(None);
+        }
+        self.next_batch()
+    }
+
     fn next_decoded_frame(&mut self) -> Result<Option<BacktestDecodedFrame>> {
         if self.pending.is_empty() {
             let Some(first) = (match self.lookahead.take() {
@@ -264,6 +289,16 @@ impl BacktestDataStream for Stream {
             quote_frames: vec![],
         };
         while batch.frames < self.chunk as u64 || !self.pending.is_empty() {
+            if batch.frames > 0
+                && self.pending.is_empty()
+                && batch.first_time_ms < self.from
+                && self
+                    .lookahead
+                    .as_ref()
+                    .is_some_and(|e| e.visible_ms as u64 >= self.from)
+            {
+                break;
+            }
             let Some(f) = self.next_decoded_frame()? else {
                 break;
             };

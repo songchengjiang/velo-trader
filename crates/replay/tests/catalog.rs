@@ -143,6 +143,40 @@ fn load(root: &Path, v: &Value) -> Result<Catalog, velo_replay::ReplayError> {
     Catalog::load(&p)
 }
 #[test]
+fn alias_only_id_cannot_rebind_a_subscription_or_index_a_missing_market() {
+    use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
+    use velo_engine_core::bridge::BridgeSubscriptions;
+    use velo_replay::run::Dataset;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut doc = fixture(root);
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    doc["instruments"][0]["aliases"] = json!(["BTC", "XBT", eth]);
+    assert!(load(root, &doc).is_err());
+    doc["instruments"].as_array_mut().unwrap().pop();
+    let catalog = load(root, &doc).unwrap();
+    assert_eq!(catalog.resolve("XBT").unwrap(), btc);
+    assert!(catalog.resolve(&eth.to_string()).is_err());
+    let ds = Dataset::load(root, None).unwrap();
+    assert_eq!(ds.resolve("XBT").unwrap().id(), btc);
+    let mut sub = BridgeSubscriptions {
+        instrument_id: eth,
+        quotes: true,
+        trades: false,
+        book_deltas: true,
+        bar_types: vec![],
+    };
+    assert!(ds.check_inputs(&sub).is_err());
+    sub.trades = true;
+    assert!(ds.check_inputs(&sub).is_err());
+    assert!(ds.bars(eth).is_err());
+    sub.instrument_id = btc;
+    ds.check_inputs(&sub).unwrap();
+}
+
+#[test]
 fn stable_merge_at_shard_boundary() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

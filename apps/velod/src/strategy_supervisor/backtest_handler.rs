@@ -10,7 +10,7 @@ use std::{
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    data::BarType,
+    data::{BarType, Data},
     identifiers::StrategyId,
     instruments::{Instrument, InstrumentAny},
 };
@@ -506,6 +506,7 @@ impl Drop for SubprocessWireHost {
 /// Internally owns a lightweight single-threaded Tokio runtime driving `AsyncWireReader` /
 /// `AsyncWireWriter` over the accepted one-shot local IPC connection (identical on Unix and Windows).
 pub struct SubprocessBacktestStepHandler {
+    warming_up: bool,
     _staged: StagedStrategy,
     host: SubprocessWireHost,
     core: BacktestStrategyCore,
@@ -706,6 +707,7 @@ impl SubprocessBacktestStepHandler {
         });
 
         let mut handler = Self {
+            warming_up: false,
             _staged: staged,
             host,
             core: BacktestStrategyCore::new(strategy_id, instrument)
@@ -820,6 +822,33 @@ impl SubprocessBacktestStepHandler {
 }
 
 impl BacktestStepHandler for SubprocessBacktestStepHandler {
+    fn warmup(&mut self, data: &Data) -> io::Result<()> {
+        let request = match data {
+            Data::BookDeltas(d) if self.callbacks.book_deltas => WireRequest::BookDeltas(d.clone()),
+            Data::Quote(q) if self.callbacks.quote => WireRequest::Quote(*q),
+            Data::Trade(t) if self.callbacks.trade => WireRequest::TradeTick(*t),
+            Data::Bar(b) if self.callbacks.bar => WireRequest::Bar(*b),
+            _ => return Ok(()),
+        };
+        if !self.warming_up {
+            self.host.exchange_frame(WireRequest::Warmup(true), None)?;
+            self.warming_up = true;
+        }
+        let outcome = self.host.exchange_frame(request, None)?;
+        if !outcome.queued_trades.is_empty() {
+            return Err(io::Error::other("unexpected trade during indicator warmup"));
+        }
+        Ok(())
+    }
+
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        if self.warming_up {
+            self.host.exchange_frame(WireRequest::Warmup(false), None)?;
+            self.warming_up = false;
+        }
+        Ok(())
+    }
+
     fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
         BacktestStepOutput::default()
     }

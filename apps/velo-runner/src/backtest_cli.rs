@@ -296,12 +296,11 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         ds.bindings
             .iter()
             .map(|(_, id)| {
-                (
-                    &args.strategies[0],
-                    ds.resolve(&id.to_string()).unwrap().clone(),
-                )
+                ds.instrument_by_id(*id)
+                    .map(|instrument| (&args.strategies[0], instrument.clone()))
+                    .map_err(|e| e.to_string())
             })
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         args.strategies
             .iter()
@@ -350,6 +349,8 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         let bars = dataset
             .as_ref()
             .map(|ds| ds.bars(instrument.id()))
+            .transpose()
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
         let factory = InProcessBacktestStepHandlerFactory::new(
             staged,
@@ -361,6 +362,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             status_tx,
         )
         .with_raw_params(raw_params.clone())
+        .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
         .with_catalog_bars(bars);
         mounted.push(MountedBacktestStrategy {
             strategy_id,
@@ -461,7 +463,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             let bindings:Vec<_>=ds.bindings.iter().zip(&strategies).map(|((id,symbol),s)|serde_json::json!({
                 "binding_id":id,"instrument":symbol,"strategy":s.name,"strategy_hash":s.version,"params":s.params
             })).collect();
-            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"from":from+ds.warmup_ms,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
+            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
         });
         let ledger = dataset.as_ref().map(|_| snapshot.ledger);
         let payload = BacktestJsonOutput {

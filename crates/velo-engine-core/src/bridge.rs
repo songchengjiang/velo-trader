@@ -40,7 +40,7 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{Bar, BarType, Data, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{BookType, OrderStatus},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
@@ -217,6 +217,15 @@ pub struct BacktestStepOutput {
 
 /// Synchronous callback interface driving a TS strategy (or test double) from `BridgeMode::Backtest`.
 pub trait BacktestStepHandler: 'static {
+    /// Indicator-only pre-roll. This path cannot return order commands.
+    fn warmup(&mut self, _data: &Data) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Processes one synchronous frame and returns commands to buffer for the next frame.
     fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput;
 
@@ -614,6 +623,7 @@ pub struct VeloStrategyBridge {
     core: StrategyCore,
     strategy_id: StrategyId,
     subscriptions: BridgeSubscriptions,
+    warming_up: bool,
     mode: BridgeMode,
     risk_gate: RiskAdmissionGate,
     intent_store: Option<Arc<dyn OrderIntentStore>>,
@@ -658,6 +668,7 @@ impl VeloStrategyBridge {
             core: StrategyCore::new(config),
             strategy_id,
             subscriptions,
+            warming_up: false,
             mode: BridgeMode::Live {
                 market_tx,
                 gaps: [false; 3],
@@ -783,6 +794,7 @@ impl VeloStrategyBridge {
             core: StrategyCore::new(config),
             strategy_id,
             subscriptions,
+            warming_up: false,
             mode: BridgeMode::Backtest {
                 handler,
                 latency_ns: latency_ms.saturating_mul(1_000_000),
@@ -810,6 +822,39 @@ impl VeloStrategyBridge {
     #[must_use]
     pub const fn strategy_id(&self) -> StrategyId {
         self.strategy_id
+    }
+
+    pub(crate) fn warmup(&mut self, data: &[Data]) -> io::Result<()> {
+        self.warming_up = true;
+        let BridgeMode::Backtest { handler, .. } = &mut self.mode else {
+            unreachable!()
+        };
+        let sub = &self.subscriptions;
+        for event in data {
+            let subscribed = match event {
+                Data::BookDeltas(d) => sub.book_deltas && d.instrument_id == sub.instrument_id,
+                Data::Quote(q) => sub.quotes && q.instrument_id == sub.instrument_id,
+                Data::Trade(t) => sub.trades && t.instrument_id == sub.instrument_id,
+                Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
+                _ => false,
+            };
+            if subscribed {
+                handler.warmup(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_trading_window(&mut self) -> io::Result<()> {
+        if let BridgeMode::Backtest { handler, .. } = &mut self.mode {
+            handler.open_trading_window()?;
+        }
+        if self.warming_up {
+            self.warming_up = false;
+            // Nautilus already started this actor while processing pre-roll.
+            self.drain_committed_startup_commands();
+        }
+        Ok(())
     }
 
     pub(crate) fn stage_quote_frames(&mut self, frames: &[(InstrumentId, u64)]) {
@@ -2430,7 +2475,9 @@ impl DataActor for VeloStrategyBridge {
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
         }
-        self.drain_committed_startup_commands();
+        if !self.warming_up {
+            self.drain_committed_startup_commands();
+        }
         Ok(())
     }
 
@@ -2480,7 +2527,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if deltas.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || deltas.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry
@@ -2536,7 +2583,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if quote.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || quote.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
@@ -2622,7 +2669,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        if tick.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || tick.instrument_id != self.subscriptions.instrument_id {
             return Ok(());
         }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
@@ -2684,7 +2731,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        if !self.subscriptions.bar_types.contains(&bar.bar_type) {
+        if self.warming_up || !self.subscriptions.bar_types.contains(&bar.bar_type) {
             return Ok(());
         }
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
