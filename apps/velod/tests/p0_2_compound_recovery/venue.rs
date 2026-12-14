@@ -625,6 +625,13 @@ impl Venue {
         self.ledger.lock().unwrap().fills.insert(tid, row).unwrap()
     }
 
+    pub fn set_ioc_attributes(&self, oid: u64, reduce_only: bool, tif: &str) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        order.reduce_only = reduce_only;
+        order.tif = tif.into();
+    }
+
     pub fn truncate_oldest_fill(&self) {
         let mut ledger = self.ledger.lock().unwrap();
         assert_eq!(ledger.fills.len(), 2);

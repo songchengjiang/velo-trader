@@ -2155,6 +2155,192 @@ async fn clipped_history_at_depth(held: bool, amount: &str, rows: usize) {
 }
 
 #[tokio::test]
+async fn ioc_evidence_duplicate_scale_cannot_replace_missing_execution() {
+    for rows in [1_999, 2_000] {
+        ioc_evidence_case(rows, None).await;
+    }
+}
+
+#[tokio::test]
+async fn ioc_evidence_local_attributes_must_match_before_cleanup() {
+    for attrs in [(false, "Ioc"), (true, "Gtc")] {
+        ioc_evidence_case(2_000, Some(attrs)).await;
+    }
+}
+
+async fn ioc_evidence_case(rows: usize, conflict: Option<(bool, &str)>) {
+    const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let original = quantity("0.01000");
+    let split = conflict.is_none();
+    let actual = if split { quantity("0.00500") } else { original };
+    venue.seed_position(original);
+    let daemon = case.spawn(&venue, LIMIT).await;
+    connect(&daemon, &path).await;
+    if split {
+        venue.split_ioc_without_fill_history();
+    }
+    venue.partial_next_ioc(actual);
+    venue.set_fill_fee("0.00012345");
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let _waiting = daemon.begin("close").await;
+    venue
+        .wait_count("one close", |c| c.order_attempts == 1)
+        .await;
+    let order = venue.orders().remove(0);
+    let intent = ioc_intent(&path, &order.cloid).unwrap();
+    daemon.crash();
+    venue.hold_ioc_snapshots(false);
+    venue.restore_fill_history();
+    venue.clip_ioc_history(order.oid, rows, false);
+    let tid = order.oid + 100_000;
+    let size = if split { actual / Decimal::TWO } else { actual };
+    let mut trades = vec![venue.book_fill(order.oid, tid, size)];
+    if let Some((reduce_only, tif)) = conflict {
+        venue.set_ioc_attributes(order.oid, reduce_only, tif);
+    } else {
+        let missing = venue.replace_fill_row(tid + 1, trades[0].clone());
+        assert_ne!(missing["tid"], trades[0]["tid"]);
+        assert_ne!(missing["startPosition"], trades[0]["startPosition"]);
+        trades.push(missing);
+    }
+
+    let mut ids = None;
+    // Two boots with bad evidence, then two after restoring the real row.
+    for boot in 1..=4 {
+        if boot == 2 && split {
+            assert_eq!(
+                venue.replace_fill_row(tid + 1, equivalent_fill(trades[0].clone())),
+                trades[0]
+            );
+        }
+        if boot == 3 {
+            if split {
+                venue.replace_fill_row(tid + 1, trades[1].clone());
+            } else {
+                venue.set_ioc_attributes(order.oid, true, "Ioc");
+            }
+        }
+        let held = boot < 4;
+        let invalid = boot <= 2;
+        let expected = if invalid {
+            (1, true, true)
+        } else {
+            IOC_CLEARED
+        };
+        assert_eq!(
+            ioc_intent(&path, &order.cloid).as_ref(),
+            held.then_some(&intent)
+        );
+        let daemon = case.spawn(&venue, LIMIT).await;
+        let ready = connect(&daemon, &path).await;
+        assert_eq!(ready.pending_count, expected.0);
+        for stage in 0..=2 {
+            if stage > 0 {
+                let count = if invalid { 1 } else { trades.len() };
+                venue.fills(
+                    trades[..count]
+                        .iter()
+                        .cloned()
+                        .map(equivalent_fill)
+                        .collect(),
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let report = cached_order(&daemon, &order.oid.to_string()).await;
+            let sells: Vec<_> = cached_fills(&daemon)
+                .await
+                .into_iter()
+                .filter(|f| f.order_side == OrderSide::Sell)
+                .collect();
+            let pending = ioc_pending(
+                &daemon,
+                &path,
+                &order.cloid,
+                daemon.status().await.pending_count,
+            )
+            .await;
+            eprintln!(
+                "evidence rows={rows} conflict={conflict:?} boot={boot} stage={stage} pending={pending:?} report={report:?} sells={sells:?} wire={}",
+                json!(trades)
+            );
+            assert_eq!(pending, expected);
+            assert_eq!(
+                ioc_intent(&path, &order.cloid).as_ref(),
+                invalid.then_some(&intent)
+            );
+            let ExchangeResult::OrderHistory(history) =
+                exchange(&daemon, "query history for BTC").await
+            else {
+                panic!("expected history");
+            };
+            let matches: Vec<_> = history
+                .iter()
+                .filter(|r| r.venue_order_id.as_str() == order.oid.to_string())
+                .collect();
+            assert_eq!(matches.len(), usize::from(report.is_some()));
+            check_close_exposure(&daemon, original - actual).await;
+            assert_sends(&venue, 1, 1);
+            if invalid {
+                assert!(report.is_none() && sells.is_empty());
+                continue;
+            }
+            let report = report.unwrap();
+            assert_eq!(matches[0].order_status, report.order_status);
+            assert_eq!(matches[0].client_order_id, report.client_order_id);
+            assert_eq!(matches[0].quantity, report.quantity);
+            assert_eq!(matches[0].filled_qty, report.filled_qty);
+            assert_eq!(matches[0].cancel_reason, report.cancel_reason);
+            assert_eq!(report.filled_qty.as_decimal(), actual);
+            assert_eq!(
+                report.client_order_id.unwrap().as_str(),
+                if held { &intent.0 } else { &order.cloid }
+            );
+            assert_eq!(
+                report.quantity.as_decimal(),
+                if held { original } else { actual }
+            );
+            assert_eq!(
+                report.order_status,
+                if held && !split {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::Canceled
+                }
+            );
+            if !held {
+                assert_eq!(
+                    report.cancel_reason.as_deref(),
+                    Some("original_quantity_unknown")
+                );
+            }
+            assert_eq!(sells.len(), trades.len());
+            let current: BTreeSet<_> = sells.iter().map(|f| f.trade_id).collect();
+            assert_eq!(current.len(), trades.len());
+            assert_eq!(ids.get_or_insert(current.clone()), &current);
+            for wire in &trades {
+                let f = sells
+                    .iter()
+                    .find(|f| f.ts_event.as_millis() == wire["time"].as_u64().unwrap())
+                    .unwrap();
+                assert_eq!(f.account_id.as_str(), ACCOUNT_ID);
+                assert_eq!(f.instrument_id.to_string(), BTC);
+                assert_eq!(f.venue_order_id, report.venue_order_id);
+                assert_eq!(f.client_order_id, report.client_order_id);
+                assert_eq!(f.last_qty.as_decimal(), size);
+                assert_eq!(f.last_px.as_decimal(), order.price);
+                assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+                assert_eq!(f.commission.currency.to_string(), wire["feeToken"]);
+            }
+        }
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
 async fn capped_ioc_history_retains_intent_without_terminal_or_complete_trades() {
     for (omit_order, omit_fills) in [(false, true), (true, true), (true, false)] {
         let case = Case::new();

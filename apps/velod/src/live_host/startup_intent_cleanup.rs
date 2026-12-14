@@ -343,7 +343,10 @@ fn verify_single_candidate(
     }
     if row.reduce_only
         && cached_order.time_in_force() == TimeInForce::Ioc
-        && (Decimal::from_str_exact(&row.qty).ok() != Some(report.quantity.as_decimal())
+        && (!cached_order.is_reduce_only()
+            || !report.reduce_only
+            || report.time_in_force != TimeInForce::Ioc
+            || Decimal::from_str_exact(&row.qty).ok() != Some(report.quantity.as_decimal())
             || cached_order.quantity() != report.quantity
             || report.order_side != Some(cached_order.order_side())
             || row.side != cached_order.order_side().to_string())
@@ -1090,6 +1093,7 @@ mod tests {
             ts,
             None,
         )
+        .with_reduce_only(true)
     }
 
     fn make_fill_report(
@@ -1154,6 +1158,21 @@ mod tests {
             "0.00743",
         )];
 
+        for (reduce_only, tif) in [(false, TimeInForce::Ioc), (true, TimeInForce::Gtc)] {
+            let mut conflict = order_reports[0].clone();
+            conflict.reduce_only = reduce_only;
+            conflict.time_in_force = tif;
+            let rejected = evaluate_startup_terminal_order_intents(
+                account_id,
+                std::slice::from_ref(&row),
+                &[conflict],
+                &fill_reports,
+                &HashMap::new(),
+                &cache,
+            );
+            assert!(rejected.verified.is_empty());
+            assert_eq!(rejected.retained.len(), 1);
+        }
         let eval = evaluate_startup_terminal_order_intents(
             account_id,
             &[row],

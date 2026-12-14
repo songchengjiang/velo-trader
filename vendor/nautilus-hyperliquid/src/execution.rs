@@ -2972,6 +2972,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
             let mut invalid = ahash::AHashSet::new();
             historical_reports.retain_mut(|report| {
                 let oid = report.venue_order_id;
+                // Check the local submission before selecting a path by venue
+                // attributes. A contradictory terminal cannot become an ordinary
+                // order (or leak its fills through orphan reconciliation).
+                if self.conflicts_with_local_ioc(report) {
+                    log::warn!("Deferring history inconsistent with submitted IOC {oid}");
+                    invalid.insert(oid);
+                    return false;
+                }
                 if report.order_status != OrderStatus::Filled
                     || !report.reduce_only
                     || report.time_in_force != TimeInForce::Ioc
@@ -3047,6 +3055,31 @@ impl ExecutionClient for HyperliquidExecutionClient {
 }
 
 impl HyperliquidExecutionClient {
+    fn conflicts_with_local_ioc(&self, report: &OrderStatusReport) -> bool {
+        let cache = self.core.cache();
+        let cid = report.client_order_id.and_then(|id| {
+            self.ws_client
+                .get_cloid_mapping(&Ustr::from(&id.as_str().to_ascii_lowercase()))
+        });
+        let owner = cache.client_order_id(&report.venue_order_id).copied();
+        [cid, owner].into_iter().flatten().any(|id| {
+            cache.order(&id).is_some_and(|order| {
+                order.is_reduce_only()
+                    && order.time_in_force() == TimeInForce::Ioc
+                    && (cid != Some(id)
+                        || owner.is_some_and(|other| other != id)
+                        || order.account_id() != Some(report.account_id)
+                        || order.instrument_id() != report.instrument_id
+                        || Some(order.order_side()) != report.order_side
+                        || order
+                            .venue_order_id()
+                            .is_some_and(|oid| oid != report.venue_order_id)
+                        || !report.reduce_only
+                        || report.time_in_force != TimeInForce::Ioc)
+            })
+        })
+    }
+
     fn prepare_filled_ioc(
         &self,
         report: &mut OrderStatusReport,
