@@ -2732,6 +2732,59 @@ fn scenario_2_paper_trading_day_multi_cli_manual_and_smart_orders() {
 // (`bt run`, `bt opt`, `replay`, `strat start/set/cmd/handover`)
 // ============================================================================
 
+// Synthetic BTC settlement receipts follow the phase4 funding fixture. The short-funding
+// catalog alone cannot cover the six hourly events inside this window.
+fn write_synthetic_btc_funding(dir: &Path, from_ms: i64, to_ms: i64) {
+    use sha2::{Digest, Sha256};
+
+    const HOUR_MS: i64 = 3_600_000;
+    const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
+
+    fs::create_dir(dir).unwrap();
+    let write_json = |path: &str, value: Value| {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(dir.join(path), &bytes).unwrap();
+        format!("{:x}", Sha256::digest(bytes))
+    };
+
+    // Include the opening partial hour to prove that it settled before the first quote.
+    let first_hour = from_ms / HOUR_MS * HOUR_MS;
+    let mut rates = Vec::new();
+    let mut prices = Vec::new();
+    for t in (first_hour..to_ms).step_by(HOUR_MS as usize) {
+        rates.push(json!({"coin": "BTC", "time": t, "fundingRate": "0.0001", "premium": "0"}));
+        let receipt = format!("BTC-{t}.json");
+        let hash = write_json(
+            &receipt,
+            json!({
+                "instrument": BTC, "block": t / HOUR_MS, "event_ns": t * 1_000_000,
+                "settlement_oracle_price": "51000", "currency": "USD"
+            }),
+        );
+        prices.push(json!({
+            "period_ms": t, "event_ms": t, "visible_ms": t, "rate_visible_ms": t,
+            "basis": "settlement_event", "source": format!("https://synthetic.invalid/{receipt}"),
+            "path": receipt, "sha256": hash
+        }));
+    }
+    let mut shards = Vec::new();
+    for (source, rows) in [("funding", rates), ("settlement_oracle", prices)] {
+        let path = format!("BTC-{source}.json");
+        let hash = write_json(&path, Value::Array(rows));
+        shards.push(json!({
+            "source": source, "time_unit": "ms", "from": first_hour, "to": to_ms,
+            "path": path, "sha256": hash
+        }));
+    }
+    write_json(
+        "catalog.json",
+        json!({"version": 1, "instruments": [{
+            "instrument_id": BTC, "aliases": ["BTC"], "shards": shards,
+            "specs": [{"version": 1, "from": first_hour, "to": to_ms, "szDecimals": 5}]
+        }]}),
+    );
+}
+
 #[test]
 fn scenario_3_quant_research_opt_replay_and_live_strategy_workflow() {
     let env = TestEnv::new("s3-quant", &[Environment::Replay, Environment::Paper])
@@ -2743,6 +2796,7 @@ fn scenario_3_quant_research_opt_replay_and_live_strategy_workflow() {
     //    and non-degenerate Sharpe statistics.
     let base_ms: i64 = 1_700_000_000_000;
     let step_ms: i64 = 6 * 60 * 1_000; // 6 minutes -> 60 frames = 6 hours
+    let to_ms = base_ms + 60 * step_ms;
     let frame_prices: Vec<(i64, String, String)> = (0..60)
         .map(|i| {
             let phase = i % 6;
@@ -2767,6 +2821,8 @@ fn scenario_3_quant_research_opt_replay_and_live_strategy_workflow() {
         .collect();
     let parquet_path = env.work_dir.join("btc_l2_step10.parquet");
     write_l2_parquet(&parquet_path, &borrowed_rows);
+    let funding_dir = env.work_dir.join("synthetic-funding");
+    write_synthetic_btc_funding(&funding_dir, base_ms, to_ms);
 
     // 2. Write TS strategy fixtures using `@velo/strategy-sdk` declaring typed `params`,
     //    `on_param_change`, and `registerCommand`, plus a handover target strategy.
@@ -2843,9 +2899,10 @@ export default VeloStrategy({
     );
 
     let parquet_str = parquet_path.to_string_lossy().into_owned();
+    let funding_str = funding_dir.to_string_lossy().into_owned();
     let alpha_str = alpha_path.to_string_lossy().into_owned();
     let from_str = base_ms.to_string();
-    let to_str = (base_ms + 60 * step_ms).to_string();
+    let to_str = to_ms.to_string();
 
     // 3. Headless Backtest (`velo bt run --json --param ...`): exact determinism & param propagation.
     let bt_run_1 = env.run_velo_ok(&[
@@ -2854,6 +2911,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -2871,6 +2930,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -2905,6 +2966,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -2932,6 +2995,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -3009,6 +3074,8 @@ export default VeloStrategy({
         "opt",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -3057,6 +3124,8 @@ export default VeloStrategy({
             "--json",
             "--parquet",
             &parquet_str,
+            "--funding-catalog",
+            &funding_str,
             "--from",
             &from_str,
             "--to",
@@ -3077,6 +3146,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
@@ -3101,6 +3172,8 @@ export default VeloStrategy({
         "--json",
         "--parquet",
         &parquet_str,
+        "--funding-catalog",
+        &funding_str,
         "--from",
         &from_str,
         "--to",
