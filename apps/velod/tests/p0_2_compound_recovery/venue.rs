@@ -82,6 +82,7 @@ pub struct Counts {
 
 struct Ledger {
     journal: File,
+    rate_limited_markets: Vec<String>,
     counts: Counts,
     orders: BTreeMap<u64, Order>,
     historical_sample: Vec<Value>,
@@ -207,7 +208,7 @@ impl Ledger {
                         statuses.push(json!({"resting": {"oid": order.oid, "cloid": cloid}}));
                         continue;
                     }
-                    assert_eq!(leg["a"], 0, "fixture only lists BTC");
+                    assert_eq!(leg["a"], 0, "only BTC may reach the venue");
                     let oid = 10_000 + self.orders.len() as u64;
                     let quantity = decimal(&leg["s"]);
                     let order = Order {
@@ -294,10 +295,15 @@ impl Ledger {
     }
 
     fn info(&mut self, request: &Value) -> Value {
-        let meta = json!({
+        let mut meta = json!({
             "universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false}],
             "marginTables": [], "collateralToken": 0
         });
+        for market in &self.rate_limited_markets {
+            let mut entry = meta["universe"][0].clone();
+            entry["name"] = json!(market);
+            meta["universe"].as_array_mut().unwrap().push(entry);
+        }
         let spot = json!({
             "tokens": [{"name": "USDC", "index": 0, "szDecimals": 8, "weiDecimals": 8,
                 "tokenId": "0x00000000000000000000000000000000", "isCanonical": true}],
@@ -309,14 +315,30 @@ impl Ledger {
             "meta" => meta,
             "spotMeta" => spot,
             "outcomeMeta" => json!({"outcomes": [], "questions": []}),
-            "metaAndAssetCtxs" => json!([meta, [{
-                "funding": "0", "openInterest": "1", "prevDayPx": "50000.0", "dayNtlVlm": "100",
-                "premium": "0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0",
-                "impactPxs": ["49999.0", "50001.0"]
-            }]]),
+            "metaAndAssetCtxs" => json!([
+                meta,
+                vec![
+                    json!({
+                        "funding": "0", "openInterest": "1", "prevDayPx": "50000.0", "dayNtlVlm": "100",
+                        "premium": "0", "oraclePx": "50000.0", "markPx": "50000.0", "midPx": "50000.0",
+                        "impactPxs": ["49999.0", "50001.0"]
+                    });
+                    1 + self.rate_limited_markets.len()
+                ]
+            ]),
             "spotMetaAndAssetCtxs" => json!([spot, []]),
-            "allMids" => json!({"BTC": "50000.0"}),
-            "l2Book" => book(now_ms()),
+            "allMids" => {
+                let mut mids = json!({"BTC": "50000.0"});
+                for market in &self.rate_limited_markets {
+                    mids[market] = json!("50000.0");
+                }
+                mids
+            }
+            "l2Book" => {
+                let mut snapshot = book(now_ms());
+                snapshot["coin"] = request["coin"].clone();
+                snapshot
+            }
             "clearinghouseState" => {
                 if !request["user"]
                     .as_str()
@@ -331,7 +353,17 @@ impl Ledger {
                 }
                 self.record(json!({"event": "position_snapshot", "market": "BTC",
                     "quantity": self.signed_qty.to_string()}));
-                account(self.signed_qty, self.avg_entry_px)
+                let mut snapshot = account(self.signed_qty, self.avg_entry_px);
+                if !self.signed_qty.is_zero() && !self.rate_limited_markets.is_empty() {
+                    let short = account(Decimal::new(-12, 3), Decimal::from(50_000));
+                    let positions = snapshot["assetPositions"].as_array_mut().unwrap();
+                    for market in &self.rate_limited_markets {
+                        let mut row = short["assetPositions"][0].clone();
+                        row["position"]["coin"] = json!(market);
+                        positions.push(row);
+                    }
+                }
+                snapshot
             }
             "spotClearinghouseState" => json!({"balances": []}),
             "userAbstraction" => json!("disabled"),
@@ -442,6 +474,7 @@ impl Venue {
         let journal = File::create_new(&journal_path).unwrap();
         let ledger = Arc::new(Mutex::new(Ledger {
             journal,
+            rate_limited_markets: Vec::new(),
             counts: Counts::default(),
             orders: BTreeMap::new(),
             historical_sample: vec![],
@@ -558,6 +591,13 @@ impl Venue {
         };
         ledger.record(json!({"event": "external_order", "data": order.wire()}));
         assert!(ledger.orders.insert(order.oid, order).is_none());
+    }
+
+    // List before startup, then expose these additional positions only once BTC is seeded.
+    // The one-leg quota must prevent any order for them from reaching the fixture.
+    pub fn list_rate_limited_markets(&self, count: usize) {
+        self.ledger.lock().unwrap().rate_limited_markets =
+            (1..=count).map(|i| format!("Q{i:03}")).collect();
     }
 
     pub fn seed_position(&self, quantity: Decimal) {
