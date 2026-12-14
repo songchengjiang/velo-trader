@@ -163,6 +163,7 @@ impl Catalog {
                     || s.sha256.len() != 64
                     || !s.sha256.bytes().all(|c| c.is_ascii_hexdigit())
                     || s.path.as_os_str().is_empty()
+                    || s.path.to_string_lossy().contains([':', '\\'])
                     || s.path
                         .components()
                         .any(|c| !matches!(c, Component::Normal(_)))
@@ -237,12 +238,14 @@ impl Catalog {
                 shards.retain(|s| s.to > from)
             }
             let mut edge = from;
-            for i in 0..shards.len() {
-                let adjacent = shards
-                    .get(i + 1)
-                    .is_some_and(|next| next.from == shards[i].to);
-                let s = &mut shards[i];
-                s.boundary = adjacent && s.source != Source::Bars;
+            let starts: BTreeSet<_> = e
+                .shards
+                .iter()
+                .filter(|next| next.source == req.source && next.interval_ms == req.interval_ms)
+                .map(|s| s.from)
+                .collect();
+            for (i, s) in shards.iter_mut().enumerate() {
+                s.boundary = starts.contains(&s.to) && s.source != Source::Bars;
                 if (i == 0 && s.from > from) || (i != 0 && s.from != edge) {
                     return Err(invalid("gap or overlap in coverage"));
                 }

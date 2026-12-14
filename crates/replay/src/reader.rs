@@ -30,6 +30,7 @@ pub struct ReplayReader {
     from: u64,
     to: u64,
     finished: bool,
+    coverage: Option<(u64, u64, bool)>,
 }
 
 impl ReplayReader {
@@ -60,7 +61,22 @@ impl ReplayReader {
             from,
             to,
             finished: from == to,
+            coverage: None,
         })
+    }
+
+    pub(crate) fn shard(
+        shard: &crate::catalog::Shard,
+        from: i64,
+        to: i64,
+    ) -> Result<Self, ReplayError> {
+        let mut reader = Self::open(&shard.path, from as u64, to as u64)?;
+        reader.coverage = Some((shard.from as u64, shard.to as u64, shard.boundary));
+        Ok(reader)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sequence == 0
     }
 
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReplayError> {
@@ -104,6 +120,11 @@ impl ReplayReader {
             if self.previous_time.is_some_and(|previous| time < previous) {
                 return Err(invalid_row("time decreased"));
             }
+            if let Some((start, end, split)) = self.coverage
+                && (time < start || time > end || time == end && !split)
+            {
+                return Err(invalid_row("time outside shard coverage"));
+            }
             self.previous_time = Some(time);
             if time < self.from || time >= self.to {
                 continue;
@@ -132,7 +153,14 @@ impl ReplayReader {
 }
 
 fn has_book_schema(schema: &Schema) -> bool {
-    if !schema
+    if ["time", "levels"].iter().any(|name| {
+        schema
+            .fields
+            .iter()
+            .filter(|field| field.name() == *name)
+            .count()
+            != 1
+    }) || !schema
         .field_with_name("time")
         .is_ok_and(|field| *field.data_type() == DataType::Int64)
     {
@@ -152,9 +180,11 @@ fn has_book_schema(schema: &Schema) -> bool {
         ]
         .into_iter()
         .all(|(name, data_type)| {
-            fields
-                .iter()
-                .any(|field| field.name() == name && *field.data_type() == data_type)
+            let mut matches = fields.iter().filter(|field| field.name() == name);
+            matches
+                .next()
+                .is_some_and(|field| *field.data_type() == data_type)
+                && matches.next().is_none()
         });
     }
     false
@@ -257,7 +287,7 @@ impl Rows {
 }
 
 impl Row<'_> {
-    fn get<T: Array+'static>(&self, k: &str) -> Result<&T, ReplayError> {
+    fn get<T: Array + 'static>(&self, k: &str) -> Result<&T, ReplayError> {
         self.0
             .column_by_name(k)
             .and_then(|a| a.as_any().downcast_ref::<T>())

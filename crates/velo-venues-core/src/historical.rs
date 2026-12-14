@@ -112,6 +112,12 @@ impl HyperliquidL2ParquetDecoder {
             .strip_suffix("-USD-PERP")
             .filter(|x| !x.is_empty())
             .ok_or_else(|| ReplayError::Instrument(id.to_string()))?;
+        if !base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
+        {
+            return Err(ReplayError::Instrument(id.to_string()));
+        }
         let dp = 6u8
             .checked_sub(sz_decimals)
             .ok_or_else(|| ReplayError::Instrument("invalid szDecimals".into()))?;

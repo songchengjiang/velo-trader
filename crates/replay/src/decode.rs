@@ -104,7 +104,7 @@ impl SourceStream {
                     return Ok(None);
                 };
                 let cursor = if source == Source::L2Book {
-                    Cursor::Book(Box::new(ReplayReader::open(&s.path, 0, u64::MAX)?))
+                    Cursor::Book(Box::new(ReplayReader::shard(&s, self.from, self.to)?))
                 } else {
                     Cursor::Other(Rows::open(&s.path, source)?)
                 };
@@ -116,7 +116,7 @@ impl SourceStream {
             let (time, visible) = match cursor {
                 Cursor::Book(reader) => {
                     let Some(f) = reader.next_frame()? else {
-                        if shard.to > self.from && self.last.is_none_or(|t| t < shard.from) {
+                        if shard.to > self.from && reader.is_empty() {
                             return Err(invalid("empty L2 shard"));
                         }
                         self.active = None;
@@ -170,7 +170,7 @@ impl SourceStream {
             if !(self.from..self.to).contains(&time) {
                 continue;
             }
-            self.points.remove(&time);
+
             let sz = self
                 .specs
                 .iter()
@@ -189,7 +189,10 @@ impl SourceStream {
                 if self.book.as_ref().is_none_or(|b| b.0 != sz) {
                     self.book = Some((sz, HyperliquidL2ParquetDecoder::perpetual(id, sz)?))
                 }
-                f.sequence = self.sequence + 1;
+                f.sequence = self
+                    .sequence
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("source sequence overflow"))?;
                 Payload::L2(Box::new(self.book.as_ref().unwrap().1.decode_frame(&f)?))
             } else {
                 let r = row.unwrap();
@@ -246,7 +249,11 @@ impl SourceStream {
             if visible >= self.to {
                 continue;
             }
-            self.sequence += 1;
+            self.points.remove(&time);
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("source sequence overflow"))?;
             return Ok(Some(MarketEvent {
                 instrument_id: id,
                 time_ms: time,

@@ -256,3 +256,85 @@ fn fail_closed_required_only() {
     r.points_ms.push(70000);
     assert!(load(root, &x).unwrap().open(1, 120000, &[r]).is_err());
 }
+
+#[test]
+fn boundary_uses_new_spec_and_checks_tail_times() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut v = fixture(root);
+    let required = [req("BTC", Source::L2Book)];
+    v["instruments"][0]["specs"] = json!([
+        {"version":2,"from":60000,"to":120000,"szDecimals":4},
+        {"version":1,"from":0,"to":60000,"szDecimals":5}
+    ]);
+    let p = root.join("0.pq");
+    write_fixture(
+        &p,
+        &[
+            (59999, &[("3000", "0.00001", 1)], &[("3001", "1", 1)]),
+            (60000, &[("300.01", "0.0001", 1)], &[("300.02", "1", 1)]),
+        ],
+    );
+    v["instruments"][0]["shards"][4]["sha256"] = json!(hash(&p));
+    let mut stream = load(root, &v)
+        .unwrap()
+        .open(59999, 60001, &required)
+        .unwrap();
+    for (seq, sz) in [(1, 5), (2, 4), (3, 4)] {
+        let event = stream.next_event().unwrap().unwrap();
+        let Payload::L2(pair) = event.payload else {
+            panic!()
+        };
+        assert_eq!(pair.quote.bid_size.precision, sz);
+        assert_eq!(pair.deltas.sequence, seq);
+    }
+    assert!(stream.next_event().unwrap().is_none());
+    let mut stream = load(root, &v)
+        .unwrap()
+        .open(60000, 60001, &required)
+        .unwrap();
+    assert_eq!(stream.next_event().unwrap().unwrap().source_frame_seq, 1);
+    assert_eq!(stream.next_event().unwrap().unwrap().source_frame_seq, 2);
+    assert!(stream.next_event().unwrap().is_none());
+    v["instruments"][0]["specs"][0]["szDecimals"] = json!(5);
+    assert!(
+        load(root, &v)
+            .unwrap()
+            .open(59999, 60001, &required)
+            .is_err()
+    );
+
+    let p = root.join("1.pq");
+    for times in [vec![2, 4, 3], vec![2, 4, 60001]] {
+        trades(&p, times, vec!["x", "y", "z"], vec!["A", "A", "B"]);
+        v["instruments"][0]["shards"][3]["sha256"] = json!(hash(&p));
+        assert!(
+            load(root, &v)
+                .unwrap()
+                .open(1, 3, &[req("BTC", Source::Trades)])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn bar_requires_every_close_and_is_never_emitted_early() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut v = fixture(root);
+    let mut bars = req("BTC", Source::Bars);
+    let cat = load(root, &v).unwrap();
+    assert!(
+        cat.open(1, 60001, &[bars.clone()])
+            .unwrap()
+            .next_event()
+            .unwrap()
+            .is_none()
+    );
+    bars.points_ms.push(60000);
+    assert!(cat.open(1, 60001, &[bars.clone()]).is_err());
+    assert!(cat.open(1, 60002, &[bars.clone()]).is_ok());
+    v["instruments"][0]["shards"][0]["to"] = json!(120001);
+    v["instruments"][0]["specs"][0]["to"] = json!(120001);
+    assert!(load(root, &v).unwrap().open(1, 120001, &[bars]).is_err());
+}
