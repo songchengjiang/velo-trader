@@ -984,8 +984,7 @@ pub const CLOSE_UNSUBMITTED_DISCONNECTED_CODE: &str = "client_disconnected";
 pub const CLOSE_UNSUBMITTED_RESPONSE_BUDGET_CODE: &str = "close_response_budget_exceeded";
 
 /// Canonical error code carried on a synthetic v7.0-compatible indicator row when a `CloseBatch`
-/// reply had to omit receipts to stay within the 64 KiB IPC frame cap and no other incomplete
-/// item was present.
+/// reply had to omit receipts to stay within the 64 KiB IPC frame cap.
 pub const CLOSE_RESPONSE_TRUNCATED_CODE: &str = "close_response_truncated";
 
 /// Returns `true` when `error` denotes a `close all` leg that was stopped before submission
@@ -1018,11 +1017,13 @@ impl CloseBatchSummary {
     /// Computes exact batch counts from the complete pre-truncation list of [`CloseBatchItem`]s.
     #[must_use]
     pub fn from_items(items: &[CloseBatchItem]) -> Self {
-        let mut summary = Self {
-            total: items.len(),
-            ..Self::default()
-        };
+        let mut summary = Self::default();
         for item in items {
+            // Legacy replies without a summary may already include a synthetic hint.
+            if item.outcome.is_truncation_indicator() {
+                continue;
+            }
+            summary.total += 1;
             match &item.outcome {
                 CloseBatchOutcome::Flat => summary.flat += 1,
                 CloseBatchOutcome::Submitted(order) => {
@@ -1120,6 +1121,12 @@ pub enum CloseBatchOutcome {
 }
 
 impl CloseBatchOutcome {
+    /// A compatibility hint for omitted receipts, not an additional position.
+    #[must_use]
+    pub fn is_truncation_indicator(&self) -> bool {
+        matches!(self, Self::Failed(error) if error.code == CLOSE_RESPONSE_TRUNCATED_CODE)
+    }
+
     /// Constructs a v7.0 wire-compatible unsubmitted close outcome using the `Failed` wire
     /// variant with a canonical unsubmitted error code.
     #[must_use]

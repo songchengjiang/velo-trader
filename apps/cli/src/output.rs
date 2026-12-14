@@ -7,12 +7,12 @@ use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Mo
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AccountConnectionStatus, AttachedProtectionState, CLOSE_RESPONSE_TRUNCATED_CODE,
-        CancelBatchResult, CancelBatchStatus, CloseBatchOutcome, CloseBatchResult, CommandResult,
-        DaemonExecutionMode, DaemonInfo, DbHealthSummary, ExchangeResult, InstrumentInfo,
-        MarketProduct, NukeReport, NukeStatusSummary, NukeTaskState, ProtectedEntryResult,
-        ProtectionKind, RecoveryState, RecoveryStatus, ReplayStatus, ScaleOrderOutcome,
-        ScaleResult, SmartOrderSummary, TwapHistoryRow, is_unsubmitted_close_error,
+        AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
+        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
+        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
+        NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
+        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, SmartOrderSummary,
+        TwapHistoryRow, is_unsubmitted_close_error,
     },
     strategy::StrategyStatus,
 };
@@ -1039,8 +1039,13 @@ fn write_cancel_batch(output: &mut impl Write, batch: &CancelBatchResult) -> io:
 
 fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::Result<()> {
     let summary = batch.effective_summary();
-    let total = summary.total.max(batch.items.len() + batch.omitted);
-    let omitted = batch.omitted.max(total.saturating_sub(batch.items.len()));
+    let retained = batch
+        .items
+        .iter()
+        .filter(|item| !item.outcome.is_truncation_indicator())
+        .count();
+    let total = summary.total.max(retained.saturating_add(batch.omitted));
+    let omitted = total.saturating_sub(retained);
     if total > 0 && (batch.summary.is_some() || omitted > 0) {
         table(
             output,
@@ -1090,7 +1095,7 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
                 CloseBatchOutcome::Failed(error) if is_unsubmitted_close_error(error) => {
                     ("UNSUBMITTED", None, Some(error))
                 }
-                CloseBatchOutcome::Failed(error) if error.code == CLOSE_RESPONSE_TRUNCATED_CODE => {
+                CloseBatchOutcome::Failed(error) if item.outcome.is_truncation_indicator() => {
                     ("OMITTED", None, Some(error))
                 }
                 CloseBatchOutcome::Failed(error) => ("FAILED", None, Some(error)),
@@ -1106,7 +1111,11 @@ fn write_close_batch(output: &mut impl Write, batch: &CloseBatchResult) -> io::R
                 optional(error),
             ]
         }),
-        "No open perpetual positions",
+        if total == 0 {
+            "No open perpetual positions"
+        } else {
+            "No close details returned"
+        },
     )?;
     if omitted > 0 {
         writeln!(
@@ -2970,6 +2979,100 @@ mod tests {
             ]
         ));
         assert!(crate::incomplete_exchange(Some(&batch)).is_some());
+    }
+
+    #[test]
+    fn close_batch_counts_only_positions_and_distinguishes_missing_details_from_empty() {
+        use velo_command::protocol::{CLOSE_RESPONSE_TRUNCATED_CODE, CloseBatchSummary};
+
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let filled = OrderStatusReport::new(
+            AccountId::new("HYPERLIQUID-001"),
+            instrument,
+            None,
+            VenueOrderId::new("90001"),
+            Some(OrderSide::Sell),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            Quantity::from("1"),
+            Quantity::from("1"),
+            1.into(),
+            2.into(),
+            3.into(),
+            None,
+        );
+        let journal = "logs/velod-testnet.close-batches.jsonl";
+        for (total, omitted, hint, legacy) in [
+            (0, 0, false, false),
+            (10, 0, false, false),
+            (10, 3, true, false),
+            (120, 49, true, false),
+            (321, 222, true, false),
+            (2, 2, true, false),
+            (1, 1, true, false),
+            (1, 1, false, false), // Older daemon dropped even the hint.
+            (2, 2, true, true),   // No summary on the wire.
+        ] {
+            let mut items: Vec<_> = (omitted..total)
+                .map(|_| CloseBatchItem {
+                    instrument,
+                    outcome: CloseBatchOutcome::Submitted(filled.clone()),
+                })
+                .collect();
+            if hint {
+                items.push(CloseBatchItem {
+                    instrument,
+                    outcome: CloseBatchOutcome::Failed(CommandError::new(
+                        CLOSE_RESPONSE_TRUNCATED_CODE,
+                        journal,
+                    )),
+                });
+            }
+            let result = ExchangeResult::CloseBatch(CloseBatchResult {
+                items,
+                omitted,
+                summary: (!legacy).then_some(CloseBatchSummary {
+                    total,
+                    submitted: total,
+                    filled: total,
+                    ..CloseBatchSummary::default()
+                }),
+            });
+            let mut out = Vec::new();
+            write_exchange(&mut out, &result).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains("No open perpetual positions"), total == 0);
+            assert_eq!(text.contains(journal), hint);
+            assert_eq!(text.contains("OMITTED"), hint);
+            assert_eq!(
+                crate::incomplete_exchange(Some(&result)).is_some(),
+                omitted > 0
+            );
+            if total > 0 {
+                let submitted = if legacy {
+                    "0".into()
+                } else {
+                    total.to_string()
+                };
+                assert!(
+                    has_row(
+                        &text,
+                        &[
+                            &total.to_string(),
+                            &submitted,
+                            &submitted,
+                            "0",
+                            "0",
+                            "0",
+                            "0",
+                            &omitted.to_string(),
+                        ]
+                    ),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
