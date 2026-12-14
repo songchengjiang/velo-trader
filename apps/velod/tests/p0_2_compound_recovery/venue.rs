@@ -594,6 +594,12 @@ impl Venue {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
     }
 
+    pub fn clip_ioc_history(&self, oid: u64) {
+        let mut ledger = self.ledger.lock().unwrap();
+        let order = ledger.orders.get_mut(&oid).unwrap();
+        *order = order.clipped_ioc();
+    }
+
     pub fn set_fill_fee(&self, fee: &'static str) {
         self.ledger.lock().unwrap().fill_fee = fee;
     }

@@ -57,7 +57,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, any::OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Quantity},
+    types::{AccountBalance, MarginBalance, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -2909,7 +2909,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .context("failed to generate order status reports")?;
         let fill_sweep = self
             .http_client
-            .fill_reports_from_response(fills_response, None)
+            .fill_reports_from_response(fills_response.clone(), None)
             .context("failed to generate fill reports")?;
         let position_sweep = self
             .http_client
@@ -2947,7 +2947,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .collect();
             let historical_sweep = self
                 .http_client
-                .historical_order_status_reports_from_response(historical_orders, None)
+                .historical_order_status_reports_from_response(historical_orders.clone(), None)
                 .context("failed to generate historical order status reports")?;
             reports_complete &= historical_sweep.complete;
             let mut historical_reports = historical_sweep.reports;
@@ -2955,6 +2955,42 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 filled_order_ids.contains(&report.venue_order_id)
                     && !open_order_ids.contains(&report.venue_order_id)
             });
+
+            // A Filled IOC can describe only the venue-accepted leg. Validate it
+            // before clamping or letting reconciliation resize the submitted order.
+            let mut invalid = ahash::AHashSet::new();
+            historical_reports.retain_mut(|report| {
+                if report.order_status != OrderStatus::Filled
+                    || !report.reduce_only
+                    || report.time_in_force != TimeInForce::Ioc
+                    || report.order_type != OrderType::Limit
+                {
+                    return true;
+                }
+                let oid = report.venue_order_id;
+                let result = if history_capped {
+                    Err(anyhow::anyhow!("capped history"))
+                } else {
+                    self.prepare_filled_ioc(
+                        report,
+                        &historical_orders,
+                        &fills_response,
+                        &fill_reports,
+                        &order_reports,
+                    )
+                };
+                if let Err(err) = result {
+                    log::warn!("Deferring reduce-only IOC {oid}: {err}");
+                    invalid.insert(oid);
+                    return false;
+                }
+                true
+            });
+            if !invalid.is_empty() {
+                // Do not let a rejected leg's trades create standalone filled orders.
+                reports_complete = false;
+                fill_reports.retain(|fill| !invalid.contains(&fill.venue_order_id));
+            }
 
             if let Some(fill_totals) = &fill_totals {
                 clamp_filled_reports_to_fills(
@@ -2993,6 +3029,150 @@ impl ExecutionClient for HyperliquidExecutionClient {
         );
 
         Ok(Some(mass_status))
+    }
+}
+
+impl HyperliquidExecutionClient {
+    fn prepare_filled_ioc(
+        &self,
+        report: &mut OrderStatusReport,
+        history: &[HyperliquidOrderStatusEntry],
+        raw_fills: &HyperliquidFills,
+        fills: &[FillReport],
+        open: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        let oid = report.venue_order_id.as_str().parse::<u64>()?;
+        let cloid = report.client_order_id;
+        let matches_cloid = |other: Option<&str>| {
+            cloid.is_some_and(|id| other.is_some_and(|s| s.eq_ignore_ascii_case(id.as_str())))
+        };
+        let mut rows = history.iter().filter(|r| r.order.oid == oid);
+        let raw = &rows
+            .clone()
+            .find(|r| OrderStatus::from(r.status) == OrderStatus::Filled)
+            .context("missing historical order")?
+            .order;
+        anyhow::ensure!(
+            oid != 0
+                && cloid.is_none_or(|id| Cloid::from_hex(id.as_str()).is_ok())
+                && rows.all(|r| {
+                    let leg = &r.order;
+                    leg.coin == raw.coin
+                        && leg.side == raw.side
+                        && leg.cloid == raw.cloid
+                        && leg.limit_px == raw.limit_px
+                        && leg.tif == raw.tif
+                        && leg.reduce_only == raw.reduce_only
+                        && leg.order_type == raw.order_type
+                        && (OrderStatus::from(r.status) == OrderStatus::Accepted
+                            || (OrderStatus::from(r.status) == OrderStatus::Filled
+                                && leg.orig_sz == raw.orig_sz
+                                && leg.sz == raw.sz))
+                })
+                && raw.order_type.as_deref() == Some("Limit")
+                && raw.orig_sz == report.quantity.as_decimal()
+                && raw.sz.is_zero()
+                && raw.limit_px > Decimal::ZERO
+                && !history
+                    .iter()
+                    .any(|r| r.order.oid != oid && matches_cloid(r.order.cloid.as_deref()))
+                && !open
+                    .iter()
+                    .any(|r| matches_cloid(r.client_order_id.as_ref().map(|id| id.as_str())))
+                && !raw_fills
+                    .iter()
+                    .any(|f| f.oid != oid && matches_cloid(f.cloid.as_deref())),
+            "ambiguous IOC leg"
+        );
+
+        let mut trades = fills
+            .iter()
+            .filter(|f| f.venue_order_id == report.venue_order_id);
+        let mut unique = AHashMap::new();
+        let mut total = Decimal::ZERO;
+        for row in raw_fills.iter().filter(|f| f.oid == oid) {
+            let fill = trades.next().context("missing or filtered IOC fill")?;
+            anyhow::ensure!(
+                row.coin == raw.coin
+                    && row.side == raw.side
+                    && (row.cloid.is_none() || matches_cloid(row.cloid.as_deref()))
+                    && row.sz > Decimal::ZERO
+                    && row.px > Decimal::ZERO
+                    && fill.account_id == report.account_id
+                    && fill.instrument_id == report.instrument_id
+                    && Some(fill.order_side) == report.order_side
+                    && row.sz == fill.last_qty.as_decimal()
+                    && row.px == fill.last_px.as_decimal()
+                    && row.fee == fill.commission.as_decimal(),
+                "invalid IOC trade"
+            );
+            let terms = (
+                row.tid,
+                row.fee,
+                row.fee_token,
+                row.crossed,
+                row.sz,
+                row.px,
+                row.time,
+            );
+            if let Some(previous) = unique.insert(fill.trade_id, terms) {
+                anyhow::ensure!(previous == terms, "conflicting IOC trade");
+            } else {
+                total += row.sz;
+            }
+        }
+        anyhow::ensure!(
+            trades.next().is_none() && total > Decimal::ZERO && total == raw.orig_sz,
+            "incomplete IOC trades"
+        );
+
+        let cache = self.core.cache();
+        let cid = cloid.and_then(|id| {
+            self.ws_client
+                .get_cloid_mapping(&Ustr::from(&id.as_str().to_ascii_lowercase()))
+        });
+        anyhow::ensure!(
+            cache
+                .client_order_id(&report.venue_order_id)
+                .is_none_or(|id| Some(*id) == cid),
+            "IOC venue order already bound"
+        );
+        if let Some(cid) = cid {
+            let order = cache.order(&cid).context("missing local IOC")?;
+            anyhow::ensure!(
+                matches_cloid(Some(&Cloid::from_client_order_id(cid).to_hex()))
+                    && order.account_id() == Some(report.account_id)
+                    && order.instrument_id() == report.instrument_id
+                    && Some(order.order_side()) == report.order_side
+                    && order.is_reduce_only()
+                    && order.time_in_force() == TimeInForce::Ioc
+                    && !order.is_quote_quantity()
+                    && order
+                        .venue_order_id()
+                        .is_none_or(|id| id == report.venue_order_id)
+                    && cache
+                        .venue_order_id(&cid)
+                        .is_none_or(|id| *id == report.venue_order_id)
+                    && order.quantity() == order.init_event().quantity
+                    && order.quantity() >= report.filled_qty,
+                "conflicting submitted IOC"
+            );
+            report.quantity = order.quantity();
+            if report.filled_qty < report.quantity {
+                report.order_status = OrderStatus::Canceled;
+                report.cancel_reason = Some(UNFILLED_REMAINDER_CANCELED_REASON.to_string());
+            }
+        } else {
+            // Only an external limit order needs its real wire limit for initialization.
+            // Never expose a limit as a price for an inferred fill.
+            let instrument = cache
+                .instrument(&report.instrument_id)
+                .context("missing IOC instrument")?;
+            let price = Price::from_decimal_dp(raw.limit_px, instrument.price_precision())?;
+            anyhow::ensure!(price.as_decimal() == raw.limit_px, "inexact IOC limit");
+            report.price = Some(price);
+        }
+        Ok(())
     }
 }
 

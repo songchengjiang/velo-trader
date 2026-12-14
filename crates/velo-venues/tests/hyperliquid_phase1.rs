@@ -2466,6 +2466,66 @@ fn make_fill_row(oid: u64, tid: u64, sz: &str, px: &str, ts_ms: u64) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn filled_ioc_mass_status_requires_matching_trades_before_restoring_the_limit() {
+    let mut orders = Vec::new();
+    let mut fills = Vec::new();
+    for oid in 81..=87 {
+        let cloid = format!("0x{oid:032x}");
+        let ts = 1_795_000_002_000 + oid;
+        let mut order = make_historical_row(
+            oid,
+            &cloid,
+            "Limit",
+            "Ioc",
+            true,
+            ("0.006", "0", "48500.0"),
+            ("filled", ts),
+        );
+        let mut fill = make_fill_row(oid, oid * 10, "0.006", "48501.0", ts);
+        fill["cloid"] = json!(cloid);
+        match oid {
+            81 => {
+                fill["sz"] = json!("0.003");
+                fills.push(make_fill_row(oid, oid * 10 + 1, "0.003", "48501.0", ts + 1));
+            }
+            82 => fill["sz"] = json!("0.007"),
+            83 => fill["sz"] = json!("0.005"),
+            84 => fill["side"] = json!("B"),
+            85 => fill["cloid"] = json!(format!("0x{:032x}", oid + 100)),
+            86 => {
+                fills.push(fill.clone());
+                fill["fee"] = json!("0.02");
+            }
+            87 => order["order"]["limitPx"] = json!("0"),
+            _ => unreachable!(),
+        }
+        fills.push(fill);
+        orders.push(order);
+    }
+    let url = spawn_reconcile_mock_info_server(
+        json!([]),
+        json!(orders),
+        json!(fills),
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let client = make_reconcile_exec_client(url);
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    assert!(!mass.reports_complete());
+    let oid = VenueOrderId::new("81");
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(
+        mass.order_reports()[&oid].price,
+        Some(Price::from("48500.0"))
+    );
+    assert_eq!(mass.fill_reports().len(), 1);
+    let actual = &mass.fill_reports()[&oid];
+    assert_eq!(actual.len(), 2);
+    assert_ne!(actual[0].trade_id, actual[1].trade_id);
+    assert!(actual.iter().all(|f| f.last_px == Price::from("48501.0")));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn reduce_only_ioc_filled_with_remainder_clamps_to_fills_in_mass_status_and_order_status() {
     use nautilus_common::messages::execution::GenerateOrderStatusReport;
     use nautilus_model::enums::OrderStatus;

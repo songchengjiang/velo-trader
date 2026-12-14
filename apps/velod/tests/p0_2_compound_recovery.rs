@@ -1838,6 +1838,122 @@ async fn close_ioc_clipped_filled_snapshot_cancels_the_remainder_without_post_or
 }
 
 #[tokio::test]
+async fn clipped_ioc_history_at_first_ready_with_original_intent() {
+    clipped_history_case(true, "0.00321").await;
+}
+
+#[tokio::test]
+async fn clipped_ioc_history_at_first_ready_without_original_intent() {
+    clipped_history_case(false, "0.00500").await;
+}
+
+#[tokio::test]
+async fn clipped_ioc_history_at_first_ready_keeps_proven_full_fill() {
+    clipped_history_case(true, "0.01000").await;
+}
+
+async fn clipped_history_case(held: bool, amount: &str) {
+    const LIMIT: &[&str] = &["--max-market-exposure", "4000"];
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let path = case.db_path();
+    let original = quantity("0.01000");
+    let actual = quantity(amount);
+    venue.seed_position(original);
+    let daemon = case.spawn(&venue, LIMIT).await;
+    connect(&daemon, &path).await;
+    venue.partial_next_ioc(actual);
+    venue.set_fill_fee("0.00012345");
+    venue.lose_next_order_reply();
+    venue.hold_ioc_snapshots(true);
+    let task = daemon.begin("close").await;
+    venue.wait_count("sent", |c| c.order_attempts == 1).await;
+    let order = venue.orders().remove(0);
+    let (cid, _) = ioc_intent(&path, &order.cloid).unwrap();
+    let tid = order.oid + 100_000;
+    let wire = venue.book_fill(order.oid, tid, actual);
+    if !held {
+        venue.override_order_status(order.clipped_ioc());
+        venue.hold_ioc_snapshots(false);
+        Daemon::finish("close", task).await.unwrap();
+        assert_eq!(
+            observe_ioc_cleanup(&daemon, &path, &order.cloid, "receipt").await,
+            IOC_CLEARED
+        );
+    }
+    daemon.crash();
+    venue.hold_ioc_snapshots(false);
+    venue.clip_ioc_history(order.oid);
+    let mut trade = None;
+    for restart in 1..=2 {
+        let known = held && restart == 1;
+        assert_eq!(ioc_intent(&path, &order.cloid).is_some(), known);
+        let daemon = case.spawn(&venue, LIMIT).await;
+        let first = connect(&daemon, &path).await;
+        assert_eq!(first.pending_count, 0);
+        for replay in [false, true] {
+            if replay {
+                venue.fills(vec![wire.clone()]);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let report = cached_order(&daemon, &order.oid.to_string())
+                .await
+                .expect("visible immediately");
+            assert_eq!(report.filled_qty.as_decimal(), actual);
+            assert_eq!(
+                report.client_order_id.unwrap().as_str(),
+                if known { &cid } else { &order.cloid }
+            );
+            if known {
+                assert_eq!(report.quantity.as_decimal(), original);
+                assert_eq!(
+                    report.order_status,
+                    if original == actual {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::Canceled
+                    }
+                );
+            } else {
+                assert_ne!(report.order_status, OrderStatus::Filled);
+                assert_eq!(
+                    report.cancel_reason.as_deref(),
+                    Some("original_quantity_unknown")
+                );
+                assert_eq!(report.price.unwrap().as_decimal(), order.price);
+            }
+            let fills = cached_fills(&daemon).await;
+            let sells: Vec<_> = fills
+                .iter()
+                .filter(|f| f.order_side == OrderSide::Sell)
+                .collect();
+            assert_eq!(sells.len(), 1, "no additional position adjustment");
+            let f = sells[0];
+            assert_eq!(f.venue_order_id, report.venue_order_id);
+            assert_eq!(f.client_order_id, report.client_order_id);
+            assert_eq!(trade.get_or_insert(f.trade_id), &f.trade_id);
+            assert_eq!(f.ts_event.as_millis(), wire["time"].as_u64().unwrap());
+            assert_eq!(f.last_qty.as_decimal(), actual);
+            assert_eq!(f.last_px.as_decimal(), order.price);
+            assert_eq!(f.commission.as_decimal(), quantity("0.00012345"));
+            assert_eq!(
+                ioc_pending(
+                    &daemon,
+                    &path,
+                    &order.cloid,
+                    daemon.status().await.pending_count
+                )
+                .await,
+                IOC_CLEARED
+            );
+            check_close_exposure(&daemon, original - actual).await;
+            assert_sends(&venue, 1, 1);
+        }
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
 async fn close_ioc_query_requires_a_terminal_and_complete_trades_to_cancel() {
     use Snapshot::{ClippedWithoutTrades, Full, OpenPartial};
     enum Snapshot {
