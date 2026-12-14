@@ -91,7 +91,7 @@ impl Case {
             .env("VELO_IPC_NAMESPACE", namespace)
             .env("HOME", self.root())
             .env("USERPROFILE", self.root())
-            .args(["--environment", "testnet", "close all"])
+            .args(["--environment", "testnet", "close all --account"])
             .kill_on_drop(true);
         for name in ["SystemRoot", "WINDIR", "XDG_RUNTIME_DIR"] {
             if let Some(value) = std::env::var_os(name) {

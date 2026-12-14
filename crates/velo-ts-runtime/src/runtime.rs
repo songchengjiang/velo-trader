@@ -800,6 +800,25 @@ impl StrategyRuntime {
         runtime.check_preconditions()?;
         let guard_token = runtime.enter_start();
         let init_result = async {
+            if let Some(seed) = guard_config.as_ref().and_then(|g| g.historical_seed) {
+                runtime
+                    .js()
+                    .execute_script(
+                        "velo:historical-rng",
+                        format!(
+                            r#"(() => {{
+                    let n = Number(BigInt.asUintN(32, {seed}n ^ ({seed}n >> 32n)));
+                    Math.random = () => {{
+                        n = (n + 0x6D2B79F5) | 0;
+                        let t = Math.imul(n ^ (n >>> 15), n | 1);
+                        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+                        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                    }};
+                }})();"#
+                        ),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
             let bootstrap = runtime
                 .js()
                 .execute_script("velo:bootstrap", BOOTSTRAP)
@@ -1052,6 +1071,28 @@ impl StrategyRuntime {
         bars: Vec<BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
+        self.initialize_session(
+            session,
+            bar_type,
+            indicator_bars,
+            bars,
+            initial_params,
+            false,
+        )
+        .await
+    }
+
+    /// Bind native and custom indicators before pre-roll, deferring the strategy
+    /// start hook until the first active batch is ready.
+    pub async fn initialize_session(
+        &mut self,
+        session: Session,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        bars: Vec<BarType>,
+        initial_params: BTreeMap<String, Value>,
+        defer_start: bool,
+    ) -> Result<Vec<String>, String> {
         if self.started {
             return Err("duplicate Start".into());
         }
@@ -1124,8 +1165,9 @@ impl StrategyRuntime {
 
             let args = {
                 deno_core::scope!(scope, self.runtime.js());
-                let hook = v8::String::new(scope, "on_start")
-                    .ok_or("Could not allocate startup hook name")?;
+                let hook =
+                    v8::String::new(scope, if defer_start { "__prepare" } else { "on_start" })
+                        .ok_or("Could not allocate startup hook name")?;
                 let event = v8::undefined(scope);
                 let details = serde_v8::to_v8(
                     scope,
@@ -1452,6 +1494,14 @@ impl StrategyRuntime {
         res
     }
     pub async fn invoke_market(&mut self, event: MarketEvent<'_>) -> Result<Vec<String>, String> {
+        self.process_market(event, false).await
+    }
+
+    pub async fn process_market(
+        &mut self,
+        event: MarketEvent<'_>,
+        warming_up: bool,
+    ) -> Result<Vec<String>, String> {
         let (hook, input) = match event {
             MarketEvent::Quote(quote) => ("on_quote", Input::Quote(quote)),
             MarketEvent::Trade(trade) => ("on_trade", Input::Trade(trade)),
@@ -1504,6 +1554,10 @@ impl StrategyRuntime {
             .borrow_mut::<NativeIndicators>()
             .registry
             .update(input)?;
+        if warming_up {
+            // The JS indicator pipeline must see the same inputs as the native registry.
+            return self.invoke(&format!("__warmup_{hook}"), Some(event)).await;
+        }
         self.invoke(hook, Some(event)).await
     }
 

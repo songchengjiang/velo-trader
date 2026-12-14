@@ -688,9 +688,9 @@ export default VeloStrategy({
         &parquet_path,
         &[
             (T0, "99.0", "100.0"),      // Frame 0: strategy submits BUY
-            (T0, "100.0", "101.0"), // Frame 1 (same ms!): BUY fills @ 101.0; PositionOpened submits SELL
-            (T0 + 1, "102.0", "103.0"), // Frame 2: SELL fills @ 102.0 (+0.01 gross profit!)
-            (T0 + 2, "104.0", "105.0"), // Frame 3 (final): strategy submits BUY -> never submitted!
+            (T0, "100.0", "101.0"), // Frame 1 shares the decision timestamp, so the BUY stays queued
+            (T0 + 1, "102.0", "103.0"), // Frame 2: BUY fills @ 103.0 and PositionOpened submits SELL
+            (T0 + 2, "104.0", "105.0"), // Frame 3: SELL fills @ 104.0 and a final BUY stays queued
         ],
     );
 
@@ -728,12 +728,12 @@ export default VeloStrategy({
         "Frame 0 must be consumed: {log_strs:?}"
     );
     assert!(
-        log_strs.contains(&"fill BUY 0.01000 @ 101.0"),
-        "Same-ms strict next-frame fill must match Frame 1 ask 101.0, NOT Frame 0 ask 100.0: {log_strs:?}"
+        log_strs.contains(&"fill BUY 0.01000 @ 103.0"),
+        "BUY must skip both same-ms books and match Frame 2 ask 103.0: {log_strs:?}"
     );
     assert!(
-        log_strs.contains(&"fill SELL 0.01000 @ 102.0"),
-        "Exit order must match Frame 2 bid 102.0: {log_strs:?}"
+        log_strs.contains(&"fill SELL 0.01000 @ 104.0"),
+        "Exit order must match Frame 3 bid 104.0: {log_strs:?}"
     );
     assert!(
         log_strs.contains(&"quote#4 ask=105.0 bid=104.0"),
@@ -947,7 +947,26 @@ fn e2e_replay_can_cancel_using_the_venue_id_from_query_orders() {
         assert!(Instant::now() < deadline, "order was not accepted: {event}");
         std::thread::sleep(Duration::from_millis(25));
     };
-    daemon.cli(&format!("cancel {venue_id} for btc"));
+    let output = daemon.run_cli(&format!("cancel {venue_id} for btc"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stdout.contains("velo: incomplete"), "{stdout}");
+    assert!(
+        stdout.contains("UNKNOWN") && !stdout.contains("CANCELED"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Replay cancel queued"), "{stdout}");
+    assert!(
+        stderr.contains("Some cancellations did not complete"),
+        "{stderr}"
+    );
+    let receipt = daemon.event("command_result");
+    let batch = &receipt["result"]["exchange"]["data"];
+    assert_eq!(batch["canceled"], 0, "{receipt}");
+    assert_eq!(batch["unknown"], 1, "{receipt}");
+    assert_eq!(batch["items"][0]["order_id"], venue_id, "{receipt}");
+    assert_eq!(batch["items"][0]["status"], "unknown", "{receipt}");
     let finished = daemon.event("replay_finished");
     assert_eq!(finished["status"]["state"], "completed", "{finished}");
     let (_, queried) = daemon.cli(&format!("query order {venue_id} for btc"));
@@ -985,7 +1004,7 @@ fn e2e_paper_close_all_for_instrument_preserves_other_positions() {
     assert_eq!(positions[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
     assert_eq!(positions[0]["quantity"], "0.1000");
 
-    daemon.cli("close all");
+    daemon.cli("close all --account");
     let (_, after_account_close) = daemon.cli("query positions");
     assert_eq!(
         after_account_close["result"]["exchange"]["data"],
@@ -3328,3 +3347,6 @@ export default VeloStrategy({
     );
     rp_zero.stop();
 }
+
+#[path = "phase4/multi_instrument.rs"]
+mod multi_instrument;

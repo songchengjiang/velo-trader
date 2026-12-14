@@ -25,6 +25,8 @@ pub const MAX_NATIVE_TWAP_MINUTES: u32 = 7 * 24 * 60;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledCommand {
     pub action: Action,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_scope: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<String>,
     pub condition: Option<Expr>,
@@ -231,6 +233,8 @@ pub enum Action {
         command: ReplayCommand,
     },
     Handover {
+        #[serde(default, skip_serializing_if = "Launch::is_empty")]
+        launch: Launch,
         from: String,
         to: String,
     },
@@ -249,6 +253,7 @@ pub enum Action {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ReplayCommand {
+    Load { path: std::path::PathBuf },
     Input { spec: ReplayInput },
     Start,
     Pause,
@@ -266,10 +271,24 @@ pub struct ReplayInput {
     pub speed: Decimal,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    pub roles: Vec<(String, String)>,
+    pub params: BTreeMap<String, StrategyArgValue>,
+}
+impl Launch {
+    fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.roles.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum StrategyCommand {
     Start {
+        #[serde(default, skip_serializing_if = "Launch::is_empty")]
+        launch: Launch,
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         candle_interval: Option<String>,

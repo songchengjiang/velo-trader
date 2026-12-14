@@ -63,8 +63,8 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Close.as_str(),
-        syntax: "close [<quantity|position-percent>|all] [for <symbol>]",
-        description: "Close all or part of a perpetual position with a reduce-only market order. 'close all' closes all perpetual positions when no instrument is selected. Use 'for <symbol>' to close a specific perpetual position.",
+        syntax: "close [<quantity|position-percent>|all] [for <symbol>] | close all --account",
+        description: "Close all or part of a perpetual position with a reduce-only market order. 'close all' requires a selected instrument. Only 'close all --account' requests every perpetual position. Use 'for <symbol>' to close a specific perpetual position.",
         examples: &[
             "close",
             "close 0.01",
@@ -291,7 +291,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Strategy.as_str(),
-        syntax: "strat start <strategy|run-id> [candle <period>] [for <symbol>] | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] [--watch] | strat set <target> <key=value>... [version <n>] | strat commands [target] | strat cmd <target> <command> [key=value...] [version <hash>]",
+        syntax: "strat start <strategy> [candle <period>] (for <symbol> | --bind <symbol> | --bind role=SYMBOL,...) [k=v ...] | strat start <run-id> | strat <pause|resume|stop> <strategy|run-id|*> | strat status [<strategy|run-id|*>] [--watch] | strat set <target> <key=value>... [version <n>] | strat commands [target] | strat cmd <target> <command> [key=value...] [version <hash>]",
         description: "Start a strategy by name with 'for <symbol>' or a session instrument selected with 'use <symbol>'. Use 'candle' to select one period for this run. Omit 'candle' when starting by name to leave candles unsubscribed. The period '1m' is one minute and '1M' is one month. Restarting a stopped or faulted run ID inherits its original instrument and candle period. Add 'for <symbol>' or 'candle <period>' to override those settings. Status shows a snapshot and can filter by strategy name or run ID. Add '--watch' to refresh every second. For pause, resume, and stop, use a run ID, a strategy name that matches one active run, or '*' for all eligible runs. Use 'strat set' to atomically update hot parameters (optionally guarded by 'version <n>'). Use 'strat commands' to list custom commands registered by active strategies and 'strat cmd' (or direct '<command> [key=value...]' shorthand) to invoke them.",
         examples: &[
             "strat start observe_btc for btc",
@@ -308,7 +308,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Replay.as_str(),
-        syntax: "replay input \"<Parquet path>\" from <unix-ms> to <unix-ms> speed <multiplier> | replay <start|pause|resume|stop> | replay status [--watch] | replay account balance [USDC] <amount>",
+        syntax: "replay load <dir|manifest> | replay input \"<Parquet path>\" from <unix-ms> to <unix-ms> speed <multiplier> | replay <start|pause|resume|stop> | replay status [--watch] | replay account balance [USDC] <amount>",
         description: "Configure a BTC L2 replay in velod, then run it with replay start. The start is inclusive and the end is exclusive. Pause and resume preserve the current position. Stop retains the configured input for another start. Status reports the current or most recent job. Watch returns when playback ends or when you quit watching.",
         examples: &[
             r#"replay input "C:\Market Data\btc.parquet" from 1704067200000 to 1704153600000 speed 1000"#,
@@ -323,7 +323,7 @@ pub const COMMAND_HELP: &[CommandHelp] = &[
     },
     CommandHelp {
         name: ActionKind::Handover.as_str(),
-        syntax: "handover <from-target> to <to-strategy-name> [for <symbol>]",
+        syntax: "handover <run-id> to <strategy> [for <symbol> | --bind <symbol> | --bind role=SYMBOL,...] [k=v ...]",
         description: "Safely hand over execution control from an active strategy run to a target strategy. Stages and validates the target first, freezes the source run and advances run_epoch, cancels source open orders (holding safely if any remain unresolved), then stops the source and starts the target.",
         examples: &[
             "handover observe_btc to trailing_atr_exit",

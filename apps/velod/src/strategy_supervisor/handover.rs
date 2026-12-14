@@ -45,17 +45,20 @@ impl VeloStrategySupervisor {
     /// 5. Stop source cleanly and start target on the bound instrument with `new_run_epoch`.
     pub async fn handover(
         &self,
+        launch: &velo_command::dsl::Launch,
         from: &str,
         to: &str,
         explicit_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyHandoverResult, CommandError> {
-        self.handover_with_options(from, to, explicit_instrument, workdir, None, None)
+        self.handover_with_options(launch, from, to, explicit_instrument, workdir, None, None)
             .await
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn handover_with_options(
         &self,
+        launch: &velo_command::dsl::Launch,
         from: &str,
         to: &str,
         explicit_instrument: Option<&str>,
@@ -63,6 +66,7 @@ impl VeloStrategySupervisor {
         host_bin_override: Option<PathBuf>,
         timeout_override: Option<Duration>,
     ) -> Result<StrategyHandoverResult, CommandError> {
+        self.check_binding(launch)?;
         let total_budget = timeout_override.unwrap_or(HANDOVER_DAEMON_TIMEOUT);
         let handover_deadline = Instant::now() + total_budget;
         // Reserve a tail margin for source stop + target startup confirmation when running under
@@ -147,17 +151,11 @@ impl VeloStrategySupervisor {
         };
         let from_strategy_id = StrategyId::from(format!("VELO-STRAT-{from_run_id}").as_str());
 
-        let target_selector = explicit_instrument
-            .map(str::to_owned)
-            .unwrap_or_else(|| from_instrument_id.to_string());
-        let target_instrument = self.resolve_instrument(&target_selector)?;
+        let target_instrument =
+            self.resolve_target(explicit_instrument, Some(from_instrument_id))?;
         let target_instrument_id = target_instrument.id();
 
-        let target_candle = if self.backend.is_historical() {
-            None
-        } else {
-            from_candle_interval.clone()
-        };
+        let target_candle = from_candle_interval.clone();
         let target_bar_type = target_candle
             .as_deref()
             .map(|interval| parse_candle_bar_type(target_instrument_id, interval))
@@ -244,6 +242,17 @@ impl VeloStrategySupervisor {
             Err(err) => return Err(error("strategy_load_failed", err.to_string())),
         };
 
+        // Only a single, role-free tradable binding is executable. Both sides
+        // must meet that contract and have identical data dependencies to inherit.
+        if let Err(e) = self.validate_launch(
+            launch,
+            &mut pre_handshake,
+            target_instrument_id,
+            target_bar_type,
+        ) {
+            kill_child(&mut pre_handshake.child).await;
+            return Err(e);
+        }
         // Validate bar/indicator requirements before touching source!
         if pre_handshake.indicators.inputs.bar && target_bar_type.is_none() {
             kill_child(&mut pre_handshake.child).await;
@@ -432,7 +441,6 @@ impl VeloStrategySupervisor {
         }
         let start_res = match &self.backend {
             SupervisorBackend::Backtest { .. } => {
-                kill_child(&mut pre_handshake.child).await;
                 self.start_staged(
                     to_name,
                     target_instrument,
@@ -442,7 +450,7 @@ impl VeloStrategySupervisor {
                     target_hash,
                     resolved_workdir,
                     host_bin,
-                    None,
+                    Some(pre_handshake),
                     new_run_epoch,
                     Some(handover_deadline),
                 )

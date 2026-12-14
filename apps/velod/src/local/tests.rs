@@ -72,7 +72,7 @@ fn write_replay_fixture(path: &Path) {
     let batch = RecordBatch::try_from_iter([
         (
             "time",
-            Arc::new(Int64Array::from(vec![1000, 1000, 60_000])) as _,
+            Arc::new(Int64Array::from(vec![1000, 1001, 60_000])) as _,
         ),
         ("levels", Arc::new(levels.finish()) as _),
     ])
@@ -3040,12 +3040,12 @@ mod hot_swap_tests {
                 for expr in [
                     "halt",
                     "resume",
-                    "cancel all",
+                    "cancel all for BTC",
                     "nuke",
                     "query risk",
                     "query pending",
                     "query status",
-                    "close all",
+                    "close all --account",
                     "stop sell 0.01 at 49000 for BTC",
                     "limit buy 10% at 50000 for BTC",
                     "limit buy 0.01 at 50000 reduce for BTC",
@@ -3151,7 +3151,7 @@ mod hot_swap_tests {
                 for expr in [
                     "halt",
                     "resume",
-                    "cancel all",
+                    "cancel all for BTC",
                     "nuke",
                     "limit buy 0.01 at 50000 for BTC",
                     "strat start fake for BTC",
@@ -6727,7 +6727,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -6824,7 +6824,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -6901,7 +6901,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -7105,7 +7105,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -7330,7 +7330,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut close_client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -7457,7 +7457,7 @@ mod hot_swap_tests {
                     write_frame(
                         &mut close_client,
                         &IpcRequest::Command(Request {
-                            expression: "close all".into(),
+                            expression: "close all --account".into(),
                             instrument: None,
                             workdir: None,
                         }),
@@ -10748,7 +10748,7 @@ mod hot_swap_tests {
                 ..
             } = timeout(
                 Duration::from_secs(2),
-                send_ipc_cmd(&endpoint, "cancel all"),
+                send_ipc_cmd(&endpoint, "cancel all for BTC"),
             )
             .await
             .expect("cancel all stalled while locked")

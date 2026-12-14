@@ -40,7 +40,7 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
     let output = cli_command(&namespace).arg("help").output().unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     let help = String::from_utf8(output.stdout).unwrap();
-    for command in COMMAND_HELP {
+    for command in COMMAND_HELP.iter().filter(|c| c.name != "connect") {
         assert!(
             help.contains(command.syntax),
             "{} missing from help",
@@ -65,6 +65,7 @@ fn cli_help_lists_commands_and_supports_offline_lookup() {
 
     let mut cli = RunningCli(
         cli_command(&namespace)
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -276,6 +277,7 @@ async fn cli_prints_quote_and_exchange_query_data_from_ipc() {
     let mut cli = RunningCli(
         cli_command(&namespace)
             .args(["--environment", "testnet"])
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -536,6 +538,7 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
         RunningCli(
             cli_command(&namespace)
                 .args(["--environment", "testnet"])
+                .arg("--stdin")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -548,7 +551,7 @@ async fn cli_instrument_switch_is_per_session_and_requires_a_successful_reply() 
     type SessionStep<'a> = (bool, &'a [&'a str], Option<&'a str>, Option<&'a str>);
     let steps: &[SessionStep<'_>] = &[
         (true, &["use eth"], None, Some("ETH")),
-        (true, &["strat start observe_btc"], Some("ETH"), Some("ETH")),
+        (true, &["query positions for BTC"], Some("ETH"), Some("BTC")),
         (
             true,
             &["strat start observe_btc for btc"],
@@ -625,6 +628,7 @@ fn cli_requires_an_explicit_instrument_for_orders_and_market_queries() {
     let mut cli = RunningCli(
         service
             .cli_command()
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -705,6 +709,7 @@ fn cli_routes_explicit_orders_without_changing_the_session_instrument() {
     let mut cli = RunningCli(
         service
             .cli_command()
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -755,6 +760,7 @@ fn cli_saves_trade_aliases_and_expands_them_in_later_processes() {
 
     let mut setup = RunningCli(
         offline()
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1020,7 +1026,7 @@ fn cli_runs_a_repeatable_native_quote_trace_in_a_typescript_strategy() {
     assert_eq!(stopped["state"], "stopped");
     assert_eq!(stopped["recent_logs"][4], "observe_btc stopped");
 
-    let output = service.cli(&["--instrument", "BTC", "strat start observe_btc.ts"]);
+    let output = service.cli(&["--instrument", "BTC", "strat start observe_btc.ts for BTC"]);
     assert!(output.status.success(), "{:?}", output.stderr);
     let repeat = service.event("command_result");
     let repeated = &repeat["result"]["exchange"]["data"][0];
@@ -1762,6 +1768,7 @@ fn cli_can_stop_a_starting_strategy_and_remove_it_from_status() {
     let mut cli = RunningCli(
         service
             .cli_command()
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1803,10 +1810,15 @@ fn strategy_start_prioritizes_its_explicit_market_over_the_session_market() {
         "instrument_required"
     );
 
-    for (expression, symbol) in [
-        ("strat start observe_btc for unknownmarket", "unknownmarket"),
-        ("strat start observe_btc", "ETH"),
-    ] {
+    let output = service.cli(&["--instrument", "BTC", "strat start observe_btc"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        service.event("command_error")["error"]["code"],
+        "instrument_required"
+    );
+    {
+        let expression = "strat start observe_btc for unknownmarket";
+        let symbol = "unknownmarket";
         let output = service.cli(&["--instrument", "ETH", expression]);
         assert!(!output.status.success(), "{expression}");
         let error = service.event("command_error");
@@ -1917,6 +1929,7 @@ fn cli_session_accepts_more_commands_after_an_error() {
         service
             .cli_command()
             .args(["--instrument", "BTC"])
+            .arg("--stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

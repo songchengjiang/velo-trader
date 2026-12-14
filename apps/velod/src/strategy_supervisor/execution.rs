@@ -117,6 +117,7 @@ pub(super) async fn execute_strategy_query(
     validate_query_range(start_ms, end_ms)?;
 
     let compiled = CompiledCommand {
+        account_scope: false,
         action: Action::Query {
             target: target.into(),
             instrument: None,
@@ -197,6 +198,7 @@ fn evaluate_offline_paper_query(
 ) -> Result<CommandResult, CommandError> {
     let mut result = CommandResult {
         command: CompiledCommand {
+            account_scope: false,
             action: Action::Query {
                 target: target.into(),
                 instrument: None,

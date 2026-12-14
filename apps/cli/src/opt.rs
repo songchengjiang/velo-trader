@@ -70,7 +70,22 @@ impl OptMetric {
 pub struct SharedBacktestArgs {
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
-    pub parquet: PathBuf,
+    pub parquet: Option<PathBuf>,
+    /// Historical dataset directory, independent of daemon storage.
+    #[arg(long,conflicts_with_all=["parquet","symbol"])]
+    pub data_dir: Option<PathBuf>,
+    #[arg(long, requires = "data_dir", conflicts_with = "bind")]
+    pub symbols: Option<String>,
+    #[arg(long, requires = "data_dir")]
+    pub bind: Option<String>,
+    #[arg(long,conflicts_with_all=["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])]
+    pub manifest: Option<PathBuf>,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    pub seed: u64,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    pub warmup_ms: u64,
+    #[arg(long)]
+    pub chunk_frames: Option<usize>,
 
     /// Inclusive start timestamp in Unix milliseconds.
     #[arg(long, value_name = "MS")]
@@ -116,7 +131,11 @@ pub struct OptArgs {
     pub shared: SharedBacktestArgs,
 
     /// Strategy TypeScript file to optimize (single strategy file required).
-    #[arg(long = "strategy", required = true, value_name = "FILE")]
+    #[arg(
+        long = "strategy",
+        required_unless_present = "manifest",
+        value_name = "FILE"
+    )]
     pub strategies: Vec<PathBuf>,
 
     /// Parameter search specification (`KEY=VALUE`, `KEY=V1,V2,...`, or `KEY=START..END:STEP`; repeatable).
@@ -644,6 +663,8 @@ struct RunnerReturnStats {
 
 #[derive(Clone, Debug, Deserialize)]
 struct RunnerJsonOutput {
+    manifest: Option<serde_json::Value>,
+    ledger: Option<Vec<serde_json::Value>>,
     status: String,
     summary: BacktestSummary,
     #[serde(default)]
@@ -654,6 +675,10 @@ struct RunnerJsonOutput {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<Vec<serde_json::Value>>,
     pub net_pnl: Decimal,
     pub return_pct: Decimal,
     pub annualized_return_pct: Option<f64>,
@@ -722,6 +747,8 @@ fn metrics_from_runner(
         return_stats.and_then(|r| r.sharpe_unavailable_reason.clone())
     };
     Ok(WindowMetrics {
+        manifest: None,
+        ledger: None,
         net_pnl,
         return_pct,
         annualized_return_pct,
@@ -877,7 +904,10 @@ mod platform_cancel {
                     JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
                     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
                 },
-                Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+                Threading::{
+                    CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread,
+                    THREAD_SUSPEND_RESUME,
+                },
             },
         },
         core::BOOL,
@@ -1061,7 +1091,7 @@ mod platform_cancel {
 
     impl ContainedChild {
         pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
-            cmd.creation_flags(CREATE_SUSPENDED);
+            cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
             let mut child = cmd.spawn()?;
             let job = match ChildJob::create_and_assign(&child) {
                 Ok(job) => job,
@@ -1526,10 +1556,28 @@ fn spawn_and_collect_window(
     }
 
     let mut cmd = Command::new(&spec.runner_bin);
-    cmd.arg("run")
-        .arg("--parquet")
-        .arg(&spec.shared.parquet)
-        .arg("--from")
+    cmd.arg("run");
+    if let Some(dir) = &spec.shared.data_dir {
+        cmd.arg("--data-dir")
+            .arg(dir)
+            .arg("--seed")
+            .arg(spec.shared.seed.to_string())
+            .arg("--warmup-ms")
+            .arg(spec.shared.warmup_ms.to_string());
+        if let Some(v) = &spec.shared.symbols {
+            cmd.arg("--symbols").arg(v);
+        }
+        if let Some(v) = &spec.shared.bind {
+            cmd.arg("--bind").arg(v);
+        }
+    } else {
+        cmd.arg("--parquet")
+            .arg(spec.shared.parquet.as_ref().unwrap());
+    }
+    if let Some(chunk) = spec.shared.chunk_frames {
+        cmd.arg("--chunk-frames").arg(chunk.to_string());
+    }
+    cmd.arg("--from")
         .arg(window.from_ms.to_string())
         .arg("--to")
         .arg(window.to_ms.to_string())
@@ -1631,12 +1679,15 @@ fn spawn_and_collect_window(
             if payload.summary.frames == 0 {
                 return Err("window contained zero market frames".to_owned());
             }
-            metrics_from_runner(
+            let mut metrics = metrics_from_runner(
                 &payload.summary,
                 payload.return_stats.as_ref(),
                 spec.shared.balance,
                 window,
-            )
+            )?;
+            metrics.manifest = payload.manifest;
+            metrics.ledger = payload.ledger;
+            Ok(metrics)
         }
         (_, Ok(payload)) => {
             let fault_msg = payload
@@ -2039,7 +2090,7 @@ fn write_human_report(report: &OptReport) -> io::Result<()> {
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> {
     let mut argv = vec![OsString::from("velo backtest opt")];
     argv.extend(args);
-    let parsed = match OptArgs::try_parse_from(argv) {
+    let mut parsed = match OptArgs::try_parse_from(argv) {
         Ok(args) => args,
         Err(err) => {
             let kind = err.kind();
@@ -2054,6 +2105,26 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         }
     };
 
+    if let Some(path) = &parsed.shared.manifest {
+        let run = velo_command::manifest::RunFile::load(path)?;
+        parsed.strategies.push(run.strategy);
+        parsed.params.extend(run.params);
+        let shared = &mut parsed.shared;
+        shared.data_dir = Some(run.data_dir);
+        shared.symbols = run.symbols.map(|s| s.join(","));
+        shared.bind = run.bind;
+        shared.seed = run.seed;
+        shared.from = run.from;
+        shared.to = run.to;
+        shared.warmup_ms = run.warmup_ms;
+        shared.latency_ms = run.latency_ms;
+        if let Some(balance) = run.balance {
+            shared.balance = balance;
+        }
+        shared.indicators = run.indicators;
+        shared.max_order_notional = run.max_order_notional;
+        shared.max_market_exposure = run.max_market_exposure;
+    }
     if parsed.strategies.len() > 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2069,13 +2140,30 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
         )
         .into());
     }
-    if !parsed.shared.parquet.is_file() {
+    let input = parsed
+        .shared
+        .data_dir
+        .as_ref()
+        .or(parsed.shared.parquet.as_ref())
+        .ok_or("expected --manifest, --data-dir or --parquet")?;
+    if parsed.shared.data_dir.is_some() {
+        if let Some(bind) = &parsed.shared.bind {
+            if matches!(
+                velo_command::binding::BindingSpec::parse(bind)?,
+                velo_command::binding::BindingSpec::Roles(_)
+            ) {
+                return Err("multi-role execution requires P0-3b".into());
+            }
+        } else if parsed.shared.symbols.is_none() {
+            return Err("missing --symbols or --bind".into());
+        }
+        if !input.join("catalog.json").is_file() {
+            return Err("missing catalog.json".into());
+        }
+    } else if !input.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!(
-                "Input Parquet file not found: {}",
-                parsed.shared.parquet.display()
-            ),
+            format!("Input Parquet file not found: {}", input.display()),
         )
         .into());
     }
@@ -2167,7 +2255,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<i32, Box<dyn Error>> 
     let report = OptReport {
         status: status.to_owned(),
         strategy: strategy.display().to_string(),
-        parquet: parsed.shared.parquet.display().to_string(),
+        parquet: input.display().to_string(),
         metric: parsed.metric.as_str().to_owned(),
         selection_window: if use_validate { "validate" } else { "full" }.to_owned(),
         jobs,
@@ -2217,6 +2305,8 @@ mod tests {
         calmar: Option<f64>,
     ) -> WindowMetrics {
         WindowMetrics {
+            manifest: None,
+            ledger: None,
             net_pnl: Decimal::from_str_exact(net_pnl).unwrap(),
             return_pct: Decimal::from_str_exact(return_pct).unwrap(),
             annualized_return_pct: None,

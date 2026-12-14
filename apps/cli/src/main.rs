@@ -70,6 +70,10 @@ pub(crate) struct Options {
     #[arg(long, value_name = "PATH")]
     pub(crate) workdir: Option<PathBuf>,
 
+    /// Read a session of DSL commands from stdin without a prompt.
+    #[arg(long, conflicts_with = "command")]
+    pub(crate) stdin: bool,
+
     /// Send one command. Use `velo start` for an interactive session.
     #[arg(trailing_var_arg = true, value_name = "COMMAND")]
     pub(crate) command: Vec<String>,
@@ -150,7 +154,7 @@ fn try_backtest_passthrough(
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
-                "Run a stateless headless backtest or parallel parameter optimization via velo-runner.\n\nUsage:\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n\nRun `velo backtest run --help` or `velo backtest opt --help` for full option details."
+                "Run a stateless headless backtest or parallel parameter optimization via velo-runner.\n\nUsage:\n  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]\n  velo bt run --manifest run.json [--json]\n  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n  velo bt run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo bt opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]\n\nRun `velo backtest run --help` or `velo backtest opt --help` for full option details."
             );
             Ok(Some(0))
         }
@@ -187,7 +191,10 @@ mod backtest_runner {
     };
 
     use windows_sys::{
-        Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+        Win32::System::{
+            Console::{CTRL_C_EVENT, GetConsoleCP, SetConsoleCtrlHandler},
+            Threading::CREATE_NO_WINDOW,
+        },
         core::BOOL,
     };
 
@@ -224,7 +231,12 @@ mod backtest_runner {
         args: impl Iterator<Item = OsString>,
     ) -> io::Result<ExitStatus> {
         let _ctrl_c_guard = CtrlCGuard::install();
+        use std::os::windows::process::CommandExt;
+        // SAFETY: GetConsoleCP takes no arguments. Inherit an existing console
+        // for Ctrl+C propagation, never allocate a new console when headless.
+        let headless = unsafe { GetConsoleCP() } == 0;
         let mut child = Command::new(runner)
+            .creation_flags(if headless { CREATE_NO_WINDOW } else { 0 })
             .arg("run")
             .args(args)
             .stdin(Stdio::inherit())
@@ -573,6 +585,19 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Err(daemon::ControlParseOutcome::Error(error)) => return Err(error.into()),
     }
 
+    if options.stdin {
+        let environment = options.environment.unwrap_or_default();
+        let workdir = resolve_session_workdir(options.workdir.as_deref())?;
+        let endpoint = Endpoint::for_environment(environment)?;
+        let instrument = initial_instrument(
+            &endpoint,
+            environment,
+            workdir.as_deref(),
+            options.instrument.as_deref(),
+        )
+        .await?;
+        return Ok(run_session(environment, instrument, workdir.as_deref(), false, false).await?);
+    }
     if options.command.is_empty() {
         let environment = options.environment.unwrap_or_default();
         eprintln!(
@@ -631,20 +656,31 @@ fn resolve_session_workdir(workdir: Option<&Path>) -> io::Result<Option<PathBuf>
         .transpose()
 }
 
-async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> {
-    daemon::validate_start_args(&args)?;
-    let workdir = resolve_session_workdir(args.workdir.as_deref())?;
-    let workdir = workdir.as_deref();
-    let interactive = !args.detach && io::stdin().is_terminal() && io::stdout().is_terminal();
-    let environment = args.environment;
-    let endpoint = Endpoint::for_environment(environment)?;
-    let (mut info, freshly_started) = daemon::prepare_start(&endpoint, &args).await?;
+fn session_instrument(
+    environment: Environment,
+    exchange: Option<&ExchangeResult>,
+) -> io::Result<String> {
+    let symbol = confirmed_instrument(exchange)?;
+    // A new catalog can reuse an alias. Pin each replay window to a canonical ID.
+    if environment == Environment::Replay
+        && let Some(ExchangeResult::Instrument(info)) = exchange
+    {
+        return Ok(info.instrument.to_string());
+    }
+    Ok(symbol.to_owned())
+}
 
+async fn initial_instrument(
+    endpoint: &Endpoint,
+    environment: Environment,
+    workdir: Option<&Path>,
+    requested: Option<&str>,
+) -> Result<Option<String>, Box<dyn Error>> {
     let mut instrument = None;
-    if let Some(requested) = args.instrument.as_deref() {
+    if let Some(requested) = requested {
         let expression = "query instrument";
         let reply = send_command_on_endpoint(
-            &endpoint,
+            endpoint,
             false,
             environment,
             expression,
@@ -667,8 +703,23 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
                 .into());
             }
         };
-        instrument = Some(confirmed_instrument(result.exchange.as_ref())?.to_owned());
+        instrument = Some(session_instrument(environment, result.exchange.as_ref())?);
     }
+
+    Ok(instrument)
+}
+
+async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> {
+    daemon::validate_start_args(&args)?;
+    let workdir = resolve_session_workdir(args.workdir.as_deref())?;
+    let workdir = workdir.as_deref();
+    let interactive = !args.detach && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let environment = args.environment;
+    let endpoint = Endpoint::for_environment(environment)?;
+    let (mut info, freshly_started) = daemon::prepare_start(&endpoint, &args).await?;
+
+    let instrument =
+        initial_instrument(&endpoint, environment, workdir, args.instrument.as_deref()).await?;
 
     if args.connect {
         info = connect_execution(&endpoint, &info, ACCOUNT_CONNECTION_TIMEOUT).await?;
@@ -685,6 +736,7 @@ async fn run_start(args: daemon::StartArgs) -> Result<ExitCode, Box<dyn Error>> 
             instrument,
             workdir,
             info.is_live_execution_enabled(),
+            true,
         )
         .await?);
     }
@@ -871,11 +923,13 @@ async fn run_session(
     mut instrument: Option<String>,
     workdir: Option<&Path>,
     mut live_connected: bool,
+    prompt_enabled: bool,
 ) -> io::Result<ExitCode> {
+    let mut status = ExitCode::SUCCESS;
     let mut interrupt = strategy_watch::interrupt()?;
     let mut input = SessionInput::new()?;
     loop {
-        {
+        if prompt_enabled {
             refresh_live_execution_mode(environment, &mut live_connected).await;
             let prompt = format_prompt(environment, live_connected, instrument.as_deref());
             let mut stdout = io::stdout().lock();
@@ -926,11 +980,14 @@ async fn run_session(
                 };
                 if let Err(error) = result {
                     eprintln!("velo: {error}");
+                    if !prompt_enabled {
+                        status = ExitCode::FAILURE;
+                    }
                 }
             }
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(status)
 }
 
 async fn execute(
@@ -1098,7 +1155,7 @@ async fn execute_on_endpoint(
         }
     };
     let next_instrument = if matches!(&result.command.action, Action::Use { .. }) {
-        Some(confirmed_instrument(result.exchange.as_ref())?)
+        Some(session_instrument(environment, result.exchange.as_ref())?)
     } else {
         None
     };
@@ -1112,7 +1169,7 @@ async fn execute_on_endpoint(
         return Err(io::Error::other(message).into());
     }
     if let Some(symbol) = next_instrument {
-        *instrument = Some(symbol.to_owned());
+        *instrument = Some(symbol);
     }
     if let Some(ExchangeResult::AccountConnection(status)) = result.exchange.as_ref()
         && matches!(environment, Environment::Testnet | Environment::Mainnet)

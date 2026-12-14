@@ -1500,8 +1500,9 @@ fn parses_strategy_lifecycle_commands() {
     let target = "observe_btc".to_owned();
     for (input, command) in [
         (
-            "strat start observe_btc",
+            "strat start observe_btc for BTC",
             StrategyCommand::Start {
+                launch: Default::default(),
                 target: target.clone(),
                 candle_interval: None,
             },
@@ -1585,6 +1586,7 @@ fn strategy_start_accepts_a_run_id_with_optional_instrument_override() {
         plain.action,
         Action::Strategy {
             command: StrategyCommand::Start {
+                launch: Default::default(),
                 target: run_id.into(),
                 candle_interval: None,
             },
@@ -1599,15 +1601,11 @@ fn strategy_start_accepts_a_run_id_with_optional_instrument_override() {
 
 #[test]
 fn strategy_start_can_select_an_instrument() {
-    let default = compile("strat start observe_btc").unwrap();
-    assert_eq!(default.instrument, None);
-    assert!(
-        serde_json::to_value(&default)
-            .unwrap()
-            .get("instrument")
-            .is_none()
+    assert_eq!(
+        compile("strat start observe_btc").unwrap_err().code,
+        "instrument_required"
     );
-
+    let default = compile("strat start observe_btc for BTC").unwrap();
     for symbol in ["btc", "eTh", "HYPE/USDC", "ETH-USD-PERP.HYPERLIQUID"] {
         let scoped = compile(&format!("strat start observe_btc for {symbol}")).unwrap();
         assert_eq!(scoped.action, default.action);
@@ -1646,6 +1644,7 @@ fn strategy_start_accepts_one_case_sensitive_candle_interval_with_an_instrument(
             compiled.action,
             Action::Strategy {
                 command: StrategyCommand::Start {
+                    launch: Default::default(),
                     target: "observe_btc".into(),
                     candle_interval: Some(period.into()),
                 },
@@ -1660,6 +1659,7 @@ fn strategy_start_accepts_one_case_sensitive_candle_interval_with_an_instrument(
         restart.action,
         Action::Strategy {
             command: StrategyCommand::Start {
+                launch: Default::default(),
                 target: "396-1796557780201546400".into(),
                 candle_interval: Some("2m".into()),
             },
@@ -1719,6 +1719,7 @@ fn strategy_start_without_candles_keeps_the_existing_wire_shape() {
     assert_eq!(
         command,
         StrategyCommand::Start {
+            launch: Default::default(),
             target: "observe_btc".into(),
             candle_interval: None,
         }
@@ -1925,6 +1926,7 @@ fn parses_strategy_commands_cmd_handover_and_custom_shorthand() {
     assert_eq!(
         ho1.action,
         Action::Handover {
+            launch: Default::default(),
             from: "observe_btc".into(),
             to: "trailing_atr_exit".into(),
         }
@@ -1935,6 +1937,7 @@ fn parses_strategy_commands_cmd_handover_and_custom_shorthand() {
     assert_eq!(
         ho2.action,
         Action::Handover {
+            launch: Default::default(),
             from: "14380-1796555430999770200".into(),
             to: "trailing_atr_exit".into(),
         }
@@ -2246,4 +2249,38 @@ fn cancel_algo_and_query_algos_and_smart_order_modifiers_compile_cleanly() {
         }
         other => panic!("unexpected action: {other:?}"),
     }
+}
+
+#[test]
+fn binding_delimits_roles_before_strategy_params() {
+    for prefix in ["strat start alpha", "handover x to alpha"] {
+        assert_eq!(
+            compile(&format!("{prefix} --bind BTC size=3")).unwrap(),
+            compile(&format!("{prefix} for BTC size=3")).unwrap()
+        );
+    }
+    let cmd = compile("strat start pair --bind leader=BTC,target=ETH size=3 active=true").unwrap();
+    let Action::Strategy {
+        command: StrategyCommand::Start { launch, .. },
+    } = cmd.action
+    else {
+        panic!()
+    };
+    assert_eq!(launch.roles.len(), 2);
+    assert_eq!(launch.params.len(), 2);
+    for bad in [
+        "strat start pair for BTC --bind a=ETH",
+        "strat start pair --bind a=ETH for BTC",
+        "strat start pair --bind a=BTC,a=ETH",
+        "strat start pair --bind a=BTC, b=ETH",
+        "strat start pair --bind BTC,ETH",
+        "strat start x for BTC n=1 n=2",
+        "handover x to y n=1 n=2",
+        "strat set x --bind a=ETH",
+        "close all --account for BTC",
+    ] {
+        assert!(compile(bad).is_err(), "{bad}");
+    }
+    assert!(compile("handover x to y for BTC n=1").is_ok());
+    assert!(compile("replay load 'dir/run.json'").is_ok());
 }

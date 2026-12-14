@@ -611,6 +611,9 @@
       throw new ErrorType("Strategy must default-export an object");
     }
 
+    if (strategy.roles !== undefined || strategy.bindings !== undefined) {
+      throw new ErrorType("Multi-role strategy declarations require P0-3b and an explicit full binding");
+    }
     const hooks = create(null);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
@@ -717,7 +720,7 @@
         if (event.duration !== undefined) event.duration = integerString(event.duration);
         if (event.info != null) freeze(event.info);
       }
-      if (name === "on_start" && details !== undefined) {
+      if ((name === "on_start" || name === "__prepare") && details !== undefined) {
         mainBarType = details.bar_type ?? undefined;
         configureRouting(details.session);
         if (details.params !== undefined) {
@@ -725,6 +728,11 @@
           liveParamVersion = details.param_version ?? 1;
         }
         indicators.bind(details);
+        if (name === "__prepare") return setPrototypeOf([], null);
+      }
+      if (apply(stringSlice, name, [0, 9]) === "__warmup_") {
+        indicators.update(apply(stringSlice, name, [9]), event);
+        return setPrototypeOf([], null);
       }
       logs = setPrototypeOf([], null);
       let active = true;

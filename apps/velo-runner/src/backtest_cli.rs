@@ -25,6 +25,7 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use tokio::sync::watch;
 use velo_command::{
+    manifest::RunFile,
     protocol::{BacktestSummary, ReplayState},
     strategy::{StrategyState, StrategyStatus},
 };
@@ -37,7 +38,7 @@ use velo_engine_core::{
     risk_gate::RiskAdmissionGate,
     strategy_staging::stage_strategy_file,
 };
-use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader};
+use velo_replay::{DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
 use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::default_decoder_for_venue;
@@ -67,18 +68,40 @@ enum Commands {
 pub struct RunArgs {
     /// Path to historical L2 Parquet dataset.
     #[arg(long, value_name = "PATH")]
-    parquet: PathBuf,
+    parquet: Option<PathBuf>,
+    /// Historical dataset only. Reads catalog.json in this directory.
+    #[arg(long,conflicts_with_all=["parquet","symbol"])]
+    data_dir: Option<PathBuf>,
+    /// Independent Form A instances sharing one account.
+    #[arg(long, requires = "data_dir", conflicts_with = "bind")]
+    symbols: Option<String>,
+    /// Bind one symbol. Multi-role mappings require P0-3b.
+    #[arg(long, requires = "data_dir")]
+    bind: Option<String>,
+    /// Strict v1 run file. Structural overrides are forbidden.
+    #[arg(long,conflicts_with_all=["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","params","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])]
+    manifest: Option<PathBuf>,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    warmup_ms: u64,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    seed: u64,
+    #[arg(long,default_value_t=DEFAULT_CHUNK_FRAMES)]
+    chunk_frames: usize,
 
     /// Inclusive start timestamp in Unix milliseconds.
     #[arg(long, value_name = "MS")]
-    from: u64,
+    from: Option<u64>,
 
     /// Exclusive end timestamp in Unix milliseconds.
     #[arg(long, value_name = "MS")]
-    to: u64,
+    to: Option<u64>,
 
     /// Strategy TypeScript file to mount (repeatable for multi-strategy runs).
-    #[arg(long = "strategy", required = true, value_name = "FILE")]
+    #[arg(
+        long = "strategy",
+        required_unless_present = "manifest",
+        value_name = "FILE"
+    )]
     strategies: Vec<PathBuf>,
 
     /// Starting USDC balance (default 10000).
@@ -154,6 +177,10 @@ fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, Stri
 
 #[derive(Debug, Serialize)]
 struct BacktestJsonOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ledger: Option<Vec<serde_json::Value>>,
     status: &'static str,
     summary: BacktestSummary,
     strategies: Vec<StrategyStatus>,
@@ -174,7 +201,53 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
-fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
+fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
+    if args.chunk_frames == 0 {
+        return Err("chunk-frames must be positive".into());
+    }
+    let run = if let Some(path) = &args.manifest {
+        let file = RunFile::load(path)?;
+        args.strategies = vec![file.strategy.clone()];
+        args.balance = file.balance.unwrap_or(Decimal::from(10_000));
+        args.latency_ms = file.latency_ms;
+        args.params = file.params.clone();
+        args.max_order_notional = file.max_order_notional;
+        args.max_market_exposure = file.max_market_exposure;
+        args.indicators = file.indicators.clone();
+        args.seed = file.seed;
+        Some(file)
+    } else if let Some(dir) = args.data_dir {
+        if args.strategies.len() != 1 {
+            return Err("catalog runs require exactly one --strategy".into());
+        }
+        Some(RunFile {
+            version: 1,
+            data_dir: dir,
+            strategy: args.strategies[0].clone(),
+            symbols: args
+                .symbols
+                .map(|v| v.split(',').map(str::to_owned).collect()),
+            bind: args.bind,
+            from: args.from,
+            to: args.to,
+            warmup_ms: args.warmup_ms,
+            latency_ms: args.latency_ms,
+            seed: args.seed,
+            balance: Some(args.balance),
+            max_order_notional: args.max_order_notional,
+            max_market_exposure: args.max_market_exposure,
+            indicators: args.indicators.clone(),
+            params: args.params.clone(),
+        })
+    } else {
+        None
+    };
+    let dataset = run
+        .as_ref()
+        .map(|r| Dataset::load(&r.data_dir, Some(r)))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
     let raw_params = parse_raw_params(&args.params)?;
     if !raw_params.is_empty() && args.strategies.len() > 1 {
         return Err(
@@ -182,19 +255,23 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
                 .to_owned(),
         );
     }
-    if !args.parquet.is_file() {
-        return Err(format!(
-            "Input Parquet file not found: {}",
-            args.parquet.display()
-        ));
-    }
-    if args.to < args.from {
-        return Err("End timestamp `--to` must be at or after `--from`".to_owned());
-    }
-    // Validate Parquet schema/readability up front before initializing V8 isolates.
-    ReplayReader::open(&args.parquet, args.from, args.to)
-        .map_err(|err| format!("{}: {err}", args.parquet.display()))?;
-
+    let (path, from, to) = if let (Some(ds), Some(run)) = (&dataset, &run) {
+        (run.data_dir.clone(), ds.from, ds.to)
+    } else {
+        let path = args
+            .parquet
+            .ok_or("expected --manifest, --data-dir or --parquet")?;
+        if !path.is_file() {
+            return Err(format!("Input Parquet file not found: {}", path.display()));
+        }
+        let from = args.from.ok_or("missing --from")?;
+        let to = args.to.ok_or("missing --to")?;
+        if to < from {
+            return Err("End timestamp --to must be at or after --from".into());
+        }
+        ReplayReader::open(&path, from, to).map_err(|e| format!("{}: {e}", path.display()))?;
+        (path, from, to)
+    };
     let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
         .map_err(|err| format!("Invalid --balance: {err}"))?;
 
@@ -211,12 +288,26 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
 
     let risk_gate = RiskAdmissionGate::in_memory(args.max_order_notional, args.max_market_exposure);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let pid = std::process::id();
 
     let mut mounted = Vec::with_capacity(args.strategies.len());
     let mut status_receivers = Vec::with_capacity(args.strategies.len());
 
-    for (index, strategy_path) in args.strategies.iter().enumerate() {
+    let instances = if let Some(ds) = &dataset {
+        ds.bindings
+            .iter()
+            .map(|(_, id)| {
+                ds.instrument_by_id(*id)
+                    .map(|instrument| (&args.strategies[0], instrument.clone()))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        args.strategies
+            .iter()
+            .map(|path| (path, instrument.clone()))
+            .collect()
+    };
+    for (index, (strategy_path, instrument)) in instances.into_iter().enumerate() {
         let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref())
             .map_err(|err| format!("Could not load {}: {err}", strategy_path.display()))?;
         let name = strategy_path
@@ -226,8 +317,8 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             .unwrap_or("strategy")
             .to_owned();
         let ordinal = index + 1;
-        let run_id = format!("bt-{pid}-{ordinal}");
-        let strategy_id = StrategyId::from(format!("VELO-BT-{pid}-{ordinal}").as_str());
+        let run_id = format!("bt-{ordinal}");
+        let strategy_id = StrategyId::from(format!("VELO-BT-{ordinal}").as_str());
 
         let initial_status = StrategyStatus {
             name,
@@ -253,7 +344,14 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
         let (status_tx, status_rx) = watch::channel(initial_status);
         status_receivers.push(status_rx);
 
-        let guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
+        let mut guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
+        guard_config.historical_seed = Some(args.seed);
+        let bars = dataset
+            .as_ref()
+            .map(|ds| ds.bars(instrument.id()))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
         let factory = InProcessBacktestStepHandlerFactory::new(
             staged,
             strategy_id,
@@ -263,7 +361,9 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
             guard_config,
             status_tx,
         )
-        .with_raw_params(raw_params.clone());
+        .with_raw_params(raw_params.clone())
+        .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
+        .with_catalog_bars(bars);
         mounted.push(MountedBacktestStrategy {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),
@@ -276,25 +376,35 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
         job_id: 1,
         trader_id: TraderId::from("TRADER-BT"),
         venue,
-        parquet_path: args.parquet,
-        from_ms: args.from,
-        to_ms: args.to,
+        parquet_path: path,
+        from_ms: from,
+        to_ms: to,
         initial_balance,
         latency_ms: args.latency_ms,
         mode: BacktestRunMode::Batch {
-            chunk_frames: DEFAULT_CHUNK_FRAMES,
+            chunk_frames: args.chunk_frames,
         },
         risk_gate,
         strategies: mounted,
     };
 
-    let mut handle = BacktestHostHandle::spawn_with_options(
-        sim_venue,
-        ReplayBacktestSource::new(decoder),
-        run_cfg,
-        Arc::clone(&stop_flag),
-        args.return_bucket_ms,
-    )
+    let mut handle = if let Some(ds) = dataset.clone() {
+        BacktestHostHandle::spawn_with_options(
+            sim_venue,
+            ds,
+            run_cfg,
+            Arc::clone(&stop_flag),
+            args.return_bucket_ms,
+        )
+    } else {
+        BacktestHostHandle::spawn_with_options(
+            sim_venue,
+            ReplayBacktestSource::new(decoder),
+            run_cfg,
+            Arc::clone(&stop_flag),
+            args.return_bucket_ms,
+        )
+    }
     .map_err(|err| format!("Failed to start backtest engine: {err}"))?;
 
     // Wait for engine completion while listening for Ctrl-C to trigger prompt stop_flag cancellation.
@@ -349,7 +459,16 @@ fn execute_run(args: RunArgs) -> Result<ExitCode, String> {
         if let Some(err) = final_status.error.as_deref() {
             eprintln!("velo-runner: {err}");
         }
+        let manifest=dataset.as_ref().map(|ds|{
+            let bindings:Vec<_>=ds.bindings.iter().zip(&strategies).map(|((id,symbol),s)|serde_json::json!({
+                "binding_id":id,"instrument":symbol,"strategy":s.name,"strategy_hash":s.version,"params":s.params
+            })).collect();
+            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
+        });
+        let ledger = dataset.as_ref().map(|_| snapshot.ledger);
         let payload = BacktestJsonOutput {
+            manifest,
+            ledger,
             status: status_label,
             summary,
             strategies,
