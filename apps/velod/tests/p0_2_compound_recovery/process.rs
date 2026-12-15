@@ -296,6 +296,19 @@ impl Daemon {
         Self::result(expression, self.send(self.request(expression)).await)
     }
 
+    /// Issue a real account-wide request, with no implicit BTC session.
+    pub async fn account_command(
+        &self,
+        expression: &str,
+    ) -> Result<Option<ExchangeResult>, CommandError> {
+        let request = IpcRequest::Command(Request {
+            expression: expression.to_owned(),
+            instrument: None,
+            workdir: Some(self.workdir.clone()),
+        });
+        Self::result(expression, self.send(request).await)
+    }
+
     pub async fn finish(
         expression: &str,
         conn: LocalClient,

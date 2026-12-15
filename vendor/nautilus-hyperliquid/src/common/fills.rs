@@ -280,6 +280,83 @@ impl FillIds {
         FillSubscription(handler)
     }
 
+    // A read-only query cannot assert CLOID equivalence. Preserve every spelling
+    // for the caller with access to the bidirectional order cache. Validate all
+    // wire economics here, before converting to the less expressive FillReport.
+    // Neither speculative query rows nor their aliases enter the execution registry.
+    pub(crate) fn query_rows(
+        &self,
+        primary: FillBatch,
+        overlap: FillBatch,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            primary.invalid.is_empty() && overlap.invalid.is_empty(),
+            "Inexact query fills"
+        );
+        let state = self.registry().lock();
+        let mut ids = AHashMap::new();
+        let mut executions = AHashMap::new();
+        let mut reverse = AHashMap::new();
+        let count = primary.rows.len();
+        let mut reports = Vec::with_capacity(count);
+        for (index, (key, candidate, mut report)) in
+            primary.rows.into_iter().chain(overlap.rows).enumerate()
+        {
+            let instrument = report.instrument_id;
+            // A transaction or tid alone is not unique. A real split can
+            // share both, but has a different pre-fill position.
+            if candidate.terms.tid != 0 {
+                let execution = (
+                    key.account,
+                    instrument,
+                    key.oid,
+                    candidate.terms.tid,
+                    key.hash.clone(),
+                    key.time,
+                    key.start,
+                );
+                let terms = (key.px, key.sz);
+                anyhow::ensure!(
+                    executions
+                        .insert(execution, terms)
+                        .is_none_or(|prior| prior == terms),
+                    "Conflicting trade economics"
+                );
+            }
+            let identity = (instrument, key.clone());
+            if index >= count {
+                // The recent window and a clipped page boundary can veto a
+                // time-range read. They cannot supply a missing execution.
+                anyhow::ensure!(
+                    ids.contains_key(&identity),
+                    "Fill missing from complete interval"
+                );
+            }
+            let (id, terms) = ids.entry(identity).or_insert_with(|| {
+                let known = state
+                    .delivered
+                    .get(&key)
+                    .or_else(|| state.recent.get(&key))
+                    .filter(|known| known.terms.instrument == instrument);
+                (
+                    known.map_or(candidate.id, |b| b.id),
+                    known.unwrap_or(&candidate).terms.clone(),
+                )
+            });
+            anyhow::ensure!(*terms == candidate.terms, "Conflicting query fill terms");
+            report.trade_id = *id;
+            let scope = (key.account, instrument, key.oid, *id);
+            anyhow::ensure!(
+                reverse
+                    .insert(scope, key.clone())
+                    .is_none_or(|old| old == key),
+                "Ambiguous query trade ID"
+            );
+            reports.push(report);
+        }
+        Ok(reports)
+    }
+
     pub(crate) fn resolve(&self, batch: FillBatch) -> (Vec<FillReport>, bool) {
         let FillBatch { rows, mut invalid } = batch;
         if rows.is_empty() {

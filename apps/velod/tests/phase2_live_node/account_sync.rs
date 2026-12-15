@@ -946,3 +946,160 @@ fn external_ioc_rejects_missing_backfill_and_a_stalled_millisecond() {
         wt.abort();
     });
 }
+
+#[test]
+fn external_ioc_alias_requires_current_account_and_both_cache_directions() {
+    use nautilus_model::{events::OrderAccepted, identifiers::VenueOrderId};
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        *state.position_szi.lock().unwrap() = "0".into();
+        let (http, ht) = spawn_mock_http_server(state.clone()).await;
+        let (ws, wt) = spawn_mock_ws_server(state.clone()).await;
+        let cfg = make_live_config(http, ws, dir.path().join("identity.sqlite3"), None, None);
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            let t = ts.as_millis() - 1000;
+            for (i, case) in ["bound", "foreign", "superseded", "opaque"]
+                .into_iter()
+                .enumerate()
+            {
+                let oid = 75000 + i as u64;
+                let key = VenueOrderId::new(oid.to_string());
+                let cid = ClientOrderId::new(format!("VELO-TEST-{i}"));
+                let wire = velo_storage::deterministic_cloid_hex(cid);
+                let trader = TraderId::from("TRADER-001");
+                let strategy = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
+                let account = if case == "foreign" {
+                    AccountId::from("HYPERLIQUID-002")
+                } else {
+                    ctx.account_id
+                };
+                let mut order = OrderAny::Limit(LimitOrder::new(
+                    trader,
+                    strategy,
+                    inst,
+                    cid,
+                    OrderSide::Sell,
+                    Quantity::from("0.0100"),
+                    Price::from("48500.0"),
+                    TimeInForce::Gtc,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    UUID4::new(),
+                    ts,
+                ));
+                order
+                    .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        trader,
+                        strategy,
+                        inst,
+                        cid,
+                        key,
+                        account,
+                        UUID4::new(),
+                        ts,
+                        ts,
+                        false,
+                    )))
+                    .unwrap();
+                ctx.cache
+                    .borrow_mut()
+                    .add_order(order, None, None, false)
+                    .unwrap();
+                let active = if case == "superseded" {
+                    let other = VenueOrderId::from("85000");
+                    ctx.cache
+                        .borrow_mut()
+                        .add_venue_order_id(&cid, &other, true)
+                        .unwrap();
+                    other
+                } else {
+                    key
+                };
+                assert_eq!(ctx.cache.borrow().client_order_id(&key), Some(&cid));
+                assert_eq!(ctx.cache.borrow().venue_order_id(&cid), Some(&active));
+                let history = make_historical_row(
+                    oid,
+                    cid.as_str(),
+                    "Limit",
+                    "Ioc",
+                    true,
+                    ("0.0100", "0.0030", "48500.0"),
+                    ("canceled", t),
+                );
+                let mut alias = history.clone();
+                alias["order"]["cloid"] = json!(wire);
+                *state.historical_orders.lock().unwrap() = vec![history, alias];
+                let mut first = make_fill_row(oid, 11, "0.003", "48500", t + 1);
+                first["cloid"] = json!(wire);
+                let mut duplicate = first.clone();
+                duplicate["cloid"] = if case == "opaque" {
+                    json!(cid.as_str().to_lowercase())
+                } else {
+                    json!(cid.as_str())
+                };
+                let mut second = make_fill_row(oid, 12, "0.004", "48500", t + 3);
+                second["startPosition"] = json!("0.097");
+                *state.user_fills.lock().unwrap() = vec![first, duplicate, second];
+                for cmd in ["query history for BTC", "query fills for BTC"] {
+                    let result = ctx
+                        .execute_manual_command(&parse_command(cmd).unwrap(), None)
+                        .await;
+                    if case == "bound" {
+                        match result.unwrap().exchange.unwrap() {
+                            ExchangeResult::OrderHistory(rows) => {
+                                assert_eq!(rows.len(), 1);
+                                assert_eq!(rows[0].client_order_id, Some(cid));
+                                assert_eq!(rows[0].filled_qty.as_decimal(), Decimal::new(7, 3));
+                            }
+                            ExchangeResult::Fills(rows) => assert_eq!(rows.len(), 2),
+                            _ => panic!(),
+                        }
+                    } else {
+                        assert_eq!(result.unwrap_err().code, "invalid_snapshot", "{case} {cmd}");
+                    }
+                }
+                assert_eq!(ctx.cache.borrow().venue_order_id(&cid), Some(&active));
+                assert_eq!(ctx.cache.borrow().client_order_id(&key), Some(&cid));
+                assert!(
+                    ctx.cache
+                        .borrow()
+                        .order(&cid)
+                        .unwrap()
+                        .filled_qty()
+                        .is_zero()
+                );
+            }
+            assert!(
+                ctx.try_pending_orders_async()
+                    .await
+                    .unwrap()
+                    .orders
+                    .is_empty()
+            );
+            assert!(state.actions().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        ht.abort();
+        wt.abort();
+    });
+}

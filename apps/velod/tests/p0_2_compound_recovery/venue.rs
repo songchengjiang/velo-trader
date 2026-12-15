@@ -96,6 +96,7 @@ struct Ledger {
     order_status_override: Option<Order>,
     historical_sample: Vec<Value>,
     external_ioc: Option<(Value, Vec<Value>)>,
+    overlap_conflict: Option<bool>,
     fills: BTreeMap<u64, Value>,
     fill_fee: &'static str,
     twaps: Vec<Value>,
@@ -319,19 +320,27 @@ impl Ledger {
                 Some("orderStatus") if request["oid"] == order["order"]["oid"] => {
                     return json!({"status":"order","order":order});
                 }
+                Some("historicalOrders") if order.is_array() => return order.clone(),
                 Some("historicalOrders") => return json!([order]),
                 Some("userFills") => {
-                    return Value::Array(fills[fills.len().saturating_sub(2000)..].to_vec());
+                    let mut recent = fills[fills.len().saturating_sub(2000)..].to_vec();
+                    if self.overlap_conflict == Some(false) {
+                        recent.last_mut().unwrap()["cloid"] = json!("other");
+                    }
+                    return Value::Array(recent);
                 }
                 Some("userFillsByTime") => {
                     let start = request["startTime"].as_u64().unwrap();
                     let end = request["endTime"].as_u64().unwrap();
-                    let page = fills
+                    let mut page: Vec<_> = fills
                         .iter()
                         .filter(|f| (start..=end).contains(&f["time"].as_u64().unwrap()))
                         .take(2000)
                         .cloned()
                         .collect();
+                    if self.overlap_conflict == Some(true) && page.len() == 2000 {
+                        page.last_mut().unwrap()["cloid"] = json!("other");
+                    }
                     self.record(json!({"event":"ioc_range","start":start,"end":end}));
                     return Value::Array(page);
                 }
@@ -534,6 +543,7 @@ impl Venue {
             order_status_override: None,
             historical_sample: vec![],
             external_ioc: None,
+            overlap_conflict: None,
             fills: BTreeMap::new(),
             fill_fee: "0.0",
             twaps: vec![],
@@ -618,6 +628,10 @@ impl Venue {
     // trade ledger and account-wide history intact.
     pub fn override_order_status(&self, snapshot: Order) {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
+    }
+
+    pub fn conflict_on_overlap(&self, clipped_page: bool) {
+        self.ledger.lock().unwrap().overlap_conflict = Some(clipped_page);
     }
 
     pub fn external_ioc(&self, order: Value, fills: Vec<Value>) {

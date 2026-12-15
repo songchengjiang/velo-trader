@@ -50,6 +50,7 @@ pub trait VenueExtension: Debug + Send + Sync {
     }
 
     /// Venue account history, independent of which client submitted an order.
+    /// Preserve repeated observations for the caller to validate before display.
     async fn query_order_history(
         &self,
         _instrument: Option<InstrumentId>,
@@ -69,6 +70,8 @@ pub trait VenueExtension: Debug + Send + Sync {
     }
 
     /// Account fills, optionally filtered by an inclusive millisecond time range.
+    /// May contain duplicates. Verify client IDs against local bindings before
+    /// counting a trade once within its account, instrument and order.
     async fn query_fills(
         &self,
         _instrument: Option<InstrumentId>,

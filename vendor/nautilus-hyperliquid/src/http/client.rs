@@ -2785,8 +2785,9 @@ impl HyperliquidHttpClient {
     /// Request historical order status reports for a user.
     ///
     /// The venue bounds this endpoint to its 2,000 most recent historical
-    /// orders. Mass-status reconciliation narrows these reports to venue order
-    /// IDs represented by the retained fill window.
+    /// orders. Direct callers receive all observations, even repeated OIDs.
+    /// Check them against the account's bindings and fills before selecting
+    /// display rows. Mass-status reconciliation uses a separate sweep.
     ///
     /// # Errors
     ///
@@ -2908,6 +2909,12 @@ impl HyperliquidHttpClient {
                 order_type: None,
             };
 
+            if direct_query
+                && (order.timestamp > u64::MAX / 1_000_000
+                    || entry.status_timestamp > u64::MAX / 1_000_000)
+            {
+                return Err(Error::bad_request("Invalid order timestamp"));
+            }
             match parse_order_status_report_from_basic(
                 &order,
                 &entry.status,
@@ -2923,17 +2930,28 @@ impl HyperliquidHttpClient {
                     if direct_query
                         && report.reduce_only
                         && report.time_in_force == TimeInForce::Ioc
-                        && historical_order_type == OrderType::Limit
                     {
-                        let limit =
-                            Price::from_decimal_dp(order.limit_px, instrument.price_precision())
-                                .map_err(|e| {
-                                    Error::bad_request(format!("Invalid IOC limit price: {e}"))
-                                })?;
-                        if limit.as_decimal() != order.limit_px || order.limit_px <= Decimal::ZERO {
-                            return Err(Error::bad_request("Invalid IOC limit price"));
+                        if report.quantity.as_decimal() != order.orig_sz
+                            || report.filled_qty.as_decimal() != order.orig_sz - order.sz
+                            || order.sz < Decimal::ZERO
+                        {
+                            return Err(Error::Decode("Inexact IOC quantities".to_string()));
                         }
-                        report.price = Some(limit);
+                        if historical_order_type == OrderType::Limit {
+                            let limit = Price::from_decimal_dp(
+                                order.limit_px,
+                                instrument.price_precision(),
+                            )
+                            .map_err(|e| {
+                                Error::bad_request(format!("Invalid IOC limit price: {e}"))
+                            })?;
+                            if limit.as_decimal() != order.limit_px
+                                || order.limit_px <= Decimal::ZERO
+                            {
+                                return Err(Error::bad_request("Invalid IOC limit price"));
+                            }
+                            report.price = Some(limit);
+                        }
                     }
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
                     inspect(&report);
@@ -2947,7 +2965,13 @@ impl HyperliquidHttpClient {
         }
 
         Ok(ReportSweep {
-            reports: deduplicate_historical_order_reports(reports),
+            // The execution sweep uses a single reconstructed report. Direct
+            // queries need the whole sequence, including equal-time conflicts.
+            reports: if direct_query {
+                reports
+            } else {
+                deduplicate_historical_order_reports(reports)
+            },
             complete,
         })
     }
@@ -3293,7 +3317,8 @@ impl HyperliquidHttpClient {
     /// Resolve terminal orders from a single account snapshot. Check the raw
     /// count before product filtering, conversion or trade-ID deduplication.
     /// A full page may cut through a millisecond or an individual order. Use
-    /// the inclusive paginated read instead of summing overlapping sources.
+    /// the inclusive paginated read. Return matching overlap rows too so a
+    /// caller can check every client ID before counting each trade once.
     ///
     /// # Errors
     ///
@@ -3306,15 +3331,51 @@ impl HyperliquidHttpClient {
         end_ms: u64,
     ) -> Result<Vec<FillReport>> {
         let mut recent = self.info_user_fills(user).await?;
-        let rows = if recent.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT {
-            self.fetch_fill_window(user, start_ms, end_ms).await?
+        let full = recent.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT;
+        recent.retain(|fill| (start_ms..=end_ms).contains(&fill.time));
+        if !full {
+            return self.query_fill_rows(recent, Vec::new(), instrument_id);
+        }
+        let rows = self
+            .fetch_fill_window(user, start_ms, end_ms, &mut recent)
+            .await?;
+        self.query_fill_rows(rows, recent, instrument_id)
+    }
+
+    /// Direct query evidence, including duplicates. The caller must check
+    /// client IDs against local bindings before collapsing by trade ID.
+    ///
+    /// # Errors
+    /// Returns an error on inconsistent economics or incomplete time pages.
+    pub async fn request_query_fill_rows(
+        &self,
+        user: &str,
+        instrument_id: Option<InstrumentId>,
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+    ) -> Result<Vec<FillReport>> {
+        let mut overlap = Vec::new();
+        let rows = if start_ms.is_none() && end_ms.is_none() {
+            self.info_user_fills(user).await?
         } else {
-            recent.retain(|fill| (start_ms..=end_ms).contains(&fill.time));
-            recent
+            let end = end_ms.unwrap_or_else(|| self.clock.get_time_ns().as_millis());
+            self.fetch_fill_window(user, start_ms.unwrap_or(0), end, &mut overlap)
+                .await?
         };
-        // A duplicate may be the only copy carrying a CLOID. Let the order
-        // verifier check every identity before it deduplicates trade IDs.
-        self.checked_fill_rows(rows, instrument_id)
+        self.query_fill_rows(rows, overlap, instrument_id)
+    }
+
+    fn query_fill_rows(
+        &self,
+        rows: HyperliquidFills,
+        overlap: HyperliquidFills,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<Vec<FillReport>> {
+        let primary = self.parse_fill_batch(rows, instrument_id)?;
+        let repeated = self.parse_fill_batch(overlap, instrument_id)?;
+        self.fill_ids
+            .query_rows(primary, repeated)
+            .map_err(|e| Error::bad_request(e.to_string()))
     }
 
     /// Fetch individual fills in an inclusive time window using the same trade ID resolver
@@ -3331,7 +3392,9 @@ impl HyperliquidHttpClient {
         end_ms: Option<u64>,
     ) -> Result<Vec<FillReport>> {
         let end = end_ms.unwrap_or_else(|| self.clock.get_time_ns().as_millis());
-        let fills = self.fetch_fill_window(user, start_ms, end).await?;
+        let fills = self
+            .fetch_fill_window(user, start_ms, end, &mut Vec::new())
+            .await?;
         self.checked_account_fills(fills, instrument_id)
     }
 
@@ -3340,6 +3403,7 @@ impl HyperliquidHttpClient {
         user: &str,
         start_ms: u64,
         end: u64,
+        overlap: &mut HyperliquidFills,
     ) -> Result<HyperliquidFills> {
         let mut cursor = start_ms;
         let mut fills = Vec::new();
@@ -3349,10 +3413,16 @@ impl HyperliquidHttpClient {
             let page: HyperliquidFills = serde_json::from_value(response).map_err(Error::Serde)?;
             let full = page.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT;
             let last = page.iter().map(|f| f.time).max().unwrap_or(cursor);
-            fills.extend(
-                page.into_iter()
-                    .filter(|f| (cursor..=end).contains(&f.time) && (!full || f.time < last)),
-            );
+            for fill in page
+                .into_iter()
+                .filter(|f| (cursor..=end).contains(&f.time))
+            {
+                if full && fill.time == last {
+                    overlap.push(fill);
+                } else {
+                    fills.push(fill);
+                }
+            }
             if !full {
                 break;
             }
@@ -3373,7 +3443,8 @@ impl HyperliquidHttpClient {
     ) -> Result<Vec<FillReport>> {
         let mut reports = self.checked_fill_rows(fills_response, instrument_id)?;
         let mut seen = AHashSet::new();
-        reports.retain(|r| seen.insert((r.venue_order_id, r.trade_id)));
+        reports
+            .retain(|r| seen.insert((r.account_id, r.instrument_id, r.venue_order_id, r.trade_id)));
         Ok(reports)
     }
 
@@ -3398,6 +3469,16 @@ impl HyperliquidHttpClient {
         fills_response: HyperliquidFills,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
+        let batch = self.parse_fill_batch(fills_response, instrument_id)?;
+        let (reports, complete) = self.fill_ids.resolve(batch);
+        Ok(ReportSweep { reports, complete })
+    }
+
+    fn parse_fill_batch(
+        &self,
+        fills_response: HyperliquidFills,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<crate::common::fills::FillBatch> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -3409,7 +3490,6 @@ impl HyperliquidHttpClient {
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
 
         let mut batch = crate::common::fills::FillBatch::default();
-        let mut complete = true;
         let ts_init = self.clock.get_time_ns();
 
         for fill in fills_response {
@@ -3424,7 +3504,6 @@ impl HyperliquidHttpClient {
                 // get_or_create_instrument warns with the coin
                 None => {
                     batch.reject(fill.oid);
-                    complete = false;
                     continue;
                 }
             };
@@ -3442,16 +3521,11 @@ impl HyperliquidHttpClient {
                 Err(e) => {
                     log::error!("Failed to parse fill report: {e}");
                     batch.reject(fill.oid);
-                    complete = false;
                 }
             }
         }
 
-        let (reports, valid) = self.fill_ids.resolve(batch);
-        Ok(ReportSweep {
-            reports,
-            complete: complete && valid,
-        })
+        Ok(batch)
     }
 
     /// Request position status reports for a user.

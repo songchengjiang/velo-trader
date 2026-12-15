@@ -392,7 +392,7 @@ impl VenueExtension for HyperliquidExtension {
             .http_client
             .request_historical_order_status_reports(&handle.account_address, instrument)
             .await
-            .map_err(map_transport_error)
+            .map_err(map_order_query_error)
     }
 
     async fn query_order_status(&self, id: &str) -> VenueResult<Option<OrderStatusReport>> {
@@ -401,7 +401,7 @@ impl VenueExtension for HyperliquidExtension {
             .http_client
             .request_order_status_by_key(&handle.account_address, id)
             .await
-            .map_err(map_transport_error)
+            .map_err(map_order_query_error)
     }
 
     async fn query_fills(
@@ -411,16 +411,11 @@ impl VenueExtension for HyperliquidExtension {
         end_ms: Option<u64>,
     ) -> VenueResult<Vec<FillReport>> {
         let handle = self.require_exec_handle()?;
-        let client = &handle.http_client;
-        let user = &handle.account_address;
-        if start_ms.is_none() && end_ms.is_none() {
-            client.request_fill_reports(user, instrument).await
-        } else {
-            client
-                .request_fill_reports_by_time(user, instrument, start_ms.unwrap_or(0), end_ms)
-                .await
-        }
-        .map_err(map_transport_error)
+        handle
+            .http_client
+            .request_query_fill_rows(&handle.account_address, instrument, start_ms, end_ms)
+            .await
+            .map_err(map_transport_error)
     }
 
     async fn query_order_fills(
@@ -1815,6 +1810,16 @@ fn parse_frontend_open_orders(
         orders.push(order);
     }
     Ok(orders)
+}
+
+fn map_order_query_error(error: HyperliquidError) -> VenueError {
+    match error {
+        HyperliquidError::Decode(message) => VenueError::InvalidSnapshot {
+            venue: *HYPERLIQUID_VENUE,
+            message,
+        },
+        other => map_transport_error(other),
+    }
 }
 
 fn map_transport_error(error: HyperliquidError) -> VenueError {

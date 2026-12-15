@@ -1,3 +1,6 @@
+mod history;
+
+use history::OrderView;
 use std::collections::{HashMap, HashSet};
 
 use nautilus_model::types::{Price, Quantity};
@@ -50,10 +53,20 @@ fn same_ioc_id(
     })
 }
 
+fn order_query_error(err: velo_venues::VenueError) -> CommandError {
+    match err {
+        velo_venues::VenueError::InvalidSnapshot { message, .. } => {
+            CommandError::new("invalid_snapshot", message)
+        }
+        other => venue_err_to_cmd(other),
+    }
+}
+
 struct IocEvidence {
     interval: std::ops::RangeInclusive<u64>,
     side: Option<OrderSide>,
-    limit: Option<Price>,
+    limits: Vec<(u64, Price)>,
+    activation: Option<u64>,
     client_id: Option<ClientOrderId>,
     local: Option<ClientOrderId>,
     traded: Decimal,
@@ -62,7 +75,11 @@ struct IocEvidence {
 impl IocEvidence {
     fn check(&mut self, fill: &FillReport) -> Result<(), CommandError> {
         let oid = fill.venue_order_id;
-        if self.side != Some(fill.order_side) || !self.interval.contains(&fill.ts_event.as_millis())
+        if self.side != Some(fill.order_side)
+            || self
+                .activation
+                .is_some_and(|at| fill.ts_event.as_millis() < at)
+            || !self.interval.contains(&fill.ts_event.as_millis())
         {
             return Err(CommandError::new(
                 "invalid_snapshot",
@@ -80,7 +97,17 @@ impl IocEvidence {
                 ));
             }
         }
-        if let Some(limit) = self.limit {
+        // A fill at an update's exact millisecond must satisfy both
+        // limits: the two events have no reliable intra-ms ordering.
+        let at = fill.ts_event.as_millis();
+        let active = self
+            .limits
+            .partition_point(|(start, _)| *start < at)
+            .saturating_sub(1);
+        for &(_, limit) in self.limits[active..]
+            .iter()
+            .take_while(|(start, _)| *start <= at)
+        {
             let allowed = match fill.order_side {
                 OrderSide::Buy => fill.last_px <= limit,
                 OrderSide::Sell => fill.last_px >= limit,
@@ -314,7 +341,9 @@ impl LiveNodeContext {
         let cache = self.cache.borrow();
         let cid = *cache.client_order_id(&oid)?;
         let order = cache.order(&cid)?;
-        if order.account_id() != Some(self.account_id)
+        if cache.venue_order_id(&cid) != Some(&oid)
+            || order.client_order_id() != cid
+            || order.account_id() != Some(self.account_id)
             || order.instrument_id() != instrument
             || order.venue_order_id() != Some(oid)
             || side.is_some_and(|side| side != order.order_side())
@@ -332,19 +361,21 @@ impl LiveNodeContext {
 
     async fn normalize_orders(
         &self,
-        reports: &mut [OrderStatusReport],
+        reports: &mut [OrderView],
         scope: Option<InstrumentId>,
     ) -> Result<(), CommandError> {
         let mut unresolved = Vec::new();
-        for row in reports {
-            self.check_account_row(row.account_id, row.instrument_id, scope)?;
+        for view in reports {
+            let row = &mut view.report;
             let mut binding = None;
-            if let Some(local) = self.bound_report(
-                row.instrument_id,
-                row.venue_order_id,
-                row.client_order_id,
-                row.order_side,
-            ) {
+            if view.unique_lifetime
+                && let Some(local) = self.bound_report(
+                    row.instrument_id,
+                    row.venue_order_id,
+                    row.client_order_id,
+                    row.order_side,
+                )
+            {
                 binding = local.client_order_id;
                 row.client_order_id = binding;
                 // The venue's IOC leg can be clipped to the executable quantity.
@@ -360,7 +391,12 @@ impl LiveNodeContext {
             if row.order_status == OrderStatus::Filled
                 || (row.order_status == OrderStatus::Canceled && !row.filled_qty.is_zero())
             {
-                unresolved.push((row, binding));
+                unresolved.push((
+                    row,
+                    binding,
+                    std::mem::take(&mut view.limits),
+                    view.activation,
+                ));
             }
         }
         if unresolved.is_empty() {
@@ -374,7 +410,7 @@ impl LiveNodeContext {
             .await
             .map_err(|e| CommandError::new("invalid_snapshot", e))?;
         let mut external = Vec::new();
-        for (row, binding) in unresolved {
+        for (row, binding, limits, activation) in unresolved {
             if row.client_order_id.is_some_and(|id| {
                 pending.orders.iter().any(|intent| {
                     intent.instrument.as_deref() == Some(row.instrument_id.to_string().as_str())
@@ -389,7 +425,7 @@ impl LiveNodeContext {
                 row.filled_qty = Quantity::zero(row.quantity.precision);
                 row.cancel_reason = Some("execution_unverified".into());
             } else if row.reduce_only && row.time_in_force == TimeInForce::Ioc {
-                external.push((row, binding));
+                external.push((row, binding, limits, activation));
             }
         }
         if external.is_empty() {
@@ -401,30 +437,26 @@ impl LiveNodeContext {
         // Never feed these display-only rows to the intent or execution ledger.
         let (mut start, mut end) = (u64::MAX, 0);
         let mut windows = HashMap::new();
-        for (row, binding) in &external {
+        for (row, binding, limits, activation) in &mut external {
             let first = row.ts_accepted.as_millis();
             let last = row.ts_last.as_millis();
             let key = (row.instrument_id, row.venue_order_id);
             let evidence = IocEvidence {
                 interval: first..=last,
                 side: row.order_side,
-                limit: if row.order_type == OrderType::Limit {
-                    Some(row.price.ok_or_else(|| {
-                        CommandError::new("invalid_snapshot", "Missing IOC limit price")
-                    })?)
-                } else {
-                    None
-                },
+                limits: std::mem::take(limits),
+                activation: *activation,
                 client_id: row.client_order_id,
                 local: *binding,
                 traded: Decimal::ZERO,
             };
-            if first == 0 || first > last || windows.insert(key, evidence).is_some() {
+            if first == 0 || first > last {
                 return Err(CommandError::new(
                     "invalid_snapshot",
                     format!("Ambiguous IOC interval for {}", row.venue_order_id),
                 ));
             }
+            windows.entry(key).or_insert_with(Vec::new).push(evidence);
             start = start.min(first);
             end = end.max(last);
         }
@@ -440,12 +472,20 @@ impl LiveNodeContext {
         for fill in fills {
             self.check_account_row(fill.account_id, fill.instrument_id, scope)?;
             let key = (fill.instrument_id, fill.venue_order_id);
-            let Some(evidence) = windows.get_mut(&key) else {
+            let Some(lifetimes) = windows.get_mut(&key) else {
+                continue;
+            };
+            let Some(evidence) = lifetimes
+                .iter_mut()
+                .find(|e| e.interval.contains(&fill.ts_event.as_millis()))
+            else {
+                // History covers the union of multiple independent lifetimes.
+                // An unrelated interval cannot supply this execution.
                 continue;
             };
             // Validate every row before counting each economic trade once.
             evidence.check(&fill)?;
-            if seen.insert((key, fill.trade_id)) {
+            if seen.insert((key, *evidence.interval.start(), fill.trade_id)) {
                 evidence.traded = evidence
                     .traded
                     .checked_add(fill.last_qty.as_decimal())
@@ -454,8 +494,12 @@ impl LiveNodeContext {
                     })?;
             }
         }
-        for (row, _) in external {
-            let actual = windows[&(row.instrument_id, row.venue_order_id)].traded;
+        for (row, _, _, _) in external {
+            let actual = windows[&(row.instrument_id, row.venue_order_id)]
+                .iter()
+                .find(|e| *e.interval.start() == row.ts_accepted.as_millis())
+                .expect("registered order interval")
+                .traded;
             row.filled_qty = Quantity::from_decimal_dp(actual, row.quantity.precision)
                 .ok()
                 .filter(|q| {
@@ -489,15 +533,13 @@ impl LiveNodeContext {
             return Ok(self.query_order_from_cache(id));
         }
         let ext = self.require_extension(self.primary_venue)?;
-        let mut result = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_status(id))
+        let result = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_status(id))
             .await
             .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
-            .map_err(venue_err_to_cmd)?;
-        if let Some(row) = &mut result {
-            self.normalize_orders(std::slice::from_mut(row), scope)
-                .await?;
-        }
-        Ok(result)
+            .map_err(order_query_error)?;
+        let mut views = self.order_views(result.into_iter().collect(), scope)?;
+        self.normalize_orders(&mut views, scope).await?;
+        Ok(views.pop().map(|view| view.report))
     }
 
     pub(super) async fn query_order_history(
@@ -508,15 +550,22 @@ impl LiveNodeContext {
             return Ok(self.query_order_history_from_cache(scope));
         }
         let ext = self.require_extension(self.primary_venue)?;
-        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_history(scope))
+        let rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_history(scope))
             .await
             .map_err(|_| {
                 CommandError::new("exchange_query_timeout", "Order history query timed out")
             })?
-            .map_err(venue_err_to_cmd)?;
-        self.normalize_orders(&mut rows, scope).await?;
-        rows.sort_by_key(|r| r.ts_last);
-        Ok(rows)
+            .map_err(order_query_error)?;
+        let mut views = self.order_views(rows, scope)?;
+        self.normalize_orders(&mut views, scope).await?;
+        views.sort_by_key(|view| {
+            (
+                view.report.ts_last,
+                view.report.instrument_id,
+                view.report.venue_order_id,
+            )
+        });
+        Ok(views.into_iter().map(|view| view.report).collect())
     }
 
     pub(super) async fn query_fills(
@@ -533,6 +582,9 @@ impl LiveNodeContext {
             .await
             .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))?
             .map_err(venue_err_to_cmd)?;
+        // A duplicate can be the only row with an ID. Check all rows before
+        // deciding which one to display, within the canonical instrument.
+        let mut clients = HashMap::new();
         for row in &mut rows {
             self.check_account_row(row.account_id, row.instrument_id, scope)?;
             if let Some(local) = self.bound_report(
@@ -543,13 +595,23 @@ impl LiveNodeContext {
             ) {
                 row.client_order_id = local.client_order_id;
             }
+            if let Some(id) = row.client_order_id {
+                let key = (row.instrument_id, row.venue_order_id, row.trade_id);
+                let prior = clients.entry(key).or_insert(id);
+                if !same_ioc_id(*prior, id, None) {
+                    return Err(CommandError::new(
+                        "invalid_snapshot",
+                        "Conflicting fill client IDs",
+                    ));
+                }
+            }
         }
         let mut seen = HashSet::new();
-        rows.retain(|r| {
+        rows.retain_mut(|r| {
             let ms = r.ts_event.as_millis();
-            start.is_none_or(|s| ms >= s)
-                && end.is_none_or(|e| ms <= e)
-                && seen.insert((r.venue_order_id, r.trade_id))
+            let key = (r.instrument_id, r.venue_order_id, r.trade_id);
+            r.client_order_id = clients.get(&key).copied();
+            start.is_none_or(|s| ms >= s) && end.is_none_or(|e| ms <= e) && seen.insert(key)
         });
         rows.sort_by_key(|r| r.ts_event);
         Ok(rows)
