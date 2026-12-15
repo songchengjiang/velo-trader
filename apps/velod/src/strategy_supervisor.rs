@@ -15,7 +15,6 @@
 mod async_host;
 mod backtest_handler;
 mod execution;
-mod handover;
 mod live_loop;
 mod process;
 mod registry;

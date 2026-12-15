@@ -176,47 +176,6 @@ export interface PositionClosed extends PositionAfterOpen {
 
 export type PositionEvent = PositionOpened | PositionChanged | PositionClosed;
 
-export interface SmartOrderSummary {
-  readonly parent_id: string;
-  readonly kind: "chase" | "swarm" | "local_twap" | string;
-  readonly account_id: string;
-  readonly instrument_id: string;
-  readonly side: OrderSide;
-  readonly reduce_only: boolean;
-  readonly status:
-    | "active"
-    | "paused"
-    | "canceling"
-    | "completed"
-    | "canceled"
-    | "expired"
-    | "failed"
-    | "halted"
-    | string;
-  readonly total_qty: DecimalString;
-  readonly filled_qty: DecimalString;
-  readonly remaining_qty: DecimalString;
-  readonly slice_index: number;
-  readonly total_slices?: number;
-  readonly price_bound?: DecimalString;
-  readonly deadline_ms?: UnixMillis;
-  readonly active_child_id?: string;
-  readonly seed: UnixMillis;
-  readonly owner_epoch: UnixMillis;
-  readonly run_epoch: UnixMillis;
-  readonly owner_strategy_id?: string;
-  readonly created_at_ms: UnixMillis;
-  readonly updated_at_ms: UnixMillis;
-  readonly last_error?: string;
-}
-
-export interface SmartOrderEvent {
-  readonly type: "SmartOrderUpdated";
-  readonly strategy_id: string;
-  readonly instrument_id: string;
-  readonly parent: SmartOrderSummary;
-}
-
 export interface QuoteTick {
   readonly type?: "QuoteTick";
   readonly instrument_id: string;
@@ -451,21 +410,6 @@ export interface MarginSettings {
   readonly mode: MarginMode;
 }
 
-export interface TwapHistoryRow {
-  readonly twap_id?: string;
-  readonly instrument: string;
-  readonly side: OrderSide;
-  readonly size: DecimalString;
-  readonly executed_size: DecimalString;
-  readonly executed_notional: DecimalString;
-  readonly minutes: number;
-  readonly reduce_only: boolean;
-  readonly randomize: boolean;
-  readonly status: string;
-  readonly status_description: string;
-  readonly ts_ms: UnixMillis;
-}
-
 export interface RecoveryStatus {
   readonly state:
     | "disabled"
@@ -540,10 +484,6 @@ export interface StrategyQueries {
   funding(options?: QueryTimeRange): readonly FundingPayment[];
   /** Current margin mode and leverage. Defaults to the strategy's instrument. */
   leverage(instrument?: string): MarginSettings;
-  /** Native TWAP history. Defaults to the strategy's instrument. */
-  twap(instrument?: string): readonly TwapHistoryRow[];
-  /** Strategy-owned local smart orders (`Chase`, `Swarm`, `LocalTwap`). */
-  algos(instrument?: string): readonly SmartOrderSummary[];
   status(): RecoveryStatus;
   pending(): PendingOrders;
   risk(): RiskStatus;
@@ -622,22 +562,6 @@ export interface OrderBatchResult {
   readonly orders: readonly OrderBatchItem[];
 }
 
-export interface TwapPlacedResult {
-  /** Native execution-price limitation and the LocalTwap alternative. */
-  readonly price_protection: string;
-  readonly instrument: string;
-  readonly side: OrderSide;
-  readonly quantity: DecimalString;
-  readonly twap_id: string;
-  readonly minutes: number;
-  readonly randomize: boolean;
-  readonly reduce_only: boolean;
-}
-
-export interface TwapCancelResult {
-  readonly twap_id: string;
-}
-
 export interface TrailingStopPlacedResult {
   readonly instrument: string;
   readonly side: OrderSide;
@@ -703,9 +627,6 @@ export type TradeExchangeResult =
   | ExchangeReply<"amend", AmendResult>
   | ExchangeReply<"cancel", CancelResult>
   | ExchangeReply<"cancel_batch", CancelBatchResult>
-  | ExchangeReply<"twap_placed", TwapPlacedResult>
-  | ExchangeReply<"twap_cancel", TwapCancelResult>
-  | ExchangeReply<"smart_order", SmartOrderSummary>
   | ExchangeReply<"trailing_stop_placed", TrailingStopPlacedResult>
   | ExchangeReply<"protection", readonly ProtectionLegResult[]>;
 
@@ -767,11 +688,6 @@ export interface TradeScaleOptions extends TradeOrderOptions {
   readonly cubic?: DecimalString;
 }
 
-export interface TradeTwapOptions extends TradeOrderOptions {
-  readonly minutes: number;
-  readonly randomize?: boolean;
-}
-
 export interface TradeTrailingOptions extends TradeOrderOptions {
   /** Absolute price distance or mark-price percentage, such as "1.5%". */
   readonly distance: string;
@@ -785,46 +701,6 @@ export interface TradeCancelOptions extends TradeDependencyOptions {
 export interface TradeAmendOptions extends TradeCancelOptions {
   readonly price?: DecimalString;
   readonly amount?: TradeAmount;
-}
-
-export interface TradeCancelTwapOptions extends TradeDependencyOptions {
-  readonly twap_id: string;
-}
-
-export interface TradeChaseOptions extends TradeOrderOptions {
-  /** Worst-price bound (absolute decimal price, or offset such as "+10", "0.5%", "50bps"). */
-  readonly target: string;
-  /** Optional relative deadline duration in milliseconds (must be positive). */
-  readonly duration_ms?: number;
-  /** Optional minimum tick move before canceling and re-pegging (defaults to 1). */
-  readonly repeg_threshold_ticks?: number;
-}
-
-export interface TradeSwarmOptions extends TradeOrderOptions {
-  /** Number of child slices (`1..=500`). */
-  readonly slices: number;
-  /** Use fixed-seed randomized irregular sizes and timing. */
-  readonly irregular?: boolean;
-  /** Optional deterministic PRNG seed for irregular slicing. */
-  readonly seed?: number;
-  /** Optional total execution duration in milliseconds. */
-  readonly duration_ms?: number;
-  /** Optional IOC limit price bound for each child slice. */
-  readonly limit_price?: DecimalString;
-}
-
-export interface TradeLocalTwapOptions extends TradeOrderOptions {
-  /** Number of child slices (`1..=500`). */
-  readonly slices: number;
-  /** Optional total duration in milliseconds (defaults to 60000 ms). */
-  readonly duration_ms?: number;
-  /** Optional IOC limit price bound for each child slice. */
-  readonly limit_price?: DecimalString;
-}
-
-export interface TradeCancelAlgoOptions extends TradeDependencyOptions {
-  /** Parent smart-order ID returned by `chase`, `swarm`, `localTwap`, or `ctx.query.algos()`. */
-  readonly parent_id: string;
 }
 
 export interface TradeCloseOptions extends TradeDependencyOptions {
@@ -898,12 +774,6 @@ export interface StrategyTrading {
    * independently on the venue (not all-or-nothing atomic execution).
    */
   batch(options: TradeBatchOptions): Promise<TradeResult>;
-  /**
-   * Hyperliquid native twapOrder has no limit-price field. max_adverse_price_bps does not apply.
-   * Opening requests still require a fresh two-sided book within max_spread_bps.
-   * Use ctx.trade.localTwap (LocalTwap) for per-slice adverse-price protection.
-   */
-  twap(options: TradeTwapOptions): Promise<TradeResult>;
   trailing(options: TradeTrailingOptions): Promise<TradeResult>;
   /** Cancel a specific order, including from `on_stop`. */
   cancel(options: TradeCancelOptions): Promise<TradeResult>;
@@ -912,12 +782,6 @@ export interface StrategyTrading {
     | { readonly instrument: string; readonly all_owned?: never }
     | { readonly all_owned: true; readonly instrument?: never }
   )): Promise<TradeResult>;
-  cancelTwap(options: TradeCancelTwapOptions): Promise<TradeResult>;
-  chase(options: TradeChaseOptions): Promise<TradeResult>;
-  swarm(options: TradeSwarmOptions): Promise<TradeResult>;
-  /** Schedule LocalTwap slices locally. Each opening slice checks max_adverse_price_bps and max_spread_bps. */
-  localTwap(options: TradeLocalTwapOptions): Promise<TradeResult>;
-  cancelAlgo(options: TradeCancelAlgoOptions): Promise<TradeResult>;
   close(options?: TradeCloseOptions): Promise<TradeResult>;
   protect(options: TradeProtectOptions): Promise<TradeResult>;
 }
@@ -1416,62 +1280,6 @@ export type StrategyParamValues<Params extends StrategyParamsSchema> = {
   readonly [K in keyof Params]: StrategyParamValue<Params[K]>;
 };
 
-export interface StrategyCommandArgSpec {
-  readonly type: StrategyParamType;
-  readonly required?: boolean;
-  readonly default?: number | boolean | string;
-  readonly description?: string;
-}
-
-export type StrategyCommandArgsSchema = Readonly<Record<string, StrategyCommandArgSpec>>;
-
-type StrategyArgValueForType<T extends StrategyParamType> =
-  T extends "number" | "integer" ? number
-  : T extends "decimal" | "string" ? string
-  : T extends "boolean" ? boolean
-  : never;
-
-export type StrategyCommandArgValues<Args extends StrategyCommandArgsSchema> = {
-  readonly [K in keyof Args]:
-    Args[K]["required"] extends true
-      ? StrategyArgValueForType<Args[K]["type"]>
-      : Args[K] extends { readonly default: number | boolean | string }
-        ? StrategyArgValueForType<Args[K]["type"]>
-        : StrategyArgValueForType<Args[K]["type"]> | undefined;
-};
-
-export interface StrategyCommandDefinition<
-  Declarations extends StrategyIndicators = StrategyIndicators,
-  Params extends StrategyParamsSchema = StrategyParamsSchema,
-  Args extends StrategyCommandArgsSchema = StrategyCommandArgsSchema,
-> {
-  readonly name: string;
-  readonly description?: string;
-  readonly args?: Args;
-  execute(
-    ctx: StrategyContext<Declarations, Params>,
-    args: Readonly<StrategyCommandArgValues<Args>>,
-  ): unknown;
-}
-
-const REGISTER_COMMAND_HOOK = Symbol.for("velo.strategy.registerCommand");
-
-/** Register a custom strategy CLI command at module top-level before strategy initialization completes. */
-export function registerCommand<
-  Declarations extends StrategyIndicators = StrategyIndicators,
-  Params extends StrategyParamsSchema = StrategyParamsSchema,
-  const Args extends StrategyCommandArgsSchema = {},
->(
-  command: StrategyCommandDefinition<Declarations, Params, Args>,
-): StrategyCommandDefinition<Declarations, Params, Args> {
-  const hook = (globalThis as Record<symbol, unknown>)[REGISTER_COMMAND_HOOK];
-  if (typeof hook !== "function") {
-    throw new TypeError("registerCommand is only available inside the Velo strategy runtime");
-  }
-  (hook as (cmd: unknown) => void)(command);
-  return command;
-}
-
 export type StrategyIndicators = Readonly<Record<string, IndicatorDeclaration>>;
 
 export type StrategyIndicatorHandles<Declarations extends StrategyIndicators> = {
@@ -1505,7 +1313,7 @@ export interface StrategyStopContext<
   Params extends StrategyParamsSchema = {},
 > extends Omit<StrategyContext<Declarations, Params>, "trade"> {
   /** Submit a cancellation before the strategy host exits. */
-  readonly trade: Pick<StrategyTrading, "cancel" | "cancelAlgo">;
+  readonly trade: Pick<StrategyTrading, "cancel">;
 }
 
 /** Strategy hooks finish synchronously without a return value. */
@@ -1515,7 +1323,6 @@ export interface Strategy<
 > {
   readonly indicators?: Declarations;
   readonly params?: Params;
-  readonly commands?: readonly StrategyCommandDefinition<Declarations, Params, any>[];
   on_start?(ctx: StrategyContext<Declarations, Params>): void | undefined;
   on_param_change?(
     ctx: StrategyParamChangeContext<Declarations, Params>,
@@ -1528,7 +1335,6 @@ export interface Strategy<
   on_bar?(ctx: StrategyContext<Declarations, Params>, bar: Bar): void | undefined;
   on_order_event?(ctx: StrategyContext<Declarations, Params>, event: OrderEvent): void | undefined;
   on_position_event?(ctx: StrategyContext<Declarations, Params>, event: PositionEvent): void | undefined;
-  on_smart_order_event?(ctx: StrategyContext<Declarations, Params>, event: SmartOrderEvent): void | undefined;
   on_stop?(ctx: StrategyStopContext<Declarations, Params>): void | undefined;
 }
 

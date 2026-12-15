@@ -4,11 +4,11 @@ mod replay_manager;
 mod reporting;
 mod strategy_supervisor;
 
-use std::{cell::RefCell, io, process::ExitCode, rc::Rc, sync::Arc};
+use std::{io, process::ExitCode, sync::Arc, time::Duration};
 
 use clap::Parser;
 use nautilus_model::{
-    identifiers::{AccountId, TraderId, Venue},
+    identifiers::{AccountId, TraderId},
     types::Money,
 };
 use rust_decimal::Decimal;
@@ -21,15 +21,15 @@ use tokio::{
 use velo_command::{
     ipc::{Endpoint, LocalListener},
     protocol::{
-        CommandError, DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path,
-        parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
+        DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path, parse_adverse_price_bps,
+        parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
 use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
-    DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, MIN_DMS_TIMEOUT_SECS, VenueCredentials,
-    VenueEnvironment, VenueLiveOptions, VenueRegistry,
+    DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, MIN_DMS_TIMEOUT_SECS, VenueEnvironment,
+    VenueLiveOptions, VenueRegistry,
 };
 use velod::{
     Environment, Service, ServiceError,
@@ -37,13 +37,12 @@ use velod::{
 };
 
 use crate::{
-    local::{
-        LiveConnectionPresets, LiveHostBuildRequest, LiveHostFactory, LiveHotSwapController,
-        LocalBackend, new_shared_live_state,
-    },
+    local::{LocalBackend, new_shared_live_state},
     replay_manager::ReplayJobManager,
-    reporting::{Reporter, report},
+    reporting::{Report, Reporter, report},
 };
+
+const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]
@@ -52,15 +51,19 @@ struct Args {
     #[arg(long, default_value_t)]
     environment: Environment,
 
+    /// Enable live order execution on testnet or mainnet (omit for read-only market data).
+    #[arg(long, conflicts_with = "offline")]
+    live: bool,
+
     /// Disable public market data and exchange execution.
     #[arg(long)]
     offline: bool,
 
-    /// Preset in-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT), applied on `velo start --connect`. For 20ms+ live RTT, raising to ~64 slots avoids window saturation while staying below the venue 100-inflight cap.
+    /// In-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT).
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
 
-    /// Maximum order submission rate counted per order leg (single orders = 1 leg, batch SubmitOrderList = N legs) as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE). Raise this alongside batch strategies (e.g. `400/00:00:01` for 10-leg batches at 33+ batches/s).
+    /// Maximum order submission rate counted per order leg as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_submit_rate: Option<String>,
 
@@ -72,21 +75,19 @@ struct Args {
     #[arg(long, default_value = "l2Book")]
     book_feed: BookFeedMode,
 
-    /// Preset opening order notional limit in the market's quote currency, applied on `velo start --connect`.
+    /// Opening order notional limit in the market's quote currency.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_order_notional: Option<Decimal>,
 
-    /// Preset gross opening exposure limit per market, applied on `velo start --connect`.
+    /// Gross opening exposure limit per market.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_market_exposure: Option<Decimal>,
 
-    /// Preset gross opening exposure limit across the entire account, applied on `velo start --connect`.
+    /// Gross opening exposure limit across the entire account.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_account_exposure: Option<Decimal>,
 
     /// Cap adverse opening prices in basis points (default 500, range 1..=9999).
-    /// Hyperliquid native twapOrder has no limit-price field, so max_adverse_price_bps
-    /// does not apply. Use LocalTwap (twap ... into <slices>) for per-slice protection.
     #[arg(long, conflicts_with = "offline", value_parser = adverse_price_bps)]
     max_adverse_price_bps: Option<u32>,
 
@@ -94,7 +95,7 @@ struct Args {
     #[arg(long, conflicts_with = "offline", value_parser = spread_bps)]
     max_spread_bps: Option<u32>,
 
-    /// Clear the stored notional and exposure limits for the configured account when `velo start --connect` activates live trading.
+    /// Clear the stored notional and exposure limits for the configured account at startup.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     clear_risk_limits: bool,
 
@@ -140,14 +141,14 @@ fn infer_environment_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> O
 }
 
 fn removed_execute_message(environment: Option<Environment>) -> String {
-    let connect_hint = match environment {
+    let live_hint = match environment {
         Some(env @ (Environment::Testnet | Environment::Mainnet)) => {
-            format!("`velo start --environment {env} --connect`")
+            format!("`velo start --environment {env} --live`")
         }
-        _ => "`velo start --environment <testnet|mainnet> --connect`".to_owned(),
+        _ => "`velo start --environment <testnet|mainnet> --live`".to_owned(),
     };
     format!(
-        "`--execute` has been removed. `testnet` and `mainnet` always start read-only by default; enable live trading with {connect_hint}."
+        "`--execute` has been removed. `testnet` and `mainnet` start read-only by default; enable live trading with {live_hint}."
     )
 }
 
@@ -180,6 +181,8 @@ fn dms_timeout_secs_parser(input: &str) -> Result<u64, String> {
 enum RunError {
     #[error("could not initialize historical engine: {0}")]
     Historical(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("--live requires --environment testnet or mainnet")]
+    LiveEnvironment,
     #[error("--clear-risk-limits requires a live account with persisted limits")]
     ReplayClearRiskLimits,
     #[error("--ws-action-inflight requires --environment testnet or mainnet")]
@@ -207,9 +210,10 @@ impl RunError {
     const fn code(&self) -> &'static str {
         match self {
             Self::Historical(_) => "replay_failed",
-            Self::ReplayClearRiskLimits | Self::WsActionEnvironment | Self::InvalidConfig(_) => {
-                "invalid_execution_environment"
-            }
+            Self::LiveEnvironment
+            | Self::ReplayClearRiskLimits
+            | Self::WsActionEnvironment
+            | Self::InvalidConfig(_) => "invalid_execution_environment",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Execution(_, _) => "execution_init_failed",
@@ -376,98 +380,6 @@ fn book_feed_label(mode: BookFeedMode) -> &'static str {
     }
 }
 
-struct ProductionLiveHostFactory {
-    registry: Arc<VenueRegistry>,
-    primary_venue: Venue,
-    base_url_http: Option<String>,
-    base_url_ws: Option<String>,
-    scheduled_cancel_timeout_secs: Option<u64>,
-}
-
-impl LiveHostFactory for ProductionLiveHostFactory {
-    fn load_credentials(&self, environment: Environment) -> Result<VenueCredentials, CommandError> {
-        let env = venue_env(environment).ok_or_else(|| {
-            CommandError::new(
-                "live_environment_required",
-                "`connect` is only supported in `testnet` or `mainnet` environments",
-            )
-        })?;
-        let code = match environment {
-            Environment::Mainnet => "mainnet_execution_init_failed",
-            Environment::Testnet => "testnet_execution_init_failed",
-            _ => "execution_init_failed",
-        };
-        CredentialsStore::new()
-            .load(self.primary_venue, env, &AccountProfile::default())
-            .map_err(|err| CommandError::new(code, err.to_string()))
-    }
-
-    fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
-        let env = venue_env(req.environment).ok_or_else(|| {
-            CommandError::new(
-                "live_environment_required",
-                "`connect` is only supported in `testnet` or `mainnet` environments",
-            )
-        })?;
-        let trader_id = TraderId::from(match req.environment {
-            Environment::Mainnet => "TRADER-MAINNET",
-            _ => "TRADER-TESTNET",
-        });
-        let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
-        let code = match req.environment {
-            Environment::Mainnet => "mainnet_execution_init_failed",
-            Environment::Testnet => "testnet_execution_init_failed",
-            _ => "execution_init_failed",
-        };
-        let risk_config_store = req
-            .connect_execution
-            .then(|| RiskConfigStore::for_environment(req.environment))
-            .transpose()
-            .map_err(|err| CommandError::new(code, err.to_string()))?;
-        let audit_log = req
-            .connect_execution
-            .then(|| AuditLog::for_environment(req.environment))
-            .transpose()
-            .map_err(|err| CommandError::new(code, err.to_string()))?;
-        let cfg = LiveNodeHostConfig {
-            trader_id,
-            venue: self.primary_venue,
-            venue_env: env,
-            account_id,
-            credentials: req.credentials,
-            live_options: VenueLiveOptions {
-                environment: env,
-                account_id: Some(account_id),
-                connect_execution: req.connect_execution,
-                ws_action_limit: req.ws_action_inflight,
-                book_feed: req.book_feed,
-                base_url_http: self.base_url_http.clone(),
-                base_url_ws: self.base_url_ws.clone(),
-                scheduled_cancel_timeout_secs: req
-                    .connect_execution
-                    .then_some(self.scheduled_cancel_timeout_secs)
-                    .flatten(),
-                ..VenueLiveOptions::default()
-            },
-            risk_config_store,
-            audit_log,
-            max_order_notional: req.max_order_notional,
-            max_market_exposure: req.max_market_exposure,
-            max_account_exposure: req.max_account_exposure,
-            max_adverse_price_bps: req.max_adverse_price_bps,
-            max_spread_bps: req.max_spread_bps,
-            clear_risk_limits: req.clear_risk_limits,
-            defer_risk_limit_commit: req.defer_risk_limit_commit,
-            max_order_submit_rate: Some(req.max_order_submit_rate),
-            max_order_modify_rate: Some(req.max_order_modify_rate),
-        };
-        let mut host = LiveNodeHost::build(&self.registry, cfg)
-            .map_err(|err| CommandError::new(code, err.to_string()))?;
-        host.set_startup_deadline(req.startup_deadline);
-        Ok(host)
-    }
-}
-
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -503,16 +415,19 @@ fn run(args: Args) -> Result<(), RunError> {
     let registry = Arc::new(VenueRegistry::with_defaults());
     let primary_venue = registry.default_venue();
 
+    let live_env = venue_env(args.environment);
+    if args.live && live_env.is_none() {
+        return Err(RunError::LiveEnvironment);
+    }
     if matches!(args.environment, Environment::Replay | Environment::Paper)
         && args.clear_risk_limits
     {
         return Err(RunError::ReplayClearRiskLimits);
     }
-
-    let live_env = venue_env(args.environment);
     if args.ws_action_inflight.is_some() && live_env.is_none() {
         return Err(RunError::WsActionEnvironment);
     }
+
     let ws_action_limit = if live_env.is_some() && !args.offline {
         resolve_ws_action_inflight(args.ws_action_inflight)?
     } else {
@@ -530,11 +445,12 @@ fn run(args: Args) -> Result<(), RunError> {
         Environment::Paper => !args.offline || paper_fixture_sim,
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
+    let live_exec = live_env.is_some() && !args.offline && args.live;
 
     let daemon_info = DaemonInfo {
         pid: std::process::id(),
         environment: args.environment,
-        execute_enabled: false,
+        execute_enabled: live_exec,
         offline: args.offline,
         book_feed: book_feed_label(args.book_feed).to_owned(),
         log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
@@ -601,7 +517,6 @@ fn run(args: Args) -> Result<(), RunError> {
             }
             Environment::Paper => {
                 if args.offline && !paper_fixture_sim {
-                    // Offline dry-run + deterministic 3-tick fixture mode (preserves step_01/step_02)
                     report(service.status()).map_err(RunError::Status)?;
                     return local::run(
                         &mut listener,
@@ -615,7 +530,6 @@ fn run(args: Args) -> Result<(), RunError> {
                     .map_err(RunError::Ipc);
                 }
 
-                // Architecture Decision D5: LiveNode + real (or fixture) DataClient + add_simulated_exec_client
                 let live_opts = (!args.offline).then(|| VenueLiveOptions {
                     environment: VenueEnvironment::Paper,
                     connect_execution: false,
@@ -653,10 +567,12 @@ fn run(args: Args) -> Result<(), RunError> {
                         .map_err(|e| RunError::InvalidConfig(e.message))?;
                 }
 
-                run_hosted_paper_node(
+                run_hosted_node(
                     host,
                     &mut listener,
                     args.environment,
+                    false,
+                    None,
                     shutdown,
                     &service,
                     reports,
@@ -679,6 +595,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     .map_err(RunError::Ipc);
                 }
 
+                let env = live_env.expect("testnet or mainnet maps to VenueEnvironment");
                 let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet
                 {
                     (
@@ -688,36 +605,80 @@ fn run(args: Args) -> Result<(), RunError> {
                 } else {
                     (None, None)
                 };
-                let presets = LiveConnectionPresets {
-                    ws_action_inflight: ws_action_limit,
-                    max_order_notional: args.max_order_notional,
-                    max_market_exposure: args.max_market_exposure,
-                    max_account_exposure: args.max_account_exposure,
-                    max_adverse_price_bps: args.max_adverse_price_bps,
-                    max_spread_bps: args.max_spread_bps,
-                    clear_risk_limits: args.clear_risk_limits,
-                    max_order_submit_rate,
-                    max_order_modify_rate,
-                    book_feed: args.book_feed,
+                let credentials = if args.live {
+                    Some(
+                        CredentialsStore::new()
+                            .load(primary_venue, env, &AccountProfile::default())
+                            .map_err(|e| RunError::Execution(args.environment, e.into()))?,
+                    )
+                } else {
+                    None
                 };
-                let scheduled_cancel_timeout_secs = match args.dms_timeout_secs {
-                    Some(0) => None,
-                    Some(secs) => Some(secs),
-                    None => Some(DEFAULT_DMS_TIMEOUT_SECS),
+                let risk_config_store = args
+                    .live
+                    .then(|| RiskConfigStore::for_environment(args.environment))
+                    .transpose()
+                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+                let audit_log = args
+                    .live
+                    .then(|| AuditLog::for_environment(args.environment))
+                    .transpose()
+                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
+                let scheduled_cancel_timeout_secs = if args.live {
+                    match args.dms_timeout_secs {
+                        Some(0) => None,
+                        Some(secs) => Some(secs),
+                        None => Some(DEFAULT_DMS_TIMEOUT_SECS),
+                    }
+                } else {
+                    None
                 };
-                let factory = Box::new(ProductionLiveHostFactory {
-                    registry: Arc::clone(&registry),
-                    primary_venue,
-                    base_url_http: testnet_http_url,
-                    base_url_ws: testnet_ws_url,
-                    scheduled_cancel_timeout_secs,
+                let trader_id = TraderId::from(match args.environment {
+                    Environment::Mainnet => "TRADER-MAINNET",
+                    _ => "TRADER-TESTNET",
                 });
+                let account_id = AccountId::from(format!("{primary_venue}-001").as_str());
+                let cfg = LiveNodeHostConfig {
+                    trader_id,
+                    venue: primary_venue,
+                    venue_env: env,
+                    account_id,
+                    credentials,
+                    live_options: VenueLiveOptions {
+                        environment: env,
+                        account_id: Some(account_id),
+                        connect_execution: args.live,
+                        ws_action_limit,
+                        book_feed: args.book_feed,
+                        base_url_http: testnet_http_url,
+                        base_url_ws: testnet_ws_url,
+                        scheduled_cancel_timeout_secs,
+                        ..VenueLiveOptions::default()
+                    },
+                    risk_config_store,
+                    audit_log,
+                    max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
+                    max_market_exposure: args.live.then_some(args.max_market_exposure).flatten(),
+                    max_account_exposure: args.live.then_some(args.max_account_exposure).flatten(),
+                    max_adverse_price_bps: args
+                        .live
+                        .then_some(args.max_adverse_price_bps)
+                        .flatten(),
+                    max_spread_bps: args.live.then_some(args.max_spread_bps).flatten(),
+                    clear_risk_limits: args.live && args.clear_risk_limits,
+                    defer_risk_limit_commit: false,
+                    max_order_submit_rate: Some(max_order_submit_rate),
+                    max_order_modify_rate: Some(max_order_modify_rate),
+                };
+                let host = LiveNodeHost::build(&registry, cfg)
+                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
 
-                run_hot_swappable_live_node(
+                run_hosted_node(
+                    host,
                     &mut listener,
                     args.environment,
-                    presets,
-                    factory,
+                    args.live,
+                    Some(ws_action_limit),
                     shutdown,
                     &service,
                     reports,
@@ -735,144 +696,55 @@ fn run(args: Args) -> Result<(), RunError> {
     result.and(output)
 }
 
-/// Runs a fixed paper `LiveNodeHost` alongside `LocalListener` on the current `LocalSet`.
-async fn run_hosted_paper_node(
+/// Runs a fixed `LiveNodeHost` (Paper, Read-Only Live, or Live Execution) alongside
+/// `LocalListener` on the current `LocalSet`.
+#[allow(clippy::too_many_arguments)]
+async fn run_hosted_node(
     host: LiveNodeHost,
     listener: &mut LocalListener,
     environment: Environment,
+    execute_enabled: bool,
+    ws_action_inflight: Option<usize>,
     shutdown: impl std::future::Future<Output = io::Result<()>>,
     service: &Service,
     reports: crate::reporting::Reports,
     daemon_info: DaemonInfo,
 ) -> Result<(), RunError> {
-    let status = service.status();
-    let captured_err: RefCell<Option<RunError>> = RefCell::new(None);
-    let err_slot = &captured_err;
-
-    let host_res = host
-        .run_hosted(|ctx| async move {
-            tokio::pin!(shutdown);
-            let ready_res = tokio::select! {
-                res = &mut shutdown => {
-                    if let Err(err) = res {
-                        *err_slot.borrow_mut() = Some(RunError::ShutdownSetup(err));
-                    }
-                    return Ok(());
-                }
-                res = ctx.wait_until_running(std::time::Duration::from_secs(20)) => res,
-            };
-            if let Err(err) = ready_res {
-                *err_slot.borrow_mut() = Some(RunError::Execution(environment, err.into()));
-                return Ok(());
-            }
-
-            if let Err(err) = report(status) {
-                *err_slot.borrow_mut() = Some(RunError::Status(err));
-                return Ok(());
-            }
-
-            let state = new_shared_live_state(ctx, false, None);
-            if let Err(err) = local::run(
-                listener,
-                environment,
-                shutdown,
-                LocalBackend::Live {
-                    state,
-                    hot_swap: None,
-                },
-                reports,
-                daemon_info,
-            )
-            .await
-            {
-                *err_slot.borrow_mut() = Some(RunError::Ipc(err));
-            }
-            Ok(())
-        })
-        .await;
-
-    if let Some(err) = captured_err.into_inner() {
-        return Err(err);
-    }
-    host_res.map_err(|err| RunError::Execution(environment, err.into()))
-}
-
-/// Runs an online `testnet` / `mainnet` daemon in read-only mode by default with single-process
-/// in-place `LiveNodeHost` hot-swap for `connect` / `disconnect` while keeping `LocalListener`
-/// continuously bound across transitions.
-#[allow(clippy::too_many_arguments)]
-async fn run_hot_swappable_live_node(
-    listener: &mut LocalListener,
-    environment: Environment,
-    presets: LiveConnectionPresets,
-    factory: Box<dyn LiveHostFactory>,
-    shutdown: impl std::future::Future<Output = io::Result<()>>,
-    service: &Service,
-    reports: crate::reporting::Reports,
-    daemon_info: DaemonInfo,
-) -> Result<(), RunError> {
-    let initial_req = LiveHostBuildRequest {
-        environment,
-        connect_execution: false,
-        credentials: None,
-        ws_action_inflight: presets.ws_action_inflight,
-        max_order_notional: None,
-        max_market_exposure: None,
-        max_account_exposure: None,
-        max_adverse_price_bps: None,
-        max_spread_bps: None,
-        clear_risk_limits: false,
-        defer_risk_limit_commit: false,
-        max_order_submit_rate: presets.max_order_submit_rate.clone(),
-        max_order_modify_rate: presets.max_order_modify_rate.clone(),
-        book_feed: presets.book_feed,
-        startup_deadline: None,
-    };
-    let initial_host = factory
-        .build_host(initial_req)
-        .map_err(|err| RunError::Execution(environment, io::Error::other(err.message).into()))?;
-
     let (unexpected_exit_tx, unexpected_exit_rx) = mpsc::unbounded_channel();
-    let (initial_ctx, mut initial_hosted) =
-        initial_host.spawn_hosted(Some(unexpected_exit_tx.clone()));
+    let (ctx, mut hosted) = host.spawn_hosted(Some(unexpected_exit_tx));
 
     tokio::pin!(shutdown);
-    let startup_timeout = factory.startup_timeout();
     let ready_res = tokio::select! {
         res = &mut shutdown => {
-            drop(initial_ctx);
-            let _ = initial_hosted.stop_and_dispose().await;
+            drop(ctx);
+            let _ = hosted.stop_and_dispose().await;
             return res.map_err(RunError::ShutdownSetup);
         }
-        res = initial_hosted.wait_until_ready(&initial_ctx, startup_timeout) => res,
+        res = hosted.wait_until_ready(&ctx, NODE_STARTUP_TIMEOUT) => res,
     };
     if let Err(err) = ready_res {
-        drop(initial_ctx);
-        let _ = initial_hosted.stop_and_dispose().await;
+        drop(ctx);
+        let _ = hosted.stop_and_dispose().await;
         return Err(RunError::Execution(environment, err.into()));
     }
 
     report(service.status()).map_err(RunError::Status)?;
+    if execute_enabled {
+        let event = match environment {
+            Environment::Mainnet => "mainnet_execution_ready",
+            _ => "testnet_execution_ready",
+        };
+        reports.send(Report::Event(serde_json::json!({ "event": event })));
+    }
 
-    let state = new_shared_live_state(initial_ctx, false, Some(presets.ws_action_inflight));
-    initial_hosted.arm_unexpected_exit();
-    let hot_swap = Rc::new(LiveHotSwapController::new(
-        environment,
-        presets,
-        factory,
-        Rc::clone(&state),
-        initial_hosted,
-        Some(unexpected_exit_tx),
-    ));
+    let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
+    hosted.arm_unexpected_exit();
 
     let ipc_res = local::run_with_node_exit(
         listener,
         environment,
         shutdown,
-        LocalBackend::Live {
-            state: Rc::clone(&state),
-            hot_swap: Some(Rc::clone(&hot_swap)),
-        },
+        LocalBackend::Live { state },
         reports,
         daemon_info,
         Some(unexpected_exit_rx),
@@ -880,8 +752,8 @@ async fn run_hot_swappable_live_node(
     .await
     .map_err(RunError::Ipc);
 
-    let host_res = hot_swap
-        .shutdown_active_host()
+    let host_res = hosted
+        .stop_and_dispose()
         .await
         .map_err(|err| RunError::Execution(environment, err.into()));
 
@@ -962,11 +834,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_preset_ws_action_inflight_and_risk_rate_limits_without_execute() {
+    fn cli_parses_live_flag_ws_action_inflight_and_risk_rate_limits() {
         let args = Args::try_parse_from([
             "velod",
             "--environment",
             "testnet",
+            "--live",
             "--ws-action-inflight",
             "64",
             "--max-order-submit-rate",
@@ -979,6 +852,7 @@ mod tests {
             "6000",
         ])
         .unwrap();
+        assert!(args.live);
         assert_eq!(args.ws_action_inflight, Some(64));
         assert_eq!(args.max_order_submit_rate.as_deref(), Some("500/00:00:01"));
         assert_eq!(args.max_order_modify_rate.as_deref(), Some("250/00:00:01"));
@@ -998,10 +872,7 @@ mod tests {
         assert!(has_removed_execute_flag(["--execute=true"]));
         assert!(!has_removed_execute_flag(["--environment", "testnet"]));
         let msg = removed_execute_message(Some(Environment::Testnet));
-        assert!(
-            msg.contains("--execute") && msg.contains("connect"),
-            "{msg}"
-        );
+        assert!(msg.contains("--execute") && msg.contains("--live"), "{msg}");
 
         use clap::CommandFactory;
         let help = Args::command().render_help().to_string();
@@ -1013,6 +884,16 @@ mod tests {
 
     #[test]
     fn cli_rejects_invalid_rate_limit_or_out_of_range_inflight() {
+        assert!(
+            Args::try_parse_from([
+                "velod",
+                "--environment",
+                "testnet",
+                "--offline",
+                "--live",
+            ])
+            .is_err()
+        );
         assert!(
             Args::try_parse_from([
                 "velod",
@@ -1073,7 +954,6 @@ mod tests {
             validate_order_rate_limit(DEFAULT_ORDER_RATE_LIMIT).unwrap(),
             DEFAULT_ORDER_RATE_LIMIT
         );
-        // Canonicalize 60s/60m intervals whose summed duration is > 0.
         let args = Args::try_parse_from([
             "velod",
             "--environment",
@@ -1094,7 +974,6 @@ mod tests {
             .unwrap(),
             "100/00:01:00"
         );
-        // Preserve backward compatibility for single optional leading `+` prefixes.
         let signed_args = Args::try_parse_from([
             "velod",
             "--environment",

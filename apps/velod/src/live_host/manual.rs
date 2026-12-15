@@ -31,7 +31,7 @@ use velo_command::{
         CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchItem,
         CloseBatchOutcome, CloseBatchResult, CommandError, CommandResult, ExchangeResult,
         FundingPayment, InstrumentInfo, InstrumentPage, MarginAdjustment, MarginSettings,
-        MarginSettingsChange, TwapHistoryRow,
+        MarginSettingsChange,
     },
 };
 
@@ -183,7 +183,7 @@ impl LiveNodeContext {
                         ),
                     ));
                 }
-                if self.risk_gate.orphan_reconcile_required() && !self.can_defer_parked_resume() {
+                if self.risk_gate.orphan_reconcile_required() {
                     return Err(CommandError::new(
                         "reconciliation_required",
                         "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
@@ -351,14 +351,6 @@ impl LiveNodeContext {
                             self.query_open_orders_from_cache(inst.as_ref().map(Instrument::id));
                         result.exchange = Some(ExchangeResult::Orders(orders));
                     }
-                    "algos" => {
-                        let algos = if let Some(mgr) = self.smart_order_manager() {
-                            mgr.query_parents(effective_inst)?
-                        } else {
-                            Vec::new()
-                        };
-                        result.exchange = Some(ExchangeResult::SmartOrders(algos));
-                    }
                     "order" => {
                         let id_str = order_id.as_deref().ok_or_else(|| {
                             CommandError::new("invalid_argument", "Order ID required")
@@ -413,49 +405,6 @@ impl LiveNodeContext {
                                     amount: r.amount,
                                     position_size: r.position_size,
                                     funding_rate: r.funding_rate,
-                                })
-                                .collect(),
-                        ));
-                    }
-                    "twap" => {
-                        let inst = self.resolve_instrument(effective_inst.unwrap_or("BTC"))?;
-                        let ext = self.require_extension(inst.id().venue)?;
-                        let rows =
-                            timeout(VENUE_QUERY_TIMEOUT, ext.query_twap_history(&inst, None))
-                                .await
-                                .map_err(|_| {
-                                    CommandError::new(
-                                        "exchange_query_timeout",
-                                        "TWAP query timed out",
-                                    )
-                                })?
-                                .map_err(venue_err_to_cmd)?;
-                        let statuses = crate::engine_adapters::venue_twap_statuses(&rows);
-                        self.risk_gate.apply_native_twap_history_statuses(&statuses);
-                        self.prune_terminal_strategy_native_twaps(&rows);
-                        if self.risk_gate.has_position_sync_targets(inst.id()) {
-                            self.sync_terminal_twap_positions(&inst).await;
-                        }
-                        if self.live_execution_enabled
-                            && self.risk_gate.restored_reconcile_required()
-                        {
-                            let _ = self.try_complete_restored_reconciliation().await;
-                        }
-                        result.exchange = Some(ExchangeResult::TwapHistory(
-                            rows.into_iter()
-                                .map(|r| TwapHistoryRow {
-                                    twap_id: r.twap_id,
-                                    instrument: r.instrument_id,
-                                    side: r.side,
-                                    size: r.quantity.as_decimal(),
-                                    executed_size: r.executed_qty.as_decimal(),
-                                    executed_notional: r.executed_notional,
-                                    minutes: r.minutes,
-                                    reduce_only: r.reduce_only,
-                                    randomize: r.randomize,
-                                    status: format!("{:?}", r.status).to_lowercase(),
-                                    status_description: String::new(),
-                                    ts_ms: r.ts_event.as_millis(),
                                 })
                                 .collect(),
                         ));
@@ -575,100 +524,16 @@ impl LiveNodeContext {
                 }));
                 return Ok(result);
             }
-            Action::NativeTwap {
-                side,
-                amount,
-                minutes,
-                randomize,
-            } => {
-                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
-                let qty = if matches!(amount.unit, Unit::Percent | Unit::QuoteAmount) {
-                    let quote = self.query_quote(&inst).await?;
-                    let percent = amount.unit == Unit::Percent;
-                    let sizing = self
-                        .sizing_inputs(
-                            &inst,
-                            None,
-                            percent && !command.reduce_only,
-                            percent && command.reduce_only,
-                        )
-                        .await?;
-                    let ctx = PlanContext {
-                        trader_id: self.trader_id,
-                        strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                        instrument: &inst,
-                        quote: Some(quote),
-                        mark_price: None,
-                        available_quote_balance: sizing.balance,
-                        open_position_qty: sizing.position,
-                        ts_init: get_atomic_clock_realtime().get_time_ns(),
-                    };
-                    crate::order_planner::resolve_quantity(
-                        &ctx,
-                        amount,
-                        if *side == OrderSide::Buy {
-                            quote.ask_price
-                        } else {
-                            quote.bid_price
-                        },
-                        command.reduce_only,
-                    )?
-                } else {
-                    let lit = amount.literal().ok_or_else(|| {
-                        CommandError::new("invalid_input", "TWAP amount required")
-                    })?;
-                    let qty_dec = Decimal::from_str_exact(lit)
-                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
-                    inst.try_make_qty_from_decimal(qty_dec, Some(true))
-                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))?
-                };
-                let placed = self
-                    .execute_native_twap(
-                        &inst,
-                        *side,
-                        qty,
-                        *minutes,
-                        *randomize,
-                        command.reduce_only,
-                        None,
-                    )
-                    .await
-                    .map_err(super::reconciliation::native_twap_diagnostic)?;
-                result.exchange = Some(ExchangeResult::TwapPlaced(placed));
-                return Ok(result);
-            }
-            Action::CancelAlgo { parent_id } => {
-                let mgr = self.smart_order_manager().ok_or_else(|| {
-                    CommandError::new(
-                        "smart_order_unavailable",
-                        "SmartOrderManager is not active on this node",
-                    )
-                })?;
-                let summary = mgr.cancel_parent(parent_id).await?;
-                result.exchange = Some(ExchangeResult::SmartOrder(summary));
-                return Ok(result);
-            }
-            Action::Chase { .. } | Action::Swarm { .. } | Action::Twap { .. } => {
-                let mgr = self.smart_order_manager().ok_or_else(|| {
-                    CommandError::new(
-                        "smart_order_unavailable",
-                        "SmartOrderManager is not active on this node",
-                    )
-                })?;
-                let summary = mgr.submit_command(command, instrument_query).await?;
-                result.exchange = Some(ExchangeResult::SmartOrder(summary));
-                return Ok(result);
-            }
-            Action::CancelTwap { twap_id } => {
-                let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
-                let cancel = self.execute_cancel_native_twap(&inst, *twap_id).await?;
-                result.exchange = Some(ExchangeResult::TwapCancel(cancel));
-                return Ok(result);
-            }
-            Action::ResolveTwap { .. } => {
+            Action::NativeTwap { .. }
+            | Action::CancelTwap { .. }
+            | Action::ResolveTwap { .. }
+            | Action::Chase { .. }
+            | Action::Swarm { .. }
+            | Action::Twap { .. }
+            | Action::CancelAlgo { .. } => {
                 return Err(CommandError::new(
                     "unsupported_command",
-                    "`resolve twap` has been removed along with SQLite intent journaling",
+                    "Local smart orders and native TWAP commands have been removed",
                 ));
             }
             Action::CloseAll => {
@@ -977,7 +842,7 @@ impl LiveNodeContext {
     pub(super) async fn cancel_all(
         &self,
         instrument_id: Option<InstrumentId>,
-        instance: Option<&crate::bridge::StrategyInstanceIdentity>,
+        strategy_id: Option<StrategyId>,
     ) -> CancelBatchResult {
         // Snapshot the exact orders and keep their command IDs for denial/rejection correlation.
         let mut pending = HashMap::new();
@@ -989,16 +854,11 @@ impl LiveNodeContext {
             for order in cache.orders_open(
                 None,
                 instrument_id.as_ref(),
-                instance.map(|s| &s.owner_strategy_id),
+                strategy_id.as_ref(),
                 Some(&self.account_id),
                 None,
             ) {
                 let cid = order.client_order_id();
-                if instance
-                    .is_some_and(|s| self.order_instance_stamps.borrow().get(&cid) != Some(s))
-                {
-                    continue;
-                }
                 let command_id = nautilus_core::UUID4::new();
                 let (tx, rx) = oneshot::channel();
                 pending.insert(cid, (command_id, tx));
@@ -1087,10 +947,7 @@ impl LiveNodeContext {
                 let command = TradingCommand::CancelOrders(BatchCancelOrders::new(
                     self.trader_id,
                     None,
-                    instance.map_or_else(
-                        || StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                        |s| s.owner_strategy_id,
-                    ),
+                    strategy_id.unwrap_or_else(|| StrategyId::from(MANUAL_DESK_STRATEGY_ID)),
                     inst_id,
                     chunk.to_vec(),
                     nautilus_core::UUID4::new(),

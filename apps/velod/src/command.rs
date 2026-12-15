@@ -62,14 +62,12 @@ pub(crate) fn evaluate_compiled(
                 && matches!(
                     target.as_str(),
                     "orders"
-                        | "algos"
                         | "positions"
                         | "balance"
                         | "balances"
                         | "order"
                         | "fills"
                         | "history"
-                        | "twap"
                         | "funding"
                         | "leverage"
                 ) =>
@@ -135,7 +133,7 @@ pub(crate) fn unconfigured_account(environment: Environment, action: &str) -> Co
     };
     CommandError::new(
         code,
-        format!("Run `velo start --environment {environment} --connect` to {action}"),
+        format!("Run `velo start --environment {environment} --live` to {action}"),
     )
 }
 

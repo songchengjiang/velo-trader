@@ -25,8 +25,8 @@ use super::{
     execution::{execute_strategy_query, execute_strategy_trade},
     process::WireHostHandshake,
     registry::{
-        SupervisorBackend, callback_timed_out, check_run_epoch, classify_command_error,
-        classify_param_error, error, is_fatal_guard_fault, query_timed_out,
+        SupervisorBackend, callback_timed_out, check_run_epoch, classify_param_error, error,
+        is_fatal_guard_fault, query_timed_out,
     },
 };
 
@@ -52,7 +52,6 @@ pub(super) struct AsyncHost {
     outstanding_trades: HashSet<u32>,
     pub(super) pending_trades: VecDeque<QueuedTrade>,
     pub(super) execution_callbacks: bool,
-    pub(super) smart_orders_allowed: bool,
 
     pub(super) last_quote: Option<nautilus_model::data::QuoteTick>,
 }
@@ -67,7 +66,6 @@ impl AsyncHost {
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
     ) -> Self {
-        let smart_orders_allowed = handshake.smart_orders_allowed;
         Self {
             child: handshake.child,
             reader: handshake.reader,
@@ -82,7 +80,6 @@ impl AsyncHost {
             outstanding_trades: HashSet::new(),
             pending_trades: VecDeque::new(),
             execution_callbacks: handshake.execution_callbacks,
-            smart_orders_allowed,
 
             last_quote: None,
         }
@@ -94,18 +91,7 @@ impl AsyncHost {
         {
             return false;
         }
-        if ev.owner().0 != self.strategy_id {
-            return false;
-        }
-        match ev {
-            StrategyExecutionEvent::SmartOrderUpdated(smart) => {
-                self.smart_orders_allowed
-                    && smart.parent.owner_strategy_id.as_deref() == Some(self.strategy_id.as_str())
-                    && smart.parent.owner_epoch == self.owner_epoch
-                    && smart.parent.run_epoch == self.run_epoch
-            }
-            _ => true,
-        }
+        ev.owner().0 == self.strategy_id
     }
 
     pub(super) async fn update_params(
@@ -146,26 +132,12 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
-                        StrategyQueryResult::Error {
-                            error: error(
-                                "unsupported_capability",
-                                "Smart orders are disabled by host policy",
-                            ),
-                        }
-                    } else if query_budget.is_zero() {
+                    let result = if query_budget.is_zero() {
                         query_timed_out()
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(
-                                &self.backend,
-                                self.strategy_id,
-                                self.owner_epoch,
-                                self.run_epoch,
-                                &self.instrument,
-                                query,
-                            ),
+                            execute_strategy_query(&self.backend, &self.instrument, query),
                         )
                         .await
                         {
@@ -186,152 +158,8 @@ impl AsyncHost {
                 }
                 WireReply::Ready { .. }
                 | WireReply::Trade { .. }
-                | WireReply::Completed { .. }
-                | WireReply::CommandCompleted { .. } => {
+                | WireReply::Completed { .. } => {
                     return Err(io::Error::other("Invalid strategy param update response"));
-                }
-            }
-        }
-    }
-
-    pub(super) async fn invoke_command(
-        &mut self,
-        command: String,
-        args: BTreeMap<String, Value>,
-        allow_trades: bool,
-    ) -> io::Result<Result<(Value, Vec<String>, Vec<u32>), CommandError>> {
-        let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
-        let mut query_budget = QUERY_BUDGET;
-        let mut emitted_trade_ids = Vec::new();
-        timeout_at(
-            deadline,
-            self.send_callback(WireRequest::InvokeCommand {
-                command,
-                args,
-                allow_trades,
-            }),
-        )
-        .await
-        .map_err(callback_timed_out)??;
-        loop {
-            let reply = timeout_at(deadline, self.reader.read_reply())
-                .await
-                .map_err(callback_timed_out)?
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during custom command"))?;
-            match reply {
-                WireReply::CommandCompleted { data, logs } => {
-                    return Ok(Ok((data, logs, emitted_trade_ids)));
-                }
-                WireReply::Failed { message } => {
-                    let fatal = is_fatal_guard_fault(&message)
-                        || matches!(self.child.try_wait(), Ok(Some(_)));
-                    if !emitted_trade_ids.is_empty() {
-                        let emitted: HashSet<u32> = emitted_trade_ids.iter().copied().collect();
-                        self.pending_trades.retain(|req| !emitted.contains(&req.id));
-                        if fatal {
-                            for id in &emitted {
-                                self.outstanding_trades.remove(id);
-                            }
-                        } else {
-                            let cancel_err = error(
-                                "strategy_command_failed",
-                                "Canceled because custom command failed before returning",
-                            );
-                            for id in emitted_trade_ids {
-                                let _ = self
-                                    .trade_result(
-                                        id,
-                                        StrategyTradeResult::Error {
-                                            error: cancel_err.clone(),
-                                        },
-                                        true,
-                                    )
-                                    .await?;
-                            }
-                        }
-                    }
-                    if fatal {
-                        return Err(io::Error::other(message));
-                    }
-                    return Ok(Err(classify_command_error(message)));
-                }
-                WireReply::Trade { id, trade, after } => {
-                    if id <= self.last_trade_id || after.is_some_and(|dep| dep >= id || dep == 0) {
-                        return Err(io::Error::other("Invalid strategy trade request ID"));
-                    }
-                    self.last_trade_id = id;
-                    self.outstanding_trades.insert(id);
-                    emitted_trade_ids.push(id);
-                    let gated = if !self
-                        .writer
-                        .context()
-                        .session()
-                        .map_err(io::Error::other)?
-                        .authorize(&trade)
-                    {
-                        Err(error(
-                            "unauthorized_instrument",
-                            "Target outside the trading binding",
-                        ))
-                    } else if !self.smart_orders_allowed && trade.is_smart_order() {
-                        Err(error(
-                            "unsupported_capability",
-                            "Smart orders are disabled by host policy",
-                        ))
-                    } else {
-                        Ok(trade)
-                    };
-                    self.pending_trades.push_back(QueuedTrade {
-                        id,
-                        after,
-                        trade: gated,
-                    });
-                }
-                WireReply::Query { id, query } => {
-                    let started = Instant::now();
-                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
-                        StrategyQueryResult::Error {
-                            error: error(
-                                "unsupported_capability",
-                                "Smart orders are disabled by host policy",
-                            ),
-                        }
-                    } else if query_budget.is_zero() {
-                        query_timed_out()
-                    } else {
-                        match timeout(
-                            query_budget,
-                            execute_strategy_query(
-                                &self.backend,
-                                self.strategy_id,
-                                self.owner_epoch,
-                                self.run_epoch,
-                                &self.instrument,
-                                query,
-                            ),
-                        )
-                        .await
-                        {
-                            Ok(Ok(data)) => StrategyQueryResult::Ok { data },
-                            Ok(Err(error)) => StrategyQueryResult::Error { error },
-                            Err(_) => query_timed_out(),
-                        }
-                    };
-                    let waited = started.elapsed().min(query_budget);
-                    query_budget -= waited;
-                    deadline += waited;
-                    timeout_at(
-                        deadline,
-                        self.send_callback(WireRequest::QueryResult { id, result }),
-                    )
-                    .await
-                    .map_err(callback_timed_out)??;
-                }
-                WireReply::Ready { .. }
-                | WireReply::Completed { .. }
-                | WireReply::ParamsUpdated { .. } => {
-                    return Err(io::Error::other("Invalid strategy custom command response"));
                 }
             }
         }
@@ -369,11 +197,6 @@ impl AsyncHost {
                             "unauthorized_instrument",
                             "Target outside the trading binding",
                         ))
-                    } else if !self.smart_orders_allowed && trade.is_smart_order() {
-                        Err(error(
-                            "unsupported_capability",
-                            "Smart orders are disabled by host policy",
-                        ))
                     } else {
                         Ok(trade)
                     };
@@ -385,26 +208,12 @@ impl AsyncHost {
                 }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
-                    let result = if !self.smart_orders_allowed && query.is_smart_order() {
-                        StrategyQueryResult::Error {
-                            error: error(
-                                "unsupported_capability",
-                                "Smart orders are disabled by host policy",
-                            ),
-                        }
-                    } else if query_budget.is_zero() {
+                    let result = if query_budget.is_zero() {
                         query_timed_out()
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(
-                                &self.backend,
-                                self.strategy_id,
-                                self.owner_epoch,
-                                self.run_epoch,
-                                &self.instrument,
-                                query,
-                            ),
+                            execute_strategy_query(&self.backend, &self.instrument, query),
                         )
                         .await
                         {
@@ -423,9 +232,7 @@ impl AsyncHost {
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                WireReply::Ready { .. }
-                | WireReply::ParamsUpdated { .. }
-                | WireReply::CommandCompleted { .. } => {
+                WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
                     return Err(io::Error::other("Invalid strategy callback response"));
                 }
             }

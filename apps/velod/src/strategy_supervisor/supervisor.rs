@@ -15,11 +15,11 @@ use nautilus_model::{
 };
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
-    time::{Instant, timeout, timeout_at},
+    time::timeout,
 };
 use velo_command::{
-    dsl::{Launch, StrategyArgValue, StrategyCommand, StrategyParameter},
-    protocol::{CommandError, RegisteredStrategyCommand, StrategyCommandExecution},
+    dsl::{Launch, StrategyCommand, StrategyParameter},
+    protocol::CommandError,
     strategy::{STRATEGY_STOP_TIMEOUT, StrategyState, StrategyStatus},
     strategy_workspace::valid_strategy_name,
 };
@@ -53,62 +53,6 @@ impl VeloStrategySupervisor {
             backend,
             runs: Rc::new(Mutex::new(RunRegistry::default())),
         }
-    }
-
-    /// Returns `true` if any strategy run is non-terminal (`Starting`, `Running`, `Paused`,
-    /// stopping/cleaning up) or if a strategy handover is in progress.
-    pub async fn has_active_runs(&self) -> bool {
-        let runs = self.runs.lock().await;
-        if !runs.active_handovers.is_empty() || !runs.pending_replay_starts.is_empty() {
-            return true;
-        }
-        runs.entries.iter().any(|run| {
-            let state = run.status.borrow().state;
-            is_active(state) || run.supervisor.as_ref().is_some_and(|h| !h.is_finished())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn insert_test_run_for_hot_swap(&self, run_id: &str, state: StrategyState) {
-        let (status_tx, status_rx) = watch::channel(StrategyStatus {
-            name: "test_strat".into(),
-            instrument_id: None,
-            candle_interval: None,
-            run_id: run_id.to_owned(),
-            version: "v1".into(),
-            state,
-            quotes_processed: 0,
-            trades_processed: 0,
-            book_updates_processed: 0,
-            bars_processed: 0,
-            market_events_dropped: 0,
-            bars_dropped: 0,
-            last_error: None,
-            recent_logs: Vec::new(),
-            params: BTreeMap::new(),
-            param_schema: BTreeMap::new(),
-            param_version: 1,
-            commands: Vec::new(),
-            run_epoch: 1,
-        });
-        // Keep sender alive in a leaked/parked task only if active; dropping immediately still keeps
-        // latest value in `status_rx.borrow()`.
-        drop(status_tx);
-        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-        let mut runs = self.runs.lock().await;
-        runs.last_started += 1;
-        let started = runs.last_started;
-        runs.entries.push_back(ManagedRun {
-            started,
-            candle_interval: None,
-            workdir: None,
-            epoch_gate: Arc::new(AtomicU64::new(1)),
-            status: status_rx,
-            telemetry: None,
-            commands: cmd_tx,
-            shutdown: None,
-            supervisor: None,
-        });
     }
 
     pub async fn shutdown(&self) {
@@ -223,7 +167,7 @@ impl VeloStrategySupervisor {
                 .map(|status| vec![status]),
             StrategyCommand::Commands { .. } | StrategyCommand::InvokeCommand { .. } => Err(error(
                 "unsupported_strategy_control",
-                "Use dedicated command discovery/invocation dispatch",
+                "Strategy custom commands have been removed",
             )),
         }
     }
@@ -284,168 +228,6 @@ impl VeloStrategySupervisor {
                     "The strategy stopped before confirming the parameter update.",
                 )
             })?
-    }
-
-    /// Lists custom commands registered by active strategy instances.
-    pub async fn list_commands(
-        &self,
-        target: Option<&str>,
-    ) -> Result<Vec<RegisteredStrategyCommand>, CommandError> {
-        let runs = self.runs.lock().await;
-        let mut out = Vec::new();
-        for run in &runs.entries {
-            let status = run.status.borrow();
-            if !matches!(status.state, StrategyState::Running | StrategyState::Paused) {
-                continue;
-            }
-            if let Some(t) = target
-                && !matches_target(&status, t)
-            {
-                continue;
-            }
-            for cmd in &status.commands {
-                out.push(RegisteredStrategyCommand {
-                    run_id: status.run_id.clone(),
-                    strategy: status.name.clone(),
-                    version: status.version.clone(),
-                    command: cmd.clone(),
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    /// Invokes a registered custom command explicitly on `target` (`run_id` or unique strategy name).
-    pub async fn invoke_command(
-        &self,
-        target: &str,
-        command: &str,
-        raw_args: &BTreeMap<String, StrategyArgValue>,
-        expected_version: Option<&str>,
-    ) -> Result<StrategyCommandExecution, CommandError> {
-        let (tx, cmd_spec, allow_trades) = {
-            let runs = self.runs.lock().await;
-            let run = select_run(&runs.entries, target)?;
-            let status = run.status.borrow();
-            if !matches!(status.state, StrategyState::Running | StrategyState::Paused) {
-                return Err(error(
-                    "invalid_strategy_state",
-                    format!(
-                        "Strategy run {} is {}; commands can only run while running or paused",
-                        status.run_id,
-                        status.state.as_str()
-                    ),
-                ));
-            }
-            if let Some(expected) = expected_version
-                && status.version != expected
-            {
-                return Err(error(
-                    "strategy_version_mismatch",
-                    format!(
-                        "Strategy run {} has version {}, expected {expected}",
-                        status.run_id, status.version
-                    ),
-                ));
-            }
-            let cmd_spec = status
-                .commands
-                .iter()
-                .find(|c| c.name == command)
-                .cloned()
-                .ok_or_else(|| {
-                    error(
-                        "unknown_strategy_command",
-                        format!(
-                            "Strategy run {} ({}) does not register command {:?}",
-                            status.run_id, status.name, command
-                        ),
-                    )
-                })?;
-            let allow_trades =
-                status.state == StrategyState::Running && self.backend.trades_enabled();
-            (run.commands.clone(), cmd_spec, allow_trades)
-        };
-
-        let mut args = BTreeMap::new();
-        for (key, val) in raw_args {
-            let expected_ty = cmd_spec.args.get(key).map(|a| a.arg_type);
-            args.insert(key.clone(), val.to_json_value(expected_ty));
-        }
-
-        let (reply, completion) = oneshot::channel();
-        tx.try_send(Control::InvokeCommand {
-            command: command.to_owned(),
-            args,
-            allow_trades,
-            reply,
-        })
-        .map_err(|_| {
-            error(
-                "strategy_control_unavailable",
-                "The strategy is stopped or processing too many controls. Run 'strat status'.",
-            )
-        })?;
-        timeout(CONTROL_TIMEOUT, completion)
-            .await
-            .map_err(|_| {
-                error(
-                    "strategy_control_timeout",
-                    "The strategy custom command timed out.",
-                )
-            })?
-            .map_err(|_| {
-                error(
-                    "strategy_control_unavailable",
-                    "The strategy stopped before completing the custom command.",
-                )
-            })?
-    }
-
-    /// Invokes a custom strategy command via direct CLI shorthand (`<command> [key=value ...]`).
-    pub async fn invoke_shorthand_command(
-        &self,
-        command: &str,
-        raw_args: &BTreeMap<String, StrategyArgValue>,
-    ) -> Result<StrategyCommandExecution, CommandError> {
-        let matching: Vec<(String, String)> = {
-            let runs = self.runs.lock().await;
-            runs.entries
-                .iter()
-                .filter_map(|run| {
-                    let status = run.status.borrow();
-                    if !matches!(status.state, StrategyState::Running | StrategyState::Paused) {
-                        return None;
-                    }
-                    status
-                        .commands
-                        .iter()
-                        .any(|c| c.name == command)
-                        .then(|| (status.run_id.clone(), status.name.clone()))
-                })
-                .collect()
-        };
-
-        match matching.as_slice() {
-            [] => Err(error(
-                "unknown_action",
-                format!("Unknown command {command:?}"),
-            )),
-            [(run_id, _)] => self.invoke_command(run_id, command, raw_args, None).await,
-            many => {
-                let candidates = many
-                    .iter()
-                    .map(|(id, name)| format!("{name} ({id})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(error(
-                    "strategy_command_ambiguous",
-                    format!(
-                        "Command {command:?} is registered by multiple active strategies: {candidates}. Specify a target with 'strat cmd <run-id> {command}'."
-                    ),
-                ))
-            }
-        }
     }
 
     async fn start_target(
@@ -715,7 +497,6 @@ impl VeloStrategySupervisor {
             host_bin,
             probe,
             run_epoch,
-            None,
         )
         .await
     }
@@ -733,25 +514,10 @@ impl VeloStrategySupervisor {
         host_bin: PathBuf,
         mut pre_handshake: Option<WireHostHandshake>,
         run_epoch: u64,
-        deadline: Option<Instant>,
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instrument.id();
         let started_res = {
-            let mut runs = match deadline {
-                Some(dl) => match timeout_at(dl, self.runs.lock()).await {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        if let Some(mut probe) = pre_handshake.take() {
-                            kill_child(&mut probe.child).await;
-                        }
-                        return Err(error(
-                            "handover_timeout",
-                            "Timed out waiting for strategy registry lock to start target strategy",
-                        ));
-                    }
-                },
-                None => self.runs.lock().await,
-            };
+            let mut runs = self.runs.lock().await;
             if runs.closing {
                 Err(error(
                     "strategy_control_unavailable",
@@ -804,22 +570,15 @@ impl VeloStrategySupervisor {
                 .as_ref()
                 .map(|h| h.param_schema.clone())
                 .unwrap_or_default(),
-            commands: pre_handshake
-                .as_ref()
-                .map(|h| h.commands.clone())
-                .unwrap_or_default(),
             run_epoch,
         };
         let epoch_gate = Arc::new(AtomicU64::new(run_epoch));
 
         match &self.backend {
             SupervisorBackend::Backtest { jobs, .. } => {
-                // Pre-validation handshake used the parent Tokio runtime; terminate that probe
-                // child cleanly before spawning the replay subprocess on its dedicated runtime.
                 if let Some(mut probe) = pre_handshake {
                     kill_child(&mut probe.child).await;
                 }
-                // Replay: initialize host on a helper OS thread & mount into ReplayJobManager
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let pending_limit = self.backend.pending_trade_limit();
                 let environment = self.backend.environment();
@@ -834,9 +593,7 @@ impl VeloStrategySupervisor {
                     candle_interval,
                     resolved_workdir,
                     strategy_id,
-                    epoch_gate,
                     Some(replay_ctrl_tx),
-                    deadline,
                     move |status_tx, paused, cancel| {
                         let (handler, subscriptions) =
                             SubprocessBacktestStepHandler::spawn_and_start_with_controls(
@@ -893,7 +650,6 @@ impl VeloStrategySupervisor {
                     started,
                     candle_interval: candle_interval.map(str::to_owned),
                     workdir: resolved_workdir,
-                    epoch_gate,
                     status: status_rx,
                     telemetry: Some(telemetry),
                     commands,

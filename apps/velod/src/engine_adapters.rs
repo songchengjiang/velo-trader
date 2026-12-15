@@ -19,13 +19,13 @@ use velo_engine_core::{
         BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
         BacktestHostHandle, BacktestRunConfig, SimulatedVenueSpec,
     },
-    risk_gate::{NativeTwapHistoryStatus, OpeningGate},
+    risk_gate::OpeningGate,
 };
 use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
 use velo_storage::{PersistedRiskConfig, RiskConfigStore};
-use velo_venues::{OrderGate, VenueRegistry, VenueTwapHistoryEntry, VenueTwapStatus};
+use velo_venues::{OrderGate, VenueRegistry};
 use velo_venues_core::{SimulatedVenueConfig, SimulatedVenueOptions};
 
 /// Bridges [`velo_storage::RiskConfigStore`] (atomic JSON) to `velo-engine-core`'s
@@ -173,24 +173,6 @@ impl OpeningGate for VenueOpeningGate {
     fn open(&self) {
         self.0.open(self.0.state().generation);
     }
-}
-
-/// Converts venue TWAP history rows into `velo-engine-core`'s [`NativeTwapHistoryStatus`] view.
-#[must_use]
-pub fn venue_twap_statuses(rows: &[VenueTwapHistoryEntry]) -> Vec<NativeTwapHistoryStatus> {
-    rows.iter()
-        .map(|row| NativeTwapHistoryStatus {
-            twap_id: row.twap_id,
-            executed_qty: row.executed_qty.as_decimal(),
-            is_terminal: matches!(
-                row.status,
-                VenueTwapStatus::Finished
-                    | VenueTwapStatus::Terminated
-                    | VenueTwapStatus::Stopped
-                    | VenueTwapStatus::Error
-            ),
-        })
-        .collect()
 }
 
 /// Converts a [`velo_venues_core::SimulatedVenueConfig`] into a [`SimulatedVenueSpec`].

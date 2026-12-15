@@ -315,24 +315,6 @@ impl VeloManualDesk {
         Ok(())
     }
 
-    /// A smart child canceled before its first eligible book has no cache
-    /// entry. Withdraw it locally so it cannot appear after its parent stops.
-    pub(crate) fn withdraw_replay_child(
-        &mut self,
-        id: InstrumentId,
-        cid: ClientOrderId,
-    ) -> Option<OrderAny> {
-        let pending = self.replay.as_mut()?.pending.get_mut(&id)?;
-        let index = pending.iter().position(|(_, cmd)| {
-            matches!(cmd, Deferred::Submit(orders, _, _, false) if orders[0].client_order_id() == cid)
-        })?;
-        let (_, Deferred::Submit(mut orders, ..)) = pending.remove(index)? else {
-            unreachable!()
-        };
-        self.resolve_withdrawn(cid);
-        orders.pop()
-    }
-
     fn resolve_withdrawn(&self, cid: ClientOrderId) {
         self.waiters.resolve_order(
             &cid,

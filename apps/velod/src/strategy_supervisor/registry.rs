@@ -1,8 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,12 +11,12 @@ use std::{
 use nautilus_model::identifiers::InstrumentId;
 use serde_json::Value;
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
 use velo_command::{
-    protocol::{CommandError, Environment, StrategyCommandExecution},
+    protocol::{CommandError, Environment},
     strategy::{
         LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_STOP_TIMEOUT, StrategyQueryResult,
         StrategyState, StrategyStatus,
@@ -65,15 +64,9 @@ impl SupervisorBackend {
         match self {
             Self::Live { state, .. } => match &*state.borrow() {
                 LiveSlotState::Ready(slot) => Ok((**slot).clone()),
-                LiveSlotState::Transitioning => Err(error(
-                    "transition_in_progress",
-                    "Live connection transition is in progress; retry shortly",
-                )),
                 LiveSlotState::Unavailable(reason) => Err(error(
                     "live_node_unavailable",
-                    format!(
-                        "Live node is currently unavailable ({reason}); retry `disconnect` (read-only) or `connect`."
-                    ),
+                    format!("Live node is currently unavailable ({reason})."),
                 )),
             },
             _ => Err(error("internal", "Expected live supervisor backend")),
@@ -84,19 +77,6 @@ impl SupervisorBackend {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
             Environment::Paper | Environment::Replay => SIMULATED_PENDING_TRADES,
-        }
-    }
-
-    pub(super) fn trades_enabled(&self) -> bool {
-        match self {
-            Self::Live { environment, state } => match &*state.borrow() {
-                LiveSlotState::Ready(slot) => {
-                    *environment == Environment::Paper || slot.execute_enabled
-                }
-                LiveSlotState::Transitioning | LiveSlotState::Unavailable(_) => false,
-            },
-            Self::Backtest { .. } | Self::OfflinePaperFixture => true,
-            Self::OfflineUnavailable(_) => false,
         }
     }
 }
@@ -176,48 +156,13 @@ pub(super) struct RunRegistry {
     pub(super) finished: VecDeque<u128>,
     pub(super) pending_replay_starts: BTreeMap<u128, PendingReplayStart>,
     pub(super) instrument_epochs: BTreeMap<InstrumentId, u64>,
-    pub(super) active_handovers: HashSet<String>,
     pub(super) last_started: u128,
     pub(super) closing: bool,
-}
-
-pub(super) struct HandoverGuard {
-    runs: Rc<Mutex<RunRegistry>>,
-    run_id: String,
-}
-
-impl HandoverGuard {
-    pub(super) fn new(runs: Rc<Mutex<RunRegistry>>, run_id: String) -> Self {
-        Self { runs, run_id }
-    }
-}
-
-impl Drop for HandoverGuard {
-    fn drop(&mut self) {
-        if let Ok(mut runs) = self.runs.try_lock() {
-            runs.active_handovers.remove(&self.run_id);
-        } else {
-            let runs = Rc::clone(&self.runs);
-            let run_id = self.run_id.clone();
-            tokio::task::spawn_local(async move {
-                runs.lock().await.active_handovers.remove(&run_id);
-            });
-        }
-    }
 }
 
 impl RunRegistry {
     pub(super) fn current_epoch(&self, instrument_id: InstrumentId) -> u64 {
         *self.instrument_epochs.get(&instrument_id).unwrap_or(&1)
-    }
-
-    pub(super) fn advance_epoch(&mut self, instrument_id: InstrumentId, min_previous: u64) -> u64 {
-        let next = self
-            .current_epoch(instrument_id)
-            .max(min_previous)
-            .saturating_add(1);
-        self.instrument_epochs.insert(instrument_id, next);
-        next
     }
     pub(super) fn record_stop(
         &mut self,
@@ -266,7 +211,6 @@ pub(super) struct ManagedRun {
     pub(super) started: u128,
     pub(super) candle_interval: Option<String>,
     pub(super) workdir: Option<PathBuf>,
-    pub(super) epoch_gate: Arc<AtomicU64>,
     pub(super) status: watch::Receiver<StrategyStatus>,
     pub(super) telemetry: Option<BridgeTelemetry>,
     pub(super) commands: mpsc::Sender<Control>,
@@ -294,20 +238,10 @@ pub(super) enum Control {
         action: ControlAction,
         reply: ControlReply,
     },
-    FreezeForHandover {
-        new_epoch: u64,
-        reply: ControlReply,
-    },
     UpdateParams {
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
         reply: ControlReply,
-    },
-    InvokeCommand {
-        command: String,
-        args: BTreeMap<String, Value>,
-        allow_trades: bool,
-        reply: oneshot::Sender<Result<StrategyCommandExecution, CommandError>>,
     },
 }
 
@@ -328,12 +262,6 @@ pub(super) enum ReplayHostControl {
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
         reply: SharedReply<StrategyStatus>,
-    },
-    InvokeCommand {
-        command: String,
-        args: BTreeMap<String, Value>,
-        allow_trades: bool,
-        reply: SharedReply<StrategyCommandExecution>,
     },
 }
 
@@ -520,17 +448,6 @@ pub(super) fn classify_param_error(message: String) -> CommandError {
         "unknown_strategy_param"
     } else {
         "invalid_strategy_param"
-    };
-    CommandError::new(code, message)
-}
-
-pub(super) fn classify_command_error(message: String) -> CommandError {
-    let code = if message.contains("read-only until strategy is running") {
-        "strategy_command_read_only"
-    } else if message.contains("Unknown strategy command") {
-        "unknown_strategy_command"
-    } else {
-        "strategy_command_failed"
     };
     CommandError::new(code, message)
 }

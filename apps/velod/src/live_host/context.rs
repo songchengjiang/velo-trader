@@ -1,14 +1,6 @@
-use std::{
-    rc::Rc,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use nautilus_common::{
-    actor::registry::try_get_actor_unchecked,
-    messages::execution::{CancelOrder, TradingCommand},
-    msgbus::{self, switchboard::MessagingSwitchboard},
-};
+use nautilus_common::actor::registry::try_get_actor_unchecked;
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_live::node::NodeState;
 use nautilus_model::{
@@ -29,7 +21,7 @@ use crate::{
     risk_store::AccountRiskSettings,
 };
 
-use super::{ActiveStrategyInstance, LiveNodeContext};
+use super::LiveNodeContext;
 
 struct InFlightPauseOp {
     ctx: LiveNodeContext,
@@ -70,9 +62,7 @@ impl InFlightPauseOp {
             Err(err) => {
                 ctx.risk_gate
                     .abort_set_paused(transition, Some(&ctx.risk_engine));
-                if !ctx.complete_pending_resume_if_ready() {
-                    ctx.complete_deferred_smart_order_recovery_if_ready();
-                }
+                ctx.complete_pending_resume_if_ready();
                 Err(err)
             }
         }
@@ -105,12 +95,9 @@ impl LiveNodeContext {
         &self,
         paused: bool,
     ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
-        let transition = if !paused && self.can_defer_parked_resume() {
-            self.risk_gate.prepare_parked_resume(&self.risk_engine)?
-        } else {
-            self.risk_gate
-                .prepare_set_paused(paused, Some(&self.risk_engine))?
-        };
+        let transition = self
+            .risk_gate
+            .prepare_set_paused(paused, Some(&self.risk_engine))?;
         let Some(store) = transition.store() else {
             let (status, outcome) =
                 self.risk_gate
@@ -142,11 +129,7 @@ impl LiveNodeContext {
 
     pub(crate) fn apply_pause_transition_outcome(&self, paused: bool, outcome: PauseApplyOutcome) {
         match (paused, outcome) {
-            (true, PauseApplyOutcome::Applied) => {
-                if let Some(mgr) = self.smart_order_manager() {
-                    mgr.on_halt();
-                }
-            }
+            (true, PauseApplyOutcome::Applied) => {}
             (false, PauseApplyOutcome::Applied) => {
                 self.apply_resume_side_effects();
             }
@@ -156,59 +139,23 @@ impl LiveNodeContext {
                     issue_seq,
                     commit_seq,
                 },
-            ) => match self.risk_gate.arm_pending_resume(issue_seq, commit_seq) {
-                PendingResumeArmOutcome::ReadyNow => {
+            ) => {
+                if let PendingResumeArmOutcome::ReadyNow =
+                    self.risk_gate.arm_pending_resume(issue_seq, commit_seq)
+                {
                     self.apply_resume_side_effects();
                 }
-                PendingResumeArmOutcome::Armed => {
-                    if let Some(mgr) = self.smart_order_manager() {
-                        if !self.risk_gate.is_paused_or_halting() && !self.is_nuke_in_progress() {
-                            mgr.on_resume_parked_only();
-                        }
-                        mgr.wake_driver_for_pending_resume();
-                    }
-                }
-                PendingResumeArmOutcome::Superseded => {}
-            },
+            }
             (_, PauseApplyOutcome::Superseded) => {
-                if !self.complete_pending_resume_if_ready() {
-                    self.complete_deferred_smart_order_recovery_if_ready();
-                }
+                self.complete_pending_resume_if_ready();
             }
             (true, PauseApplyOutcome::AppliedDeferred { .. }) => {}
-        }
-    }
-
-    pub(super) fn can_defer_parked_resume(&self) -> bool {
-        self.reconcile_lock.try_lock().is_err()
-            && self
-                .smart_order_manager()
-                .is_some_and(|mgr| mgr.awaiting_startup_reconcile_count() > 0)
-            && !self.risk_gate.restored_reconcile_required()
-            && !self.is_nuke_in_progress()
-            && !self
-                .latest_nuke_report()
-                .is_some_and(|report| report.latched)
-    }
-
-    pub(crate) fn complete_deferred_smart_order_recovery_if_ready(&self) {
-        if !self.risk_gate.account_reconcile_blocking()
-            && !self.risk_gate.is_paused_or_halting()
-            && let Some(mgr) = self.smart_order_manager()
-        {
-            let _ = mgr.complete_deferred_startup_recovery(self);
         }
     }
 
     pub(crate) fn apply_resume_side_effects(&self) {
         self.risk_gate.sync_to_risk_engine(&self.risk_engine, &[]);
         self.nuke_state.sync_latched_flag(false);
-        if let Some(mgr) = self.smart_order_manager() {
-            mgr.on_resume();
-            if !self.risk_gate.account_reconcile_blocking() {
-                let _ = mgr.complete_deferred_startup_recovery(self);
-            }
-        }
     }
 
     /// Completes any deferred winning `resume` once earlier in-flight `halt` latches (or
@@ -287,239 +234,12 @@ impl LiveNodeContext {
     }
 
     /// Registers a weak handle to a local [`crate::nuke_manager::EmergencyStopParticipant`]
-    /// (e.g. `VeloStrategySupervisor` or `SmartOrderManager`).
+    /// (e.g. `VeloStrategySupervisor`).
     pub fn register_emergency_participant(
         &self,
         participant: std::rc::Weak<dyn crate::nuke_manager::EmergencyStopParticipant>,
     ) {
         self.nuke_state.register_participant(participant);
-    }
-
-    /// Registers a weak handle to the active [`crate::smart_order_manager::SmartOrderManager`]
-    /// (zero `Rc` cycles).
-    pub fn register_smart_order_manager(
-        &self,
-        manager: std::rc::Weak<crate::smart_order_manager::SmartOrderManager>,
-    ) {
-        *self.smart_order_manager.borrow_mut() = Some(manager);
-    }
-
-    /// Upgrades and returns the attached [`crate::smart_order_manager::SmartOrderManager`], if any.
-    #[must_use]
-    pub fn smart_order_manager(&self) -> Option<Rc<crate::smart_order_manager::SmartOrderManager>> {
-        self.smart_order_manager
-            .borrow()
-            .as_ref()
-            .and_then(std::rc::Weak::upgrade)
-    }
-
-    /// Returns the shared per-order `(owner_strategy_id, owner_epoch, run_epoch)` stamp map.
-    #[must_use]
-    pub fn order_instance_stamps(&self) -> crate::bridge::SharedOrderInstanceStamps {
-        Rc::clone(&self.order_instance_stamps)
-    }
-
-    /// Registers an active strategy instance for strict 3-tuple fencing and smart-order event routing.
-    pub fn register_strategy_instance(&self, instance: ActiveStrategyInstance) {
-        self.active_strategy_instances
-            .borrow_mut()
-            .insert(instance.identity.owner_strategy_id, instance);
-    }
-
-    /// Updates the frozen flag on a registered strategy instance only if its `(owner_epoch, run_epoch)` matches.
-    pub fn set_strategy_instance_frozen(
-        &self,
-        strategy_id: StrategyId,
-        owner_epoch: u64,
-        run_epoch: u64,
-        frozen: bool,
-    ) {
-        if let Some(inst) = self.active_strategy_instances.borrow().get(&strategy_id)
-            && inst.identity.owner_epoch == owner_epoch
-            && inst.identity.run_epoch == run_epoch
-        {
-            inst.frozen.store(frozen, Ordering::Release);
-        }
-    }
-
-    /// Unregisters a strategy instance only if the slot still holds the matching `(owner_epoch, run_epoch)`
-    /// (preventing a stale instance teardown from unregistering a same-name replacement).
-    ///
-    /// Returns `true` if the matching instance was removed, or `false` if the slot was already
-    /// empty or held by a different `(owner_epoch, run_epoch)`.
-    pub fn unregister_strategy_instance(
-        &self,
-        strategy_id: StrategyId,
-        owner_epoch: u64,
-        run_epoch: u64,
-    ) -> bool {
-        let mut map = self.active_strategy_instances.borrow_mut();
-        if map.get(&strategy_id).is_some_and(|inst| {
-            inst.identity.owner_epoch == owner_epoch && inst.identity.run_epoch == run_epoch
-        }) {
-            map.remove(&strategy_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Returns `true` ONLY when `(strategy_id, owner_epoch, run_epoch)` matches the currently
-    /// active AND unfrozen registered strategy instance (and current host `owner_epoch`).
-    #[must_use]
-    pub fn is_strategy_instance_active_unfrozen(
-        &self,
-        strategy_id: StrategyId,
-        owner_epoch: u64,
-        run_epoch: u64,
-    ) -> bool {
-        if self.owner_epoch() != owner_epoch {
-            return false;
-        }
-        self.active_strategy_instances
-            .borrow()
-            .get(&strategy_id)
-            .is_some_and(|inst| {
-                inst.identity.owner_strategy_id == strategy_id
-                    && inst.identity.owner_epoch == owner_epoch
-                    && inst.identity.run_epoch == run_epoch
-                    && !inst.frozen.load(Ordering::Acquire)
-            })
-    }
-
-    /// Emits a `SmartOrderUpdated` execution event to the owning strategy instance ONLY when:
-    /// 1. `parent.owner_strategy_id` is `Some`,
-    /// 2. `(owner_strategy_id, owner_epoch, run_epoch)` matches the active AND unfrozen instance,
-    /// 3. Host policy permits smart orders for that instance.
-    pub fn deliver_strategy_smart_order_event(&self, parent: &smart_orders::SmartOrderParent) {
-        let Some(owner_sid) = parent.owner_strategy_id.as_deref() else {
-            return;
-        };
-        if self.owner_epoch() != parent.owner_epoch {
-            return;
-        }
-        let sid = StrategyId::from(owner_sid);
-        let tx = {
-            let map = self.active_strategy_instances.borrow();
-            map.get(&sid)
-                .filter(|inst| {
-                    inst.identity.owner_strategy_id == sid
-                        && inst.identity.owner_epoch == parent.owner_epoch
-                        && inst.identity.run_epoch == parent.run_epoch
-                        && !inst.frozen.load(Ordering::Acquire)
-                        && inst.smart_orders_allowed
-                })
-                .and_then(|inst| inst.exec_tx.clone())
-        };
-        if let Some(tx) = tx
-            && let Ok(instrument_id) = parent.instrument_id.parse::<InstrumentId>()
-        {
-            let event = velo_command::strategy::StrategyExecutionEvent::SmartOrderUpdated(
-                Box::new(velo_command::strategy::SmartOrderEvent {
-                    strategy_id: sid,
-                    instrument_id,
-                    parent: velo_engine_core::smart_order_planner::parent_to_summary(parent),
-                }),
-            );
-            let _ = tx.send(event);
-        }
-    }
-
-    /// Submits a child order belonging to a strategy-owned smart order after strictly validating
-    /// that `(strategy_id, owner_epoch, run_epoch)` is still active and unfrozen.
-    pub(crate) fn submit_strategy_smart_order_child(
-        &self,
-        strategy_id: StrategyId,
-        owner_epoch: u64,
-        run_epoch: u64,
-        order: OrderAny,
-        params: Option<Params>,
-    ) -> Result<(), CommandError> {
-        if !self.is_strategy_instance_active_unfrozen(strategy_id, owner_epoch, run_epoch) {
-            return Err(CommandError::new(
-                "strategy_fenced",
-                format!(
-                    "Strategy {strategy_id} (owner_epoch={owner_epoch}, run_epoch={run_epoch}) is frozen or inactive"
-                ),
-            ));
-        }
-        let position_id = if order.is_reduce_only() {
-            let cache = self.cache.borrow();
-            cache
-                .positions_open(
-                    None,
-                    Some(&order.instrument_id()),
-                    Some(&strategy_id),
-                    None,
-                    None,
-                )
-                .into_iter()
-                .find(|p| !p.quantity.is_zero() && order.would_reduce_only(p.side, p.quantity))
-                .map(|p| p.id)
-        } else {
-            None
-        };
-        let cid = order.client_order_id();
-        self.order_instance_stamps.borrow_mut().insert(
-            cid,
-            crate::bridge::StrategyInstanceIdentity {
-                owner_strategy_id: strategy_id,
-                owner_epoch,
-                run_epoch,
-            },
-        );
-        let mut bridge =
-            try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(&strategy_id.inner())
-                .ok_or_else(|| {
-                    CommandError::new(
-                        "strategy_not_found",
-                        format!("Strategy bridge {strategy_id} is not active"),
-                    )
-                })?;
-        bridge
-            .submit_smart_order_child(order, position_id, None, params)
-            .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
-    }
-
-    /// Cancels an open smart-order child (manual or strategy-owned), working even after a strategy
-    /// bridge has been detached or across a daemon restart.
-    pub(crate) fn cancel_order_for_smart_order(&self, order: &OrderAny) -> anyhow::Result<()> {
-        let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
-        if order.strategy_id() == manual_sid {
-            let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-            match try_get_actor_unchecked::<VeloManualDesk>(&key) {
-                Some(mut desk) => desk.cancel_manual_order(order, None).map(|_| ()),
-                None => Err(anyhow::anyhow!(
-                    "VeloManualDesk actor missing while canceling child {}",
-                    order.client_order_id()
-                )),
-            }
-        } else {
-            let cmd = TradingCommand::CancelOrder(CancelOrder::new(
-                self.trader_id,
-                None,
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                order.venue_order_id(),
-                nautilus_core::UUID4::new(),
-                get_atomic_clock_realtime().get_time_ns(),
-                None,
-                None,
-            ));
-            msgbus::send_trading_command(MessagingSwitchboard::exec_engine_queue_execute(), cmd);
-            Ok(())
-        }
-    }
-
-    /// Recovers any persisted active smart-order parents from SQLite after startup reconciliation
-    /// and emergency nuke recovery complete.
-    pub async fn recover_smart_orders_on_startup(&self) {
-        if let Some(mgr) = self.smart_order_manager()
-            && let Err(err) = mgr.recover_from_db().await
-        {
-            eprintln!("velod live_host: smart-order startup recovery failed closed: {err}");
-        }
     }
 
     /// Returns a [`crate::nuke_manager::NukeManager`] handle bound to this context.
@@ -633,10 +353,7 @@ impl LiveNodeContext {
             orphan_open_order_count: self.risk_gate.orphan_open_order_count(),
             account_configured: self.connection_gate.is_some(),
             execution_connected,
-            last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
-                self.smart_order_manager()
-                    .and_then(|mgr| mgr.last_deferred_recovery_error())
-            }),
+            last_error: self.last_reconcile_error.borrow().clone(),
             db: self.db_health(),
             nuke_task,
         }

@@ -12,7 +12,6 @@ pub mod order_planner;
 pub mod params;
 pub mod risk_gate;
 pub mod risk_store;
-pub mod smart_order_planner;
 pub mod strategy_staging;
 
 pub use risk_store::{

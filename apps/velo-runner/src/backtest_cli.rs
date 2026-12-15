@@ -378,7 +378,6 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             param_version: 1,
             params: BTreeMap::new(),
             param_schema: BTreeMap::new(),
-            commands: Vec::new(),
             run_epoch: 1,
         };
         let (status_tx, status_rx) = watch::channel(initial_status);
@@ -408,7 +407,6 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             strategy_id,
             handler: MountedHandler::Factory(Box::new(factory)),
             telemetry: BridgeTelemetry::default(),
-            activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
         });
     }
 

@@ -195,7 +195,6 @@ async fn run_loop(
         execution_callbacks: runtime.execution_callbacks,
         param_schema: runtime.param_schema().clone(),
         initial_params: runtime.params().clone(),
-        commands: runtime.commands().to_vec(),
     })?;
 
     let mut bound: Option<velo_command::strategy_wire::Session> = None;
@@ -218,17 +217,6 @@ async fn run_loop(
                     },
                     false,
                 ),
-                Err(message) => (
-                    failure(message),
-                    !runtime.is_oom() && runtime.guard_fault().is_none(),
-                ),
-            },
-            WireRequest::InvokeCommand {
-                command,
-                args,
-                allow_trades,
-            } if !stopping => match runtime.invoke_command(&command, args, allow_trades).await {
-                Ok((data, logs)) => (WireReply::CommandCompleted { data, logs }, false),
                 Err(message) => (
                     failure(message),
                     !runtime.is_oom() && runtime.guard_fault().is_none(),

@@ -31,10 +31,9 @@ use velo_command::strategy_wire::{InputGap, Session, build_bar_type_table};
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyCustomCommandSpec, StrategyExecutionEvent,
-        StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
-        StrategyQueryResult, StrategyTrade, StrategyTradeResult, validate_command_args,
-        validate_command_specs, validate_param_schema, validate_param_updates,
+        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
+        StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
+        StrategyTrade, StrategyTradeResult, validate_param_schema, validate_param_updates,
     },
 };
 
@@ -718,7 +717,6 @@ pub struct StrategyRuntime {
     param_schema: BTreeMap<String, StrategyParamSpec>,
     params: BTreeMap<String, Value>,
     param_version: u64,
-    commands: Vec<StrategyCustomCommandSpec>,
     started: bool,
     pub execution_callbacks: bool,
 }
@@ -864,7 +862,6 @@ impl StrategyRuntime {
                 execution_callbacks,
                 param_schema,
                 params,
-                commands,
             ) = {
                 deno_core::scope!(scope, runtime.js());
                 let prepared = v8::Local::new(scope, prepared);
@@ -907,17 +904,6 @@ impl StrategyRuntime {
                         .map_err(|error| format!("Invalid strategy params schema: {error}"))?;
                 let (param_schema, params) = validate_param_schema(raw_param_schema)?;
 
-                let raw_commands_json = prepared
-                    .get_index(scope, 6)
-                    .ok_or("Missing strategy command declarations")?;
-                let raw_commands_json = v8::Local::<v8::String>::try_from(raw_commands_json)
-                    .map_err(|error| error.to_string())?
-                    .to_rust_string_lossy(scope);
-                let raw_commands: Vec<StrategyCustomCommandSpec> =
-                    serde_json::from_str(&raw_commands_json)
-                        .map_err(|error| format!("Invalid strategy commands schema: {error}"))?;
-                let commands = validate_command_specs(raw_commands)?;
-
                 (
                     v8::Global::new(scope, invoke),
                     callbacks,
@@ -926,7 +912,6 @@ impl StrategyRuntime {
                     execution_callbacks,
                     param_schema,
                     params,
-                    commands,
                 )
             };
             // Sync canonical default parameters into the JS context at version 1.
@@ -958,7 +943,6 @@ impl StrategyRuntime {
                 execution_callbacks,
                 param_schema,
                 params,
-                commands,
             ))
         }
         .await;
@@ -973,7 +957,6 @@ impl StrategyRuntime {
             execution_callbacks,
             param_schema,
             params,
-            commands,
         ) = init_result?;
         let market_cache = {
             deno_core::scope!(scope, runtime.js());
@@ -989,7 +972,6 @@ impl StrategyRuntime {
                 param_schema,
                 params,
                 param_version: 1,
-                commands,
                 started: false,
                 execution_callbacks,
             },
@@ -1027,12 +1009,6 @@ impl StrategyRuntime {
     #[must_use]
     pub fn param_version(&self) -> u64 {
         self.param_version
-    }
-
-    /// Returns the validated custom CLI commands registered by this strategy.
-    #[must_use]
-    pub fn commands(&self) -> &[StrategyCustomCommandSpec] {
-        &self.commands
     }
 
     pub async fn start(
@@ -1276,69 +1252,6 @@ impl StrategyRuntime {
         Ok((self.param_version, self.params.clone(), logs))
     }
 
-    /// Synchronously invokes a registered custom strategy command under the execution guard.
-    /// Trade execution is permitted only after `start` completes AND `allow_trades == true`.
-    pub async fn invoke_command(
-        &mut self,
-        command: &str,
-        raw_args: BTreeMap<String, Value>,
-        allow_trades: bool,
-    ) -> Result<(Value, Vec<String>), String> {
-        let spec = self
-            .commands
-            .iter()
-            .find(|c| c.name == command)
-            .ok_or_else(|| format!("Unknown strategy command '{command}'"))?;
-        let validated_args = validate_command_args(spec, &raw_args)?;
-        let effective_allow_trades = self.started && allow_trades;
-
-        self.runtime.enter();
-        let res = async {
-            self.runtime.check_preconditions()?;
-            let args = {
-                deno_core::scope!(scope, self.runtime.js());
-                let hook = v8::String::new(scope, "__invoke_command")
-                    .ok_or("Could not allocate invoke_command hook name")?;
-                let cmd_v8 =
-                    v8::String::new(scope, command).ok_or("Could not allocate command name")?;
-                let details_v8 = serde_v8::to_v8(
-                    scope,
-                    serde_json::json!({
-                        "args": validated_args,
-                        "allow_trades": effective_allow_trades,
-                    }),
-                )
-                .map_err(|error| error.to_string())?;
-                [
-                    v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
-                    v8::Global::new(scope, v8::Local::<v8::Value>::from(cmd_v8)),
-                    v8::Global::new(scope, details_v8),
-                ]
-            };
-            let raw = self.call_value_with_budget(&args, false).await?;
-            deno_core::scope!(scope, self.runtime.js());
-            let local = v8::Local::new(scope, raw);
-            let tuple =
-                v8::Local::<v8::Array>::try_from(local).map_err(|error| error.to_string())?;
-            let data_str = tuple
-                .get_index(scope, 0)
-                .ok_or("Missing strategy command return payload")?;
-            let data_str = v8::Local::<v8::String>::try_from(data_str)
-                .map_err(|error| error.to_string())?
-                .to_rust_string_lossy(scope);
-            let data: Value = serde_json::from_str(&data_str)
-                .map_err(|error| format!("Invalid strategy command JSON return value: {error}"))?;
-            let logs_v8 = tuple
-                .get_index(scope, 1)
-                .ok_or("Missing strategy command logs")?;
-            let logs = extract_logs_fast(scope, logs_v8)?;
-            Ok::<(Value, Vec<String>), String>((data, logs))
-        }
-        .await;
-        self.runtime.exit();
-        res
-    }
-
     pub async fn invoke(
         &mut self,
         hook: &str,
@@ -1572,14 +1485,8 @@ impl StrategyRuntime {
                 deno_core::scope!(scope, self.runtime.js());
                 let hook =
                     v8::String::new(scope, "execution").ok_or("Could not allocate hook name")?;
-                let event = if matches!(event, StrategyExecutionEvent::SmartOrderUpdated(_)) {
-                    let mut value =
-                        serde_json::to_value(event).map_err(|error| error.to_string())?;
-                    normalize_unsafe_integers(&mut value);
-                    serde_v8::to_v8(scope, &value).map_err(|error| error.to_string())?
-                } else {
-                    serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?
-                };
+                let event =
+                    serde_v8::to_v8(scope, event).map_err(|error| error.to_string())?;
                 [
                     v8::Global::new(scope, v8::Local::<v8::Value>::from(hook)),
                     v8::Global::new(scope, event),
@@ -1828,34 +1735,6 @@ impl ModuleLoader for StrategyLoader {
             })
             .map_err(JsErrorBox::generic);
         ModuleLoadResponse::Sync(result)
-    }
-}
-
-/// Stringifies JavaScript-unsafe integers (`|v| > 2^53 - 1`) recursively before `serde_v8::to_v8`,
-/// matching `normalize_strategy_data` so `on_smart_order_event` (`event.parent`) produces identical
-/// JS types to `ctx.query.algos()` and `ctx.trade.*` and never exposes `BigInt` values.
-fn normalize_unsafe_integers(value: &mut Value) {
-    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                normalize_unsafe_integers(item);
-            }
-        }
-        Value::Object(fields) => {
-            for val in fields.values_mut() {
-                normalize_unsafe_integers(val);
-            }
-        }
-        Value::Number(number)
-            if number.as_u64().is_some_and(|v| v > MAX_SAFE_INTEGER)
-                || number
-                    .as_i64()
-                    .is_some_and(|v| v.unsigned_abs() > MAX_SAFE_INTEGER) =>
-        {
-            *value = Value::String(number.to_string());
-        }
-        _ => {}
     }
 }
 
@@ -2466,7 +2345,6 @@ mod tests {
             param_schema: BTreeMap::new(),
             params: BTreeMap::new(),
             param_version: 1,
-            commands: Vec::new(),
             started: false,
         };
 
@@ -2588,7 +2466,6 @@ mod tests {
             param_schema: BTreeMap::new(),
             params: BTreeMap::new(),
             param_version: 1,
-            commands: Vec::new(),
             started: false,
         };
 
@@ -2693,7 +2570,6 @@ mod tests {
             param_schema: BTreeMap::new(),
             params: BTreeMap::new(),
             param_version: 1,
-            commands: Vec::new(),
             started: false,
         };
 
@@ -2816,7 +2692,6 @@ mod tests {
             param_schema: BTreeMap::new(),
             params: BTreeMap::new(),
             param_version: 1,
-            commands: Vec::new(),
             started: false,
         };
         let logs = runtime
@@ -3642,221 +3517,6 @@ export default {
     }
 
     #[tokio::test]
-    async fn register_command_validation_warmup_readonly_execution_and_guards() {
-        // Reserved keyword rejection
-        for reserved in [
-            "buy", "strat", "handover", "help", "query", "cancel", "halt",
-        ] {
-            let src = format!(
-                r#"
-                import {{ registerCommand, VeloStrategy }} from '@velo/strategy-sdk';
-                registerCommand({{ name: "{reserved}", execute() {{ return null; }} }});
-                export default VeloStrategy({{}});
-                "#
-            );
-            let err = StrategyRuntime::new(Path::new("reserved.ts"), &src, None, None)
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("expected reserved keyword rejection for {reserved}"));
-            assert!(
-                err.contains("conflicts with a built-in"),
-                "{reserved}: {err}"
-            );
-        }
-
-        // Duplicate command rejection (across registerCommand and declarative commands)
-        let dup_src = r#"
-            import { registerCommand, VeloStrategy } from '@velo/strategy-sdk';
-            registerCommand({ name: "ping", execute() { return "a"; } });
-            export default VeloStrategy({
-                commands: [{ name: "ping", execute() { return "b"; } }],
-            });
-        "#;
-        let err = StrategyRuntime::new(Path::new("dup.ts"), dup_src, None, None)
-            .await
-            .err()
-            .expect("expected duplicate command failure");
-        assert!(err.contains("Duplicate strategy command"), "{err}");
-
-        // Warmup read-only safety: ctx.query works, ctx.trade throws exact sync error before start
-        // and when allow_trades == false; works when started && allow_trades == true.
-        struct MockCmdChannel {
-            trades: usize,
-        }
-        impl crate::StrategyHostChannel for MockCmdChannel {
-            fn pending_trade_limit(&self) -> usize {
-                8
-            }
-            fn query(
-                &mut self,
-                _query: velo_command::strategy::StrategyQuery,
-            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
-                Ok(velo_command::strategy::StrategyQueryResult::Ok {
-                    data: json!({"paused": false}),
-                })
-            }
-            fn trade(
-                &mut self,
-                _trade: velo_command::strategy::StrategyTrade,
-                _after: Option<u32>,
-            ) -> std::io::Result<u32> {
-                self.trades += 1;
-                Ok(self.trades as u32)
-            }
-        }
-        let ch = std::rc::Rc::new(std::cell::RefCell::new(MockCmdChannel { trades: 0 }));
-        let src = r#"
-            import { registerCommand, VeloStrategy } from '@velo/strategy-sdk';
-            registerCommand({
-                name: "inspect",
-                description: "Inspect risk state",
-                args: {
-                    tag: { type: "string", default: "default-tag" },
-                    do_trade: { type: "boolean", default: false },
-                },
-                execute(ctx, args) {
-                    const risk = ctx.query.risk();
-                    ctx.log(`inspect:${args.tag}`);
-                    if (args.do_trade) {
-                        ctx.trade.market({ side: "BUY", amount: "0.01" });
-                    }
-                    return { tag: args.tag, paused: risk.paused, ver: ctx.paramVersion };
-                },
-            });
-            export default VeloStrategy({
-                commands: [
-                    {
-                        name: "spin",
-                        execute() { for (;;) {} },
-                    },
-                    {
-                        name: "oom",
-                        execute() {
-                            const junk = [];
-                            for (let i = 0; i < 10_000_000; i++) {
-                                junk.push("x".repeat(1024));
-                            }
-                            return junk.length;
-                        },
-                    },
-                ],
-            });
-        "#;
-        let (mut runtime, _, _) =
-            StrategyRuntime::new(Path::new("cmd.ts"), src, Some(ch.clone()), None)
-                .await
-                .unwrap();
-        assert_eq!(runtime.commands().len(), 3);
-
-        // Before start() (warmup): query works, trade throws exact synchronous error even if allow_trades = true!
-        let (data, logs) = runtime
-            .invoke_command("inspect", BTreeMap::new(), true)
-            .await
-            .unwrap();
-        assert_eq!(
-            data,
-            json!({"tag": "default-tag", "paused": false, "ver": 1})
-        );
-        assert_eq!(logs, ["inspect:default-tag"]);
-
-        let err = runtime
-            .invoke_command(
-                "inspect",
-                BTreeMap::from([("do_trade".into(), json!(true))]),
-                true,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("Strategy custom command is read-only until strategy is running with execution enabled"),
-            "{err}"
-        );
-        assert_eq!(ch.borrow().trades, 0);
-
-        // After start(): allow_trades = false still blocks trade synchronously; allow_trades = true submits trade!
-        runtime
-            .start(
-                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-                None,
-                BTreeMap::new(),
-            )
-            .await
-            .unwrap();
-        let err = runtime
-            .invoke_command(
-                "inspect",
-                BTreeMap::from([("do_trade".into(), json!(true))]),
-                false,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("Strategy custom command is read-only until strategy is running with execution enabled"),
-            "{err}"
-        );
-        assert_eq!(ch.borrow().trades, 0);
-
-        let (data, _) = runtime
-            .invoke_command(
-                "inspect",
-                BTreeMap::from([
-                    ("tag".into(), json!("live")),
-                    ("do_trade".into(), json!(true)),
-                ]),
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(data["tag"], json!("live"));
-        assert_eq!(ch.borrow().trades, 1);
-
-        // Watchdog timeout guard on custom command
-        let guard_cfg = RuntimeGuardConfig {
-            start_timeout: std::time::Duration::from_secs(2),
-            callback_timeout: std::time::Duration::from_millis(80),
-            heap_limit_bytes: 32 * 1024 * 1024,
-            ..RuntimeGuardConfig::default()
-        };
-        let (mut guarded_rt, _, _) = StrategyRuntime::new_with_guard(
-            Path::new("cmd_spin.ts"),
-            src,
-            None,
-            None,
-            Some(guard_cfg),
-        )
-        .await
-        .unwrap();
-        let timeout_err = guarded_rt
-            .invoke_command("spin", BTreeMap::new(), false)
-            .await
-            .unwrap_err();
-        assert_eq!(guarded_rt.guard_fault(), Some(GuardFault::CallbackTimeout));
-        assert!(timeout_err.contains("time limit"), "{timeout_err}");
-
-        // OOM guard on custom command
-        let oom_cfg = RuntimeGuardConfig {
-            start_timeout: std::time::Duration::from_secs(2),
-            callback_timeout: std::time::Duration::from_secs(5),
-            heap_limit_bytes: 16 * 1024 * 1024,
-            ..RuntimeGuardConfig::default()
-        };
-        let (mut oom_rt, _, _) = StrategyRuntime::new_with_guard(
-            Path::new("cmd_oom.ts"),
-            src,
-            None,
-            None,
-            Some(oom_cfg),
-        )
-        .await
-        .unwrap();
-        let oom_err = oom_rt
-            .invoke_command("oom", BTreeMap::new(), false)
-            .await
-            .unwrap_err();
-        assert!(oom_rt.is_oom(), "expected OOM fault, got {oom_err}");
-    }
-
-    #[tokio::test]
     async fn on_param_change_is_readonly_and_clears_pending_state_on_rollback() {
         struct CountingChannel {
             trades: usize,
@@ -3934,130 +3594,6 @@ export default {
         assert_eq!(ver, 2);
         assert_eq!(params["levels"], json!(5));
         assert_eq!(logs, ["changed:5"]);
-    }
-
-    #[tokio::test]
-    async fn on_smart_order_event_normalizes_large_u64_fields_for_json_stringify_and_algos_parity()
-    {
-        use nautilus_model::identifiers::StrategyId;
-
-        use velo_command::{
-            protocol::SmartOrderSummary,
-            strategy::{SmartOrderEvent, StrategyExecutionEvent},
-        };
-
-        let large_seed: u64 = (1u64 << 53) + 987_654_321_012;
-        let large_deadline: u64 = (1u64 << 53) + 555_555;
-        let summary: SmartOrderSummary = serde_json::from_value(json!({
-            "parent_id": "so-default-chase-1",
-            "kind": "chase",
-            "account_id": "HYPERLIQUID-001",
-            "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
-            "side": "BUY",
-            "reduce_only": false,
-            "status": "active",
-            "total_qty": "0.02",
-            "filled_qty": "0",
-            "remaining_qty": "0.02",
-            "slice_index": 0,
-            "price_bound": "50000",
-            "deadline_ms": large_deadline,
-            "active_child_id": "VELO-ALGO-so-default-chase-1-0-0",
-            "seed": large_seed,
-            "owner_epoch": 1,
-            "run_epoch": 1,
-            "owner_strategy_id": "VELO-STRAT-bigint-test",
-            "created_at_ms": 1_700_000_000_000u64,
-            "updated_at_ms": 1_700_000_000_500u64
-        }))
-        .unwrap();
-
-        struct AlgosChannel {
-            summary: SmartOrderSummary,
-        }
-        impl crate::StrategyHostChannel for AlgosChannel {
-            fn pending_trade_limit(&self) -> usize {
-                8
-            }
-            fn query(
-                &mut self,
-                query: velo_command::strategy::StrategyQuery,
-            ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
-                match query {
-                    velo_command::strategy::StrategyQuery::Algos { .. } => {
-                        let mut val = serde_json::to_value(vec![self.summary.clone()]).unwrap();
-                        normalize_unsafe_integers(&mut val);
-                        Ok(velo_command::strategy::StrategyQueryResult::Ok { data: val })
-                    }
-                    _ => Ok(velo_command::strategy::StrategyQueryResult::Ok { data: json!({}) }),
-                }
-            }
-            fn trade(
-                &mut self,
-                _: velo_command::strategy::StrategyTrade,
-                _: Option<u32>,
-            ) -> std::io::Result<u32> {
-                Ok(1)
-            }
-        }
-
-        let ch = std::rc::Rc::new(std::cell::RefCell::new(AlgosChannel {
-            summary: summary.clone(),
-        }));
-        let src = r#"
-            import { VeloStrategy } from '@velo/strategy-sdk';
-            export default VeloStrategy({
-                on_smart_order_event(ctx, event) {
-                    if (typeof event.parent.seed === "bigint") {
-                        throw new Error("event.parent.seed must not be a BigInt");
-                    }
-                    if (typeof event.parent.deadline_ms === "bigint") {
-                        throw new Error("event.parent.deadline_ms must not be a BigInt");
-                    }
-                    const fullJson = JSON.stringify(event);
-                    const parentJson = JSON.stringify(event.parent);
-                    const algos = ctx.query.algos();
-                    if (algos.length !== 1) {
-                        throw new Error(`expected 1 algo, got ${algos.length}`);
-                    }
-                    if (event.parent.seed !== algos[0].seed) {
-                        throw new Error(`seed mismatch: event=${typeof event.parent.seed}:${event.parent.seed} vs algo=${typeof algos[0].seed}:${algos[0].seed}`);
-                    }
-                    if (event.parent.deadline_ms !== algos[0].deadline_ms) {
-                        throw new Error(`deadline mismatch: ${event.parent.deadline_ms} vs ${algos[0].deadline_ms}`);
-                    }
-                    if (event.parent.created_at_ms !== algos[0].created_at_ms) {
-                        throw new Error(`created_at_ms mismatch`);
-                    }
-                    ctx.log(`ok:seed_type=${typeof event.parent.seed}:full_len=${fullJson.length}:parent_len=${parentJson.length}`);
-                },
-            });
-        "#;
-        let (mut runtime, _, _) =
-            StrategyRuntime::new(Path::new("so_bigint.ts"), src, Some(ch), None)
-                .await
-                .unwrap();
-        runtime
-            .start_with_params(
-                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-                None,
-                BTreeMap::new(),
-                BTreeMap::new(),
-            )
-            .await
-            .unwrap();
-
-        let event = StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
-            strategy_id: StrategyId::from("VELO-STRAT-bigint-test"),
-            instrument_id: InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            parent: summary,
-        }));
-        let logs = runtime.invoke_execution(&event).await.unwrap();
-        assert_eq!(logs.len(), 1, "logs={logs:?}");
-        assert!(
-            logs[0].starts_with("ok:seed_type=string:"),
-            "unexpected log: {logs:?}"
-        );
     }
 
     #[tokio::test]

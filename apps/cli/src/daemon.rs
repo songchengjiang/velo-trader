@@ -83,9 +83,9 @@ pub struct StartArgs {
     #[arg(short = 'd', long)]
     pub detach: bool,
 
-    /// Connect the testnet or mainnet account at startup. You can also type `connect` at the prompt.
+    /// Enable live order execution on testnet or mainnet at startup (omit for read-only mode).
     #[arg(long, conflicts_with = "offline")]
-    pub connect: bool,
+    pub live: bool,
 
     /// Select an initial instrument in the interactive session.
     #[arg(long, value_name = "SYMBOL")]
@@ -161,29 +161,19 @@ pub fn has_removed_execute_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> 
 
 /// Clear migration error shown when the removed `--execute` flag is passed.
 pub fn removed_execute_message(environment: Option<Environment>) -> String {
-    let connect_hint = connect_usage(environment);
+    let live_hint = live_usage(environment);
     format!(
-        "`--execute` has been removed. New testnet and mainnet services start read-only. Enter `connect` at the interactive prompt or start with `{connect_hint}`."
+        "`--execute` has been removed. New testnet and mainnet services start read-only; start with `{live_hint}` to enable live trading."
     )
 }
 
-pub fn connect_usage(environment: Option<Environment>) -> String {
+pub fn live_usage(environment: Option<Environment>) -> String {
     match environment {
         Some(env @ (Environment::Testnet | Environment::Mainnet)) => {
-            format!("velo start --environment {env} --connect")
+            format!("velo start --environment {env} --live")
         }
-        _ => "velo start --environment <testnet|mainnet> --connect".to_owned(),
+        _ => "velo start --environment <testnet|mainnet> --live".to_owned(),
     }
-}
-
-pub fn connect_usage_error(environment: Option<Environment>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "Enter `connect` without arguments at the interactive testnet or mainnet prompt, or run `{}` from your system terminal.",
-            connect_usage(environment)
-        ),
-    )
 }
 
 pub fn infer_environment_from_args<'a>(
@@ -358,16 +348,6 @@ pub fn parse_control_command(
                     removed_execute_message(env),
                 )));
             }
-            if first == "start"
-                && err.kind() == ErrorKind::UnknownArgument
-                && argv
-                    .iter()
-                    .skip(1)
-                    .any(|arg| arg.eq_ignore_ascii_case("connect"))
-            {
-                let env = infer_environment_from_args(argv.iter().skip(1).map(String::as_str));
-                return Err(ControlParseOutcome::Error(connect_usage_error(env)));
-            }
             let _ = err.print();
             Err(ControlParseOutcome::ClapError)
         }
@@ -394,7 +374,7 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
     StartArgs {
         environment,
         detach: true,
-        connect: false,
+        live: false,
         instrument: None,
         workdir: None,
         offline: false,
@@ -418,6 +398,9 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
         "--environment".to_owned(),
         spec.environment.as_str().to_owned(),
     ];
+    if spec.live {
+        args.push("--live".to_owned());
+    }
     if spec.offline {
         args.push("--offline".to_owned());
     }
@@ -481,7 +464,7 @@ pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
             "--instrument requires a non-blank symbol",
         ));
     }
-    if args.connect
+    if args.live
         && !matches!(
             args.environment,
             Environment::Testnet | Environment::Mainnet
@@ -489,7 +472,7 @@ pub fn validate_start_args(args: &StartArgs) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--connect requires --environment testnet or --environment mainnet",
+            "--live requires --environment testnet or --environment mainnet",
         ));
     }
     if let Some(notional) = &args.max_order_notional
@@ -560,10 +543,6 @@ pub fn check_start_compatibility(existing: &DaemonInfo, requested: &StartArgs) -
     check_start_settings(existing, requested, false)
 }
 
-pub fn check_connected_settings(info: &DaemonInfo, requested: &StartArgs) -> io::Result<()> {
-    check_start_settings(info, requested, true)
-}
-
 fn check_start_settings(
     existing: &DaemonInfo,
     requested: &StartArgs,
@@ -572,6 +551,13 @@ fn check_start_settings(
     validate_start_args(requested)?;
 
     let mut conflicts: Vec<String> = Vec::new();
+
+    if requested.live && !existing.execute_enabled {
+        conflicts.push(format!(
+            "--live (running={}, requested={})",
+            existing.execute_enabled, requested.live
+        ));
+    }
 
     if existing.offline != requested.offline {
         conflicts.push(format!(
@@ -2115,7 +2101,7 @@ mod tests {
                 Err(ControlParseOutcome::Error(err)) => {
                     let msg = err.to_string();
                     assert!(msg.contains("--execute"), "{msg}");
-                    assert!(msg.contains("connect"), "{msg}");
+                    assert!(msg.contains("--live"), "{msg}");
                 }
                 other => panic!("expected migration error for --execute, got {other:?}"),
             }

@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
@@ -16,7 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::protocol::{CommandError, SmartOrderSummary};
+use crate::protocol::CommandError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -84,13 +81,6 @@ pub enum StrategyHostReply {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SmartOrderEvent {
-    pub strategy_id: StrategyId,
-    pub instrument_id: InstrumentId,
-    pub parent: SmartOrderSummary,
-}
-
 /// Strategy-owned execution events backed by the corresponding Nautilus model types.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "data")]
@@ -104,7 +94,6 @@ pub enum StrategyExecutionEvent {
     PositionOpened(PositionOpened),
     PositionChanged(PositionChanged),
     PositionClosed(PositionClosed),
-    SmartOrderUpdated(Box<SmartOrderEvent>),
 }
 
 impl StrategyExecutionEvent {
@@ -119,13 +108,7 @@ impl StrategyExecutionEvent {
             Self::PositionOpened(e) => (e.strategy_id, e.instrument_id),
             Self::PositionChanged(e) => (e.strategy_id, e.instrument_id),
             Self::PositionClosed(e) => (e.strategy_id, e.instrument_id),
-            Self::SmartOrderUpdated(e) => (e.strategy_id, e.instrument_id),
         }
-    }
-
-    #[must_use]
-    pub const fn is_smart_order_event(&self) -> bool {
-        matches!(self, Self::SmartOrderUpdated(_))
     }
 }
 
@@ -151,13 +134,6 @@ pub const LIVE_PENDING_TRADES: usize = 128;
 pub const MAX_STRATEGY_BATCH_ORDERS: usize = 50;
 pub const STRATEGY_PENDING_TRADES_ENV: &str = "VELO_STRATEGY_PENDING_TRADES";
 pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Total daemon-side wall-clock budget for a strategy `handover` operation.
-/// Strictly shorter than [`HANDOVER_CLI_TIMEOUT`] so `velod` always settles and replies
-/// (aborting fail-closed if exceeded) before the CLI transport timeout can fire.
-pub const HANDOVER_DAEMON_TIMEOUT: Duration = Duration::from_secs(25);
-/// CLI IPC transport timeout for `handover` commands (strictly greater than
-/// [`HANDOVER_DAEMON_TIMEOUT`] so the CLI never times out while the daemon continues).
-pub const HANDOVER_CLI_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// One order leg inside [`StrategyTrade::Batch`], submitted together as a single `SubmitOrderList`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -250,16 +226,6 @@ pub enum StrategyTrade {
         #[serde(default)]
         reduce_only: bool,
     },
-    Twap {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        minutes: u32,
-        #[serde(default)]
-        randomize: bool,
-        #[serde(default)]
-        reduce_only: bool,
-    },
     Trailing {
         instrument_id: InstrumentId,
         side: OrderSide,
@@ -283,10 +249,6 @@ pub enum StrategyTrade {
         instrument_id: InstrumentId,
     },
     CancelAllOwned {},
-    CancelTwap {
-        instrument_id: InstrumentId,
-        twap_id: String,
-    },
     Close {
         instrument_id: InstrumentId,
         amount: Option<String>,
@@ -301,50 +263,6 @@ pub enum StrategyTrade {
         instrument_id: InstrumentId,
         orders: Vec<StrategyBatchOrder>,
     },
-    Chase {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        target: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        repeg_threshold_ticks: Option<u32>,
-        #[serde(default)]
-        reduce_only: bool,
-    },
-    Swarm {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        slices: u32,
-        #[serde(default)]
-        irregular: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        seed: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit_price: Option<String>,
-        #[serde(default)]
-        reduce_only: bool,
-    },
-    LocalTwap {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        slices: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit_price: Option<String>,
-        #[serde(default)]
-        reduce_only: bool,
-    },
-    CancelAlgo {
-        instrument_id: InstrumentId,
-        parent_id: String,
-    },
 }
 
 impl StrategyTrade {
@@ -355,19 +273,13 @@ impl StrategyTrade {
             | Self::Stop { instrument_id, .. }
             | Self::Take { instrument_id, .. }
             | Self::Scale { instrument_id, .. }
-            | Self::Twap { instrument_id, .. }
             | Self::Trailing { instrument_id, .. }
             | Self::Cancel { instrument_id, .. }
             | Self::Amend { instrument_id, .. }
             | Self::CancelAll { instrument_id, .. }
-            | Self::CancelTwap { instrument_id, .. }
             | Self::Close { instrument_id, .. }
             | Self::Protect { instrument_id, .. }
-            | Self::Batch { instrument_id, .. }
-            | Self::Chase { instrument_id, .. }
-            | Self::Swarm { instrument_id, .. }
-            | Self::LocalTwap { instrument_id, .. }
-            | Self::CancelAlgo { instrument_id, .. } => Some(*instrument_id),
+            | Self::Batch { instrument_id, .. } => Some(*instrument_id),
             Self::CancelAllOwned {} => None,
         }
     }
@@ -384,22 +296,7 @@ impl StrategyTrade {
     pub fn creates_order(&self) -> bool {
         !matches!(
             self,
-            Self::Cancel { .. }
-                | Self::CancelAll { .. }
-                | Self::CancelAllOwned {}
-                | Self::CancelTwap { .. }
-                | Self::CancelAlgo { .. }
-        )
-    }
-
-    #[must_use]
-    pub const fn is_smart_order(&self) -> bool {
-        matches!(
-            self,
-            Self::Chase { .. }
-                | Self::Swarm { .. }
-                | Self::LocalTwap { .. }
-                | Self::CancelAlgo { .. }
+            Self::Cancel { .. } | Self::CancelAll { .. } | Self::CancelAllOwned {}
         )
     }
 }
@@ -476,12 +373,6 @@ pub enum StrategyQuery {
     Leverage {
         instrument_id: InstrumentId,
     },
-    Twap {
-        instrument_id: InstrumentId,
-    },
-    Algos {
-        instrument: Option<String>,
-    },
     Status,
     Pending,
     Risk,
@@ -493,8 +384,7 @@ impl StrategyQuery {
             Self::Quote { instrument_id }
             | Self::Instrument { instrument_id }
             | Self::Funding { instrument_id, .. }
-            | Self::Leverage { instrument_id }
-            | Self::Twap { instrument_id } => Some(*instrument_id),
+            | Self::Leverage { instrument_id } => Some(*instrument_id),
             _ => None,
         }
     }
@@ -509,11 +399,6 @@ impl StrategyQuery {
             ));
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub const fn is_smart_order(&self) -> bool {
-        matches!(self, Self::Algos { .. })
     }
 }
 
@@ -546,54 +431,7 @@ impl StrategyState {
     }
 }
 
-/// Built-in DSL and CLI keywords reserved against strategy custom command shadowing.
-pub const RESERVED_STRATEGY_COMMANDS: &[&str] = &[
-    "help",
-    "use",
-    "buy",
-    "sell",
-    "limit",
-    "market",
-    "stop",
-    "take",
-    "scale",
-    "twap",
-    "trailing",
-    "cancel",
-    "amend",
-    "close",
-    "protect",
-    "nuke",
-    "halt",
-    "resume",
-    "connect",
-    "disconnect",
-    "query",
-    "strat",
-    "replay",
-    "handover",
-    "resolve",
-    "alias",
-    "unalias",
-    "indicator",
-    "start",
-    "status",
-    "backtest",
-    "bt",
-    "chase",
-    "swarm",
-    "opt",
-    "quit",
-    "exit",
-    "clear",
-    "history",
-    "leverage",
-    "margin",
-    "if",
-];
-
 pub const MAX_STRATEGY_PARAM_NAME_LEN: usize = 64;
-pub const MAX_STRATEGY_COMMAND_NAME_LEN: usize = 64;
 const MAX_JS_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -624,30 +462,7 @@ pub struct StrategyParamSpec {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct StrategyCustomCommandArgSpec {
-    #[serde(rename = "type")]
-    pub arg_type: StrategyParamType,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct StrategyCustomCommandSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub args: BTreeMap<String, StrategyCustomCommandArgSpec>,
-}
-
-/// Validates a strategy parameter or custom-command argument identifier.
+/// Validates a strategy parameter identifier.
 pub fn validate_param_name(name: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_STRATEGY_PARAM_NAME_LEN {
@@ -666,35 +481,6 @@ pub fn validate_param_name(name: &str) -> Result<(), String> {
     {
         return Err(format!(
             "Invalid strategy parameter name {name:?}: only ASCII letters, digits, '_', and '-' are allowed"
-        ));
-    }
-    Ok(())
-}
-
-/// Validates a strategy custom command name against syntax rules and reserved keywords.
-pub fn validate_custom_command_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_STRATEGY_COMMAND_NAME_LEN {
-        return Err(format!(
-            "Invalid strategy command name {name:?}: length must be 1..={MAX_STRATEGY_COMMAND_NAME_LEN}"
-        ));
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return Err(format!(
-            "Invalid strategy command name {name:?}: must start with a lowercase ASCII letter"
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
-    {
-        return Err(format!(
-            "Invalid strategy command name {name:?}: must match [a-z][a-z0-9_-]*"
-        ));
-    }
-    if RESERVED_STRATEGY_COMMANDS.contains(&name) {
-        return Err(format!(
-            "Strategy command name {name:?} conflicts with a built-in Velo command"
         ));
     }
     Ok(())
@@ -998,70 +784,6 @@ pub fn validate_param_updates(
     Ok(next)
 }
 
-/// Validates a strategy's declared custom commands (names, reserved keywords, duplicates, arg specs).
-pub fn validate_command_specs(
-    raw: Vec<StrategyCustomCommandSpec>,
-) -> Result<Vec<StrategyCustomCommandSpec>, String> {
-    let mut seen = BTreeSet::new();
-    let mut validated = Vec::with_capacity(raw.len());
-    for mut spec in raw {
-        validate_custom_command_name(&spec.name)?;
-        if !seen.insert(spec.name.clone()) {
-            return Err(format!("Duplicate strategy command name {:?}", spec.name));
-        }
-        let mut validated_args = BTreeMap::new();
-        for (arg_name, mut arg_spec) in spec.args {
-            validate_param_name(&arg_name)?;
-            if let Some(default_val) = &arg_spec.default {
-                let canonical = canonicalize_typed_value(
-                    &format!("Command '{}' argument '{}' default", spec.name, arg_name),
-                    arg_spec.arg_type,
-                    default_val,
-                )?;
-                arg_spec.default = Some(canonical);
-            }
-            validated_args.insert(arg_name, arg_spec);
-        }
-        spec.args = validated_args;
-        validated.push(spec);
-    }
-    Ok(validated)
-}
-
-/// Validates and fills defaults for arguments passed to a custom strategy command.
-pub fn validate_command_args(
-    spec: &StrategyCustomCommandSpec,
-    raw_args: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, Value>, String> {
-    for arg_name in raw_args.keys() {
-        if !spec.args.contains_key(arg_name) {
-            return Err(format!(
-                "Unknown argument '{arg_name}' for strategy command '{}'",
-                spec.name
-            ));
-        }
-    }
-    let mut resolved = BTreeMap::new();
-    for (arg_name, arg_spec) in &spec.args {
-        if let Some(raw) = raw_args.get(arg_name) {
-            let canonical = canonicalize_typed_value(
-                &format!("Command '{}' argument '{arg_name}'", spec.name),
-                arg_spec.arg_type,
-                raw,
-            )?;
-            resolved.insert(arg_name.clone(), canonical);
-        } else if let Some(default_val) = &arg_spec.default {
-            resolved.insert(arg_name.clone(), default_val.clone());
-        } else if arg_spec.required {
-            return Err(format!(
-                "Missing required argument '{arg_name}' for strategy command '{}'",
-                spec.name
-            ));
-        }
-    }
-    Ok(resolved)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyStatus {
     pub name: String,
@@ -1091,8 +813,6 @@ pub struct StrategyStatus {
     pub params: BTreeMap<String, Value>,
     #[serde(default)]
     pub param_schema: BTreeMap<String, StrategyParamSpec>,
-    #[serde(default)]
-    pub commands: Vec<StrategyCustomCommandSpec>,
     #[serde(default)]
     pub run_epoch: u64,
 }

@@ -7,12 +7,11 @@ use nautilus_model::{events::AccountState, reports::OrderStatusReport, types::Mo
 use velo_command::{
     dsl::{Action, MarginMode},
     protocol::{
-        AccountConnectionStatus, AttachedProtectionState, CancelBatchResult, CancelBatchStatus,
-        CloseBatchOutcome, CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo,
-        DbHealthSummary, ExchangeResult, InstrumentInfo, MarketProduct, NukeReport,
-        NukeStatusSummary, NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState,
-        RecoveryStatus, ReplayStatus, ScaleOrderOutcome, ScaleResult, SmartOrderSummary,
-        TwapHistoryRow, is_unsubmitted_close_error,
+        AttachedProtectionState, CancelBatchResult, CancelBatchStatus, CloseBatchOutcome,
+        CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo, DbHealthSummary,
+        ExchangeResult, InstrumentInfo, MarketProduct, NukeReport, NukeStatusSummary,
+        NukeTaskState, ProtectedEntryResult, ProtectionKind, RecoveryState, RecoveryStatus,
+        ReplayStatus, ScaleOrderOutcome, ScaleResult, is_unsubmitted_close_error,
     },
     strategy::StrategyStatus,
 };
@@ -143,68 +142,6 @@ fn push_db_health_rows(rows: &mut Vec<[String; 2]>, db: &DbHealthSummary) {
     }
 }
 
-fn write_account_connection(
-    output: &mut impl Write,
-    status: &AccountConnectionStatus,
-) -> io::Result<()> {
-    let mode = if status.connected {
-        "LIVE"
-    } else {
-        "read-only"
-    };
-    let state = match (status.connected, status.already_in_state) {
-        (true, true) => "Already connected",
-        (true, false) => "Connected",
-        (false, true) => "Already read-only",
-        (false, false) => "Disconnected",
-    };
-    let mut rows = vec![
-        field("Environment", status.environment),
-        field("Mode", mode),
-        field("State", state),
-    ];
-    if let Some(account_id) = &status.account_id {
-        rows.push(field("Account ID", account_id));
-    }
-    if let Some(inflight) = status.ws_action_inflight {
-        rows.push(field("WS Action Inflight", inflight));
-    }
-    if status.connected || status.max_order_notional.is_some() {
-        rows.push(field(
-            "Max Order Notional",
-            status
-                .max_order_notional
-                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
-        ));
-    }
-    if status.connected || status.max_market_exposure.is_some() {
-        rows.push(field(
-            "Max Market Exposure",
-            status
-                .max_market_exposure
-                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
-        ));
-    }
-    if status.connected || status.max_account_exposure.is_some() {
-        rows.push(field(
-            "Max Account Exposure",
-            status
-                .max_account_exposure
-                .map_or_else(|| "Not configured".into(), |limit| limit.to_string()),
-        ));
-    }
-    if let Some(bps) = status.max_adverse_price_bps {
-        rows.push(field("Max Adverse Price (bps)", bps));
-    }
-    if let Some(bps) = status.max_spread_bps {
-        rows.push(field("Max Spread (bps)", bps));
-    }
-    if let Some(db) = &status.db {
-        push_db_health_rows(&mut rows, db);
-    }
-    table(output, "Account Connection", ["Field", "Value"], rows, "")
-}
-
 fn write_service_status(
     output: &mut impl Write,
     status: &RecoveryStatus,
@@ -328,7 +265,6 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::RecoveryStatus(status) => {
             write_service_status(output, status, status.db.as_ref())
         }
-        ExchangeResult::AccountConnection(status) => write_account_connection(output, status),
         ExchangeResult::RiskStatus(status) => {
             let mut rows = vec![
                 field("Trading Pause", if status.paused { "On" } else { "Off" }),
@@ -358,15 +294,7 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             if let Some(bps) = status.max_spread_bps {
                 rows.push(field("Max Spread (bps)", bps));
             }
-            table(output, "Trading Risk", ["Field", "Value"], rows, "")?;
-            if status.max_adverse_price_bps.is_some() {
-                writeln!(
-                    output,
-                    "  {}",
-                    velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE
-                )?;
-            }
-            Ok(())
+            table(output, "Trading Risk", ["Field", "Value"], rows, "")
         }
         ExchangeResult::PendingOrders(pending) => {
             let title = format!(
@@ -397,82 +325,6 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
             Ok(())
         }
         ExchangeResult::StrategyRuns(runs) => write_strategy_runs(output, runs),
-        ExchangeResult::StrategyCommands(commands) => table(
-            output,
-            "Strategy Commands",
-            [
-                "Run ID",
-                "Strategy",
-                "Version",
-                "Command",
-                "Args",
-                "Description",
-            ],
-            commands.iter().map(|entry| {
-                let args = if entry.command.args.is_empty() {
-                    "-".to_owned()
-                } else {
-                    entry
-                        .command
-                        .args
-                        .iter()
-                        .map(|(k, v)| {
-                            let req = if v.required { "*" } else { "" };
-                            format!("{k}{req}:{:?}", v.arg_type).to_ascii_lowercase()
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                [
-                    entry.run_id.clone(),
-                    entry.strategy.clone(),
-                    entry.version.clone(),
-                    entry.command.name.clone(),
-                    args,
-                    optional(entry.command.description.as_deref()),
-                ]
-            }),
-            "No registered strategy commands",
-        ),
-        ExchangeResult::StrategyCommandResult(exec) => {
-            let rendered_data = serde_json::to_string(&exec.data).unwrap_or_else(|_| "null".into());
-            table(
-                output,
-                "Strategy Command Result",
-                ["Field", "Value"],
-                [
-                    field("Run ID", &exec.run_id),
-                    field("Version", &exec.version),
-                    field("Command", &exec.command),
-                    field("Data", rendered_data),
-                ],
-                "",
-            )?;
-            if !exec.logs.is_empty() {
-                table(
-                    output,
-                    "Command Logs",
-                    ["Log"],
-                    exec.logs.iter().map(|line| [line.clone()]),
-                    "",
-                )?;
-            }
-            Ok(())
-        }
-        ExchangeResult::StrategyHandover(handover) => table(
-            output,
-            "Strategy Handover",
-            ["Field", "Value"],
-            [
-                field("From Run ID", &handover.from_run_id),
-                field("To Run ID", &handover.to_run_id),
-                field("Instrument", handover.instrument_id),
-                field("Old Epoch", handover.old_run_epoch),
-                field("New Epoch", handover.new_run_epoch),
-                field("Canceled Orders", handover.canceled_orders),
-            ],
-            "",
-        ),
         ExchangeResult::ReplayStatus(status) => write_replay_status(output, status),
         ExchangeResult::Order(report) => write_order(output, "Order Receipt", report),
         ExchangeResult::OrderBatch(batch) => table(
@@ -525,35 +377,6 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::CancelBatch(batch) => write_cancel_batch(output, batch),
         ExchangeResult::CloseBatch(batch) => write_close_batch(output, batch),
         ExchangeResult::Nuke(report) => write_nuke_report(output, report),
-        ExchangeResult::TwapPlaced(receipt) => {
-            table(
-                output,
-                "TWAP Order Receipt",
-                ["Field", "Value"],
-                [
-                    field("TWAP ID", receipt.twap_id),
-                    field("Instrument", receipt.instrument),
-                    field("Side", receipt.side),
-                    field("Quantity", receipt.quantity),
-                    field("Minutes", receipt.minutes),
-                    field("Randomize", receipt.randomize),
-                    field("Reduce Only", receipt.reduce_only),
-                    field("Status", "RUNNING"),
-                ],
-                "",
-            )?;
-            writeln!(output, "  {}", receipt.price_protection)
-        }
-        ExchangeResult::TwapHistory(history) => write_twap_history(output, history),
-        ExchangeResult::TwapCancel(receipt) => table(
-            output,
-            "TWAP Cancel Receipt",
-            ["TWAP ID", "Status"],
-            [[receipt.twap_id.to_string(), "CANCELED".into()]],
-            "",
-        ),
-        ExchangeResult::SmartOrder(summary) => write_smart_order(output, summary),
-        ExchangeResult::SmartOrders(summaries) => write_smart_orders(output, summaries),
         ExchangeResult::TrailingStopPlaced(receipt) => {
             let retracement = receipt.retracement_percent.map_or_else(
                 || optional(receipt.retracement_price),
@@ -766,73 +589,6 @@ fn write_exchange(output: &mut impl Write, exchange: &ExchangeResult) -> io::Res
         ExchangeResult::OrderStatus(Some(status)) => write_order(output, "Order Status", status),
         ExchangeResult::OrderStatus(None) => writeln!(output, "  Order Status\n  Order not found"),
     }
-}
-
-fn write_smart_order(output: &mut impl Write, summary: &SmartOrderSummary) -> io::Result<()> {
-    let slices = match summary.total_slices {
-        Some(total) => format!("{}/{total}", summary.slice_index),
-        None => summary.slice_index.to_string(),
-    };
-    let mut rows = vec![
-        field("Parent ID", &summary.parent_id),
-        field("Kind", &summary.kind),
-        field("Instrument", &summary.instrument_id),
-        field("Side", summary.side),
-        field("Status", &summary.status),
-        field("Total Qty", summary.total_qty),
-        field("Filled Qty", summary.filled_qty),
-        field("Remaining Qty", summary.remaining_qty),
-        field("Slices", slices),
-        field("Price Bound", optional(summary.price_bound)),
-        field("Deadline (ms)", optional(summary.deadline_ms)),
-        field("Active Child", optional(summary.active_child_id.as_deref())),
-        field("Reduce Only", summary.reduce_only),
-        field("Seed", summary.seed),
-        field(
-            "Owner",
-            summary.owner_strategy_id.as_deref().unwrap_or("manual"),
-        ),
-    ];
-    if let Some(error) = &summary.last_error {
-        rows.push(field("Last Error", error));
-    }
-    table(output, "Smart Order", ["Field", "Value"], rows, "")
-}
-
-fn write_smart_orders(output: &mut impl Write, summaries: &[SmartOrderSummary]) -> io::Result<()> {
-    table(
-        output,
-        "Smart Orders",
-        [
-            "Parent ID",
-            "Kind",
-            "Instrument",
-            "Side",
-            "Status",
-            "Filled / Total",
-            "Remaining",
-            "Price Bound",
-            "Active Child",
-            "Owner",
-        ],
-        summaries.iter().map(|s| {
-            [
-                s.parent_id.clone(),
-                s.kind.clone(),
-                s.instrument_id.clone(),
-                s.side.to_string(),
-                s.status.clone(),
-                format!("{} / {}", s.filled_qty, s.total_qty),
-                s.remaining_qty.to_string(),
-                optional(s.price_bound),
-                optional(s.active_child_id.as_deref()),
-                s.owner_strategy_id
-                    .clone()
-                    .unwrap_or_else(|| "manual".to_owned()),
-            ]
-        }),
-        "No smart orders",
-    )
 }
 
 fn write_strategy_runs(output: &mut impl Write, runs: &[StrategyStatus]) -> io::Result<()> {
@@ -1542,46 +1298,6 @@ fn write_scale(output: &mut impl Write, result: &ScaleResult) -> io::Result<()> 
     )
 }
 
-fn write_twap_history(output: &mut impl Write, history: &[TwapHistoryRow]) -> io::Result<()> {
-    table(
-        output,
-        "TWAP History",
-        [
-            "TWAP ID",
-            "Instrument",
-            "Side",
-            "Size",
-            "Executed",
-            "Executed Notional",
-            "Minutes",
-            "Reduce",
-            "Randomize",
-            "Status",
-            "Time (ms)",
-            "Message",
-        ],
-        history.iter().map(|row| {
-            [
-                optional(row.twap_id),
-                row.instrument.to_string(),
-                row.side.to_string(),
-                row.size.to_string(),
-                row.executed_size.to_string(),
-                row.executed_notional.to_string(),
-                row.minutes.to_string(),
-                row.reduce_only.to_string(),
-                row.randomize.to_string(),
-                row.status.clone(),
-                row.ts_ms.to_string(),
-                optional(
-                    (!row.status_description.is_empty()).then_some(row.status_description.as_str()),
-                ),
-            ]
-        }),
-        "No TWAP history",
-    )
-}
-
 fn write_order(output: &mut impl Write, title: &str, order: &OrderStatusReport) -> io::Result<()> {
     let (status, quantity, remaining) = order_status_and_size(order);
     table(
@@ -1728,8 +1444,7 @@ mod tests {
     use velo_command::protocol::{
         AmendResult, AttachedProtectionLeg, CancelBatchItem, CancelResult, CloseBatchItem,
         CommandError, InstrumentPage, PendingOrder, PendingOrders, ProtectionLegResult,
-        RecoveryStatus, RiskStatus, ScaleOrderResult, TrailingStopPlacedResult, TwapCancelResult,
-        TwapPlacedResult,
+        RecoveryStatus, RiskStatus, ScaleOrderResult, TrailingStopPlacedResult,
     };
     use velo_command::strategy::StrategyState;
 
@@ -1756,7 +1471,6 @@ mod tests {
                 param_version: 1,
                 params: std::collections::BTreeMap::new(),
                 param_schema: std::collections::BTreeMap::new(),
-                commands: Vec::new(),
                 run_epoch: 1,
             }]),
         )
@@ -1811,7 +1525,6 @@ mod tests {
                 param_version: 1,
                 params: std::collections::BTreeMap::new(),
                 param_schema: std::collections::BTreeMap::new(),
-                commands: Vec::new(),
                 run_epoch: 1,
             }]),
         )
@@ -2227,79 +1940,10 @@ mod tests {
     }
 
     #[test]
-    fn twap_tables_show_history_status_and_the_confirmed_cancel_id() {
-        let twap_id = 9_007_199_254_740_993;
-        let instrument = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
-        let mut output = Vec::new();
-        write_exchange(
-            &mut output,
-            &ExchangeResult::TwapHistory(vec![TwapHistoryRow {
-                twap_id: Some(twap_id),
-                instrument,
-                side: OrderSide::Buy,
-                size: "0.10".parse().unwrap(),
-                executed_size: "0.01".parse().unwrap(),
-                executed_notional: "38.00".parse().unwrap(),
-                minutes: 10,
-                reduce_only: false,
-                randomize: true,
-                status: "activated".into(),
-                status_description: String::new(),
-                ts_ms: 1_700_000_000_000,
-            }]),
-        )
-        .unwrap();
-        write_exchange(&mut output, &ExchangeResult::TwapHistory(vec![])).unwrap();
-        write_exchange(
-            &mut output,
-            &ExchangeResult::TwapCancel(TwapCancelResult { twap_id }),
-        )
-        .unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-        assert!(rendered.contains("No TWAP history"));
-        assert!(has_row(
-            &rendered,
-            &[
-                "9007199254740993",
-                "ETH-USD-PERP.HYPERLIQUID",
-                "BUY",
-                "0.10",
-                "0.01",
-                "38.00",
-                "10",
-                "false",
-                "true",
-                "activated",
-                "1700000000000",
-                "-"
-            ]
-        ));
-        assert!(has_row(&rendered, &["9007199254740993", "CANCELED"]));
-    }
-
-    #[test]
     fn native_order_receipts_keep_venue_ids_and_retracement_units() {
         let venue_id = 9_007_199_254_740_993;
         let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let quantity = Quantity::from("0.010");
-        let mut output = Vec::new();
-        let twap = ExchangeResult::TwapPlaced(TwapPlacedResult {
-            price_protection: velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE.into(),
-            instrument,
-            side: OrderSide::Buy,
-            quantity,
-            twap_id: venue_id,
-            minutes: 15,
-            randomize: true,
-            reduce_only: false,
-        });
-        write_exchange(&mut output, &twap).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-        assert!(has_row(&rendered, &["TWAP ID", "9007199254740993"]));
-        assert!(has_row(&rendered, &["Minutes", "15"]));
-        assert!(has_row(&rendered, &["Randomize", "true"]));
-        assert!(has_row(&rendered, &["Status", "RUNNING"]));
-        assert!(rendered.contains(velo_command::protocol::NATIVE_TWAP_PRICE_NOTICE));
 
         for (percent, distance, activation_price, expected_retracement, expected_activation) in [
             (Some("1.25".parse().unwrap()), None, None, "1.25%", "-"),
@@ -2727,72 +2371,6 @@ mod tests {
             &service_rendered,
             &["DB Restored Reconcile", "required"],
         ));
-    }
-
-    #[test]
-    fn account_connection_renders_connected_and_disconnected_tables() {
-        let db = DbHealthSummary {
-            schema_version: 2,
-            expected_schema_version: 2,
-            integrity_ok: true,
-            writable: true,
-            owner_epoch: 2,
-            restored_requires_reconcile: false,
-            last_backup_ms: None,
-            db_path: "/tmp/velo-testnet.sqlite3".into(),
-        };
-        let mut out = Vec::new();
-        write_exchange(
-            &mut out,
-            &ExchangeResult::AccountConnection(AccountConnectionStatus {
-                environment: velo_command::protocol::Environment::Testnet,
-                connected: true,
-                already_in_state: false,
-                account_id: Some("HYPERLIQUID-001".into()),
-                max_order_notional: Some("1000".parse().unwrap()),
-                max_market_exposure: None,
-                max_account_exposure: None,
-                max_adverse_price_bps: Some(500),
-                max_spread_bps: Some(200),
-                ws_action_inflight: Some(64),
-                db: Some(db),
-            }),
-        )
-        .unwrap();
-        let rendered = String::from_utf8(out).unwrap();
-        assert!(has_row(&rendered, &["Environment", "testnet"]));
-        assert!(has_row(&rendered, &["Mode", "LIVE"]));
-        assert!(has_row(&rendered, &["State", "Connected"]));
-        assert!(has_row(&rendered, &["Account ID", "HYPERLIQUID-001"]));
-        assert!(has_row(&rendered, &["WS Action Inflight", "64"]));
-        assert!(has_row(&rendered, &["Max Order Notional", "1000"]));
-        assert!(has_row(
-            &rendered,
-            &["Max Market Exposure", "Not configured"]
-        ));
-        assert!(has_row(&rendered, &["DB Schema", "v2/v2"]));
-
-        let mut disc_out = Vec::new();
-        write_exchange(
-            &mut disc_out,
-            &ExchangeResult::AccountConnection(AccountConnectionStatus {
-                environment: velo_command::protocol::Environment::Testnet,
-                connected: false,
-                already_in_state: true,
-                account_id: None,
-                max_order_notional: None,
-                max_market_exposure: None,
-                max_account_exposure: None,
-                max_adverse_price_bps: None,
-                max_spread_bps: None,
-                ws_action_inflight: None,
-                db: None,
-            }),
-        )
-        .unwrap();
-        let disc_rendered = String::from_utf8(disc_out).unwrap();
-        assert!(has_row(&disc_rendered, &["Mode", "read-only"]));
-        assert!(has_row(&disc_rendered, &["State", "Already read-only"]));
     }
 
     #[test]

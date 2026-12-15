@@ -10,7 +10,6 @@ use crate::{
         PARAMS_TRAILING_RETRACEMENT_PX, derive_market_order_limit_price,
     },
     risk_gate::ProposedRiskOrder,
-    smart_order_planner::{PlannedSmartOrder, plan_strategy_smart_order},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
@@ -27,10 +26,7 @@ use nautilus_model::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde_json::json;
 use velo_command::{
-    dsl::{
-        Action, CompiledCommand, Expr, Expression, MAX_NATIVE_TWAP_MINUTES,
-        MIN_NATIVE_TWAP_MINUTES, Unit,
-    },
+    dsl::{Action, CompiledCommand, Expr, Expression, Unit},
     protocol::CommandError,
     strategy::{MAX_STRATEGY_BATCH_ORDERS, StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
 };
@@ -96,21 +92,6 @@ pub enum PlannedStrategyTrade {
         /// Callers convert this to Nautilus total quantity via [`OrderPlanner::amendment_total_quantity`].
         remaining_quantity: Option<Quantity>,
     },
-    /// Native venue TWAP submission (live venue extension only; unsupported in paper/replay/backtest).
-    NativeTwap {
-        side: OrderSide,
-        quantity: Quantity,
-        minutes: u32,
-        randomize: bool,
-        reduce_only: bool,
-    },
-    /// Native venue TWAP cancellation (live venue extension only; unsupported in paper/replay/backtest).
-    CancelNativeTwap { twap_id: u64 },
-    /// Local smart-order parent (`Chase`, `Swarm`, or `LocalTwap`) executed by `SmartOrderManager`
-    /// in Live/Paper or `ReplaySmartOrders` in Replay/Backtest.
-    SmartOrder(Box<PlannedSmartOrder>),
-    /// Cooperative cancellation of a strategy-owned local smart-order parent by `parent_id`.
-    CancelSmartOrder { parent_id: String },
 }
 
 /// Stateless venue-agnostic planner converting DSL [`CompiledCommand`]s into Nautilus orders.
@@ -517,82 +498,6 @@ impl OrderPlanner {
                     client_order_id,
                     price: resolved_price,
                     remaining_quantity,
-                })
-            }
-            StrategyTrade::Twap {
-                instrument_id: _,
-                side,
-                amount,
-                minutes,
-                randomize,
-                reduce_only,
-            } => {
-                if !(MIN_NATIVE_TWAP_MINUTES..=MAX_NATIVE_TWAP_MINUTES).contains(minutes) {
-                    return Err(CommandError::new(
-                        "invalid_argument",
-                        format!(
-                            "Expected {MIN_NATIVE_TWAP_MINUTES} to {MAX_NATIVE_TWAP_MINUTES} whole minutes"
-                        ),
-                    ));
-                }
-                let amount_expr = parse_strategy_amount(amount, true, true)?;
-                let quantity = if matches!(amount_expr.unit, Unit::Quantity | Unit::Scalar) {
-                    let lit = amount_expr.literal().expect("parsed quantity literal");
-                    let val = Decimal::from_str_exact(lit).map_err(invalid)?;
-                    let qty = ctx
-                        .instrument
-                        .try_make_qty_from_decimal(val, Some(true))
-                        .map_err(invalid)?;
-                    if qty.is_zero() {
-                        return Err(invalid(
-                            "Quantity must be positive at the instrument step size",
-                        ));
-                    }
-                    qty
-                } else {
-                    // Size from the book only. Native admission validates both sides and age.
-                    let ref_price = quote_side_price(ctx, *side).ok_or_else(|| {
-                        CommandError::new(
-                            "risk_price_guard",
-                            "Native TWAP sizing requires an orderbook quote (reason=missing_quote)",
-                        )
-                    })?;
-                    resolve_quantity(ctx, &amount_expr, ref_price, *reduce_only)?
-                };
-                Ok(PlannedStrategyTrade::NativeTwap {
-                    side: *side,
-                    quantity,
-                    minutes: *minutes,
-                    randomize: *randomize,
-                    reduce_only: *reduce_only,
-                })
-            }
-            StrategyTrade::CancelTwap {
-                instrument_id: _,
-                twap_id,
-            } => Ok(PlannedStrategyTrade::CancelNativeTwap {
-                twap_id: parse_strategy_twap_id(twap_id)?,
-            }),
-            StrategyTrade::Chase { .. }
-            | StrategyTrade::Swarm { .. }
-            | StrategyTrade::LocalTwap { .. } => plan_strategy_smart_order(trade, ctx)
-                .map(Box::new)
-                .map(PlannedStrategyTrade::SmartOrder),
-            StrategyTrade::CancelAlgo {
-                instrument_id: _,
-                parent_id,
-            } => {
-                let trimmed = parent_id.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > 128
-                    || trimmed.chars().any(char::is_control)
-                {
-                    return Err(invalid(format!(
-                        "Invalid smart order parent_id: {parent_id:?}"
-                    )));
-                }
-                Ok(PlannedStrategyTrade::CancelSmartOrder {
-                    parent_id: trimmed.to_owned(),
                 })
             }
         }
@@ -2324,19 +2229,6 @@ fn parse_strategy_order_id(raw: &str) -> Result<ClientOrderId, CommandError> {
     })
 }
 
-fn parse_strategy_twap_id(raw: &str) -> Result<u64, CommandError> {
-    if raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CommandError::new(
-            "invalid_argument",
-            "Expected a positive TWAP ID",
-        ));
-    }
-    raw.parse::<u64>()
-        .ok()
-        .filter(|&id| id > 0)
-        .ok_or_else(|| CommandError::new("invalid_argument", "Expected a positive TWAP ID"))
-}
-
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
@@ -2365,32 +2257,6 @@ mod tests {
                 .build()
                 .unwrap(),
         )
-    }
-
-    #[test]
-    fn native_twap_sizing_refuses_a_mark_only_reference() {
-        let inst = test_btc_perp();
-        let ctx = PlanContext {
-            trader_id: TraderId::from("TRADER-TEST"),
-            strategy_id: StrategyId::from("STRAT-TEST"),
-            instrument: &inst,
-            quote: None,
-            mark_price: Some(Price::from("50000.00")),
-            available_quote_balance: Some(Decimal::from(100_000)),
-            open_position_qty: None,
-            ts_init: UnixNanos::from(10u64),
-        };
-        let trade = StrategyTrade::Twap {
-            instrument_id: inst.id(),
-            side: OrderSide::Buy,
-            amount: "500$".into(),
-            minutes: 5,
-            randomize: false,
-            reduce_only: false,
-        };
-        let err = OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap_err();
-        assert_eq!(err.code, "risk_price_guard");
-        assert!(err.message.contains("reason=missing_quote"));
     }
 
     #[test]
@@ -3195,24 +3061,6 @@ mod tests {
                 StrategyTrade::Cancel {
                     instrument_id: inst.id(),
                     order_id: "bad id with space".into(),
-                },
-                "invalid_argument",
-            ),
-            (
-                StrategyTrade::Twap {
-                    instrument_id: inst.id(),
-                    side: OrderSide::Buy,
-                    amount: "0.1".into(),
-                    minutes: 4,
-                    randomize: false,
-                    reduce_only: false,
-                },
-                "invalid_argument",
-            ),
-            (
-                StrategyTrade::CancelTwap {
-                    instrument_id: inst.id(),
-                    twap_id: "0".into(),
                 },
                 "invalid_argument",
             ),

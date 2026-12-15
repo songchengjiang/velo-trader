@@ -4,8 +4,6 @@
 //! sharing the exact same WebSocket connection, 24-slot `ActionWriter`, and `OrderGate`s
 //! between standard Nautilus `TradingCommand`s and Hyperliquid extension actions.
 
-mod open_orders;
-
 use std::{cmp::Reverse, collections::HashSet, num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -91,15 +89,6 @@ const MAX_DEX_QUERY_CONCURRENCY: usize = 16;
 /// Per-dex timeout for individual clearinghouse HTTP requests so one hanging or degraded HIP-3
 /// dex cannot stall the entire reconciliation sweep.
 const PER_DEX_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
-/// When the number of loaded perpetual clearinghouse dexes is at or below this threshold, query
-/// all dexes directly via bounded-concurrent HTTP `clearinghouseState`. Above this threshold
-/// (e.g. Hyperliquid testnet with 295+ permissionless HIP-3 dexes), fetch an authoritative
-/// single-shot WebSocket `allDexsClearinghouseState` snapshot first, falling back fail-closed to
-/// a full bounded-concurrent HTTP sweep across EVERY in-scope dex (never pruning via history).
-const DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD: usize = 16;
-/// Timeout for a single-shot WebSocket `allDexsClearinghouseState` snapshot before falling back
-/// to a full bounded-concurrent HTTP `clearinghouseState` sweep.
-const ALL_DEXS_WS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(4);
 const VAULT_TOKEN_PREFIX: &str = "vntls:";
 /// Hyperliquid exchange plugin implementing [`VenuePlugin`].
 #[derive(Clone, Debug, Default)]
@@ -182,6 +171,17 @@ impl VenuePlugin for HyperliquidPlugin {
             })?;
             resolved_account_address = creds.account_address.clone();
 
+            let derived_exchange_url = opts.base_url_exchange.clone().or_else(|| {
+                opts.base_url_http.as_deref().map(|http| {
+                    let trimmed = http.trim_end_matches('/');
+                    if let Some(prefix) = trimmed.strip_suffix("/info") {
+                        format!("{prefix}/exchange")
+                    } else {
+                        format!("{trimmed}/exchange")
+                    }
+                })
+            });
+
             let exec_cfg = HyperliquidExecutionClientConfig::builder()
                 .account_id(account_id)
                 .environment(hl_env)
@@ -194,7 +194,7 @@ impl VenuePlugin for HyperliquidPlugin {
                 .maybe_vault_address(creds.vault_address.clone())
                 .maybe_base_url_http(opts.base_url_http.clone())
                 .maybe_base_url_ws(opts.base_url_ws.clone())
-                .maybe_base_url_exchange(opts.base_url_exchange.clone())
+                .maybe_base_url_exchange(derived_exchange_url)
                 .build();
 
             let exec_velo = HyperliquidExecutionVeloConfig {
@@ -215,7 +215,6 @@ impl VenuePlugin for HyperliquidPlugin {
 
         let fallback_http = build_fallback_http(hl_env, opts.base_url_http.as_deref())?;
         let extension = Arc::new(HyperliquidExtension {
-            order_feed: Arc::default(),
             environment: hl_env,
             exec_handle_slot,
             data_handle_slot,
@@ -269,7 +268,6 @@ fn build_fallback_http(
 /// connection, 24-slot `ActionWriter`, and `OrderGate`s as standard orders.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExtension {
-    order_feed: Arc<open_orders::SnapshotFeed>,
     environment: HyperliquidEnvironment,
     exec_handle_slot: HyperliquidExecutionHandleSlot,
     data_handle_slot: HyperliquidDataHandleSlot,
@@ -290,7 +288,6 @@ impl HyperliquidExtension {
         fallback_http: HyperliquidHttpClient,
     ) -> Self {
         Self {
-            order_feed: Arc::default(),
             environment,
             exec_handle_slot,
             data_handle_slot,
@@ -1076,36 +1073,6 @@ impl VenueExtension for HyperliquidExtension {
         let mut snapshot = VenuePositionSnapshot::default();
         let account_id = handle.account_id;
 
-        // Authoritative all-DEX coverage (NEVER prune or mark any DEX covered via history):
-        // - For `> 16` loaded perp DEXes, try a single-shot WebSocket `allDexsClearinghouseState`
-        //   snapshot first (0 REST weight, current state across all DEXes).
-        // - Any DEXes not covered by the WS snapshot (or ALL in-scope DEXes when `<= 16` or if WS
-        //   fails/times out) are queried authoritatively via bounded-concurrent HTTP
-        //   `clearinghouseState` (`concurrency = 16`, `per_dex_timeout = 6s`).
-        if by_dex.len() > DIRECT_CLEARINGHOUSE_SWEEP_THRESHOLD
-            && let Ok(ws_states) = handle
-                .fetch_all_dexs_clearinghouse_state(ALL_DEXS_WS_SNAPSHOT_TIMEOUT)
-                .await
-        {
-            for (dex_key, raw_state) in ws_states {
-                let ch_label = dex_key.clone().unwrap_or_else(|| "default".to_owned());
-                let ch_instruments = by_dex.remove(&dex_key).unwrap_or_default();
-                let outcome = evaluate_dex_clearinghouse_state(
-                    &ch_label,
-                    raw_state,
-                    &ch_instruments,
-                    account_id,
-                    ts_init,
-                );
-                snapshot.positions.extend(outcome.positions);
-                snapshot.covered_instruments.extend(outcome.covered);
-                if let Some(failure) = outcome.failure {
-                    on_failure();
-                    snapshot.failed_clearinghouses.push(failure);
-                }
-            }
-        }
-
         if !by_dex.is_empty() {
             let remaining_jobs: Vec<(Option<String>, Vec<InstrumentAny>)> =
                 by_dex.into_iter().collect();
@@ -1243,19 +1210,8 @@ impl VenueExtension for HyperliquidExtension {
             .iter()
             .map(|inst| (inst.raw_symbol().inner(), inst))
             .collect();
-        let dexes = dexes.iter().cloned().collect();
-        // Default REST includes spot. For large universes multiplex named DEXes on one
-        // short-lived socket and fill only the coverage gaps via frontendOpenOrders.
-        let mut sweep = OrderSweep::default();
-        self.order_feed
-            .snapshots(&handle, &dexes, |dex, rows| {
-                sweep
-                    .accept(Some(dex), rows, &by_coin)
-                    .inspect_err(|_| on_failure())
-            })
-            .await?;
-        let dexes: Vec<_> = dexes.into_iter().collect();
-        sweep_open_orders(&dexes, &by_coin, sweep, on_failure, |dex| {
+        let sweep = OrderSweep::default();
+        sweep_open_orders(dexes, &by_coin, sweep, on_failure, |dex| {
             handle.frontend_open_orders(dex)
         })
         .await
@@ -2626,74 +2582,6 @@ mod tests {
         (format!("http://{addr}/info"), task)
     }
 
-    async fn spawn_mock_all_dexs_ws_server(
-        states_payload: Arc<Mutex<Vec<Value>>>,
-        reject_subscription: Arc<AtomicBool>,
-        subscribe_count: Arc<AtomicUsize>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let states_payload = Arc::clone(&states_payload);
-                let reject_subscription = Arc::clone(&reject_subscription);
-                let subscribe_count = Arc::clone(&subscribe_count);
-                tokio::spawn(async move {
-                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
-                        return;
-                    };
-                    while let Some(Ok(msg)) = ws.next().await {
-                        let Message::Text(text) = msg else {
-                            continue;
-                        };
-                        let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                            continue;
-                        };
-                        if val.get("method").and_then(Value::as_str) == Some("subscribe") {
-                            let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
-                            if sub.get("type").and_then(Value::as_str)
-                                == Some("allDexsClearinghouseState")
-                            {
-                                subscribe_count.fetch_add(1, Ordering::SeqCst);
-                                if reject_subscription.load(Ordering::SeqCst) {
-                                    let err_msg = json!({
-                                        "channel": "error",
-                                        "data": "simulated allDexsClearinghouseState unsupported"
-                                    });
-                                    let _ =
-                                        ws.send(Message::Text(err_msg.to_string().into())).await;
-                                    continue;
-                                }
-                                let ack = json!({
-                                    "channel": "subscriptionResponse",
-                                    "data": { "method": "subscribe", "subscription": sub }
-                                });
-                                let _ = ws.send(Message::Text(ack.to_string().into())).await;
-                                let user = sub
-                                    .get("user")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("0x0000000000000000000000000000000000000001")
-                                    .to_ascii_uppercase();
-                                let snap = json!({
-                                    "channel": "allDexsClearinghouseState",
-                                    "data": {
-                                        "user": user,
-                                        "clearinghouseStates": states_payload.lock().unwrap().clone(),
-                                    }
-                                });
-                                let _ = ws.send(Message::Text(snap.to_string().into())).await;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        (format!("ws://{addr}/ws"), task)
-    }
-
     fn build_test_extension(info_url: &str, ws_url: &str) -> HyperliquidExtension {
         let mut http_client =
             HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 10, None).unwrap();
@@ -2730,101 +2618,6 @@ mod tests {
             data_gates,
             http_client,
         )
-    }
-
-    #[tokio::test]
-    async fn open_orders_multiplex_discovered_dexes_and_only_backfill_gaps() {
-        use futures_util::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-
-        for (partial, fail_rest) in [(false, false), (true, false), (true, true)] {
-            let state = Arc::new(MockInfoServer::new(Duration::ZERO));
-            if fail_rest {
-                *state.fail_dex.lock().unwrap() = Some("dex13".to_owned());
-            }
-            let (http_url, http_server) = spawn_mock_info_server(state.clone()).await;
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let ws_url = format!("ws://{}/ws", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let mut seen = HashSet::new();
-                while seen.len() < 295 {
-                    let msg = ws.next().await.unwrap().unwrap();
-                    let request: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-                    let sub = &request["subscription"];
-                    assert_eq!(request["method"], "subscribe");
-                    assert_eq!(sub["type"], "openOrders");
-                    let dex = sub["dex"].as_str().unwrap();
-                    assert!(!dex.is_empty() && seen.insert(dex.to_owned()));
-                    let mut frame = json!({
-                        "channel":"openOrders", "data":{
-                            "dex":dex, "user":sub["user"].as_str().unwrap().to_uppercase(),
-                            "orders":[]
-                        }
-                    });
-                    if dex == "dex295" {
-                        // A newer snapshot for this DEX arrives before the
-                        // slowest subscription. It replaces the earlier one.
-                        frame["data"]["orders"] = json!([{
-                            "coin":"dex295:ASSET","oid":295,"side":"B","sz":"2"
-                        }]);
-                        ws.send(Message::Text(frame.to_string().into()))
-                            .await
-                            .unwrap();
-                        frame["data"]["orders"] = json!([{
-                            "coin":"dex295:ASSET","oid":295,"side":"B","sz":"1",
-                            "cloid":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        }]);
-                    } else if partial {
-                        match dex {
-                            "dex10" => frame["data"]["user"] = json!("wrong-user"),
-                            "dex11" => frame["channel"] = json!("subscriptionResponse"),
-                            "dex12" => frame["data"]["orders"] = Value::Null,
-                            "dex13" => frame["data"]["dex"] = json!("dex999"),
-                            _ => {}
-                        }
-                    }
-                    ws.send(Message::Text(frame.to_string().into()))
-                        .await
-                        .unwrap();
-                }
-                ws.close(None).await.unwrap();
-            });
-            let ext = build_test_extension(&http_url, &ws_url);
-            // Local cache only has BTC. All 295 named DEXes come from venue discovery.
-            let started = Instant::now();
-            let result = timeout(
-                Duration::from_secs(10),
-                ext.query_open_orders(&[make_perp("BTC")]),
-            )
-            .await
-            .unwrap();
-            server.await.unwrap();
-            http_server.abort();
-            if fail_rest {
-                assert!(matches!(result, Err(VenueError::InvalidSnapshot { .. })));
-                continue;
-            }
-            let rows = result.unwrap();
-            let mut requests = state.order_requests.lock().unwrap().clone();
-            requests.sort();
-            assert_eq!(rows[0].venue_order_id, "1");
-            assert_eq!(rows.last().unwrap().venue_order_id, "295");
-            assert_eq!(
-                rows.last().unwrap().cloid.as_deref(),
-                Some("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-            );
-            if partial {
-                assert_eq!(requests, ["", "dex10", "dex11", "dex12", "dex13"]);
-                assert_eq!(rows.len(), 3);
-                assert_eq!(rows[1].venue_order_id, "10");
-            } else {
-                assert_eq!(requests, [""]);
-                assert_eq!(rows.len(), 2);
-                assert!(started.elapsed() < Duration::from_secs(5));
-            }
-        }
     }
 
     #[test]
@@ -2960,136 +2753,6 @@ mod tests {
         );
 
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn query_all_position_snapshots_uses_all_dexs_ws_snapshot_above_threshold_and_falls_back_without_history_pruning()
-     {
-        let http_state = Arc::new(MockInfoServer::new(Duration::from_millis(80)));
-        *http_state.active_hip3_dex.lock().unwrap() = Some("dex21".to_owned());
-        let (http_url, http_server) = spawn_mock_info_server(Arc::clone(&http_state)).await;
-
-        let mut instruments = vec![make_perp("BTC")];
-        let mut ws_entries = vec![json!(["", ch_state_with_positions(vec![])])];
-        for i in 0..30 {
-            let dex = format!("dex{i:02}");
-            instruments.push(make_perp(&format!("{dex}:ASSET")));
-            let st = if dex == "dex21" {
-                ch_state_with_positions(vec![one_way_pos("dex21:ASSET", "5.0", "100.0", "500.0")])
-            } else {
-                ch_state_with_positions(vec![])
-            };
-            ws_entries.push(json!([dex, st]));
-        }
-
-        let ws_states = Arc::new(Mutex::new(ws_entries));
-        let reject_ws = Arc::new(AtomicBool::new(false));
-        let ws_sub_count = Arc::new(AtomicUsize::new(0));
-        let (ws_url, ws_server) = spawn_mock_all_dexs_ws_server(
-            Arc::clone(&ws_states),
-            Arc::clone(&reject_ws),
-            Arc::clone(&ws_sub_count),
-        )
-        .await;
-        let ext = build_test_extension(&http_url, &ws_url);
-
-        // Sub-case A: Primary allDexsClearinghouseState WS path covers all 31 DEXes with 0 HTTP calls
-        // and detects a brand-new position on previously idle `dex21` without touching history.
-        let snap_ws = ext
-            .query_all_position_snapshots(&instruments)
-            .await
-            .unwrap();
-        assert_eq!(ws_sub_count.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            http_state.clearinghouse_requests.load(Ordering::SeqCst),
-            0,
-            "complete allDexsClearinghouseState WS snapshot should require 0 HTTP clearinghouse calls"
-        );
-        assert_eq!(
-            http_state.history_requests.load(Ordering::SeqCst),
-            0,
-            "position snapshots must NEVER call historicalOrders/userFills"
-        );
-        assert!(snap_ws.failed_clearinghouses.is_empty());
-        assert_eq!(snap_ws.covered_instruments.len(), instruments.len());
-        assert_eq!(snap_ws.positions.len(), 1);
-        assert_eq!(
-            snap_ws.positions[0].position.instrument_id,
-            make_perp("dex21:ASSET").id()
-        );
-
-        // Sub-case B: Mixed mapped + unmapped position inside allDexsClearinghouseState WS snapshot
-        // MUST preserve mapped positions while leaving the mixed DEX uncovered and flagged failed.
-        {
-            let mut entries = ws_states.lock().unwrap();
-            entries[0] = json!([
-                "",
-                ch_state_with_positions(vec![
-                    one_way_pos("BTC", "0.25", "50000.0", "12500.0"),
-                    one_way_pos("UNMAPPED_PERP", "2.0", "10.0", "20.0"),
-                ])
-            ]);
-        }
-        let snap_ws_mixed = ext
-            .query_all_position_snapshots(&instruments)
-            .await
-            .unwrap();
-        assert_eq!(snap_ws_mixed.failed_clearinghouses.len(), 1);
-        assert!(snap_ws_mixed.failed_clearinghouses[0].starts_with("default ("));
-        assert!(
-            !snap_ws_mixed
-                .covered_instruments
-                .contains(&make_perp("BTC").id()),
-            "mixed DEX with unmapped nonzero position must NOT be marked covered"
-        );
-        assert!(
-            snap_ws_mixed
-                .positions
-                .iter()
-                .any(|p| p.position.instrument_id == make_perp("BTC").id()),
-            "mapped BTC position on mixed DEX must be preserved alongside unmapped failure"
-        );
-        assert!(
-            snap_ws_mixed
-                .positions
-                .iter()
-                .any(|p| p.position.instrument_id == make_perp("dex21:ASSET").id()),
-            "healthy HIP-3 position on other DEX must also be preserved"
-        );
-
-        // Sub-case C: WS error/rejection falls back to sweeping EVERY in-scope DEX via HTTP
-        // (ZERO history-based pruning!) and still observes the newly active `dex21` position.
-        reject_ws.store(true, Ordering::SeqCst);
-        let start_fb = Instant::now();
-        let snap_fb = ext
-            .query_all_position_snapshots(&instruments)
-            .await
-            .unwrap();
-        let elapsed_fb = start_fb.elapsed();
-        assert_eq!(
-            http_state.clearinghouse_requests.load(Ordering::SeqCst),
-            31,
-            "WS fallback must sweep ALL 31 in-scope clearinghouses authoritatively without history pruning"
-        );
-        assert_eq!(
-            http_state.history_requests.load(Ordering::SeqCst),
-            0,
-            "WS fallback must NEVER call historicalOrders/userFills"
-        );
-        assert!(snap_fb.failed_clearinghouses.is_empty());
-        assert_eq!(snap_fb.covered_instruments.len(), instruments.len());
-        assert_eq!(snap_fb.positions.len(), 1);
-        assert_eq!(
-            snap_fb.positions[0].position.instrument_id,
-            make_perp("dex21:ASSET").id()
-        );
-        assert!(
-            elapsed_fb < Duration::from_millis(1200),
-            "31x80ms HTTP fallback with concurrency 16 should finish in ~2 batches, took {elapsed_fb:?}"
-        );
-
-        ws_server.abort();
-        http_server.abort();
     }
 
     #[tokio::test]

@@ -109,37 +109,41 @@ async fn spawn_mock_http(state: Arc<MockState>) -> (SocketAddr, tokio::task::Joi
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
 
-                let resp_json = match req_type {
-                    "allPerpMetas" => json!([{
-                        "universe": [
-                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
-                        ]
-                    }]),
-                    "meta" => json!({
-                        "universe": [
-                            { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
-                            { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
-                        ]
-                    }),
-                    "spotMeta" => json!({
-                        "tokens": [{ "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }],
-                        "universe": []
-                    }),
-                    "perpDexs" => json!([null]),
-                    "clearinghouseState" => json!({
-                        "assetPositions": [],
-                        "crossMaintenanceMarginUsed": "0.0",
-                        "crossMarginSummary": { "accountValue": "100000.0", "totalMarginUsed": "0.0", "totalNtlPos": "0.0", "totalRawUsd": "100000.0" },
-                        "marginSummary": { "accountValue": "100000.0", "totalMarginUsed": "0.0", "totalNtlPos": "0.0", "totalRawUsd": "100000.0" },
-                        "time": 1_700_000_000_000u64,
-                        "withdrawable": "100000.0"
-                    }),
-                    "spotClearinghouseState" => json!({ "balances": [] }),
-                    "userAbstraction" => json!("disabled"),
-                    "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                    | "historicalOrders" => json!([]),
-                    _ => json!({}),
+                let resp_json = if req_json.get("action").is_some() {
+                    json!({ "status": "ok", "response": { "type": "default" } })
+                } else {
+                    match req_type {
+                        "allPerpMetas" => json!([{
+                            "universe": [
+                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                            ]
+                        }]),
+                        "meta" => json!({
+                            "universe": [
+                                { "name": "BTC", "szDecimals": 4, "maxLeverage": 50, "onlyIsolated": false },
+                                { "name": "ETH", "szDecimals": 3, "maxLeverage": 25, "onlyIsolated": false }
+                            ]
+                        }),
+                        "spotMeta" => json!({
+                            "tokens": [{ "name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0, "tokenId": "0x00000000000000000000000000000000", "isCanonical": true }],
+                            "universe": []
+                        }),
+                        "perpDexs" => json!([null]),
+                        "clearinghouseState" => json!({
+                            "assetPositions": [],
+                            "crossMaintenanceMarginUsed": "0.0",
+                            "crossMarginSummary": { "accountValue": "100000.0", "totalMarginUsed": "0.0", "totalNtlPos": "0.0", "totalRawUsd": "100000.0" },
+                            "marginSummary": { "accountValue": "100000.0", "totalMarginUsed": "0.0", "totalNtlPos": "0.0", "totalRawUsd": "100000.0" },
+                            "time": 1_700_000_000_000u64,
+                            "withdrawable": "100000.0"
+                        }),
+                        "spotClearinghouseState" => json!({ "balances": [] }),
+                        "userAbstraction" => json!("disabled"),
+                        "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
+                        | "historicalOrders" => json!([]),
+                        _ => json!({}),
+                    }
                 };
                 let body = serde_json::to_vec(&resp_json).unwrap();
                 let header = format!(
@@ -324,7 +328,7 @@ where
 fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounted_feeds() {
     run_isolated_local_test(|| async {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join(".velo-testnet.sqlite3");
+        let risk_path = dir.path().join("risk.json");
         let state = MockState::new();
         let (bcast_tx, _) = tokio::sync::broadcast::channel::<String>(64);
         let (http_addr, http_task) = spawn_mock_http(Arc::clone(&state)).await;
@@ -354,8 +358,8 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 account_address: None,
                 vault_address: None,
             }),
-            intent_db_path: Some(db_path),
-            preopened_intent_db: None,
+            risk_config_store: Some(velo_storage::RiskConfigStore::new(risk_path)),
+            audit_log: None,
             max_order_notional: None,
             max_market_exposure: None,
             max_account_exposure: None,
@@ -405,7 +409,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_a,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
+                None,
                 tel_a.clone(),
             );
 
@@ -425,7 +429,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_b,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
+                None,
                 tel_b.clone(),
             );
 
@@ -445,7 +449,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_e,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                velod::engine_adapters::intent_store_from_db(ctx.intent_db.clone()),
+                None,
                 tel_e.clone(),
             );
 

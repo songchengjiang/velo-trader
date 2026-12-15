@@ -6047,17 +6047,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "smart-orders"
-version = "0.1.0"
-dependencies = [
- "nautilus-model",
- "rust_decimal",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7026,7 +7015,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smart-orders",
  "tempfile",
  "tokio",
  "ustr",
@@ -7173,7 +7161,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smart-orders",
  "tempfile",
  "thiserror",
  "tokio",

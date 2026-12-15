@@ -65,20 +65,6 @@
   const ErrorType = TypeError;
   const StrategyError = Error;
   const ignore = () => {};
-  const registerCommandSymbol = Symbol.for("velo.strategy.registerCommand");
-  const registeredTopLevelCommands = setPrototypeOf([], null);
-  let registrationLocked = false;
-  defineProperty(globalThis, registerCommandSymbol, {
-    value(spec) {
-      if (registrationLocked) {
-        throw new ErrorType("registerCommand must be called during strategy module load");
-      }
-      apply(arrayPush, registeredTopLevelCommands, [spec]);
-    },
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
   const executionHooks = freeze({
     __proto__: null,
     OrderAccepted: "on_order_event",
@@ -90,15 +76,12 @@
     PositionOpened: "on_position_event",
     PositionChanged: "on_position_event",
     PositionClosed: "on_position_event",
-    SmartOrderUpdated: "on_smart_order_event",
   });
   const names = [
     "on_start", "on_param_change", "on_quote", "on_trade", "on_book_deltas", "on_bar",
-    "on_order_event", "on_position_event", "on_smart_order_event", "on_stop",
+    "on_order_event", "on_position_event", "on_stop",
   ];
   const paramSpecFields = ["type", "default", "min", "max", "unit", "enum", "description"];
-  const commandArgSpecFields = ["type", "required", "default", "description"];
-  const readOnlyTradeMessage = "Strategy custom command is read-only until strategy is running with execution enabled";
   const paramChangeReadOnlyTradeMessage = "Strategy on_param_change is read-only and cannot submit trades";
   function makeReadOnlyTrade(message) {
     const deny = () => {
@@ -111,21 +94,14 @@
       take: deny,
       scale: deny,
       batch: deny,
-      twap: deny,
       trailing: deny,
       cancel: deny,
       amend: deny,
       cancelAll: deny,
-      cancelTwap: deny,
-      chase: deny,
-      swarm: deny,
-      localTwap: deny,
-      cancelAlgo: deny,
       close: deny,
       protect: deny,
     });
   }
-  const readOnlyTrade = makeReadOnlyTrade(readOnlyTradeMessage);
   const paramChangeReadOnlyTrade = makeReadOnlyTrade(paramChangeReadOnlyTradeMessage);
   const maxLogLines = 16;
   const maxLogLength = 512;
@@ -147,27 +123,6 @@
     event.ts_event = integerString(event.ts_event);
     event.ts_init = integerString(event.ts_init);
     freeze(event);
-  }
-
-  function normalizeBigInts(value) {
-    if (typeof value === "bigint") {
-      return integerString(value);
-    }
-    if (value === null || typeof value !== "object") {
-      return value;
-    }
-    if (isArray(value)) {
-      for (let i = 0; i < value.length; i++) {
-        value[i] = normalizeBigInts(value[i]);
-      }
-      return value;
-    }
-    const ks = keys(value);
-    for (let i = 0; i < ks.length; i++) {
-      const k = ks[i];
-      value[k] = normalizeBigInts(value[k]);
-    }
-    return value;
   }
 
   function freezeBookDeltas(event) {
@@ -277,87 +232,6 @@
       out[paramName] = clean;
     }
     return out;
-  }
-
-  function prepareCommands(declarative) {
-    registrationLocked = true;
-    const all = setPrototypeOf([], null);
-    for (let i = 0; i < registeredTopLevelCommands.length; i++) {
-      apply(arrayPush, all, [registeredTopLevelCommands[i]]);
-    }
-    if (declarative !== undefined) {
-      if (!isArray(declarative)) {
-        throw new ErrorType("Strategy commands must be an array");
-      }
-      for (let i = 0; i < declarative.length; i++) {
-        apply(arrayPush, all, [declarative[i]]);
-      }
-    }
-    const handlers = create(null);
-    const specs = setPrototypeOf([], null);
-    for (let i = 0; i < all.length; i++) {
-      const cmd = all[i];
-      requireObject(cmd, `Strategy command[${i}]`);
-      if (typeof cmd.name !== "string" || cmd.name.length === 0) {
-        throw new ErrorType(`Strategy command[${i}] name must be a non-empty string`);
-      }
-      if (typeof cmd.execute !== "function") {
-        throw new ErrorType(`Strategy command '${cmd.name}' execute must be a function`);
-      }
-      if (handlers[cmd.name] !== undefined) {
-        throw new ErrorType(`Duplicate strategy command name '${cmd.name}'`);
-      }
-      const spec = create(null);
-      spec.name = cmd.name;
-      if (cmd.description !== undefined) {
-        if (typeof cmd.description !== "string") {
-          throw new ErrorType(`Strategy command '${cmd.name}' description must be a string`);
-        }
-        spec.description = cmd.description;
-      }
-      if (cmd.args !== undefined) {
-        requireObject(cmd.args, `Strategy command '${cmd.name}' args`);
-        const argsOut = create(null);
-        const argNames = keys(cmd.args);
-        for (let j = 0; j < argNames.length; j++) {
-          const argName = argNames[j];
-          const argSpec = cmd.args[argName];
-          const argLabel = `Strategy command '${cmd.name}' arg '${argName}'`;
-          requireObject(argSpec, argLabel);
-          const argFields = keys(argSpec);
-          for (let k = 0; k < argFields.length; k++) {
-            if (!apply(arrayIncludes, commandArgSpecFields, [argFields[k]])) {
-              throw new ErrorType(`Unknown field '${argFields[k]}' in ${argLabel}`);
-            }
-          }
-          if (typeof argSpec.type !== "string") {
-            throw new ErrorType(`${argLabel} type must be a string`);
-          }
-          const cleanArg = create(null);
-          cleanArg.type = argSpec.type;
-          if (argSpec.required !== undefined) {
-            if (typeof argSpec.required !== "boolean") {
-              throw new ErrorType(`${argLabel} required must be a boolean`);
-            }
-            cleanArg.required = argSpec.required;
-          }
-          if (argSpec.default !== undefined) {
-            cleanArg.default = validateParamPrimitive(argSpec.default, `${argLabel} default`);
-          }
-          if (argSpec.description !== undefined) {
-            if (typeof argSpec.description !== "string") {
-              throw new ErrorType(`${argLabel} description must be a string`);
-            }
-            cleanArg.description = argSpec.description;
-          }
-          argsOut[argName] = cleanArg;
-        }
-        spec.args = argsOut;
-      }
-      handlers[cmd.name] = cmd.execute;
-      apply(arrayPush, specs, [spec]);
-    }
-    return { handlers, specs };
   }
 
   function prepareIndicators(declarations) {
@@ -625,7 +499,6 @@
     }
     const indicators = prepareIndicators(strategy.indicators);
     const paramSpecs = prepareParams(strategy.params);
-    const commands = prepareCommands(strategy.commands);
     let mainBarType;
 
     let liveParams = freeze(create(null));
@@ -750,7 +623,7 @@
         validateInteger(query.page, "query page");
         validateInteger(query.from_ms, "query from_ms");
         validateInteger(query.to_ms, "query to_ms");
-        if (apply(arrayIncludes, ["instrument", "quote", "leverage", "twap", "funding"], [query.kind])) {
+        if (apply(arrayIncludes, ["instrument", "quote", "leverage", "funding"], [query.kind])) {
           const name = query.instrument;
           const id = name === undefined && routing.single
             ? routing.table[0]
@@ -778,7 +651,7 @@
           if (!active) {
             throw new StrategyError("Strategy trades require the current callback context");
           }
-          if (name === "on_stop" && kind !== "cancel" && kind !== "cancel_algo") {
+          if (name === "on_stop" && kind !== "cancel") {
             throw new StrategyError("Strategy on_stop may only cancel a specific order");
           }
 
@@ -839,34 +712,23 @@
         fills: (options) => request({ kind: "fills" }, options),
         funding: (options) => request({ kind: "funding" }, options),
         leverage: (instrument) => request({ kind: "leverage", instrument }),
-        twap: (instrument) => request({ kind: "twap", instrument }),
-        algos: (instrument) => request({ kind: "algos", instrument }),
         status: () => request({ kind: "status" }),
         pending: () => request({ kind: "pending" }),
         risk: () => request({ kind: "risk" }),
       });
-      const isReadOnlyCommand = name === "__invoke_command" && details?.allow_trades !== true;
       ctx.trade = name === "__update_params"
         ? paramChangeReadOnlyTrade
-        : isReadOnlyCommand
-          ? readOnlyTrade
-          : freeze({
+        : freeze({
         market: (options) => submitTrade("market", ["side", "amount", "slippage_bps", "sl", "tp", "reduce_only"], options),
         limit: (options) => submitTrade("limit", ["side", "amount", "price", "tif", "sl", "tp", "reduce_only"], options),
         stop: (options) => submitTrade("stop", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
         take: (options) => submitTrade("take", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
         scale: (options) => submitTrade("scale", ["side", "amount", "slices", "from", "to", "cubic", "reduce_only"], options),
         batch: (options) => submitBatchTrade(options),
-        twap: (options) => submitTrade("twap", ["side", "amount", "minutes", "randomize", "reduce_only"], options),
         trailing: (options) => submitTrade("trailing", ["side", "amount", "distance", "activation_price", "reduce_only"], options),
         cancel: (options) => submitTrade("cancel", ["order_id"], options),
         amend: (options) => submitTrade("amend", ["order_id", "price", "amount"], options),
         cancelAll: (options) => submitTrade("cancel_all", [], options),
-        cancelTwap: (options) => submitTrade("cancel_twap", ["twap_id"], options),
-        chase: (options) => submitTrade("chase", ["side", "amount", "target", "duration_ms", "repeg_threshold_ticks", "reduce_only"], options),
-        swarm: (options) => submitTrade("swarm", ["side", "amount", "slices", "irregular", "seed", "duration_ms", "limit_price", "reduce_only"], options),
-        localTwap: (options) => submitTrade("local_twap", ["side", "amount", "slices", "duration_ms", "limit_price", "reduce_only"], options),
-        cancelAlgo: (options) => submitTrade("cancel_algo", ["parent_id"], options),
         close: (options) => submitTrade("close", ["amount"], options),
         protect: (options) => submitTrade("protect", ["amount", "sl", "tp"], options),
       });
@@ -892,39 +754,10 @@
             throw err;
           }
         }
-        if (name === "__invoke_command") {
-          const handler = commands.handlers[event];
-          if (handler === undefined) {
-            throw new StrategyError(`Unknown strategy command '${event}'`);
-          }
-          const argsObj = freezeNullRecord(details?.args);
-          const rawResult = apply(handler, strategy, [ctx, argsObj]);
-          active = false;
-          synchronous(rawResult, `Strategy command '${event}'`);
-          runMicrotasks();
-          let serializedData;
-          if (rawResult === undefined) {
-            serializedData = "null";
-          } else {
-            serializedData = stringify(rawResult);
-            if (serializedData === undefined) {
-              throw new ErrorType(`Strategy command '${event}' must return a JSON-serializable value`);
-            }
-          }
-          return [serializedData, logs];
-        }
         if (event !== undefined) {
           if (!isFrozen(event)) {
-            if (name === "on_smart_order_event") {
-              if (event.parent != null && typeof event.parent === "object") {
-                normalizeBigInts(event.parent);
-                freeze(event.parent);
-              }
-              freeze(event);
-            } else {
-              if (name === "on_book_deltas") freezeBookDeltas(event);
-              freezeTimedEvent(event);
-            }
+            if (name === "on_book_deltas") freezeBookDeltas(event);
+            freezeTimedEvent(event);
           }
           indicators.update(name, event);
         }
@@ -946,13 +779,12 @@
 
     const hasExecutionCallbacks =
       hooks.on_order_event !== undefined ||
-      hooks.on_position_event !== undefined ||
-      hooks.on_smart_order_event !== undefined;
+      hooks.on_position_event !== undefined;
     return [invoke, {
       quote: hooks.on_quote !== undefined,
       trade: hooks.on_trade !== undefined,
       book_deltas: hooks.on_book_deltas !== undefined,
       bar: hooks.on_bar !== undefined,
-    }, indicators.subscriptions, stringify(indicators.native), hasExecutionCallbacks, stringify(paramSpecs), stringify(commands.specs)];
+    }, indicators.subscriptions, stringify(indicators.native), hasExecutionCallbacks, stringify(paramSpecs)];
   };
 })();

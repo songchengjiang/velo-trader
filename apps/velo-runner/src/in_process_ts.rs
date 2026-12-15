@@ -38,10 +38,8 @@ use velo_command::{
     strategy_wire::{Session, build_bar_type_table},
 };
 use velo_engine_core::{
-    backtest_host::SharedReplaySmartOrders,
     backtest_strategy_core::{
-        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,
-        bounded_message,
+        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
     },
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
@@ -63,13 +61,9 @@ struct SessionTrades {
 }
 type QueuedTradeList = Rc<SessionTrades>;
 
-type SharedStrategySmartOrders = Rc<RefCell<Option<(SharedReplaySmartOrders, u64, u64)>>>;
-
 struct InProcessChannel {
     cache_rc: Rc<RefCell<Cache>>,
-    strategy_id: StrategyId,
     instrument: InstrumentAny,
-    smart_orders: SharedStrategySmartOrders,
     emitted_trades: QueuedTradeList,
     next_id: u32,
     pending_trade_limit: usize,
@@ -78,17 +72,13 @@ struct InProcessChannel {
 impl InProcessChannel {
     fn new(
         cache_rc: Rc<RefCell<Cache>>,
-        strategy_id: StrategyId,
         instrument: InstrumentAny,
-        smart_orders: SharedStrategySmartOrders,
         emitted_trades: QueuedTradeList,
         pending_trade_limit: usize,
     ) -> Self {
         Self {
             cache_rc,
-            strategy_id,
             instrument,
-            smart_orders,
             emitted_trades,
             next_id: 1,
             pending_trade_limit,
@@ -111,16 +101,7 @@ impl StrategyHostChannel for InProcessChannel {
 
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let cache = self.cache_rc.borrow();
-        let smart_orders_slot = self.smart_orders.borrow();
-        let so_ctx = smart_orders_slot
-            .as_ref()
-            .map(|(so, owner_epoch, run_epoch)| (so, self.strategy_id, *owner_epoch, *run_epoch));
-        let result = match answer_backtest_query_with_smart_orders(
-            &self.instrument,
-            query,
-            Some(&cache),
-            so_ctx,
-        ) {
+        let result = match answer_backtest_query(&self.instrument, query, Some(&cache)) {
             Ok(data) => StrategyQueryResult::Ok { data },
             Err(error) => StrategyQueryResult::Error { error },
         };
@@ -289,12 +270,9 @@ impl InProcessBacktestStepHandlerFactory {
             session_id: session.session_id,
             ..Default::default()
         });
-        let smart_orders: SharedStrategySmartOrders = Rc::new(RefCell::new(None));
         let channel_impl = Rc::new(RefCell::new(InProcessChannel::new(
             Rc::clone(&cache_rc),
-            self.strategy_id,
             self.instrument.clone(),
-            Rc::clone(&smart_orders),
             Rc::clone(&emitted_trades),
             self.pending_trade_limit,
         )));
@@ -330,12 +308,10 @@ impl InProcessBacktestStepHandlerFactory {
         let declared_schema = runtime.param_schema().clone();
         let default_params = runtime.params().clone();
         let param_version = runtime.param_version();
-        let commands = runtime.commands().to_vec();
         self.status_tx.send_modify(|s| {
             s.param_version = param_version;
             s.params = default_params;
             s.param_schema = declared_schema.clone();
-            s.commands = commands;
         });
 
         let initial_params = match coerce_cli_params(&declared_schema, &self.initial_raw_params) {
@@ -378,7 +354,6 @@ impl InProcessBacktestStepHandlerFactory {
             _staged: self.staged,
             runtime,
             emitted_trades,
-            smart_orders,
             tokio_rt,
             core: BacktestStrategyCore::new(self.strategy_id, self.instrument),
             callbacks: subscribed,
@@ -396,7 +371,6 @@ impl InProcessBacktestStepHandlerFactory {
                 let resolved_params = handler.runtime.params().clone();
                 let resolved_version = handler.runtime.param_version();
                 let resolved_schema = handler.runtime.param_schema().clone();
-                let resolved_commands = handler.runtime.commands().to_vec();
                 handler.core.set_startup_commands(start_cmds);
                 handler
                     .core
@@ -405,7 +379,6 @@ impl InProcessBacktestStepHandlerFactory {
                         s.param_version = resolved_version;
                         s.params = resolved_params;
                         s.param_schema = resolved_schema;
-                        s.commands = resolved_commands;
                     });
             }
             Err(err) => {
@@ -467,7 +440,6 @@ pub struct InProcessBacktestStepHandler {
     // Drop order: `runtime` drops on `BacktestEngine`'s OS thread BEFORE `tokio_rt` and `_staged`.
     runtime: StrategyRuntime,
     emitted_trades: QueuedTradeList,
-    smart_orders: SharedStrategySmartOrders,
     tokio_rt: tokio::runtime::Runtime,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
@@ -640,15 +612,6 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         self.core.take_startup_commands()
     }
 
-    fn attach_replay_smart_orders(
-        &mut self,
-        smart_orders: SharedReplaySmartOrders,
-        owner_epoch: u64,
-        run_epoch: u64,
-    ) {
-        *self.smart_orders.borrow_mut() = Some((smart_orders, owner_epoch, run_epoch));
-    }
-
     fn on_step_with_cache(
         &mut self,
         input: BacktestStepInput,
@@ -659,8 +622,6 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         }
         self.core
             .observe_outcomes(&input.rejected_commands, &input.execution_events);
-        self.core
-            .observe_smart_order_outcomes(&input.smart_order_outcomes);
 
         let mut all_commands = self.core.take_startup_commands();
 
@@ -983,9 +944,7 @@ mod tests {
             });
             let channel: SharedChannel = Rc::new(RefCell::new(InProcessChannel::new(
                 Rc::default(),
-                StrategyId::from("VELO-RESTART-101"),
                 instrument.clone(),
-                Rc::default(),
                 queue.clone(),
                 8,
             )));

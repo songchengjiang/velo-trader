@@ -95,10 +95,6 @@ impl LiveNodeHost {
         };
         if cfg.live_options.connect_execution {
             risk_gate.set_orphan_reconcile_required(true);
-            let settings = risk_gate.settings();
-            if settings.max_market_exposure.is_some() || settings.max_account_exposure.is_some() {
-                risk_gate.set_twap_reconcile_required(true);
-            }
         }
 
         let mut node_config = LiveNodeConfig {
@@ -205,21 +201,14 @@ impl LiveNodeHost {
             market_gate: registration.market_gate,
             live_execution_enabled: live_options.connect_execution,
             paper_manual_quotes: false,
-            paper_read_only_extension: false,
-            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
-            strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
-            defer_smart_order_recovery: cfg.defer_risk_limit_commit,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
             close_receipt_wait: CLOSE_RECEIPT_WAIT,
-            smart_order_manager: Rc::new(RefCell::new(None)),
-            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
-            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -442,21 +431,14 @@ impl LiveNodeHost {
             market_gate,
             live_execution_enabled: false,
             paper_manual_quotes: true,
-            paper_read_only_extension: !offline,
-            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
-            strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
-            defer_smart_order_recovery: false,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
             close_receipt_wait: CLOSE_RECEIPT_WAIT,
-            smart_order_manager: Rc::new(RefCell::new(None)),
-            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
-            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })
@@ -685,21 +667,14 @@ impl LiveNodeHost {
             market_gate: None,
             live_execution_enabled: connect_execution,
             paper_manual_quotes: false,
-            paper_read_only_extension: false,
-            strategy_native_twaps: Rc::new(RefCell::new(HashMap::new())),
-            strategy_pending_native_twaps: Rc::new(RefCell::new(HashMap::new())),
             reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
             last_reconcile_error: Rc::new(RefCell::new(None)),
             nuke_state,
-            defer_smart_order_recovery: defer_risk_limit_commit,
             initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
             startup_deadline: None,
             nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
             close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
             close_receipt_wait: CLOSE_RECEIPT_WAIT,
-            smart_order_manager: Rc::new(RefCell::new(None)),
-            active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
-            order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
         };
 
         Ok(Self { node, ctx })

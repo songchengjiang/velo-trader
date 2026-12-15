@@ -1,9 +1,12 @@
 use super::*;
+use std::collections::{HashSet, VecDeque};
+
 use crate::{
     backtest_strategy_core::plan_backtest_trade,
     bridge::{BacktestStepInput, BacktestStepOutput},
     risk_gate::ProposedRiskOrder,
 };
+use nautilus_common::cache::Cache;
 use nautilus_model::{
     data::{BookOrder, OrderBookDelta, OrderBookDeltas},
     enums::BookAction,
@@ -553,7 +556,6 @@ fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
             handler: Box::new(BuyOnce(id, books.instrument().clone())),
         },
         telemetry: BridgeTelemetry::default(),
-        activation_gate: MountActivationGate::committed(),
     });
     let mut host = BacktestHostHandle::spawn_with_options(
         test_simulated_venue_spec(venue, balance),
@@ -629,7 +631,6 @@ fn run_pair(markets: &[&str], chunk_frames: usize, closes: &[[f64; 2]]) -> Backt
                 handler: Box::new(BuyOnce(strategy_id, instrument.clone())),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: MountActivationGate::committed(),
         });
     }
     let mut host = BacktestHostHandle::spawn_with_options(
@@ -747,7 +748,6 @@ fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
                     handler,
                 },
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: MountActivationGate::committed(),
             });
         }
         let mut spec = test_simulated_venue_spec(venue, balance);
@@ -880,7 +880,6 @@ fn review_missing_both_funding_inputs_must_fail_if_open_at_delayed_settlement() 
                 handler: Box::new(BuyBeforeDelayedFunding(id, books.instrument().clone())),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: MountActivationGate::committed(),
         });
         let mut host =
             BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
@@ -953,7 +952,6 @@ fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
                 handler: Box::new(BuyBeforeDelayedFunding(id, instrument)),
             },
             telemetry: BridgeTelemetry::default(),
-            activation_gate: MountActivationGate::committed(),
         });
         let mut host =
             BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)

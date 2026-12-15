@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io,
     path::Path,
     sync::{
@@ -23,10 +23,10 @@ use tokio::{
 };
 use velo_command::{
     ipc::LocalConnection,
-    protocol::{CommandError, Environment, StrategyCommandExecution},
+    protocol::{CommandError, Environment},
     strategy::{
         StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
-        StrategyState, StrategyStatus, StrategyTrade, StrategyTradeResult,
+        StrategyState, StrategyStatus, StrategyTrade,
     },
     strategy_wire::{
         AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, build_bar_type_table,
@@ -34,30 +34,25 @@ use velo_command::{
 };
 use velo_engine_core::{
     backtest_strategy_core::{
-        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query_with_smart_orders,
-        bounded_message,
+        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
     },
     strategy_staging::StagedStrategy,
 };
-use velod::{
-    backtest_host::{SharedReplaySmartOrders, with_thread_replay_smart_orders},
-    bridge::{
-        BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
-        BridgeSubscriptions, BufferedStrategyCommand,
-    },
+use velod::bridge::{
+    BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput,
+    BridgeSubscriptions, BufferedStrategyCommand,
 };
 
 use super::{
     CALLBACK_TIMEOUT,
     process::{WireHostHandshake, kill_child, spawn_and_handshake},
     registry::{
-        ReplayHostControl, StartupCancel, classify_command_error, classify_param_error, error,
-        is_active, is_fatal_guard_fault, send_shared_reply,
+        ReplayHostControl, StartupCancel, classify_param_error, error, is_active,
+        is_fatal_guard_fault, send_shared_reply,
     },
 };
 
 type ParamUpdateResult = (u64, BTreeMap<String, Value>, Vec<String>);
-type CommandInvocationResult = (Value, Vec<String>, Vec<(u32, Option<u32>, StrategyTrade)>);
 
 struct SubprocessWireConn {
     child: Child,
@@ -68,38 +63,15 @@ struct SubprocessWireConn {
 struct SubprocessWireHost {
     inner: Option<SubprocessWireConn>,
     runtime: Option<tokio::runtime::Runtime>,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-    smart_orders_allowed: bool,
-    smart_orders_attached: bool,
     instrument: InstrumentAny,
 }
 
-#[expect(clippy::too_many_arguments)]
 fn answer_subprocess_replay_query(
     instrument: &InstrumentAny,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-    smart_orders_allowed: bool,
-    smart_orders_attached: bool,
     query: StrategyQuery,
     cache: Option<&Cache>,
 ) -> StrategyQueryResult {
-    if !smart_orders_allowed && query.is_smart_order() {
-        return StrategyQueryResult::Error {
-            error: velo_engine_core::backtest_strategy_core::smart_orders_disabled_error(),
-        };
-    }
-    let res = with_thread_replay_smart_orders(|thread_so| {
-        let ctx = smart_orders_attached
-            .then_some(thread_so)
-            .flatten()
-            .map(|so| (so, strategy_id, owner_epoch, run_epoch));
-        answer_backtest_query_with_smart_orders(instrument, query, cache, ctx)
-    });
-    match res {
+    match answer_backtest_query(instrument, query, cache) {
         Ok(data) => StrategyQueryResult::Ok { data },
         Err(error) => StrategyQueryResult::Error { error },
     }
@@ -137,11 +109,6 @@ impl SubprocessWireHost {
                 .as_mut()
                 .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
             let instrument = &self.instrument;
-            let strategy_id = self.strategy_id;
-            let owner_epoch = self.owner_epoch;
-            let run_epoch = self.run_epoch;
-            let smart_orders_allowed = self.smart_orders_allowed;
-            let smart_orders_attached = self.smart_orders_attached;
             rt.block_on(async move {
                 let exchange = async {
                     conn.writer
@@ -170,16 +137,7 @@ impl SubprocessWireHost {
                                 queued_trades.push((id, after, trade));
                             }
                             WireReply::Query { id, query } => {
-                                let result = answer_subprocess_replay_query(
-                                    instrument,
-                                    strategy_id,
-                                    owner_epoch,
-                                    run_epoch,
-                                    smart_orders_allowed,
-                                    smart_orders_attached,
-                                    query,
-                                    cache,
-                                );
+                                let result = answer_subprocess_replay_query(instrument, query, cache);
                                 let send_res = conn
                                     .writer
                                     .write_request(&WireRequest::QueryResult { id, result })
@@ -203,9 +161,7 @@ impl SubprocessWireHost {
                                     Err(err) => return Err(io::Error::other(err)),
                                 }
                             }
-                            WireReply::Ready { .. }
-                            | WireReply::ParamsUpdated { .. }
-                            | WireReply::CommandCompleted { .. } => {
+                            WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
                                 return Err(io::Error::other("Unexpected control reply during callback"));
                             }
                         }
@@ -249,11 +205,6 @@ impl SubprocessWireHost {
             .as_mut()
             .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
         let instrument = &self.instrument;
-        let strategy_id = self.strategy_id;
-        let owner_epoch = self.owner_epoch;
-        let run_epoch = self.run_epoch;
-        let smart_orders_allowed = self.smart_orders_allowed;
-        let smart_orders_attached = self.smart_orders_attached;
         rt.block_on(async move {
             conn.writer
                 .write_request(&WireRequest::UpdateParams {
@@ -284,16 +235,7 @@ impl SubprocessWireHost {
                         return Ok(Err(classify_param_error(message)));
                     }
                     WireReply::Query { id, query } => {
-                        let result = answer_subprocess_replay_query(
-                            instrument,
-                            strategy_id,
-                            owner_epoch,
-                            run_epoch,
-                            smart_orders_allowed,
-                            smart_orders_attached,
-                            query,
-                            cache,
-                        );
+                        let result = answer_subprocess_replay_query(instrument, query, cache);
                         conn.writer
                             .write_request(&WireRequest::QueryResult { id, result })
                             .await
@@ -302,153 +244,6 @@ impl SubprocessWireHost {
                     _ => {
                         return Err(io::Error::other(
                             "Unexpected reply during replay param update",
-                        ));
-                    }
-                }
-            }
-        })
-    }
-
-    fn exchange_invoke_command(
-        &mut self,
-        command: String,
-        args: BTreeMap<String, Value>,
-        allow_trades: bool,
-        cache: Option<&Cache>,
-    ) -> io::Result<Result<CommandInvocationResult, CommandError>> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Strategy wire runtime is closed"))?;
-        let conn = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
-        let instrument = &self.instrument;
-        let strategy_id = self.strategy_id;
-        let owner_epoch = self.owner_epoch;
-        let run_epoch = self.run_epoch;
-        let smart_orders_allowed = self.smart_orders_allowed;
-        let smart_orders_attached = self.smart_orders_attached;
-        rt.block_on(async move {
-            conn.writer
-                .write_request(&WireRequest::InvokeCommand {
-                    command,
-                    args,
-                    allow_trades,
-                })
-                .await
-                .map_err(io::Error::other)?;
-            let mut queued_trades = Vec::new();
-            loop {
-                let reply = conn
-                    .reader
-                    .read_reply()
-                    .await
-                    .map_err(io::Error::other)?
-                    .ok_or_else(|| {
-                        io::Error::other("Strategy host exited during custom command")
-                    })?;
-                match reply {
-                    WireReply::CommandCompleted { data, logs } => {
-                        return Ok(Ok((data, logs, queued_trades)));
-                    }
-                    WireReply::Failed { message } => {
-                        let fatal = is_fatal_guard_fault(&message)
-                            || matches!(conn.child.try_wait(), Ok(Some(_)));
-                        if fatal {
-                            return Err(io::Error::other(message));
-                        }
-                        if !queued_trades.is_empty() {
-                            let cancel_err = error(
-                                "strategy_command_failed",
-                                "Canceled because custom command failed before returning",
-                            );
-                            let mut to_cancel: VecDeque<u32> =
-                                queued_trades.into_iter().map(|(id, _, _)| id).collect();
-                            while let Some(id) = to_cancel.pop_front() {
-                                conn.writer
-                                    .write_request(&WireRequest::TradeResult {
-                                        id,
-                                        result: StrategyTradeResult::Error {
-                                            error: cancel_err.clone(),
-                                        },
-                                    })
-                                    .await
-                                    .map_err(io::Error::other)?;
-                                loop {
-                                    let settle_reply = conn
-                                        .reader
-                                        .read_reply()
-                                        .await
-                                        .map_err(io::Error::other)?
-                                        .ok_or_else(|| {
-                                            io::Error::other(
-                                                "Strategy host exited while canceling custom command trade",
-                                            )
-                                        })?;
-                                    match settle_reply {
-                                        WireReply::Completed { .. } => break,
-                                        WireReply::Trade { id: follow_id, .. } => {
-                                            to_cancel.push_back(follow_id);
-                                        }
-                                        WireReply::Query { id: qid, query } => {
-                                            let result = answer_subprocess_replay_query(
-                                                instrument,
-                                                strategy_id,
-                                                owner_epoch,
-                                                run_epoch,
-                                                smart_orders_allowed,
-                                                smart_orders_attached,
-                                                query,
-                                                cache,
-                                            );
-                                            conn.writer
-                                                .write_request(&WireRequest::QueryResult {
-                                                    id: qid,
-                                                    result,
-                                                })
-                                                .await
-                                                .map_err(io::Error::other)?;
-                                        }
-                                        WireReply::Failed {
-                                            message: settle_err,
-                                        } => {
-                                            return Err(io::Error::other(settle_err));
-                                        }
-                                        _ => {
-                                            return Err(io::Error::other(
-                                                "Unexpected reply while canceling failed custom command trade",
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(Err(classify_command_error(message)));
-                    }
-                    WireReply::Trade { id, trade, after } => {
-                        queued_trades.push((id, after, trade));
-                    }
-                    WireReply::Query { id, query } => {
-                        let result = answer_subprocess_replay_query(
-                            instrument,
-                            strategy_id,
-                            owner_epoch,
-                            run_epoch,
-                            smart_orders_allowed,
-                            smart_orders_attached,
-                            query,
-                            cache,
-                        );
-                        conn.writer
-                            .write_request(&WireRequest::QueryResult { id, result })
-                            .await
-                            .map_err(io::Error::other)?;
-                    }
-                    _ => {
-                        return Err(io::Error::other(
-                            "Unexpected reply during replay custom command",
                         ));
                     }
                 }
@@ -512,8 +307,6 @@ pub struct SubprocessBacktestStepHandler {
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
-    run_epoch: u64,
-    smart_orders_allowed: bool,
     status_tx: watch::Sender<StrategyStatus>,
     paused: Arc<AtomicBool>,
     control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
@@ -671,9 +464,6 @@ impl SubprocessBacktestStepHandler {
                 .map_err(|e| io::Error::other(e.message))?;
             indicator_bars.insert(period.clone(), bt);
         }
-        let registered_commands = handshake.commands;
-        let smart_orders_allowed = handshake.smart_orders_allowed;
-        let run_epoch = status_tx.borrow().run_epoch.max(1);
 
         let subscribed = StrategyMarketCallbacks {
             quote: callbacks.quote || indicators.inputs.quote,
@@ -691,11 +481,6 @@ impl SubprocessBacktestStepHandler {
                 writer: handshake.writer,
             }),
             runtime: Some(runtime),
-            strategy_id,
-            owner_epoch: 1,
-            run_epoch,
-            smart_orders_allowed,
-            smart_orders_attached: false,
             instrument: instrument.clone(),
         };
 
@@ -703,19 +488,15 @@ impl SubprocessBacktestStepHandler {
             s.param_version = 1;
             s.params = initial_params.clone();
             s.param_schema = param_schema;
-            s.commands = registered_commands;
         });
 
         let mut handler = Self {
             warming_up: false,
             _staged: staged,
             host,
-            core: BacktestStrategyCore::new(strategy_id, instrument)
-                .with_smart_orders_allowed(smart_orders_allowed),
+            core: BacktestStrategyCore::new(strategy_id, instrument),
             callbacks: subscribed,
             execution_callbacks,
-            run_epoch,
-            smart_orders_allowed,
             status_tx,
             paused,
             control_rx,
@@ -857,27 +638,8 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         self.core.take_startup_commands()
     }
 
-    fn run_epoch(&self) -> u64 {
-        self.run_epoch
-    }
-
-    fn smart_orders_allowed(&self) -> bool {
-        self.smart_orders_allowed
-    }
-
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
-    }
-
-    fn attach_replay_smart_orders(
-        &mut self,
-        _smart_orders: SharedReplaySmartOrders,
-        owner_epoch: u64,
-        run_epoch: u64,
-    ) {
-        self.host.owner_epoch = owner_epoch;
-        self.host.run_epoch = run_epoch;
-        self.host.smart_orders_attached = true;
     }
 
     fn on_step_with_cache(
@@ -893,8 +655,6 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         // cleanly as soon as the strategy resumes (or finishes).
         self.core
             .observe_outcomes(&input.rejected_commands, &input.execution_events);
-        self.core
-            .observe_smart_order_outcomes(&input.smart_order_outcomes);
         if self.paused.load(Ordering::Acquire) {
             return BacktestStepOutput::default();
         }
@@ -929,12 +689,9 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
             }
         }
 
-        // 1. Deliver execution events (fills / position changes / smart-order updates from Phase A) FIRST
+        // 1. Deliver execution events (fills / position changes from Phase A) FIRST
         if self.execution_callbacks {
             for ev in input.execution_events {
-                if ev.is_smart_order_event() && !self.smart_orders_allowed {
-                    continue;
-                }
                 match self.run_callback_sync(
                     WireRequest::Execution(Box::new(ev)),
                     Some(cache),
@@ -1083,142 +840,53 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         self.on_finish_with_context(trailing_exec_events, Vec::new());
     }
 
-    fn poll_controls(&mut self, cache: &Cache, ts_ns: u64) -> BacktestStepOutput {
+    fn poll_controls(&mut self, cache: &Cache, _ts_ns: u64) -> BacktestStepOutput {
         if self.finished {
             while let Some(ctrl) = self.control_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                match ctrl {
-                    ReplayHostControl::UpdateParams { reply, .. } => send_shared_reply(
-                        &reply,
-                        Err(error(
-                            "strategy_control_unavailable",
-                            "Replay strategy has already finished",
-                        )),
-                    ),
-                    ReplayHostControl::InvokeCommand { reply, .. } => send_shared_reply(
-                        &reply,
-                        Err(error(
-                            "strategy_control_unavailable",
-                            "Replay strategy has already finished",
-                        )),
-                    ),
-                }
+                let ReplayHostControl::UpdateParams { reply, .. } = ctrl;
+                send_shared_reply(
+                    &reply,
+                    Err(error(
+                        "strategy_control_unavailable",
+                        "Replay strategy has already finished",
+                    )),
+                );
             }
             return BacktestStepOutput::default();
         }
-        let mut all_commands = Vec::new();
+        let all_commands = Vec::new();
         while let Some(ctrl) = self.control_rx.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            match ctrl {
-                ReplayHostControl::UpdateParams {
-                    updates,
-                    expected_version,
-                    reply,
-                } => match self
-                    .host
-                    .exchange_update_params(updates, expected_version, Some(cache))
-                {
-                    Ok(Ok((version, params, logs))) => {
-                        self.core.publish_status(&self.status_tx, logs, |s| {
-                            s.param_version = version;
-                            s.params = params;
-                        });
-                        send_shared_reply(&reply, Ok(self.status_tx.borrow().clone()));
-                    }
-                    Ok(Err(cmd_err)) => {
-                        send_shared_reply(&reply, Err(cmd_err));
-                    }
-                    Err(io_err) => {
-                        let msg = io_err.to_string();
-                        self.finished = true;
-                        self.status_tx.send_modify(|s| {
-                            s.state = StrategyState::Faulted;
-                            s.last_error = Some(bounded_message(&msg));
-                        });
-                        send_shared_reply(
-                            &reply,
-                            Err(error("strategy_control_failed", msg.clone())),
-                        );
-                        return BacktestStepOutput {
-                            commands: all_commands,
-                            faulted: Some(msg),
-                        };
-                    }
-                },
-                ReplayHostControl::InvokeCommand {
-                    command,
-                    args,
-                    allow_trades,
-                    reply,
-                } => {
-                    match self.host.exchange_invoke_command(
-                        command.clone(),
-                        args,
-                        allow_trades,
-                        Some(cache),
-                    ) {
-                        Ok(Ok((data, mut logs, queued_trades))) => {
-                            if !queued_trades.is_empty() {
-                                match self.enqueue_and_drain_trades_with_cancel(
-                                    queued_trades,
-                                    Some(cache),
-                                    ts_ns,
-                                    None,
-                                ) {
-                                    Ok((drain_logs, cmds)) => {
-                                        logs.extend(drain_logs);
-                                        all_commands.extend(cmds);
-                                    }
-                                    Err(io_err) => {
-                                        let msg = io_err.to_string();
-                                        self.finished = true;
-                                        self.status_tx.send_modify(|s| {
-                                            s.state = StrategyState::Faulted;
-                                            s.last_error = Some(bounded_message(&msg));
-                                        });
-                                        send_shared_reply(
-                                            &reply,
-                                            Err(error("strategy_control_failed", msg.clone())),
-                                        );
-                                        return BacktestStepOutput {
-                                            commands: all_commands,
-                                            faulted: Some(msg),
-                                        };
-                                    }
-                                }
-                            }
-                            self.core
-                                .publish_status(&self.status_tx, logs.clone(), |_| {});
-                            let snap = self.status_tx.borrow();
-                            send_shared_reply(
-                                &reply,
-                                Ok(StrategyCommandExecution {
-                                    run_id: snap.run_id.clone(),
-                                    version: snap.version.clone(),
-                                    command,
-                                    data,
-                                    logs,
-                                }),
-                            );
-                        }
-                        Ok(Err(cmd_err)) => {
-                            send_shared_reply(&reply, Err(cmd_err));
-                        }
-                        Err(io_err) => {
-                            let msg = io_err.to_string();
-                            self.finished = true;
-                            self.status_tx.send_modify(|s| {
-                                s.state = StrategyState::Faulted;
-                                s.last_error = Some(bounded_message(&msg));
-                            });
-                            send_shared_reply(
-                                &reply,
-                                Err(error("strategy_control_failed", msg.clone())),
-                            );
-                            return BacktestStepOutput {
-                                commands: all_commands,
-                                faulted: Some(msg),
-                            };
-                        }
-                    }
+            let ReplayHostControl::UpdateParams {
+                updates,
+                expected_version,
+                reply,
+            } = ctrl;
+            match self
+                .host
+                .exchange_update_params(updates, expected_version, Some(cache))
+            {
+                Ok(Ok((version, params, logs))) => {
+                    self.core.publish_status(&self.status_tx, logs, |s| {
+                        s.param_version = version;
+                        s.params = params;
+                    });
+                    send_shared_reply(&reply, Ok(self.status_tx.borrow().clone()));
+                }
+                Ok(Err(cmd_err)) => {
+                    send_shared_reply(&reply, Err(cmd_err));
+                }
+                Err(io_err) => {
+                    let msg = io_err.to_string();
+                    self.finished = true;
+                    self.status_tx.send_modify(|s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(&msg));
+                    });
+                    send_shared_reply(&reply, Err(error("strategy_control_failed", msg.clone())));
+                    return BacktestStepOutput {
+                        commands: all_commands,
+                        faulted: Some(msg),
+                    };
                 }
             }
         }
@@ -1261,9 +929,6 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         }
         if self.execution_callbacks {
             for ev in trailing_exec_events {
-                if ev.is_smart_order_event() && !self.smart_orders_allowed {
-                    continue;
-                }
                 if let Ok((logs, _)) =
                     self.run_callback_sync(WireRequest::Execution(Box::new(ev)), None, 0)
                 {

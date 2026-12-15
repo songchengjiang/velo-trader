@@ -33,11 +33,8 @@ use velo_command::{
 };
 
 use crate::{
-    backtest_host::{SharedReplaySmartOrders, validate_historical_instrument},
-    bridge::{
-        BacktestActionReceipt, BacktestCommandRejection, BacktestSmartOrderOutcome,
-        BufferedStrategyCommand,
-    },
+    backtest_host::validate_historical_instrument,
+    bridge::{BacktestActionReceipt, BacktestCommandRejection, BufferedStrategyCommand},
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
 };
 
@@ -165,30 +162,17 @@ pub struct BacktestCallbackOutcome {
     pub queued_trades: Vec<(u32, Option<u32>, StrategyTrade)>,
 }
 
-/// Canonical host-side error returned when a peer without smart-order permission
-/// attempts any smart-order trade (`Chase`, `Swarm`, `LocalTwap`, `CancelAlgo`) or `Algos` query.
-#[must_use]
-pub fn smart_orders_disabled_error() -> CommandError {
-    CommandError::new(
-        "unsupported_capability",
-        "Smart orders are disabled by host policy",
-    )
-}
-
 /// Transport-agnostic backtest/replay strategy state machine shared by subprocess (`velod`
 /// `replay`) and in-process (`velo-runner` `backtest`) step handlers.
 #[derive(Debug)]
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
     instrument: InstrumentAny,
-    smart_orders_allowed: bool,
     recent_logs: VecDeque<String>,
     settled_trade_ok: BoundedTradeOutcomeHistory,
     queued_trades: VecDeque<(u32, Option<u32>, StrategyTrade)>,
     in_flight_trades: Vec<InFlightBacktestTrade>,
     pending_actions: Vec<(u32, BacktestActionReceipt)>,
-    in_flight_smart_trades: HashSet<u32>,
-    settled_smart_outcomes: VecDeque<BacktestSmartOrderOutcome>,
     pending_startup_commands: Vec<BufferedStrategyCommand>,
 }
 
@@ -198,38 +182,17 @@ impl BacktestStrategyCore {
         Self {
             strategy_id,
             instrument,
-            smart_orders_allowed: true,
             recent_logs: VecDeque::new(),
             settled_trade_ok: BoundedTradeOutcomeHistory::new(MAX_BACKTEST_SETTLED_TRADE_HISTORY),
             queued_trades: VecDeque::new(),
             in_flight_trades: Vec::new(),
             pending_actions: Vec::new(),
-            in_flight_smart_trades: HashSet::new(),
-            settled_smart_outcomes: VecDeque::new(),
             pending_startup_commands: Vec::new(),
         }
     }
 
-    /// Configures whether the host allows the `smart_orders` capability.
-    #[must_use]
-    pub const fn with_smart_orders_allowed(mut self, allowed: bool) -> Self {
-        self.smart_orders_allowed = allowed;
-        self
-    }
-
-    /// Returns whether the host allows the `smart_orders` capability.
-    #[must_use]
-    pub const fn smart_orders_allowed(&self) -> bool {
-        self.smart_orders_allowed
-    }
-
     fn check_trade_capability(&self, trade: &StrategyTrade) -> Result<(), CommandError> {
-        trade.check_target(self.instrument.id())?;
-        if !self.smart_orders_allowed && trade.is_smart_order() {
-            Err(smart_orders_disabled_error())
-        } else {
-            Ok(())
-        }
+        trade.check_target(self.instrument.id())
     }
 
     #[must_use]
@@ -304,14 +267,7 @@ impl BacktestStrategyCore {
                 .pending_actions
                 .iter()
                 .any(|(pending, _)| *pending == id)
-            || self.in_flight_smart_trades.contains(&id)
             || self.queued_trades.iter().any(|(qid, _, _)| *qid == id)
-    }
-
-    /// Records settled outcomes of buffered historical smart-order trades (`Chase`, `Swarm`,
-    /// `LocalTwap`, `CancelAlgo`) executed during Phase A.
-    pub fn observe_smart_order_outcomes(&mut self, outcomes: &[BacktestSmartOrderOutcome]) {
-        self.settled_smart_outcomes.extend(outcomes.iter().cloned());
     }
 
     /// Records pre-submission command rejections and simulated execution events against tracked
@@ -444,42 +400,6 @@ impl BacktestStrategyCore {
             self.queued_trades.extend(outcome.queued_trades);
             logs.extend(outcome.logs);
         }
-        while let Some(smart_outcome) = self.settled_smart_outcomes.pop_front() {
-            self.in_flight_smart_trades.remove(&smart_outcome.trade_id);
-            let (trade_result, ok) = match smart_outcome.result {
-                Ok(summary) => {
-                    #[derive(serde::Serialize)]
-                    struct TradeResultPayload {
-                        simulated: bool,
-                        exchange: Option<ExchangeResult>,
-                        limit: Option<LimitResult>,
-                        market_estimate: Option<MarketEstimate>,
-                    }
-                    let exchange = ExchangeResult::SmartOrder(summary);
-                    let dep_ok = confirmed_trade(&exchange);
-                    let mut data = serde_json::to_value(TradeResultPayload {
-                        simulated: true,
-                        exchange: Some(exchange),
-                        limit: None,
-                        market_estimate: None,
-                    })
-                    .map_err(io::Error::other)?;
-                    normalize_strategy_data(&mut data, None);
-                    (
-                        StrategyTradeResult::Ok {
-                            data,
-                            dependency_succeeded: dep_ok,
-                        },
-                        dep_ok,
-                    )
-                }
-                Err(error) => (StrategyTradeResult::Error { error }, false),
-            };
-            self.record_settled(smart_outcome.trade_id, ok);
-            let outcome = deliver_trade_result(smart_outcome.trade_id, trade_result)?;
-            self.queued_trades.extend(outcome.queued_trades);
-            logs.extend(outcome.logs);
-        }
         for trade in completed {
             let (trade_result, ok) =
                 build_settled_backtest_trade_result(&self.instrument, &trade, cache)?;
@@ -514,10 +434,11 @@ impl BacktestStrategyCore {
         let mut logs = Vec::new();
         let mut commands = Vec::new();
 
-        while let Some(ready_idx) = self.queued_trades.iter().position(|(_, after, trade)| {
-            (!self.smart_orders_allowed && trade.is_smart_order())
-                || after.is_none_or(|dep| !self.is_trade_pending(dep))
-        }) {
+        while let Some(ready_idx) = self
+            .queued_trades
+            .iter()
+            .position(|(_, after, _)| after.is_none_or(|dep| !self.is_trade_pending(dep)))
+        {
             let (id, after, trade) = self
                 .queued_trades
                 .remove(ready_idx)
@@ -565,11 +486,6 @@ impl BacktestStrategyCore {
                         commands.push(cmd);
                         continue;
                     }
-                    let is_smart_trade = matches!(
-                        &cmd,
-                        BufferedStrategyCommand::SubmitSmartOrder { .. }
-                            | BufferedStrategyCommand::CancelSmartOrder { .. }
-                    );
                     let tracked_orders = match &cmd {
                         BufferedStrategyCommand::SubmitOrder { order, .. } => {
                             Some(vec![order.clone()])
@@ -588,9 +504,7 @@ impl BacktestStrategyCore {
                     };
                     commands.push(cmd);
 
-                    if is_smart_trade {
-                        self.in_flight_smart_trades.insert(id);
-                    } else if let Some(tracked_orders) = tracked_orders {
+                    if let Some(tracked_orders) = tracked_orders {
                         // Defer Promise settlement and `after`-dependency resolution until real
                         // `RiskAdmissionGate` + `SimulatedExchange` outcomes arrive on the next frame.
                         self.in_flight_trades.push(InFlightBacktestTrade {
@@ -643,7 +557,6 @@ impl BacktestStrategyCore {
         for _round in 0..64 {
             if self.in_flight_trades.is_empty()
                 && self.pending_actions.is_empty()
-                && self.in_flight_smart_trades.is_empty()
                 && self.queued_trades.is_empty()
             {
                 break;
@@ -673,22 +586,6 @@ impl BacktestStrategyCore {
                         error: CommandError::new(
                             "backtest_ended_unsubmitted",
                             "Historical run ended before cancel or amend dispatch",
-                        ),
-                    },
-                )?;
-                self.queued_trades.extend(outcome.queued_trades);
-                logs.extend(outcome.logs);
-            }
-            let mut remaining_smart: Vec<u32> = self.in_flight_smart_trades.drain().collect();
-            remaining_smart.sort_unstable();
-            for trade_id in remaining_smart {
-                self.record_settled(trade_id, false);
-                let outcome = deliver_trade_result(
-                    trade_id,
-                    StrategyTradeResult::Error {
-                        error: CommandError::new(
-                            "backtest_ended_unsubmitted",
-                            "Historical run ended before the buffered smart order could be submitted",
                         ),
                     },
                 )?;
@@ -744,23 +641,13 @@ pub fn plan_backtest_trade(
 /// Returns a [`CommandError`] if the trade is unsupported in historical mode or if typed order
 /// validation/planning fails.
 pub fn plan_backtest_trade_with_id(
-    trade_id: u32,
+    _trade_id: u32,
     strategy_id: StrategyId,
     instrument: &InstrumentAny,
     trade: StrategyTrade,
     cache: Option<&Cache>,
     ts_event_ns: u64,
 ) -> Result<BufferedStrategyCommand, CommandError> {
-    if matches!(
-        trade,
-        StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
-    ) {
-        return Err(CommandError::new(
-            "unsupported_in_mode",
-            "Native venue TWAP is only supported in live mode and is unavailable in backtest/replay",
-        ));
-    }
-
     // Only a quote already published to this callback can price a decision.
     let quote = cache
         .and_then(|c| c.quote(&instrument.id()).copied())
@@ -890,21 +777,6 @@ pub fn plan_backtest_trade_with_id(
                 })
             }
         },
-        PlannedStrategyTrade::NativeTwap { .. } | PlannedStrategyTrade::CancelNativeTwap { .. } => {
-            Err(CommandError::new(
-                "unsupported_in_mode",
-                "Native venue TWAP is only supported in live mode and is unavailable in backtest/replay",
-            ))
-        }
-        PlannedStrategyTrade::SmartOrder(plan) => {
-            Ok(BufferedStrategyCommand::SubmitSmartOrder { trade_id, plan })
-        }
-        PlannedStrategyTrade::CancelSmartOrder { parent_id } => {
-            Ok(BufferedStrategyCommand::CancelSmartOrder {
-                trade_id,
-                parent_id,
-            })
-        }
     }
 }
 
@@ -919,21 +791,6 @@ pub fn answer_backtest_query(
     query: StrategyQuery,
     cache: Option<&Cache>,
 ) -> Result<Value, CommandError> {
-    answer_backtest_query_with_smart_orders(instrument, query, cache, None)
-}
-
-/// Evaluates a synchronous `ctx.query.*` call including strategy-scoped `Algos` queries against
-/// the engine-thread [`SharedReplaySmartOrders`] registry.
-///
-/// # Errors
-///
-/// Returns a [`CommandError`] if the queried instrument, time range, or query kind is unsupported.
-pub fn answer_backtest_query_with_smart_orders(
-    instrument: &InstrumentAny,
-    query: StrategyQuery,
-    cache: Option<&Cache>,
-    smart_orders: Option<(&SharedReplaySmartOrders, StrategyId, u64, u64)>,
-) -> Result<Value, CommandError> {
     query.check_target(instrument.id())?;
     let selector = match &query {
         StrategyQuery::Balance { instrument }
@@ -941,8 +798,7 @@ pub fn answer_backtest_query_with_smart_orders(
         | StrategyQuery::Orders { instrument }
         | StrategyQuery::Order { instrument, .. }
         | StrategyQuery::History { instrument }
-        | StrategyQuery::Fills { instrument, .. }
-        | StrategyQuery::Algos { instrument } => instrument.as_deref(),
+        | StrategyQuery::Fills { instrument, .. } => instrument.as_deref(),
         _ => None,
     };
     if let Some(selector) = selector {
@@ -1117,20 +973,6 @@ pub fn answer_backtest_query_with_smart_orders(
             max_adverse_price_bps: Some(velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS),
             max_spread_bps: Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS),
         }),
-        StrategyQuery::Algos { .. } => {
-            let items = match smart_orders {
-                Some((so, strategy_id, owner_epoch, run_epoch)) => {
-                    so.borrow().query_strategy_parents(
-                        strategy_id,
-                        owner_epoch,
-                        run_epoch,
-                        Some(&instrument.id().to_string()),
-                    )
-                }
-                None => Vec::new(),
-            };
-            serde_json::to_value(items)
-        }
         _ => {
             return Err(CommandError::new(
                 "unsupported_query",
@@ -1560,317 +1402,5 @@ mod tests {
         }
         assert_eq!(history.len(), 4);
         assert_eq!(history.get(1), None);
-    }
-
-    #[test]
-    fn plan_backtest_trade_rejects_live_only_twap_with_structured_error() {
-        use nautilus_model::{
-            identifiers::{InstrumentId, Symbol},
-            instruments::CryptoPerpetual,
-            types::{Currency, Price, Quantity},
-        };
-
-        let inst = InstrumentAny::CryptoPerpetual(
-            CryptoPerpetual::builder()
-                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-                .raw_symbol(Symbol::from("BTC"))
-                .base_currency(Currency::BTC())
-                .quote_currency(Currency::USDC())
-                .settlement_currency(Currency::USDC())
-                .is_inverse(false)
-                .price_precision(2)
-                .size_precision(4)
-                .price_increment(Price::from("0.10"))
-                .size_increment(Quantity::from("0.0001"))
-                .ts_event(UnixNanos::from(1u64))
-                .ts_init(UnixNanos::from(1u64))
-                .build()
-                .unwrap(),
-        );
-        let sid = StrategyId::from("STRAT-BT-TWAP");
-
-        let twap_err = plan_backtest_trade(
-            sid,
-            &inst,
-            StrategyTrade::Twap {
-                instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                    "BTC-USD-PERP.HYPERLIQUID",
-                ),
-                side: OrderSide::Buy,
-                amount: "0.01".into(),
-                minutes: 10,
-                randomize: false,
-                reduce_only: false,
-            },
-            None,
-            100,
-        )
-        .unwrap_err();
-        assert_eq!(twap_err.code, "unsupported_in_mode");
-        assert!(
-            twap_err.message.contains("live mode"),
-            "{}",
-            twap_err.message
-        );
-
-        let cancel_err = plan_backtest_trade(
-            sid,
-            &inst,
-            StrategyTrade::CancelTwap {
-                instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                    "BTC-USD-PERP.HYPERLIQUID",
-                ),
-                twap_id: "42".into(),
-            },
-            None,
-            100,
-        )
-        .unwrap_err();
-        assert_eq!(cancel_err.code, "unsupported_in_mode");
-        assert!(
-            cancel_err.message.contains("live mode"),
-            "{}",
-            cancel_err.message
-        );
-    }
-
-    #[test]
-    fn smart_orders_capability_guard_blocks_all_smart_trades_and_preserves_plain_after_chains() {
-        use nautilus_model::{
-            identifiers::{InstrumentId, Symbol},
-            instruments::CryptoPerpetual,
-            types::{Currency, Price, Quantity},
-        };
-
-        let inst = InstrumentAny::CryptoPerpetual(
-            CryptoPerpetual::builder()
-                .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-                .raw_symbol(Symbol::from("BTC"))
-                .base_currency(Currency::BTC())
-                .quote_currency(Currency::USDC())
-                .settlement_currency(Currency::USDC())
-                .is_inverse(false)
-                .price_precision(2)
-                .size_precision(4)
-                .price_increment(Price::from("0.10"))
-                .size_increment(Quantity::from("0.0001"))
-                .ts_event(UnixNanos::from(1u64))
-                .ts_init(UnixNanos::from(1u64))
-                .build()
-                .unwrap(),
-        );
-        let sid = StrategyId::from("STRAT-NO-SMART-CAP");
-        let mut core = BacktestStrategyCore::new(sid, inst).with_smart_orders_allowed(false);
-        assert!(!core.smart_orders_allowed());
-
-        // Queue initial Chase (1), plain Limit (10), dependent plain Limit (11 after 10),
-        // and dependent plain Limit (12 after 1 — must fail dependency because 1 is rejected!).
-        core.extend_queued_trades(vec![
-            (
-                1,
-                None,
-                StrategyTrade::Chase {
-                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                        "BTC-USD-PERP.HYPERLIQUID",
-                    ),
-                    side: OrderSide::Buy,
-                    amount: "0.01".into(),
-                    target: "50000".into(),
-                    duration_ms: None,
-                    repeg_threshold_ticks: None,
-                    reduce_only: false,
-                },
-            ),
-            (
-                10,
-                None,
-                StrategyTrade::Limit {
-                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                        "BTC-USD-PERP.HYPERLIQUID",
-                    ),
-                    side: OrderSide::Buy,
-                    amount: "0.01".into(),
-                    price: "50000".into(),
-                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
-                    reduce_only: false,
-                    tp: None,
-                    sl: None,
-                },
-            ),
-            (
-                11,
-                Some(10),
-                StrategyTrade::Limit {
-                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                        "BTC-USD-PERP.HYPERLIQUID",
-                    ),
-                    side: OrderSide::Buy,
-                    amount: "0.01".into(),
-                    price: "49900".into(),
-                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
-                    reduce_only: false,
-                    tp: None,
-                    sl: None,
-                },
-            ),
-            (
-                12,
-                Some(1),
-                StrategyTrade::Limit {
-                    instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                        "BTC-USD-PERP.HYPERLIQUID",
-                    ),
-                    side: OrderSide::Buy,
-                    amount: "0.01".into(),
-                    price: "49800".into(),
-                    tif: Some(velo_command::strategy::StrategyTimeInForce::Gtc),
-                    reduce_only: false,
-                    tp: None,
-                    sl: None,
-                },
-            ),
-        ]);
-
-        let mut received: Vec<(u32, String)> = Vec::new();
-        let (_logs, cmds) = core
-            .drain_queued_trades(None, 1_000, &mut |id, result| {
-                let code = match &result {
-                    StrategyTradeResult::Ok { .. } => "ok".to_owned(),
-                    StrategyTradeResult::Error { error } => error.code.clone(),
-                };
-                received.push((id, code));
-                // Follow-up smart-order emissions inside rejection callbacks MUST also be blocked!
-                let follow = match id {
-                    1 => vec![(
-                        2,
-                        None,
-                        StrategyTrade::Swarm {
-                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                                "BTC-USD-PERP.HYPERLIQUID",
-                            ),
-                            side: OrderSide::Buy,
-                            amount: "0.02".into(),
-                            slices: 2,
-                            irregular: false,
-                            seed: Some(7),
-                            duration_ms: Some(1_000),
-                            limit_price: None,
-                            reduce_only: false,
-                        },
-                    )],
-                    2 => vec![
-                        (
-                            3,
-                            None,
-                            StrategyTrade::LocalTwap {
-                                instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                                    "BTC-USD-PERP.HYPERLIQUID",
-                                ),
-                                side: OrderSide::Buy,
-                                amount: "0.02".into(),
-                                slices: 2,
-                                duration_ms: Some(1_000),
-                                limit_price: None,
-                                reduce_only: false,
-                            },
-                        ),
-                        (
-                            4,
-                            None,
-                            StrategyTrade::CancelAlgo {
-                                instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                                    "BTC-USD-PERP.HYPERLIQUID",
-                                ),
-                                parent_id: "ALGO-R1".into(),
-                            },
-                        ),
-                    ],
-                    _ => Vec::new(),
-                };
-                Ok(BacktestCallbackOutcome {
-                    logs: Vec::new(),
-                    queued_trades: follow,
-                })
-            })
-            .unwrap();
-
-        // Only plain trade 10 was emitted; ZERO smart-order commands!
-        assert_eq!(cmds.len(), 1);
-        let cid10 = match &cmds[0] {
-            BufferedStrategyCommand::SubmitOrder { order, .. } => order.client_order_id(),
-            other => panic!("expected plain SubmitOrder for trade 10, got {other:?}"),
-        };
-        assert_eq!(
-            received,
-            vec![
-                (1, "unsupported_capability".to_owned()),
-                (12, "trade_dependency_failed".to_owned()),
-                (2, "unsupported_capability".to_owned()),
-                (3, "unsupported_capability".to_owned()),
-                (4, "unsupported_capability".to_owned()),
-            ]
-        );
-
-        // Now settle plain trade 10; inside its settlement callback emit smart order (20) ->
-        // must be blocked with `unsupported_capability`, while dependent plain trade (11) succeeds!
-        received.clear();
-        let accepted10 = nautilus_model::events::OrderAccepted::new(
-            TraderId::from("TRADER-001"),
-            sid,
-            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            cid10,
-            VenueOrderId::from("V-10"),
-            AccountId::from("HYPERLIQUID-001"),
-            nautilus_core::UUID4::new(),
-            UnixNanos::from(2_000u64),
-            UnixNanos::from(2_000u64),
-            false,
-        );
-        core.observe_outcomes(&[], &[StrategyExecutionEvent::OrderAccepted(accepted10)]);
-        let (_logs2, cmds2) = core
-            .settle_completed_in_flight(None, 2_000, &mut |id, result| {
-                let code = match &result {
-                    StrategyTradeResult::Ok { .. } => "ok".to_owned(),
-                    StrategyTradeResult::Error { error } => error.code.clone(),
-                };
-                received.push((id, code));
-                let follow = if id == 10 {
-                    vec![(
-                        20,
-                        None,
-                        StrategyTrade::Chase {
-                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                                "BTC-USD-PERP.HYPERLIQUID",
-                            ),
-                            side: OrderSide::Buy,
-                            amount: "0.01".into(),
-                            target: "50000".into(),
-                            duration_ms: None,
-                            repeg_threshold_ticks: None,
-                            reduce_only: false,
-                        },
-                    )]
-                } else {
-                    Vec::new()
-                };
-                Ok(BacktestCallbackOutcome {
-                    logs: Vec::new(),
-                    queued_trades: follow,
-                })
-            })
-            .unwrap();
-
-        assert_eq!(
-            received,
-            vec![
-                (10, "ok".to_owned()),
-                (20, "unsupported_capability".to_owned()),
-            ]
-        );
-        assert_eq!(cmds2.len(), 1);
-        assert!(
-            matches!(&cmds2[0], BufferedStrategyCommand::SubmitOrder { .. }),
-            "dependent plain trade 11 must still plan normally: {cmds2:?}"
-        );
     }
 }

@@ -116,12 +116,6 @@ fn spawn_ready_watcher(
                             if ready_ctx.extension(None).is_some() {
                                 ready_ctx.risk_gate.set_orphan_reconcile_required(true);
                             }
-                            let settings = ready_ctx.risk_gate.settings();
-                            let needs_twap_reconcile = settings.max_market_exposure.is_some()
-                                || settings.max_account_exposure.is_some();
-                            if needs_twap_reconcile {
-                                ready_ctx.risk_gate.set_twap_reconcile_required(true);
-                            }
                             if ready_ctx.risk_gate.account_reconcile_blocking() {
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
@@ -184,31 +178,15 @@ fn spawn_ready_watcher(
                         if let Some(tx) = &initial_ready_tx {
                             let _ = tx.send(true);
                         }
-                        // Resume any crash-interrupted emergency nuke task (or preserve a
-                        // HaltedForManualReview latch) once startup reconciliation has
-                        // populated Cache and `recovery_gate` allows reduce-only actions,
-                        // running concurrently with any parked slow startup cleanup / reconcile
-                        // future so neither starves the other while `LocalSet` stays responsive.
-                        let post_ready_recovery = async {
-                            if ready_ctx.live_execution_enabled && !ready_ctx.defer_smart_order_recovery {
-                                ready_ctx.recover_smart_orders_on_startup().await;
+                        if let Some(reconcile_fut) = pending_reconcile.take() {
+                            let cancelled = tokio::select! {
+                                biased;
+                                () = wait_watcher_cancel(&mut cancel_rx) => true,
+                                _ = reconcile_fut => false,
+                            };
+                            if cancelled {
+                                break;
                             }
-                        };
-                        let pending_reconcile_stage = async {
-                            if let Some(reconcile_fut) = pending_reconcile.take() {
-                                let _ = reconcile_fut.await;
-                            }
-                        };
-                        let post_ready_cancelled = tokio::select! {
-                            biased;
-                            () = wait_watcher_cancel(&mut cancel_rx) => true,
-                            _ = futures_util::future::join(
-                                post_ready_recovery,
-                                pending_reconcile_stage,
-                            ) => false,
-                        };
-                        if post_ready_cancelled {
-                            break;
                         }
                         if ready_ctx.live_execution_enabled {
                             // If startup or restore reconciliation failed initially (e.g.,
@@ -269,8 +247,7 @@ fn spawn_ready_watcher(
     }))
 }
 
-// The execution stream handles live events. Repair missed events and orders submitted
-// by other clients with a fresh account snapshot after reconnect and periodically.
+// The execution stream handles live events. Sync a single account snapshot on reconnect.
 async fn monitor_live_account(
     ctx: &LiveNodeContext,
     changes: Option<watch::Receiver<velo_venues::OrderGateState>>,
@@ -281,44 +258,34 @@ async fn monitor_live_account(
     let Some(mut changes) = changes else {
         return;
     };
-    let activity = ctx
-        .extensions
-        .get(&ctx.primary_venue)
-        .and_then(|ext| ext.account_activity());
-    let mut next = Instant::now() + Duration::from_secs(20);
-    let mut earliest = Instant::now();
-    let mut scheduled = false;
+    let mut pending_reconnect_sync = false;
+    let mut retry_at = Instant::now();
     while ctx.is_running() {
         tokio::select! {
             biased;
             changed = changes.changed() => {
-                if changed.is_err() { break; }
-                if ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
-                    continue;
+                if changed.is_err() {
+                    break;
                 }
-                ctx.risk_gate.set_orphan_reconcile_required(true);
-                next = Instant::now();
+                if !ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
+                    ctx.risk_gate.set_orphan_reconcile_required(true);
+                    pending_reconnect_sync = true;
+                    retry_at = Instant::now();
+                }
             }
-            () = tokio::time::sleep_until(next), if gate.state().ready => {
-                if !ctx.is_running() { break; }
+            () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
+                if !ctx.is_running() {
+                    break;
+                }
                 if ctx.is_nuke_in_progress() {
-                    next = Instant::now() + Duration::from_secs(3);
+                    retry_at = Instant::now() + Duration::from_secs(2);
                     continue;
                 }
-                scheduled = false;
-                let ok = ctx.reconcile_account_recovery().await.is_ok();
-                let now = Instant::now();
-                earliest = now + Duration::from_secs(8);
-                next = now + Duration::from_secs(if ok { 20 } else { 3 });
-            }
-            () = async {
-                if let Some(signal) = &activity {
-                    signal.notified().await;
+                if ctx.reconcile_account_recovery().await.is_ok() {
+                    pending_reconnect_sync = false;
+                } else {
+                    retry_at = Instant::now() + Duration::from_secs(2);
                 }
-            }, if activity.is_some() && !scheduled && gate.state().ready => {
-                // Coalesce a burst of split fills. Never postpone a retry or reconnect.
-                scheduled = true;
-                next = next.min(earliest.max(Instant::now() + Duration::from_millis(300)));
             }
         }
     }

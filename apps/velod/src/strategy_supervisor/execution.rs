@@ -26,49 +26,10 @@ use super::registry::{SupervisorBackend, check_run_epoch, error};
 
 pub(super) async fn execute_strategy_query(
     backend: &SupervisorBackend,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
     bound: &InstrumentAny,
     query: StrategyQuery,
 ) -> Result<Value, CommandError> {
     query.check_target(bound.id())?;
-    if let StrategyQuery::Algos { instrument } = query {
-        let algos = match backend {
-            SupervisorBackend::Live { .. } => {
-                let slot = backend.live_slot()?;
-                let mgr = slot.ctx.smart_order_manager().ok_or_else(|| {
-                    error(
-                        "smart_order_unavailable",
-                        "SmartOrderManager is not attached to this node",
-                    )
-                })?;
-                mgr.query_parents_for_strategy(
-                    strategy_id,
-                    owner_epoch,
-                    run_epoch,
-                    instrument.as_deref(),
-                )?
-            }
-            SupervisorBackend::OfflinePaperFixture => Vec::new(),
-            SupervisorBackend::Backtest { .. } => {
-                return Err(error(
-                    "unsupported_query",
-                    "Use ReplaySmartOrders query channel for historical smart-order queries",
-                ));
-            }
-            SupervisorBackend::OfflineUnavailable(env) => {
-                return Err(crate::command::unconfigured_account(
-                    *env,
-                    "query smart orders",
-                ));
-            }
-        };
-        let mut data = serde_json::to_value(algos)
-            .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
-        normalize_strategy_data(&mut data, None);
-        return Ok(data);
-    }
 
     let mut order_id = None;
     let (mut start_ms, mut end_ms) = (None, None);
@@ -108,11 +69,9 @@ pub(super) async fn execute_strategy_query(
             ("funding", Some(instrument_id.to_string()))
         }
         StrategyQuery::Leverage { instrument_id } => ("leverage", Some(instrument_id.to_string())),
-        StrategyQuery::Twap { instrument_id } => ("twap", Some(instrument_id.to_string())),
         StrategyQuery::Status => ("status", None),
         StrategyQuery::Pending => ("pending", None),
         StrategyQuery::Risk => ("risk", None),
-        StrategyQuery::Algos { .. } => unreachable!("handled above"),
     };
     validate_query_range(start_ms, end_ms)?;
 
@@ -314,17 +273,6 @@ pub(super) async fn execute_strategy_trade(
             if *environment != Environment::Paper && !slot.execute_enabled {
                 return Err(crate::command::unconfigured_account(*environment, "trade"));
             }
-            if *environment == Environment::Paper
-                && matches!(
-                    trade,
-                    StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
-                )
-            {
-                return Err(error(
-                    "unsupported_in_mode",
-                    "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
-                ));
-            }
             let exec = slot
                 .ctx
                 .execute_strategy_trade_with_epoch(strategy_id, intent_epoch, &trade, bound)
@@ -337,21 +285,6 @@ pub(super) async fn execute_strategy_trade(
             )
         }
         SupervisorBackend::OfflinePaperFixture => {
-            if matches!(
-                trade,
-                StrategyTrade::Twap { .. } | StrategyTrade::CancelTwap { .. }
-            ) {
-                return Err(error(
-                    "unsupported_in_mode",
-                    "Native venue TWAP is only supported in live mode and is unavailable in paper mode",
-                ));
-            }
-            if trade.is_smart_order() {
-                return Err(error(
-                    "unsupported_in_mode",
-                    "Smart orders require an active paper/live node or replay/backtest engine",
-                ));
-            }
             let quote =
                 last_quote.or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
             let planned = OrderPlanner::plan_strategy_trade(

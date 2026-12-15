@@ -7,7 +7,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::strategy::{validate_custom_command_name, validate_param_name};
+use crate::strategy::validate_param_name;
 
 use super::{
     Action, ActionKind, BUILTIN_ACTIONS, CompiledCommand, DslError, Expr, Expression,
@@ -53,13 +53,6 @@ impl<'a> Parser<'a> {
                     && token.text.eq_ignore_ascii_case(kind.as_str()))
         }) {
             self.action(kind)?
-        } else if token.kind == Kind::Word && validate_custom_command_name(token.text).is_ok() {
-            let (args, _) = self.key_value_args(false)?;
-            self.expect_end()?;
-            Action::CustomStrategyCommand {
-                command: token.text.to_owned(),
-                args,
-            }
         } else {
             return Err(DslError::new(
                 "unknown_action",
@@ -1101,24 +1094,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "cmd" => {
-                let cmd_tok = self.next("a custom command name")?;
-                if cmd_tok.kind != Kind::Word {
-                    return Err(DslError::new(
-                        "invalid_argument",
-                        cmd_tok.start,
-                        "Expected a custom command name",
-                    ));
-                }
-                if let Err(msg) = validate_custom_command_name(cmd_tok.text) {
-                    return Err(DslError::new("invalid_argument", cmd_tok.start, msg));
-                }
-                let (args, expected_version) = self.key_value_args(true)?;
-                StrategyCommand::InvokeCommand {
-                    target,
-                    command: cmd_tok.text.to_owned(),
-                    args,
-                    expected_version,
-                }
+                return Err(DslError::new(
+                    "unsupported",
+                    self.position,
+                    "Strategy custom commands have been removed",
+                ));
             }
             _ => unreachable!(),
         })

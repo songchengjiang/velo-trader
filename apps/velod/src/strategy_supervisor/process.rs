@@ -22,8 +22,8 @@ use velo_command::{
     ipc::{Endpoint, LocalConnection, LocalListener},
     protocol::{CommandError, Environment},
     strategy::{
-        STRATEGY_PENDING_TRADES_ENV, StrategyCustomCommandSpec, StrategyIndicatorSubscriptions,
-        StrategyMarketCallbacks, StrategyParamSpec,
+        STRATEGY_PENDING_TRADES_ENV, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+        StrategyParamSpec,
     },
     strategy_wire::{
         AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
@@ -139,8 +139,6 @@ pub(super) struct WireHostHandshake {
     pub(super) execution_callbacks: bool,
     pub(super) param_schema: BTreeMap<String, StrategyParamSpec>,
     pub(super) initial_params: BTreeMap<String, Value>,
-    pub(super) commands: Vec<StrategyCustomCommandSpec>,
-    pub(super) smart_orders_allowed: bool,
 }
 
 pub(super) async fn spawn_and_handshake(
@@ -345,32 +343,29 @@ async fn complete_host_handshake_with_deadline(
         }
     };
 
-    let (callbacks, indicators, execution_callbacks, param_schema, initial_params, commands) =
-        match ready {
-            WireReply::Ready {
-                callbacks,
-                indicators,
-                execution_callbacks,
-                param_schema,
-                initial_params,
-                commands,
-            } => (
-                callbacks,
-                indicators,
-                execution_callbacks,
-                param_schema,
-                initial_params,
-                commands,
-            ),
-            WireReply::Failed { message } => {
-                kill_child(&mut child).await;
-                return Err(io::Error::other(message));
-            }
-            _ => {
-                kill_child(&mut child).await;
-                return Err(io::Error::other("Invalid strategy host startup message"));
-            }
-        };
+    let (callbacks, indicators, execution_callbacks, param_schema, initial_params) = match ready {
+        WireReply::Ready {
+            callbacks,
+            indicators,
+            execution_callbacks,
+            param_schema,
+            initial_params,
+        } => (
+            callbacks,
+            indicators,
+            execution_callbacks,
+            param_schema,
+            initial_params,
+        ),
+        WireReply::Failed { message } => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other(message));
+        }
+        _ => {
+            kill_child(&mut child).await;
+            return Err(io::Error::other("Invalid strategy host startup message"));
+        }
+    };
 
     Ok(WireHostHandshake {
         child,
@@ -381,8 +376,6 @@ async fn complete_host_handshake_with_deadline(
         execution_callbacks,
         param_schema,
         initial_params,
-        commands,
-        smart_orders_allowed: true,
     })
 }
 

@@ -13,7 +13,6 @@
 
 mod builder;
 mod context;
-mod handover;
 mod lifecycle;
 mod manual;
 mod queries;
@@ -27,7 +26,7 @@ use std::{
     collections::HashMap,
     path::Path,
     rc::Rc,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 
@@ -40,7 +39,7 @@ use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::node::{LiveNode, LiveNodeHandle};
 use nautilus_model::{
     events::OrderEventAny,
-    identifiers::{AccountId, InstrumentId, StrategyId, TraderId, Venue},
+    identifiers::{AccountId, TraderId, Venue},
     orders::OrderAny,
     types::Quantity,
 };
@@ -64,10 +63,7 @@ use crate::{
 };
 
 pub use lifecycle::HostedLiveNode;
-pub(crate) use reconciliation::{
-    compute_effective_reconcile_grace, count_clearinghouse_dexes,
-    position_snapshot_timeout_for_dexes,
-};
+pub(crate) use reconciliation::compute_effective_reconcile_grace;
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,37 +141,14 @@ pub struct LiveNodeContext {
     /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
-    /// True when `build_paper` installed a public-data-only `VenueExtension` (no execution key).
-    paper_read_only_extension: bool,
-    /// Keep original instance ownership even when a strategy ID is reused.
-    strategy_native_twaps: Rc<RefCell<HashMap<(StrategyId, u64), NativeTwapOwner>>>,
-    /// Pending strategy-submitted native TWAP attempts by sequence,
-    /// preserving ownership across `OutcomeUnknown` until `resolve twap` binds or dismisses them.
-    strategy_pending_native_twaps: Rc<RefCell<HashMap<i64, NativeTwapOwner>>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
-    pub(crate) defer_smart_order_recovery: bool,
     initial_reconcile_grace: Duration,
     startup_deadline: Option<Instant>,
     nuke_inline_wait: Duration,
     close_batch_budget: Duration,
     close_receipt_wait: Duration,
-    smart_order_manager:
-        Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
-    active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
-    order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
-}
-
-/// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict
-/// `(owner_strategy_id, owner_epoch, run_epoch)` fencing and execution-event routing.
-#[derive(Clone)]
-pub struct ActiveStrategyInstance {
-    pub identity: crate::bridge::StrategyInstanceIdentity,
-    pub frozen: Arc<AtomicBool>,
-    pub smart_orders_allowed: bool,
-    pub exec_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<velo_command::strategy::StrategyExecutionEvent>>,
 }
 
 /// Typed execution outcome returned by [`LiveNodeContext::execute_strategy_trade`].
@@ -275,9 +248,3 @@ pub fn load_venue_credentials(
 /// Process-wide test serialization lock because Nautilus enforces a single `LiveNode` per process.
 #[doc(hidden)]
 pub static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NativeTwapOwner {
-    identity: crate::bridge::StrategyInstanceIdentity,
-    instrument_id: InstrumentId,
-}

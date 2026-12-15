@@ -242,38 +242,16 @@ impl ReplayJobManager {
 
     /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
     /// frames) or dynamically into an active/paused replay engine.
-    #[cfg(test)]
     pub async fn mount_strategy(
         &self,
         strategy: MountedBacktestStrategy,
     ) -> Result<(), CommandError> {
-        self.mount_strategy_with_gate(strategy, velod::bridge::MountActivationGate::committed())
-            .await
-    }
-
-    /// Mounts a TS strategy with a 3-state [`velod::bridge::MountActivationGate`] carried directly
-    /// inside [`MountedBacktestStrategy`] through both pre-mount storage and `BacktestEngine`.
-    pub async fn mount_strategy_with_gate(
-        &self,
-        mut strategy: MountedBacktestStrategy,
-        activation_gate: velod::bridge::MountActivationGate,
-    ) -> Result<(), CommandError> {
-        strategy.activation_gate = activation_gate;
         let active_handle = {
             let mut st = self.state.lock().await;
             if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
                 &strategy.handler
             {
                 self.check_subscription(subscriptions)?;
-            }
-            if strategy.activation_gate.is_cancelled() {
-                let _ = std::thread::Builder::new()
-                    .name("velo-replay-cancel-drop".into())
-                    .spawn(move || drop(strategy));
-                return Err(CommandError::new(
-                    "handover_timeout",
-                    "Replay strategy mount canceled before attachment",
-                ));
             }
             if let Some(handle) = &st.active {
                 let status = handle.backtest_status();
@@ -294,49 +272,7 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    /// Best-effort non-blocking cleanup for a timed-out replay mount: removes any pre-mounted entry
-    /// for `strategy_id` and enqueues a non-blocking detach on any active replay engine.
-    pub async fn enqueue_detach_strategy(
-        &self,
-        strategy_id: nautilus_model::identifiers::StrategyId,
-    ) {
-        let (removed_premount, active_handle) = {
-            let mut st = self.state.lock().await;
-            if let Some(idx) = st
-                .pre_mounted
-                .iter()
-                .position(|s| s.strategy_id == strategy_id)
-            {
-                (Some(st.pre_mounted.remove(idx)), None)
-            } else {
-                (None, st.active.clone())
-            }
-        };
-        if let Some(removed) = removed_premount {
-            let _ = std::thread::Builder::new()
-                .name("velo-replay-cancel-drop".into())
-                .spawn(move || drop(removed));
-        }
-        if let Some(handle) = active_handle {
-            handle.enqueue_detach_strategy(strategy_id);
-        }
-    }
-
-    /// Returns `true` when `strategy_id` is currently waiting in the pre-mount queue (not yet
-    /// attached to a running `BacktestEngine`, so custom commands must remain read-only).
-    pub async fn is_pre_mounted(
-        &self,
-        strategy_id: nautilus_model::identifiers::StrategyId,
-    ) -> bool {
-        self.state
-            .lock()
-            .await
-            .pre_mounted
-            .iter()
-            .any(|s| s.strategy_id == strategy_id)
-    }
-
-    /// Triggers out-of-band strategy control processing (`strat set` / `strat cmd`) for a
+    /// Triggers out-of-band strategy control processing (`strat set`) for a
     /// replay strategy, whether pre-mounted or attached to an active/paused replay engine.
     pub async fn poll_strategy_controls(
         &self,
@@ -350,15 +286,6 @@ impl ReplayJobManager {
                 .position(|s| s.strategy_id == strategy_id)
             {
                 let mut strat = st.pre_mounted.remove(idx);
-                if strat.activation_gate.is_cancelled() {
-                    let _ = std::thread::Builder::new()
-                        .name("velo-replay-cancel-drop".into())
-                        .spawn(move || drop(strat));
-                    return Err(CommandError::new(
-                        "strategy_control_unavailable",
-                        "Replay strategy mount was cancelled",
-                    ));
-                }
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 // Pre-mounted subprocess handlers own a nested Tokio runtime (`block_on`), so
                 // execute `poll_controls` on a non-Tokio OS thread while keeping `st` locked
@@ -390,8 +317,6 @@ impl ReplayJobManager {
                     )
                 })?;
                 if let Some(faulted) = out.faulted {
-                    // Drop the faulted pre-mounted strategy on a non-Tokio thread instead of
-                    // leaving a dead handler in `pre_mounted`.
                     let _ = std::thread::Builder::new()
                         .name("velo-replay-premount-drop".into())
                         .spawn(move || drop(strat));
@@ -413,32 +338,6 @@ impl ReplayJobManager {
             "replay_not_active",
             "Replay engine is not active; strategy cannot process controls",
         ))
-    }
-
-    /// Cancels all open orders belonging to `strategy_id` in replay mode (zero if pre-mounted).
-    pub async fn cancel_strategy_orders(
-        &self,
-        strategy_id: nautilus_model::identifiers::StrategyId,
-        instrument_id: nautilus_model::identifiers::InstrumentId,
-    ) -> Result<usize, CommandError> {
-        let active_handle = {
-            let st = self.state.lock().await;
-            if st.pre_mounted.iter().any(|s| s.strategy_id == strategy_id) {
-                return Ok(0);
-            }
-            st.active.clone()
-        };
-        if let Some(handle) = active_handle
-            && matches!(
-                handle.backtest_status().state,
-                ReplayState::Running | ReplayState::Paused
-            )
-        {
-            return handle
-                .cancel_strategy_orders(strategy_id, instrument_id)
-                .await;
-        }
-        Ok(0)
     }
 
     /// Detaches and cleanly stops a replay strategy (either pre-mounted or running/paused).
@@ -678,31 +577,9 @@ impl ReplayJobManager {
                     "Configure a catalog with `replay load <dir|manifest>` or a Parquet file with `replay input <path> from <ms> to <ms> speed <multiplier>` first",
                 )
             })?;
-            let raw_strategies = std::mem::take(&mut st.pre_mounted);
-            let mut strategies = Vec::with_capacity(raw_strategies.len());
-            let mut cancelled = Vec::new();
-            for strat in raw_strategies {
-                if strat.activation_gate.is_cancelled() {
-                    cancelled.push(strat);
-                } else {
-                    strategies.push(strat);
-                }
-            }
-            if !cancelled.is_empty() {
-                let _ = std::thread::Builder::new()
-                    .name("velo-replay-cancel-drop".into())
-                    .spawn(move || drop(cancelled));
-            }
+            let strategies = std::mem::take(&mut st.pre_mounted);
             (input, st.initial_balance, strategies)
         };
-
-        let started_gates: Vec<(
-            nautilus_model::identifiers::StrategyId,
-            velod::bridge::MountActivationGate,
-        )> = strategies
-            .iter()
-            .map(|s| (s.strategy_id, s.activation_gate.clone()))
-            .collect();
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         let decoder = default_decoder_for_venue(self.venue)
@@ -741,13 +618,6 @@ impl ReplayJobManager {
             st.active = Some(Arc::clone(&handle));
             st.last_status = Some(initial_status.clone());
             st.last_snapshot = Some(handle.snapshot());
-        }
-        // If any pre-mounted handover strategy's activation gate was cancelled concurrently while
-        // `replay start` was spawning (before `st.active` was published), enqueue detach now.
-        for (sid, gate) in started_gates {
-            if gate.is_cancelled() {
-                handle.enqueue_detach_strategy(sid);
-            }
         }
 
         // Spawn a lightweight completion watcher to report `replay_finished`.
@@ -936,8 +806,6 @@ impl ReplayJobManager {
                     snap.orders.retain(|o| o.instrument_id == id);
                     snap.fills.retain(|o| o.instrument_id == id);
                     snap.positions.retain(|p| p.instrument_id == id);
-                    snap.smart_orders
-                        .retain(|p| p.instrument_id == id.to_string());
                     snap.quote = snap.quotes.get(&id).copied();
                 } else if target == "quote" && self.has_catalog() {
                     return Err(CommandError::new(
@@ -1007,9 +875,6 @@ impl ReplayJobManager {
                             .collect();
                         result.exchange = Some(ExchangeResult::Orders(open));
                     }
-                    "algos" => {
-                        result.exchange = Some(ExchangeResult::SmartOrders(snap.smart_orders));
-                    }
                     "history" => {
                         result.exchange = Some(ExchangeResult::OrderHistory(snap.orders));
                     }
@@ -1075,14 +940,6 @@ impl ReplayJobManager {
 
         // Revalidate the requesting window before looking up the active handle.
         let _guard = self.transition.lock().await;
-        if matches!(command.action, velo_command::dsl::Action::CancelAlgo { .. })
-            && command.instrument.is_none()
-            && instrument_query.is_none()
-        {
-            let handle = self.active_handle().await?;
-            drop(_guard);
-            return handle.execute_manual_command(command.clone(), None).await;
-        }
         let instrument = self
             .resolve_selection(command.instrument.as_deref(), instrument_query)?
             .ok_or_else(|| {
@@ -1282,253 +1139,6 @@ mod tests {
                 );
                 mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
             }
-        });
-    }
-
-    #[test]
-    fn replay_manager_routes_halt_and_resume_through_active_replay_local_twap() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = LocalSet::new();
-
-        local.block_on(&rt, async {
-            let dir = TempDir::new().unwrap();
-            let parquet = dir.path().join("halt_resume_twap.parquet");
-            // 10 frames spanning t=1_000..10_000ms (1s spacing).
-            write_test_l2_parquet(
-                &parquet,
-                &[
-                    (1_000, "50000.0", "50002.0"),
-                    (2_000, "50000.0", "50002.0"),
-                    (3_000, "50000.0", "50002.0"),
-                    (4_000, "50000.0", "50002.0"),
-                    (5_000, "50000.0", "50002.0"),
-                    (6_000, "50000.0", "50002.0"),
-                    (7_000, "50000.0", "50002.0"),
-                    (8_000, "50000.0", "50002.0"),
-                    (9_000, "50000.0", "50002.0"),
-                    (10_000, "50000.0", "50002.0"),
-                ],
-            );
-
-            let registry = Arc::new(VenueRegistry::with_defaults());
-            let writer = Reporter::start().unwrap();
-            let mgr = ReplayJobManager::new(registry, writer.sender(), None, None).unwrap();
-
-            mgr.handle_replay(&ReplayCommand::Input {
-                spec: ReplayInput {
-                    path: parquet,
-                    from: 1_000,
-                    to: 11_000,
-                    speed: dec("20"),
-                },
-            })
-            .await
-            .unwrap();
-            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
-
-            // Wait for frame 1 (t=1_000ms) so quote is loaded, then pause clock to submit cleanly.
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    let st = mgr.current_replay_status().await;
-                    if st.frames >= 1 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
-
-            // Submit 3-slice opening LocalTwap over 6s (slices at 1_000, 3_000, 5_000; deadline 7_000).
-            let twap_cmd = parse_command("twap buy 0.009 into 3 over 6 for BTC").unwrap();
-            let twap_res = mgr.execute_command(&twap_cmd, Some("BTC")).await.unwrap();
-            let Some(ExchangeResult::SmartOrder(twap)) = twap_res.exchange else {
-                panic!("expected SmartOrder for replay LocalTwap");
-            };
-            let parent_id = twap.parent_id.clone();
-
-            // Issue `halt` via ReplayJobManager::execute_command -> MUST route to the active job
-            // and pause the opening LocalTwap parent!
-            let halt_cmd = parse_command("halt").unwrap();
-            mgr.execute_command(&halt_cmd, None).await.unwrap();
-
-            let q_algos = parse_command("query algos for BTC").unwrap();
-            let paused_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
-            let Some(ExchangeResult::SmartOrders(algos_paused)) = paused_res.exchange else {
-                panic!("expected SmartOrders");
-            };
-            let paused_twap = algos_paused
-                .iter()
-                .find(|a| a.parent_id == parent_id)
-                .unwrap();
-            assert_eq!(
-                paused_twap.status, "paused",
-                "ReplayJobManager `halt` must pause the active opening LocalTwap parent"
-            );
-            let filled_at_halt = paused_twap.filled_qty;
-
-            // Advance replay clock past slice 1's due time (t >= 4_000ms) while halted ->
-            // ZERO new slices may fill while halted!
-            mgr.handle_replay(&ReplayCommand::Resume).await.unwrap();
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    let st = mgr.current_replay_status().await;
-                    if st.time_ms.unwrap_or(0) >= 4_000 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
-
-            let still_paused_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
-            let Some(ExchangeResult::SmartOrders(algos_mid)) = still_paused_res.exchange else {
-                panic!("expected SmartOrders");
-            };
-            let mid_twap = algos_mid.iter().find(|a| a.parent_id == parent_id).unwrap();
-            assert_eq!(mid_twap.status, "paused");
-            assert_eq!(
-                mid_twap.filled_qty, filled_at_halt,
-                "halted LocalTwap must NOT emit slices while advancing past due slice time"
-            );
-
-            // Issue `resume` via ReplayJobManager::execute_command -> MUST route to the active job,
-            // resume the paused parent, and finish remaining slices as replay runs to completion!
-            let resume_cmd = parse_command("resume").unwrap();
-            mgr.execute_command(&resume_cmd, None).await.unwrap();
-            mgr.handle_replay(&ReplayCommand::Resume).await.unwrap();
-
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    let st = mgr.current_replay_status().await;
-                    if st.state == ReplayState::Completed {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("replay did not complete after resume");
-
-            let final_res = mgr.execute_command(&q_algos, Some("BTC")).await.unwrap();
-            let Some(ExchangeResult::SmartOrders(algos_final)) = final_res.exchange else {
-                panic!("expected SmartOrders");
-            };
-            let final_twap = algos_final
-                .iter()
-                .find(|a| a.parent_id == parent_id)
-                .unwrap();
-            assert_eq!(
-                final_twap.status, "completed",
-                "resumed LocalTwap must complete all remaining slices: {final_twap:?}"
-            );
-            assert_eq!(final_twap.filled_qty, dec("0.009"));
-            assert_eq!(final_twap.remaining_qty, Decimal::ZERO);
-
-            let _ = writer.finish(true);
-        });
-    }
-
-    #[test]
-    fn replay_manager_stop_releases_parent_algo_reservations_for_subsequent_job() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let local = LocalSet::new();
-
-        local.block_on(&rt, async {
-            let dir = TempDir::new().unwrap();
-            let parquet = dir.path().join("stop_release_caps.parquet");
-            write_test_l2_parquet(
-                &parquet,
-                &[
-                    (1_000, "50000.0", "50002.0"),
-                    (2_000, "50000.0", "50002.0"),
-                    (3_000, "50000.0", "50002.0"),
-                    (4_000, "50000.0", "50002.0"),
-                ],
-            );
-
-            let registry = Arc::new(VenueRegistry::with_defaults());
-            let writer = Reporter::start().unwrap();
-            // Shared RiskAdmissionGate with tight $600 max_market_exposure!
-            let mgr =
-                ReplayJobManager::new(registry, writer.sender(), None, Some(Decimal::from(600)))
-                    .unwrap();
-            let inst_id = mgr.default_instrument.id();
-
-            mgr.handle_replay(&ReplayCommand::Input {
-                spec: ReplayInput {
-                    path: parquet,
-                    from: 1_000,
-                    to: 5_000,
-                    speed: dec("10"),
-                },
-            })
-            .await
-            .unwrap();
-
-            // Job 1: submit a $490 passive Chase (0.0098 BTC @ 50000 = $490, clamped at 49000 ->
-            // 0.010 BTC @ 49000 = $490) under the $600 market exposure cap, then STOP the job!
-            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
-            timeout(Duration::from_secs(5), async {
-                while mgr.current_replay_status().await.frames < 1 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
-
-            let chase_490 = parse_command("chase buy 0.010 to 49000 for BTC").unwrap();
-            let res1 = mgr.execute_command(&chase_490, Some("BTC")).await.unwrap();
-            assert!(matches!(res1.exchange, Some(ExchangeResult::SmartOrder(_))));
-
-            // Stop job 1 while the passive Chase is still open/reserved!
-            let stop_st = mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
-            assert_eq!(stop_st.state, ReplayState::Stopped);
-
-            let empty_cache = nautilus_common::cache::Cache::default();
-            assert_eq!(
-                mgr.risk_gate
-                    .parent_algo_reserved_exposure(&empty_cache, inst_id),
-                Decimal::ZERO,
-                "stopping a Replay job must unconditionally release all parent algo reservations"
-            );
-
-            // Job 2: immediately start a new Replay job and reserve $200 (0.004 @ 50000 = $200).
-            // Before the fix, leaked $490 + $200 = $690 > $600 would fail with `risk_market_limit`!
-            mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
-            timeout(Duration::from_secs(5), async {
-                while mgr.current_replay_status().await.frames < 1 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
-
-            let chase_200 = parse_command("chase buy 0.004 to 49000 for BTC").unwrap();
-            let res2 = mgr
-                .execute_command(&chase_200, Some("BTC"))
-                .await
-                .expect("new Replay job must be able to reserve $200 without risk_market_limit");
-            assert!(matches!(res2.exchange, Some(ExchangeResult::SmartOrder(_))));
-
-            let _ = mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
-            assert_eq!(
-                mgr.risk_gate
-                    .parent_algo_reserved_exposure(&empty_cache, inst_id),
-                Decimal::ZERO
-            );
-            let _ = writer.finish(true);
         });
     }
 }

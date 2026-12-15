@@ -1,12 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -17,10 +16,9 @@ use nautilus_model::{
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 use velo_command::{
-    protocol::StrategyCommandExecution,
     strategy::{
         StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState, StrategyStatus,
         StrategyTradeResult,
@@ -34,19 +32,18 @@ use velo_engine_core::{
 use velod::{
     bridge::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
-        InstanceEventFilter, StrategyInstanceIdentity, VeloStrategyBridge,
+        VeloStrategyBridge,
     },
-    live_host::ActiveStrategyInstance,
     paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type},
 };
 
 use super::{
-    CONTROL_TIMEOUT, FIXTURE_INTERVAL, LIVE_BAR_CHANNEL_CAPACITY, LIVE_MARKET_CHANNEL_CAPACITY,
+    FIXTURE_INTERVAL, LIVE_BAR_CHANNEL_CAPACITY, LIVE_MARKET_CHANNEL_CAPACITY,
     async_host::{AsyncHost, TradeTasks},
     process::{WireHostHandshake, spawn_and_handshake},
     registry::{
         Control, ControlAction, ControlReply, SupervisorBackend, apply_bridge_drops,
-        check_run_epoch, error, stale_run_epoch_error, stop_outcome,
+        check_run_epoch, error, stop_outcome,
     },
 };
 
@@ -95,7 +92,6 @@ pub(super) async fn supervise_async(
             let indicators = handshake.indicators.clone();
             let param_schema = handshake.param_schema.clone();
             let initial_params = handshake.initial_params.clone();
-            let registered_commands = handshake.commands.clone();
             let mut host = AsyncHost::from_handshake(
                 handshake,
                 strategy_id,
@@ -109,7 +105,6 @@ pub(super) async fn supervise_async(
                 current.param_version = 1;
                 current.params = initial_params.clone();
                 current.param_schema = param_schema;
-                current.commands = registered_commands;
                 current.run_epoch = run_epoch;
             });
             let execution_callbacks = host.execution_callbacks;
@@ -188,18 +183,12 @@ pub(super) async fn supervise_async(
                         (Some(tx), Some(rx))
                     };
                     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
-                    let exec_tx_for_ctx = exec_tx.clone();
                     let subs = BridgeSubscriptions {
                         instrument_id,
                         quotes: subscribed.quote,
                         trades: subscribed.trade,
                         book_deltas: subscribed.book_deltas,
                         bar_types: all_bars,
-                    };
-                    let identity = StrategyInstanceIdentity {
-                        owner_strategy_id: strategy_id,
-                        owner_epoch: current_owner_epoch,
-                        run_epoch,
                     };
                     let mut bridge = VeloStrategyBridge::new_live(
                         strategy_id,
@@ -210,13 +199,7 @@ pub(super) async fn supervise_async(
                         ctx.risk_gate(),
                         None,
                         telemetry.clone(),
-                    )
-                    .with_instance_filter(InstanceEventFilter {
-                        identity: identity.clone(),
-                        frozen: Arc::clone(&frozen_flag),
-                        stamps: ctx.order_instance_stamps(),
-                        smart_orders_allowed: host.smart_orders_allowed,
-                    });
+                    );
                     if let Some(tx) = bar_tx {
                         bridge = bridge.with_live_bar_sender(tx);
                     }
@@ -224,18 +207,7 @@ pub(super) async fn supervise_async(
                         let _ = host.terminate().await;
                         return Ok(StartupOutcome::Stop(None));
                     }
-                    ctx.register_strategy_instance(ActiveStrategyInstance {
-                        identity,
-                        frozen: Arc::clone(&frozen_flag),
-                        smart_orders_allowed: host.smart_orders_allowed,
-                        exec_tx: execution_callbacks.then_some(exec_tx_for_ctx),
-                    });
                     if let Err(e) = ctx.attach_strategy(bridge) {
-                        ctx.unregister_strategy_instance(
-                            strategy_id,
-                            current_owner_epoch,
-                            run_epoch,
-                        );
                         let _ = host.terminate().await;
                         return Err(io::Error::other(e.message));
                     }
@@ -302,11 +274,7 @@ pub(super) async fn supervise_async(
                             }
                         }
                         Control::Lifecycle { reply, .. }
-                        | Control::FreezeForHandover { reply, .. }
                         | Control::UpdateParams { reply, .. } => {
-                            let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
-                        }
-                        Control::InvokeCommand { reply, .. } => {
                             let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
                         }
                     }
@@ -320,32 +288,14 @@ pub(super) async fn supervise_async(
         StartupOutcome::Ready(host, feed, exec_rx, logs) => (*host, feed, exec_rx, logs),
         StartupOutcome::Stop(reply) => {
             frozen_flag.store(true, Ordering::Release);
-            fence_live_smart_orders(&backend, strategy_id, live_owner_epoch, run_epoch);
-            cancel_live_smart_orders_on_stop(&backend, strategy_id, live_owner_epoch, run_epoch)
-                .await;
-            detach_live(
-                &backend,
-                attached_live_strategy,
-                strategy_id,
-                live_owner_epoch,
-                run_epoch,
-            );
+            detach_live(&backend, attached_live_strategy, strategy_id);
             return stop_outcome(reply, Ok(()));
         }
     };
 
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
         frozen_flag.store(true, Ordering::Release);
-        fence_live_smart_orders(&backend, strategy_id, host.owner_epoch, host.run_epoch);
-        cancel_live_smart_orders_on_stop(&backend, strategy_id, host.owner_epoch, host.run_epoch)
-            .await;
-        detach_live(
-            &backend,
-            attached_live_strategy,
-            strategy_id,
-            host.owner_epoch,
-            host.run_epoch,
-        );
+        detach_live(&backend, attached_live_strategy, strategy_id);
         let _ = host.terminate().await;
         return stop_outcome(None, Ok(()));
     }
@@ -375,12 +325,6 @@ pub(super) async fn supervise_async(
                             let next = match action {
                                 ControlAction::Pause if state == StrategyState::Running => {
                                     frozen_flag.store(true, Ordering::Release);
-                                    pause_live_smart_orders(
-                                        &backend,
-                                        strategy_id,
-                                        host.owner_epoch,
-                                        host.run_epoch,
-                                    );
                                     for pending in &mut host.pending_trades {
                                         if pending.trade.is_ok() {
                                             pending.trade = Err(error("strategy_paused", "Strategy paused before trade dispatch"));
@@ -389,36 +333,12 @@ pub(super) async fn supervise_async(
                                     StrategyState::Paused
                                 }
                                 ControlAction::Resume if state == StrategyState::Paused => {
-                                    let gate_epoch = host.epoch_gate.load(Ordering::Acquire);
-                                    if gate_epoch != host.run_epoch {
-                                        let run_id = status.borrow().run_id.clone();
-                                        let _ = reply.send(Err(error(
-                                            "handover_frozen",
-                                            format!(
-                                                "Strategy run {run_id} is frozen by an incomplete handover (run_epoch={}, current_epoch={gate_epoch}); resolve any pending orders and retry `handover` or run `strat stop`",
-                                                host.run_epoch
-                                            ),
-                                        )));
-                                        continue;
-                                    }
                                     frozen_flag.store(false, Ordering::Release);
                                     feed.on_resume();
-                                    resume_live_smart_orders(
-                                        &backend,
-                                        strategy_id,
-                                        host.owner_epoch,
-                                        host.run_epoch,
-                                    );
                                     StrategyState::Running
                                 }
                                 ControlAction::Stop => {
                                     frozen_flag.store(true, Ordering::Release);
-                                    fence_live_smart_orders(
-                                        &backend,
-                                        strategy_id,
-                                        host.owner_epoch,
-                                        host.run_epoch,
-                                    );
                                     return Ok(Some(reply));
                                 }
                                 _ => {
@@ -433,42 +353,6 @@ pub(super) async fn supervise_async(
                                 current.state = next;
                                 apply_bridge_drops(current, &telemetry);
                             });
-                            let _ = reply.send(Ok(status.borrow().clone()));
-                        }
-                        Control::FreezeForHandover { new_epoch, reply } => {
-                            // Synchronously fence the old instance and its smart orders FIRST
-                            // before draining any queued trades or in-flight tasks.
-                            frozen_flag.store(true, Ordering::Release);
-                            host.epoch_gate.store(new_epoch, Ordering::Release);
-                            fence_live_smart_orders(
-                                &backend,
-                                strategy_id,
-                                host.owner_epoch,
-                                host.run_epoch,
-                            );
-                            for pending in &mut host.pending_trades {
-                                if pending.trade.is_ok() {
-                                    pending.trade = Err(stale_run_epoch_error(host.run_epoch, new_epoch));
-                                }
-                            }
-                            status.send_modify(|current| {
-                                current.state = StrategyState::Paused;
-                                apply_bridge_drops(current, &telemetry);
-                            });
-                            // Drain any already-rejected pending trades and in-flight tasks before
-                            // confirming freeze so late intents settle deterministically with `stale_run_epoch`.
-                            while let Some(idx) = host.rejected_trade() {
-                                let (id, err) = host.pop_rejected_trade(idx);
-                                let output = host
-                                    .trade_result(id, StrategyTradeResult::Error { error: err }, false)
-                                    .await?;
-                                publish_strategy_status(status, &mut logs, output, |_| {});
-                            }
-                            while let Some(task) = in_flight.next().await {
-                                let (id, res) = task.map_err(io::Error::other)?;
-                                let output = host.trade_result(id, res, false).await?;
-                                publish_strategy_status(status, &mut logs, output, |_| {});
-                            }
                             let _ = reply.send(Ok(status.borrow().clone()));
                         }
                         Control::UpdateParams {
@@ -492,81 +376,6 @@ pub(super) async fn supervise_async(
                                         apply_bridge_drops(current, &telemetry);
                                     });
                                     let _ = reply.send(Ok(status.borrow().clone()));
-                                }
-                                Ok(Err(cmd_err)) => {
-                                    let _ = reply.send(Err(cmd_err));
-                                }
-                                Err(io_err) => {
-                                    let _ = reply.send(Err(error(
-                                        "strategy_control_failed",
-                                        bounded_message(&io_err.to_string()),
-                                    )));
-                                    return Err(io_err);
-                                }
-                            }
-                        }
-                        Control::InvokeCommand {
-                            command,
-                            args,
-                            allow_trades,
-                            reply,
-                        } => {
-                            if reply.is_closed() { continue; }
-                            if !matches!(state, StrategyState::Running | StrategyState::Paused) {
-                                let _ = reply.send(Err(error(
-                                    "invalid_strategy_state",
-                                    "Custom commands require a running or paused strategy",
-                                )));
-                                continue;
-                            }
-                            let effective_allow = allow_trades && state == StrategyState::Running;
-                            match host.invoke_command(command.clone(), args, effective_allow).await {
-                                Ok(Ok((data, mut cmd_logs, emitted_ids))) => {
-                                    // Drain any trades emitted by this custom command through the normal
-                                    // trade/risk/run_epoch pipeline so receipts & orders settle cleanly.
-                                    if !emitted_ids.is_empty() {
-                                        let mut tracked: HashSet<u32> = emitted_ids.into_iter().collect();
-                                        let drain_deadline = Instant::now() + CONTROL_TIMEOUT;
-                                        while !tracked.is_empty() {
-                                            if running {
-                                                host.dispatch_ready(strategy_id, &in_flight);
-                                            }
-                                            if let Some(idx) = host.rejected_trade() {
-                                                let (id, err) = host.pop_rejected_trade(idx);
-                                                tracked.remove(&id);
-                                                let out = host
-                                                    .trade_result(
-                                                        id,
-                                                        StrategyTradeResult::Error { error: err },
-                                                        running,
-                                                    )
-                                                    .await?;
-                                                cmd_logs.extend(out);
-                                                continue;
-                                            }
-                                            if in_flight.is_empty() {
-                                                break;
-                                            }
-                                            match timeout_at(drain_deadline, in_flight.next()).await {
-                                                Ok(Some(task)) => {
-                                                    let (id, res) = task.map_err(io::Error::other)?;
-                                                    tracked.remove(&id);
-                                                    let out = host.trade_result(id, res, running).await?;
-                                                    cmd_logs.extend(out);
-                                                }
-                                                Ok(None) | Err(_) => break,
-                                            }
-                                        }
-                                    }
-                                    publish_strategy_status(status, &mut logs, cmd_logs.clone(), |_| {});
-                                    let snap = status.borrow();
-                                    let _ = reply.send(Ok(StrategyCommandExecution {
-                                        run_id: snap.run_id.clone(),
-                                        version: snap.version.clone(),
-                                        command,
-                                        data,
-                                        logs: cmd_logs,
-                                    }));
                                 }
                                 Ok(Err(cmd_err)) => {
                                     let _ = reply.send(Err(cmd_err));
@@ -657,121 +466,26 @@ pub(super) async fn supervise_async(
     .await;
 
     frozen_flag.store(true, Ordering::Release);
-    fence_live_smart_orders(&backend, strategy_id, host.owner_epoch, host.run_epoch);
 
     let reply = match loop_result {
         Ok(r) => r,
         Err(e) => {
-            cancel_live_smart_orders_on_stop(
-                &backend,
-                strategy_id,
-                host.owner_epoch,
-                host.run_epoch,
-            )
-            .await;
-            detach_live(
-                &backend,
-                attached_live_strategy,
-                strategy_id,
-                host.owner_epoch,
-                host.run_epoch,
-            );
+            detach_live(&backend, attached_live_strategy, strategy_id);
             let _ = host.terminate().await;
             return Err(e);
         }
     };
 
     let (stop_logs, stopped) = host.stop(strategy_id, in_flight).await;
-    cancel_live_smart_orders_on_stop(&backend, strategy_id, host.owner_epoch, host.run_epoch).await;
-    detach_live(
-        &backend,
-        attached_live_strategy,
-        strategy_id,
-        host.owner_epoch,
-        host.run_epoch,
-    );
+    detach_live(&backend, attached_live_strategy, strategy_id);
     publish_strategy_status(status, &mut logs, stop_logs, |current| {
         apply_bridge_drops(current, &telemetry);
     });
     stop_outcome(reply, stopped)
 }
 
-fn pause_live_smart_orders(
-    backend: &SupervisorBackend,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-) {
-    if let Ok(slot) = backend.live_slot()
-        && let Some(mgr) = slot.ctx.smart_order_manager()
-    {
-        mgr.pause_strategy_parents(strategy_id, owner_epoch, run_epoch);
-    }
-}
-
-fn resume_live_smart_orders(
-    backend: &SupervisorBackend,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-) {
-    if let Ok(slot) = backend.live_slot()
-        && let Some(mgr) = slot.ctx.smart_order_manager()
-    {
-        mgr.resume_strategy_parents(strategy_id, owner_epoch, run_epoch);
-    }
-}
-
-pub(super) fn fence_live_smart_orders(
-    backend: &SupervisorBackend,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-) {
-    if let Ok(slot) = backend.live_slot() {
-        slot.ctx
-            .set_strategy_instance_frozen(strategy_id, owner_epoch, run_epoch, true);
-        if let Some(mgr) = slot.ctx.smart_order_manager() {
-            mgr.fence_strategy_parents(strategy_id, owner_epoch, run_epoch);
-        }
-    }
-}
-
-pub(super) async fn cancel_live_smart_orders_on_stop(
-    backend: &SupervisorBackend,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-) {
-    if let Ok(slot) = backend.live_slot()
-        && let Some(mgr) = slot.ctx.smart_order_manager()
-    {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let _ = mgr
-            .cancel_strategy_parents_for_stop_or_handover(
-                strategy_id,
-                Some((owner_epoch, run_epoch)),
-                deadline,
-                false,
-                false,
-            )
-            .await;
-    }
-}
-
-pub(super) fn detach_live(
-    backend: &SupervisorBackend,
-    attached: bool,
-    strategy_id: StrategyId,
-    owner_epoch: u64,
-    run_epoch: u64,
-) {
-    if attached
-        && let Ok(slot) = backend.live_slot()
-        && slot
-            .ctx
-            .unregister_strategy_instance(strategy_id, owner_epoch, run_epoch)
-    {
+pub(super) fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
+    if attached && let Ok(slot) = backend.live_slot() {
         let _ = slot.ctx.remove_strategy(&strategy_id);
     }
 }

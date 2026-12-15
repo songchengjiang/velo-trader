@@ -2,7 +2,6 @@ pub mod engine_adapters;
 pub mod live_host;
 pub mod nuke_manager;
 pub mod paper_sim;
-pub mod smart_order_manager;
 
 pub use velo_engine_core::*;
 pub use velo_storage::{

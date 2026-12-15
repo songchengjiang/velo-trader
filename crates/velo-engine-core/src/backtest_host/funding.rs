@@ -2,6 +2,7 @@
 //! balance authority. The order journal supplies attribution, never exposure.
 use super::*;
 use anyhow::{Context, Result, ensure};
+use nautilus_common::cache::Cache;
 use nautilus_model::accounts::AccountAny;
 use serde_json::{Value, json};
 

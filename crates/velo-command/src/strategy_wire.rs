@@ -26,9 +26,8 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::strategy::{
-    StrategyCustomCommandSpec, StrategyExecutionEvent, StrategyIndicatorSubscriptions,
-    StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade,
-    StrategyTradeResult,
+    StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
+    StrategyParamSpec, StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
 };
 
 const _: () = assert!(
@@ -79,13 +78,11 @@ const TYPE_TRADE_RESULT: u8 = 0x23;
 const TYPE_STOP: u8 = 0x24;
 const TYPE_FINISH_STOP: u8 = 0x25;
 const TYPE_UPDATE_PARAMS: u8 = 0x26;
-const TYPE_INVOKE_COMMAND: u8 = 0x27;
 const TYPE_READY: u8 = 0x30;
 const TYPE_QUERY: u8 = 0x31;
 const TYPE_TRADE: u8 = 0x32;
 const TYPE_FAILED: u8 = 0x33;
 const TYPE_PARAMS_UPDATED: u8 = 0x34;
-const TYPE_COMMAND_COMPLETED: u8 = 0x35;
 
 /// Encodes a 32-byte authentication token as lowercase hex.
 #[must_use]
@@ -421,11 +418,6 @@ pub enum WireRequest {
         updates: BTreeMap<String, serde_json::Value>,
         expected_version: Option<u64>,
     },
-    InvokeCommand {
-        command: String,
-        args: BTreeMap<String, serde_json::Value>,
-        allow_trades: bool,
-    },
     Stop,
     FinishStop,
 }
@@ -439,7 +431,6 @@ pub enum WireReply {
         execution_callbacks: bool,
         param_schema: BTreeMap<String, StrategyParamSpec>,
         initial_params: BTreeMap<String, serde_json::Value>,
-        commands: Vec<StrategyCustomCommandSpec>,
     },
     Completed {
         logs: Vec<String>,
@@ -447,10 +438,6 @@ pub enum WireReply {
     ParamsUpdated {
         version: u64,
         params: BTreeMap<String, serde_json::Value>,
-        logs: Vec<String>,
-    },
-    CommandCompleted {
-        data: serde_json::Value,
         logs: Vec<String>,
     },
     Failed {
@@ -542,15 +529,6 @@ struct WireUpdateParamsPayload {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireInvokeCommandPayload {
-    command: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    args: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    allow_trades: bool,
-}
-
-#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireReadyPayload {
     callbacks: StrategyMarketCallbacks,
@@ -562,8 +540,6 @@ struct WireReadyPayload {
     param_schema: BTreeMap<String, StrategyParamSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     initial_params: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    commands: Vec<StrategyCustomCommandSpec>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -571,14 +547,6 @@ struct WireParamsUpdatedPayload {
     version: u64,
     #[serde(default)]
     params: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    logs: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireCommandCompletedPayload {
-    #[serde(default)]
-    data: serde_json::Value,
     #[serde(default)]
     logs: Vec<String>,
 }
@@ -727,19 +695,6 @@ pub fn encode_request_frame(
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_UPDATE_PARAMS, FLAG_MSGPACK)
         }
-        WireRequest::InvokeCommand {
-            command,
-            args,
-            allow_trades,
-        } => {
-            let payload = WireInvokeCommandPayload {
-                command: command.clone(),
-                args: args.clone(),
-                allow_trades: *allow_trades,
-            };
-            rmp_serde::encode::write_named(buf, &payload)?;
-            (TYPE_INVOKE_COMMAND, FLAG_MSGPACK)
-        }
         WireRequest::Stop => (TYPE_STOP, FLAG_COMPACT),
         WireRequest::FinishStop => (TYPE_FINISH_STOP, FLAG_COMPACT),
     };
@@ -770,7 +725,6 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
             execution_callbacks,
             param_schema,
             initial_params,
-            commands,
         } => {
             let payload = WireReadyPayload {
                 callbacks: *callbacks,
@@ -778,7 +732,6 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
                 execution_callbacks: *execution_callbacks,
                 param_schema: param_schema.clone(),
                 initial_params: initial_params.clone(),
-                commands: commands.clone(),
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_READY, FLAG_MSGPACK)
@@ -800,14 +753,6 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply) -> Result<(), Wi
             };
             rmp_serde::encode::write_named(buf, &payload)?;
             (TYPE_PARAMS_UPDATED, FLAG_MSGPACK)
-        }
-        WireReply::CommandCompleted { data, logs } => {
-            let payload = WireCommandCompletedPayload {
-                data: data.clone(),
-                logs: logs.clone(),
-            };
-            rmp_serde::encode::write_named(buf, &payload)?;
-            (TYPE_COMMAND_COMPLETED, FLAG_MSGPACK)
         }
         WireReply::Failed { message } => {
             let payload = WireFailedPayload {
@@ -1022,15 +967,6 @@ pub fn decode_request_payload(
                 expected_version: parsed.expected_version,
             })
         }
-        TYPE_INVOKE_COMMAND => {
-            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireInvokeCommandPayload = decode_msgpack_exact(payload)?;
-            Ok(WireRequest::InvokeCommand {
-                command: parsed.command,
-                args: parsed.args,
-                allow_trades: parsed.allow_trades,
-            })
-        }
         TYPE_STOP => {
             expect_flags(msg_type, flags, FLAG_COMPACT)?;
             expect_empty_payload(payload)?;
@@ -1071,7 +1007,6 @@ pub fn decode_reply_payload(
                 execution_callbacks: parsed.execution_callbacks,
                 param_schema: parsed.param_schema,
                 initial_params: parsed.initial_params,
-                commands: parsed.commands,
             })
         }
         TYPE_PARAMS_UPDATED => {
@@ -1080,14 +1015,6 @@ pub fn decode_reply_payload(
             Ok(WireReply::ParamsUpdated {
                 version: parsed.version,
                 params: parsed.params,
-                logs: parsed.logs,
-            })
-        }
-        TYPE_COMMAND_COMPLETED => {
-            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
-            let parsed: WireCommandCompletedPayload = decode_msgpack_exact(payload)?;
-            Ok(WireReply::CommandCompleted {
-                data: parsed.data,
                 logs: parsed.logs,
             })
         }
@@ -2628,7 +2555,6 @@ mod tests {
                 execution_callbacks: true,
                 param_schema: BTreeMap::new(),
                 initial_params: BTreeMap::new(),
-                commands: Vec::new(),
             },
             WireReply::Completed {
                 logs: vec!["line 1".into(), "line 2".into()],
@@ -3075,11 +3001,8 @@ mod tests {
     }
 
     #[test]
-    fn ready_update_params_and_invoke_command_roundtrip() {
-        use crate::strategy::{
-            StrategyCustomCommandArgSpec, StrategyCustomCommandSpec, StrategyParamSpec,
-            StrategyParamType,
-        };
+    fn ready_and_update_params_roundtrip() {
+        use crate::strategy::{StrategyParamSpec, StrategyParamType};
 
         let mut param_schema = BTreeMap::new();
         param_schema.insert(
@@ -3097,22 +3020,6 @@ mod tests {
         let mut initial_params = BTreeMap::new();
         initial_params.insert("size".to_owned(), json!("0.001234567890123456"));
 
-        let mut cmd_args = BTreeMap::new();
-        cmd_args.insert(
-            "force".to_owned(),
-            StrategyCustomCommandArgSpec {
-                arg_type: StrategyParamType::Boolean,
-                required: false,
-                default: Some(json!(false)),
-                description: Some("Force rebalance".to_owned()),
-            },
-        );
-        let commands = vec![StrategyCustomCommandSpec {
-            name: "rebalance".to_owned(),
-            description: Some("Rebalance inventory".to_owned()),
-            args: cmd_args,
-        }];
-
         let ready = WireReply::Ready {
             callbacks: StrategyMarketCallbacks {
                 quote: true,
@@ -3122,7 +3029,6 @@ mod tests {
             execution_callbacks: false,
             param_schema,
             initial_params: initial_params.clone(),
-            commands,
         };
         let mut buf = Vec::new();
         encode_reply_frame(&mut buf, &ready).unwrap();
@@ -3132,25 +3038,6 @@ mod tests {
             decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
             ready
         );
-
-        // Backwards compatibility: older Ready payload without new fields still decodes.
-        let minimal_ready_bytes = rmp_serde::to_vec_named(&json!({
-            "callbacks": {"quote": true, "trade": false, "book_deltas": false, "bar": false},
-            "indicators": {"inputs": {"quote": false, "trade": false, "book_deltas": false, "bar": false}, "timeframes": []},
-            "execution_callbacks": false
-        }))
-        .unwrap();
-        let decoded_minimal =
-            decode_reply_payload(TYPE_READY, FLAG_MSGPACK, &minimal_ready_bytes).unwrap();
-        assert!(matches!(
-            decoded_minimal,
-            WireReply::Ready {
-                ref param_schema,
-                ref initial_params,
-                ref commands,
-                ..
-            } if param_schema.is_empty() && initial_params.is_empty() && commands.is_empty()
-        ));
 
         let mut ctx = WireContext::default();
         let start = WireRequest::Start {
@@ -3196,37 +3083,10 @@ mod tests {
             decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
             updated
         );
-
-        let invoke = WireRequest::InvokeCommand {
-            command: "rebalance".to_owned(),
-            args: BTreeMap::from([("force".to_owned(), json!(true))]),
-            allow_trades: true,
-        };
-        encode_request_frame(&mut buf, &invoke, &mut ctx).unwrap();
-        assert_eq!(buf[2], TYPE_INVOKE_COMMAND);
-        assert_eq!(buf[3], FLAG_MSGPACK);
-        assert_eq!(
-            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut ctx).unwrap(),
-            invoke
-        );
-
-        let completed = WireReply::CommandCompleted {
-            data: json!({"rebalanced": true, "orders": 2}),
-            logs: vec!["cmd done".to_owned()],
-        };
-        encode_reply_frame(&mut buf, &completed).unwrap();
-        assert_eq!(buf[2], TYPE_COMMAND_COMPLETED);
-        assert_eq!(buf[3], FLAG_MSGPACK);
-        assert_eq!(
-            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
-            completed
-        );
     }
 
     #[test]
-    fn v2_rejects_legacy_peers_and_roundtrips_smart_orders() {
-        use crate::strategy::SmartOrderEvent;
-        let mut buf = Vec::new();
+    fn v2_rejects_legacy_peers() {
         let mut enc_ctx = WireContext::default();
         let old = rmp_serde::to_vec_named(&json!({"instrument_id":btc_id()})).unwrap();
         assert!(decode_request_payload(TYPE_START, FLAG_MSGPACK, &old, &mut enc_ctx).is_err());
@@ -3234,105 +3094,6 @@ mod tests {
             parse_header([WIRE_MAGIC, 1, TYPE_READY, FLAG_MSGPACK, 0, 0, 0, 0]),
             Err(WireError::UnsupportedVersion(1))
         ));
-
-        // 5. Smart-order trade, query, and parent lifecycle event round-trip cleanly on new peers.
-        for trade in [
-            StrategyTrade::Chase {
-                instrument_id: btc_id(),
-                side: OrderSide::Buy,
-                amount: "0.01".into(),
-                target: "50100".into(),
-                duration_ms: Some(30_000),
-                repeg_threshold_ticks: Some(2),
-                reduce_only: false,
-            },
-            StrategyTrade::Swarm {
-                instrument_id: btc_id(),
-                side: OrderSide::Sell,
-                amount: "0.02".into(),
-                slices: 4,
-                irregular: true,
-                seed: Some(42),
-                duration_ms: Some(5_000),
-                limit_price: Some("49900".into()),
-                reduce_only: false,
-            },
-            StrategyTrade::LocalTwap {
-                instrument_id: btc_id(),
-                side: OrderSide::Buy,
-                amount: "0.03".into(),
-                slices: 3,
-                duration_ms: Some(15_000),
-                limit_price: None,
-                reduce_only: true,
-            },
-            StrategyTrade::CancelAlgo {
-                instrument_id: btc_id(),
-                parent_id: "ALGO-1-abcdef".into(),
-            },
-        ] {
-            assert!(trade.is_smart_order());
-            let reply = WireReply::Trade {
-                id: 1,
-                trade: trade.clone(),
-                after: None,
-            };
-            encode_reply_frame(&mut buf, &reply).unwrap();
-            assert_eq!(
-                decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
-                reply
-            );
-        }
-
-        let algos_query = WireReply::Query {
-            id: 2,
-            query: StrategyQuery::Algos {
-                instrument: Some("BTC".into()),
-            },
-        };
-        assert!(matches!(&algos_query, WireReply::Query { query, .. } if query.is_smart_order()));
-        encode_reply_frame(&mut buf, &algos_query).unwrap();
-        assert_eq!(
-            decode_reply_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..]).unwrap(),
-            algos_query
-        );
-
-        let parent_ev = StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
-            strategy_id: nautilus_model::identifiers::StrategyId::from("VELO-STRAT-1"),
-            instrument_id: btc_id(),
-            parent: crate::protocol::SmartOrderSummary {
-                parent_id: "ALGO-1-abcdef".into(),
-                kind: "chase".into(),
-                account_id: "HYPERLIQUID-001".into(),
-                instrument_id: btc_id().to_string(),
-                side: OrderSide::Buy,
-                reduce_only: false,
-                status: "active".into(),
-                total_qty: rust_decimal::Decimal::from_str_exact("0.01").unwrap(),
-                filled_qty: rust_decimal::Decimal::ZERO,
-                remaining_qty: rust_decimal::Decimal::from_str_exact("0.01").unwrap(),
-                slice_index: 0,
-                total_slices: None,
-                price_bound: Some(rust_decimal::Decimal::from_str_exact("50100").unwrap()),
-                deadline_ms: None,
-                active_child_id: Some("VELO-ALGO-1-abcdef-S0-A0".into()),
-                seed: 7,
-                owner_epoch: 1,
-                run_epoch: 1,
-                owner_strategy_id: Some("VELO-STRAT-1".into()),
-                created_at_ms: 1_000,
-                updated_at_ms: 1_000,
-                last_error: None,
-            },
-        }));
-        assert!(parent_ev.is_smart_order_event());
-        let exec_req = WireRequest::Execution(Box::new(parent_ev));
-        encode_request_frame(&mut buf, &exec_req, &mut enc_ctx).unwrap();
-        assert_eq!(
-            decode_request_payload(buf[2], buf[3], &buf[WIRE_HEADER_BYTES..], &mut enc_ctx)
-                .unwrap(),
-            exec_req
-        );
     }
 
     #[test]
