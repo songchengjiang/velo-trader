@@ -27,6 +27,7 @@ Velo 划分为 **10 个逻辑模块**。第一个独立交付物是单场所本�
 - [行情、策略与历史回测（M3、M6、M7）](market-quant.md)
 - [命令、桌面、本地运行与云服务（M1、M8、M9、M10）](workspace-runtime.md)
 - [策略运行时、回测解耦与单入口托管架构设计（已全面落地，PR 1–5）](strategy-runtime-v2.md)（已完成实施与全链路 `--release` 基准验收：共享库 `velo-engine`/`velo-ts-runtime`、`strategy_wire` v1 二进制专线、`velo-runner` 双模式与 `velo` 单入口多客户端托管）
+- [精简与中高频化重构执行规格书（最新目标架构，Phase 0–5）](lean-hft-refactor-spec.md)（可直接交接执行的完整重构规范：去 SQLite / Smart Orders / DSL / 外部取证、O(1) 风控、双队列执行底座、TS/V8 热路径升级与实盘同构 Replay）
 
 ## 进程与依赖
 
