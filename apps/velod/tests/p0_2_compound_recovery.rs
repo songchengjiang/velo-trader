@@ -1,5 +1,7 @@
 //! Real-process fault injection against the loopback-only Hyperliquid adapter.
 
+#[path = "p0_2_compound_recovery/external_ioc.rs"]
+mod external_ioc;
 #[path = "p0_2_compound_recovery/process.rs"]
 mod process;
 #[path = "p0_2_compound_recovery/venue.rs"]

@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
-use nautilus_model::types::Quantity;
+use nautilus_model::types::{Price, Quantity};
 use rust_decimal::Decimal;
 
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, OrderStatus, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -23,6 +23,78 @@ use velo_command::{
 use velo_engine_core::risk_gate::remaining_quote_freshness;
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, order_to_status_report, venue_err_to_cmd};
+
+/// Only a locally bound client ID can also be known by its deterministic
+/// venue CLOID. Opaque client IDs are case-sensitive, hexadecimal CLOIDs are not.
+fn same_ioc_id(
+    expected: ClientOrderId,
+    actual: ClientOrderId,
+    local: Option<ClientOrderId>,
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let hex = expected.as_str();
+    if hex.len() == 34
+        && hex.as_bytes()[..2].eq_ignore_ascii_case(b"0x")
+        && hex.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+        && hex.eq_ignore_ascii_case(actual.as_str())
+    {
+        return true;
+    }
+    local.is_some_and(|cid| {
+        expected == cid
+            && actual
+                .as_str()
+                .eq_ignore_ascii_case(&velo_storage::deterministic_cloid_hex(cid))
+    })
+}
+
+struct IocEvidence {
+    interval: std::ops::RangeInclusive<u64>,
+    side: Option<OrderSide>,
+    limit: Option<Price>,
+    client_id: Option<ClientOrderId>,
+    local: Option<ClientOrderId>,
+    traded: Decimal,
+}
+
+impl IocEvidence {
+    fn check(&mut self, fill: &FillReport) -> Result<(), CommandError> {
+        let oid = fill.venue_order_id;
+        if self.side != Some(fill.order_side) || !self.interval.contains(&fill.ts_event.as_millis())
+        {
+            return Err(CommandError::new(
+                "invalid_snapshot",
+                format!("IOC trade outside order terms for {oid}"),
+            ));
+        }
+        // Missing CLOIDs neither contradict a known ID nor grant ownership.
+        // Remember the first value even if the order itself had no CLOID.
+        if let Some(id) = fill.client_order_id {
+            let expected = *self.client_id.get_or_insert(id);
+            if !same_ioc_id(expected, id, self.local) {
+                return Err(CommandError::new(
+                    "invalid_snapshot",
+                    format!("Conflicting IOC client IDs for {oid}"),
+                ));
+            }
+        }
+        if let Some(limit) = self.limit {
+            let allowed = match fill.order_side {
+                OrderSide::Buy => fill.last_px <= limit,
+                OrderSide::Sell => fill.last_px >= limit,
+            };
+            if !allowed {
+                return Err(CommandError::new(
+                    "invalid_snapshot",
+                    format!("IOC trade breaches limit for {oid}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 impl LiveNodeContext {
     /// Resolves an instrument by exact `InstrumentId` or symbol (e.g. `"BTC"` or `"BTC-USD-PERP"`).
@@ -266,13 +338,15 @@ impl LiveNodeContext {
         let mut unresolved = Vec::new();
         for row in reports {
             self.check_account_row(row.account_id, row.instrument_id, scope)?;
+            let mut binding = None;
             if let Some(local) = self.bound_report(
                 row.instrument_id,
                 row.venue_order_id,
                 row.client_order_id,
                 row.order_side,
             ) {
-                row.client_order_id = local.client_order_id;
+                binding = local.client_order_id;
+                row.client_order_id = binding;
                 // The venue's IOC leg can be clipped to the executable quantity.
                 // The reconciled order has the original amount and booked trades.
                 if local.reduce_only && local.time_in_force == TimeInForce::Ioc {
@@ -286,7 +360,7 @@ impl LiveNodeContext {
             if row.order_status == OrderStatus::Filled
                 || (row.order_status == OrderStatus::Canceled && !row.filled_qty.is_zero())
             {
-                unresolved.push(row);
+                unresolved.push((row, binding));
             }
         }
         if unresolved.is_empty() {
@@ -300,7 +374,7 @@ impl LiveNodeContext {
             .await
             .map_err(|e| CommandError::new("invalid_snapshot", e))?;
         let mut external = Vec::new();
-        for row in unresolved {
+        for (row, binding) in unresolved {
             if row.client_order_id.is_some_and(|id| {
                 pending.orders.iter().any(|intent| {
                     intent.instrument.as_deref() == Some(row.instrument_id.to_string().as_str())
@@ -315,7 +389,7 @@ impl LiveNodeContext {
                 row.filled_qty = Quantity::zero(row.quantity.precision);
                 row.cancel_reason = Some("execution_unverified".into());
             } else if row.reduce_only && row.time_in_force == TimeInForce::Ioc {
-                external.push(row);
+                external.push((row, binding));
             }
         }
         if external.is_empty() {
@@ -327,11 +401,25 @@ impl LiveNodeContext {
         // Never feed these display-only rows to the intent or execution ledger.
         let (mut start, mut end) = (u64::MAX, 0);
         let mut windows = HashMap::new();
-        for row in &external {
+        for (row, binding) in &external {
             let first = row.ts_accepted.as_millis();
             let last = row.ts_last.as_millis();
-            let key = (row.instrument_id, row.venue_order_id, row.order_side);
-            if first == 0 || first > last || windows.insert(key, first..=last).is_some() {
+            let key = (row.instrument_id, row.venue_order_id);
+            let evidence = IocEvidence {
+                interval: first..=last,
+                side: row.order_side,
+                limit: if row.order_type == OrderType::Limit {
+                    Some(row.price.ok_or_else(|| {
+                        CommandError::new("invalid_snapshot", "Missing IOC limit price")
+                    })?)
+                } else {
+                    None
+                },
+                client_id: row.client_order_id,
+                local: *binding,
+                traded: Decimal::ZERO,
+            };
+            if first == 0 || first > last || windows.insert(key, evidence).is_some() {
                 return Err(CommandError::new(
                     "invalid_snapshot",
                     format!("Ambiguous IOC interval for {}", row.venue_order_id),
@@ -347,36 +435,27 @@ impl LiveNodeContext {
         )
         .await
         .map_err(|_| CommandError::new("exchange_query_timeout", "IOC fill query timed out"))?
-        .map_err(venue_err_to_cmd)?;
-        let mut traded = HashMap::new();
+        .map_err(|err| CommandError::new(err.code(), format!("Unverified IOC trades: {err}")))?;
         let mut seen = HashSet::new();
         for fill in fills {
             self.check_account_row(fill.account_id, fill.instrument_id, scope)?;
-            let key = (
-                fill.instrument_id,
-                fill.venue_order_id,
-                Some(fill.order_side),
-            );
-            let Some(window) = windows.get(&key) else {
+            let key = (fill.instrument_id, fill.venue_order_id);
+            let Some(evidence) = windows.get_mut(&key) else {
                 continue;
             };
-            if !window.contains(&fill.ts_event.as_millis()) {
-                return Err(CommandError::new(
-                    "invalid_snapshot",
-                    "IOC trade outside order lifetime",
-                ));
+            // Validate every row before counting each economic trade once.
+            evidence.check(&fill)?;
+            if seen.insert((key, fill.trade_id)) {
+                evidence.traded = evidence
+                    .traded
+                    .checked_add(fill.last_qty.as_decimal())
+                    .ok_or_else(|| {
+                        CommandError::new("invalid_snapshot", "IOC fill total overflow")
+                    })?;
             }
-            if !seen.insert((key, fill.trade_id)) {
-                continue;
-            }
-            let sum = traded.entry(key).or_insert(Decimal::ZERO);
-            *sum = sum
-                .checked_add(fill.last_qty.as_decimal())
-                .ok_or_else(|| CommandError::new("invalid_snapshot", "IOC fill total overflow"))?;
         }
-        for row in external {
-            let key = (row.instrument_id, row.venue_order_id, row.order_side);
-            let actual = traded.get(&key).copied().unwrap_or_default();
+        for (row, _) in external {
+            let actual = windows[&(row.instrument_id, row.venue_order_id)].traded;
             row.filled_qty = Quantity::from_decimal_dp(actual, row.quantity.precision)
                 .ok()
                 .filter(|q| {
@@ -556,5 +635,28 @@ impl LiveNodeContext {
         }
         fills.sort_by_key(|f| f.ts_event);
         fills
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioc_alias_requires_the_verified_local_binding() {
+        let local = ClientOrderId::from("VELO-CLS-local");
+        let alias = ClientOrderId::from(velo_storage::deterministic_cloid_hex(local).as_str());
+        let other = ClientOrderId::from("VELO-CLS-other");
+        let wrong = ClientOrderId::from(velo_storage::deterministic_cloid_hex(other).as_str());
+        assert!(same_ioc_id(local, alias, Some(local)));
+        assert!(same_ioc_id(local, local, None));
+        assert!(!same_ioc_id(local, alias, None));
+        assert!(!same_ioc_id(local, alias, Some(other)));
+        assert!(!same_ioc_id(local, wrong, Some(local)));
+        assert!(!same_ioc_id(
+            local,
+            ClientOrderId::from("velo-cls-local"),
+            None
+        ));
     }
 }

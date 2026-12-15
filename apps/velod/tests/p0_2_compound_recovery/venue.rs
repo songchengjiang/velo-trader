@@ -95,6 +95,7 @@ struct Ledger {
     orders: BTreeMap<u64, Order>,
     order_status_override: Option<Order>,
     historical_sample: Vec<Value>,
+    external_ioc: Option<(Value, Vec<Value>)>,
     fills: BTreeMap<u64, Value>,
     fill_fee: &'static str,
     twaps: Vec<Value>,
@@ -313,6 +314,30 @@ impl Ledger {
     }
 
     fn info(&mut self, request: &Value) -> Value {
+        if let Some((order, fills)) = &self.external_ioc {
+            match request["type"].as_str() {
+                Some("orderStatus") if request["oid"] == order["order"]["oid"] => {
+                    return json!({"status":"order","order":order});
+                }
+                Some("historicalOrders") => return json!([order]),
+                Some("userFills") => {
+                    return Value::Array(fills[fills.len().saturating_sub(2000)..].to_vec());
+                }
+                Some("userFillsByTime") => {
+                    let start = request["startTime"].as_u64().unwrap();
+                    let end = request["endTime"].as_u64().unwrap();
+                    let page = fills
+                        .iter()
+                        .filter(|f| (start..=end).contains(&f["time"].as_u64().unwrap()))
+                        .take(2000)
+                        .cloned()
+                        .collect();
+                    self.record(json!({"event":"ioc_range","start":start,"end":end}));
+                    return Value::Array(page);
+                }
+                _ => {}
+            }
+        }
         let mut meta = json!({
             "universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false}],
             "marginTables": [], "collateralToken": 0
@@ -508,6 +533,7 @@ impl Venue {
             orders: BTreeMap::new(),
             order_status_override: None,
             historical_sample: vec![],
+            external_ioc: None,
             fills: BTreeMap::new(),
             fill_fee: "0.0",
             twaps: vec![],
@@ -592,6 +618,10 @@ impl Venue {
     // trade ledger and account-wide history intact.
     pub fn override_order_status(&self, snapshot: Order) {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
+    }
+
+    pub fn external_ioc(&self, order: Value, fills: Vec<Value>) {
+        self.ledger.lock().unwrap().external_ioc = Some((order, fills));
     }
 
     pub fn clip_ioc_history(&self, oid: u64, rows: usize, omit_order: bool) {

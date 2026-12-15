@@ -2799,7 +2799,17 @@ impl HyperliquidHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> Result<Vec<OrderStatusReport>> {
         let entries = self.info_historical_orders(user).await?;
-        let sweep = self.historical_order_status_reports_from_response(entries, instrument_id)?;
+        self.query_order_reports(entries, instrument_id)
+    }
+
+    // The orderStatus and historicalOrders endpoints share one wire model.
+    // Keep their type and execution constraints identical for direct queries.
+    fn query_order_reports(
+        &self,
+        entries: Vec<HyperliquidOrderStatusEntry>,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<Vec<OrderStatusReport>> {
+        let sweep = self.parse_historical_reports(entries, instrument_id, true, |_| {})?;
 
         if !sweep.complete {
             return Err(Error::bad_request(
@@ -2823,6 +2833,16 @@ impl HyperliquidHttpClient {
         &self,
         entries: Vec<HyperliquidOrderStatusEntry>,
         instrument_id: Option<InstrumentId>,
+        inspect: impl FnMut(&OrderStatusReport),
+    ) -> Result<ReportSweep<OrderStatusReport>> {
+        self.parse_historical_reports(entries, instrument_id, false, inspect)
+    }
+
+    fn parse_historical_reports(
+        &self,
+        entries: Vec<HyperliquidOrderStatusEntry>,
+        instrument_id: Option<InstrumentId>,
+        direct_query: bool,
         mut inspect: impl FnMut(&OrderStatusReport),
     ) -> Result<ReportSweep<OrderStatusReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
@@ -2897,6 +2917,24 @@ impl HyperliquidHttpClient {
             ) {
                 Ok(mut report) => {
                     report.order_type = historical_order_type;
+                    // The execution path intentionally drops filled-order prices
+                    // to prevent inferred fills. A read-only IOC check still needs
+                    // the original limit, even on a venue "filled" leg.
+                    if direct_query
+                        && report.reduce_only
+                        && report.time_in_force == TimeInForce::Ioc
+                        && historical_order_type == OrderType::Limit
+                    {
+                        let limit =
+                            Price::from_decimal_dp(order.limit_px, instrument.price_precision())
+                                .map_err(|e| {
+                                    Error::bad_request(format!("Invalid IOC limit price: {e}"))
+                                })?;
+                        if limit.as_decimal() != order.limit_px || order.limit_px <= Decimal::ZERO {
+                            return Err(Error::bad_request("Invalid IOC limit price"));
+                        }
+                        report.price = Some(limit);
+                    }
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
                     inspect(&report);
                     reports.push(report);
@@ -3014,9 +3052,9 @@ impl HyperliquidHttpClient {
         user: &str,
         id: &str,
     ) -> Result<Option<OrderStatusReport>> {
-        let account_id = self
-            .account_id
-            .ok_or_else(|| Error::bad_request("Account ID not set"))?;
+        if self.account_id.is_none() {
+            return Err(Error::bad_request("Account ID not set"));
+        }
         let (response, expected_cloid) = if let Ok(oid) = id.parse::<u64>() {
             (self.info_order_status(user, oid).await?, None)
         } else {
@@ -3049,7 +3087,9 @@ impl HyperliquidHttpClient {
                         "Order status returned a different order",
                     ));
                 }
-                self.order_status_report_from_entry(entry, account_id, self.clock.get_time_ns())
+                self.query_order_reports(vec![entry], None)?
+                    .pop()
+                    .ok_or_else(|| Error::bad_request("Missing order status report"))
             })
             .transpose()
     }
@@ -3266,13 +3306,15 @@ impl HyperliquidHttpClient {
         end_ms: u64,
     ) -> Result<Vec<FillReport>> {
         let mut recent = self.info_user_fills(user).await?;
-        if recent.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT {
-            return self
-                .request_fill_reports_by_time(user, instrument_id, start_ms, Some(end_ms))
-                .await;
-        }
-        recent.retain(|fill| (start_ms..=end_ms).contains(&fill.time));
-        self.checked_account_fills(recent, instrument_id)
+        let rows = if recent.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT {
+            self.fetch_fill_window(user, start_ms, end_ms).await?
+        } else {
+            recent.retain(|fill| (start_ms..=end_ms).contains(&fill.time));
+            recent
+        };
+        // A duplicate may be the only copy carrying a CLOID. Let the order
+        // verifier check every identity before it deduplicates trade IDs.
+        self.checked_fill_rows(rows, instrument_id)
     }
 
     /// Fetch individual fills in an inclusive time window using the same trade ID resolver
@@ -3289,6 +3331,16 @@ impl HyperliquidHttpClient {
         end_ms: Option<u64>,
     ) -> Result<Vec<FillReport>> {
         let end = end_ms.unwrap_or_else(|| self.clock.get_time_ns().as_millis());
+        let fills = self.fetch_fill_window(user, start_ms, end).await?;
+        self.checked_account_fills(fills, instrument_id)
+    }
+
+    async fn fetch_fill_window(
+        &self,
+        user: &str,
+        start_ms: u64,
+        end: u64,
+    ) -> Result<HyperliquidFills> {
         let mut cursor = start_ms;
         let mut fills = Vec::new();
         while cursor <= end {
@@ -3311,10 +3363,21 @@ impl HyperliquidHttpClient {
             }
             cursor = last;
         }
-        self.checked_account_fills(fills, instrument_id)
+        Ok(fills)
     }
 
     fn checked_account_fills(
+        &self,
+        fills_response: HyperliquidFills,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<Vec<FillReport>> {
+        let mut reports = self.checked_fill_rows(fills_response, instrument_id)?;
+        let mut seen = AHashSet::new();
+        reports.retain(|r| seen.insert((r.venue_order_id, r.trade_id)));
+        Ok(reports)
+    }
+
+    fn checked_fill_rows(
         &self,
         fills_response: HyperliquidFills,
         instrument_id: Option<InstrumentId>,
@@ -3327,10 +3390,7 @@ impl HyperliquidHttpClient {
             ));
         }
 
-        let mut reports = sweep.reports;
-        let mut seen = AHashSet::new();
-        reports.retain(|r| seen.insert((r.venue_order_id, r.trade_id)));
-        Ok(reports)
+        Ok(sweep.reports)
     }
 
     pub(crate) fn fill_reports_from_response(
