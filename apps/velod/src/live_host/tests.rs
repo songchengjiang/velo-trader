@@ -1,23 +1,30 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nautilus_core::UnixNanos;
+use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
-    identifiers::{ClientOrderId, InstrumentId},
+    data::QuoteTick,
+    enums::{OrderSide, TimeInForce},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol},
     instruments::{Instrument, InstrumentAny},
+    orders::{OrderAny, limit::LimitOrder},
+    types::{Money, Price, Quantity},
 };
 use tokio::{
     runtime::Builder,
     sync::{oneshot, watch},
     task::LocalSet,
 };
-use velo_venues::VenueRegistry;
+use velo_command::{
+    command::Command,
+    protocol::{NukeTaskState, RecoveryState},
+    strategy::{StrategyBatchOrder, StrategyTrade},
+};
+use velo_storage::AuditLog;
 
 use super::{lifecycle::WatcherGuard, *};
 
 #[test]
 fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
-    use nautilus_model::{identifiers::Symbol, types::Money};
-
     let _live_node_guard = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -25,7 +32,6 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
     rt.block_on(async {
         let venue = Venue::from("HYPERLIQUID");
         let host = LiveNodeHost::build_paper(
-            &VenueRegistry::with_defaults(),
             TraderId::from("TRADER-PAPER"),
             venue,
             Money::from("1000 USDC"),
@@ -53,10 +59,10 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
 
         for (expression, expected_page, expected_symbols) in [
             ("query instruments", 1, 0..50),
-            ("query instruments 2", 2, 50..51),
-            ("query instruments 3", 2, 50..51),
+            ("query instruments --page 2", 2, 50..51),
+            ("query instruments --page 3", 2, 50..51),
         ] {
-            let command = velo_command::dsl::compile(expression).unwrap();
+            let command = Command::parse_repl(expression).unwrap();
             let result = host
                 .ctx
                 .execute_manual_command(&command, None)
@@ -80,20 +86,16 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
 }
 
 #[test]
-fn recovery_waits_for_joined_retry_before_reporting_ready_after_twap_error() {
-    use nautilus_model::types::Money;
-    use velo_command::protocol::RecoveryState;
-
+fn recovery_waits_for_joined_retry_before_reporting_ready() {
     let _live_node_guard = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(LocalSet::new().run_until(async {
-        let registry = VenueRegistry::with_defaults();
+        let venue = HyperliquidAdapter::venue_id();
         let host = LiveNodeHost::build_paper(
-            &registry,
             TraderId::from("TRADER-RETRY"),
-            registry.default_venue(),
+            venue,
             Money::from("1000 USDC"),
             true,
             None,
@@ -103,14 +105,12 @@ fn recovery_waits_for_joined_retry_before_reporting_ready_after_twap_error() {
         .unwrap();
         host.run_hosted(|ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            // Simulate the interval after the TWAP latch clears but before the
-            // concurrent open-order retry completes and publishes a joint result.
             let retry = ctx.reconcile_lock.lock().await;
-            *ctx.last_reconcile_error.borrow_mut() = Some("twapHistory failed".into());
-            assert!(!ctx.risk_gate.account_reconcile_blocking());
+            *ctx.last_reconcile_error.borrow_mut() = Some("snapshot failed".into());
+            assert!(!ctx.risk_gate.reconcile_blocking());
             for status in [ctx.recovery_status(), ctx.recovery_status_async().await] {
                 assert_eq!(status.state, RecoveryState::WaitingForReconciliation);
-                assert_eq!(status.last_error.as_deref(), Some("twapHistory failed"));
+                assert_eq!(status.last_error.as_deref(), Some("snapshot failed"));
             }
             *ctx.last_reconcile_error.borrow_mut() = None;
             drop(retry);
@@ -142,14 +142,12 @@ fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
         let mut guard = WatcherGuard::new(tokio::task::spawn_local(async move {
             let _hold = retained;
             let _ = started_tx.send(());
-            // Deliberately ignore `_cancel_rx` to model a blocked `.await` inside the watcher.
             let _ = release_rx.await;
             opened_gate_task.store(true, Ordering::SeqCst);
         }));
 
         started_rx.await.unwrap();
 
-        // Start awaiting `guard.finish(...)`, then cancel it while suspended on the task join.
         {
             let mut finish_fut = Box::pin(guard.finish(&cancel_tx));
             tokio::select! {
@@ -160,20 +158,13 @@ fn watcher_guard_aborts_in_flight_task_when_finish_is_cancelled() {
         }
         drop(guard);
 
-        // Release the blocked channel and yield so an unaborted task would run to completion.
         let _ = release_tx.send(());
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
 
-        assert!(
-            weak_retained.upgrade().is_none(),
-            "aborted watcher task must drop retained handles"
-        );
-        assert!(
-            !opened_gate.load(Ordering::SeqCst),
-            "aborted watcher task must never run post-reconciliation gate opening"
-        );
+        assert!(weak_retained.upgrade().is_none());
+        assert!(!opened_gate.load(Ordering::SeqCst));
     }));
 }
 
@@ -211,211 +202,15 @@ fn effective_reconcile_grace_respects_budgets() {
 }
 
 #[test]
-fn sync_account_requires_complete_snapshot_even_without_limits() {
-    use nautilus_model::{
-        enums::{AccountType, OrderSide},
-        events::AccountState,
-        types::{AccountBalance, Money},
-    };
-    use velo_venues::{
-        VenueExtension, VenueOpenOrder, VenuePositionSnapshot, VenueResult, VenueTwapHistoryEntry,
-    };
-    #[derive(Debug)]
-    struct OtherClient {
-        account: AccountId,
-        id: InstrumentId,
-        has_order: AtomicBool,
-        missing_position: AtomicBool,
-        missing_price: AtomicBool,
-    }
-    #[async_trait::async_trait]
-    impl VenueExtension for OtherClient {
-        fn venue(&self) -> Venue {
-            self.id.venue
-        }
-        async fn query_account_state(&self) -> VenueResult<AccountState> {
-            let cash = Money::from("1234 USDC");
-            Ok(AccountState::new(
-                self.account,
-                AccountType::Margin,
-                vec![AccountBalance::new(cash, Money::from("0 USDC"), cash)],
-                vec![],
-                true,
-                nautilus_core::UUID4::new(),
-                UnixNanos::from(1),
-                UnixNanos::from(1),
-                None,
-            ))
-        }
-        async fn query_all_position_snapshots(
-            &self,
-            _: &[InstrumentAny],
-        ) -> VenueResult<VenuePositionSnapshot> {
-            let mut snapshot = VenuePositionSnapshot::default();
-            if self.missing_position.load(Ordering::SeqCst) {
-                snapshot.failed_clearinghouses.push("missing".into());
-            } else {
-                snapshot.covered_instruments.insert(self.id);
-            }
-            Ok(snapshot)
-        }
-        async fn query_all_twap_history(
-            &self,
-            _: &[InstrumentAny],
-        ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
-            Ok(Vec::new())
-        }
-        async fn query_open_orders(&self, _: &[InstrumentAny]) -> VenueResult<Vec<VenueOpenOrder>> {
-            if !self.has_order.load(Ordering::SeqCst) {
-                return Ok(vec![]);
-            }
-            Ok(vec![VenueOpenOrder {
-                instrument_id: self.id,
-                venue_order_id: "789".into(),
-                cloid: None,
-                side: OrderSide::Buy,
-                quantity: Decimal::from(3),
-                filled_qty: Decimal::ONE,
-                order_type: nautilus_model::enums::OrderType::Limit,
-                time_in_force: nautilus_model::enums::TimeInForce::Gtc,
-                post_only: false,
-                ts_accepted: UnixNanos::from(100),
-                limit_price: (!self.missing_price.load(Ordering::SeqCst))
-                    .then_some(Decimal::from(100)),
-                trigger_price: None,
-                reduce_only: false,
-            }])
-        }
-    }
-    let _lock = LIVE_NODE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let registry = VenueRegistry::with_defaults();
-            let venue = registry.default_venue();
-            let mut host = LiveNodeHost::build_paper(
-                &registry,
-                TraderId::from("TRADER-EXT"),
-                venue,
-                Money::from("1000 USDC"),
-                true,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let ctx = &mut host.ctx;
-            let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
-            let inst = fixture.instrument();
-            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
-            let venue_state = Arc::new(OtherClient {
-                account: ctx.account_id,
-                id: inst.id(),
-                has_order: AtomicBool::new(true),
-                missing_position: AtomicBool::new(true),
-                missing_price: AtomicBool::new(false),
-            });
-            ctx.extensions.insert(venue, venue_state.clone());
-            ctx.live_execution_enabled = true;
-            ctx.risk_gate.set_orphan_reconcile_required(true);
-            let error = ctx.reconcile_account_recovery().await.unwrap_err();
-            assert!(error.contains("Incomplete clearinghouse"), "{error}");
-            assert!(ctx.risk_gate.account_reconcile_blocking());
-            assert!(ctx.query_open_orders_from_cache(None).is_empty());
-            venue_state.missing_position.store(false, Ordering::SeqCst);
-            ctx.reconcile_account_recovery().await.unwrap();
-            assert!(!ctx.risk_gate.account_reconcile_blocking());
-            let command = velo_command::dsl::compile("query orders").unwrap();
-            let result = ctx.execute_manual_command(&command, None).await.unwrap();
-            let Some(ExchangeResult::Orders(orders)) = result.exchange else {
-                panic!("missing open orders");
-            };
-            assert_eq!(orders.len(), 1);
-            assert_eq!(orders[0].venue_order_id.as_str(), "789");
-            assert_eq!(orders[0].filled_qty.as_decimal(), Decimal::ONE);
-            assert_eq!(orders[0].quantity.as_decimal(), Decimal::from(3));
-            assert_eq!(
-                orders[0].order_status,
-                nautilus_model::enums::OrderStatus::PartiallyFilled
-            );
-            assert_eq!(
-                ctx.query_account_from_cache().unwrap().balances[0].total,
-                Money::from("1234 USDC")
-            );
-            // Unavailable history must not quietly turn into an empty local result.
-            for cmd in ["query history", "query fills", "query order 789"] {
-                let command = velo_command::dsl::compile(cmd).unwrap();
-                assert!(
-                    ctx.execute_manual_command(&command, None).await.is_err(),
-                    "{cmd}"
-                );
-            }
-            venue_state.missing_price.store(true, Ordering::SeqCst);
-            assert!(ctx.reconcile_account_recovery().await.is_err());
-            assert!(ctx.risk_gate.account_reconcile_blocking());
-            assert_eq!(ctx.query_open_orders_from_cache(None).len(), 1);
-            venue_state.has_order.store(false, Ordering::SeqCst);
-            ctx.reconcile_account_recovery().await.unwrap();
-            assert!(ctx.query_open_orders_from_cache(None).is_empty());
-            assert!(!ctx.risk_gate.account_reconcile_blocking());
-        });
-}
-
-#[test]
 fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing_or_stale() {
-    use nautilus_core::time::get_atomic_clock_realtime;
-    use nautilus_model::{
-        data::QuoteTick,
-        enums::{OrderSide, TimeInForce},
-        identifiers::StrategyId,
-        orders::{OrderAny, limit::LimitOrder},
-        types::{Money, Price, Quantity},
-    };
-    use std::sync::atomic::AtomicUsize;
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTrade};
-    use velo_venues::VenueResult;
-
-    #[derive(Debug)]
-    struct CountingQuoteExtension {
-        venue: Venue,
-        quote_http_calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait::async_trait]
-    impl VenueExtension for CountingQuoteExtension {
-        fn venue(&self) -> Venue {
-            self.venue
-        }
-
-        async fn query_quote(&self, inst: &InstrumentAny) -> VenueResult<QuoteTick> {
-            self.quote_http_calls.fetch_add(1, Ordering::SeqCst);
-            let now = get_atomic_clock_realtime().get_time_ns();
-            Ok(QuoteTick::new(
-                inst.id(),
-                Price::from("50000.0"),
-                Price::from("50001.0"),
-                Quantity::from("1.0"),
-                Quantity::from("1.0"),
-                now,
-                now,
-            ))
-        }
-    }
-
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
-    let local = tokio::task::LocalSet::new();
+    let local = LocalSet::new();
     rt.block_on(local.run_until(async {
-        let registry = VenueRegistry::with_defaults();
-        let venue = registry.default_venue();
+        let venue = HyperliquidAdapter::venue_id();
         let host = LiveNodeHost::build_paper(
-            &registry,
             TraderId::from("TRADER-NO-HTTP"),
             venue,
             Money::from("10000 USDC"),
@@ -429,24 +224,12 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
         let InstrumentAny::CryptoPerpetual(mut eth_perp) = fixture.instrument().clone() else {
             panic!("fixture must be a perpetual");
         };
-        eth_perp.id = InstrumentId::new(
-            nautilus_model::identifiers::Symbol::from("NOQUOTE-USD-PERP"),
-            venue,
-        );
-        eth_perp.raw_symbol = nautilus_model::identifiers::Symbol::from("NOQUOTE");
+        eth_perp.id = InstrumentId::new(Symbol::from("NOQUOTE-USD-PERP"), venue);
+        eth_perp.raw_symbol = Symbol::from("NOQUOTE");
         let inst = InstrumentAny::CryptoPerpetual(eth_perp);
-        let quote_http_calls = Arc::new(AtomicUsize::new(0));
-        let quote_http_calls_check = Arc::clone(&quote_http_calls);
-        host.run_hosted(move |mut ctx| async move {
+        host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
-            ctx.extensions.insert(
-                venue,
-                Arc::new(CountingQuoteExtension {
-                    venue,
-                    quote_http_calls: Arc::clone(&quote_http_calls),
-                }),
-            );
             ctx.risk_gate
                 .set_price_freshness_budget(Some(Duration::from_secs(5)));
 
@@ -508,27 +291,30 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 reduce_only: false,
             }];
 
-            // Case 1: Cache has no quote at all -> immediate quote_unavailable with 0 HTTP calls.
-            let err = ctx
-                .execute_strategy_trade(strategy_id, &limit_trade, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_unavailable", "{err:?}");
+            // Case 1: Cache has no quote -> immediate quote_unavailable.
+            assert_eq!(
+                ctx.execute_strategy_trade(strategy_id, &limit_trade, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_unavailable"
+            );
+            assert_eq!(
+                ctx.execute_strategy_trade(strategy_id, &amend_trade, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_unavailable"
+            );
+            assert_eq!(
+                ctx.execute_strategy_batch(strategy_id, &batch_legs, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_unavailable"
+            );
 
-            let err = ctx
-                .execute_strategy_trade(strategy_id, &amend_trade, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_unavailable", "{err:?}");
-
-            let err = ctx
-                .execute_strategy_batch(strategy_id, &batch_legs, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_unavailable", "{err:?}");
-            assert_eq!(quote_http_calls.load(Ordering::SeqCst), 0);
-
-            // Case 2: Cache has a stale quote (60s old > 5s budget) -> immediate quote_stale with 0 HTTP calls.
+            // Case 2: Cache has stale quote (60s old > 5s budget) -> immediate quote_stale.
             let stale_ts = get_atomic_clock_realtime()
                 .get_time_ns()
                 .as_u64()
@@ -546,37 +332,36 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 ))
                 .unwrap();
 
-            let err = ctx
-                .execute_strategy_trade(strategy_id, &limit_trade, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_stale", "{err:?}");
-
-            let err = ctx
-                .execute_strategy_trade(strategy_id, &amend_trade, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_stale", "{err:?}");
-
-            let err = ctx
-                .execute_strategy_batch(strategy_id, &batch_legs, &inst)
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "quote_stale", "{err:?}");
+            assert_eq!(
+                ctx.execute_strategy_trade(strategy_id, &limit_trade, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_stale"
+            );
+            assert_eq!(
+                ctx.execute_strategy_trade(strategy_id, &amend_trade, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_stale"
+            );
+            assert_eq!(
+                ctx.execute_strategy_batch(strategy_id, &batch_legs, &inst)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "quote_stale"
+            );
             Ok(())
         })
         .await
         .unwrap();
-        assert_eq!(quote_http_calls_check.load(Ordering::SeqCst), 0);
     }));
 }
 
 #[test]
 fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
-    use nautilus_model::types::Money;
-    use velo_command::protocol::NukeTaskState;
-    use velo_storage::AuditLog;
-
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -586,10 +371,8 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
     let rt = Builder::new_current_thread().enable_all().build().unwrap();
     let local = LocalSet::new();
     rt.block_on(local.run_until(async {
-        let registry = VenueRegistry::with_defaults();
-        let venue = registry.default_venue();
+        let venue = HyperliquidAdapter::venue_id();
         let host = LiveNodeHost::build_paper(
-            &registry,
             TraderId::from("TRADER-KILL-SWITCH"),
             venue,
             Money::from("10000 USDC"),
@@ -603,7 +386,6 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             ctx.audit_log = audit_log;
-            // Wait for fixture quote to populate cache, then place a resting limit order.
             let btc_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             tokio::time::timeout(Duration::from_secs(3), async {
                 while ctx.cache.borrow().quote(&btc_id).is_none() {
@@ -612,7 +394,7 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
             })
             .await
             .expect("fixture quote");
-            let buy_cmd = velo_command::dsl::compile("limit buy 0.01 at 49000").unwrap();
+            let buy_cmd = Command::parse_repl("limit buy 0.01 49000").unwrap();
             ctx.execute_manual_command(&buy_cmd, Some("BTC"))
                 .await
                 .unwrap();
@@ -627,7 +409,7 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
                 .await
                 .unwrap();
             assert_eq!(report.state, NukeTaskState::CompletedLatched);
-            assert!(ctx.risk_gate.settings().paused);
+            assert!(ctx.risk_gate.is_paused());
             assert!(!report.canceled_orders.is_empty());
             let _ = std::mem::replace(&mut ctx.audit_log, AuditLog::noop());
             Ok(())

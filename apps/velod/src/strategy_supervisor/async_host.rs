@@ -43,7 +43,6 @@ pub(super) struct AsyncHost {
     reader: AsyncWireReader<ReadHalf<LocalConnection>>,
     writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
     strategy_id: StrategyId,
-    pub(super) owner_epoch: u64,
     instrument: InstrumentAny,
     backend: SupervisorBackend,
     pub(super) run_epoch: u64,
@@ -60,7 +59,6 @@ impl AsyncHost {
     pub(super) fn from_handshake(
         handshake: WireHostHandshake,
         strategy_id: StrategyId,
-        owner_epoch: u64,
         instrument: InstrumentAny,
         backend: SupervisorBackend,
         run_epoch: u64,
@@ -71,7 +69,6 @@ impl AsyncHost {
             reader: handshake.reader,
             writer: handshake.writer,
             strategy_id,
-            owner_epoch,
             instrument,
             backend,
             run_epoch,
@@ -86,11 +83,6 @@ impl AsyncHost {
     }
 
     pub(super) fn should_deliver_exec_event(&self, ev: &StrategyExecutionEvent) -> bool {
-        if let Ok(slot) = self.backend.live_slot()
-            && slot.ctx.owner_epoch() != self.owner_epoch
-        {
-            return false;
-        }
         ev.owner().0 == self.strategy_id
     }
 

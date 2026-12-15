@@ -28,12 +28,13 @@ use velo_command::{
 use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
-    DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, MIN_DMS_TIMEOUT_SECS, VenueEnvironment,
-    VenueLiveOptions, VenueRegistry,
+    DEFAULT_WS_ACTION_LIMIT, HyperliquidAdapter, HyperliquidLiveOptions, MAX_WS_ACTION_LIMIT,
+    MIN_DMS_TIMEOUT_SECS, VenueEnvironment,
 };
 use velod::{
     Environment, Service, ServiceError,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
+    risk_gate::RiskLimitUpdate,
 };
 
 use crate::{
@@ -412,8 +413,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
-    let registry = Arc::new(VenueRegistry::with_defaults());
-    let primary_venue = registry.default_venue();
+    let primary_venue = HyperliquidAdapter::venue_id();
 
     let live_env = venue_env(args.environment);
     if args.live && live_env.is_none() {
@@ -464,7 +464,6 @@ fn run(args: Args) -> Result<(), RunError> {
         max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
         max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
         ws_action_inflight: (live_env.is_some() && !args.offline).then_some(ws_action_limit),
-        db_health: None,
     };
 
     let runtime = Builder::new_current_thread()
@@ -496,7 +495,6 @@ fn run(args: Args) -> Result<(), RunError> {
             Environment::Replay => {
                 let jobs = Arc::new(
                     ReplayJobManager::new(
-                        Arc::clone(&registry),
                         reports.clone(),
                         args.max_order_notional,
                         args.max_market_exposure,
@@ -530,14 +528,13 @@ fn run(args: Args) -> Result<(), RunError> {
                     .map_err(RunError::Ipc);
                 }
 
-                let live_opts = (!args.offline).then(|| VenueLiveOptions {
+                let live_opts = (!args.offline).then(|| HyperliquidLiveOptions {
                     environment: VenueEnvironment::Paper,
                     connect_execution: false,
                     book_feed: args.book_feed,
-                    ..VenueLiveOptions::default()
+                    ..HyperliquidLiveOptions::default()
                 });
                 let host = LiveNodeHost::build_paper_with_rates(
-                    &registry,
                     TraderId::from("TRADER-PAPER"),
                     primary_venue,
                     Money::from("100000 USDC"),
@@ -555,14 +552,14 @@ fn run(args: Args) -> Result<(), RunError> {
                 {
                     host.ctx
                         .risk_gate
-                        .update_risk_settings(
-                            |settings| {
-                                settings.max_account_exposure = args.max_account_exposure;
-                                settings.max_adverse_price_bps = args.max_adverse_price_bps;
-                                settings.max_spread_bps = args.max_spread_bps;
+                        .configure(
+                            RiskLimitUpdate {
+                                max_account_exposure: args.max_account_exposure,
+                                max_adverse_price_bps: args.max_adverse_price_bps,
+                                max_spread_bps: args.max_spread_bps,
+                                ..RiskLimitUpdate::default()
                             },
                             None,
-                            &[],
                         )
                         .map_err(|e| RunError::InvalidConfig(e.message))?;
                 }
@@ -644,7 +641,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     venue_env: env,
                     account_id,
                     credentials,
-                    live_options: VenueLiveOptions {
+                    live_options: HyperliquidLiveOptions {
                         environment: env,
                         account_id: Some(account_id),
                         connect_execution: args.live,
@@ -653,7 +650,7 @@ fn run(args: Args) -> Result<(), RunError> {
                         base_url_http: testnet_http_url,
                         base_url_ws: testnet_ws_url,
                         scheduled_cancel_timeout_secs,
-                        ..VenueLiveOptions::default()
+                        ..HyperliquidLiveOptions::default()
                     },
                     risk_config_store,
                     audit_log,
@@ -666,11 +663,10 @@ fn run(args: Args) -> Result<(), RunError> {
                         .flatten(),
                     max_spread_bps: args.live.then_some(args.max_spread_bps).flatten(),
                     clear_risk_limits: args.live && args.clear_risk_limits,
-                    defer_risk_limit_commit: false,
                     max_order_submit_rate: Some(max_order_submit_rate),
                     max_order_modify_rate: Some(max_order_modify_rate),
                 };
-                let host = LiveNodeHost::build(&registry, cfg)
+                let host = LiveNodeHost::build(cfg)
                     .map_err(|e| RunError::Execution(args.environment, e.into()))?;
 
                 run_hosted_node(

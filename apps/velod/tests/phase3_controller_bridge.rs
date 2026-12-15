@@ -39,7 +39,7 @@ use tokio::{
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::strategy::StrategyExecutionEvent;
 use velo_venues::{
-    BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+    BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment,
 };
 use velod::{
     bridge::{
@@ -334,13 +334,12 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
         let (http_addr, http_task) = spawn_mock_http(Arc::clone(&state)).await;
         let (ws_addr, ws_task) = spawn_mock_ws(Arc::clone(&state), bcast_tx.clone()).await;
 
-        let registry = VenueRegistry::with_defaults();
         let cfg = LiveNodeHostConfig {
             trader_id: TraderId::from("TRADER-001"),
             venue: Venue::from("HYPERLIQUID"),
             venue_env: VenueEnvironment::Testnet,
             account_id: AccountId::from("HYPERLIQUID-001"),
-            live_options: VenueLiveOptions {
+            live_options: HyperliquidLiveOptions {
                 environment: VenueEnvironment::Testnet,
                 connect_execution: true,
                 account_id: Some(AccountId::from("HYPERLIQUID-001")),
@@ -350,7 +349,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 ws_post_timeout_secs: 5,
                 base_url_http: Some(format!("http://{http_addr}/info")),
                 base_url_ws: Some(format!("ws://{ws_addr}/ws")),
-                ..VenueLiveOptions::default()
+                ..HyperliquidLiveOptions::default()
             },
             credentials: Some(VenueCredentials {
                 api_secret: TEST_PRIVATE_KEY.to_owned(),
@@ -366,12 +365,11 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             max_adverse_price_bps: None,
             max_spread_bps: None,
             clear_risk_limits: false,
-            defer_risk_limit_commit: false,
             max_order_submit_rate: None,
             max_order_modify_rate: None,
         };
 
-        let host = LiveNodeHost::build(&registry, cfg).unwrap();
+        let host = LiveNodeHost::build(cfg).unwrap();
         let bcast = bcast_tx.clone();
 
         host.run_hosted(|ctx| async move {
@@ -409,7 +407,6 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_a,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                None,
                 tel_a.clone(),
             );
 
@@ -429,7 +426,6 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_b,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                None,
                 tel_b.clone(),
             );
 
@@ -449,7 +445,6 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 exec_tx_e,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
-                None,
                 tel_e.clone(),
             );
 

@@ -1498,7 +1498,6 @@ export default VeloStrategy({
         param_version: 1,
         params: BTreeMap::new(),
         param_schema: BTreeMap::new(),
-        commands: Vec::new(),
         run_epoch: 1,
     });
 
@@ -1524,7 +1523,7 @@ export default VeloStrategy({
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
             },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: StrategyId::from("VELO-BENCH-SUB"),
                 handler: MountedHandler::Ready {
@@ -1532,7 +1531,6 @@ export default VeloStrategy({
                     handler: Box::new(sub_handler),
                 },
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
             }],
         },
     )

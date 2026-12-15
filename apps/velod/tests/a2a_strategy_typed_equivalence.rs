@@ -60,7 +60,7 @@ use velo_engine_core::{
     risk_gate::RiskAdmissionGate,
 };
 use velo_venues::{
-    BookFeedMode, VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+    BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment,
 };
 use velod::{
     bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
@@ -343,7 +343,10 @@ async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) 
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
-                let resp_json = match req_type {
+                let resp_json = if req_json.get("action").is_some() {
+                    json!({ "status": "ok", "response": { "type": "default" } })
+                } else {
+                    match req_type {
                     "allPerpMetas" => json!([{
                         "universe": [{
                             "name": "BTC",
@@ -438,6 +441,7 @@ async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) 
                     "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
                     | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
                     _ => json!({}),
+                    }
                 };
                 let body = serde_json::to_vec(&resp_json).unwrap();
                 let header = format!(
@@ -761,7 +765,7 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 cubic: None,
                 reduce_only: false,
             },
-            "invalid_input",
+            "unsupported_command",
         ),
         (
             "empty_batch",
@@ -895,47 +899,44 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             let (http_addr, http_task) = spawn_minimal_mock_http().await;
             let (ws_addr, ws_task) = spawn_minimal_mock_ws(Arc::clone(&state)).await;
             let dir = TempDir::new().unwrap();
-            let registry = VenueRegistry::with_defaults();
             let venue = Venue::from("HYPERLIQUID");
 
-            let host = LiveNodeHost::build(
-                &registry,
-                LiveNodeHostConfig {
-                    trader_id: TraderId::from("TRADER-A2A-LIVE"),
-                    venue,
-                    venue_env: VenueEnvironment::Testnet,
-                    account_id: AccountId::from("HYPERLIQUID-001"),
-                    live_options: VenueLiveOptions {
-                        environment: VenueEnvironment::Testnet,
-                        connect_execution: true,
-                        account_id: Some(AccountId::from("HYPERLIQUID-001")),
-                        book_feed: BookFeedMode::Snapshot,
-                        normalize_prices: true,
-                        include_builder_attribution: false,
-                        ws_post_timeout_secs: 5,
-                        base_url_http: Some(format!("http://{http_addr}/info")),
-                        base_url_ws: Some(format!("ws://{ws_addr}/ws")),
-                        ..VenueLiveOptions::default()
-                    },
-                    credentials: Some(VenueCredentials {
-                        api_secret: TEST_PRIVATE_KEY.to_owned(),
-                        api_key: None,
-                        account_address: None,
-                        vault_address: None,
-                    }),
-                    intent_db_path: Some(dir.path().join("live.sqlite3")),
-                    preopened_intent_db: None,
-                    max_order_notional,
-                    max_market_exposure,
-                    max_account_exposure: None,
-                    max_adverse_price_bps: None,
-                    max_spread_bps: None,
-                    clear_risk_limits: false,
-                    defer_risk_limit_commit: false,
-                    max_order_submit_rate: None,
-                    max_order_modify_rate: None,
+            let host = LiveNodeHost::build(LiveNodeHostConfig {
+                trader_id: TraderId::from("TRADER-A2A-LIVE"),
+                venue,
+                venue_env: VenueEnvironment::Testnet,
+                account_id: AccountId::from("HYPERLIQUID-001"),
+                live_options: HyperliquidLiveOptions {
+                    environment: VenueEnvironment::Testnet,
+                    connect_execution: true,
+                    account_id: Some(AccountId::from("HYPERLIQUID-001")),
+                    book_feed: BookFeedMode::Snapshot,
+                    normalize_prices: true,
+                    include_builder_attribution: false,
+                    ws_post_timeout_secs: 5,
+                    base_url_http: Some(format!("http://{http_addr}/info")),
+                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+                    ..HyperliquidLiveOptions::default()
                 },
-            )
+                credentials: Some(VenueCredentials {
+                    api_secret: TEST_PRIVATE_KEY.to_owned(),
+                    api_key: None,
+                    account_address: None,
+                    vault_address: None,
+                }),
+                risk_config_store: Some(velo_storage::RiskConfigStore::new(
+                    dir.path().join("risk.json"),
+                )),
+                audit_log: None,
+                max_order_notional,
+                max_market_exposure,
+                max_account_exposure: None,
+                max_adverse_price_bps: None,
+                max_spread_bps: None,
+                clear_risk_limits: false,
+                max_order_submit_rate: None,
+                max_order_modify_rate: None,
+            })
             .unwrap();
 
             host.run_hosted(move |ctx| async move {
@@ -950,14 +951,15 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .await
                 .expect("LiveNode did not reach Running + Ready");
                 let btc = ctx.resolve_instrument("BTC").unwrap();
+                let now_ns = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
                 let quote = QuoteTick::new(
                     btc.id(),
                     Price::from("49999.0"),
                     Price::from("50000.0"),
                     Quantity::from("5.00000"),
                     Quantity::from("5.00000"),
-                    1_700_000_000_000_000_000u64.into(),
-                    1_700_000_000_000_000_000u64.into(),
+                    now_ns,
+                    now_ns,
                 );
                 let _ = ctx.cache.borrow_mut().add_quote(quote);
 
@@ -977,7 +979,6 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     exec_tx,
                     BridgeLiveWaiters::new(),
                     ctx.risk_gate(),
-                    velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();
@@ -1157,9 +1158,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         let paper_invalid_codes = Arc::clone(&paper_invalid_codes);
         let paper_risk_codes = Arc::clone(&paper_risk_codes);
         run_isolated_local_test(move || async move {
-            let registry = VenueRegistry::with_defaults();
             let host = LiveNodeHost::build_paper(
-                &registry,
                 TraderId::from("TRADER-A2A-PAPER"),
                 Venue::from("HYPERLIQUID"),
                 Money::new(100_000.0, Currency::USDC()),
@@ -1198,7 +1197,6 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     exec_tx,
                     BridgeLiveWaiters::new(),
                     ctx.risk_gate(),
-                    None,
                     BridgeTelemetry::default(),
                 ))
                 .unwrap();
@@ -1345,26 +1343,6 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     .unwrap()
                     .push(("paused_reduce_only", "ok".to_owned()));
 
-                // Paper direct API also rejects native TWAP with structured `unsupported_in_mode`.
-                let twap_err = ctx
-                    .execute_strategy_trade(
-                        sid,
-                        &StrategyTrade::Twap {
-                            instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                                "BTC-USD-PERP.HYPERLIQUID",
-                            ),
-                            side: OrderSide::Buy,
-                            amount: "0.01".into(),
-                            minutes: 10,
-                            randomize: false,
-                            reduce_only: false,
-                        },
-                        &btc,
-                    )
-                    .await
-                    .unwrap_err();
-                assert_eq!(twap_err.code, "unsupported_in_mode");
-
                 Ok(())
             })
             .await
@@ -1392,7 +1370,12 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             .unwrap(),
     );
     let hist_cache = nautilus_common::cache::Cache::default();
-    let hist_risk = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
+    let hist_risk = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        max_order_notional,
+        max_market_exposure,
+        ..Default::default()
+    })
+    .unwrap();
     let hist_sid = StrategyId::from("VELO-A2A-HIST");
 
     let mut hist_signatures = Vec::new();
@@ -1400,14 +1383,12 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         let cmd = plan_backtest_trade(hist_sid, &btc_hist, trade, Some(&hist_cache), 100).unwrap();
         match cmd {
             BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
-                hist_risk
-                    .admit_with_leg_count(&hist_cache, &risk, 1)
-                    .unwrap();
+                hist_risk.admit_with_price_guard(&risk, &[], None, 1).unwrap();
                 hist_signatures.push(signature_from_order(&order));
             }
             BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
                 hist_risk
-                    .admit_with_leg_count(&hist_cache, &risk, orders.len())
+                    .admit_with_price_guard(&risk, &[], None, orders.len())
                     .unwrap();
                 for o in &orders {
                     hist_signatures.push(signature_from_order(o));
@@ -1448,7 +1429,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             panic!("expected SubmitOrder");
         };
         let err = hist_risk
-            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .admit_with_price_guard(&risk, &[], None, 1)
             .unwrap_err();
         hist_risk_codes.push(("max_order_notional", err.code));
     }
@@ -1475,7 +1456,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             panic!("expected SubmitOrder");
         };
         let err = hist_risk
-            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .admit_with_price_guard(&risk, &[], None, 1)
             .unwrap_err();
         hist_risk_codes.push(("max_market_exposure", err.code));
     }
@@ -1503,7 +1484,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             panic!("expected SubmitOrder");
         };
         let err = hist_risk
-            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .admit_with_price_guard(&risk, &[], None, 1)
             .unwrap_err();
         hist_risk_codes.push(("paused_open", err.code));
     }
@@ -1530,7 +1511,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             panic!("expected SubmitOrder");
         };
         hist_risk
-            .admit_with_leg_count(&hist_cache, &risk, 1)
+            .admit_with_price_guard(&risk, &[], None, 1)
             .expect("historical reduce_only must remain allowed while paused");
         hist_risk_codes.push(("paused_reduce_only", "ok".to_owned()));
     }
@@ -1569,7 +1550,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     let expected_risk = vec![
         ("max_order_notional", "risk_order_limit".to_owned()),
         ("max_market_exposure", "risk_market_limit".to_owned()),
-        ("paused_open", "risk_paused".to_owned()),
+        ("paused_open", "trading_halted".to_owned()),
         ("paused_reduce_only", "ok".to_owned()),
     ];
     assert_eq!(live_risk, expected_risk, "Live risk outcomes");
@@ -1677,9 +1658,9 @@ export default VeloStrategy({
     );
     let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
     replay_daemon.cli(&format!(
-        "replay input \"{quoted_pq}\" from 1000 to 3000 speed 10000"
+        "replay load \"{quoted_pq}\" --from 1000 --to 3000 --speed 10000"
     ));
-    replay_daemon.cli("strat start a2a_equiv for btc");
+    replay_daemon.cli("strat start a2a_equiv --symbol btc");
     replay_daemon.cli("replay start");
 
     let deadline = Instant::now() + WAIT;
@@ -1760,18 +1741,9 @@ export default VeloStrategy({
     if (ran) return;
     ran = true;
 
-    void ctx.trade.twap({ side: "BUY", amount: "0.01", minutes: 10 })
-      .then(() => ctx.log("UNEXPECTED_TWAP_OK"))
-      .catch((e) => ctx.log("twap:" + e.code));
-
-    void ctx.trade.cancelTwap({ twap_id: "42" })
-      .then(() => ctx.log("UNEXPECTED_CANCEL_TWAP_OK"))
-      .catch((e) => ctx.log("cancel_twap:" + e.code));
-
     for (const [label, fn] of [
       ["funding", () => ctx.query.funding({})],
       ["leverage", () => ctx.query.leverage()],
-      ["twap_query", () => ctx.query.twap()],
     ] as const) {
       try {
         fn();
@@ -1789,9 +1761,6 @@ export default VeloStrategy({
     let expected_entries = [
         "funding:unsupported_query",
         "leverage:unsupported_query",
-        "twap_query:unsupported_query",
-        "twap:unsupported_in_mode",
-        "cancel_twap:unsupported_in_mode",
     ];
 
     let parquet = dir.path().join("live_only.parquet");
@@ -1829,9 +1798,9 @@ export default VeloStrategy({
     let replay_daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
     let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
     replay_daemon.cli(&format!(
-        "replay input \"{quoted_pq}\" from 1000 to 2000 speed 10000"
+        "replay load \"{quoted_pq}\" --from 1000 --to 2000 --speed 10000"
     ));
-    replay_daemon.cli("strat start live_only_ops for btc");
+    replay_daemon.cli("strat start live_only_ops --symbol btc");
     replay_daemon.cli("replay start");
     let deadline = Instant::now() + WAIT;
     loop {
@@ -1862,7 +1831,7 @@ export default VeloStrategy({
 
     // 3. Paper (`velod --environment paper --offline`)
     let paper_daemon = E2eDaemon::spawn(Environment::Paper, &["--offline"], Some(dir.path()), &[]);
-    paper_daemon.cli("strat start live_only_ops for btc");
+    paper_daemon.cli("strat start live_only_ops --symbol btc");
     let deadline = Instant::now() + WAIT;
     loop {
         let st = paper_daemon.cli("strat status live_only_ops");

@@ -24,7 +24,7 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
-    dsl::StrategyCommand,
+    command::StratCmd,
     ipc::{Endpoint, LocalListener, connect_sync},
     protocol::Environment,
     strategy::{
@@ -401,10 +401,8 @@ fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     rt.block_on(local.run_until(async {
-        let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
         let reporter = crate::reporting::Reporter::start().unwrap();
-        let jobs =
-            Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+        let jobs = Arc::new(ReplayJobManager::new(reporter.sender(), None, None).unwrap());
         let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
             environment: Environment::Replay,
             jobs: Arc::clone(&jobs),
@@ -551,7 +549,14 @@ fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
         );
 
         let statuses = supervisor
-            .handle(&StrategyCommand::Status { target: None }, None, None, None)
+            .handle(
+                &StratCmd::Status {
+                    target: None,
+                    watch: false,
+                },
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(
@@ -611,10 +616,8 @@ fn replay_shutdown_during_on_start_kills_child_and_never_mounts() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     rt.block_on(local.run_until(async {
-        let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
         let reporter = crate::reporting::Reporter::start().unwrap();
-        let jobs =
-            Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+        let jobs = Arc::new(ReplayJobManager::new(reporter.sender(), None, None).unwrap());
         let instrument = jobs.resolve_instrument("BTC").unwrap();
         let instrument_id = instrument.id();
         let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
@@ -734,7 +737,14 @@ fn replay_shutdown_during_on_start_kills_child_and_never_mounts() {
         assert_eq!(err.code, "strategy_control_unavailable");
 
         let statuses = supervisor
-            .handle(&StrategyCommand::Status { target: None }, None, None, None)
+            .handle(
+                &StratCmd::Status {
+                    target: None,
+                    watch: false,
+                },
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(statuses.is_empty());
@@ -756,10 +766,8 @@ fn replay_start_preserves_terminal_state_published_before_or_during_mount() {
         .unwrap();
     let local = tokio::task::LocalSet::new();
     rt.block_on(local.run_until(async {
-        let registry = Arc::new(velo_venues::VenueRegistry::with_defaults());
         let reporter = crate::reporting::Reporter::start().unwrap();
-        let jobs =
-            Arc::new(ReplayJobManager::new(registry, reporter.sender(), None, None).unwrap());
+        let jobs = Arc::new(ReplayJobManager::new(reporter.sender(), None, None).unwrap());
         let instrument_id = jobs.resolve_instrument("BTC").unwrap().id();
         let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Backtest {
             environment: Environment::Replay,
@@ -827,10 +835,10 @@ fn replay_start_preserves_terminal_state_published_before_or_during_mount() {
 
             let queried = supervisor
                 .handle(
-                    &StrategyCommand::Status {
+                    &StratCmd::Status {
                         target: Some(run_id),
+                        watch: false,
                     },
-                    None,
                     None,
                     None,
                 )

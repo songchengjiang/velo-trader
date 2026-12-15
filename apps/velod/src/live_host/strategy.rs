@@ -33,6 +33,14 @@ impl LiveNodeContext {
         instrument: &InstrumentAny,
     ) -> Result<CancelBatchResult, CommandError> {
         let id = instrument.id();
+        let open_count = self
+            .cache
+            .borrow()
+            .orders_open(None, Some(&id), Some(&strategy_id), Some(&self.account_id), None)
+            .len();
+        if open_count > 0 {
+            self.risk_gate.admit_cancel(open_count)?;
+        }
         let mut result = self.cancel_all(Some(id), Some(strategy_id)).await;
         for order in self.cache.borrow().orders_inflight(
             None,
@@ -174,6 +182,7 @@ impl LiveNodeContext {
         let mut result = StrategyTradeExecution::default();
         match planned {
             PlannedStrategyTrade::Cancel { client_order_id } => {
+                self.risk_gate.admit_cancel(1)?;
                 let rx = {
                     let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
                         &strategy_id.inner(),
@@ -212,84 +221,49 @@ impl LiveNodeContext {
                 price,
                 remaining_quantity,
             } => {
-                let (existing_order, total_qty) = {
+                let total_qty = {
                     let cache = self.cache.borrow();
                     let order = cache
                         .order(&client_order_id)
-                        .map(|o| (*o).clone())
                         .ok_or_else(|| {
                             CommandError::new(
                                 "order_not_found",
                                 format!("Order {client_order_id} not found"),
                             )
                         })?;
-                    let total = remaining_quantity
+                    remaining_quantity
                         .map(|remaining| amendment_total_quantity(&order, remaining))
-                        .transpose()?;
-                    (order, total)
+                        .transpose()?
                 };
-                let effective_price = price
-                    .or_else(|| existing_order.price())
-                    .or_else(|| existing_order.trigger_price())
-                    .map_or(rust_decimal::Decimal::ZERO, |p| p.as_decimal());
-                let effective_leaves = remaining_quantity.map_or_else(
-                    || existing_order.leaves_qty().as_decimal(),
-                    |q| q.as_decimal(),
-                );
                 let amend_quote = Some(self.cached_quote(instrument)?);
-                let amend_token = {
-                    let book = self.order_book_freshness(instrument.id(), amend_quote);
-                    let cache = self.cache.borrow();
-                    self.risk_gate.reserve_amend_overlap_with_token(
-                        &cache,
-                        client_order_id,
-                        instrument.id(),
-                        existing_order.order_side(),
-                        effective_leaves,
-                        effective_price,
-                        existing_order.is_reduce_only(),
-                        Some(&book),
-                    )?
-                };
+                let book = self.order_book_freshness(instrument.id(), amend_quote);
+                self.risk_gate.admit_amend(
+                    &client_order_id,
+                    price,
+                    remaining_quantity.map(|q| q.as_decimal()),
+                    Some(&book),
+                )?;
                 let rx = {
-                    let mut bridge = match try_get_actor_unchecked::<
-                        crate::bridge::VeloStrategyBridge,
-                    >(&strategy_id.inner())
-                    {
-                        Some(b) => b,
-                        None => {
-                            self.risk_gate
-                                .release_amend_overlap_token(&client_order_id, amend_token);
-                            return Err(CommandError::new(
-                                "strategy_not_found",
-                                "Strategy bridge is not active",
-                            ));
-                        }
-                    };
-                    match bridge.modify_strategy_order(
-                        instrument.id(),
-                        client_order_id,
-                        total_qty,
-                        price,
-                        None,
-                        None,
-                    ) {
-                        Ok(rx) => rx,
-                        Err(e) => {
-                            self.risk_gate
-                                .release_amend_overlap_token(&client_order_id, amend_token);
-                            return Err(CommandError::new("modify_failed", e.to_string()));
-                        }
-                    }
+                    let mut bridge = try_get_actor_unchecked::<crate::bridge::VeloStrategyBridge>(
+                        &strategy_id.inner(),
+                    )
+                    .ok_or_else(|| {
+                        CommandError::new("strategy_not_found", "Strategy bridge is not active")
+                    })?;
+                    bridge
+                        .modify_strategy_order(
+                            instrument.id(),
+                            client_order_id,
+                            total_qty,
+                            price,
+                            None,
+                            None,
+                        )
+                        .map_err(|e| CommandError::new("modify_failed", e.to_string()))?
                 };
                 match timeout(ORDER_ACK_TIMEOUT, rx).await {
-                    Ok(Ok(ManualActionAck::Confirmed)) => {
-                        self.risk_gate
-                            .release_amend_overlap_token(&client_order_id, amend_token);
-                    }
+                    Ok(Ok(ManualActionAck::Confirmed)) => {}
                     Ok(Ok(ManualActionAck::Rejected(reason))) => {
-                        self.risk_gate
-                            .release_amend_overlap_token(&client_order_id, amend_token);
                         return Err(CommandError::new("modify_rejected", reason));
                     }
                     _ => {

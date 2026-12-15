@@ -1,11 +1,5 @@
 //! Replay job manager for `--environment replay`, backed by Nautilus `BacktestEngine`
 //! ([`velod::backtest_host::BacktestHostHandle`]).
-//!
-//! Zero direct Hyperliquid coupling: resolves simulated venue configuration through
-//! [`velo_venues::VenueRegistry`] and injects decoders from [`velo_venues_core::default_decoder_for_venue`].
-//!
-//! Local `replay` operates strictly on local Parquet data with zero exchange connection or capital
-//! risk, so it does not require `--execute`.
 
 use std::{
     path::{Path, PathBuf},
@@ -23,14 +17,16 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 use velo_command::{
-    dsl::{CompiledCommand, ReplayCommand, ReplayInput},
+    command::{Command, QueryTarget, ReplayCmd, RiskCmd},
     protocol::{
-        CommandError, CommandResult, Environment, ExchangeResult, InstrumentInfo, InstrumentPage,
-        MarketProduct, PendingOrders, RecoveryState, RecoveryStatus, ReplayState, ReplayStatus,
+        BookLevel, BookSnapshotResult, CommandError, CommandResult, Environment, ExchangeResult,
+        InstrumentInfo, InstrumentPage, MarketProduct, RecoveryState, RecoveryStatus, ReplayState,
+        ReplayStatus,
     },
 };
 use velo_replay::{Catalog, ReplayReader, run::Dataset};
-use velo_venues::VenueRegistry;
+use velo_storage::PersistedRiskConfig;
+use velo_venues::HyperliquidAdapter;
 use velo_venues_core::default_decoder_for_venue;
 
 use velod::{
@@ -38,7 +34,7 @@ use velod::{
         BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestRunStatus,
         BacktestSnapshot, MountedBacktestStrategy, validate_historical_instrument,
     },
-    risk_gate::RiskAdmissionGate,
+    risk_gate::{RiskAdmissionGate, RiskLimitUpdate},
 };
 
 use crate::reporting::{Report, Reports};
@@ -67,7 +63,6 @@ struct InnerState {
 /// and cached snapshots for `--environment replay`.
 pub struct ReplayJobManager {
     venue: Venue,
-    registry: Arc<VenueRegistry>,
     reports: Reports,
     risk_gate: Arc<RiskAdmissionGate>,
     default_instrument: InstrumentAny,
@@ -79,22 +74,24 @@ pub struct ReplayJobManager {
 
 impl ReplayJobManager {
     pub fn new(
-        registry: Arc<VenueRegistry>,
         reports: Reports,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<Self> {
-        let venue = registry.default_venue();
+        let venue = HyperliquidAdapter::venue_id();
         let decoder = default_decoder_for_venue(venue)?;
         let default_instrument = decoder.instrument().clone();
         let initial_balance = Money::from(DEFAULT_INITIAL_BALANCE_USDC);
-        let risk_gate = Arc::new(RiskAdmissionGate::in_memory(
+        let cfg = PersistedRiskConfig {
             max_order_notional,
             max_market_exposure,
-        ));
+            ..PersistedRiskConfig::default()
+        };
+        let risk_gate = Arc::new(
+            RiskAdmissionGate::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?,
+        );
         Ok(Self {
             venue,
-            registry,
             reports,
             risk_gate,
             default_instrument,
@@ -112,7 +109,6 @@ impl ReplayJobManager {
         })
     }
 
-    /// Resolve a fresh selector (use, for, --bind or --instrument).
     pub fn resolve_instrument(&self, query: &str) -> Result<InstrumentAny, CommandError> {
         if let Some(ds) = self.dataset.read().unwrap().as_ref() {
             return ds
@@ -148,8 +144,6 @@ impl ReplayJobManager {
         if let Some(symbol) = explicit {
             return self.resolve_instrument(symbol).map(Some);
         }
-        // Replay sessions store canonical IDs. The same IPC field also carries
-        // fresh --instrument names, which can never occupy the ID namespace.
         selection
             .map(|name| match Catalog::canonical_id(name) {
                 Some(id) => self.resolve_bound(id),
@@ -161,6 +155,7 @@ impl ReplayJobManager {
     pub fn has_catalog(&self) -> bool {
         self.dataset.read().unwrap().is_some()
     }
+
     pub fn check_subscription(
         &self,
         sub: &velod::bridge::BridgeSubscriptions,
@@ -177,18 +172,90 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    async fn load_catalog(&self, path: &Path) -> Result<ReplayStatus, CommandError> {
+    async fn load_input(
+        &self,
+        path: &Path,
+        from: Option<u64>,
+        to: Option<u64>,
+        speed: Option<Decimal>,
+        latency_ms: Option<u64>,
+        balance: Option<Decimal>,
+    ) -> Result<ReplayStatus, CommandError> {
+        let is_parquet = path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+        if is_parquet {
+            let from_ms = from.unwrap_or(0);
+            let to_ms = to.unwrap_or(u64::MAX);
+            let speed_val = speed.unwrap_or(Decimal::ONE);
+            if speed_val <= Decimal::ZERO {
+                return Err(CommandError::new(
+                    "invalid_replay_speed",
+                    "Replay speed must be positive",
+                ));
+            }
+            let _guard = self.transition.lock().await;
+            self.validate_input(path, from_ms, to_ms).await?;
+            let mut st = self.state.lock().await;
+            if st.active.as_ref().is_some_and(|a| {
+                matches!(
+                    a.backtest_status().state,
+                    ReplayState::Running | ReplayState::Paused
+                )
+            }) {
+                return Err(CommandError::new(
+                    "replay_already_running",
+                    "Stop the running replay before changing its input",
+                ));
+            }
+            for strategy in &st.pre_mounted {
+                if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
+                    &strategy.handler
+                    && (subscriptions.instrument_id != self.default_instrument.id()
+                        || subscriptions.trades
+                        || !subscriptions.bar_types.is_empty())
+                {
+                    return Err(CommandError::new(
+                        "invalid_replay_input",
+                        "The L2 file cannot serve a mounted strategy's subscriptions",
+                    ));
+                }
+            }
+            if let Some(bal) = balance {
+                st.initial_balance = Money::from_decimal_exact(bal, Currency::USDC())
+                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+            }
+            *self.dataset.write().unwrap() = None;
+            st.input = Some(ConfiguredInput {
+                path: path.to_path_buf(),
+                from_ms,
+                to_ms,
+                speed: speed_val,
+                latency_ms: latency_ms.unwrap_or(0),
+            });
+            st.active = None;
+            st.last_status = None;
+            st.last_snapshot = None;
+            return Ok(to_replay_status(&BacktestRunStatus {
+                state: ReplayState::Ready,
+                configured_initial_balance: Some(st.initial_balance),
+                ..Default::default()
+            }));
+        }
+
         let _guard = self.transition.lock().await;
-        let path = path.to_owned();
-        let (ds, input, balance) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let run = if path.is_dir() {
+        let path_owned = path.to_owned();
+        let (ds, mut input, run_balance) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let run = if path_owned.is_dir() {
                 None
             } else {
-                Some(velo_command::manifest::RunFile::load(&path).map_err(anyhow::Error::msg)?)
+                Some(velo_command::manifest::RunFile::load(&path_owned).map_err(anyhow::Error::msg)?)
             };
-            let dir = run.as_ref().map_or(path, |r| r.data_dir.clone());
+            let dir = run.as_ref().map_or(path_owned, |r| r.data_dir.clone());
             let ds = Dataset::load(&dir, run.as_ref())?;
-            let balance = run
+            let bal = run
                 .as_ref()
                 .and_then(|r| r.balance)
                 .map(|d| Money::from_decimal_exact(d, Currency::USDC()))
@@ -200,11 +267,25 @@ impl ReplayJobManager {
                 speed: Decimal::ONE,
                 latency_ms: run.as_ref().map_or(0, |r| r.latency_ms),
             };
-            Ok((ds, input, balance))
+            Ok((ds, input, bal))
         })
         .await
         .map_err(|e| CommandError::new("replay_load_failed", e.to_string()))?
         .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
+
+        if let Some(f) = from {
+            input.from_ms = f;
+        }
+        if let Some(t) = to {
+            input.to_ms = t;
+        }
+        if let Some(s) = speed {
+            input.speed = s;
+        }
+        if let Some(l) = latency_ms {
+            input.latency_ms = l;
+        }
+
         let mut st = self.state.lock().await;
         if st.active.as_ref().is_some_and(|h| {
             matches!(
@@ -225,8 +306,11 @@ impl ReplayJobManager {
                     .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
             }
         }
-        if let Some(balance) = balance {
-            st.initial_balance = balance;
+        if let Some(bal) = balance {
+            st.initial_balance = Money::from_decimal_exact(bal, Currency::USDC())
+                .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+        } else if let Some(bal) = run_balance {
+            st.initial_balance = bal;
         }
         st.input = Some(input);
         st.active = None;
@@ -240,8 +324,6 @@ impl ReplayJobManager {
         }))
     }
 
-    /// Mounts a TS strategy either into the pre-mount queue (before `replay start`, zero missed
-    /// frames) or dynamically into an active/paused replay engine.
     pub async fn mount_strategy(
         &self,
         strategy: MountedBacktestStrategy,
@@ -272,8 +354,6 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    /// Triggers out-of-band strategy control processing (`strat set`) for a
-    /// replay strategy, whether pre-mounted or attached to an active/paused replay engine.
     pub async fn poll_strategy_controls(
         &self,
         strategy_id: nautilus_model::identifiers::StrategyId,
@@ -287,9 +367,6 @@ impl ReplayJobManager {
             {
                 let mut strat = st.pre_mounted.remove(idx);
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                // Pre-mounted subprocess handlers own a nested Tokio runtime (`block_on`), so
-                // execute `poll_controls` on a non-Tokio OS thread while keeping `st` locked
-                // to prevent `replay start` from racing past the strategy.
                 std::thread::Builder::new()
                     .name("velo-replay-premount-ctrl".into())
                     .spawn(move || {
@@ -340,7 +417,6 @@ impl ReplayJobManager {
         ))
     }
 
-    /// Detaches and cleanly stops a replay strategy (either pre-mounted or running/paused).
     pub async fn detach_strategy(
         &self,
         strategy_id: nautilus_model::identifiers::StrategyId,
@@ -359,8 +435,6 @@ impl ReplayJobManager {
         };
         if let Some(mut removed) = removed_premount {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            // Run `on_finish_with_context` and `Drop` on a non-Tokio OS thread so the
-            // subprocess handler's internal Tokio runtime can `block_on` cleanly.
             let _ = std::thread::Builder::new()
                 .name("velo-replay-premount-stop".into())
                 .spawn(move || {
@@ -386,7 +460,6 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    /// Pauses active smart-order parents owned by `strategy_id` in the active replay engine.
     pub async fn pause_strategy(
         &self,
         strategy_id: nautilus_model::identifiers::StrategyId,
@@ -403,7 +476,6 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    /// Resumes paused smart-order parents owned by `strategy_id` in the active replay engine.
     pub async fn resume_strategy(
         &self,
         strategy_id: nautilus_model::identifiers::StrategyId,
@@ -421,94 +493,53 @@ impl ReplayJobManager {
     }
 
     /// Handles `replay ...` commands (`--environment replay`).
-    pub async fn handle_replay(
-        &self,
-        command: &ReplayCommand,
-    ) -> Result<ReplayStatus, CommandError> {
+    pub async fn handle_replay(&self, command: &ReplayCmd) -> Result<ReplayStatus, CommandError> {
         match command {
-            ReplayCommand::Status { .. } => Ok(self.current_replay_status().await),
-            ReplayCommand::Load { path } => self.load_catalog(path).await,
-            ReplayCommand::Input { spec } => {
-                let st = self.configure_replay_input(spec).await?;
-                Ok(to_replay_status(&st))
+            ReplayCmd::Status { .. } => Ok(self.current_replay_status().await),
+            ReplayCmd::Load {
+                path,
+                from,
+                to,
+                speed,
+                latency_ms,
+                balance,
+            } => {
+                self.load_input(path, *from, *to, *speed, *latency_ms, *balance)
+                    .await
             }
-            ReplayCommand::Account { balance_usdc } => {
-                self.configure_balance(*balance_usdc).await?;
-                Ok(self.current_replay_status().await)
-            }
-            ReplayCommand::Start => {
+            ReplayCmd::Start => {
                 let st = self.start_job().await?;
                 Ok(to_replay_status(&st))
             }
-            ReplayCommand::Pause => {
+            ReplayCmd::Pause => {
                 let handle = self.active_handle().await?;
                 handle.pause().await
             }
-            ReplayCommand::Resume => {
+            ReplayCmd::Resume => {
                 let handle = self.active_handle().await?;
                 handle.resume().await
             }
-            ReplayCommand::Stop => {
+            ReplayCmd::Speed { speed } => {
+                let mut st = self.state.lock().await;
+                if let Some(input) = st.input.as_mut() {
+                    input.speed = *speed;
+                }
+                drop(st);
+                Ok(self.current_replay_status().await)
+            }
+            ReplayCmd::Seek { ts_ms } => {
+                let mut st = self.state.lock().await;
+                if let Some(input) = st.input.as_mut() {
+                    input.from_ms = *ts_ms;
+                }
+                drop(st);
+                Ok(self.current_replay_status().await)
+            }
+            ReplayCmd::Stop => {
                 let st = self.stop_job().await?;
                 Ok(to_replay_status(&st))
             }
         }
-    }
-
-    async fn configure_replay_input(
-        &self,
-        input: &ReplayInput,
-    ) -> Result<BacktestRunStatus, CommandError> {
-        let _guard = self.transition.lock().await;
-        self.validate_input(&input.path, input.from, input.to)
-            .await?;
-        if input.speed <= Decimal::ZERO {
-            return Err(CommandError::new(
-                "invalid_replay_speed",
-                "Replay speed must be positive",
-            ));
-        }
-        let mut st = self.state.lock().await;
-        if let Some(active) = &st.active
-            && matches!(
-                active.backtest_status().state,
-                ReplayState::Running | ReplayState::Paused
-            )
-        {
-            return Err(CommandError::new(
-                "replay_already_running",
-                "Stop the running replay before changing its input",
-            ));
-        }
-        for strategy in &st.pre_mounted {
-            if let velod::backtest_host::MountedHandler::Ready { subscriptions, .. } =
-                &strategy.handler
-                && (subscriptions.instrument_id != self.default_instrument.id()
-                    || subscriptions.trades
-                    || !subscriptions.bar_types.is_empty())
-            {
-                return Err(CommandError::new(
-                    "invalid_replay_input",
-                    "The L2 file cannot serve a mounted strategy's subscriptions",
-                ));
-            }
-        }
-        *self.dataset.write().unwrap() = None;
-        st.input = Some(ConfiguredInput {
-            path: input.path.clone(),
-            from_ms: input.from,
-            to_ms: input.to,
-            speed: input.speed,
-            latency_ms: 0,
-        });
-        st.active = None;
-        st.last_status = None;
-        st.last_snapshot = None;
-        Ok(BacktestRunStatus {
-            state: ReplayState::Ready,
-            configured_initial_balance: Some(st.initial_balance),
-            ..BacktestRunStatus::default()
-        })
     }
 
     async fn validate_input(
@@ -544,20 +575,6 @@ impl ReplayJobManager {
         .map_err(|error| CommandError::new("invalid_replay_input", error.to_string()))?
     }
 
-    async fn configure_balance(&self, balance: Decimal) -> Result<(), CommandError> {
-        if balance <= Decimal::ZERO {
-            return Err(CommandError::new(
-                "invalid_input",
-                "Initial balance must be positive",
-            ));
-        }
-        let money = Money::from_decimal_exact(balance, Currency::USDC())
-            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
-        let mut st = self.state.lock().await;
-        st.initial_balance = money;
-        Ok(())
-    }
-
     async fn start_job(&self) -> Result<BacktestRunStatus, CommandError> {
         let _guard = self.transition.lock().await;
         let (input, initial_balance, strategies) = {
@@ -574,7 +591,7 @@ impl ReplayJobManager {
             let input = st.input.clone().ok_or_else(|| {
                 CommandError::new(
                     "replay_input_required",
-                    "Configure a catalog with `replay load <dir|manifest>` or a Parquet file with `replay input <path> from <ms> to <ms> speed <multiplier>` first",
+                    "Load a dataset first with `replay load <path> [--from MS] [--to MS] [--speed N]`",
                 )
             })?;
             let strategies = std::mem::take(&mut st.pre_mounted);
@@ -600,14 +617,10 @@ impl ReplayJobManager {
 
         let handle = Arc::new(
             if let Some(ds) = self.dataset.read().unwrap().clone() {
-                velod::engine_adapters::simulated_venue_spec_from_registry(
-                    &self.registry,
-                    &self.venue,
-                    initial_balance,
-                )
-                .and_then(|sim| BacktestHostHandle::spawn(sim, ds, run_cfg))
+                velod::engine_adapters::simulated_venue_spec_for_hyperliquid(initial_balance)
+                    .and_then(|sim| BacktestHostHandle::spawn(sim, ds, run_cfg))
             } else {
-                velod::engine_adapters::spawn_backtest_host(&self.registry, decoder, run_cfg)
+                velod::engine_adapters::spawn_backtest_host(decoder, run_cfg)
             }
             .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
         );
@@ -620,7 +633,6 @@ impl ReplayJobManager {
             st.last_snapshot = Some(handle.snapshot());
         }
 
-        // Spawn a lightweight completion watcher to report `replay_finished`.
         let reports = self.reports.clone();
         let handle_watch = Arc::clone(&handle);
         tokio::task::spawn_local(async move {
@@ -672,8 +684,6 @@ impl ReplayJobManager {
         let Some(handle) = active else {
             return Ok(self.current_status().await);
         };
-        // The handle already retains its terminal snapshot. A new input can replace it
-        // before this stop reply returns to its caller.
         handle.stop().await
     }
 
@@ -714,7 +724,6 @@ impl ReplayJobManager {
         to_replay_status(&st)
     }
 
-    /// Returns the latest live or post-completion [`BacktestSnapshot`].
     pub async fn latest_snapshot(&self) -> BacktestSnapshot {
         let st = self.state.lock().await;
         if let Some(handle) = &st.active {
@@ -728,34 +737,39 @@ impl ReplayJobManager {
             })
     }
 
-    /// Executes a CLI/strategy `query` or `use` or manual replay trading command.
+    /// Executes a CLI/strategy `query`, `use`, `risk`, `halt`, `resume`, `nuke`, or manual replay trading command.
     pub async fn execute_command(
         &self,
-        command: &CompiledCommand,
+        command: &Command,
         instrument_query: Option<&str>,
     ) -> Result<CommandResult, CommandError> {
+        let canonical = command.clone().canonicalize();
         let mut result = CommandResult {
-            command: command.clone(),
+            command: canonical.clone(),
             limit: None,
             quote: None,
             market_estimate: None,
             exchange: None,
         };
 
-        match &command.action {
-            velo_command::dsl::Action::Use { symbol } => {
-                let inst = self.resolve_instrument(symbol)?;
-                result.exchange = Some(ExchangeResult::Instrument(to_instrument_info(&inst)));
+        match &canonical {
+            Command::Use { symbol, clear } => {
+                if !clear
+                    && let Some(sym) = symbol.as_deref()
+                {
+                    let inst = self.resolve_instrument(sym)?;
+                    result.exchange = Some(ExchangeResult::Instrument(to_instrument_info(&inst)));
+                }
                 return Ok(result);
             }
-            velo_command::dsl::Action::Halt => {
+            Command::Halt => {
                 if let Ok(handle) = self.active_handle().await
                     && matches!(
                         handle.backtest_status().state,
                         ReplayState::Running | ReplayState::Paused
                     )
                 {
-                    match handle.execute_manual_command(command.clone(), None).await {
+                    match handle.execute_manual_command(canonical.clone(), None).await {
                         Ok(res) => return Ok(res),
                         Err(err) if err.code == "replay_not_active" => {}
                         Err(err) => return Err(err),
@@ -765,14 +779,14 @@ impl ReplayJobManager {
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
-            velo_command::dsl::Action::Resume => {
+            Command::Resume => {
                 if let Ok(handle) = self.active_handle().await
                     && matches!(
                         handle.backtest_status().state,
                         ReplayState::Running | ReplayState::Paused
                     )
                 {
-                    match handle.execute_manual_command(command.clone(), None).await {
+                    match handle.execute_manual_command(canonical.clone(), None).await {
                         Ok(res) => return Ok(res),
                         Err(err) if err.code == "replay_not_active" => {}
                         Err(err) => return Err(err),
@@ -782,23 +796,92 @@ impl ReplayJobManager {
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
-            velo_command::dsl::Action::Query {
-                target,
-                instrument,
-                order_id,
-                start_ms,
-                end_ms,
-                ..
-            } => {
-                // Snapshot and alias resolution must describe the same dataset.
+            Command::Risk { cmd } => {
+                let status = match cmd {
+                    RiskCmd::Status => self.risk_gate.status(),
+                    RiskCmd::Set {
+                        max_order_notional,
+                        max_market_exposure,
+                        max_account_exposure,
+                        max_adverse_price_bps,
+                        max_spread_bps,
+                        max_daily_loss,
+                        max_drawdown_pct,
+                        max_open_orders,
+                        max_order_submit_rate,
+                        max_cancel_rate,
+                        strategy,
+                        strategy_paused,
+                    } => {
+                        if strategy_paused.is_some() && strategy.is_none() {
+                            return Err(CommandError::new(
+                                "invalid_argument",
+                                "--strategy-paused requires --strategy <STRATEGY_ID>",
+                            ));
+                        }
+                        let update = RiskLimitUpdate {
+                            max_order_notional: *max_order_notional,
+                            max_market_exposure: *max_market_exposure,
+                            max_account_exposure: *max_account_exposure,
+                            max_adverse_price_bps: *max_adverse_price_bps,
+                            max_spread_bps: *max_spread_bps,
+                            max_daily_loss: *max_daily_loss,
+                            max_drawdown_pct: *max_drawdown_pct,
+                            max_open_orders: *max_open_orders,
+                            max_order_submit_rate: max_order_submit_rate.clone(),
+                            max_cancel_rate: max_cancel_rate.clone(),
+                            strategy: strategy.clone(),
+                        };
+                        let mut last = None;
+                        if !update.is_empty() {
+                            last = Some(self.risk_gate.configure(update, None)?);
+                        }
+                        if let (Some(sid), Some(paused)) = (strategy.as_deref(), *strategy_paused) {
+                            last = Some(self.risk_gate.set_strategy_paused(sid, paused)?);
+                        }
+                        last.ok_or_else(|| {
+                            CommandError::new(
+                                "invalid_argument",
+                                "Specify at least one risk limit or --strategy-paused",
+                            )
+                        })?
+                    }
+                    RiskCmd::Clear { strategy } => match strategy.as_deref() {
+                        Some(sid) => self.risk_gate.clear_strategy_limits(sid)?,
+                        None => self.risk_gate.clear_limits(None)?,
+                    },
+                };
+                result.exchange = Some(ExchangeResult::RiskStatus(status));
+                return Ok(result);
+            }
+            Command::Nuke { symbol, .. } => {
+                let _ = self.risk_gate.set_paused(true, None)?;
+                if let Ok(handle) = self.active_handle().await
+                    && matches!(
+                        handle.backtest_status().state,
+                        ReplayState::Running | ReplayState::Paused
+                    )
+                {
+                    let inst = self
+                        .resolve_selection(symbol.as_deref(), instrument_query)?
+                        .map(|i| i.id().to_string());
+                    let _ = handle
+                        .execute_manual_command(
+                            Command::CancelAll {
+                                symbol: inst.clone(),
+                            },
+                            inst,
+                        )
+                        .await;
+                }
+                result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
+                return Ok(result);
+            }
+            Command::Query { target } => {
                 let _transition = self.transition.lock().await;
-                let target = target.as_str();
                 let selected = match target {
-                    "instruments" | "status" | "risk" | "recovery" | "pending" => None,
-                    _ => self.resolve_selection(
-                        instrument.as_deref().or(command.instrument.as_deref()),
-                        instrument_query,
-                    )?,
+                    QueryTarget::Instruments { .. } | QueryTarget::Status | QueryTarget::Risk => None,
+                    _ => self.resolve_selection(target.symbol(), instrument_query)?,
                 };
                 let mut snap = self.latest_snapshot().await;
                 if let Some(inst) = &selected {
@@ -807,14 +890,16 @@ impl ReplayJobManager {
                     snap.fills.retain(|o| o.instrument_id == id);
                     snap.positions.retain(|p| p.instrument_id == id);
                     snap.quote = snap.quotes.get(&id).copied();
-                } else if target == "quote" && self.has_catalog() {
+                } else if matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. })
+                    && self.has_catalog()
+                {
                     return Err(CommandError::new(
                         "instrument_required",
-                        "Select an instrument with use or for",
+                        "Select an instrument with `use <symbol>` or `--symbol`",
                     ));
                 }
                 match target {
-                    "instrument" => {
+                    QueryTarget::Instrument { .. } => {
                         let inst = selected.ok_or_else(|| {
                             CommandError::new(
                                 "instrument_required",
@@ -824,20 +909,26 @@ impl ReplayJobManager {
                         result.exchange =
                             Some(ExchangeResult::Instrument(to_instrument_info(&inst)));
                     }
-                    "instruments" => {
-                        let instruments: Vec<_> =
+                    QueryTarget::Instruments { page } => {
+                        let all: Vec<_> =
                             self.dataset.read().unwrap().as_ref().map_or_else(
                                 || vec![to_instrument_info(&self.default_instrument)],
                                 |ds| ds.instruments.iter().map(to_instrument_info).collect(),
                             );
+                        let per_page = 50_u32;
+                        let total = all.len();
+                        let pages = (total.div_ceil(per_page as usize)).max(1) as u32;
+                        let requested = (*page).clamp(1, pages);
+                        let start = ((requested - 1) * per_page) as usize;
+                        let instruments = all.into_iter().skip(start).take(per_page as usize).collect();
                         result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
-                            page: 1,
-                            page_size: 50,
-                            total: instruments.len() as u32,
+                            page: requested,
+                            page_size: per_page,
+                            total: total as u32,
                             instruments,
                         }));
                     }
-                    "quote" => {
+                    QueryTarget::Quote { .. } => {
                         let q = snap.quote.ok_or_else(|| {
                             CommandError::new(
                                 "market_data_unavailable",
@@ -846,7 +937,27 @@ impl ReplayJobManager {
                         })?;
                         result.quote = Some(q);
                     }
-                    "balance" | "balances" => {
+                    QueryTarget::Book { .. } => {
+                        let q = snap.quote.ok_or_else(|| {
+                            CommandError::new(
+                                "market_data_unavailable",
+                                "No historical quote has been processed yet",
+                            )
+                        })?;
+                        result.exchange = Some(ExchangeResult::Book(BookSnapshotResult {
+                            instrument: q.instrument_id,
+                            bids: vec![BookLevel {
+                                price: q.bid_price,
+                                size: q.bid_size,
+                            }],
+                            asks: vec![BookLevel {
+                                price: q.ask_price,
+                                size: q.ask_size,
+                            }],
+                            ts_event: q.ts_event.as_u64(),
+                        }));
+                    }
+                    QueryTarget::Balance => {
                         let account = snap.account.ok_or_else(|| {
                             CommandError::new(
                                 "account_not_configured",
@@ -855,10 +966,10 @@ impl ReplayJobManager {
                         })?;
                         result.exchange = Some(ExchangeResult::Account(account));
                     }
-                    "positions" => {
+                    QueryTarget::Positions { .. } => {
                         result.exchange = Some(ExchangeResult::Positions(snap.positions));
                     }
-                    "orders" => {
+                    QueryTarget::Orders { .. } => {
                         let open = snap
                             .orders
                             .into_iter()
@@ -875,33 +986,20 @@ impl ReplayJobManager {
                             .collect();
                         result.exchange = Some(ExchangeResult::Orders(open));
                     }
-                    "history" => {
-                        result.exchange = Some(ExchangeResult::OrderHistory(snap.orders));
-                    }
-                    "order" => {
-                        let id = order_id.as_deref().ok_or_else(|| {
-                            CommandError::new("invalid_argument", "Order ID required")
-                        })?;
+                    QueryTarget::Order { order_id } => {
                         let found = snap.orders.into_iter().find(|o| {
-                            o.venue_order_id.as_str() == id
-                                || o.client_order_id.is_some_and(|cid| cid.as_str() == id)
+                            o.venue_order_id.as_str() == order_id.as_str()
+                                || o.client_order_id
+                                    .is_some_and(|cid| cid.as_str() == order_id.as_str())
                         });
                         result.exchange = Some(ExchangeResult::OrderStatus(found));
                     }
-                    "fills" => {
-                        let mut fills: Vec<_> = snap
-                            .fills
-                            .into_iter()
-                            .filter(|f| {
-                                let ms = f.ts_event.as_millis();
-                                start_ms.is_none_or(|s| ms >= s) && end_ms.is_none_or(|e| ms <= e)
-                            })
-                            .collect();
-                        // Newest-first order matches legacy CLI `query fills` convention
+                    QueryTarget::Fills { .. } => {
+                        let mut fills = snap.fills;
                         fills.reverse();
                         result.exchange = Some(ExchangeResult::Fills(fills));
                     }
-                    "status" | "recovery" => {
+                    QueryTarget::Status => {
                         result.exchange = Some(ExchangeResult::RecoveryStatus(RecoveryStatus {
                             state: RecoveryState::Ready,
                             pending_count: 0,
@@ -910,26 +1008,16 @@ impl ReplayJobManager {
                             account_configured: true,
                             execution_connected: true,
                             last_error: None,
-                            db: None,
                             nuke_task: None,
                         }));
                     }
-                    "pending" => {
-                        result.exchange = Some(ExchangeResult::PendingOrders(PendingOrders {
-                            total: 0,
-                            orders: vec![],
-                        }));
-                    }
-                    "risk" => {
+                    QueryTarget::Risk => {
                         result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
                     }
-                    other => {
+                    QueryTarget::Funding { .. } | QueryTarget::Leverage { .. } => {
                         return Err(CommandError::new(
                             "unsupported_query",
-                            format!(
-                                "Unsupported query target {other:?} in {}",
-                                Environment::Replay
-                            ),
+                            format!("Unsupported query target in {}", Environment::Replay),
                         ));
                     }
                 }
@@ -941,18 +1029,16 @@ impl ReplayJobManager {
         // Revalidate the requesting window before looking up the active handle.
         let _guard = self.transition.lock().await;
         let instrument = self
-            .resolve_selection(command.instrument.as_deref(), instrument_query)?
+            .resolve_selection(canonical.explicit_symbol(), instrument_query)?
             .ok_or_else(|| {
                 CommandError::new(
                     "instrument_required",
-                    "Select a replay instrument with use or for",
+                    "Select a replay instrument with `use <symbol>` or `--symbol`",
                 )
             })?;
         let id = instrument.id();
         let handle = self.active_handle().await?;
         drop(_guard);
-        let mut canonical = command.clone();
-        canonical.instrument = Some(id.to_string());
         handle
             .execute_manual_command(canonical, Some(id.to_string()))
             .await
@@ -1002,10 +1088,13 @@ mod tests {
         builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
     };
     use arrow_schema::{DataType, Field};
+    use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId, types::Price};
     use parquet::arrow::ArrowWriter;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use tokio::{task::LocalSet, time::timeout};
-    use velo_command::dsl::compile as parse_command;
+    use velod::risk_gate::ProposedRiskOrder;
 
     use crate::reporting::Reporter;
 
@@ -1060,12 +1149,6 @@ mod tests {
 
     #[test]
     fn stale_session_rejection_preserves_the_full_risk_budget() {
-        use nautilus_common::cache::Cache;
-        use nautilus_model::identifiers::ClientOrderId;
-        use serde_json::json;
-        use sha2::{Digest, Sha256};
-        use velod::risk_gate::ProposedRiskOrder;
-
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1074,30 +1157,26 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("book.parquet");
             write_test_l2_parquet(&path, &[(1000, "49999", "50001"), (3000, "49999", "50001")]);
-            let hash = format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+            let hash = format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
             let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
             let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
             let writer = Reporter::start().unwrap();
             let cap = dec("600");
-            let mgr = ReplayJobManager::new(
-                Arc::new(VenueRegistry::with_defaults()),
-                writer.sender(),
-                None,
-                Some(cap),
-            )
-            .unwrap();
+            let mgr = ReplayJobManager::new(writer.sender(), None, Some(cap)).unwrap();
             let check_budget = || {
-                // A full-cap admission against an empty cache isolates the ledger.
                 for instrument_id in [btc, eth] {
                     let probe = ProposedRiskOrder {
-                        instrument_id,
                         client_order_id: ClientOrderId::from("BUDGET-PROBE"),
+                        instrument_id,
+                        strategy_id: None,
+                        side: OrderSide::Buy,
+                        price: Price::from("600.0"),
+                        quantity: Decimal::ONE,
                         reduce_only: false,
                         notional: Some(cap),
+                        is_resting_limit: true,
                     };
-                    mgr.risk_gate
-                        .admit(&Cache::default(), std::slice::from_ref(&probe))
-                        .unwrap();
+                    mgr.risk_gate.admit(std::slice::from_ref(&probe)).unwrap();
                     mgr.risk_gate.release(&probe.client_order_id);
                 }
             };
@@ -1109,8 +1188,10 @@ mod tests {
                         "time_unit":"ms","path":"book.parquet","sha256":hash}]
                 }]});
                 std::fs::write(dir.path().join("catalog.json"), doc.to_string()).unwrap();
-                mgr.load_catalog(dir.path()).await.unwrap();
-                mgr.handle_replay(&ReplayCommand::Start).await.unwrap();
+                mgr.load_input(dir.path(), None, None, None, None, None)
+                    .await
+                    .unwrap();
+                mgr.handle_replay(&ReplayCmd::Start).await.unwrap();
                 timeout(Duration::from_secs(5), async {
                     while mgr.current_replay_status().await.frames == 0 {
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1118,16 +1199,16 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                mgr.handle_replay(&ReplayCommand::Pause).await.unwrap();
+                mgr.handle_replay(&ReplayCmd::Pause).await.unwrap();
                 check_budget();
                 for expr in [
                     "query instrument",
                     "buy 0.01",
-                    "limit sell 0.01 at 50001",
-                    "cancel all",
+                    "limit sell 0.01 50001",
+                    "cancel-all",
                 ] {
                     let err = mgr
-                        .execute_command(&parse_command(expr).unwrap(), Some(&eth.to_string()))
+                        .execute_command(&Command::parse_repl(expr).unwrap(), Some(&eth.to_string()))
                         .await
                         .unwrap_err();
                     assert_eq!(err.code, "unknown_instrument", "{expr}");
@@ -1137,7 +1218,7 @@ mod tests {
                 assert!(
                     snap.orders.is_empty() && snap.fills.is_empty() && snap.positions.is_empty()
                 );
-                mgr.handle_replay(&ReplayCommand::Stop).await.unwrap();
+                mgr.handle_replay(&ReplayCmd::Stop).await.unwrap();
             }
         });
     }

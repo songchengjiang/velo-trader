@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_model::{
-    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::OrderSide,
     events::{
         OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderTriggered,
@@ -14,72 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::protocol::CommandError;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum StrategyHostRequest {
-    Start {
-        session: crate::strategy_wire::Session,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bar_type: Option<BarType>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        indicator_bars: BTreeMap<String, BarType>,
-        bar_type_table: Vec<BarType>,
-    },
-    Quote {
-        quote: QuoteTick,
-    },
-    TradeTick {
-        trade: TradeTick,
-    },
-    BookDeltas {
-        deltas: Box<OrderBookDeltas>,
-    },
-    Bar {
-        bar: Bar,
-    },
-    Execution {
-        execution: Box<StrategyExecutionEvent>,
-    },
-    Stop,
-    FinishStop,
-    QueryResult {
-        id: u32,
-        result: StrategyQueryResult,
-    },
-    TradeResult {
-        id: u32,
-        result: StrategyTradeResult,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum StrategyHostReply {
-    Ready {
-        callbacks: StrategyMarketCallbacks,
-        #[serde(default)]
-        indicators: StrategyIndicatorSubscriptions,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        execution_callbacks: bool,
-    },
-    Completed {
-        logs: Vec<String>,
-    },
-    Failed {
-        message: String,
-    },
-    Query {
-        id: u32,
-        query: StrategyQuery,
-    },
-    Trade {
-        id: u32,
-        trade: StrategyTrade,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        after: Option<u32>,
-    },
-}
 
 /// Strategy-owned execution events backed by the corresponding Nautilus model types.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -825,75 +758,24 @@ mod tests {
 
     #[test]
     fn strategy_queries_only_accept_declared_read_only_arguments() {
-        let wire = json!({
-            "event": "query",
-            "id": 3,
-            "query": {"kind": "order", "id": "9007199254740993"}
-        });
+        let query: StrategyQuery = serde_json::from_value(json!({
+            "kind": "order",
+            "id": "9007199254740993"
+        }))
+        .unwrap();
         assert_eq!(
-            serde_json::from_value::<StrategyHostReply>(wire).unwrap(),
-            StrategyHostReply::Query {
-                id: 3,
-                query: StrategyQuery::Order {
-                    id: "9007199254740993".into(),
-                    instrument: None,
-                },
+            query,
+            StrategyQuery::Order {
+                id: "9007199254740993".into(),
+                instrument: None,
             }
         );
-        for query in [
+        for bad in [
             json!({"kind": "place_order", "side": "buy"}),
             json!({"kind": "balance", "account": "different-account"}),
         ] {
-            assert!(serde_json::from_value::<StrategyQuery>(query).is_err());
+            assert!(serde_json::from_value::<StrategyQuery>(bad).is_err());
         }
-    }
-
-    #[test]
-    fn strategy_start_binds_the_instrument() {
-        let start = StrategyHostRequest::Start {
-            session: crate::strategy_wire::Session::all(InstrumentId::from(
-                "BTC-USD-PERP.HYPERLIQUID",
-            )),
-            bar_type: None,
-            indicator_bars: BTreeMap::new(),
-            bar_type_table: vec![],
-        };
-        let wire = serde_json::to_value(&start).unwrap();
-        assert_eq!(
-            wire["session"]["instrument_table"][0],
-            "BTC-USD-PERP.HYPERLIQUID"
-        );
-        assert_eq!(
-            serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
-            start
-        );
-    }
-
-    #[test]
-    fn native_trade_tick_is_distinct_from_a_trade_request_and_receipt() {
-        use nautilus_model::{
-            enums::AggressorSide,
-            identifiers::TradeId,
-            types::{Price, Quantity},
-        };
-        let trade = TradeTick::new(
-            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            Price::from("44000.20"),
-            Quantity::from("0.00400"),
-            AggressorSide::Sell,
-            TradeId::new("9007199254740993"),
-            1_765_000_000_000_000_001u64.into(),
-            1_765_000_000_000_000_002u64.into(),
-        );
-        let request = StrategyHostRequest::TradeTick { trade };
-        let wire = serde_json::to_value(&request).unwrap();
-        assert_eq!(wire["event"], "trade_tick");
-        assert_eq!(wire["trade"]["type"], "TradeTick");
-        assert_eq!(wire["trade"]["trade_id"], "9007199254740993");
-        assert_eq!(
-            serde_json::from_value::<StrategyHostRequest>(wire).unwrap(),
-            request
-        );
     }
 
     #[test]

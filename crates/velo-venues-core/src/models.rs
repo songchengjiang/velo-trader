@@ -6,8 +6,8 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce},
     identifiers::InstrumentId,
-    reports::{OrderStatusReport, PositionStatusReport},
-    types::{Money, Price, Quantity},
+    reports::PositionStatusReport,
+    types::{Money, Price},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -60,45 +60,6 @@ pub struct VenueActiveAssetData {
     pub mark_price: Option<Price>,
 }
 
-/// Parameters for submitting a venue-native TWAP algorithm order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VenueTwapParams {
-    pub side: OrderSide,
-    pub quantity: Quantity,
-    pub minutes: u32,
-    pub reduce_only: bool,
-    pub randomize: bool,
-}
-
-/// Lifecycle state of a venue-native TWAP order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VenueTwapStatus {
-    Activated,
-    WaitingForTrigger,
-    Finished,
-    Terminated,
-    Stopped,
-    Error,
-    Unknown,
-}
-
-/// Historical entry for a venue-native TWAP order.
-#[derive(Clone, Debug)]
-pub struct VenueTwapHistoryEntry {
-    pub twap_id: Option<u64>,
-    pub instrument_id: InstrumentId,
-    pub side: OrderSide,
-    pub quantity: Quantity,
-    pub executed_qty: Quantity,
-    pub executed_notional: Decimal,
-    pub minutes: u32,
-    pub reduce_only: bool,
-    pub randomize: bool,
-    pub status: VenueTwapStatus,
-    pub ts_created: UnixNanos,
-    pub ts_event: UnixNanos,
-}
-
 /// Single funding payment record for an account.
 #[derive(Clone, Debug)]
 pub struct VenueFundingPayment {
@@ -107,26 +68,6 @@ pub struct VenueFundingPayment {
     pub amount: Money,
     pub position_size: Decimal,
     pub funding_rate: Decimal,
-}
-
-/// Protection leg type on a whole-position TP/SL order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VenuePositionProtectionKind {
-    StopLoss,
-    TakeProfit,
-}
-
-/// Active whole-position protection leg queried from the venue.
-#[derive(Clone, Debug)]
-pub struct VenuePositionProtectionOrder {
-    pub kind: VenuePositionProtectionKind,
-    pub oid: u64,
-    pub trigger: Price,
-    pub quantity: Quantity,
-    pub cloid: Option<String>,
-    pub is_market: bool,
-    pub is_position_tpsl: bool,
-    pub report: OrderStatusReport,
 }
 
 /// Rich position snapshot including venue-reported mark price, PnL, margin, and leverage.
@@ -140,9 +81,8 @@ pub struct VenuePositionDetails {
     pub mode: Option<VenueMarginMode>,
 }
 
-/// Account-wide position snapshot across all supported clearinghouses (default perpetuals +
-/// HIP-3 dexes) with explicit per-instrument coverage tracking so failed or missing
-/// clearinghouse snapshots are NEVER mistaken for flat positions.
+/// Account-wide position snapshot with explicit per-instrument coverage tracking so failed
+/// clearinghouse snapshots are never mistaken for flat positions.
 #[derive(Clone, Debug, Default)]
 pub struct VenuePositionSnapshot {
     pub positions: Vec<VenuePositionDetails>,
@@ -166,14 +106,4 @@ pub struct VenueOpenOrder {
     pub limit_price: Option<Decimal>,
     pub trigger_price: Option<Decimal>,
     pub reduce_only: bool,
-}
-
-/// Best-effort emergency open-orders snapshot with explicit DEX discovery and per-DEX
-/// coverage diagnostics so emergency `nuke` can cancel every authoritatively observed open
-/// order on reachable DEXes even when full DEX discovery or another DEX is degraded, while
-/// never mistaking partial coverage for a clean account-wide sweep.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EmergencyOpenOrdersSnapshot {
-    pub orders: Vec<VenueOpenOrder>,
-    pub coverage_errors: Vec<String>,
 }

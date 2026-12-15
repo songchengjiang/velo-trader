@@ -6987,6 +6987,7 @@ dependencies = [
 name = "velo-command"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "libc",
  "nautilus-model",
  "rmp-serde",
@@ -7019,6 +7020,7 @@ dependencies = [
  "tokio",
  "ustr",
  "velo-command",
+ "velo-storage",
 ]
 
 [[package]]
@@ -7100,7 +7102,6 @@ name = "velo-venues"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "futures-util",
  "nautilus-common",
  "nautilus-core",

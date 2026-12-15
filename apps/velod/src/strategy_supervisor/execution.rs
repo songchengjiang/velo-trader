@@ -6,13 +6,13 @@ use nautilus_model::{
     orders::Order,
     types::{Price, Quantity},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use velo_command::{
-    dsl::{Action, CompiledCommand, RequiredCapability},
+    command::{Command, QueryTarget},
     protocol::{
         CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, LimitResult,
-        MarketEstimate, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, PendingOrders,
-        RecoveryState, RecoveryStatus,
+        MarketEstimate, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, RecoveryState,
+        RecoveryStatus, RiskStatus,
     },
     strategy::{StrategyQuery, StrategyTrade},
 };
@@ -31,92 +31,104 @@ pub(super) async fn execute_strategy_query(
 ) -> Result<Value, CommandError> {
     query.check_target(bound.id())?;
 
-    let mut order_id = None;
-    let (mut start_ms, mut end_ms) = (None, None);
-    let mut page = None;
-    let (target, instrument) = match query {
-        StrategyQuery::Quote { instrument_id } => ("quote", Some(instrument_id.to_string())),
-        StrategyQuery::Instrument { instrument_id } => {
-            ("instrument", Some(instrument_id.to_string()))
-        }
-        StrategyQuery::Instruments { page: requested } => {
-            page = requested;
-            ("instruments", None)
-        }
-        StrategyQuery::Balance { instrument } => ("balance", instrument),
-        StrategyQuery::Positions { instrument } => ("positions", instrument),
-        StrategyQuery::Orders { instrument } => ("orders", instrument),
-        StrategyQuery::Order { id, instrument } => {
-            validate_order_id(&id)?;
-            order_id = Some(id);
-            ("order", instrument)
-        }
-        StrategyQuery::History { instrument } => ("history", instrument),
-        StrategyQuery::Fills {
-            instrument,
-            from_ms,
-            to_ms,
-        } => {
-            (start_ms, end_ms) = (from_ms, to_ms);
-            ("fills", instrument)
-        }
-        StrategyQuery::Funding {
-            instrument_id,
-            from_ms,
-            to_ms,
-        } => {
-            (start_ms, end_ms) = (from_ms, to_ms);
-            ("funding", Some(instrument_id.to_string()))
-        }
-        StrategyQuery::Leverage { instrument_id } => ("leverage", Some(instrument_id.to_string())),
-        StrategyQuery::Status => ("status", None),
-        StrategyQuery::Pending => ("pending", None),
-        StrategyQuery::Risk => ("risk", None),
+    if matches!(query, StrategyQuery::Pending) {
+        return Ok(json!({ "total": 0, "orders": [] }));
+    }
+
+    let (start_ms, end_ms) = match &query {
+        StrategyQuery::Fills { from_ms, to_ms, .. }
+        | StrategyQuery::Funding { from_ms, to_ms, .. } => (*from_ms, *to_ms),
+        _ => (None, None),
     };
     validate_query_range(start_ms, end_ms)?;
 
-    let compiled = CompiledCommand {
-        account_scope: false,
-        action: Action::Query {
-            target: target.into(),
-            instrument: None,
-            order_id,
-            start_ms,
-            end_ms,
-            page,
-        },
-        instrument: None,
-        condition: None,
-        dependencies: Vec::new(),
-        required_capabilities: vec![RequiredCapability::Read],
-        edge: false,
-        reduce_only: false,
+    let (target, instrument, is_live_only) = match query {
+        StrategyQuery::Quote { instrument_id } => (
+            QueryTarget::Quote {
+                symbol: Some(instrument_id.to_string()),
+                positional: None,
+            },
+            Some(instrument_id.to_string()),
+            false,
+        ),
+        StrategyQuery::Instrument { instrument_id } => (
+            QueryTarget::Instrument {
+                symbol: Some(instrument_id.to_string()),
+                positional: None,
+            },
+            Some(instrument_id.to_string()),
+            false,
+        ),
+        StrategyQuery::Instruments { page } => (
+            QueryTarget::Instruments {
+                page: page.unwrap_or(1),
+            },
+            None,
+            false,
+        ),
+        StrategyQuery::Balance { instrument } => (QueryTarget::Balance, instrument, false),
+        StrategyQuery::Positions { instrument } => (
+            QueryTarget::Positions {
+                symbol: instrument.clone(),
+            },
+            instrument,
+            false,
+        ),
+        StrategyQuery::Orders { instrument } | StrategyQuery::History { instrument } => (
+            QueryTarget::Orders {
+                symbol: instrument.clone(),
+            },
+            instrument,
+            false,
+        ),
+        StrategyQuery::Order { id, instrument } => {
+            validate_order_id(&id)?;
+            (QueryTarget::Order { order_id: id }, instrument, false)
+        }
+        StrategyQuery::Fills { instrument, .. } => (
+            QueryTarget::Fills {
+                symbol: instrument.clone(),
+            },
+            instrument,
+            false,
+        ),
+        StrategyQuery::Funding { instrument_id, .. } => (
+            QueryTarget::Funding {
+                symbol: Some(instrument_id.to_string()),
+            },
+            Some(instrument_id.to_string()),
+            true,
+        ),
+        StrategyQuery::Leverage { instrument_id } => (
+            QueryTarget::Leverage {
+                symbol: Some(instrument_id.to_string()),
+            },
+            Some(instrument_id.to_string()),
+            true,
+        ),
+        StrategyQuery::Status => (QueryTarget::Status, None, false),
+        StrategyQuery::Risk => (QueryTarget::Risk, None, false),
+        StrategyQuery::Pending => unreachable!(),
     };
 
+    let cmd = Command::Query { target };
     let result = match backend {
         SupervisorBackend::Live { environment, .. } => {
-            if *environment == Environment::Paper
-                && matches!(target, "funding" | "leverage" | "twap")
-            {
+            if *environment == Environment::Paper && is_live_only {
                 return Err(error(
                     "unsupported_query",
-                    format!(
-                        "Query {target:?} is only supported in live mode and is unavailable in paper mode"
-                    ),
+                    "Query is only supported in live mode and is unavailable in paper mode",
                 ));
             }
             let slot = backend.live_slot()?;
             slot.ctx
-                .execute_manual_command(&compiled, instrument.as_deref())
+                .execute_manual_command(&cmd, instrument.as_deref())
                 .await?
         }
         SupervisorBackend::Backtest { jobs, .. } => {
-            jobs.execute_command(&compiled, instrument.as_deref())
-                .await?
+            jobs.execute_command(&cmd, instrument.as_deref()).await?
         }
-        SupervisorBackend::OfflinePaperFixture => {
-            evaluate_offline_paper_query(target, bound, instrument.as_deref())?
-        }
+        SupervisorBackend::OfflinePaperFixture => evaluate_offline_paper_query(&cmd, bound)?,
         SupervisorBackend::OfflineUnavailable(env) => {
             return Err(crate::command::unconfigured_account(
                 *env,
@@ -151,38 +163,24 @@ pub(super) async fn execute_strategy_query(
 }
 
 fn evaluate_offline_paper_query(
-    target: &str,
+    cmd: &Command,
     bound: &InstrumentAny,
-    _instrument: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
     let mut result = CommandResult {
-        command: CompiledCommand {
-            account_scope: false,
-            action: Action::Query {
-                target: target.into(),
-                instrument: None,
-                order_id: None,
-                start_ms: None,
-                end_ms: None,
-                page: None,
-            },
-            instrument: None,
-            condition: None,
-            dependencies: Vec::new(),
-            required_capabilities: vec![RequiredCapability::Read],
-            edge: false,
-            reduce_only: false,
-        },
+        command: cmd.clone(),
         limit: None,
         quote: None,
         market_estimate: None,
         exchange: None,
     };
+    let Command::Query { target } = cmd else {
+        return Err(error("unsupported_query", "Expected query command"));
+    };
     match target {
-        "instrument" => {
+        QueryTarget::Instrument { .. } => {
             result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(bound)));
         }
-        "instruments" => {
+        QueryTarget::Instruments { .. } => {
             result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
                 page: 1,
                 page_size: 50,
@@ -190,7 +188,7 @@ fn evaluate_offline_paper_query(
                 instruments: vec![instrument_to_info(bound)],
             }));
         }
-        "status" | "recovery" => {
+        QueryTarget::Status => {
             result.exchange = Some(ExchangeResult::RecoveryStatus(RecoveryStatus {
                 state: RecoveryState::Disabled,
                 pending_count: 0,
@@ -199,36 +197,16 @@ fn evaluate_offline_paper_query(
                 account_configured: false,
                 execution_connected: false,
                 last_error: None,
-                db: None,
                 nuke_task: None,
             }));
         }
-        "pending" => {
-            result.exchange = Some(ExchangeResult::PendingOrders(PendingOrders {
-                total: 0,
-                orders: vec![],
-            }));
+        QueryTarget::Risk => {
+            result.exchange = Some(ExchangeResult::RiskStatus(RiskStatus::default()));
         }
-        "risk" => {
-            result.exchange = Some(ExchangeResult::RiskStatus(
-                velo_command::protocol::RiskStatus {
-                    paused: false,
-                    max_order_notional: None,
-                    max_market_exposure: None,
-                    max_account_exposure: None,
-                    max_adverse_price_bps: Some(
-                        velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS,
-                    ),
-                    max_spread_bps: Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS),
-                },
-            ));
-        }
-        "funding" | "leverage" | "twap" => {
+        QueryTarget::Funding { .. } | QueryTarget::Leverage { .. } => {
             return Err(error(
                 "unsupported_query",
-                format!(
-                    "Query {target:?} is only supported in live mode and is unavailable in paper mode"
-                ),
+                "Query is only supported in live mode and is unavailable in paper mode",
             ));
         }
         _ => {

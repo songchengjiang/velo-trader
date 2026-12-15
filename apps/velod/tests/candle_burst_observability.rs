@@ -410,7 +410,8 @@ impl RunningTestnetVelod {
             .await
             .map_err(|e| format!("connect failed: {e}"))?;
         let req = IpcRequest::Command(Request {
-            expression: raw.to_owned(),
+            command: velo_command::command::Command::parse_repl(raw)
+                .map_err(|e| format!("parse failed: {}", e.message))?,
             instrument: None,
             workdir: Some(self.workdir.clone()),
         });
@@ -551,7 +552,7 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     daemon.write_strategy("candle_perf", CANDLE_PERF_TS);
 
     let started = daemon
-        .send_runs("strat start candle_perf candle 1m for BTC")
+        .send_runs("strat start candle_perf --candle 1m --symbol BTC")
         .await;
     let run_id = started[0].run_id.clone();
     let running = daemon
@@ -599,7 +600,7 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     daemon.write_strategy("candle_perf", CANDLE_PERF_TS);
 
     let started = daemon
-        .send_runs("strat start candle_perf candle 1m for BTC")
+        .send_runs("strat start candle_perf --candle 1m --symbol BTC")
         .await;
     let run_id = started[0].run_id.clone();
     daemon
@@ -633,17 +634,8 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     let status_cmd = format!("strat status {run_id}");
     let table_out = daemon.run_cli(&[&status_cmd]);
     assert!(
-        table_out.contains("Dropped"),
-        "expected Dropped header in CLI output:\n{table_out}"
-    );
-    assert!(
-        table_out.contains("24 (24 bars)"),
-        "expected `24 (24 bars)` cell in CLI output:\n{table_out}"
-    );
-    assert!(
-        table_out
-            .contains("Dropped 24 market events (24 closed bars) due to strategy backpressure"),
-        "expected backpressure warning row in CLI output:\n{table_out}"
+        table_out.contains("dropped=24 (24 bars)"),
+        "expected `dropped=24 (24 bars)` in CLI output:\n{table_out}"
     );
 
     let status_json = serde_json::to_value(&dropped_status).expect("serialize StrategyStatus");

@@ -7,11 +7,41 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-use velo_command::dsl::{COMMAND_HELP, compile};
+use velo_command::command::Command;
 
 type Aliases = BTreeMap<String, String>;
 
 const BACKTEST_SHORTHAND: &str = "bt";
+const RESERVED_NAMES: &[&str] = &[
+    "alias",
+    "unalias",
+    "help",
+    "exit",
+    "quit",
+    "list",
+    "indicator",
+    "start",
+    "stop",
+    "status",
+    "backtest",
+    "use",
+    "limit",
+    "market",
+    "buy",
+    "sell",
+    "cancel",
+    "cancel-all",
+    "amend",
+    "close",
+    "leverage",
+    "query",
+    "strat",
+    "risk",
+    "replay",
+    "halt",
+    "resume",
+    "nuke",
+];
 
 pub fn execute_local(expression: &str, output: &mut impl Write) -> io::Result<bool> {
     let (verb, args) = split_head(expression);
@@ -63,7 +93,6 @@ impl AliasStore {
                     return Err(invalid("Usage: alias <name> <command>"));
                 }
                 let name = checked_name(name)?;
-                // Keep legacy aliases named `bt` readable and removable.
                 if name == BACKTEST_SHORTHAND {
                     return Err(invalid(format!("Alias name '{name}' is reserved")));
                 }
@@ -130,7 +159,6 @@ impl AliasStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(directory).map_err(|error| path_error("create", directory, error))?;
 
-        // Lock a separate file so replacing the JSON preserves the lock between processes.
         let mut lock_path = self.path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
@@ -225,20 +253,9 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn reserved_name(name: &str) -> bool {
-    [
-        "alias",
-        "unalias",
-        "help",
-        "exit",
-        "quit",
-        "list",
-        "indicator",
-    ]
-    .iter()
-    .any(|reserved| name.eq_ignore_ascii_case(reserved))
-        || COMMAND_HELP
-            .iter()
-            .any(|command| name.eq_ignore_ascii_case(command.name))
+    RESERVED_NAMES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 fn checked_name(name: &str) -> io::Result<String> {
@@ -259,12 +276,9 @@ fn validate_command(command: &str) -> io::Result<()> {
             "An alias must contain one command on a single line",
         ));
     }
-    if crate::strategy_watch::command(command)?.is_some() {
-        return Ok(());
-    }
-    let _compiled =
-        compile(command).map_err(|error| invalid(format!("Invalid alias command: {error}")))?;
-    Ok(())
+    Command::parse_repl(command)
+        .map(|_| ())
+        .map_err(|error| invalid(format!("Invalid alias command: {}", error.message)))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -291,27 +305,27 @@ mod tests {
         let path = directory.path().join("config").join("aliases.json");
         let writer = AliasStore { path: path.clone() };
         writer
-            .execute("alias", r#"Etc20 "buy 20% for etc""#, &mut Vec::new())
+            .execute("alias", r#"Etc20 "buy 20% --symbol etc""#, &mut Vec::new())
             .unwrap();
         let reader = AliasStore { path };
         assert_eq!(
             reader.expand("ETC20", "").unwrap().as_deref(),
-            Some("buy 20% for etc")
+            Some("buy 20% --symbol etc")
         );
-        assert!(reader.expand("etc20", "for BTC").is_err());
+        assert!(reader.expand("etc20", "--symbol BTC").is_err());
 
         let mut listed = Vec::new();
         reader.execute("alias", "list", &mut listed).unwrap();
         assert_eq!(
             String::from_utf8(listed).unwrap().trim(),
-            "etc20 = buy 20% for etc"
+            "etc20 = buy 20% --symbol etc"
         );
         reader
-            .execute("alias", "etc20 buy 25% for etc", &mut Vec::new())
+            .execute("alias", "etc20 buy 25% --symbol etc", &mut Vec::new())
             .unwrap();
         assert_eq!(
             writer.expand("etc20", "").unwrap().as_deref(),
-            Some("buy 25% for etc")
+            Some("buy 25% --symbol etc")
         );
         reader.execute("unalias", "ETC20", &mut Vec::new()).unwrap();
         assert_eq!(writer.expand("etc20", "").unwrap(), None);
@@ -323,7 +337,7 @@ mod tests {
         let path = directory.path().join("aliases.json");
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            for command in ["etc20 buy 20% for etc", "btc10 buy 10% for BTC"] {
+            for command in ["etc20 buy 20% --symbol etc", "btc10 buy 10% --symbol BTC"] {
                 let (barrier, path) = (&barrier, &path);
                 scope.spawn(move || {
                     let store = AliasStore { path: path.clone() };
@@ -334,8 +348,8 @@ mod tests {
         });
         let aliases = AliasStore { path }.read().unwrap();
         assert_eq!(aliases.len(), 2);
-        assert_eq!(aliases["etc20"], "buy 20% for etc");
-        assert_eq!(aliases["btc10"], "buy 10% for BTC");
+        assert_eq!(aliases["etc20"], "buy 20% --symbol etc");
+        assert_eq!(aliases["btc10"], "buy 10% --symbol BTC");
     }
 
     #[test]
@@ -343,7 +357,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("aliases.json");
         let store = AliasStore { path: path.clone() };
-        for definition in ["buy buy 20% for etc", "quick buy", "quick another-alias"] {
+        for definition in [
+            "buy buy 20% --symbol etc",
+            "quick buy",
+            "quick another-alias",
+        ] {
             assert!(store.execute("alias", definition, &mut Vec::new()).is_err());
         }
         assert!(!path.exists());
@@ -352,12 +370,12 @@ mod tests {
         assert!(store.expand("quick", "").is_err());
         assert!(
             store
-                .execute("alias", "safe buy 20% for etc", &mut Vec::new())
+                .execute("alias", "safe buy 20% --symbol etc", &mut Vec::new())
                 .is_err()
         );
         assert_eq!(fs::read_to_string(path).unwrap(), bad_json);
 
-        assert_eq!(expand("buy 20% for etc").unwrap(), None);
+        assert_eq!(expand("buy 20% --symbol etc").unwrap(), None);
         assert_eq!(expand("use --clear").unwrap(), None);
     }
 }

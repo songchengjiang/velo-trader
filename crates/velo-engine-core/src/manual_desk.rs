@@ -9,7 +9,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
-    sync::Arc,
 };
 
 use nautilus_common::actor::{DataActor, DataActorNative};
@@ -31,10 +30,7 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{
-    risk_gate::{AmendEventMatch, RiskAdmissionGate},
-    risk_store::OrderIntentStore,
-};
+use crate::risk_gate::RiskAdmissionGate;
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
@@ -252,9 +248,7 @@ pub struct VeloManualDesk {
     replay: Option<ReplayQueue>,
     waiters: ManualDeskWaiters,
     risk_gate: RiskAdmissionGate,
-    intent_store: Option<Arc<dyn OrderIntentStore>>,
     paper_quote_instruments: HashSet<InstrumentId>,
-    algo_quote_instruments: HashSet<InstrumentId>,
 }
 
 impl fmt::Debug for VeloManualDesk {
@@ -269,11 +263,7 @@ impl fmt::Debug for VeloManualDesk {
 impl VeloManualDesk {
     /// Creates a new permanent manual desk strategy.
     #[must_use]
-    pub fn new(
-        waiters: ManualDeskWaiters,
-        risk_gate: RiskAdmissionGate,
-        intent_store: Option<Arc<dyn OrderIntentStore>>,
-    ) -> Self {
+    pub fn new(waiters: ManualDeskWaiters, risk_gate: RiskAdmissionGate) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(StrategyId::from(MANUAL_DESK_STRATEGY_ID)),
             order_id_tag: None,
@@ -284,9 +274,7 @@ impl VeloManualDesk {
             replay: None,
             waiters,
             risk_gate,
-            intent_store,
             paper_quote_instruments: HashSet::new(),
-            algo_quote_instruments: HashSet::new(),
         }
     }
 
@@ -365,30 +353,8 @@ impl VeloManualDesk {
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
-        let already_subscribed = self.paper_quote_instruments.contains(&instrument_id)
-            || self.algo_quote_instruments.contains(&instrument_id);
-        if self.paper_quote_instruments.insert(instrument_id) && !already_subscribed {
+        if self.paper_quote_instruments.insert(instrument_id) {
             self.subscribe_quotes(instrument_id, None, None);
-        }
-    }
-
-    /// Requests upstream live/paper quote subscription through `DataEngine` for an active smart
-    /// order instrument (deduplicated against `pin_paper_quotes`).
-    pub fn pin_algo_quotes(&mut self, instrument_id: InstrumentId) {
-        let already_subscribed = self.paper_quote_instruments.contains(&instrument_id)
-            || self.algo_quote_instruments.contains(&instrument_id);
-        if self.algo_quote_instruments.insert(instrument_id) && !already_subscribed {
-            self.subscribe_quotes(instrument_id, None, None);
-        }
-    }
-
-    /// Releases the smart-order quote pin for `instrument_id`, unsubscribing upstream when no
-    /// paper manual quote pin holds it.
-    pub fn unpin_algo_quotes(&mut self, instrument_id: InstrumentId) {
-        if self.algo_quote_instruments.remove(&instrument_id)
-            && !self.paper_quote_instruments.contains(&instrument_id)
-        {
-            self.unsubscribe_quotes(instrument_id, None, None);
         }
     }
 
@@ -456,12 +422,6 @@ impl VeloManualDesk {
             self.enqueue(id, Deferred::Submit(orders, position_id, params, true))?;
             return Ok(receivers);
         }
-        let _intent_list_guard = self.intent_store.as_ref().and_then(|store| {
-            orders
-                .first()
-                .and_then(Order::order_list_id)
-                .map(|list_id| store.stage_order_list(list_id, orders.len()))
-        });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
             for cid in &cids {
@@ -586,9 +546,6 @@ impl VeloManualDesk {
                 "Order reached terminal state while modify was pending".to_owned(),
             ),
         );
-        if let Some(store) = &self.intent_store {
-            let _ = store.remove_order_intent(client_order_id);
-        }
     }
 }
 
@@ -624,7 +581,7 @@ impl DataActor for VeloManualDesk {
         {
             due.push(pending.pop_front().unwrap().1)
         }
-        if self.risk_gate.settings().paused {
+        if self.risk_gate.is_paused() {
             let (held, allowed): (Vec<_>, Vec<_>) = due.into_iter().partition(|cmd| {
                 matches!(cmd, Deferred::Submit(orders,..) if orders.iter().any(|o|!o.is_reduce_only()))
             });
@@ -682,8 +639,7 @@ impl DataActor for VeloManualDesk {
                 }
             }
         }
-        let mut pinned = std::mem::take(&mut self.paper_quote_instruments);
-        pinned.extend(std::mem::take(&mut self.algo_quote_instruments));
+        let pinned = std::mem::take(&mut self.paper_quote_instruments);
         for instrument_id in pinned {
             self.unsubscribe_quotes(instrument_id, None, None);
         }
@@ -715,7 +671,6 @@ nautilus_strategy!(VeloManualDesk, {
     }
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
-        self.risk_gate.release(&event.client_order_id);
         let report = self.build_order_report(event.client_order_id);
         self.waiters.resolve_order(
             &event.client_order_id,
@@ -732,6 +687,14 @@ nautilus_strategy!(VeloManualDesk, {
             .borrow()
             .order(&event.client_order_id)
             .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+        self.risk_gate.on_order_filled(
+            &event.client_order_id,
+            event.instrument_id,
+            event.order_side,
+            event.last_qty.as_decimal(),
+            event.last_px.as_decimal(),
+            is_closed,
+        );
         if is_closed {
             self.cleanup_terminal(&event.client_order_id);
         }
@@ -796,65 +759,36 @@ nautilus_strategy!(VeloManualDesk, {
 
     fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
         if let Some(command_id) = event.causation_id {
-            self.risk_gate
-                .bind_amend_command_id(&event.client_order_id, command_id);
             self.waiters
                 .bind_modify_command_id(&event.client_order_id, command_id);
         }
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        match self.risk_gate.try_release_amend_overlap_for_update(&event) {
-            AmendEventMatch::Matched => {
-                self.waiters
-                    .resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
-            }
-            AmendEventMatch::Mismatch => {}
-            AmendEventMatch::NoReservation => {
-                self.waiters.resolve_modify_for_update(&event);
-            }
-        }
+        let remaining_qty = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&event.client_order_id)
+            .map(|o| o.leaves_qty().as_decimal());
+        self.risk_gate
+            .on_order_updated(&event.client_order_id, event.price, remaining_qty);
+        self.waiters.resolve_modify_for_update(&event);
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         let ack = ManualActionAck::Rejected(event.reason.to_string());
-        match self.risk_gate.try_release_amend_overlap_for_reject(
+        self.waiters.resolve_modify_for_reject(
             &event.client_order_id,
             event.causation_id,
-            event.venue_order_id,
-        ) {
-            AmendEventMatch::Matched => {
-                self.waiters.resolve_modify(&event.client_order_id, ack);
-            }
-            AmendEventMatch::Mismatch => {}
-            AmendEventMatch::NoReservation => {
-                self.waiters.resolve_modify_for_reject(
-                    &event.client_order_id,
-                    event.causation_id,
-                    ack,
-                );
-            }
-        }
+            ack,
+        );
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
         let ack = ManualActionAck::Rejected(event.reason.to_string());
-        match self.risk_gate.try_release_amend_overlap_for_reject(
+        self.waiters.resolve_modify_for_reject(
             &event.client_order_id,
             event.causation_id,
-            event.venue_order_id,
-        ) {
-            AmendEventMatch::Matched => {
-                self.waiters.resolve_modify(&event.client_order_id, ack);
-            }
-            AmendEventMatch::Mismatch => {}
-            AmendEventMatch::NoReservation => {
-                self.waiters.resolve_modify_for_reject(
-                    &event.client_order_id,
-                    event.causation_id,
-                    ack,
-                );
-            }
-        }
+            ack,
+        );
     }
 });

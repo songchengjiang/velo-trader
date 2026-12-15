@@ -101,13 +101,13 @@ fn replay_stale_window_cannot_trade_after_removal_or_alias_reuse() {
         assert_eq!(a(&mut second, "replay status"), paused);
         assert_eq!(reject(&mut first, "buy 0.01"), "unknown_instrument");
         assert_eq!(reject(&mut first, "sell 0.01"), "unknown_instrument");
-        assert_eq!(a(&mut first, "query orders for XBT"), json!([]));
+        assert_eq!(a(&mut first, "query orders --symbol XBT"), json!([]));
         assert_eq!(reject(&mut first, "query instrument"), "unknown_instrument");
         a(&mut second, "replay resume");
         let done = daemon.event("replay_finished");
         assert_eq!(done["status"]["time_ms"], 3000);
         assert_eq!(done["summary"]["fills_count"], 0);
-        for target in ["orders", "history", "fills", "positions"] {
+        for target in ["orders", "fills", "positions"] {
             assert_eq!(a(&mut second, &format!("query {target}")), json!([]));
         }
         assert_eq!(a(&mut first, "use BTC")["instrument"], BTC);
@@ -170,7 +170,7 @@ fn replay_rejected_catalog_preserves_canonical_windows_and_mounted_strategy() {
     );
     assert_eq!(ok(&mut first, "query instrument")["instrument"], ETH);
     assert_eq!(ok(&mut second, "query instrument")["instrument"], BTC);
-    let run = ok(&mut first, "strat start alpha --bind ETH")[0]["run_id"]
+    let run = ok(&mut first, "strat start alpha --symbol ETH")[0]["run_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -485,7 +485,7 @@ export default VeloStrategy({
     let file = run_file(root, 6000, 8000, 1000, &["BTC"]);
     let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root), &[]);
     daemon.cli(&format!("replay load '{}'", file.display()));
-    daemon.cli("strat start alpha --bind BTC");
+    daemon.cli("strat start alpha --symbol BTC");
     daemon.cli("replay start");
     let done = daemon.event("replay_finished");
     assert_eq!(done["status"]["frames"], 2, "{done}");

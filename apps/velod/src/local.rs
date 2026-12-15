@@ -1,23 +1,22 @@
-//! Local IPC command dispatcher running on the single-threaded `tokio::task::LocalSet`
+//! Local IPC v8.0 command dispatcher running on the single-threaded `tokio::task::LocalSet`
 //! alongside Nautilus `LiveNode` (or `ReplayJobManager` for historical modes).
 //!
-//! Zero direct Hyperliquid coupling: interacts solely through [`LiveNodeContext`],
-//! [`ReplayJobManager`], and [`VeloStrategySupervisor`].
+//! Supports persistent multi-request connections so the CLI REPL reuses a single `LocalConnection`
+//! with zero per-command reconnect overhead.
 
 use std::{cell::RefCell, future::Future, io, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio::{
-    io::AsyncReadExt,
     sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
 use velo_command::{
-    dsl::{Action, CompiledCommand},
+    command::{Command, QueryTarget},
     ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
     protocol::{
         CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
-        InstrumentPage, IpcRequest, Reply, Request, RequestFrame,
+        InstrumentPage, IpcRequest, Reply, Request,
     },
 };
 
@@ -80,19 +79,12 @@ fn register_supervisor_emergency_participant(
 /// Active engine backend attached to the IPC listener.
 #[derive(Clone)]
 pub enum LocalBackend {
-    /// Live (`testnet`/`mainnet`) or online/simulated `paper` hosted on Nautilus `LiveNode`.
     Live { state: SharedLiveState },
-    /// Historical `--environment replay` backed by `BacktestEngine`.
     Historical(Arc<ReplayJobManager>),
-    /// Offline `--environment paper --offline` dry-run & deterministic fixture mode.
     OfflinePaperFixture,
-    /// Offline `--environment testnet|mainnet --offline` mode (no live network clients).
     OfflineUnavailable,
 }
 
-/// Runs the local IPC accept loop on the current `LocalSet` until `shutdown` resolves or an
-/// IPC `Shutdown` control request arrives, then gracefully stops all TS strategies and drains
-/// in-flight IPC connections.
 pub async fn run(
     listener: &mut LocalListener,
     environment: Environment,
@@ -113,8 +105,6 @@ pub async fn run(
     .await
 }
 
-/// Variant of [`run`] that also terminates cleanly if the active hosted `LiveNode` exits
-/// unexpectedly.
 pub async fn run_with_node_exit(
     listener: &mut LocalListener,
     environment: Environment,
@@ -227,95 +217,73 @@ async fn serve(
     ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
 ) {
-    let request = tokio::select! {
-        biased;
-        _ = stop_accepting.changed() => return,
-        request = timeout(FRAME_TIMEOUT, read_frame::<_, RequestFrame>(&mut stream)) => request,
-    };
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = stop_accepting.changed() => break,
+            req = read_frame::<_, IpcRequest>(&mut stream) => req,
+        };
 
-    let frame = match request {
-        Ok(Ok(Some(frame))) => frame,
-        Ok(Err(error)) => {
+        let ipc_req = match next {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(error) => {
+                let reply = Reply::CommandError {
+                    error: frame_error(error),
+                };
+                let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+                reports.send(Report::Command(Box::new(reply)));
+                break;
+            }
+        };
+
+        let request = match ipc_req {
+            IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                let reply = Reply::DaemonInfo {
+                    info: effective_daemon_info(daemon_info, backend),
+                };
+                if timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            IpcRequest::Control(ControlRequest::Shutdown) => {
+                let _ = ipc_shutdown_tx.send(true);
+                let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
+                break;
+            }
+            IpcRequest::Command(request) => request,
+        };
+
+        let Ok(_command_permit) = command_permits.try_acquire() else {
             let reply = Reply::CommandError {
-                error: frame_error(error),
+                error: CommandError::new(
+                    "too_many_requests",
+                    "velod is busy processing the maximum number of concurrent commands; retry shortly",
+                ),
             };
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
             reports.send(Report::Command(Box::new(reply)));
-            return;
-        }
-        Ok(Ok(None)) | Err(_) => return,
-    };
-
-    let request = match frame.request {
-        IpcRequest::Control(ControlRequest::DaemonInfo) => {
-            let reply = Reply::DaemonInfo {
-                info: effective_daemon_info(daemon_info, backend),
-            };
-            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-            return;
-        }
-        IpcRequest::Control(ControlRequest::Shutdown) => {
-            let _ = ipc_shutdown_tx.send(true);
-            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
-            return;
-        }
-        IpcRequest::GuardedCommand(guarded) => guarded.guarded_command,
-        IpcRequest::Command(request) => request,
-    };
-
-    let Ok(_command_permit) = command_permits.try_acquire() else {
-        let reply = Reply::CommandError {
-            error: CommandError::new(
-                "too_many_requests",
-                "velod is busy processing the maximum number of concurrent commands; retry shortly",
-            ),
+            continue;
         };
-        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+
+        let reply = match dispatch_request(request, environment, backend, supervisor).await {
+            Ok((simulated, result)) => Reply::CommandResult { simulated, result },
+            Err(error) => Reply::CommandError { error },
+        };
+
+        let write_ok = matches!(
+            timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await,
+            Ok(Ok(()))
+        );
         reports.send(Report::Command(Box::new(reply)));
-        return;
-    };
-
-    let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let (client_disconnected_tx, client_disconnected_rx) = watch::channel(false);
-    let disconnect_watcher = tokio::task::spawn_local(async move {
-        let mut byte = [0u8; 1];
-        loop {
-            match read_half.read(&mut byte).await {
-                Ok(0) | Err(_) => {
-                    let _ = client_disconnected_tx.send(true);
-                    break;
-                }
-                Ok(_) => {}
-            }
+        if !write_ok {
+            break;
         }
-    });
-
-    let reply = match dispatch_request(
-        request,
-        environment,
-        backend,
-        supervisor,
-        Some(client_disconnected_rx),
-    )
-    .await
-    {
-        Ok((simulated, result)) => Reply::CommandResult { simulated, result },
-        Err(error) => Reply::CommandError { error },
-    };
-
-    disconnect_watcher.abort();
-    let _ = disconnect_watcher.await;
-
-    let _ = timeout(
-        FRAME_TIMEOUT,
-        velo_command::ipc::write_command_reply(
-            &mut write_half,
-            &reply,
-            frame.accept_reply_fragments,
-        ),
-    )
-    .await;
-    reports.send(Report::Command(Box::new(reply)));
+    }
 }
 
 fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
@@ -333,13 +301,16 @@ fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> 
         ) && slot.execute_enabled;
         info.execute_enabled = live_venue_exec;
         if live_venue_exec || info.environment == Environment::Paper {
-            let settings = slot.ctx.risk_gate.settings();
-            info.max_order_notional = settings.max_order_notional;
-            info.max_market_exposure = settings.max_market_exposure;
-            info.max_account_exposure = settings.max_account_exposure;
-            info.max_adverse_price_bps = Some(settings.effective_max_adverse_price_bps());
-            info.max_spread_bps = Some(settings.effective_max_spread_bps());
-            info.db_health = slot.ctx.db_health();
+            let cfg = slot.ctx.risk_gate.config();
+            info.max_order_notional = cfg.max_order_notional;
+            info.max_market_exposure = cfg.max_market_exposure;
+            info.max_account_exposure = cfg.max_account_exposure;
+            info.max_adverse_price_bps = cfg
+                .max_adverse_price_bps
+                .or(Some(velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS));
+            info.max_spread_bps = cfg
+                .max_spread_bps
+                .or(Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS));
         }
         if live_venue_exec {
             info.ws_action_inflight = slot.ws_action_inflight;
@@ -353,36 +324,18 @@ async fn dispatch_request(
     environment: Environment,
     backend: &LocalBackend,
     supervisor: &Rc<VeloStrategySupervisor>,
-    client_disconnected: Option<watch::Receiver<bool>>,
 ) -> Result<(bool, CommandResult), CommandError> {
-    let mut result = crate::command::compile_result(&request.expression)?;
-
-    match &result.command.action {
-        Action::Connect { .. } | Action::Disconnect => {
-            return Err(CommandError::new(
-                "unsupported_command",
-                format!(
-                    "Runtime `connect`/`disconnect` has been removed; restart with `velo start --environment {environment} --live` for live execution."
-                ),
-            ));
-        }
-        Action::Handover { .. } => {
-            return Err(CommandError::new(
-                "unsupported_command",
-                "Strategy `handover` has been removed; stop and start the replacement strategy instead.",
-            ));
-        }
-        Action::CustomStrategyCommand { .. } => {
-            return Err(CommandError::new(
-                "unsupported_command",
-                "Custom strategy commands have been removed.",
-            ));
-        }
-        _ => {}
-    }
+    let command = request.command.canonicalize();
+    let mut result = CommandResult {
+        command: command.clone(),
+        limit: None,
+        quote: None,
+        market_estimate: None,
+        exchange: None,
+    };
 
     // 1. Replay control commands
-    if let Action::Replay { command } = &result.command.action {
+    if let Command::Replay { cmd } = &command {
         let LocalBackend::Historical(jobs) = backend else {
             return Err(CommandError::new(
                 "replay_environment_required",
@@ -395,23 +348,16 @@ async fn dispatch_request(
                 "Connect to velod --environment replay to use replay commands",
             ));
         }
-        let status = jobs.handle_replay(command).await?;
+        let status = jobs.handle_replay(cmd).await?;
         result.exchange = Some(ExchangeResult::ReplayStatus(status));
         return Ok((false, result));
     }
 
     // 2. Strategy lifecycle & hot params
-    if let Action::Strategy { command } = &result.command.action {
-        if result.command.edge || result.command.condition.is_some() {
-            return Err(CommandError::new(
-                "unsupported_strategy_control",
-                "Strategy controls require a local command without conditions",
-            ));
-        }
+    if let Command::Strat { cmd } = &command {
         let runs = supervisor
             .handle(
-                command,
-                result.command.instrument.as_deref(),
+                cmd,
                 request.instrument.as_deref(),
                 request.workdir.as_deref(),
             )
@@ -420,32 +366,21 @@ async fn dispatch_request(
         return Ok((environment == Environment::Paper, result));
     }
 
-    let explicit_or_session: Option<String> = result
-        .command
-        .instrument
-        .clone()
+    let explicit_or_session: Option<String> = command
+        .explicit_symbol()
+        .map(str::to_owned)
         .or_else(|| request.instrument.clone());
-    let explicit_or_session = if result.command.account_scope {
-        None
-    } else {
-        explicit_or_session.as_deref()
-    };
-    if result.command.account_scope && matches!(backend, LocalBackend::Historical(_)) {
-        return Err(CommandError::new(
-            "instrument_required",
-            "Replay close requires an explicit instrument",
-        ));
-    }
+    let explicit_or_session = explicit_or_session.as_deref();
 
     match backend {
         LocalBackend::Historical(jobs) => {
             let res = jobs
-                .execute_command(&result.command, request.instrument.as_deref())
+                .execute_command(&command, request.instrument.as_deref())
                 .await?;
-            let simulated = result.command.action.creates_order()
+            let simulated = command.creates_order()
                 || matches!(
-                    result.command.action,
-                    Action::Cancel { .. } | Action::CancelAll
+                    command,
+                    Command::Cancel { .. } | Command::CancelAll { .. } | Command::Amend { .. }
                 );
             Ok((simulated, res))
         }
@@ -463,16 +398,12 @@ async fn dispatch_request(
                 return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
                     .await;
             }
-            if requires_explicit_instrument(&result.command) && explicit_or_session.is_none() {
+            if requires_explicit_instrument(&command) && explicit_or_session.is_none() {
                 return Err(instrument_required());
             }
             let res = slot
                 .ctx
-                .execute_manual_command_with_cancel(
-                    &result.command,
-                    explicit_or_session,
-                    client_disconnected,
-                )
+                .execute_manual_command(&command, explicit_or_session)
                 .await?;
             let simulated = environment == Environment::Paper;
             Ok((simulated, res))
@@ -490,67 +421,69 @@ async fn dispatch_readonly_live(
     environment: Environment,
     instrument_query: Option<&str>,
 ) -> Result<(bool, CommandResult), CommandError> {
-    match &result.command.action {
-        Action::Use { .. } => {
+    match &result.command {
+        Command::Use { .. } => {
             let res = ctx
                 .execute_manual_command(&result.command, instrument_query)
                 .await?;
             Ok((false, res))
         }
-        Action::Query {
-            target, instrument, ..
-        } if target == "quote" => {
-            let selected = instrument
-                .as_deref()
-                .or(instrument_query)
-                .ok_or_else(instrument_required)?;
-            let inst = ctx.resolve_instrument(selected)?;
-            result.quote = Some(ctx.query_venue_quote(&inst).await?);
-            Ok((false, result))
-        }
-        Action::Query { target, .. } if matches!(target.as_str(), "instrument" | "instruments") => {
-            let res = ctx
-                .execute_manual_command(&result.command, instrument_query)
-                .await?;
-            Ok((false, res))
-        }
-        Action::Query { .. } => Err(crate::command::unconfigured_account(
-            environment,
-            "query account or execution state",
-        )),
-        Action::Halt | Action::Resume => Err(crate::command::unconfigured_account(
-            environment,
-            "manage account trading risk",
-        )),
-        Action::Leverage { .. } | Action::Margin { .. } | Action::IsolatedMargin { .. } => Err(
-            crate::command::unconfigured_account(environment, "change margin settings"),
+        Command::Query { target } => match target {
+            QueryTarget::Quote { .. } => {
+                let selected = target
+                    .symbol()
+                    .or(instrument_query)
+                    .ok_or_else(instrument_required)?;
+                let inst = ctx.resolve_instrument(selected)?;
+                result.quote = Some(ctx.query_venue_quote(&inst).await?);
+                Ok((false, result))
+            }
+            QueryTarget::Book { depth, .. } => {
+                let selected = target
+                    .symbol()
+                    .or(instrument_query)
+                    .ok_or_else(instrument_required)?;
+                let inst = ctx.resolve_instrument(selected)?;
+                result.exchange = Some(ExchangeResult::Book(
+                    ctx.query_book_from_cache(&inst, *depth)?,
+                ));
+                Ok((false, result))
+            }
+            QueryTarget::Instrument { .. } | QueryTarget::Instruments { .. } => {
+                let res = ctx
+                    .execute_manual_command(&result.command, instrument_query)
+                    .await?;
+                Ok((false, res))
+            }
+            _ => Err(crate::command::unconfigured_account(
+                environment,
+                "query account or execution state",
+            )),
+        },
+        Command::Halt | Command::Resume | Command::Risk { .. } => Err(
+            crate::command::unconfigured_account(environment, "manage account trading risk"),
         ),
-        Action::Cancel { .. }
-        | Action::CancelAll
-        | Action::Amend { .. }
-        | Action::Protect { .. }
-        | Action::Close { .. }
-        | Action::CloseAll
-        | Action::Nuke { .. } => Err(crate::command::unconfigured_account(
+        Command::Leverage { .. } => Err(crate::command::unconfigured_account(
+            environment,
+            "change margin settings",
+        )),
+        Command::Cancel { .. }
+        | Command::CancelAll { .. }
+        | Command::Amend { .. }
+        | Command::Close { .. }
+        | Command::Nuke { .. } => Err(crate::command::unconfigured_account(
             environment,
             "manage live orders or positions",
         )),
-        Action::Limit { .. } | Action::Market { .. } => {
-            let plain = result.command.condition.is_none()
-                && !result.command.reduce_only
-                && !result.command.edge;
-            if !plain {
-                return Err(crate::command::unconfigured_account(
-                    environment,
-                    "submit live orders",
-                ));
-            }
+        Command::Limit { reduce_only: false, .. }
+        | Command::Market { reduce_only: false, .. } => {
             let inst = match instrument_query {
                 Some(q) => ctx.resolve_instrument(q)?,
                 None => return Err(instrument_required()),
             };
             let quote = ctx.query_quote(&inst).await.ok();
-            let evaluated = crate::command::evaluate_compiled(result, environment, &inst, quote)?;
+            let evaluated =
+                crate::command::evaluate_command(result, environment, &inst, quote)?;
             if evaluated.limit.is_some() || evaluated.market_estimate.is_some() {
                 return Ok((true, evaluated));
             }
@@ -591,18 +524,20 @@ fn dispatch_offline(
         }
     };
 
-    match &result.command.action {
-        Action::Use { symbol } => {
-            let inst = resolve_fixture(symbol)?;
-            result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(inst)));
+    match &result.command {
+        Command::Use { symbol, clear } => {
+            if !clear
+                && let Some(sym) = symbol.as_deref()
+            {
+                let inst = resolve_fixture(sym)?;
+                result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(inst)));
+            }
             return Ok(result);
         }
-        Action::Query {
-            target, instrument, ..
-        } => {
-            let effective = instrument.as_deref().or(instrument_query);
-            match target.as_str() {
-                "instruments" => {
+        Command::Query { target } => {
+            let effective = target.symbol().or(instrument_query);
+            match target {
+                QueryTarget::Instruments { .. } => {
                     result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
                         page: 1,
                         page_size: 50,
@@ -611,58 +546,44 @@ fn dispatch_offline(
                     }));
                     return Ok(result);
                 }
-                "instrument" => {
+                QueryTarget::Instrument { .. } => {
                     let q = effective.ok_or_else(instrument_required)?;
                     let inst = resolve_fixture(q)?;
                     result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(inst)));
                     return Ok(result);
                 }
-                "quote" => {
+                QueryTarget::Quote { .. } | QueryTarget::Book { .. } => {
                     let q = effective.ok_or_else(instrument_required)?;
                     let _ = resolve_fixture(q)?;
                 }
-                "status" | "recovery" | "risk" | "pending" | "orders" | "positions"
-                | "balance" | "balances" | "order" | "fills" | "history" | "funding"
-                | "leverage" => {}
-                other => {
-                    return Err(CommandError::new(
-                        "unsupported_query",
-                        format!("Unsupported query target {other:?} in {environment}"),
-                    ));
-                }
+                _ => {}
             }
         }
         _ => {
             if requires_explicit_instrument(&result.command) {
                 let q = instrument_query.ok_or_else(instrument_required)?;
                 let _ = resolve_fixture(q)?;
-            } else if let Some(explicit) = result.command.instrument.as_deref() {
+            } else if let Some(explicit) = result.command.explicit_symbol() {
                 let _ = resolve_fixture(explicit)?;
             }
         }
     }
 
-    crate::command::evaluate_compiled(result, environment, &fixture, None)
+    crate::command::evaluate_command(result, environment, &fixture, None)
 }
 
-fn requires_explicit_instrument(command: &CompiledCommand) -> bool {
-    match &command.action {
-        Action::CloseAll => !command.account_scope,
-        Action::CancelAll
-        | Action::Cancel { .. }
-        | Action::Amend { .. }
-        | Action::Market { .. }
-        | Action::Limit { .. }
-        | Action::Stop { .. }
-        | Action::Take { .. }
-        | Action::Scale { .. }
-        | Action::TrailingStop { .. }
-        | Action::Protect { .. }
-        | Action::Close { .. }
-        | Action::Leverage { .. }
-        | Action::Margin { .. }
-        | Action::IsolatedMargin { .. } => true,
-        Action::Query { target, .. } => target == "quote",
+fn requires_explicit_instrument(command: &Command) -> bool {
+    match command {
+        Command::Close { all, .. } => !all,
+        Command::Cancel { .. }
+        | Command::Amend { .. }
+        | Command::Market { .. }
+        | Command::Buy { .. }
+        | Command::Sell { .. }
+        | Command::Limit { .. }
+        | Command::Stop { .. }
+        | Command::Leverage { .. } => true,
+        Command::Query { target } => matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. }),
         _ => false,
     }
 }

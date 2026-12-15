@@ -10,11 +10,11 @@ use parquet::arrow::ArrowWriter;
 use rust_decimal::Decimal;
 use tokio::{sync::oneshot, task::LocalSet};
 use velo_command::{
-    dsl::compile,
+    command::Command,
     ipc::{Endpoint, connect},
     protocol::ReplayState,
 };
-use velo_venues::VenueRegistry;
+use velo_venues::HyperliquidAdapter;
 use velod::{
     backtest_host::{MountedBacktestStrategy, MountedHandler},
     bridge::{
@@ -27,9 +27,17 @@ use velod::{
 use super::*;
 use crate::reporting::Reporter;
 
-fn replay_request(expression: impl Into<String>) -> Request {
+fn replay_request(expression: impl AsRef<str>) -> IpcRequest {
+    IpcRequest::Command(Request {
+        command: Command::parse_repl(expression.as_ref()).unwrap(),
+        instrument: None,
+        workdir: None,
+    })
+}
+
+fn replay_cmd_request(expression: impl AsRef<str>) -> Request {
     Request {
-        expression: expression.into(),
+        command: Command::parse_repl(expression.as_ref()).unwrap(),
         instrument: None,
         workdir: None,
     }
@@ -81,7 +89,7 @@ fn write_replay_fixture(path: &Path) {
 
 struct ReplayStopFixture {
     instrument: InstrumentAny,
-    entry: Option<CompiledCommand>,
+    entry: Option<Command>,
     on_stop: Option<oneshot::Sender<()>>,
     complete_stop: mpsc::Receiver<()>,
 }
@@ -105,7 +113,7 @@ impl BacktestStepHandler for ReplayStopFixture {
             order,
             params,
             risk,
-        } = OrderPlanner::plan(&entry, &ctx).unwrap()
+        } = OrderPlanner::plan_command(&entry, &ctx).unwrap()
         else {
             panic!("expected a single simulated market order");
         };
@@ -138,10 +146,8 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
 
             let reporter = Reporter::start().unwrap();
             let reports = reporter.sender();
-            let registry = Arc::new(VenueRegistry::with_defaults());
             let environment = Environment::Replay;
-            let jobs =
-                Arc::new(ReplayJobManager::new(registry, reports.clone(), None, None).unwrap());
+            let jobs = Arc::new(ReplayJobManager::new(reports.clone(), None, None).unwrap());
             let backend = LocalBackend::Historical(jobs.clone());
             let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Backtest {
                 environment,
@@ -150,7 +156,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let input_command = |path: &Path| {
                 format!(
-                    "replay input \"{}\" from 1000 to 61000 speed 1",
+                    "replay load \"{}\" --from 1000 --to 61000 --speed 1",
                     path.display()
                 )
             };
@@ -159,11 +165,10 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 let supervisor_ref = &supervisor;
                 async move {
                     dispatch_request(
-                        replay_request(expression),
+                        replay_cmd_request(expression),
                         environment,
                         backend_ref,
                         supervisor_ref,
-                        None,
                     )
                     .await
                 }
@@ -182,7 +187,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,
-                        entry: Some(compile("buy 0.1").unwrap()),
+                        entry: Some(Command::parse_repl("buy 0.1").unwrap()),
                         on_stop: Some(at_stop),
                         complete_stop: finish_signal,
                     }),
@@ -233,7 +238,6 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 max_order_submit_rate: None,
                 max_order_modify_rate: None,
                 ws_action_inflight: None,
-                db_health: None,
             });
             let command_permits = Semaphore::new(MAX_CONNECTIONS);
             let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
@@ -294,10 +298,12 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 )
                 .await
                 .unwrap();
-                read_frame::<_, Reply>(&mut input_client)
+                let reply = read_frame::<_, Reply>(&mut input_client)
                     .await
                     .unwrap()
-                    .unwrap()
+                    .unwrap();
+                drop(input_client);
+                reply
             });
             let Reply::CommandResult { result, .. } = changed else {
                 panic!("{changed:?}")
@@ -307,8 +313,11 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             };
             assert_eq!(status.state, ReplayState::Ready);
 
-            stop.await;
-            let stopped: Reply = read_frame(&mut stop_client).await.unwrap().unwrap();
+            let ((), stopped) = tokio::join!(stop, async {
+                let reply: Reply = read_frame(&mut stop_client).await.unwrap().unwrap();
+                drop(stop_client);
+                reply
+            });
             let Reply::CommandResult { result, .. } = stopped else {
                 panic!("{stopped:?}")
             };
@@ -344,10 +353,8 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
 
             let reporter = Reporter::start().unwrap();
             let reports = reporter.sender();
-            let registry = Arc::new(VenueRegistry::with_defaults());
             let environment = Environment::Replay;
-            let jobs =
-                Arc::new(ReplayJobManager::new(registry, reports.clone(), None, None).unwrap());
+            let jobs = Arc::new(ReplayJobManager::new(reports.clone(), None, None).unwrap());
             let instrument = jobs.resolve_instrument("BTC").unwrap();
             let (at_stop, entered_stop) = oneshot::channel();
             let (complete_stop, finish_signal) = mpsc::channel();
@@ -363,7 +370,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,
-                        entry: Some(compile("buy 0.1").unwrap()),
+                        entry: Some(Command::parse_repl("buy 0.1").unwrap()),
                         on_stop: Some(at_stop),
                         complete_stop: finish_signal,
                     }),
@@ -395,7 +402,6 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                 max_order_submit_rate: Some("100/00:00:01".into()),
                 max_order_modify_rate: Some("100/00:00:01".into()),
                 ws_action_inflight: None,
-                db_health: None,
             };
 
             let server = tokio::task::spawn_local({
@@ -416,7 +422,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
 
             for expr in [
                 format!(
-                    "replay input \"{}\" from 1000 to 61000 speed 1",
+                    "replay load \"{}\" --from 1000 --to 61000 --speed 1",
                     fixture_path.display()
                 ),
                 "replay start".to_owned(),
@@ -504,9 +510,9 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
             assert!(matches!(ack, Reply::ShutdownAck));
 
             complete_stop.send(()).unwrap();
+            drop((in_flight, info_client, shutdown_client));
             let run_result = timeout(FRAME_TIMEOUT, server).await.unwrap().unwrap();
             assert!(run_result.is_ok(), "{run_result:?}");
-            drop((in_flight, info_client, shutdown_client));
         })
         .await;
 }
@@ -516,10 +522,8 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let registry = VenueRegistry::with_defaults();
-    let venue = registry.default_venue();
+    let venue = HyperliquidAdapter::venue_id();
     let host = velod::live_host::LiveNodeHost::build_paper_with_rates(
-        &registry,
         nautilus_model::identifiers::TraderId::from("TRADER-PAPER"),
         venue,
         nautilus_model::types::Money::from("100000 USDC"),
@@ -546,7 +550,6 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
         max_order_submit_rate: Some("100/00:00:01".into()),
         max_order_modify_rate: Some("100/00:00:01".into()),
         ws_action_inflight: None,
-        db_health: None,
     });
     let effective = effective_daemon_info(
         &base,
@@ -562,7 +565,6 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     );
     assert_eq!(effective.max_order_notional, Some(Decimal::from(2500)));
     assert_eq!(effective.max_market_exposure, Some(Decimal::from(10_000)));
-    assert_eq!(effective.db_health, None);
 }
 
 #[test]
@@ -577,18 +579,16 @@ fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
         .build()
         .unwrap();
     LocalSet::new().block_on(&runtime, async {
-        let registry = VenueRegistry::with_defaults();
         let host = velod::live_host::LiveNodeHost::build_offline_live_for_test(
-            &registry,
             TraderId::from("TRADER-TESTNET"),
-            registry.default_venue(),
+            HyperliquidAdapter::venue_id(),
             AccountId::from("HYPERLIQUID-001"),
             false,
             None,
             None,
             None,
             false,
-            false,
+            None,
             None,
             None,
         )
@@ -613,7 +613,13 @@ fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
                 Err("unknown_instrument"),
             ),
         ] {
-            let command = crate::command::compile_result(expr).unwrap();
+            let command = CommandResult {
+                command: Command::parse_repl(expr).unwrap(),
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: None,
+            };
             let reply = dispatch_readonly_live(&ctx, command, Environment::Testnet, selected).await;
             match expected {
                 Ok(symbol) => {

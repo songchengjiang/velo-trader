@@ -1,0 +1,907 @@
+//! Typed `clap`-backed command schema shared across CLI, REPL, IPC v8.0, Paper, Replay, and Live.
+
+use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use nautilus_model::enums::OrderSide;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::protocol::{
+    CommandError, parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps,
+    validate_order_rate_limit,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl From<Side> for OrderSide {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Buy => Self::Buy,
+            Side::Sell => Self::Sell,
+        }
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Buy => f.write_str("buy"),
+            Self::Sell => f.write_str("sell"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Tif {
+    Gtc,
+    Ioc,
+    Alo,
+}
+
+impl fmt::Display for Tif {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gtc => f.write_str("gtc"),
+            Self::Ioc => f.write_str("ioc"),
+            Self::Alo => f.write_str("alo"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum MarginMode {
+    Cross,
+    Isolated,
+}
+
+impl fmt::Display for MarginMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cross => f.write_str("cross"),
+            Self::Isolated => f.write_str("isolated"),
+        }
+    }
+}
+
+/// Order size amount: base quantity (`0.01`), quote notional (`500$`), or percentage (`25%`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Amount {
+    Base(Decimal),
+    QuoteUsd(Decimal),
+    Percent(Decimal),
+}
+
+impl FromStr for Amount {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let s = input.trim();
+        if s.is_empty() {
+            return Err("Amount cannot be empty".to_owned());
+        }
+        if let Some(raw) = s.strip_suffix('$') {
+            let val = parse_positive_decimal(raw)
+                .map_err(|e| format!("Invalid quote USD amount {input:?}: {e}"))?;
+            return Ok(Self::QuoteUsd(val));
+        }
+        if let Some(raw) = s.strip_suffix('%') {
+            let val = parse_positive_decimal(raw)
+                .map_err(|e| format!("Invalid percentage amount {input:?}: {e}"))?;
+            if val > Decimal::from(100) {
+                return Err(format!("Percentage amount {input:?} must be within (0, 100]"));
+            }
+            return Ok(Self::Percent(val));
+        }
+        let val = parse_positive_decimal(s)
+            .map_err(|e| format!("Invalid quantity {input:?}: {e}"))?;
+        Ok(Self::Base(val))
+    }
+}
+
+impl fmt::Display for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base(v) => write!(f, "{v}"),
+            Self::QuoteUsd(v) => write!(f, "{v}$"),
+            Self::Percent(v) => write!(f, "{v}%"),
+        }
+    }
+}
+
+fn parse_positive_decimal(input: &str) -> Result<Decimal, String> {
+    parse_risk_decimal(input).ok_or_else(|| "expected a strictly positive decimal".to_owned())
+}
+
+fn parse_drawdown_pct(input: &str) -> Result<Decimal, String> {
+    let val = parse_positive_decimal(input)?;
+    if val > Decimal::from(100) {
+        return Err("expected a percentage within (0, 100]".to_owned());
+    }
+    Ok(val)
+}
+
+fn parse_positive_u32(input: &str) -> Result<u32, String> {
+    let v = input
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("expected a positive integer, got {input:?}"))?;
+    if v == 0 {
+        return Err("value must be greater than zero".to_owned());
+    }
+    Ok(v)
+}
+
+fn parse_positive_usize(input: &str) -> Result<usize, String> {
+    let v = input
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("expected a positive integer, got {input:?}"))?;
+    if v == 0 {
+        return Err("value must be greater than zero".to_owned());
+    }
+    Ok(v)
+}
+
+fn parse_slippage_bps(input: &str) -> Result<u32, String> {
+    let v = input
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("expected an integer in 0..=10000, got {input:?}"))?;
+    if v > 10_000 {
+        return Err(format!("slippage_bps {v} exceeds 10000"));
+    }
+    Ok(v)
+}
+
+/// Strategy parameter `KEY=VALUE` assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamAssignment {
+    pub key: String,
+    pub value: String,
+}
+
+impl FromStr for ParamAssignment {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let Some((key, value)) = input.split_once('=') else {
+            return Err(format!("Expected KEY=VALUE parameter assignment, got {input:?}"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("Parameter key cannot be empty".to_owned());
+        }
+        Ok(Self {
+            key: key.to_owned(),
+            value: value.trim().to_owned(),
+        })
+    }
+}
+
+/// Converts CLI `KEY=VALUE` string assignments into typed JSON values (bool/number/string).
+pub fn params_to_json_map(params: &[ParamAssignment]) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for item in params {
+        let val = if item.value == "true" {
+            Value::Bool(true)
+        } else if item.value == "false" {
+            Value::Bool(false)
+        } else if let Ok(n) = item.value.parse::<i64>() {
+            Value::from(n)
+        } else if let Ok(n) = item.value.parse::<f64>()
+            && n.is_finite()
+        {
+            serde_json::Number::from_f64(n)
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::String(item.value.clone()))
+        } else {
+            Value::String(item.value.clone())
+        };
+        out.insert(item.key.clone(), val);
+    }
+    out
+}
+
+/// Multi-instrument binding `ROLE=SYMBOL` for `strat start --bind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindSpec {
+    pub role: String,
+    pub symbol: String,
+}
+
+impl FromStr for BindSpec {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let Some((role, symbol)) = input.split_once('=') else {
+            return Err(format!("Expected ROLE=SYMBOL binding, got {input:?}"));
+        };
+        let role = role.trim();
+        let symbol = symbol.trim();
+        if role.is_empty() || symbol.is_empty() {
+            return Err(format!("Invalid binding {input:?}: role and symbol must be non-empty"));
+        }
+        Ok(Self {
+            role: role.to_owned(),
+            symbol: symbol.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum QueryTarget {
+    /// List available instruments (paginated).
+    Instruments {
+        #[arg(long, default_value_t = 1, value_parser = parse_positive_u32)]
+        page: u32,
+    },
+    /// Show metadata for one instrument.
+    Instrument {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
+    },
+    /// Show latest top-of-book quote.
+    Quote {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
+    },
+    /// Show top-N L2 order book snapshot.
+    Book {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long, short = 'd', default_value_t = 10, value_parser = parse_positive_usize)]
+        depth: usize,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
+    },
+    /// Show account balances and margin.
+    #[command(alias = "balances")]
+    Balance,
+    /// Show open positions.
+    Positions {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Show open orders.
+    Orders {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Look up one order by venue ID or client order ID.
+    Order {
+        order_id: String,
+    },
+    /// Show recent fills.
+    Fills {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Show funding payment history.
+    Funding {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Show margin mode and leverage for an instrument.
+    Leverage {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Show risk limits and ledger status.
+    Risk,
+    /// Show service recovery and connection status.
+    #[command(alias = "recovery")]
+    Status,
+}
+
+impl QueryTarget {
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            Self::Instrument { symbol, positional }
+            | Self::Quote { symbol, positional }
+            | Self::Book { symbol, positional, .. } => symbol.as_deref().or(positional.as_deref()),
+            Self::Positions { symbol }
+            | Self::Orders { symbol }
+            | Self::Fills { symbol }
+            | Self::Funding { symbol }
+            | Self::Leverage { symbol } => symbol.as_deref(),
+            Self::Instruments { .. }
+            | Self::Balance
+            | Self::Order { .. }
+            | Self::Risk
+            | Self::Status => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StratCmd {
+    /// List strategy files in the active workspace.
+    List,
+    /// Start a TypeScript strategy.
+    Start {
+        name: String,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        bind: Vec<BindSpec>,
+        #[arg(long)]
+        candle: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(short = 'p', long = "param")]
+        params: Vec<ParamAssignment>,
+    },
+    /// Pause a running strategy (`*` for all).
+    Pause { target: String },
+    /// Resume a paused strategy (`*` for all).
+    Resume { target: String },
+    /// Stop a strategy (`*` for all).
+    Stop { target: String },
+    /// Hot-update strategy parameters.
+    Set {
+        target: String,
+        #[arg(short = 'p', long = "param", required = true)]
+        params: Vec<ParamAssignment>,
+    },
+    /// Show strategy status.
+    Status {
+        target: Option<String>,
+        #[arg(long)]
+        watch: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RiskCmd {
+    /// Show active risk limits and exposure ledger status.
+    Status,
+    /// Update account-level or per-strategy risk limits.
+    Set {
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_order_notional: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_market_exposure: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_account_exposure: Option<Decimal>,
+        #[arg(long, value_parser = parse_adverse_price_bps)]
+        max_adverse_price_bps: Option<u32>,
+        #[arg(long, value_parser = parse_spread_bps)]
+        max_spread_bps: Option<u32>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_daily_loss: Option<Decimal>,
+        #[arg(long, value_parser = parse_drawdown_pct)]
+        max_drawdown_pct: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_open_orders: Option<usize>,
+        #[arg(long, value_parser = validate_order_rate_limit)]
+        max_order_submit_rate: Option<String>,
+        #[arg(long, value_parser = validate_order_rate_limit)]
+        max_cancel_rate: Option<String>,
+        /// Target a specific strategy ID for per-strategy limits or pause.
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Pause or unpause a specific strategy (requires `--strategy`).
+        #[arg(long)]
+        strategy_paused: Option<bool>,
+    },
+    /// Clear configured notional/exposure limits (or one strategy's override).
+    Clear {
+        #[arg(long)]
+        strategy: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ReplayCmd {
+    /// Load a historical Parquet file or catalog directory for replay.
+    #[command(alias = "input")]
+    Load {
+        path: PathBuf,
+        #[arg(long)]
+        from: Option<u64>,
+        #[arg(long)]
+        to: Option<u64>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        speed: Option<Decimal>,
+        #[arg(long)]
+        latency_ms: Option<u64>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        balance: Option<Decimal>,
+    },
+    /// Start replaying loaded market data.
+    Start,
+    /// Pause the active replay.
+    Pause,
+    /// Resume a paused replay.
+    Resume,
+    /// Adjust replay playback speed multiplier.
+    Speed {
+        #[arg(value_parser = parse_positive_decimal)]
+        speed: Decimal,
+    },
+    /// Seek replay to a timestamp in Unix milliseconds.
+    Seek { ts_ms: u64 },
+    /// Stop the active replay job.
+    Stop,
+    /// Show replay job status.
+    Status {
+        #[arg(long)]
+        watch: bool,
+    },
+}
+
+/// Top-level typed trading & control command shared across CLI, REPL, IPC v8.0, and all modes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Command {
+    /// Select the active session instrument (or `--clear` to deselect).
+    Use {
+        symbol: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Place a limit order.
+    Limit {
+        side: Side,
+        amount: Amount,
+        #[arg(value_parser = parse_positive_decimal)]
+        price: Decimal,
+        #[arg(long, short = 't')]
+        tif: Option<Tif>,
+        #[arg(long)]
+        post_only: bool,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Place a market order (slippage-protected IOC).
+    Market {
+        side: Side,
+        amount: Amount,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Shorthand for `market buy <AMOUNT>`.
+    Buy {
+        amount: Amount,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Shorthand for `market sell <AMOUNT>`.
+    Sell {
+        amount: Amount,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// Place a stop-market or stop-limit trigger order.
+    Stop {
+        side: Side,
+        #[arg(value_parser = parse_positive_decimal)]
+        trigger: Decimal,
+        #[arg(long, short = 'a')]
+        amount: Option<Amount>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        limit: Option<Decimal>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Cancel one open order by venue ID or client order ID.
+    Cancel {
+        order_id: String,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Cancel all open orders (for one symbol or all markets).
+    CancelAll {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Amend an open limit order's price and/or quantity.
+    Amend {
+        order_id: String,
+        #[arg(long, short = 'p', value_parser = parse_positive_decimal)]
+        price: Option<Decimal>,
+        #[arg(long, short = 'a')]
+        amount: Option<Amount>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Close an open position (or `--all` open positions).
+    Close {
+        amount: Option<Amount>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Update leverage and/or margin mode.
+    Leverage {
+        #[arg(value_parser = parse_positive_u32)]
+        leverage: u32,
+        #[arg(long)]
+        mode: Option<MarginMode>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+    /// Query market data, account state, orders, positions, fills, or risk.
+    Query {
+        #[command(subcommand)]
+        target: QueryTarget,
+    },
+    /// Manage TypeScript strategies.
+    Strat {
+        #[command(subcommand)]
+        cmd: StratCmd,
+    },
+    /// Inspect or configure risk limits.
+    Risk {
+        #[command(subcommand)]
+        cmd: RiskCmd,
+    },
+    /// Control historical market replay.
+    Replay {
+        #[command(subcommand)]
+        cmd: ReplayCmd,
+    },
+    /// Halt all new opening orders (allows reduce-only exits and cancels).
+    Halt,
+    /// Resume opening orders after a halt.
+    Resume,
+    /// Emergency kill-switch: halt, freeze strategies, cancel all orders, optionally force-close positions.
+    Nuke {
+        #[arg(long)]
+        force: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+}
+
+#[derive(Parser)]
+#[command(name = "velo", about = "Velo HFT command grammar")]
+struct CommandCli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+impl Command {
+    /// Canonicalizes shorthand variants (`Buy`/`Sell`) into `Market`.
+    #[must_use]
+    pub fn canonicalize(self) -> Self {
+        match self {
+            Self::Buy {
+                amount,
+                slippage_bps,
+                reduce_only,
+                symbol,
+                ttl_ms,
+            } => Self::Market {
+                side: Side::Buy,
+                amount,
+                slippage_bps,
+                reduce_only,
+                symbol,
+                ttl_ms,
+            },
+            Self::Sell {
+                amount,
+                slippage_bps,
+                reduce_only,
+                symbol,
+                ttl_ms,
+            } => Self::Market {
+                side: Side::Sell,
+                amount,
+                slippage_bps,
+                reduce_only,
+                symbol,
+                ttl_ms,
+            },
+            other => other,
+        }
+    }
+
+    /// Parses a single REPL line via [`split_repl_args`] and `clap`.
+    pub fn parse_repl(line: &str) -> Result<Self, CommandError> {
+        let tokens = split_repl_args(line).map_err(|msg| CommandError::new("invalid_command", msg))?;
+        if tokens.is_empty() {
+            return Err(CommandError::new("invalid_command", "Empty command"));
+        }
+        Self::parse_tokens(&tokens)
+    }
+
+    /// Parses pre-split argv tokens (without leading binary name) into a canonical [`Command`].
+    pub fn parse_tokens<S: AsRef<str>>(tokens: &[S]) -> Result<Self, CommandError> {
+        let iter = std::iter::once("velo").chain(tokens.iter().map(AsRef::as_ref));
+        match CommandCli::try_parse_from(iter) {
+            Ok(cli) => Ok(cli.command.canonicalize()),
+            Err(err) => Err(CommandError::new("invalid_command", err.to_string())),
+        }
+    }
+
+    /// Renders top-level or subcommand `clap` help text.
+    pub fn render_help(topic: Option<&str>) -> Result<String, CommandError> {
+        let mut cmd = CommandCli::command();
+        if let Some(topic) = topic {
+            let sub = cmd
+                .find_subcommand_mut(topic)
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "unknown_command",
+                        format!("Unknown command {topic:?}. Type `help` to list commands."),
+                    )
+                })?;
+            Ok(sub.render_help().to_string())
+        } else {
+            Ok(cmd.render_help().to_string())
+        }
+    }
+
+    /// Returns `true` if this command submits one or more new orders.
+    #[must_use]
+    pub const fn creates_order(&self) -> bool {
+        matches!(
+            self,
+            Self::Limit { .. }
+                | Self::Market { .. }
+                | Self::Buy { .. }
+                | Self::Sell { .. }
+                | Self::Stop { .. }
+                | Self::Close { .. }
+        )
+    }
+
+    /// Returns the explicit symbol attached to this command, if any.
+    #[must_use]
+    pub fn explicit_symbol(&self) -> Option<&str> {
+        match self {
+            Self::Use { symbol, .. } => symbol.as_deref(),
+            Self::Limit { symbol, .. }
+            | Self::Market { symbol, .. }
+            | Self::Buy { symbol, .. }
+            | Self::Sell { symbol, .. }
+            | Self::Stop { symbol, .. }
+            | Self::Cancel { symbol, .. }
+            | Self::CancelAll { symbol }
+            | Self::Amend { symbol, .. }
+            | Self::Close { symbol, .. }
+            | Self::Leverage { symbol, .. }
+            | Self::Nuke { symbol, .. } => symbol.as_deref(),
+            Self::Query { target } => target.symbol(),
+            Self::Strat {
+                cmd: StratCmd::Start { symbol, .. },
+            } => symbol.as_deref(),
+            Self::Strat { .. }
+            | Self::Risk { .. }
+            | Self::Replay { .. }
+            | Self::Halt
+            | Self::Resume => None,
+        }
+    }
+
+    /// Returns `true` when this command requires a resolved instrument (either explicit `-s` or session `use`).
+    #[must_use]
+    pub fn requires_symbol(&self) -> bool {
+        match self {
+            Self::Limit { .. }
+            | Self::Market { .. }
+            | Self::Buy { .. }
+            | Self::Sell { .. }
+            | Self::Stop { .. }
+            | Self::Cancel { .. }
+            | Self::Amend { .. }
+            | Self::Leverage { .. } => true,
+            Self::Close { all, .. } => !*all,
+            Self::Query { target } => matches!(
+                target,
+                QueryTarget::Instrument { .. }
+                    | QueryTarget::Quote { .. }
+                    | QueryTarget::Book { .. }
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// Splits a REPL line into argv tokens supporting single/double quotes and backslash escapes.
+pub fn split_repl_args(line: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\')
+                    {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        current.push(ch);
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("Unterminated {q} quote in command line"));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amount_parses_base_quote_usd_and_percent_and_rejects_invalid() {
+        assert_eq!(
+            "0.01".parse::<Amount>().unwrap(),
+            Amount::Base("0.01".parse().unwrap())
+        );
+        assert_eq!(
+            "500$".parse::<Amount>().unwrap(),
+            Amount::QuoteUsd("500".parse().unwrap())
+        );
+        assert_eq!(
+            "25%".parse::<Amount>().unwrap(),
+            Amount::Percent("25".parse().unwrap())
+        );
+        assert_eq!(
+            "100%".parse::<Amount>().unwrap(),
+            Amount::Percent("100".parse().unwrap())
+        );
+        for bad in ["", "0", "-1", "0$", "0%", "100.1%", "abc", "1e3"] {
+            assert!(bad.parse::<Amount>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn split_repl_args_handles_quotes_and_rejects_unterminated() {
+        assert_eq!(
+            split_repl_args(r#"replay load "C:\data\my dir\book.parquet" --from 1000 --to 2000"#)
+                .unwrap(),
+            vec![
+                "replay",
+                "load",
+                r"C:\data\my dir\book.parquet",
+                "--from",
+                "1000",
+                "--to",
+                "2000"
+            ]
+        );
+        assert_eq!(
+            split_repl_args("strat start mm -p 'spread=1.5' -p \"note=hi \\\"there\\\"\"").unwrap(),
+            vec![
+                "strat",
+                "start",
+                "mm",
+                "-p",
+                "spread=1.5",
+                "-p",
+                "note=hi \"there\""
+            ]
+        );
+        assert!(split_repl_args("replay load \"unterminated").is_err());
+    }
+
+    #[test]
+    fn clap_commands_parse_and_roundtrip_json() {
+        let cases = [
+            "use BTC",
+            "use --clear",
+            "limit buy 0.01 49500 -t alo --post-only -s BTC --ttl-ms 250",
+            "market sell 500$ --slippage-bps 25 --reduce-only -s ETH",
+            "buy 0.05 -s BTC",
+            "sell 25% --reduce-only",
+            "stop sell 48000 -a 0.01 --limit 47900 --reduce-only",
+            "cancel VELO-1 -s BTC",
+            "cancel-all -s BTC",
+            "amend VELO-1 -p 49600 -a 0.02",
+            "close 50% -s BTC",
+            "close --all",
+            "leverage 10 --mode isolated -s BTC",
+            "query instruments --page 2",
+            "query quote BTC",
+            "query book BTC --depth 5",
+            "query balance",
+            "query positions",
+            "query orders",
+            "query order 12345",
+            "query fills",
+            "query risk",
+            "query status",
+            "strat start mm --bind leg1=BTC,leg2=ETH --candle 1m -p spread=2 -p active=true",
+            "strat set run-1 -p spread=3",
+            "strat status --watch",
+            "risk set --max-daily-loss 500 --max-drawdown-pct 5 --max-open-orders 20 --max-cancel-rate 50/00:00:01",
+            "risk clear",
+            "replay load ./book.parquet --from 1000 --to 2000 --speed 10 --latency-ms 5",
+            "replay speed 25",
+            "replay seek 1500",
+            "halt",
+            "resume",
+            "nuke --force",
+        ];
+        for line in cases {
+            let cmd = Command::parse_repl(line).unwrap_or_else(|e| panic!("failed {line:?}: {e}"));
+            let wire = serde_json::to_vec(&cmd).unwrap();
+            let decoded: Command = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(decoded, cmd, "{line}");
+        }
+        assert!(matches!(
+            Command::parse_repl("buy 0.05 -s BTC").unwrap(),
+            Command::Market {
+                side: Side::Buy,
+                ..
+            }
+        ));
+    }
+}

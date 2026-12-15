@@ -18,9 +18,9 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
-    dsl::{Launch, StrategyCommand, StrategyParameter},
+    command::{BindSpec, ParamAssignment, StratCmd},
     protocol::CommandError,
-    strategy::{STRATEGY_STOP_TIMEOUT, StrategyState, StrategyStatus},
+    strategy::{STRATEGY_STOP_TIMEOUT, StrategyParamType, StrategyState, StrategyStatus},
     strategy_workspace::valid_strategy_name,
 };
 use velo_engine_core::{
@@ -100,83 +100,76 @@ impl VeloStrategySupervisor {
 
     pub async fn handle(
         &self,
-        command: &StrategyCommand,
-        explicit_instrument: Option<&str>,
-        _session_instrument: Option<&str>,
+        command: &StratCmd,
+        session_instrument: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<Vec<StrategyStatus>, CommandError> {
         match command {
-            StrategyCommand::Status { target } => {
-                let runs = self.runs.lock().await;
-                if let Some(target) = target
-                    && let Some(run) = runs
-                        .entries
-                        .iter()
-                        .find(|run| run.status.borrow().run_id == *target)
-                {
-                    return Ok(vec![run.status_snapshot()]);
-                }
-                let statuses = runs
-                    .entries
-                    .iter()
-                    .filter_map(|run| {
-                        let matches = {
-                            let status = run.status.borrow();
-                            target
-                                .as_deref()
-                                .is_none_or(|target| matches_target(&status, target))
-                        };
-                        matches.then(|| run.status_snapshot())
-                    })
-                    .chain(runs.stopped.iter().filter_map(|run| {
-                        let status = run.historical_status.as_ref()?;
-                        target
-                            .as_deref()
-                            .is_none_or(|target| {
-                                target == status.run_id || matches_target(status, target)
-                            })
-                            .then(|| status.clone())
-                    }))
-                    .collect();
-                Ok(summarize_runs(statuses))
-            }
-            StrategyCommand::Start {
-                launch,
-                target,
-                candle_interval,
+            StratCmd::List => self.status_list(None).await,
+            StratCmd::Status { target, .. } => self.status_list(target.as_deref()).await,
+            StratCmd::Start {
+                name,
+                symbol,
+                bind,
+                candle,
+                params,
+                ..
             } => self
                 .start_target(
-                    target,
-                    explicit_instrument,
-                    launch,
-                    candle_interval.as_deref(),
+                    name,
+                    symbol.as_deref().or(session_instrument),
+                    bind,
+                    params,
+                    candle.as_deref(),
                     workdir,
                 )
                 .await
                 .map(|status| vec![status]),
-            StrategyCommand::Pause { target } => self.control(target, ControlAction::Pause).await,
-            StrategyCommand::Resume { target } => self.control(target, ControlAction::Resume).await,
-            StrategyCommand::Stop { target } => self.control(target, ControlAction::Stop).await,
-            StrategyCommand::Set {
-                target,
-                parameters,
-                expected_version,
-            } => self
-                .set_params(target, parameters, *expected_version)
+            StratCmd::Pause { target } => self.control(target, ControlAction::Pause).await,
+            StratCmd::Resume { target } => self.control(target, ControlAction::Resume).await,
+            StratCmd::Stop { target } => self.control(target, ControlAction::Stop).await,
+            StratCmd::Set { target, params } => self
+                .set_params(target, params, None)
                 .await
                 .map(|status| vec![status]),
-            StrategyCommand::Commands { .. } | StrategyCommand::InvokeCommand { .. } => Err(error(
-                "unsupported_strategy_control",
-                "Strategy custom commands have been removed",
-            )),
         }
+    }
+
+    async fn status_list(&self, target: Option<&str>) -> Result<Vec<StrategyStatus>, CommandError> {
+        let runs = self.runs.lock().await;
+        if let Some(target) = target
+            && let Some(run) = runs
+                .entries
+                .iter()
+                .find(|run| run.status.borrow().run_id == target)
+        {
+            return Ok(vec![run.status_snapshot()]);
+        }
+        let statuses = runs
+            .entries
+            .iter()
+            .filter_map(|run| {
+                let matches = {
+                    let status = run.status.borrow();
+                    target.is_none_or(|t| matches_target(&status, t))
+                };
+                matches.then(|| run.status_snapshot())
+            })
+            .chain(runs.stopped.iter().filter_map(|run| {
+                let status = run.historical_status.as_ref()?;
+                target
+                    .is_none_or(|t| t == status.run_id || matches_target(status, t))
+                    .then(|| status.clone())
+            }))
+            .collect();
+        Ok(summarize_runs(statuses))
     }
 
     /// Atomically updates hot parameters on a live or paused strategy run.
     pub async fn set_params(
         &self,
         target: &str,
-        parameters: &[StrategyParameter],
+        parameters: &[ParamAssignment],
         expected_version: Option<u64>,
     ) -> Result<StrategyStatus, CommandError> {
         let (tx, schema) = {
@@ -198,8 +191,8 @@ impl VeloStrategySupervisor {
 
         let mut updates = BTreeMap::new();
         for param in parameters {
-            let expected_ty = schema.get(&param.name).map(|spec| spec.param_type);
-            updates.insert(param.name.clone(), param.value.to_json_value(expected_ty));
+            let expected_ty = schema.get(&param.key).map(|spec| spec.param_type);
+            updates.insert(param.key.clone(), coerce_param_value(&param.value, expected_ty));
         }
 
         let (reply, completion) = oneshot::channel();
@@ -234,11 +227,12 @@ impl VeloStrategySupervisor {
         &self,
         target: &str,
         explicit_instrument: Option<&str>,
-        launch: &Launch,
+        bind: &[BindSpec],
+        params: &[ParamAssignment],
         candle_interval: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyStatus, CommandError> {
-        self.check_binding(launch)?;
+        self.check_binding(bind)?;
         let previous = {
             let runs = self.runs.lock().await;
             runs.entries
@@ -285,7 +279,7 @@ impl VeloStrategySupervisor {
             let interval = candle_interval.or(previous_interval.as_deref());
             let start_workdir = previous_workdir.or_else(|| workdir.map(Path::to_path_buf));
             return self
-                .start(&name, instrument, interval, start_workdir, launch)
+                .start(&name, instrument, interval, start_workdir, params)
                 .await;
         }
 
@@ -301,7 +295,7 @@ impl VeloStrategySupervisor {
             self.resolve_target(explicit_instrument, None)?,
             candle_interval,
             workdir.map(Path::to_path_buf),
-            launch,
+            params,
         )
         .await
     }
@@ -351,37 +345,39 @@ impl VeloStrategySupervisor {
         }
     }
 
-    pub(super) fn check_binding(&self, launch: &Launch) -> Result<(), CommandError> {
-        if launch.roles.is_empty() {
+    pub(super) fn check_binding(&self, bind: &[BindSpec]) -> Result<(), CommandError> {
+        if bind.is_empty() {
             return Ok(());
         }
         let mut seen = std::collections::BTreeSet::new();
-        for (_, symbol) in &launch.roles {
-            if !seen.insert(self.resolve_instrument(symbol)?.id()) {
+        for b in bind {
+            if !seen.insert(self.resolve_instrument(&b.symbol)?.id()) {
                 return Err(error("invalid_binding", "duplicate role target"));
             }
         }
         Err(error(
             "unsupported_binding",
-            "multi-role execution requires P0-3b",
+            "multi-role execution requires multi-instrument phase",
         ))
     }
 
     pub(super) fn validate_launch(
         &self,
-        launch: &Launch,
+        params: &[ParamAssignment],
         probe: &mut WireHostHandshake,
         id: nautilus_model::identifiers::InstrumentId,
         bar: Option<BarType>,
     ) -> Result<(), CommandError> {
-        if !launch.params.is_empty() {
-            let updates = launch
-                .params
+        if !params.is_empty() {
+            let updates = params
                 .iter()
-                .map(|(k, v)| {
+                .map(|p| {
                     (
-                        k.clone(),
-                        v.to_json_value(probe.param_schema.get(k).map(|spec| spec.param_type)),
+                        p.key.clone(),
+                        coerce_param_value(
+                            &p.value,
+                            probe.param_schema.get(&p.key).map(|spec| spec.param_type),
+                        ),
                     )
                 })
                 .collect();
@@ -420,7 +416,7 @@ impl VeloStrategySupervisor {
         instrument: InstrumentAny,
         candle_interval: Option<&str>,
         workdir: Option<PathBuf>,
-        launch: &Launch,
+        params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instrument.id();
 
@@ -465,7 +461,7 @@ impl VeloStrategySupervisor {
         let host_bin = strategy_host_executable(&daemon)?;
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
-        let probe = if !launch.params.is_empty()
+        let probe = if !params.is_empty()
             || matches!(&self.backend,SupervisorBackend::Backtest{jobs,..} if jobs.has_catalog())
         {
             let mut probe = super::process::spawn_and_handshake(
@@ -478,7 +474,7 @@ impl VeloStrategySupervisor {
             )
             .await
             .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(launch, &mut probe, instrument_id, bar_type) {
+            if let Err(e) = self.validate_launch(params, &mut probe, instrument_id, bar_type) {
                 kill_child(&mut probe.child).await;
                 return Err(e);
             }
@@ -794,8 +790,7 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
         }
         match self
             .handle(
-                &StrategyCommand::Stop { target: "*".into() },
-                None,
+                &StratCmd::Stop { target: "*".into() },
                 None,
                 None,
             )
@@ -811,5 +806,38 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
             Err(err) => summary.errors.push(err.to_string()),
         }
         summary
+    }
+}
+
+fn coerce_param_value(raw: &str, expected: Option<StrategyParamType>) -> serde_json::Value {
+    match expected {
+        Some(StrategyParamType::String | StrategyParamType::Decimal) => {
+            serde_json::Value::String(raw.to_owned())
+        }
+        Some(StrategyParamType::Boolean) => match raw {
+            "true" => serde_json::Value::Bool(true),
+            "false" => serde_json::Value::Bool(false),
+            _ => serde_json::Value::String(raw.to_owned()),
+        },
+        Some(StrategyParamType::Integer) => raw
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_owned())),
+        Some(StrategyParamType::Number) | None => {
+            if raw == "true" {
+                serde_json::Value::Bool(true)
+            } else if raw == "false" {
+                serde_json::Value::Bool(false)
+            } else if let Ok(n) = raw.parse::<i64>() {
+                serde_json::Value::from(n)
+            } else if let Ok(n) = raw.parse::<f64>()
+                && n.is_finite()
+                && let Some(num) = serde_json::Number::from_f64(n)
+            {
+                serde_json::Value::Number(num)
+            } else {
+                serde_json::Value::String(raw.to_owned())
+            }
+        }
     }
 }

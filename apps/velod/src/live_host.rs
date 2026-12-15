@@ -1,15 +1,4 @@
 //! Nautilus `LiveNode` host running on a single-threaded `tokio::task::LocalSet`.
-//!
-//! Architecture Doc Section 3.1:
-//! - **Task A**: `LiveNode::run_with_mode(NodeRunMode::Hosted)` (built-in `DISPATCHES_PER_YIELD = 64`
-//!   so high-frequency market data never starves同线程 IPC).
-//! - **Task B**: `LocalListener` IPC + `VeloStrategySupervisor` (using cloned same-thread handles
-//!   with strict `RefCell` never-held-across-`.await` discipline) + `Controller` hot strategy lifecycle.
-//! - **Task C**: Graceful shutdown coordinator (stop TS strategies → close IPC → `LiveNodeHandle::stop()`
-//!   → `LiveNode` drains in-flight events and disposes cleanly).
-//!
-//! Zero direct dependency on Hyperliquid: interacts with all venues strictly via `VenueRegistry`
-//! and `VenueExtension`.
 
 mod builder;
 mod context;
@@ -21,14 +10,7 @@ mod strategy;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    path::Path,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{
     cache::Cache,
@@ -52,8 +34,8 @@ use velo_command::protocol::{
     CancelResult, CommandError, ExchangeResult, LimitResult, MarketEstimate,
 };
 use velo_venues::{
-    AccountProfile, CredentialsStore, OrderGate, VenueCredentials, VenueEnvironment,
-    VenueExtension, VenueLiveOptions,
+    AccountProfile, CredentialsStore, HyperliquidAdapter, HyperliquidLiveOptions, OrderGate,
+    VenueCredentials, VenueEnvironment,
 };
 
 use crate::{
@@ -68,15 +50,8 @@ pub(crate) use reconciliation::compute_effective_reconcile_grace;
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_RECEIPT_WAIT: Duration = Duration::from_secs(1);
-
-/// Bounded inline grace window that startup waits on initial account reconciliation before
-/// publishing degraded `WaitingForReconciliation` readiness (strictly below `local.rs`'s 20s
-/// `startup_timeout()` even when baseline multi-DEX instrument loading + connect takes ~12–15s,
-/// so slow venue snapshots never dispose/roll back a healthy `connect`).
 const INITIAL_RECONCILE_GRACE: Duration = Duration::from_secs(4);
-
 const ORDER_EVENT_PATTERN: &str = "events.order.*";
-
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
 struct OrderEventSubscription(TypedHandler<OrderEventAny>);
@@ -96,7 +71,7 @@ pub struct LiveNodeHostConfig {
     pub venue: Venue,
     pub venue_env: VenueEnvironment,
     pub account_id: AccountId,
-    pub live_options: VenueLiveOptions,
+    pub live_options: HyperliquidLiveOptions,
     pub credentials: Option<VenueCredentials>,
     pub risk_config_store: Option<velo_storage::RiskConfigStore>,
     pub audit_log: Option<velo_storage::AuditLog>,
@@ -106,15 +81,11 @@ pub struct LiveNodeHostConfig {
     pub max_adverse_price_bps: Option<u32>,
     pub max_spread_bps: Option<u32>,
     pub clear_risk_limits: bool,
-    /// When `true`, stage risk-limit overrides in memory without writing SQLite during `build()`
-    /// until `RiskAdmissionGate::commit_staged_risk_limits()` is called after readiness succeeds.
-    pub defer_risk_limit_commit: bool,
     pub max_order_submit_rate: Option<String>,
     pub max_order_modify_rate: Option<String>,
 }
 
 /// Same-thread handle bundle cloned from [`LiveNode`] BEFORE `run_with_mode(NodeRunMode::Hosted)`.
-///
 /// All `RefCell` borrows MUST be dropped before any `.await` point.
 #[derive(Clone)]
 pub struct LiveNodeContext {
@@ -132,13 +103,11 @@ pub struct LiveNodeContext {
     pub manual_waiters: ManualDeskWaiters,
     pub risk_gate: RiskAdmissionGate,
     pub audit_log: velo_storage::AuditLog,
-    pub extensions: HashMap<Venue, Arc<dyn VenueExtension>>,
+    pub adapter: Option<Arc<HyperliquidAdapter>>,
     pub connection_gate: Option<OrderGate>,
     pub recovery_gate: Option<OrderGate>,
     pub opening_gate: Option<OrderGate>,
     pub market_gate: Option<OrderGate>,
-    /// True only when connected to real/mock exchange execution (mainnet/testnet `--execute`),
-    /// never for paper simulated execution or public market-data-only mode.
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
@@ -151,7 +120,6 @@ pub struct LiveNodeContext {
     close_receipt_wait: Duration,
 }
 
-/// Typed execution outcome returned by [`LiveNodeContext::execute_strategy_trade`].
 #[derive(Debug, Default)]
 pub struct StrategyTradeExecution {
     pub exchange: Option<ExchangeResult>,
@@ -159,7 +127,6 @@ pub struct StrategyTradeExecution {
     pub market_estimate: Option<MarketEstimate>,
 }
 
-/// Constructed [`LiveNode`] paired with its same-thread [`LiveNodeContext`].
 pub struct LiveNodeHost {
     pub node: LiveNode,
     pub ctx: LiveNodeContext,
@@ -174,39 +141,23 @@ fn amendment_total_quantity(
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
     match ack {
-        ManualOrderAck::Accepted {
-            report: Some(r), ..
+        ManualOrderAck::Accepted { report: Some(r), .. }
+        | ManualOrderAck::Filled { report: Some(r), .. }
+        | ManualOrderAck::Canceled { report: Some(r), .. } => Ok(ExchangeResult::Order(r)),
+        ManualOrderAck::Accepted { client_order_id, venue_order_id, report: None }
+        | ManualOrderAck::Filled { client_order_id, venue_order_id, report: None } => {
+            Ok(ExchangeResult::Cancel(CancelResult {
+                order_id: format!("{client_order_id}:{venue_order_id}"),
+            }))
         }
-        | ManualOrderAck::Filled {
-            report: Some(r), ..
+        ManualOrderAck::Canceled { client_order_id, venue_order_id, report: None } => {
+            Ok(ExchangeResult::Cancel(CancelResult {
+                order_id: match venue_order_id {
+                    Some(vid) => format!("{client_order_id}:{vid}"),
+                    None => client_order_id.to_string(),
+                },
+            }))
         }
-        | ManualOrderAck::Canceled {
-            report: Some(r), ..
-        } => Ok(ExchangeResult::Order(r)),
-        ManualOrderAck::Accepted {
-            client_order_id,
-            venue_order_id,
-            report: None,
-        } => Ok(ExchangeResult::Cancel(CancelResult {
-            order_id: format!("{client_order_id}:{venue_order_id}"),
-        })),
-        ManualOrderAck::Filled {
-            client_order_id,
-            venue_order_id,
-            report: None,
-        } => Ok(ExchangeResult::Cancel(CancelResult {
-            order_id: format!("{client_order_id}:{venue_order_id}"),
-        })),
-        ManualOrderAck::Canceled {
-            client_order_id,
-            venue_order_id,
-            report: None,
-        } => Ok(ExchangeResult::Cancel(CancelResult {
-            order_id: match venue_order_id {
-                Some(vid) => format!("{client_order_id}:{vid}"),
-                None => client_order_id.to_string(),
-            },
-        })),
         ManualOrderAck::Denied { reason, .. } => Err(denial_reason_to_cmd(&reason)),
         ManualOrderAck::Rejected { reason, .. } => Err(CommandError::new("order_rejected", reason)),
     }
@@ -245,6 +196,5 @@ pub fn load_venue_credentials(
         .map_err(venue_err_to_cmd)
 }
 
-/// Process-wide test serialization lock because Nautilus enforces a single `LiveNode` per process.
 #[doc(hidden)]
 pub static LIVE_NODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

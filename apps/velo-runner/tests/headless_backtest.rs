@@ -582,7 +582,6 @@ export default {
         param_version: 1,
         params: BTreeMap::new(),
         param_schema: BTreeMap::new(),
-        commands: Vec::new(),
         run_epoch: 1,
     });
 
@@ -617,12 +616,11 @@ export default {
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
             },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
                 handler: MountedHandler::Factory(Box::new(factory)),
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velo_engine_core::bridge::MountActivationGate::committed(),
             }],
         },
         Arc::clone(&stop_flag),
@@ -860,7 +858,6 @@ export default VeloStrategy({
         param_version: 1,
         params: BTreeMap::new(),
         param_schema: BTreeMap::new(),
-        commands: Vec::new(),
         run_epoch: 1,
     });
     let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
@@ -884,7 +881,7 @@ export default VeloStrategy({
         subscriptions,
         handler,
         0,
-        RiskAdmissionGate::in_memory(None, None),
+        RiskAdmissionGate::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();
@@ -1191,7 +1188,6 @@ export default VeloStrategy({
         param_version: 1,
         params: BTreeMap::new(),
         param_schema: BTreeMap::new(),
-        commands: Vec::new(),
         run_epoch: 1,
     });
 
@@ -1266,7 +1262,7 @@ export default VeloStrategy({
         subscriptions,
         Box::new(handler),
         0,
-        RiskAdmissionGate::in_memory(None, None),
+        RiskAdmissionGate::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();
@@ -1383,7 +1379,6 @@ fn initial_status(
         param_version: 1,
         params: BTreeMap::new(),
         param_schema: BTreeMap::new(),
-        commands: Vec::new(),
         run_epoch: 1,
     })
 }
@@ -1467,7 +1462,6 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
             ts_event_ns: ts,
             execution_events: vec![],
             rejected_commands: vec![],
-            smart_order_outcomes: vec![],
             book_deltas: None,
             trade: None,
             bar: (n < 3).then(|| Bar::new(bt, p, p, p, p, q, ts.into(), ts.into())),
@@ -1497,7 +1491,6 @@ fn cancel_all_instrument_preserves_other_instance_and_manual_desk() {
 enum DispatchCase {
     Absent,
     Current,
-    ChangedBeforeDispatch,
     Delayed,
 }
 
@@ -1565,23 +1558,6 @@ fn order_action_receipts_accept_owned_and_reject_wrong_target() {
     );
 }
 
-#[test]
-fn order_action_receipts_recheck_run_stamp_at_dispatch() {
-    check_order_action(
-        r#"
-        const receipt=ctx.trade.cancel({order_id});
-        receipt.then(ok,denied);
-        ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
-        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
-        "#,
-        DispatchCase::ChangedBeforeDispatch,
-        false,
-        90,
-        0,
-        &["order_not_owned"; 2],
-    );
-}
-
 fn reject_action_while_canceling(action: &str) {
     let source = r#"
         ctx.trade.cancel({order_id}).then(ok,denied);
@@ -1638,7 +1614,7 @@ fn check_order_action(
     use nautilus_model::{enums::OrderStatus, orders::Order};
     use velo_engine_core::{
         backtest_strategy_core::plan_backtest_trade,
-        bridge::{BufferedStrategyCommand, InstanceEventFilter, StrategyInstanceIdentity},
+        bridge::BufferedStrategyCommand,
         manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -1648,19 +1624,14 @@ fn check_order_action(
         .clone();
     let inst_id = instrument.id();
     let mut engine = l2_engine(&instrument);
-    let gate = RiskAdmissionGate::in_memory(None, None);
+    let gate = RiskAdmissionGate::in_memory();
     engine
-        .add_strategy(VeloManualDesk::new(
-            ManualDeskWaiters::new(),
-            gate.clone(),
-            None,
-        ))
+        .add_strategy(VeloManualDesk::new(ManualDeskWaiters::new(), gate.clone()))
         .unwrap();
     let manual = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
     let caller = StrategyId::from("VELO-CALLER-101");
     let peer = StrategyId::from("VELO-PEER-102");
     let mut statuses = Vec::new();
-    let stamps = velo_engine_core::bridge::SharedOrderInstanceStamps::default();
     for sid in [caller, peer] {
         let path = tmp.path().join(format!("{sid}.ts"));
         let cancel = if sid == caller { scope } else { "" };
@@ -1696,7 +1667,7 @@ fn check_order_action(
         let (handler, subscriptions) = factory
             .build_on_engine_thread(engine.kernel().cache.clone())
             .unwrap();
-        let mut bridge = VeloStrategyBridge::new_backtest(
+        let bridge = VeloStrategyBridge::new_backtest(
             sid,
             subscriptions,
             handler,
@@ -1708,18 +1679,6 @@ fn check_order_action(
             gate.clone(),
             BridgeTelemetry::default(),
         );
-        if !matches!(case, DispatchCase::Absent) {
-            bridge = bridge.with_instance_filter(InstanceEventFilter {
-                identity: StrategyInstanceIdentity {
-                    owner_strategy_id: sid,
-                    owner_epoch: 1,
-                    run_epoch: 1,
-                },
-                stamps: stamps.clone(),
-                frozen: Arc::new(AtomicBool::new(false)),
-                smart_orders_allowed: true,
-            });
-        }
         engine.add_strategy(bridge).unwrap();
     }
     let mut accepted = Vec::new();
@@ -1809,14 +1768,6 @@ fn check_order_action(
             } else {
                 assert_eq!(status.recent_logs, ["ok"]);
             }
-        }
-        if n == 4 && matches!(case, DispatchCase::ChangedBeforeDispatch) {
-            assert!(statuses[0].borrow().recent_logs.is_empty());
-            let mut stamps = stamps.borrow_mut();
-            let current = stamps.get_mut(&accepted[0].1).unwrap();
-            assert_eq!(current.owner_strategy_id, caller);
-            assert_eq!(current.run_epoch, 1);
-            current.run_epoch = 0;
         }
     }
     for (sid, cid, _) in accepted {
@@ -1925,7 +1876,7 @@ export default VeloStrategy({
         subscriptions,
         handler,
         0,
-        RiskAdmissionGate::in_memory(None, None),
+        RiskAdmissionGate::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();

@@ -21,9 +21,8 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
-    dsl::compile as parse_command, protocol::ExchangeResult, strategy::StrategyExecutionEvent,
+    command::Command, protocol::ExchangeResult, strategy::StrategyExecutionEvent,
 };
-use velo_venues::VenueRegistry;
 use velod::{
     bridge::{
         BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
@@ -47,9 +46,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
         let local = tokio::task::LocalSet::new();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             local.block_on(&rt, async {
-                let registry = VenueRegistry::with_defaults();
                 let host = LiveNodeHost::build_paper(
-                    &registry,
                     TraderId::from("TRADER-PAPER"),
                     Venue::from("HYPERLIQUID"),
                     Money::new(100_000.0, Currency::USDC()),
@@ -82,7 +79,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     // 1. Manual market buy via VeloManualDesk -> RiskEngine -> LiveSimulatedPaperClient (SimulatedExchange)
                     let quote_topic = get_quotes_topic(btc_id);
                     assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 0);
-                    let buy_cmd = parse_command("buy 0.1").unwrap();
+                    let buy_cmd = Command::parse_repl("buy 0.1").unwrap();
                     let (first, second) = tokio::join!(
                         ctx.execute_manual_command(&buy_cmd, Some("BTC")),
                         ctx.execute_manual_command(&buy_cmd, Some("BTC-USD-PERP.HYPERLIQUID")),
@@ -99,7 +96,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
 
                     // 2. Verify balance & position reflected in Cache/Portfolio
-                    let pos_cmd = parse_command("query positions").unwrap();
+                    let pos_cmd = Command::parse_repl("query positions").unwrap();
                     let pos_res = ctx
                         .execute_manual_command(&pos_cmd, Some("BTC"))
                         .await
@@ -126,7 +123,6 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate.clone(),
-                        None,
                         BridgeTelemetry::default(),
                     );
                     ctx.controller
@@ -244,7 +240,6 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
             exec_tx,
             BridgeLiveWaiters::new(),
             ctx.risk_gate(),
-            None,
             BridgeTelemetry::default(),
         );
         (bridge, market_rx)
@@ -371,10 +366,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
         let local = tokio::task::LocalSet::new();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             local.block_on(&rt, async {
-                let registry = VenueRegistry::with_defaults();
-                // Configure Paper offline LiveNode WITH `--max-market-exposure 150000` (Fix 2!)
                 let host = LiveNodeHost::build_paper(
-                    &registry,
                     TraderId::from("TRADER-PAPER-RISK"),
                     Venue::from("HYPERLIQUID"),
                     Money::new(500_000.0, Currency::USDC()),
@@ -403,23 +395,19 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                     .await
                     .expect("Paper fixture quote did not populate Cache");
 
-                    // 1. Opening within $100k limit (`buy 0.01` ~= $500) MUST succeed on Paper
-                    //    (must NOT fail with `Unable to verify active native TWAP exposure`)!
-                    let ok_cmd = parse_command("buy 0.01").unwrap();
+                    let ok_cmd = Command::parse_repl("buy 0.01").unwrap();
                     let ok_res = ctx
                         .execute_manual_command(&ok_cmd, Some("BTC"))
                         .await
                         .expect("Paper opening within max_market_exposure must succeed");
                     assert!(matches!(ok_res.exchange, Some(ExchangeResult::Order(_))));
 
-                    // 2. Opening exceeding $150k limit (`limit buy 4.0 at 50000` = $200k > $150k)
-                    //    MUST still be rejected by RiskAdmissionGate!
-                    let over_cmd = parse_command("limit buy 4.0 at 50000").unwrap();
+                    let over_cmd = Command::parse_repl("limit buy 4.0 50000").unwrap();
                     let err = ctx
                         .execute_manual_command(&over_cmd, Some("BTC"))
                         .await
                         .expect_err("Paper opening exceeding max_market_exposure must be rejected");
-                    assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+                    assert_eq!(err.code, "risk_limit_exceeded", "got: {err:?}");
 
                     // 3. Also verify Paper batch IOC partial fill + canceled remainder (Fix 3):
                     //    FixtureDataClient quotes ask_size = 2.0 BTC; submitting a 2.5 BTC IOC
@@ -442,7 +430,6 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate.clone(),
-                        None,
                         BridgeTelemetry::default(),
                     );
                     ctx.controller
@@ -513,7 +500,6 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let host = LiveNodeHost::build_paper(
-                &VenueRegistry::with_defaults(),
                 TraderId::from("TRADER-PAPER-MANUAL"),
                 Venue::from("HYPERLIQUID"),
                 Money::new(100_000.0, Currency::USDC()),
@@ -554,7 +540,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
                 let submit = async |expression: &str| {
                     let result = ctx
-                        .execute_manual_command(&parse_command(expression).unwrap(), Some("ETH"))
+                        .execute_manual_command(&Command::parse_repl(expression).unwrap(), Some("ETH"))
                         .await
                         .unwrap();
                     let Some(ExchangeResult::Order(order)) = result.exchange else {
@@ -562,7 +548,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     };
                     order
                 };
-                let resting = submit("limit buy 6 at 2900 tif gtc").await;
+                let resting = submit("limit buy 6 2900 --tif gtc").await;
                 assert_eq!(resting.order_status, OrderStatus::Accepted);
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 let current = loop {
@@ -581,12 +567,14 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 );
 
                 let amend =
-                    parse_command(&format!("amend {} at 3001", resting.venue_order_id)).unwrap();
+                    Command::parse_repl(&format!("amend {} --price 3001", resting.venue_order_id))
+                        .unwrap();
                 ctx.execute_manual_command(&amend, Some("ETH"))
                     .await
                     .unwrap();
                 let query =
-                    parse_command(&format!("query order {}", resting.venue_order_id)).unwrap();
+                    Command::parse_repl(&format!("query order {}", resting.venue_order_id))
+                        .unwrap();
                 let read_order = async || {
                     let reply = ctx
                         .execute_manual_command(&query, Some("ETH"))
@@ -675,7 +663,7 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 .expect("Fresh manual ETH quote did not fill the remainder");
                 let filled = read_order().await;
                 assert_eq!(filled.filled_qty, Quantity::from("6.0000"));
-                let fills_query = parse_command("query fills").unwrap();
+                let fills_query = Command::parse_repl("query fills").unwrap();
                 let reply = ctx
                     .execute_manual_command(&fills_query, Some("ETH"))
                     .await

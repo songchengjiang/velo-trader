@@ -1,25 +1,15 @@
-//! Multi-venue plugin layer for `velo-trader`.
-//!
-//! Core runtime layers (`velod`, `cli`, `velo-command`, `velo-runner`) interact with
-//! exchanges strictly through [`VenueRegistry`], [`VenuePlugin`], and [`VenueExtension`],
-//! keeping venue-specific adapters isolated inside this crate.
+//! Direct Hyperliquid adapter and credentials layer for `velo-trader`.
 
 pub mod credentials;
 pub mod error;
-pub mod extension;
 pub mod hyperliquid;
-pub mod plugin;
-pub mod registry;
 
 pub use credentials::{AccountProfile, CredentialsStore, VenueCredentials, VenueEnvironment};
 pub use error::{VenueError, VenueResult};
-pub use extension::{
-    EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueExtension, VenueFundingPayment,
-    VenueMarginMode, VenueMarginSettings, VenueOpenOrder, VenuePositionDetails,
-    VenuePositionProtectionKind, VenuePositionProtectionOrder, VenuePositionSnapshot,
-    VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
+pub use hyperliquid::{
+    DEFAULT_DMS_TIMEOUT_SECS, HyperliquidAdapter, HyperliquidLiveOptions,
+    HyperliquidLiveRegistration, MIN_DMS_TIMEOUT_SECS,
 };
-pub use hyperliquid::{HyperliquidExtension, HyperliquidPlugin};
 pub use nautilus_hyperliquid::{
     common::parse::derive_market_order_limit_price,
     http::models::Cloid,
@@ -30,11 +20,11 @@ pub use nautilus_hyperliquid::{
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };
-pub use plugin::{
-    BookFeedMode, DEFAULT_DMS_TIMEOUT_SECS, MIN_DMS_TIMEOUT_SECS, SimulatedVenueConfig,
-    SimulatedVenueOptions, VenueLiveOptions, VenueLiveRegistration, VenuePlugin,
+pub use velo_venues_core::{
+    BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueActiveAssetData,
+    VenueFundingPayment, VenueMarginMode, VenueMarginSettings, VenueOpenOrder,
+    VenuePositionDetails, VenuePositionSnapshot,
 };
-pub use registry::VenueRegistry;
 
 /// Default market-order slippage buffer (in bps) matching `HyperliquidExecClientConfig`.
 pub const DEFAULT_MARKET_ORDER_SLIPPAGE_BPS: u32 = 50;

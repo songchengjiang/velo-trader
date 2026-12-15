@@ -66,10 +66,6 @@ pub(super) async fn supervise_async(
     let instrument_id = instrument.id();
     let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
     let frozen_flag = Arc::new(AtomicBool::new(false));
-    let live_owner_epoch = backend
-        .live_slot()
-        .map(|slot| slot.ctx.owner_epoch())
-        .unwrap_or(1);
 
     let mut attached_live_strategy = false;
     let startup = {
@@ -95,7 +91,6 @@ pub(super) async fn supervise_async(
             let mut host = AsyncHost::from_handshake(
                 handshake,
                 strategy_id,
-                live_owner_epoch,
                 instrument.clone(),
                 backend.clone(),
                 run_epoch,
@@ -173,8 +168,6 @@ pub(super) async fn supervise_async(
                         }
                     };
                     let ctx = slot.ctx;
-                    let current_owner_epoch = ctx.owner_epoch();
-                    host.owner_epoch = current_owner_epoch;
                     let (market_tx, market_rx) = mpsc::channel(LIVE_MARKET_CHANNEL_CAPACITY);
                     let (bar_tx, bar_rx) = if all_bars.is_empty() {
                         (None, None)
@@ -197,7 +190,6 @@ pub(super) async fn supervise_async(
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
-                        None,
                         telemetry.clone(),
                     );
                     if let Some(tx) = bar_tx {

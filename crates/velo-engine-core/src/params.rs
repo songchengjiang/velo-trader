@@ -22,6 +22,9 @@ pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client
 /// orders can never exceed their risk-approved exposure budget even if quotes move before signing.
 pub const PARAMS_ORDER_LIMIT_PRICE_CAP: &str = "velo_order_limit_price_cap";
 
+/// Optional order expiration timestamp in epoch milliseconds (`expiresAfter`).
+pub const PARAMS_EXPIRES_AFTER_MS: &str = "velo_expires_after_ms";
+
 /// Optional exact decimal percentage override for trailing stop retracement (e.g. `"1.25"`).
 pub const PARAMS_TRAILING_RETRACEMENT_PCT: &str = "trailing_retracement_pct";
 

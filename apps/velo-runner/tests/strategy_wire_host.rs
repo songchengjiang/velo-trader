@@ -324,40 +324,23 @@ export default VeloStrategy({
 #[tokio::test]
 async fn strategy_wire_host_rejects_v1_before_ready_and_runs_v2() {
     use velo_command::strategy::{
-        SmartOrderEvent, StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
-        StrategyTradeResult,
+        StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
     };
 
     let tmp = tempfile::tempdir().unwrap();
-    let strategy_path = tmp.path().join("smart_cap_probe.ts");
+    let strategy_path = tmp.path().join("wire_probe.ts");
     std::fs::write(
         &strategy_path,
         r#"
 export default {
   on_start(_ctx: any) {},
-  on_smart_order_event(ctx: any, ev: any) {
-    ctx.log(`so:${ev.parent.parent_id}:${ev.parent.status}`);
-  },
   on_quote(ctx: any) {
-    try {
-      const algos = ctx.query.algos();
-      ctx.log(`algos_ok:${algos.length}`);
-    } catch (err: any) {
-      ctx.log(`algos_err:${err?.code ?? "unknown"}`);
-    }
-    const cases = [
-      ["chase", () => ctx.trade.chase({ side: "buy", amount: "0.01", target: "50100" })],
-      ["swarm", () => ctx.trade.swarm({ side: "buy", amount: "0.02", slices: 2, duration_ms: 1000 })],
-      ["local_twap", () => ctx.trade.localTwap({ side: "buy", amount: "0.02", slices: 2, duration_ms: 1000 })],
-      ["cancel_algo", () => ctx.trade.cancelAlgo({ parent_id: "ALGO-1" })],
-    ] as const;
-    for (const [name, fn] of cases) {
-      const p = fn();
-      p.then(
-        () => ctx.log(`${name}_ok`),
-        (err: any) => ctx.log(`${name}_err:${err?.code ?? "unknown"}`),
-      );
-    }
+    const orders = ctx.query.orders();
+    ctx.log(`orders_ok:${orders.length}`);
+    ctx.trade.limit({ side: "buy", amount: "0.01", price: "49000" }).then(
+      () => ctx.log("limit_ok"),
+      (err: any) => ctx.log(`limit_err:${err?.code ?? "unknown"}`),
+    );
   },
 };
 "#,
@@ -410,14 +393,13 @@ export default {
             .await
             .unwrap();
 
-        let mut seen_algos_query = false;
+        let mut seen_orders_query = false;
         let mut trade_ids = Vec::new();
-        let mut seen_kinds = Vec::new();
         let logs = loop {
             match reader.read_reply().await.unwrap().expect("reply") {
                 WireReply::Query { id, query } => {
-                    assert!(matches!(query, StrategyQuery::Algos { .. }));
-                    seen_algos_query = true;
+                    assert!(matches!(query, StrategyQuery::Orders { .. }));
+                    seen_orders_query = true;
                     writer
                         .write_request(&WireRequest::QueryResult {
                             id,
@@ -430,26 +412,16 @@ export default {
                 }
                 WireReply::Trade { id, trade, .. } => {
                     trade_ids.push(id);
-                    match trade {
-                        StrategyTrade::Chase { .. } => seen_kinds.push("chase"),
-                        StrategyTrade::Swarm { .. } => seen_kinds.push("swarm"),
-                        StrategyTrade::LocalTwap { .. } => seen_kinds.push("local_twap"),
-                        StrategyTrade::CancelAlgo { .. } => seen_kinds.push("cancel_algo"),
-                        other => panic!("unexpected trade: {other:?}"),
-                    }
+                    assert!(matches!(trade, StrategyTrade::Limit { .. }));
                 }
                 WireReply::Completed { logs } => break logs,
                 other => panic!("unexpected reply: {other:?}"),
             }
         };
-        assert!(seen_algos_query);
-        assert_eq!(
-            seen_kinds,
-            vec!["chase", "swarm", "local_twap", "cancel_algo"]
-        );
-        assert!(logs.contains(&"algos_ok:0".to_owned()), "logs={logs:?}");
+        assert!(seen_orders_query);
+        assert_eq!(trade_ids.len(), 1);
+        assert!(logs.contains(&"orders_ok:0".to_owned()), "logs={logs:?}");
 
-        let mut settle_logs = Vec::new();
         for id in trade_ids {
             writer
                 .write_request(&WireRequest::TradeResult {
@@ -462,56 +434,10 @@ export default {
                 .await
                 .unwrap();
             match reader.read_reply().await.unwrap().expect("Completed") {
-                WireReply::Completed { logs } => settle_logs.extend(logs),
+                WireReply::Completed { logs } => assert!(logs.contains(&"limit_ok".to_owned())),
                 other => panic!("expected Completed, got {other:?}"),
             }
         }
-        assert!(settle_logs.contains(&"chase_ok".to_owned()));
-        assert!(settle_logs.contains(&"swarm_ok".to_owned()));
-        assert!(settle_logs.contains(&"local_twap_ok".to_owned()));
-        assert!(settle_logs.contains(&"cancel_algo_ok".to_owned()));
-
-        // Deliver a typed SmartOrderUpdated event -> reaches on_smart_order_event!
-        let summary = velo_command::protocol::SmartOrderSummary {
-            parent_id: "ALGO-99".to_owned(),
-            kind: "chase".to_owned(),
-            account_id: "ACC-1".to_owned(),
-            instrument_id: instrument_id.to_string(),
-            side: OrderSide::Buy,
-            reduce_only: false,
-            status: "active".to_owned(),
-            total_qty: rust_decimal::Decimal::ONE,
-            filled_qty: rust_decimal::Decimal::ZERO,
-            remaining_qty: rust_decimal::Decimal::ONE,
-            slice_index: 0,
-            total_slices: None,
-            price_bound: None,
-            deadline_ms: None,
-            active_child_id: None,
-            seed: 1,
-            owner_epoch: 1,
-            run_epoch: 1,
-            owner_strategy_id: Some("VELO-STRAT-probe".to_owned()),
-            created_at_ms: 100,
-            updated_at_ms: 100,
-            last_error: None,
-        };
-        writer
-            .write_request(&WireRequest::Execution(Box::new(
-                StrategyExecutionEvent::SmartOrderUpdated(Box::new(SmartOrderEvent {
-                    strategy_id: nautilus_model::identifiers::StrategyId::from("VELO-STRAT-probe"),
-                    instrument_id,
-                    parent: summary,
-                })),
-            )))
-            .await
-            .unwrap();
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed {
-                logs: vec!["so:ALGO-99:active".to_owned()],
-            })
-        );
 
         writer.write_request(&WireRequest::Stop).await.unwrap();
         let _ = reader.read_reply().await.unwrap();

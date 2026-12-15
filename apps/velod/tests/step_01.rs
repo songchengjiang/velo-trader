@@ -56,7 +56,7 @@ fn invalid_configuration_never_becomes_ready() {
     );
     assert_rejected(
         Command::new(program).args(["--environment", "testnet", "--execute"]),
-        "connect",
+        "--live",
     );
     assert_rejected(
         Command::new(program).args(["--environment", "paper", "--ws-action-inflight", "10"]),
@@ -78,7 +78,7 @@ fn removed_execute_flag_fails_with_migration_guidance_and_is_absent_from_help() 
         assert!(
             stderr.contains("removed_flag")
                 && stderr.contains("--execute")
-                && stderr.contains("connect"),
+                && stderr.contains("--live"),
             "unexpected stderr for {args:?}: {stderr}"
         );
         assert!(output.stdout.is_empty());

@@ -12,12 +12,16 @@ use nautilus_model::{
 };
 use tokio::time::timeout;
 use velo_command::{
-    dsl::MarginMode,
-    protocol::{CommandError, PositionDetails},
+    command::MarginMode,
+    protocol::{BookLevel, BookSnapshotResult, CommandError, PositionDetails},
 };
-use velo_engine_core::risk_gate::remaining_quote_freshness;
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, order_to_status_report, venue_err_to_cmd};
+
+fn quote_is_fresh(quote: &QuoteTick, now_ns: u64, budget: std::time::Duration) -> bool {
+    let age_ns = now_ns.saturating_sub(quote.ts_event.as_u64());
+    u128::from(age_ns) <= budget.as_nanos()
+}
 
 impl LiveNodeContext {
     /// Resolves an instrument by exact `InstrumentId` or symbol (e.g. `"BTC"` or `"BTC-USD-PERP"`).
@@ -49,8 +53,7 @@ impl LiveNodeContext {
     }
 
     /// Reads a quote strictly from the in-memory `Cache` without performing any venue HTTP REST
-    /// fallback. Returns `quote_unavailable` when absent or `quote_stale` when outside the
-    /// configured freshness budget.
+    /// fallback. Returns `quote_unavailable` when absent or `quote_stale` when expired.
     pub fn cached_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
         let quote = self
             .cache
@@ -68,11 +71,11 @@ impl LiveNodeContext {
             })?;
         if let Some(budget) = self.risk_gate.price_freshness_budget() {
             let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
-            if let Err(reason) = remaining_quote_freshness(&quote, now_ns, budget) {
+            if !quote_is_fresh(&quote, now_ns, budget) {
                 return Err(CommandError::new(
                     "quote_stale",
                     format!(
-                        "Cached quote for {} is stale ({reason}); refusing strategy REST fallback",
+                        "Cached quote for {} is stale; refusing strategy REST fallback",
                         instrument.id()
                     ),
                 ));
@@ -85,13 +88,10 @@ impl LiveNodeContext {
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
         let cached = self.cache.borrow().quote(&instrument.id()).copied();
         if let Some(quote) = cached {
-            let is_fresh = self
-                .risk_gate
-                .price_freshness_budget()
-                .is_some_and(|budget| {
-                    let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
-                    remaining_quote_freshness(&quote, now_ns, budget).is_ok()
-                });
+            let is_fresh = self.risk_gate.price_freshness_budget().is_none_or(|budget| {
+                let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+                quote_is_fresh(&quote, now_ns, budget)
+            });
             if is_fresh {
                 return Ok(quote);
             }
@@ -101,16 +101,76 @@ impl LiveNodeContext {
         Ok(quote)
     }
 
-    /// Requests a one-shot quote snapshot directly from the venue.
     pub async fn query_venue_quote(
         &self,
         instrument: &InstrumentAny,
     ) -> Result<QuoteTick, CommandError> {
-        let ext = self.require_extension(instrument.id().venue)?;
-        timeout(VENUE_QUERY_TIMEOUT, ext.query_quote(instrument))
+        let adapter = self.require_adapter()?;
+        timeout(VENUE_QUERY_TIMEOUT, adapter.query_quote(instrument))
             .await
             .map_err(|_| CommandError::new("market_data_unavailable", "Quote query timed out"))?
             .map_err(venue_err_to_cmd)
+    }
+
+    /// Reads top-`depth` L2 order book levels from the in-memory `Cache` (falling back to top-of-book
+    /// `QuoteTick` when full L2 book isn't populated).
+    pub fn query_book_from_cache(
+        &self,
+        instrument: &InstrumentAny,
+        depth: usize,
+    ) -> Result<BookSnapshotResult, CommandError> {
+        let id = instrument.id();
+        let depth = depth.clamp(1, 50);
+        let cache = self.cache.borrow();
+        if let Some(book) = cache.order_book(&id) {
+            let size_prec = instrument.size_precision();
+            let bids = book
+                .bids(Some(depth))
+                .map(|lvl| BookLevel {
+                    price: lvl.price.value,
+                    size: nautilus_model::types::Quantity::from_decimal_dp(
+                        lvl.size_decimal(),
+                        size_prec,
+                    )
+                    .unwrap_or_else(|_| nautilus_model::types::Quantity::zero(size_prec)),
+                })
+                .collect();
+            let asks = book
+                .asks(Some(depth))
+                .map(|lvl| BookLevel {
+                    price: lvl.price.value,
+                    size: nautilus_model::types::Quantity::from_decimal_dp(
+                        lvl.size_decimal(),
+                        size_prec,
+                    )
+                    .unwrap_or_else(|_| nautilus_model::types::Quantity::zero(size_prec)),
+                })
+                .collect();
+            return Ok(BookSnapshotResult {
+                instrument: id,
+                bids,
+                asks,
+                ts_event: book.ts_last.as_u64(),
+            });
+        }
+        if let Some(q) = cache.quote(&id) {
+            return Ok(BookSnapshotResult {
+                instrument: id,
+                bids: vec![BookLevel {
+                    price: q.bid_price,
+                    size: q.bid_size,
+                }],
+                asks: vec![BookLevel {
+                    price: q.ask_price,
+                    size: q.ask_size,
+                }],
+                ts_event: q.ts_event.as_u64(),
+            });
+        }
+        Err(CommandError::new(
+            "market_data_unavailable",
+            format!("No cached order book or quote available for {id}"),
+        ))
     }
 
     pub(super) async fn query_account(&self) -> Result<AccountState, CommandError> {
@@ -122,6 +182,9 @@ impl LiveNodeContext {
             .await
             .map_err(|err| CommandError::new("exchange_query_failed", err))?
             .ok_or_else(|| CommandError::new("account_not_configured", "No account snapshot"))?;
+        if let Some(total) = state.balances.first().map(|b| b.total.as_decimal()) {
+            self.risk_gate.on_equity_update(total);
+        }
         self.portfolio.borrow_mut().update_account(&state);
         Ok(state)
     }
@@ -153,8 +216,8 @@ impl LiveNodeContext {
         &self,
         instrument: Option<&InstrumentAny>,
     ) -> Result<Vec<PositionDetails>, CommandError> {
+        let adapter = self.require_adapter()?;
         let venue = instrument.map_or(self.primary_venue, |inst| inst.id().venue);
-        let ext = self.require_extension(venue)?;
         let instruments = match instrument {
             Some(inst) => vec![inst.clone()],
             None => self
@@ -167,7 +230,7 @@ impl LiveNodeContext {
         };
         let details = timeout(
             VENUE_QUERY_TIMEOUT,
-            ext.query_position_details(instrument, &instruments),
+            adapter.query_position_details(instrument, &instruments),
         )
         .await
         .map_err(|_| CommandError::new("exchange_query_timeout", "Position query timed out"))?
@@ -232,8 +295,12 @@ impl LiveNodeContext {
         &self,
         instrument_id: Option<InstrumentId>,
     ) -> Vec<OrderStatusReport> {
-        self.risk_gate
-            .open_order_reports(&self.cache.borrow(), self.account_id, instrument_id)
+        let cache = self.cache.borrow();
+        cache
+            .orders_open(None, instrument_id.as_ref(), None, None, None)
+            .into_iter()
+            .filter_map(|o| order_to_status_report(&o, self.account_id))
+            .collect()
     }
 
     fn check_account_row(
@@ -262,8 +329,8 @@ impl LiveNodeContext {
         if !self.live_execution_enabled {
             return Ok(self.query_order_from_cache(id));
         }
-        let ext = self.require_extension(self.primary_venue)?;
-        let Some(status) = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_status(id))
+        let adapter = self.require_adapter()?;
+        let Some(status) = timeout(VENUE_QUERY_TIMEOUT, adapter.query_order_status(id))
             .await
             .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
             .map_err(venue_err_to_cmd)?
@@ -272,27 +339,6 @@ impl LiveNodeContext {
         };
         self.check_account_row(status.account_id, status.instrument_id, scope)?;
         Ok(Some(status))
-    }
-
-    pub(super) async fn query_order_history(
-        &self,
-        scope: Option<InstrumentId>,
-    ) -> Result<Vec<OrderStatusReport>, CommandError> {
-        if !self.live_execution_enabled {
-            return Ok(self.query_order_history_from_cache(scope));
-        }
-        let ext = self.require_extension(self.primary_venue)?;
-        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_history(scope))
-            .await
-            .map_err(|_| {
-                CommandError::new("exchange_query_timeout", "Order history query timed out")
-            })?
-            .map_err(venue_err_to_cmd)?;
-        for row in &rows {
-            self.check_account_row(row.account_id, row.instrument_id, scope)?;
-        }
-        rows.sort_by_key(|r| (r.ts_last, r.instrument_id, r.venue_order_id));
-        Ok(rows)
     }
 
     pub(super) async fn query_fills(
@@ -304,8 +350,8 @@ impl LiveNodeContext {
         if !self.live_execution_enabled {
             return Ok(self.query_fills_from_cache(scope, start, end));
         }
-        let ext = self.require_extension(self.primary_venue)?;
-        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_fills(scope, start, end))
+        let adapter = self.require_adapter()?;
+        let mut rows = timeout(VENUE_QUERY_TIMEOUT, adapter.query_fills(scope, start, end))
             .await
             .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))?
             .map_err(venue_err_to_cmd)?;
@@ -338,20 +384,6 @@ impl LiveNodeContext {
             .into_iter()
             .find(|o| o.venue_order_id() == Some(vid))
             .and_then(|o| self.recovered_order_report(&o))
-    }
-
-    pub(super) fn query_order_history_from_cache(
-        &self,
-        instrument_id: Option<InstrumentId>,
-    ) -> Vec<OrderStatusReport> {
-        let cache = self.cache.borrow();
-        let mut out: Vec<OrderStatusReport> = cache
-            .orders(None, instrument_id.as_ref(), None, None, None)
-            .into_iter()
-            .filter_map(|o| self.recovered_order_report(&o))
-            .collect();
-        out.sort_by_key(|r| r.ts_last);
-        out
     }
 
     pub(super) fn query_fills_from_cache(

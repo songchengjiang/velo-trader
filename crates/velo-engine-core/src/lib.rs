@@ -11,10 +11,6 @@ pub mod manual_desk;
 pub mod order_planner;
 pub mod params;
 pub mod risk_gate;
-pub mod risk_store;
 pub mod strategy_staging;
 
-pub use risk_store::{
-    AccountRiskSettings, NukeStartupStatus, OrderIntentStore, OrderListStageToken, RiskLimitUpdate,
-    RiskStateStore,
-};
+pub use velo_storage::{AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit};

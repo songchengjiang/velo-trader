@@ -24,9 +24,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_live::node::LiveNodeBuilder;
 use nautilus_model::{
-    enums::{AccountType, OmsType, OrderSide, TimeInForce},
+    enums::{OrderSide, TimeInForce},
     identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::Instrument,
     orders::{MarketOrder, OrderAny},
@@ -36,21 +35,21 @@ use parquet::arrow::ArrowWriter;
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 use velo_command::{
-    dsl::compile as parse_command,
+    command::Command,
     protocol::{BacktestSummary, ExchangeResult, ReplayState},
     strategy::StrategyExecutionEvent,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_venues::{
-    HyperliquidPlugin, SimulatedVenueConfig, SimulatedVenueOptions, VenueCredentials,
-    VenueLiveOptions, VenueLiveRegistration, VenuePlugin, VenueRegistry, VenueResult,
-};
 use velod::{
-    backtest_host::{BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy, MountedHandler},
+    backtest_host::{
+        BacktestHostHandle, BacktestRunConfig, BacktestRunMode, MountedBacktestStrategy,
+        MountedHandler,
+    },
     bridge::{
         BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeSubscriptions,
         BridgeTelemetry, BufferedStrategyCommand,
     },
+    engine_adapters::{ReplayBacktestSource, simulated_venue_spec_for_hyperliquid},
     risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
 };
 
@@ -199,8 +198,13 @@ fn make_market_buy(
         risk: vec![ProposedRiskOrder {
             client_order_id,
             instrument_id,
+            strategy_id: Some(strategy_id),
+            side: OrderSide::Buy,
+            price: nautilus_model::types::Price::from("0.0"),
+            quantity: Quantity::from(qty).as_decimal(),
             reduce_only: false,
             notional: Some(notional),
+            is_resting_limit: false,
         }],
     }
 }
@@ -335,13 +339,15 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         frame_idx: 0,
     };
 
-    let registry = VenueRegistry::with_defaults();
-    let risk_gate =
-        RiskAdmissionGate::in_memory(Some(Decimal::from(10_000)), Some(Decimal::from(22_000)));
+    let risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        max_order_notional: Some(Decimal::from(10_000)),
+        max_market_exposure: Some(Decimal::from(22_000)),
+        ..Default::default()
+    })
+    .unwrap();
     let telemetry = BridgeTelemetry::default();
 
     let mut handle = velod::engine_adapters::spawn_backtest_host(
-        &registry,
         decoder,
         BacktestRunConfig {
             job_id: 1,
@@ -367,7 +373,6 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
                     handler: Box::new(handler),
                 },
                 telemetry: telemetry.clone(),
-                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )
@@ -452,7 +457,7 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
             ],
         );
         let summary = run_drawdown_fixture(
-            &VenueRegistry::with_defaults(),
+            false,
             parquet,
             vec![(
                 0,
@@ -474,42 +479,6 @@ fn backtest_drawdown_counts_intrachunk_price_changes() {
     );
 }
 
-#[derive(Debug)]
-struct ZeroFeeFixtureVenue;
-
-impl VenuePlugin for ZeroFeeFixtureVenue {
-    fn venue(&self) -> Venue {
-        Venue::from("HYPERLIQUID")
-    }
-
-    fn default_oms_type(&self) -> OmsType {
-        OmsType::Netting
-    }
-
-    fn default_account_type(&self) -> AccountType {
-        AccountType::Margin
-    }
-
-    fn register_live_clients(
-        &self,
-        _builder: LiveNodeBuilder,
-        _creds: Option<&VenueCredentials>,
-        _opts: &VenueLiveOptions,
-    ) -> VenueResult<VenueLiveRegistration> {
-        unreachable!("drawdown fixture only runs in backtest")
-    }
-
-    fn build_simulated_venue(
-        &self,
-        opts: &SimulatedVenueOptions,
-    ) -> VenueResult<SimulatedVenueConfig> {
-        let mut config = HyperliquidPlugin::new().build_simulated_venue(opts)?;
-        config.maker_fee = Decimal::ZERO;
-        config.taker_fee = Decimal::ZERO;
-        Ok(config)
-    }
-}
-
 #[test]
 fn backtest_drawdown_revalues_after_fills_at_the_same_quote() {
     let dir = TempDir::new().unwrap();
@@ -518,10 +487,8 @@ fn backtest_drawdown_revalues_after_fills_at_the_same_quote() {
         "drawdown-unchanged-mark.parquet",
         &[1000, 1001, 1002].map(|t| (t, "50000.0", "50001.0")),
     );
-    let mut registry = VenueRegistry::new();
-    registry.register(Arc::new(ZeroFeeFixtureVenue));
     let summary = run_drawdown_fixture(
-        &registry,
+        true,
         parquet,
         vec![
             (
@@ -544,7 +511,7 @@ fn backtest_drawdown_revalues_after_fills_at_the_same_quote() {
 }
 
 fn run_drawdown_fixture(
-    registry: &VenueRegistry,
+    zero_fees: bool,
     parquet: PathBuf,
     orders_on_frame: Vec<(usize, String, String, Decimal)>,
 ) -> BacktestSummary {
@@ -561,9 +528,15 @@ fn run_drawdown_fixture(
         orders_on_frame,
         frame_idx: 0,
     };
-    let mut handle = velod::engine_adapters::spawn_backtest_host(
-        registry,
-        decoder,
+    let initial_balance = Money::new(100_000.0, Currency::USDC());
+    let mut spec = simulated_venue_spec_for_hyperliquid(initial_balance).unwrap();
+    if zero_fees {
+        spec.maker_fee = Decimal::ZERO;
+        spec.taker_fee = Decimal::ZERO;
+    }
+    let mut handle = BacktestHostHandle::spawn(
+        spec,
+        ReplayBacktestSource::new(decoder),
         BacktestRunConfig {
             job_id: 3,
             trader_id,
@@ -571,10 +544,10 @@ fn run_drawdown_fixture(
             parquet_path: parquet,
             from_ms: 1000,
             to_ms: 3000,
-            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            initial_balance,
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 5 },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id,
                 handler: MountedHandler::Ready {
@@ -588,7 +561,6 @@ fn run_drawdown_fixture(
                     handler: Box::new(handler),
                 },
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )
@@ -615,10 +587,8 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
     );
 
     let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
-    let registry = VenueRegistry::with_defaults();
 
     let mut handle = velod::engine_adapters::spawn_backtest_host(
-        &registry,
         decoder,
         BacktestRunConfig {
             job_id: 2,
@@ -632,7 +602,7 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
             mode: BacktestRunMode::Replay {
                 speed: Decimal::ONE,
             },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: vec![],
         },
     )
@@ -659,7 +629,7 @@ async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() 
     );
 
     // Insert interactive manual market buy order while paused!
-    let buy_cmd = parse_command("buy 0.1").unwrap();
+    let buy_cmd = Command::parse_repl("buy 0.1").unwrap();
     let buy_res = handle
         .execute_manual_command(buy_cmd, Some("BTC".to_owned()))
         .await
@@ -785,7 +755,6 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
 
     let accepted_count = Arc::new(AtomicUsize::new(0));
     let filled_count = Arc::new(AtomicUsize::new(0));
-    let registry = VenueRegistry::with_defaults();
     let handler = BatchTestHandler {
         submitted: false,
         trader_id,
@@ -796,7 +765,6 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
     };
 
     let mut handle = velod::engine_adapters::spawn_backtest_host(
-        &registry,
         decoder,
         BacktestRunConfig {
             job_id: 3,
@@ -808,7 +776,7 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
             initial_balance: Money::new(100_000.0, Currency::USDC()),
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 4 },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: sid,
                 handler: MountedHandler::Ready {
@@ -822,7 +790,6 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
                     handler: Box::new(handler),
                 },
                 telemetry: BridgeTelemetry::default(),
-                activation_gate: velod::bridge::MountActivationGate::committed(),
             }],
         },
     )

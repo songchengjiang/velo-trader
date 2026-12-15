@@ -54,7 +54,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use tokio::sync::{mpsc, oneshot, watch};
 use ustr::Ustr;
 use velo_command::{
-    dsl::{Action, CompiledCommand},
+    command::Command,
     protocol::{
         BacktestSummary, CancelBatchItem, CancelBatchResult, CancelBatchStatus, CancelResult,
         CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
@@ -495,7 +495,7 @@ pub enum BacktestControl {
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
     ManualCommand {
-        command: CompiledCommand,
+        command: Command,
         instrument: Option<String>,
         reply: oneshot::Sender<Result<CommandResult, CommandError>>,
     },
@@ -771,7 +771,7 @@ impl BacktestHostHandle {
 
     pub async fn execute_manual_command(
         &self,
-        command: CompiledCommand,
+        command: Command,
         instrument: Option<String>,
     ) -> Result<CommandResult, CommandError> {
         let (tx, rx) = oneshot::channel();
@@ -923,9 +923,12 @@ fn run_engine_thread(
 
     // Pre-roll moves the kernel clock but cannot advance the active decision clock.
     // Admission and every deferred desk action share this engine-thread timestamp.
+    // Start each fresh BacktestEngine run with a clean exposure ledger (shared across consecutive Replay runs).
+    cfg.risk_gate.sync_from_snapshot(&[], &[]);
+
     let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
     let control_time = Rc::new(Cell::new(window_open));
-    let manual_desk = VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone(), None);
+    let manual_desk = VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone());
     engine.add_strategy(manual_desk.with_replay(
         instruments.iter().map(Instrument::id),
         cfg.latency_ms,
@@ -1348,8 +1351,7 @@ fn run_engine_thread(
                             reply,
                         } => {
                             let selected = command
-                                .instrument
-                                .as_deref()
+                                .explicit_symbol()
                                 .or(inst_q.as_deref())
                                 .and_then(|q| {
                                     instruments.iter().find(|inst| {
@@ -1357,7 +1359,7 @@ fn run_engine_thread(
                                     })
                                 });
                             if selected.is_none()
-                                && !matches!(command.action, Action::Halt | Action::Resume)
+                                && !matches!(command, Command::Halt | Command::Resume)
                             {
                                 let _ = reply.send(Err(CommandError::new(
                                     "instrument_required",
@@ -1944,10 +1946,10 @@ fn execute_backtest_manual_command(
     instrument: &InstrumentAny,
     risk_gate: &RiskAdmissionGate,
     decision: UnixNanos,
-    command: &CompiledCommand,
+    command: &Command,
     instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
-    if let Some(query) = command.instrument.as_deref().or(instrument_query) {
+    if let Some(query) = command.explicit_symbol().or(instrument_query) {
         validate_historical_instrument(instrument, query)?;
     }
     let mut result = CommandResult {
@@ -1958,18 +1960,18 @@ fn execute_backtest_manual_command(
         exchange: None,
     };
 
-    match &command.action {
-        Action::Halt => {
+    match command {
+        Command::Halt => {
             let status = risk_gate.set_paused(true, Some(&engine.kernel().risk_engine))?;
             result.exchange = Some(ExchangeResult::RiskStatus(status));
             return Ok(result);
         }
-        Action::Resume => {
+        Command::Resume => {
             let status = risk_gate.set_paused(false, Some(&engine.kernel().risk_engine))?;
             result.exchange = Some(ExchangeResult::RiskStatus(status));
             return Ok(result);
         }
-        Action::Cancel { order_id } => {
+        Command::Cancel { order_id, .. } => {
             let kernel = engine.kernel();
             let cid = ClientOrderId::from(order_id.as_str());
             let order = {
@@ -2026,7 +2028,7 @@ fn execute_backtest_manual_command(
             }));
             return Ok(result);
         }
-        Action::CancelAll => {
+        Command::CancelAll { .. } => {
             let kernel = engine.kernel();
             let mut batch = {
                 let cache = kernel.cache.borrow();
@@ -2096,7 +2098,7 @@ fn execute_backtest_manual_command(
         ts_init: decision,
     };
 
-    let planned = OrderPlanner::plan(command, &plan_ctx)?;
+    let planned = OrderPlanner::plan_command(command, &plan_ctx)?;
     let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
     match planned {
         PlannedSubmission::Single {
@@ -2104,10 +2106,7 @@ fn execute_backtest_manual_command(
             params,
             risk,
         } => {
-            {
-                let cache = kernel.cache.borrow();
-                risk_gate.admit(&cache, &risk)?;
-            }
+            risk_gate.admit(&risk)?;
             // A replay receipt confirms admission only. The desk owns the
             // initialized order until its target market becomes eligible.
             let report = crate::backtest_strategy_core::order_to_status_report(
@@ -2131,10 +2130,7 @@ fn execute_backtest_manual_command(
             params,
             risk,
         } => {
-            {
-                let cache = kernel.cache.borrow();
-                risk_gate.admit(&cache, &risk)?;
-            }
+            risk_gate.admit(&risk)?;
             let account = AccountId::from(format!("{venue}-001").as_str());
             let reports = orders
                 .iter()
@@ -2404,7 +2400,7 @@ mod return_stats_tests {
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
             },
-            risk_gate: RiskAdmissionGate::in_memory(None, None),
+            risk_gate: RiskAdmissionGate::in_memory(),
             strategies: Vec::new(),
         }
     }

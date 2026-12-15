@@ -95,35 +95,22 @@ fn spawn_ready_watcher(
 
                     let state = ready_ctx.node_handle.state();
                     if state == NodeState::Running {
-                        // Keep every connection edge across the first read and the
-                        // asynchronous SQLite restore barrier, including close + reopen.
                         let recovery_lease = ready_ctx.recovery_gate.as_ref().map(|gate| (gate, gate.state().generation));
                         changes = ready_ctx.connection_gate.as_ref().map(|gate| gate.subscribe());
-                        let instrument_ids: Vec<InstrumentId> = {
-                            let cache = ready_ctx.cache.borrow();
-                            cache
-                                .instruments(&ready_ctx.primary_venue, None)
-                                .into_iter()
-                                .map(Instrument::id)
-                                .collect()
-                        };
                         // Arm the fail-closed account reconciliation latch synchronously BEFORE
                         // any reconciliation `.await` or readiness signal so opening orders are
-                        // strictly blocked (via `RiskAdmissionGate`, `opening_gate`, and
-                        // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
-                        // remain available as soon as `recovery_gate` opens.
+                        // strictly blocked while `reduce_only` and `cancel` remain available once
+                        // `recovery_gate` opens.
                         if ready_ctx.live_execution_enabled {
-                            if ready_ctx.extension(None).is_some() {
-                                ready_ctx.risk_gate.set_orphan_reconcile_required(true);
+                            if ready_ctx.adapter.is_some() {
+                                ready_ctx.risk_gate.set_reconcile_blocking(true);
                             }
-                            if ready_ctx.risk_gate.account_reconcile_blocking() {
+                            if ready_ctx.risk_gate.reconcile_blocking() {
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
                             }
                         }
-                        ready_ctx
-                            .risk_gate
-                            .sync_to_risk_engine(&ready_ctx.risk_engine, &instrument_ids);
+                        ready_ctx.risk_gate.sync_to_risk_engine(&ready_ctx.risk_engine);
 
                         // Drive startup terminal `order_intents` cleanup AND initial account
                         // reconciliation together inside a bounded inline grace window strictly
@@ -195,7 +182,7 @@ fn spawn_ready_watcher(
                             // responds — clearing the fail-closed block and transitioning
                             // `RecoveryStatus` to `Ready` without requiring a daemon restart.
                             let mut retry_backoff = Duration::from_millis(200);
-                            while ready_ctx.risk_gate.account_reconcile_blocking() {
+                            while ready_ctx.risk_gate.reconcile_blocking() {
                                 if matches!(
                                     ready_ctx.node_handle.state(),
                                     NodeState::ShuttingDown | NodeState::Stopped
@@ -237,7 +224,7 @@ fn spawn_ready_watcher(
                 }
             }
         }
-        if ready_ctx.live_execution_enabled && !ready_ctx.extensions.is_empty() {
+        if ready_ctx.live_execution_enabled && ready_ctx.adapter.is_some() {
             tokio::select! {
                 biased;
                 () = wait_watcher_cancel(&mut cancel_rx) => {},
@@ -268,7 +255,7 @@ async fn monitor_live_account(
                     break;
                 }
                 if !ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
-                    ctx.risk_gate.set_orphan_reconcile_required(true);
+                    ctx.risk_gate.set_reconcile_blocking(true);
                     pending_reconnect_sync = true;
                     retry_at = Instant::now();
                 }

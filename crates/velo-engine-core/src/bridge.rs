@@ -63,7 +63,6 @@ use velo_command::{protocol::CommandError, strategy::StrategyExecutionEvent};
 use crate::{
     manual_desk::{ManualActionAck, ManualOrderAck},
     risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
-    risk_store::OrderIntentStore,
 };
 
 /// Market data subscriptions declared by a TS strategy instance.
@@ -481,7 +480,6 @@ pub struct VeloStrategyBridge {
     warming_up: bool,
     mode: BridgeMode,
     risk_gate: RiskAdmissionGate,
-    intent_store: Option<Arc<dyn OrderIntentStore>>,
     telemetry: BridgeTelemetry,
 }
 
@@ -498,10 +496,6 @@ impl fmt::Debug for VeloStrategyBridge {
 impl VeloStrategyBridge {
     /// Creates a new live/paper `VeloStrategyBridge` ready for `Controller::create_strategy(bridge, true)`.
     #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep the public live bridge constructor source-compatible"
-    )]
     pub fn new_live(
         strategy_id: StrategyId,
         subscriptions: BridgeSubscriptions,
@@ -509,7 +503,6 @@ impl VeloStrategyBridge {
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
         risk_gate: RiskAdmissionGate,
-        intent_store: Option<Arc<dyn OrderIntentStore>>,
         telemetry: BridgeTelemetry,
     ) -> Self {
         let config = StrategyConfig {
@@ -530,7 +523,6 @@ impl VeloStrategyBridge {
                 waiters,
             },
             risk_gate,
-            intent_store,
             telemetry,
         }
     }
@@ -614,7 +606,6 @@ impl VeloStrategyBridge {
                 faulted: false,
             },
             risk_gate,
-            intent_store: None,
             telemetry,
         }
     }
@@ -751,12 +742,6 @@ impl VeloStrategyBridge {
         for &cid in &cids {
             receivers.push((cid, waiters.register_order(cid)));
         }
-        let _intent_list_guard = self.intent_store.as_ref().and_then(|store| {
-            orders
-                .first()
-                .and_then(Order::order_list_id)
-                .map(|list_id| store.stage_order_list(list_id, orders.len()))
-        });
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
             for cid in &cids {
@@ -964,9 +949,6 @@ impl VeloStrategyBridge {
                     "Order reached terminal state while modify was pending".to_owned(),
                 ),
             );
-        }
-        if let Some(store) = &self.intent_store {
-            let _ = store.remove_order_intent(client_order_id);
         }
     }
 
@@ -1199,7 +1181,6 @@ impl VeloStrategyBridge {
             return;
         }
 
-        let cache_rc = DataActorNative::cache_rc(self);
         let latency_ns = match &self.mode {
             BridgeMode::Backtest {
                 latency_ns,
@@ -1214,20 +1195,12 @@ impl VeloStrategyBridge {
             // Check & reserve risk for order-creating commands BEFORE buffering into next_frame_buffer
             let (risk_check, cmd_cids) = match &cmd {
                 BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
-                    let cache = cache_rc.borrow();
-                    (
-                        self.risk_gate.admit_with_leg_count(&cache, risk, 1),
-                        vec![order.client_order_id()],
-                    )
+                    (self.risk_gate.admit(risk), vec![order.client_order_id()])
                 }
-                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
-                    let cache = cache_rc.borrow();
-                    (
-                        self.risk_gate
-                            .admit_with_leg_count(&cache, risk, orders.len()),
-                        orders.iter().map(Order::client_order_id).collect(),
-                    )
-                }
+                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => (
+                    self.risk_gate.admit(risk),
+                    orders.iter().map(Order::client_order_id).collect(),
+                ),
                 _ => (Ok(()), Vec::new()),
             };
             if let Err(err) = risk_check {
@@ -1695,7 +1668,6 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_accepted(&mut self, event: OrderAccepted) {
-        self.risk_gate.release(&event.client_order_id);
         let is_immediate_tif = DataActorNative::cache_rc(self)
             .borrow()
             .order(&event.client_order_id)
@@ -1739,6 +1711,14 @@ nautilus_strategy!(VeloStrategyBridge, {
                     ),
                 )
             });
+        self.risk_gate.on_order_filled(
+            &event.client_order_id,
+            event.instrument_id,
+            event.order_side,
+            event.last_qty.as_decimal(),
+            event.last_px.as_decimal(),
+            is_closed,
+        );
         if is_closed {
             self.cleanup_terminal(&event.client_order_id);
         }
@@ -1821,78 +1801,36 @@ nautilus_strategy!(VeloStrategyBridge, {
     }
 
     fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
-        if let Some(command_id) = event.causation_id {
-            self.risk_gate
-                .bind_amend_command_id(&event.client_order_id, command_id);
-            if let BridgeMode::Live { waiters, .. } = &self.mode {
-                waiters.bind_modify_command_id(&event.client_order_id, command_id);
-            }
+        if let Some(command_id) = event.causation_id
+            && let BridgeMode::Live { waiters, .. } = &self.mode
+        {
+            waiters.bind_modify_command_id(&event.client_order_id, command_id);
         }
     }
 
     fn on_order_updated(&mut self, event: OrderUpdated) {
-        match self.risk_gate.try_release_amend_overlap_for_update(&event) {
-            crate::risk_gate::AmendEventMatch::Matched => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify(&event.client_order_id, ManualActionAck::Confirmed);
-                }
-            }
-            crate::risk_gate::AmendEventMatch::Mismatch => {}
-            crate::risk_gate::AmendEventMatch::NoReservation => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify_for_update(&event);
-                }
-            }
+        let remaining_qty = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&event.client_order_id)
+            .map(|o| o.leaves_qty().as_decimal());
+        self.risk_gate
+            .on_order_updated(&event.client_order_id, event.price, remaining_qty);
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_modify_for_update(&event);
         }
     }
 
     fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
         let ack = ManualActionAck::Rejected(event.reason.to_string());
-        match self.risk_gate.try_release_amend_overlap_for_reject(
-            &event.client_order_id,
-            event.causation_id,
-            event.venue_order_id,
-        ) {
-            crate::risk_gate::AmendEventMatch::Matched => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify(&event.client_order_id, ack);
-                }
-            }
-            crate::risk_gate::AmendEventMatch::Mismatch => {}
-            crate::risk_gate::AmendEventMatch::NoReservation => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify_for_reject(
-                        &event.client_order_id,
-                        event.causation_id,
-                        ack,
-                    );
-                }
-            }
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_modify_for_reject(&event.client_order_id, event.causation_id, ack);
         }
     }
 
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
         let ack = ManualActionAck::Rejected(event.reason.to_string());
-        match self.risk_gate.try_release_amend_overlap_for_reject(
-            &event.client_order_id,
-            event.causation_id,
-            event.venue_order_id,
-        ) {
-            crate::risk_gate::AmendEventMatch::Matched => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify(&event.client_order_id, ack);
-                }
-            }
-            crate::risk_gate::AmendEventMatch::Mismatch => {}
-            crate::risk_gate::AmendEventMatch::NoReservation => {
-                if let BridgeMode::Live { waiters, .. } = &self.mode {
-                    waiters.resolve_modify_for_reject(
-                        &event.client_order_id,
-                        event.causation_id,
-                        ack,
-                    );
-                }
-            }
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_modify_for_reject(&event.client_order_id, event.causation_id, ack);
         }
     }
 
@@ -2003,8 +1941,7 @@ mod tests {
             market_tx,
             exec_tx,
             BridgeLiveWaiters::new(),
-            RiskAdmissionGate::in_memory(None, None),
-            None,
+            RiskAdmissionGate::in_memory(),
             telemetry.clone(),
         )
         .with_live_bar_sender(bar_tx);
@@ -2074,8 +2011,7 @@ mod tests {
             market_tx,
             exec_tx,
             BridgeLiveWaiters::new(),
-            RiskAdmissionGate::in_memory(None, None),
-            None,
+            RiskAdmissionGate::in_memory(),
             telemetry.clone(),
         );
 

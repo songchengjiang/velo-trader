@@ -345,7 +345,7 @@ fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
         drop(window.stdin.take());
         assert_eq!(window.wait().unwrap().code(), Some(1));
     }
-    daemon.cli_error("buy 0.01 for ETH", "unknown_instrument");
+    daemon.cli_error("buy 0.01 --symbol ETH", "unknown_instrument");
     daemon.cli(&format!(
         "replay load '{}'",
         root.path().join("run.json").display()
@@ -361,8 +361,8 @@ fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
         "strat start alpha --bind a=ETH,b=BTC",
         "unsupported_binding",
     );
-    daemon.cli("strat start alpha --bind ETH qty=0.02");
-    daemon.cli("strat start alpha for BTC qty=0.02");
+    daemon.cli("strat start alpha --symbol ETH -p qty=0.02");
+    daemon.cli("strat start alpha --symbol BTC -p qty=0.02");
     daemon.cli_error(
         &format!("replay load '{}'", single.path().display()),
         "invalid_replay_input",
@@ -378,7 +378,7 @@ fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
         2
     );
     for asset in ["BTC", "ETH"] {
-        let (_, one) = daemon.cli(&format!("query positions for {asset}"));
+        let (_, one) = daemon.cli(&format!("query positions --symbol {asset}"));
         let p = &one["result"]["exchange"]["data"];
         assert_eq!(p.as_array().unwrap().len(), 1);
         assert_eq!(
@@ -403,21 +403,13 @@ fn btc_eth_paper_two_runs_one_account() {
         Some(dir.path()),
         &[("VELO_PAPER_SIM", "1")],
     );
-    for binding in ["for BTC", "--bind ETH"] {
-        let (_, ev) = daemon.cli(&format!("strat start alpha {binding} qty=0.02"));
+    for binding in ["--symbol BTC", "--symbol ETH"] {
+        let (_, ev) = daemon.cli(&format!("strat start alpha {binding} -p qty=0.02"));
         let id = ev["result"]["exchange"]["data"][0]["run_id"]
             .as_str()
             .unwrap();
         let run = daemon.strategy_until(id, |s| s["quotes_processed"].as_u64().unwrap_or(0) > 0);
         assert_eq!(run["params"]["qty"], "0.02");
-        daemon.cli_error(
-            &format!("handover {id} to alpha qty=2"),
-            "invalid_strategy_parameters",
-        );
-        daemon.cli_error(
-            &format!("handover {id} to alpha --bind a=BTC,b=ETH"),
-            "unsupported_binding",
-        );
         daemon.strategy_until(id, |s| s["state"] == "running");
     }
     let deadline = Instant::now() + WAIT;

@@ -1,13 +1,13 @@
-//! Venue-agnostic error types returned by [`crate::VenuePlugin`] and [`crate::VenueExtension`].
+//! Venue error types returned by [`crate::HyperliquidAdapter`] and [`crate::CredentialsStore`].
 
 use nautilus_hyperliquid::websocket::OrderDenial;
 use nautilus_model::identifiers::Venue;
 use thiserror::Error;
 
-/// Result alias for venue plugin and extension operations.
+/// Result alias for venue adapter operations.
 pub type VenueResult<T> = Result<T, VenueError>;
 
-/// Errors surfaced across multi-venue plugins and extensions.
+/// Errors surfaced by the Hyperliquid adapter and credentials store.
 #[derive(Debug, Error)]
 pub enum VenueError {
     #[error("operation '{operation}' is not supported on venue {venue}")]

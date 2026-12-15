@@ -22,10 +22,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use velo_command::{
     protocol::{
-        AttachedProtectionState, CommandError, ExchangeResult, InstrumentInfo, InstrumentPage,
-        LimitResult, MarketEstimate, MarketProduct, OrderBatchItem, OrderBatchOutcome,
-        OrderBatchResult, PendingOrders, RecoveryState, RecoveryStatus, RiskStatus,
-        ScaleOrderOutcome,
+        CommandError, ExchangeResult, InstrumentInfo, InstrumentPage, LimitResult, MarketEstimate,
+        MarketProduct, OrderBatchItem, OrderBatchOutcome, OrderBatchResult,
+        RecoveryState, RecoveryStatus, RiskStatus,
     },
     strategy::{
         StrategyExecutionEvent, StrategyQuery, StrategyStatus, StrategyTrade, StrategyTradeResult,
@@ -958,20 +957,13 @@ pub fn answer_backtest_query(
             account_configured: true,
             execution_connected: true,
             last_error: None,
-            db: None,
             nuke_task: None,
         }),
-        StrategyQuery::Pending => serde_json::to_value(PendingOrders {
-            total: 0,
-            orders: vec![],
-        }),
+        StrategyQuery::Pending => Ok(json!({ "total": 0, "orders": [] })),
         StrategyQuery::Risk => serde_json::to_value(RiskStatus {
-            paused: false,
-            max_order_notional: None,
-            max_market_exposure: None,
-            max_account_exposure: None,
             max_adverse_price_bps: Some(velo_command::protocol::DEFAULT_MAX_ADVERSE_PRICE_BPS),
             max_spread_bps: Some(velo_command::protocol::DEFAULT_MAX_SPREAD_BPS),
+            ..RiskStatus::default()
         }),
         _ => {
             return Err(CommandError::new(
@@ -1265,27 +1257,6 @@ pub fn confirmed_trade(exchange: &ExchangeResult) -> bool {
         ExchangeResult::Orders(orders) => orders.iter().all(|o| accepted(o.order_status)),
         ExchangeResult::CancelBatch(batch) => {
             batch.rejected == 0 && batch.unknown == 0 && batch.not_sent == 0
-        }
-        ExchangeResult::Scale(scale) => scale.orders.iter().all(|leg| {
-            matches!(&leg.outcome, ScaleOrderOutcome::Accepted(o) if accepted(o.order_status))
-        }),
-        ExchangeResult::Protection(legs) => legs.iter().all(|leg| {
-            leg.error.is_none() && leg.order.as_ref().is_some_and(|o| accepted(o.order_status))
-        }),
-        ExchangeResult::ProtectedEntry(entry) => {
-            entry.entry_error.is_none()
-                && entry
-                    .entry
-                    .as_ref()
-                    .is_some_and(|o| accepted(o.order_status))
-                && entry.legs.iter().all(|leg| {
-                    matches!(
-                        leg.state,
-                        AttachedProtectionState::WaitingForFill
-                            | AttachedProtectionState::Working
-                            | AttachedProtectionState::Finished
-                    ) && leg.error.is_none()
-                })
         }
         ExchangeResult::CloseBatch(batch) => !batch.is_incomplete(),
         _ => true,

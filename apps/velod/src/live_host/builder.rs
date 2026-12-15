@@ -1,33 +1,31 @@
-use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{enums::Environment as NautilusEnvironment, msgbus};
 use nautilus_live::node::{
     LiveNodeBuilder,
     config::{LiveExecutionEngineConfig, LiveNodeConfig},
 };
-use nautilus_model::identifiers::{AccountId, TraderId, Venue};
+use nautilus_model::{
+    enums::BookType,
+    identifiers::{AccountId, TraderId, Venue},
+    types::Money,
+};
 use nautilus_system::controller::Controller;
 use rust_decimal::Decimal;
 use tokio::time::Instant;
-use velo_command::protocol::Environment;
-use velo_engine_core::RiskLimitUpdate;
-use velo_storage::{AuditLog, RiskConfigStore};
-use velo_venues::{VenueEnvironment, VenueLiveOptions, VenueRegistry};
-
-use crate::{
-    engine_adapters::RiskConfigStoreAdapter,
-    manual_desk::{ManualDeskWaiters, VeloManualDesk},
-    risk_gate::RiskAdmissionGate,
+use velo_engine_core::risk_gate::{RiskAdmissionGate, RiskLimitUpdate};
+use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
+use velo_venues::{
+    HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, SimulatedVenueOptions, VenueEnvironment,
 };
+
+use crate::manual_desk::{ManualDeskWaiters, VeloManualDesk};
 
 use super::{
     CLOSE_RECEIPT_WAIT, DEFAULT_ORDER_RATE_LIMIT, INITIAL_RECONCILE_GRACE, LiveNodeContext,
     LiveNodeHost, LiveNodeHostConfig, validate_order_rate_limit,
 };
 
-/// Disposes the thread-local Nautilus `MessageBus` only when `LiveNodeBuilder::build()`
-/// installed a new bus before failing. Never disposes a bus that already existed on this
-/// thread (for example, when Nautilus rejects a second `LiveNode` before installing a bus).
 fn dispose_newly_installed_message_bus(prior_bus: Option<&Rc<RefCell<msgbus::MessageBus>>>) {
     if let Some(current_bus) = msgbus::try_get_message_bus()
         && prior_bus.is_none_or(|prev| !Rc::ptr_eq(prev, &current_bus))
@@ -36,233 +34,259 @@ fn dispose_newly_installed_message_bus(prior_bus: Option<&Rc<RefCell<msgbus::Mes
     }
 }
 
-fn env_from_venue_env(venue_env: VenueEnvironment) -> Environment {
-    match venue_env {
-        VenueEnvironment::Mainnet => Environment::Mainnet,
-        VenueEnvironment::Testnet => Environment::Testnet,
-        VenueEnvironment::Paper => Environment::Paper,
+fn build_risk_gate(
+    store: Option<RiskConfigStore>,
+    audit: Option<AuditLog>,
+    clear_limits: bool,
+    update: RiskLimitUpdate,
+    submit_rate: &str,
+) -> anyhow::Result<RiskAdmissionGate> {
+    let audit_arc = audit.map(Arc::new);
+    let gate = match store {
+        Some(s) => {
+            let s_arc = Arc::new(s);
+            let gate = RiskAdmissionGate::with_store(s_arc, audit_arc)?;
+            if clear_limits {
+                gate.clear_limits(None).map_err(|e| anyhow::anyhow!(e.message))?;
+            }
+            if !update.is_empty() {
+                gate.configure(update, None).map_err(|e| anyhow::anyhow!(e.message))?;
+            }
+            gate
+        }
+        None => {
+            let cfg = PersistedRiskConfig {
+                max_order_notional: update.max_order_notional,
+                max_market_exposure: update.max_market_exposure,
+                max_account_exposure: update.max_account_exposure,
+                max_adverse_price_bps: update.max_adverse_price_bps,
+                max_spread_bps: update.max_spread_bps,
+                max_order_submit_rate: Some(submit_rate.to_owned()),
+                ..PersistedRiskConfig::default()
+            };
+            let g = RiskAdmissionGate::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?;
+            if let Some(a) = audit_arc { g.with_audit_log(a) } else { g }
+        }
+    };
+    if gate.config().max_order_submit_rate.is_none() {
+        let _ = gate.configure(
+            RiskLimitUpdate {
+                max_order_submit_rate: Some(submit_rate.to_owned()),
+                ..RiskLimitUpdate::default()
+            },
+            None,
+        );
     }
+    Ok(gate)
+}
+
+fn base_node_config(
+    trader_id: TraderId,
+    reconciliation: bool,
+    submit_rate: &str,
+    modify_rate: Option<&str>,
+    timeouts: (Duration, Duration, Duration, Duration),
+) -> anyhow::Result<LiveNodeConfig> {
+    let mut cfg = LiveNodeConfig {
+        environment: NautilusEnvironment::Live,
+        trader_id,
+        load_state: false,
+        save_state: false,
+        exec_engine: LiveExecutionEngineConfig {
+            load_cache: false,
+            reconciliation,
+            ..LiveExecutionEngineConfig::default()
+        },
+        ..LiveNodeConfig::default()
+    };
+    cfg.risk_engine.max_order_submit_rate = submit_rate.to_owned();
+    if let Some(rate) = modify_rate {
+        cfg.risk_engine.max_order_modify_rate =
+            validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+    }
+    cfg.timeout_connection = timeouts.0;
+    cfg.timeout_reconciliation = timeouts.1;
+    cfg.timeout_disconnection = timeouts.2;
+    cfg.delay_post_stop = timeouts.3;
+    Ok(cfg)
+}
+
+struct FinalizeArgs {
+    trader_id: TraderId,
+    venue: Venue,
+    account_id: AccountId,
+    risk_gate: RiskAdmissionGate,
+    audit_log: AuditLog,
+    adapter: Option<Arc<HyperliquidAdapter>>,
+    connection_gate: Option<OrderGate>,
+    recovery_gate: Option<OrderGate>,
+    opening_gate: Option<OrderGate>,
+    market_gate: Option<OrderGate>,
+    live_execution_enabled: bool,
+    paper_manual_quotes: bool,
+}
+
+fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result<LiveNodeHost> {
+    let prior_bus = msgbus::try_get_message_bus();
+    let mut node = match builder.build() {
+        Ok(node) => {
+            drop(prior_bus);
+            node
+        }
+        Err(err) => {
+            dispose_newly_installed_message_bus(prior_bus.as_ref());
+            drop(prior_bus);
+            return Err(err);
+        }
+    };
+
+    let manual_waiters = ManualDeskWaiters::new();
+    let manual_desk = VeloManualDesk::new(manual_waiters.clone(), args.risk_gate.clone());
+    if let Err(err) = node.add_strategy(manual_desk) {
+        node.dispose();
+        return Err(err);
+    }
+
+    if let Some(gate) = &args.opening_gate {
+        if let Some(connection) = &args.connection_gate {
+            gate.bind_account_connection(connection);
+        }
+        args.risk_gate
+            .register_opening_gate(crate::engine_adapters::VenueOpeningGate::into_arc(gate.clone()));
+    }
+
+    let node_handle = node.handle();
+    let kernel = node.kernel();
+    let trader = kernel.trader.clone();
+    let controller = Rc::new(RefCell::new(Controller::new(trader.clone(), None)));
+    let ctx = LiveNodeContext {
+        trader_id: args.trader_id,
+        primary_venue: args.venue,
+        account_id: args.account_id,
+        node_handle,
+        controller,
+        trader,
+        cache: kernel.cache(),
+        portfolio: kernel.portfolio.clone(),
+        risk_engine: kernel.risk_engine.clone(),
+        exec_engine: kernel.exec_engine.clone(),
+        data_engine: kernel.data_engine.clone(),
+        manual_waiters,
+        risk_gate: args.risk_gate,
+        audit_log: args.audit_log,
+        adapter: args.adapter,
+        connection_gate: args.connection_gate,
+        recovery_gate: args.recovery_gate,
+        opening_gate: args.opening_gate,
+        market_gate: args.market_gate,
+        live_execution_enabled: args.live_execution_enabled,
+        paper_manual_quotes: args.paper_manual_quotes,
+        reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+        last_reconcile_error: Rc::new(RefCell::new(None)),
+        nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
+        initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
+        startup_deadline: None,
+        nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
+        close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
+        close_receipt_wait: CLOSE_RECEIPT_WAIT,
+    };
+    Ok(LiveNodeHost { node, ctx })
 }
 
 impl LiveNodeHost {
-    /// Builds a [`LiveNode`] configured with Velo's minimal persistence invariants:
-    /// `load_state = false, save_state = false, exec_engine.load_cache = true, exec_engine.reconciliation = true`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if venue registration, intent DB opening, or `LiveNodeBuilder::build()` fails.
-    pub fn build(registry: &VenueRegistry, cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
-        let _ = env_from_venue_env(cfg.venue_env);
-        let limit_update = RiskLimitUpdate {
-            max_order_notional: cfg.max_order_notional,
-            max_market_exposure: cfg.max_market_exposure,
-            max_account_exposure: cfg.max_account_exposure,
-            max_adverse_price_bps: cfg.max_adverse_price_bps,
-            max_spread_bps: cfg.max_spread_bps,
-        };
-        let risk_gate = match cfg.risk_config_store {
-            Some(store) => {
-                let adapter = Arc::new(RiskConfigStoreAdapter::new(store));
-                if cfg.defer_risk_limit_commit {
-                    RiskAdmissionGate::with_store_staged_limits(
-                        adapter,
-                        cfg.clear_risk_limits,
-                        limit_update,
-                    )?
-                } else {
-                    use velo_engine_core::RiskStateStore as _;
-                    if cfg.clear_risk_limits {
-                        adapter.clear_risk_limits_with_price_guard(
-                            cfg.max_adverse_price_bps,
-                            cfg.max_spread_bps,
-                        )?;
-                    } else if !limit_update.is_empty() {
-                        adapter.configure_risk_limits(limit_update)?;
-                    }
-                    RiskAdmissionGate::with_store(adapter)?
-                }
-            }
-            None => {
-                RiskAdmissionGate::in_memory_with_settings(velo_engine_core::AccountRiskSettings {
-                    paused: false,
-                    max_order_notional: cfg.max_order_notional,
-                    max_market_exposure: cfg.max_market_exposure,
-                    max_account_exposure: cfg.max_account_exposure,
-                    max_adverse_price_bps: cfg.max_adverse_price_bps,
-                    max_spread_bps: cfg.max_spread_bps,
-                })
-            }
-        };
-        if cfg.live_options.connect_execution {
-            risk_gate.set_orphan_reconcile_required(true);
-        }
-
-        let mut node_config = LiveNodeConfig {
-            environment: NautilusEnvironment::Live,
-            trader_id: cfg.trader_id,
-            load_state: false,
-            save_state: false,
-            exec_engine: LiveExecutionEngineConfig {
-                load_cache: false,
-                reconciliation: cfg.live_options.connect_execution,
-                ..LiveExecutionEngineConfig::default()
-            },
-            ..LiveNodeConfig::default()
-        };
-        let effective_submit_rate = match cfg.max_order_submit_rate.as_deref() {
+    /// Builds a live or read-only Hyperliquid [`LiveNodeHost`].
+    pub fn build(cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
+        let submit_rate = match cfg.max_order_submit_rate.as_deref() {
             Some(rate) => validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?,
             None => DEFAULT_ORDER_RATE_LIMIT.to_owned(),
         };
-        node_config.risk_engine.max_order_submit_rate = effective_submit_rate.clone();
-        risk_gate
-            .set_order_submit_rate(&effective_submit_rate)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(rate) = cfg.max_order_modify_rate.as_deref() {
-            node_config.risk_engine.max_order_modify_rate =
-                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
-        }
-        node_config.timeout_connection = Duration::from_secs(20);
-        node_config.timeout_reconciliation = Duration::from_secs(15);
-        node_config.timeout_disconnection = Duration::from_secs(5);
-        node_config.delay_post_stop = Duration::from_millis(250);
-
-        let builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloLiveNode");
-
-        let live_options = cfg.live_options;
-
-        let plugin = registry.get(&cfg.venue)?;
-        let registration =
-            plugin.register_live_clients(builder, cfg.credentials.as_ref(), &live_options)?;
-
-        let prior_bus = msgbus::try_get_message_bus();
-        let mut node = match registration.builder.build() {
-            Ok(node) => {
-                drop(prior_bus);
-                node
-            }
-            Err(err) => {
-                dispose_newly_installed_message_bus(prior_bus.as_ref());
-                drop(prior_bus);
-                return Err(err);
-            }
-        };
-
-        let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
-        if let Err(err) = node.add_strategy(manual_desk) {
-            node.dispose();
-            return Err(err);
-        }
-
-        if let Some(gate) = &registration.opening_gate {
-            let adapter = crate::engine_adapters::VenueOpeningGate::into_arc(gate.clone());
-            if let Some(connection) = &registration.connection_gate {
-                gate.bind_account_connection(connection);
-                risk_gate.bind_account_gate(adapter.clone());
-            }
-            risk_gate.register_opening_gate(adapter);
-        }
-
-        let node_handle = node.handle();
-        let kernel = node.kernel();
-        let trader = kernel.trader.clone();
-        let controller = Rc::new(RefCell::new(Controller::new(trader.clone(), None)));
-        let cache = kernel.cache();
-        let portfolio = kernel.portfolio.clone();
-        let risk_engine = kernel.risk_engine.clone();
-        let exec_engine = kernel.exec_engine.clone();
-        let data_engine = kernel.data_engine.clone();
-
-        let mut extensions = HashMap::new();
-        extensions.insert(cfg.venue, registration.extension);
-
-        let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
         let audit_log = cfg.audit_log.unwrap_or_else(AuditLog::noop);
+        let risk_gate = build_risk_gate(
+            cfg.risk_config_store,
+            Some(audit_log.clone()),
+            cfg.clear_risk_limits,
+            RiskLimitUpdate {
+                max_order_notional: cfg.max_order_notional,
+                max_market_exposure: cfg.max_market_exposure,
+                max_account_exposure: cfg.max_account_exposure,
+                max_adverse_price_bps: cfg.max_adverse_price_bps,
+                max_spread_bps: cfg.max_spread_bps,
+                ..RiskLimitUpdate::default()
+            },
+            &submit_rate,
+        )?;
+        if cfg.live_options.connect_execution {
+            risk_gate.set_reconcile_blocking(true);
+        }
 
-        let ctx = LiveNodeContext {
-            trader_id: cfg.trader_id,
-            primary_venue: cfg.venue,
-            account_id: registration.account_id,
-            node_handle,
-            controller,
-            trader,
-            cache,
-            portfolio,
-            risk_engine,
-            exec_engine,
-            data_engine,
-            manual_waiters,
-            risk_gate,
-            audit_log,
-            extensions,
-            connection_gate: registration.connection_gate,
-            recovery_gate: registration.recovery_gate,
-            opening_gate: registration.opening_gate,
-            market_gate: registration.market_gate,
-            live_execution_enabled: live_options.connect_execution,
-            paper_manual_quotes: false,
-            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
-            last_reconcile_error: Rc::new(RefCell::new(None)),
-            nuke_state,
-            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
-            startup_deadline: None,
-            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
-            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
-            close_receipt_wait: CLOSE_RECEIPT_WAIT,
-        };
+        let node_cfg = base_node_config(
+            cfg.trader_id,
+            cfg.live_options.connect_execution,
+            &submit_rate,
+            cfg.max_order_modify_rate.as_deref(),
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(15),
+                Duration::from_secs(5),
+                Duration::from_millis(250),
+            ),
+        )?;
+        let builder = LiveNodeBuilder::from_config(node_cfg)?.with_name("VeloLiveNode");
+        let reg = HyperliquidAdapter::register_live_clients(
+            builder,
+            cfg.credentials.as_ref(),
+            &cfg.live_options,
+        )?;
 
-        Ok(Self { node, ctx })
+        finalize_node(
+            reg.builder,
+            FinalizeArgs {
+                trader_id: cfg.trader_id,
+                venue: cfg.venue,
+                account_id: reg.account_id,
+                risk_gate,
+                audit_log,
+                adapter: Some(reg.adapter),
+                connection_gate: reg.connection_gate,
+                recovery_gate: reg.recovery_gate,
+                opening_gate: reg.opening_gate,
+                market_gate: reg.market_gate,
+                live_execution_enabled: cfg.live_options.connect_execution,
+                paper_manual_quotes: false,
+            },
+        )
     }
 
-    /// Overrides the bounded inline grace window that startup waits on initial account
-    /// reconciliation before publishing degraded `WaitingForReconciliation` readiness.
     pub fn set_initial_reconcile_grace(&mut self, grace: Duration) {
         self.ctx.initial_reconcile_grace = grace;
     }
 
-    /// Coordinates the inline startup reconciliation grace with `LiveHotSwapController::connect`'s
-    /// remaining startup timeout deadline.
     pub fn set_startup_deadline(&mut self, deadline: Option<Instant>) {
         self.ctx.startup_deadline = deadline;
     }
 
-    /// Overrides how long `Action::Nuke` waits inline for a terminal `NukeReport` before
-    /// returning the current durable in-progress report while continuing in the background.
     pub fn set_nuke_inline_wait(&mut self, wait: Duration) {
         self.ctx.nuke_inline_wait = wait;
     }
 
-    /// Overrides the wall-clock deadline budget for `close all` batches before stopping further
-    /// submissions and returning verifiable per-position results.
     pub fn set_close_batch_budget(&mut self, budget: Duration) {
         self.ctx.close_batch_budget = budget;
     }
 
-    /// Overrides the bounded wait for a terminal order event after a live close order is accepted.
     pub fn set_close_receipt_wait(&mut self, wait: Duration) {
         self.ctx.close_receipt_wait = wait;
     }
 
-    /// Builds a `--environment paper` [`LiveNode`] powered by real venue market data (or offline
-    /// deterministic fixture data when `offline == true`) paired with Nautilus's native
-    /// `LiveNodeBuilder::add_simulated_exec_client` (Architecture Decision D5).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if venue lookup, client registration, or `LiveNodeBuilder::build()` fails.
-    #[expect(clippy::too_many_arguments)]
     pub fn build_paper(
-        registry: &VenueRegistry,
         trader_id: TraderId,
         venue: Venue,
-        initial_balance: nautilus_model::types::Money,
+        initial_balance: Money,
         offline: bool,
-        live_data_options: Option<VenueLiveOptions>,
+        live_data_options: Option<HyperliquidLiveOptions>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
     ) -> anyhow::Result<Self> {
         Self::build_paper_with_rates(
-            registry,
             trader_id,
             venue,
             initial_balance,
@@ -275,81 +299,64 @@ impl LiveNodeHost {
         )
     }
 
-    /// Builds a `--environment paper` [`LiveNode`] with optional custom `RiskEngine` order
-    /// submit/modify rate limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if venue lookup, rate validation, client registration, or `LiveNodeBuilder::build()` fails.
     #[expect(clippy::too_many_arguments)]
     pub fn build_paper_with_rates(
-        registry: &VenueRegistry,
         trader_id: TraderId,
         venue: Venue,
-        initial_balance: nautilus_model::types::Money,
+        initial_balance: Money,
         offline: bool,
-        live_data_options: Option<VenueLiveOptions>,
+        live_data_options: Option<HyperliquidLiveOptions>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
     ) -> anyhow::Result<Self> {
         let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
-        let risk_gate = RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure);
-        if offline
-            && std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES").is_some_and(|value| value == "1")
-        {
-            risk_gate.set_price_freshness_budget(Some(Duration::from_secs(3600)));
-        }
-
-        let mut node_config = LiveNodeConfig {
-            environment: NautilusEnvironment::Live,
-            trader_id,
-            load_state: false,
-            save_state: false,
-            exec_engine: LiveExecutionEngineConfig {
-                load_cache: false,
-                reconciliation: false,
-                ..LiveExecutionEngineConfig::default()
-            },
-            ..LiveNodeConfig::default()
-        };
-        let effective_submit_rate = match max_order_submit_rate {
+        let submit_rate = match max_order_submit_rate {
             Some(rate) => validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?,
             None => DEFAULT_ORDER_RATE_LIMIT.to_owned(),
         };
-        node_config.risk_engine.max_order_submit_rate = effective_submit_rate.clone();
-        risk_gate
-            .set_order_submit_rate(&effective_submit_rate)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(rate) = max_order_modify_rate {
-            node_config.risk_engine.max_order_modify_rate =
-                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
+        let risk_gate = build_risk_gate(
+            None,
+            None,
+            false,
+            RiskLimitUpdate {
+                max_order_notional,
+                max_market_exposure,
+                ..RiskLimitUpdate::default()
+            },
+            &submit_rate,
+        )?;
+        if offline && std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES").is_some_and(|v| v == "1") {
+            risk_gate.set_price_freshness_budget(Some(Duration::from_secs(3600)));
         }
-        node_config.timeout_connection = Duration::from_secs(15);
-        node_config.timeout_reconciliation = Duration::from_secs(5);
-        node_config.timeout_disconnection = Duration::from_secs(5);
-        node_config.delay_post_stop = Duration::from_millis(100);
-
-        let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloPaperNode");
-        let plugin = registry.get(&venue)?;
-        let sim_venue = plugin.build_simulated_venue(&velo_venues::SimulatedVenueOptions {
+        let node_cfg = base_node_config(
+            trader_id,
+            false,
+            &submit_rate,
+            max_order_modify_rate,
+            (
+                Duration::from_secs(15),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(100),
+            ),
+        )?;
+        let mut builder = LiveNodeBuilder::from_config(node_cfg)?.with_name("VeloPaperNode");
+        let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
             starting_balances: vec![initial_balance],
             default_leverage: Decimal::ONE,
-            book_type: nautilus_model::enums::BookType::L1_MBP,
+            book_type: BookType::L1_MBP,
         })?;
 
-        let mut extensions = HashMap::new();
-        let mut market_gate = None;
-
-        if offline {
+        let (adapter, market_gate) = if offline {
             builder = builder.add_data_client(
                 Some(venue.as_str().to_owned()),
                 Box::new(crate::paper_sim::FixtureDataClientFactory),
                 Box::new(crate::paper_sim::FixtureDataClientConfig {
                     venue,
                     tick_interval: if std::env::var_os("VELO_PAPER_SIM_STATIC_QUOTES")
-                        .is_some_and(|value| value == "1")
+                        .is_some_and(|v| v == "1")
                     {
                         Duration::ZERO
                     } else {
@@ -358,97 +365,45 @@ impl LiveNodeHost {
                     fail_connect_error: None,
                 }),
             )?;
+            (None, None)
         } else {
             let mut opts = live_data_options.unwrap_or_default();
             opts.environment = VenueEnvironment::Paper;
             opts.connect_execution = false;
             opts.account_id = Some(account_id);
-            let reg = plugin.register_live_clients(builder, None, &opts)?;
+            let reg = HyperliquidAdapter::register_live_clients(builder, None, &opts)?;
             builder = reg.builder;
-            extensions.insert(venue, reg.extension);
-            market_gate = reg.market_gate;
-        }
+            (Some(reg.adapter), reg.market_gate)
+        };
 
-        // Architecture Decision D5: Nautilus native simulated execution client on LiveNode!
         builder = builder.add_simulated_exec_client(
             Some(venue.as_str().to_owned()),
             Box::new(crate::paper_sim::VeloPaperExecClientFactory),
-            Box::new(crate::paper_sim::VeloPaperExecConfig {
-                account_id,
-                sim_venue,
-            }),
+            Box::new(crate::paper_sim::VeloPaperExecConfig { account_id, sim_venue }),
         )?;
 
-        let prior_bus = msgbus::try_get_message_bus();
-        let mut node = match builder.build() {
-            Ok(node) => {
-                drop(prior_bus);
-                node
-            }
-            Err(err) => {
-                dispose_newly_installed_message_bus(prior_bus.as_ref());
-                drop(prior_bus);
-                return Err(err);
-            }
-        };
-
-        let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
-        if let Err(err) = node.add_strategy(manual_desk) {
-            node.dispose();
-            return Err(err);
-        }
-
-        let node_handle = node.handle();
-        let kernel = node.kernel();
-        let trader = kernel.trader.clone();
-        let controller = Rc::new(RefCell::new(Controller::new(trader.clone(), None)));
-        let cache = kernel.cache();
-        let portfolio = kernel.portfolio.clone();
-        let risk_engine = kernel.risk_engine.clone();
-        let exec_engine = kernel.exec_engine.clone();
-        let data_engine = kernel.data_engine.clone();
-
-        let ctx = LiveNodeContext {
-            trader_id,
-            primary_venue: venue,
-            account_id,
-            node_handle,
-            controller,
-            trader,
-            cache,
-            portfolio,
-            risk_engine,
-            exec_engine,
-            data_engine,
-            manual_waiters,
-            risk_gate,
-            audit_log: AuditLog::noop(),
-            extensions,
-            connection_gate: None,
-            recovery_gate: None,
-            opening_gate: None,
-            market_gate,
-            live_execution_enabled: false,
-            paper_manual_quotes: true,
-            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
-            last_reconcile_error: Rc::new(RefCell::new(None)),
-            nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),
-            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
-            startup_deadline: None,
-            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
-            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
-            close_receipt_wait: CLOSE_RECEIPT_WAIT,
-        };
-
-        Ok(Self { node, ctx })
+        finalize_node(
+            builder,
+            FinalizeArgs {
+                trader_id,
+                venue,
+                account_id,
+                risk_gate,
+                audit_log: AuditLog::noop(),
+                adapter,
+                connection_gate: None,
+                recovery_gate: None,
+                opening_gate: None,
+                market_gate,
+                live_execution_enabled: false,
+                paper_manual_quotes: true,
+            },
+        )
     }
 
-    /// Hermetic offline `LiveNodeHost` builder for tests.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn build_offline_live_for_test(
-        registry: &VenueRegistry,
         trader_id: TraderId,
         venue: Venue,
         account_id: AccountId,
@@ -457,135 +412,38 @@ impl LiveNodeHost {
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
-        defer_risk_limit_commit: bool,
-        max_order_submit_rate: Option<&str>,
-        max_order_modify_rate: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        Self::build_offline_live_for_test_inner(
-            registry,
-            trader_id,
-            venue,
-            account_id,
-            connect_execution,
-            risk_config_path,
-            max_order_notional,
-            max_market_exposure,
-            clear_risk_limits,
-            defer_risk_limit_commit,
-            max_order_submit_rate,
-            max_order_modify_rate,
-            None,
-        )
-    }
-
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_early_exit_live_for_test(
-        registry: &VenueRegistry,
-        trader_id: TraderId,
-        venue: Venue,
-        account_id: AccountId,
-        connect_execution: bool,
-        risk_config_path: Option<&Path>,
-        max_order_notional: Option<Decimal>,
-        max_market_exposure: Option<Decimal>,
-        clear_risk_limits: bool,
-        defer_risk_limit_commit: bool,
-        max_order_submit_rate: Option<&str>,
-        max_order_modify_rate: Option<&str>,
-        fail_connect_error: String,
-    ) -> anyhow::Result<Self> {
-        Self::build_offline_live_for_test_inner(
-            registry,
-            trader_id,
-            venue,
-            account_id,
-            connect_execution,
-            risk_config_path,
-            max_order_notional,
-            max_market_exposure,
-            clear_risk_limits,
-            defer_risk_limit_commit,
-            max_order_submit_rate,
-            max_order_modify_rate,
-            Some(fail_connect_error),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_offline_live_for_test_inner(
-        registry: &VenueRegistry,
-        trader_id: TraderId,
-        venue: Venue,
-        account_id: AccountId,
-        connect_execution: bool,
-        risk_config_path: Option<&Path>,
-        max_order_notional: Option<Decimal>,
-        max_market_exposure: Option<Decimal>,
-        clear_risk_limits: bool,
-        defer_risk_limit_commit: bool,
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
         fail_connect_error: Option<String>,
     ) -> anyhow::Result<Self> {
-        let limit_update = RiskLimitUpdate {
-            max_order_notional,
-            max_market_exposure,
-            ..RiskLimitUpdate::default()
-        };
-        let risk_gate = match risk_config_path {
-            Some(path) => {
-                let adapter = Arc::new(RiskConfigStoreAdapter::new(RiskConfigStore::new(path)));
-                if defer_risk_limit_commit {
-                    RiskAdmissionGate::with_store_staged_limits(
-                        adapter,
-                        clear_risk_limits,
-                        limit_update,
-                    )?
-                } else {
-                    use velo_engine_core::RiskStateStore as _;
-                    if clear_risk_limits {
-                        adapter.clear_risk_limits()?;
-                    } else if !limit_update.is_empty() {
-                        adapter.configure_risk_limits(limit_update)?;
-                    }
-                    RiskAdmissionGate::with_store(adapter)?
-                }
-            }
-            None => RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure),
-        };
-
-        let mut node_config = LiveNodeConfig {
-            environment: NautilusEnvironment::Live,
-            trader_id,
-            load_state: false,
-            save_state: false,
-            exec_engine: LiveExecutionEngineConfig {
-                load_cache: false,
-                reconciliation: false,
-                ..LiveExecutionEngineConfig::default()
-            },
-            ..LiveNodeConfig::default()
-        };
-        let effective_submit_rate = match max_order_submit_rate {
+        let submit_rate = match max_order_submit_rate {
             Some(rate) => validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?,
             None => DEFAULT_ORDER_RATE_LIMIT.to_owned(),
         };
-        node_config.risk_engine.max_order_submit_rate = effective_submit_rate.clone();
-        risk_gate
-            .set_order_submit_rate(&effective_submit_rate)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        if let Some(rate) = max_order_modify_rate {
-            node_config.risk_engine.max_order_modify_rate =
-                validate_order_rate_limit(rate).map_err(|e| anyhow::anyhow!(e))?;
-        }
-        node_config.timeout_connection = Duration::from_secs(5);
-        node_config.timeout_reconciliation = Duration::from_secs(2);
-        node_config.timeout_disconnection = Duration::from_secs(2);
-        node_config.delay_post_stop = Duration::from_millis(25);
-
-        let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloTestLiveNode");
-
+        let risk_gate = build_risk_gate(
+            risk_config_path.map(RiskConfigStore::new),
+            None,
+            clear_risk_limits,
+            RiskLimitUpdate {
+                max_order_notional,
+                max_market_exposure,
+                ..RiskLimitUpdate::default()
+            },
+            &submit_rate,
+        )?;
+        let node_cfg = base_node_config(
+            trader_id,
+            false,
+            &submit_rate,
+            max_order_modify_rate,
+            (
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_millis(25),
+            ),
+        )?;
+        let mut builder = LiveNodeBuilder::from_config(node_cfg)?.with_name("VeloTestLiveNode");
         builder = builder.add_data_client(
             Some(venue.as_str().to_owned()),
             Box::new(crate::paper_sim::FixtureDataClientFactory),
@@ -595,88 +453,34 @@ impl LiveNodeHost {
                 fail_connect_error,
             }),
         )?;
-
         if connect_execution {
-            let plugin = registry.get(&venue)?;
-            let sim_venue = plugin.build_simulated_venue(&velo_venues::SimulatedVenueOptions {
-                starting_balances: vec![nautilus_model::types::Money::from("100000 USDC")],
+            let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
+                starting_balances: vec![Money::from("100000 USDC")],
                 default_leverage: Decimal::ONE,
-                book_type: nautilus_model::enums::BookType::L1_MBP,
+                book_type: BookType::L1_MBP,
             })?;
             builder = builder.add_simulated_exec_client(
                 Some(venue.as_str().to_owned()),
                 Box::new(crate::paper_sim::VeloPaperExecClientFactory),
-                Box::new(crate::paper_sim::VeloPaperExecConfig {
-                    account_id,
-                    sim_venue,
-                }),
+                Box::new(crate::paper_sim::VeloPaperExecConfig { account_id, sim_venue }),
             )?;
         }
-
-        let prior_bus = msgbus::try_get_message_bus();
-        let mut node = match builder.build() {
-            Ok(node) => {
-                drop(prior_bus);
-                node
-            }
-            Err(err) => {
-                dispose_newly_installed_message_bus(prior_bus.as_ref());
-                drop(prior_bus);
-                return Err(err);
-            }
-        };
-
-        let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
-        if let Err(err) = node.add_strategy(manual_desk) {
-            node.dispose();
-            return Err(err);
-        }
-
-        let node_handle = node.handle();
-        let kernel = node.kernel();
-        let trader = kernel.trader.clone();
-        let controller = Rc::new(RefCell::new(Controller::new(trader.clone(), None)));
-        let cache = kernel.cache();
-        let portfolio = kernel.portfolio.clone();
-        let risk_engine = kernel.risk_engine.clone();
-        let exec_engine = kernel.exec_engine.clone();
-        let data_engine = kernel.data_engine.clone();
-
-        let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
-
-        let ctx = LiveNodeContext {
-            trader_id,
-            primary_venue: venue,
-            account_id,
-            node_handle,
-            controller,
-            trader,
-            cache,
-            portfolio,
-            risk_engine,
-            exec_engine,
-            data_engine,
-            manual_waiters,
-            risk_gate,
-            audit_log: AuditLog::noop(),
-            extensions: HashMap::new(),
-            connection_gate: None,
-            recovery_gate: None,
-            opening_gate: None,
-            market_gate: None,
-            live_execution_enabled: connect_execution,
-            paper_manual_quotes: false,
-            reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
-            last_reconcile_error: Rc::new(RefCell::new(None)),
-            nuke_state,
-            initial_reconcile_grace: INITIAL_RECONCILE_GRACE,
-            startup_deadline: None,
-            nuke_inline_wait: crate::nuke_manager::NUKE_INLINE_WAIT,
-            close_batch_budget: velo_command::protocol::CLOSE_BATCH_DEADLINE_BUDGET,
-            close_receipt_wait: CLOSE_RECEIPT_WAIT,
-        };
-
-        Ok(Self { node, ctx })
+        finalize_node(
+            builder,
+            FinalizeArgs {
+                trader_id,
+                venue,
+                account_id,
+                risk_gate,
+                audit_log: AuditLog::noop(),
+                adapter: None,
+                connection_gate: None,
+                recovery_gate: None,
+                opening_gate: None,
+                market_gate: None,
+                live_execution_enabled: connect_execution,
+                paper_manual_quotes: false,
+            },
+        )
     }
 }

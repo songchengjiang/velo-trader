@@ -9,10 +9,8 @@ pub use historical::{
     default_decoder_for_venue, valid_perp_price, valid_perp_size,
 };
 pub use models::{
-    BookFeedMode, EmergencyOpenOrdersSnapshot, VenueActiveAssetData, VenueFundingPayment,
-    VenueMarginMode, VenueMarginSettings, VenueOpenOrder, VenuePositionDetails,
-    VenuePositionProtectionKind, VenuePositionProtectionOrder, VenuePositionSnapshot,
-    VenueTwapHistoryEntry, VenueTwapParams, VenueTwapStatus,
+    BookFeedMode, VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueMarginSettings,
+    VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
 };
 pub use simulation::{
     InvalidSimulatedLeverage, SimulatedVenueConfig, SimulatedVenueOptions,

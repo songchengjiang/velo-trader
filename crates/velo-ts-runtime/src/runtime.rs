@@ -1748,11 +1748,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use velo_command::{
-        ipc::{read_frame_sync, write_frame_sync},
-        protocol::CommandError,
-        strategy::StrategyHostRequest,
-    };
+    use velo_command::protocol::CommandError;
 
     use super::*;
 
@@ -2092,16 +2088,6 @@ mod tests {
                 ),
             ],
         );
-        let request = StrategyHostRequest::BookDeltas {
-            deltas: Box::new(deltas),
-        };
-        let mut wire = Vec::new();
-        write_frame_sync(&mut wire, &request).unwrap();
-        let Some(StrategyHostRequest::BookDeltas { deltas }) =
-            read_frame_sync(&mut wire.as_slice()).unwrap()
-        else {
-            panic!("Expected native order book deltas");
-        };
         let (mut runtime, callbacks, _) =
             StrategyRuntime::new(Path::new("book.ts"), source, None, None)
                 .await
@@ -2184,12 +2170,6 @@ mod tests {
             1_765_000_000_000_000_001_u64.into(),
             1_765_000_000_000_000_002_u64.into(),
         );
-        let mut wire = Vec::new();
-        write_frame_sync(&mut wire, &StrategyHostRequest::Bar { bar }).unwrap();
-        let Some(StrategyHostRequest::Bar { bar }) = read_frame_sync(&mut wire.as_slice()).unwrap()
-        else {
-            panic!("Expected a native bar");
-        };
         let (mut runtime, _, _) = StrategyRuntime::new(Path::new("bar.ts"), source, None, None)
             .await
             .unwrap();

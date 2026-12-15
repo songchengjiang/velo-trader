@@ -2317,14 +2317,11 @@ mod tests {
             StrategyQuery::Leverage {
                 instrument_id: btc_id(),
             },
-            StrategyQuery::Twap {
-                instrument_id: btc_id(),
-            },
             StrategyQuery::Status,
             StrategyQuery::Pending,
             StrategyQuery::Risk,
         ];
-        assert_eq!(queries.len(), 15);
+        assert_eq!(queries.len(), 14);
 
         let mut raw = Vec::new();
         for (idx, query) in queries.into_iter().enumerate() {
@@ -2386,14 +2383,6 @@ mod tests {
                 cubic: Some("1.5".into()),
                 reduce_only: false,
             },
-            StrategyTrade::Twap {
-                instrument_id: btc_id(),
-                side: OrderSide::Buy,
-                amount: "2.0".into(),
-                minutes: 30,
-                randomize: true,
-                reduce_only: false,
-            },
             StrategyTrade::Trailing {
                 instrument_id: btc_id(),
                 side: OrderSide::Sell,
@@ -2414,10 +2403,6 @@ mod tests {
             },
             StrategyTrade::CancelAll {
                 instrument_id: btc_id(),
-            },
-            StrategyTrade::CancelTwap {
-                instrument_id: btc_id(),
-                twap_id: "TWAP-9".into(),
             },
             StrategyTrade::Close {
                 instrument_id: btc_id(),
@@ -2462,7 +2447,7 @@ mod tests {
                 ],
             },
         ];
-        assert_eq!(trades.len(), 14);
+        assert_eq!(trades.len(), 12);
 
         for (idx, trade) in trades.into_iter().enumerate() {
             let reply = WireReply::Trade {

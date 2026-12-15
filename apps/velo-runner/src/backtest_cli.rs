@@ -326,7 +326,12 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         }));
     }
 
-    let risk_gate = RiskAdmissionGate::in_memory(args.max_order_notional, args.max_market_exposure);
+    let risk_gate = RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
+        max_order_notional: args.max_order_notional,
+        max_market_exposure: args.max_market_exposure,
+        ..velo_engine_core::PersistedRiskConfig::default()
+    })
+    .map_err(|e| format!("Invalid risk limit: {e}"))?;
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     let mut mounted = Vec::with_capacity(args.strategies.len());
