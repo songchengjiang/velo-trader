@@ -758,3 +758,166 @@ async fn reused_oid_projects_only_the_matching_venue_lifetime() {
     assert_eq!(pending_orders(&daemon).await.total, 0);
     daemon.crash();
 }
+
+// A canceled IOC claiming all its size remains needs the same history and
+// account-wide fill coverage as a nonzero claim. Exercise all three views.
+async fn check_zero(daemon: &Daemon, expected: Result<usize, &str>) {
+    for cmd in [
+        "query order 72222 for BTC",
+        "query history for BTC",
+        "query history",
+    ] {
+        let result = daemon.account_command(cmd).await;
+        let expected_rows = match expected {
+            Ok(count) => count,
+            Err(code) => {
+                assert_eq!(result.unwrap_err().code, code, "{cmd}");
+                continue;
+            }
+        };
+        let row = match result.unwrap().unwrap() {
+            ExchangeResult::OrderStatus(Some(row)) => row,
+            ExchangeResult::OrderHistory(mut rows) => {
+                assert_eq!(rows.len(), expected_rows);
+                rows.sort_by_key(|r| r.ts_accepted);
+                if expected_rows == 2 {
+                    assert_eq!(rows[1].filled_qty.as_decimal(), quantity("0.007"));
+                }
+                rows.remove(0)
+            }
+            _ => panic!("{cmd}"),
+        };
+        assert_eq!(row.order_status, OrderStatus::Canceled);
+        assert!(row.filled_qty.is_zero());
+        assert_eq!(row.quantity.as_decimal(), quantity("0.010"));
+        assert!(row.cancel_reason.is_none());
+    }
+}
+
+#[tokio::test]
+async fn zero_ioc_claim_checks_history_and_actual_trades() {
+    for buy in [false, true] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let daemon = case.spawn(&venue, &[]).await;
+        connect(&daemon, &case.db_path()).await;
+        let t = now_ms() - 1000;
+        let mut zero = terminal(t, buy, A);
+        zero["order"]["sz"] = json!("0.010");
+        let mut early = terminal(t, buy, A);
+        early["statusTimestamp"] = json!(t + 5);
+        let mut fills = legs(t, buy, A);
+        fills[1]["time"] = json!(t + 4);
+        let mut rows = vec![early, zero.clone()];
+        for _ in 0..2 {
+            venue.ioc_observations(zero.clone(), rows.clone(), fills.clone());
+            check_zero(&daemon, Err("invalid_snapshot")).await;
+            rows.reverse();
+        }
+        venue.ioc_observations(zero.clone(), vec![], vec![]);
+        assert_eq!(
+            daemon
+                .command("query order 72222 for BTC")
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_snapshot"
+        );
+        // A venue "filled" with the full remainder also decodes as
+        // Canceled. Neither that spelling nor a specific cancel reason
+        // may bypass the same check.
+        for status in ["canceled", "filled", "reduceOnlyCanceled"] {
+            let mut claim = zero.clone();
+            claim["status"] = json!(status);
+            venue.external_ioc(claim, fills.clone());
+            check_zero(&daemon, Err("invalid_snapshot")).await;
+        }
+        venue.external_ioc(zero.clone(), vec![]);
+        check_zero(&daemon, Ok(1)).await;
+        venue.external_ioc(zero, vec![json!({"oid":72222})]);
+        check_zero(&daemon, Err("venue_transport_error")).await;
+        assert!(cached_fills(&daemon).await.is_empty());
+        assert_eq!(pending_orders(&daemon).await.total, 0);
+        assert!(intents(&case.db_path()).is_empty());
+        assert_sends(&venue, 0, 0);
+        assert_eq!(venue.counts().cancel_attempts, 0);
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
+async fn zero_ioc_claim_backfills_only_the_relevant_lifetimes() {
+    enum Hidden {
+        None,
+        AtClose,
+        Malformed,
+    }
+    for buy in [false, true] {
+        // Give each case a fresh account request budget so the malformed
+        // page is actually read and distinguished from a quota timeout.
+        for sample in [Hidden::None, Hidden::AtClose, Hidden::Malformed] {
+            let case = Case::new();
+            let venue = Venue::new(case.root()).await;
+            venue.list_rate_limited_markets(1);
+            let daemon = case.spawn(&venue, &[]).await;
+            connect(&daemon, &case.db_path()).await;
+            let t = now_ms() - 5000;
+            let mut zero = terminal(t, buy, A);
+            zero["order"]["sz"] = json!("0.010");
+            let mut other = legs(t, buy, B);
+            for fill in &mut other {
+                fill["coin"] = json!("Q001");
+            }
+            let mut rows = vec![zero.clone(), terminal(t + 20, buy, B)];
+            other.extend(legs(t + 20, buy, B));
+            // Saturate the raw account page with a different instrument. This
+            // hides even a matching trade exactly on the cancellation boundary.
+            let template = other[0].clone();
+            other.extend((0..2000u64).map(|n| {
+                let mut fill = template.clone();
+                fill["time"] = json!(t + 50 + n);
+                fill["tid"] = json!(n + 100);
+                fill["hash"] = json!(format!("0x{:064x}", n + 100));
+                fill["oid"] = json!(n + 90000);
+                fill
+            }));
+            let expected = match sample {
+                Hidden::None => Ok(2),
+                Hidden::AtClose => {
+                    let mut hidden = legs(t, buy, A).remove(0);
+                    hidden["time"] = json!(t + 10);
+                    hidden["tid"] = json!(99777);
+                    hidden["hash"] = json!(format!("0x{:064x}", 99777));
+                    other.insert(2, hidden);
+                    rows.reverse();
+                    Err("invalid_snapshot")
+                }
+                Hidden::Malformed => {
+                    other.insert(2, json!({"time":t+10, "oid":72222}));
+                    Err("venue_transport_error")
+                }
+            };
+            venue.ioc_observations(zero, rows, other);
+            check_zero(&daemon, expected).await;
+            let ranges: Vec<_> = venue
+                .trace()
+                .into_iter()
+                .filter(|r| r["event"] == "ioc_range")
+                .collect();
+            assert_eq!(ranges.len(), 3);
+            for (index, range) in ranges.iter().enumerate() {
+                assert_eq!(range["start"], t);
+                assert_eq!(range["end"], if index == 0 { t + 10 } else { t + 30 });
+            }
+            assert!(cached_fills(&daemon).await.is_empty());
+            assert!(
+                matches!(exchange(&daemon,"query ledger history for BTC").await, ExchangeResult::OrderHistory(rows) if rows.is_empty())
+            );
+            assert_eq!(pending_orders(&daemon).await.total, 0);
+            assert!(intents(&case.db_path()).is_empty());
+            assert_sends(&venue, 0, 0);
+            assert_eq!(venue.counts().cancel_attempts, 0);
+            daemon.crash();
+        }
+    }
+}

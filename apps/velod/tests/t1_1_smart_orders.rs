@@ -136,7 +136,7 @@ struct MockVenueState {
     bbo_tx: tokio::sync::broadcast::Sender<Value>,
     twap_seen: std::sync::atomic::AtomicBool,
     fail_twap_history: std::sync::atomic::AtomicBool,
-    fail_fast: std::sync::atomic::AtomicBool,
+    twap_bad_request_delay: Mutex<Option<Duration>>,
     hold_twap: std::sync::atomic::AtomicBool,
     twap_waiting: tokio::sync::Notify,
     release_twap: tokio::sync::Notify,
@@ -160,7 +160,7 @@ impl MockVenueState {
             bbo_tx,
             twap_seen: std::sync::atomic::AtomicBool::new(false),
             fail_twap_history: std::sync::atomic::AtomicBool::new(false),
-            fail_fast: std::sync::atomic::AtomicBool::new(false),
+            twap_bad_request_delay: Mutex::new(None),
             hold_twap: std::sync::atomic::AtomicBool::new(false),
             twap_waiting: tokio::sync::Notify::new(),
             release_twap: tokio::sync::Notify::new(),
@@ -398,7 +398,14 @@ async fn spawn_mock_http_server(
                         }
                         if state.fail_twap_history.load(Ordering::SeqCst) {
                             let body = r#"{"error":"simulated twapHistory outage"}"#;
-                            let status = if state.fail_fast.load(Ordering::SeqCst) {
+                            let delay = *state.twap_bad_request_delay.lock().unwrap();
+                            let status = if let Some(delay) = delay {
+                                // Real HTTP latency even with the retry clock stopped.
+                                if !delay.is_zero() {
+                                    tokio::task::spawn_blocking(move || std::thread::sleep(delay))
+                                        .await
+                                        .unwrap();
+                                }
                                 "400 Bad Request"
                             } else {
                                 "500 Internal Server Error"
@@ -5437,15 +5444,22 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
 
 #[test]
 fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
-    resume_parked_chase(false);
+    resume_parked_chase(false, Duration::ZERO);
+}
+
+#[test]
+fn resume_completing_reconciliation_survives_slow_failure_before_retry() {
+    for ms in [350, 750] {
+        resume_parked_chase(false, Duration::from_millis(ms));
+    }
 }
 
 #[test]
 fn resume_overlapping_retry_defers_chase_and_rejects_opening_until_ready() {
-    resume_parked_chase(true);
+    resume_parked_chase(true, Duration::ZERO);
 }
 
-fn resume_parked_chase(overlap: bool) {
+fn resume_parked_chase(overlap: bool, delay: Duration) {
     let _guard = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -5593,15 +5607,25 @@ fn resume_parked_chase(overlap: bool) {
             assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
             assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
 
-            // Wait on the same single-flight operation, not an HTTP request
-            // counter. The future returns *after* a failed snapshot and unlock.
-            // Keep the initial 500 outage. For the barrier request return a
-            // non-retriable response, so the watcher's next attempt is not
-            // already queued behind a sequence of transport retries.
-            state_s2.fail_fast.store(true, Ordering::SeqCst);
+            // A completed failure releases this lock but cannot exclude a queued
+            // retry. In the synchronous case stop the watcher's backoff clock
+            // before requesting the lock. A blocking task inhibits Tokio's
+            // automatic clock advance during loopback I/O, with a real watchdog.
+            // The overlap case instead lets the watcher acquire and hold it.
+            let retry_barrier = (!overlap).then(|| {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let watchdog = tokio::task::spawn_blocking(move || {
+                    wait.recv_timeout(Duration::from_secs(5))
+                });
+                tokio::time::pause();
+                (release, watchdog)
+            });
+            *state_s2.twap_bad_request_delay.lock().unwrap() = Some(delay);
+            let started = std::time::Instant::now();
             let failure = timeout(Duration::from_secs(5), ctx.reconcile_account_recovery())
                 .await.expect("outage snapshot did not finish").unwrap_err();
             assert!(failure.contains("twapHistory"), "{failure}");
+            assert!(started.elapsed() >= delay);
             assert!(!state_s2.twap_seen.load(Ordering::SeqCst));
             if overlap {
                 // Hold the next watcher retry inside the account snapshot.
@@ -5643,6 +5667,11 @@ fn resume_parked_chase(overlap: bool) {
                 state_s2.twap_seen.load(Ordering::SeqCst),
                 "twapHistory must have succeeded during Action::Resume"
             );
+            if let Some((release, watchdog)) = retry_barrier {
+                tokio::time::resume();
+                release.send(()).expect("retry barrier expired");
+                watchdog.await.unwrap().unwrap();
+            }
             let after_resume = mgr
                 .query_parents(Some("BTC"))
                 .unwrap()

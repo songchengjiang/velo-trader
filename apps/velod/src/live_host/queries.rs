@@ -62,6 +62,17 @@ fn order_query_error(err: velo_venues::VenueError) -> CommandError {
     }
 }
 
+// A cancellation is an execution claim even when the entire original size
+// appears to remain. Both direct status and history must check that claim.
+fn terminal_reduce_ioc(row: &OrderStatusReport) -> bool {
+    row.reduce_only
+        && row.time_in_force == TimeInForce::Ioc
+        && matches!(
+            row.order_status,
+            OrderStatus::Filled | OrderStatus::Canceled
+        )
+}
+
 struct IocEvidence {
     interval: std::ops::RangeInclusive<u64>,
     closed_at: u64,
@@ -426,7 +437,8 @@ impl LiveNodeContext {
             if row.order_status == OrderStatus::Accepted && !row.filled_qty.is_zero() {
                 row.order_status = OrderStatus::PartiallyFilled;
             }
-            if row.order_status == OrderStatus::Filled
+            if terminal_reduce_ioc(row)
+                || row.order_status == OrderStatus::Filled
                 || (row.order_status == OrderStatus::Canceled && !row.filled_qty.is_zero())
             {
                 unresolved.push(view);
@@ -458,7 +470,7 @@ impl LiveNodeContext {
                 row.order_status = OrderStatus::Submitted;
                 row.filled_qty = Quantity::zero(row.quantity.precision);
                 row.cancel_reason = Some("execution_unverified".into());
-            } else if row.reduce_only && row.time_in_force == TimeInForce::Ioc {
+            } else if terminal_reduce_ioc(row) {
                 external.push(view);
             }
         }
@@ -551,7 +563,8 @@ impl LiveNodeContext {
                 .ok()
                 .filter(|q| {
                     q.as_decimal() == actual
-                        && actual > Decimal::ZERO
+                        && !row.quantity.is_zero()
+                        && (actual > Decimal::ZERO || row.order_status == OrderStatus::Canceled)
                         && actual <= row.quantity.as_decimal()
                         // Contradictory venue terms can veto the result but
                         // cannot supply execution evidence for a missing trade.
@@ -594,11 +607,7 @@ impl LiveNodeContext {
             let accepted = status.ts_accepted;
             let instrument = status.instrument_id;
             let oid = status.venue_order_id;
-            let terminal_ioc = status.reduce_only
-                && status.time_in_force == TimeInForce::Ioc
-                && (status.order_status == OrderStatus::Filled
-                    || (status.order_status == OrderStatus::Canceled
-                        && !status.filled_qty.is_zero()));
+            let terminal_ioc = terminal_reduce_ioc(&status);
             let mut rows = Vec::new();
             if terminal_ioc
                 || self
