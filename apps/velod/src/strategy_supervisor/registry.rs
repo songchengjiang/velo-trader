@@ -207,12 +207,21 @@ pub(super) struct StoppedRun {
     pub(super) historical_status: Option<StrategyStatus>,
 }
 
+#[derive(Default)]
+pub(super) struct RunCounters {
+    pub(super) quotes_processed: AtomicU64,
+    pub(super) trades_processed: AtomicU64,
+    pub(super) book_updates_processed: AtomicU64,
+    pub(super) bars_processed: AtomicU64,
+}
+
 pub(super) struct ManagedRun {
     pub(super) started: u128,
     pub(super) candle_interval: Option<String>,
     pub(super) workdir: Option<PathBuf>,
     pub(super) status: watch::Receiver<StrategyStatus>,
     pub(super) telemetry: Option<BridgeTelemetry>,
+    pub(super) counters: Option<Arc<RunCounters>>,
     pub(super) commands: mpsc::Sender<Control>,
     pub(super) shutdown: Option<oneshot::Sender<()>>,
     pub(super) supervisor: Option<JoinHandle<()>>,
@@ -224,13 +233,24 @@ impl ManagedRun {
         if let Some(telemetry) = &self.telemetry {
             apply_bridge_drops(&mut snapshot, telemetry);
         }
+        if let Some(counters) = &self.counters {
+            apply_run_counters(&mut snapshot, counters);
+        }
         snapshot
     }
 }
 
 pub(super) fn apply_bridge_drops(status: &mut StrategyStatus, telemetry: &BridgeTelemetry) {
     status.market_events_dropped = telemetry.market_events_dropped.load(Ordering::Relaxed);
+    status.conflated_quotes = telemetry.conflated_quotes.load(Ordering::Relaxed);
     status.bars_dropped = telemetry.bars_dropped.load(Ordering::Relaxed);
+}
+
+pub(super) fn apply_run_counters(status: &mut StrategyStatus, counters: &RunCounters) {
+    status.quotes_processed = counters.quotes_processed.load(Ordering::Relaxed);
+    status.trades_processed = counters.trades_processed.load(Ordering::Relaxed);
+    status.book_updates_processed = counters.book_updates_processed.load(Ordering::Relaxed);
+    status.bars_processed = counters.bars_processed.load(Ordering::Relaxed);
 }
 
 pub(super) enum Control {

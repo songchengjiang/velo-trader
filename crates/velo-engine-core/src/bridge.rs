@@ -40,7 +40,10 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarType, Data, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{
+        Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
+        QuoteTick, TradeTick,
+    },
     enums::{BookType, OrderStatus},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
@@ -57,8 +60,13 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
-use tokio::sync::{mpsc, oneshot};
-use velo_command::{protocol::CommandError, strategy::StrategyExecutionEvent};
+use rust_decimal::prelude::ToPrimitive;
+use tokio::sync::{Notify, mpsc, oneshot};
+use velo_command::{
+    protocol::CommandError,
+    strategy::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent},
+    strategy_wire::{InputGap, StepBatch},
+};
 
 use crate::{
     manual_desk::{ManualActionAck, ManualOrderAck},
@@ -69,34 +77,347 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct BridgeSubscriptions {
     pub instrument_id: InstrumentId,
+    pub extra_instruments: Vec<InstrumentId>,
     pub quotes: bool,
     pub trades: bool,
     pub book_deltas: bool,
+    pub mark_funding: bool,
+    pub timer_ms: Option<u64>,
     pub bar_types: Vec<BarType>,
 }
 
-/// Market event pushed non-blockingly from `VeloStrategyBridge (Live)` to its supervisor.
+impl BridgeSubscriptions {
+    #[must_use]
+    pub fn single(
+        instrument_id: InstrumentId,
+        quotes: bool,
+        trades: bool,
+        book_deltas: bool,
+        bar_types: Vec<BarType>,
+    ) -> Self {
+        Self {
+            instrument_id,
+            extra_instruments: Vec::new(),
+            quotes,
+            trades,
+            book_deltas,
+            mark_funding: false,
+            timer_ms: None,
+            bar_types,
+        }
+    }
+
+    #[must_use]
+    pub fn all_instruments(&self) -> Vec<InstrumentId> {
+        let mut out = Vec::with_capacity(1 + self.extra_instruments.len());
+        out.push(self.instrument_id);
+        for &id in &self.extra_instruments {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn contains_instrument(&self, id: InstrumentId) -> bool {
+        id == self.instrument_id || self.extra_instruments.contains(&id)
+    }
+}
+
+pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
+pub const DEFAULT_MAILBOX_BAR_CAPACITY: usize = 4_096;
+pub const DEFAULT_BOOK_SNAPSHOT_DEPTH: usize = 20;
+
+/// Conflated market mailbox replacing legacy 4,096-slot FIFO market channels.
+///
+/// Latest `QuoteTick`, `OrderBookDeltas`, `BookSnapshot`, and `MarkFundingEvent` overwrite
+/// per-instrument slots in O(1) so strategies always read the freshest book state with zero
+/// queueing lag, while ordered `TradeTick` and `Bar` streams retain bounded FIFO buffers.
+#[derive(Debug)]
+pub struct MarketMailbox {
+    instruments: Vec<InstrumentId>,
+    latest_quotes: Mutex<Vec<Option<QuoteTick>>>,
+    latest_books: Mutex<Vec<Option<Box<OrderBookDeltas>>>>,
+    latest_book_snapshots: Mutex<Vec<Option<BookSnapshot>>>,
+    latest_mark_funding: Mutex<Vec<Option<MarkFundingEvent>>>,
+    trades: Mutex<VecDeque<TradeTick>>,
+    bars: Mutex<VecDeque<Bar>>,
+    gaps: Mutex<Vec<(InstrumentId, InputGap)>>,
+    trade_capacity: usize,
+    bar_capacity: usize,
+    notify: Notify,
+    pub conflated_quotes: AtomicU64,
+    pub conflated_books: AtomicU64,
+    pub dropped_trades: AtomicU64,
+    pub dropped_bars: AtomicU64,
+}
+
+impl MarketMailbox {
+    #[must_use]
+    pub fn new(instruments: Vec<InstrumentId>) -> Arc<Self> {
+        Self::with_capacities(
+            instruments,
+            DEFAULT_MAILBOX_TRADE_CAPACITY,
+            DEFAULT_MAILBOX_BAR_CAPACITY,
+        )
+    }
+
+    #[must_use]
+    pub fn with_capacities(
+        instruments: Vec<InstrumentId>,
+        trade_capacity: usize,
+        bar_capacity: usize,
+    ) -> Arc<Self> {
+        let n = instruments.len().max(1);
+        Arc::new(Self {
+            instruments,
+            latest_quotes: Mutex::new(vec![None; n]),
+            latest_books: Mutex::new(vec![None; n]),
+            latest_book_snapshots: Mutex::new(vec![None; n]),
+            latest_mark_funding: Mutex::new(vec![None; n]),
+            trades: Mutex::new(VecDeque::with_capacity(trade_capacity.min(1024))),
+            bars: Mutex::new(VecDeque::with_capacity(bar_capacity.min(256))),
+            gaps: Mutex::new(Vec::new()),
+            trade_capacity: trade_capacity.max(1),
+            bar_capacity: bar_capacity.max(1),
+            notify: Notify::new(),
+            conflated_quotes: AtomicU64::new(0),
+            conflated_books: AtomicU64::new(0),
+            dropped_trades: AtomicU64::new(0),
+            dropped_bars: AtomicU64::new(0),
+        })
+    }
+
+    fn index(&self, id: InstrumentId) -> Option<usize> {
+        self.instruments.iter().position(|x| *x == id)
+    }
+
+    /// Overwrites the latest quote for `quote.instrument_id`. Returns `true` if an unconsumed
+    /// quote was conflated.
+    pub fn push_quote(&self, quote: QuoteTick) -> bool {
+        let Some(idx) = self.index(quote.instrument_id) else {
+            return false;
+        };
+        let conflated = {
+            let mut slots = self.latest_quotes.lock().unwrap();
+            slots[idx].replace(quote).is_some()
+        };
+        if conflated {
+            self.conflated_quotes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        conflated
+    }
+
+    /// Overwrites the latest L2 book deltas for `deltas.instrument_id`.
+    pub fn push_book_deltas(&self, deltas: OrderBookDeltas) -> bool {
+        let Some(idx) = self.index(deltas.instrument_id) else {
+            return false;
+        };
+        let conflated = {
+            let mut slots = self.latest_books.lock().unwrap();
+            slots[idx].replace(Box::new(deltas)).is_some()
+        };
+        if conflated {
+            self.conflated_books.fetch_add(1, Ordering::Relaxed);
+        }
+        self.notify.notify_one();
+        conflated
+    }
+
+    /// Overwrites the latest local L2 snapshot for `ctx.book()`.
+    pub fn push_book_snapshot(&self, snapshot: BookSnapshot) {
+        let Some(idx) = self.index(snapshot.instrument_id) else {
+            return;
+        };
+        self.latest_book_snapshots.lock().unwrap()[idx] = Some(snapshot);
+    }
+
+    /// Overwrites the latest mark/funding snapshot for `ev.instrument_id`.
+    pub fn push_mark_funding(&self, ev: MarkFundingEvent) {
+        let Some(idx) = self.index(ev.instrument_id) else {
+            return;
+        };
+        self.latest_mark_funding.lock().unwrap()[idx] = Some(ev);
+        self.notify.notify_one();
+    }
+
+    /// Enqueues an ordered trade tick. Returns `true` when dropped due to bounded capacity.
+    pub fn push_trade(&self, trade: TradeTick) -> bool {
+        let dropped = {
+            let mut q = self.trades.lock().unwrap();
+            if q.len() >= self.trade_capacity {
+                q.pop_front();
+                q.push_back(trade);
+                true
+            } else {
+                q.push_back(trade);
+                false
+            }
+        };
+        if dropped {
+            self.dropped_trades.fetch_add(1, Ordering::Relaxed);
+            self.gaps
+                .lock()
+                .unwrap()
+                .push((trade.instrument_id, InputGap::Trade));
+        }
+        self.notify.notify_one();
+        dropped
+    }
+
+    /// Enqueues a closed bar. Returns `true` when dropped due to bounded bar capacity.
+    pub fn push_bar(&self, bar: Bar) -> bool {
+        let dropped = {
+            let mut q = self.bars.lock().unwrap();
+            if q.len() >= self.bar_capacity {
+                true
+            } else {
+                q.push_back(bar);
+                false
+            }
+        };
+        if dropped {
+            self.dropped_bars.fetch_add(1, Ordering::Relaxed);
+            self.gaps
+                .lock()
+                .unwrap()
+                .push((bar.instrument_id(), InputGap::Bar(bar.bar_type)));
+        }
+        self.notify.notify_one();
+        dropped
+    }
+
+    /// Drains all available conflated snapshots and ordered events into `batch`.
+    pub fn drain_into_batch(&self, batch: &mut StepBatch) -> bool {
+        let mut any = false;
+        {
+            let mut mf = self.latest_mark_funding.lock().unwrap();
+            for slot in mf.iter_mut() {
+                if let Some(ev) = slot.take() {
+                    batch.mark_funding.push(ev);
+                    any = true;
+                }
+            }
+        }
+        {
+            let mut snaps = self.latest_book_snapshots.lock().unwrap();
+            for slot in snaps.iter_mut() {
+                if let Some(s) = slot.take() {
+                    batch.book_snapshots.push(s);
+                    any = true;
+                }
+            }
+        }
+        {
+            let mut books = self.latest_books.lock().unwrap();
+            for slot in books.iter_mut() {
+                if let Some(d) = slot.take() {
+                    batch.book_deltas.push(*d);
+                    any = true;
+                }
+            }
+        }
+        {
+            let mut quotes = self.latest_quotes.lock().unwrap();
+            for slot in quotes.iter_mut() {
+                if let Some(q) = slot.take() {
+                    batch.quotes.push(q);
+                    any = true;
+                }
+            }
+        }
+        {
+            let mut trades = self.trades.lock().unwrap();
+            if !trades.is_empty() {
+                batch.trades.extend(trades.drain(..));
+                any = true;
+            }
+        }
+        {
+            let mut bars = self.bars.lock().unwrap();
+            if !bars.is_empty() {
+                batch.bars.extend(bars.drain(..));
+                any = true;
+            }
+        }
+        {
+            let mut gaps = self.gaps.lock().unwrap();
+            if !gaps.is_empty() {
+                batch.gaps.extend(gaps.drain(..));
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Clears ephemeral quote/book/trade slots on resume while preserving closed bar continuity.
+    pub fn clear(&self) {
+        for slot in self.latest_quotes.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+        for slot in self.latest_books.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+        for slot in self.latest_book_snapshots.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+        for slot in self.latest_mark_funding.lock().unwrap().iter_mut() {
+            *slot = None;
+        }
+        self.trades.lock().unwrap().clear();
+        self.gaps.lock().unwrap().clear();
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+/// Captures a top-N numeric L2 [`BookSnapshot`] directly from Nautilus [`Cache`].
+#[must_use]
+pub fn capture_book_snapshot(
+    cache: &Cache,
+    instrument_id: InstrumentId,
+    depth: usize,
+    fallback_quote: Option<&QuoteTick>,
+) -> Option<BookSnapshot> {
+    let depth = depth.max(1);
+    if let Some(book) = cache.order_book(&instrument_id) {
+        let bids: Vec<(f64, f64)> = book
+            .bids(Some(depth))
+            .map(|lvl| (lvl.price.value.as_f64(), lvl.size()))
+            .collect();
+        let asks: Vec<(f64, f64)> = book
+            .asks(Some(depth))
+            .map(|lvl| (lvl.price.value.as_f64(), lvl.size()))
+            .collect();
+        if !bids.is_empty() || !asks.is_empty() {
+            let ts_ms = book.ts_last.as_u64() / 1_000_000;
+            return Some(BookSnapshot {
+                instrument_id,
+                bids,
+                asks,
+                ts_ms,
+            });
+        }
+    }
+    fallback_quote.map(|q| BookSnapshot {
+        instrument_id,
+        bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
+        asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
+        ts_ms: q.ts_event.as_u64() / 1_000_000,
+    })
+}
+
+/// Market event emitted by offline fixture feeds.
 #[derive(Clone, Debug)]
 pub enum BridgeMarketEvent {
-    /// The first successfully queued event after a source-local overflow.
-    AfterGap(Box<BridgeMarketEvent>),
     Quote(QuoteTick),
     Trade(TradeTick),
     BookDeltas(Box<OrderBookDeltas>),
     Bar(Bar),
-}
-fn enqueue_market(
-    tx: &mpsc::Sender<BridgeMarketEvent>,
-    gap: &mut bool,
-    event: BridgeMarketEvent,
-) -> bool {
-    let event = if *gap {
-        BridgeMarketEvent::AfterGap(Box::new(event))
-    } else {
-        event
-    };
-    *gap = tx.try_send(event).is_err();
-    *gap
 }
 
 /// Command rejected in backtest/replay before reaching `SimulatedExchange`
@@ -114,9 +435,12 @@ pub struct BacktestStepInput {
     pub execution_events: Vec<StrategyExecutionEvent>,
     pub rejected_commands: Vec<BacktestCommandRejection>,
     pub book_deltas: Option<Box<OrderBookDeltas>>,
+    pub book_snapshot: Option<BookSnapshot>,
     pub quote: Option<QuoteTick>,
     pub trade: Option<TradeTick>,
     pub bar: Option<Bar>,
+    pub mark_funding: Option<MarkFundingEvent>,
+    pub timer_now_ms: Option<u64>,
 }
 
 /// One completion per buffered cancel or amend. Both the bridge and the
@@ -257,6 +581,7 @@ pub struct BridgeTelemetry {
     pub bars_seen: Arc<AtomicU64>,
     pub market_events_dropped: Arc<AtomicU64>,
     pub bars_dropped: Arc<AtomicU64>,
+    pub conflated_quotes: Arc<AtomicU64>,
     pub execution_events_seen: Arc<AtomicU64>,
     pub pending_unsubmitted_commands: Arc<AtomicU64>,
     pub fault: Arc<Mutex<Option<String>>>,
@@ -304,7 +629,7 @@ struct PendingBridgeModifyWaiter {
 struct BridgeWaitersInner {
     order_acks: HashMap<ClientOrderId, oneshot::Sender<ManualOrderAck>>,
     cancel_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
-    modify_acks: HashMap<ClientOrderId, PendingBridgeModifyWaiter>,
+    modify_acks: HashMap<ClientOrderId, VecDeque<PendingBridgeModifyWaiter>>,
 }
 
 impl BridgeLiveWaiters {
@@ -342,45 +667,46 @@ impl BridgeLiveWaiters {
         client_order_id: ClientOrderId,
     ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().modify_acks.insert(
-            client_order_id,
-            PendingBridgeModifyWaiter {
+        self.inner
+            .borrow_mut()
+            .modify_acks
+            .entry(client_order_id)
+            .or_default()
+            .push_back(PendingBridgeModifyWaiter {
                 tx,
                 command_id: None,
-            },
-        );
+            });
         rx
     }
 
+    /// Registers a pipelined modify waiter (unlocks `ModifyChain` continuous price amends).
     pub fn try_register_modify(
         &self,
         client_order_id: ClientOrderId,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.modify_acks.contains_key(&client_order_id) {
-            anyhow::bail!(
-                "Order {client_order_id} already has an unconfirmed modify awaiting venue acknowledgment"
-            );
-        }
-        let (tx, rx) = oneshot::channel();
-        inner.modify_acks.insert(
-            client_order_id,
-            PendingBridgeModifyWaiter {
-                tx,
-                command_id: None,
-            },
-        );
-        Ok(rx)
+        Ok(self.register_modify(client_order_id))
     }
 
     pub fn bind_modify_command_id(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
-        if let Some(waiter) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id) {
+        if let Some(queue) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id)
+            && let Some(waiter) = queue.iter_mut().rev().find(|w| w.command_id.is_none())
+        {
             waiter.command_id = Some(command_id);
         }
     }
 
     pub fn cancel_modify(&self, client_order_id: &ClientOrderId) {
-        self.inner.borrow_mut().modify_acks.remove(client_order_id);
+        let mut inner = self.inner.borrow_mut();
+        if let Some(queue) = inner.modify_acks.get_mut(client_order_id) {
+            if let Some(pos) = queue.iter().rposition(|w| w.command_id.is_none()) {
+                queue.remove(pos);
+            } else {
+                queue.pop_back();
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(client_order_id);
+            }
+        }
     }
 
     pub fn resolve_order(&self, client_order_id: &ClientOrderId, ack: ManualOrderAck) {
@@ -396,23 +722,28 @@ impl BridgeLiveWaiters {
     }
 
     pub fn resolve_modify(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
-        if let Some(waiter) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
-            let _ = waiter.tx.send(ack);
+        if let Some(queue) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
+            for waiter in queue {
+                let _ = waiter.tx.send(ack.clone());
+            }
         }
     }
 
     pub fn resolve_modify_for_update(&self, event: &OrderUpdated) {
         let mut inner = self.inner.borrow_mut();
-        let matches = inner
-            .modify_acks
-            .get(&event.client_order_id)
-            .is_some_and(|waiter| {
-                waiter
-                    .command_id
-                    .is_none_or(|id| event.causation_id == Some(id))
+        if let Some(queue) = inner.modify_acks.get_mut(&event.client_order_id) {
+            let pos = queue.iter().position(|w| match w.command_id {
+                Some(id) => event.causation_id == Some(id),
+                None => true,
             });
-        if matches && let Some(waiter) = inner.modify_acks.remove(&event.client_order_id) {
-            let _ = waiter.tx.send(ManualActionAck::Confirmed);
+            if let Some(idx) = pos
+                && let Some(waiter) = queue.remove(idx)
+            {
+                let _ = waiter.tx.send(ManualActionAck::Confirmed);
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(&event.client_order_id);
+            }
         }
     }
 
@@ -423,15 +754,19 @@ impl BridgeLiveWaiters {
         ack: ManualActionAck,
     ) {
         let mut inner = self.inner.borrow_mut();
-        let matches = inner
-            .modify_acks
-            .get(client_order_id)
-            .is_some_and(|waiter| match waiter.command_id {
+        if let Some(queue) = inner.modify_acks.get_mut(client_order_id) {
+            let pos = queue.iter().position(|w| match w.command_id {
                 Some(expected) => causation_id == Some(expected),
                 None => true,
             });
-        if matches && let Some(waiter) = inner.modify_acks.remove(client_order_id) {
-            let _ = waiter.tx.send(ack);
+            if let Some(idx) = pos
+                && let Some(waiter) = queue.remove(idx)
+            {
+                let _ = waiter.tx.send(ack);
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(client_order_id);
+            }
         }
     }
 }
@@ -445,9 +780,7 @@ pub struct ScheduledCommand {
 pub enum BridgeMode {
     /// Asynchronous live/paper mode hosted inside `LiveNode`.
     Live {
-        market_tx: mpsc::Sender<BridgeMarketEvent>,
-        gaps: [bool; 3],
-        bar_tx: Option<mpsc::Sender<Bar>>,
+        mailbox: Arc<MarketMailbox>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
     },
@@ -458,6 +791,8 @@ pub enum BridgeMode {
         startup_decision: Option<UnixNanos>,
         /// Optional simulated submission latency in nanoseconds (default `0`).
         latency_ns: u64,
+        /// Next scheduled `on_timer` timestamp in nanoseconds when `timer_ms` is enabled.
+        next_timer_ns: Option<u64>,
         /// Strict next-frame command buffer (flushed in Phase A of subsequent frames).
         next_frame_buffer: VecDeque<ScheduledCommand>,
         /// Frame `k`'s book deltas cached during Phase A until Phase B (`on_quote`).
@@ -478,9 +813,11 @@ pub struct VeloStrategyBridge {
     strategy_id: StrategyId,
     subscriptions: BridgeSubscriptions,
     warming_up: bool,
+    started: bool,
     mode: BridgeMode,
     risk_gate: RiskAdmissionGate,
     telemetry: BridgeTelemetry,
+    mark_funding_state: HashMap<InstrumentId, MarkFundingEvent>,
 }
 
 impl fmt::Debug for VeloStrategyBridge {
@@ -494,12 +831,12 @@ impl fmt::Debug for VeloStrategyBridge {
 }
 
 impl VeloStrategyBridge {
-    /// Creates a new live/paper `VeloStrategyBridge` ready for `Controller::create_strategy(bridge, true)`.
+    /// Creates a new live/paper `VeloStrategyBridge` backed by a conflated [`MarketMailbox`].
     #[must_use]
     pub fn new_live(
         strategy_id: StrategyId,
         subscriptions: BridgeSubscriptions,
-        market_tx: mpsc::Sender<BridgeMarketEvent>,
+        mailbox: Arc<MarketMailbox>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
         risk_gate: RiskAdmissionGate,
@@ -515,30 +852,16 @@ impl VeloStrategyBridge {
             strategy_id,
             subscriptions,
             warming_up: false,
+            started: false,
             mode: BridgeMode::Live {
-                market_tx,
-                gaps: [false; 3],
-                bar_tx: None,
+                mailbox,
                 exec_tx,
                 waiters,
             },
             risk_gate,
             telemetry,
+            mark_funding_state: HashMap::new(),
         }
-    }
-
-    /// Attaches a dedicated bounded channel for closed [`Bar`] events in `BridgeMode::Live` so
-    /// high-frequency quote/trade/L2 bursts on `market_tx` cannot displace or drop closed candles.
-    #[must_use]
-    pub fn with_live_bar_sender(mut self, bar_tx: mpsc::Sender<Bar>) -> Self {
-        if let BridgeMode::Live {
-            bar_tx: ref mut slot,
-            ..
-        } = self.mode
-        {
-            *slot = Some(bar_tx);
-        }
-        self
     }
 
     fn should_log_drop(count: u64) -> bool {
@@ -594,10 +917,12 @@ impl VeloStrategyBridge {
             strategy_id,
             subscriptions,
             warming_up: false,
+            started: false,
             mode: BridgeMode::Backtest {
                 handler,
                 startup_decision: Some(UnixNanos::default()),
                 latency_ns: latency_ms.saturating_mul(1_000_000),
+                next_timer_ns: None,
                 next_frame_buffer: VecDeque::new(),
                 pending_deltas: Box::default(),
                 quote_frames: VecDeque::new(),
@@ -607,6 +932,7 @@ impl VeloStrategyBridge {
             },
             risk_gate,
             telemetry,
+            mark_funding_state: HashMap::new(),
         }
     }
 
@@ -624,9 +950,9 @@ impl VeloStrategyBridge {
         let sub = &self.subscriptions;
         for event in data {
             let subscribed = match event {
-                Data::BookDeltas(d) => sub.book_deltas && d.instrument_id == sub.instrument_id,
-                Data::Quote(q) => sub.quotes && q.instrument_id == sub.instrument_id,
-                Data::Trade(t) => sub.trades && t.instrument_id == sub.instrument_id,
+                Data::BookDeltas(d) => sub.book_deltas && sub.contains_instrument(d.instrument_id),
+                Data::Quote(q) => sub.quotes && sub.contains_instrument(q.instrument_id),
+                Data::Trade(t) => sub.trades && sub.contains_instrument(t.instrument_id),
                 Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
                 _ => false,
             };
@@ -676,7 +1002,7 @@ impl VeloStrategyBridge {
                 frames
                     .iter()
                     .copied()
-                    .filter(|(id, _)| *id == self.subscriptions.instrument_id),
+                    .filter(|(id, _)| self.subscriptions.contains_instrument(*id)),
             );
         }
     }
@@ -762,7 +1088,7 @@ impl VeloStrategyBridge {
     // Nautilus resolves a cancel/modify by client ID. Check the cached order
     // against the actual submitted target before any waiter or dispatch.
     fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
-        id == self.subscriptions.instrument_id
+        self.subscriptions.contains_instrument(id)
             && DataActorNative::cache_rc(self)
                 .borrow()
                 .order(&cid)
@@ -855,7 +1181,7 @@ impl VeloStrategyBridge {
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            instrument_id == self.subscriptions.instrument_id,
+            self.subscriptions.contains_instrument(instrument_id),
             "Instrument outside the strategy binding"
         );
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None)
@@ -1114,7 +1440,7 @@ impl VeloStrategyBridge {
                     });
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
-                    if instrument_id != self.subscriptions.instrument_id {
+                    if !self.subscriptions.contains_instrument(instrument_id) {
                         continue;
                     }
                     if let Err(err) = self.cancel_all_strategy_orders(instrument_id, None) {
@@ -1328,21 +1654,99 @@ fn take_frame(
     pending.remove(&key)
 }
 
+impl VeloStrategyBridge {
+    fn maybe_backtest_timer(&mut self, ts_ns: u64) -> Option<u64> {
+        let interval_ms = self.subscriptions.timer_ms?;
+        if interval_ms == 0 {
+            return None;
+        }
+        let interval_ns = interval_ms.saturating_mul(1_000_000);
+        let BridgeMode::Backtest { next_timer_ns, .. } = &mut self.mode else {
+            return None;
+        };
+        match *next_timer_ns {
+            None => {
+                *next_timer_ns = Some(ts_ns.saturating_add(interval_ns));
+                Some(ts_ns / 1_000_000)
+            }
+            Some(due) if ts_ns >= due => {
+                *next_timer_ns = Some(ts_ns.saturating_add(interval_ns));
+                Some(ts_ns / 1_000_000)
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn emit_mark_funding(&mut self, ev: MarkFundingEvent) {
+        if !self.subscriptions.mark_funding || !self.subscriptions.contains_instrument(ev.instrument_id)
+        {
+            return;
+        }
+        match &mut self.mode {
+            BridgeMode::Live { mailbox, .. } => {
+                mailbox.push_mark_funding(ev);
+            }
+            BridgeMode::Backtest { .. } => {
+                if !self.ensure_backtest_started() {
+                    return;
+                }
+                let ts_ns = ev.ts_event_ns;
+                let timer_now_ms = self.maybe_backtest_timer(ts_ns);
+                let cache_rc = self.core.cache_rc();
+                let output = match &mut self.mode {
+                    BridgeMode::Backtest {
+                        handler,
+                        pending_exec_events,
+                        pending_command_rejections,
+                        faulted,
+                        ..
+                    } => {
+                        if *faulted {
+                            return;
+                        }
+                        let input = BacktestStepInput {
+                            ts_event_ns: ts_ns,
+                            execution_events: std::mem::take(pending_exec_events),
+                            rejected_commands: std::mem::take(pending_command_rejections),
+                            book_deltas: None,
+                            book_snapshot: None,
+                            quote: None,
+                            trade: None,
+                            bar: None,
+                            mark_funding: Some(ev),
+                            timer_now_ms,
+                        };
+                        let cache_ref = cache_rc.borrow();
+                        handler.on_step_with_cache(input, &cache_ref)
+                    }
+                    BridgeMode::Live { .. } => return,
+                };
+                self.enqueue_backtest_output(ts_ns, output);
+            }
+        }
+    }
+}
+
 impl DataActor for VeloStrategyBridge {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let inst = self.subscriptions.instrument_id;
+        self.started = true;
+        let instruments = self.subscriptions.all_instruments();
         let is_backtest = matches!(self.mode, BridgeMode::Backtest { .. });
 
-        // In Backtest mode, ALWAYS subscribe to both book_deltas and quotes to drive the
-        // two-phase frame boundary (`on_book_deltas` Phase A + `on_quote` Phase B).
-        if is_backtest || self.subscriptions.book_deltas {
-            self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None);
-        }
-        if is_backtest || self.subscriptions.quotes {
-            self.subscribe_quotes(inst, None, None);
-        }
-        if self.subscriptions.trades {
-            self.subscribe_trades(inst, None, None);
+        for inst in instruments {
+            if is_backtest || self.subscriptions.book_deltas {
+                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None);
+            }
+            if is_backtest || self.subscriptions.quotes {
+                self.subscribe_quotes(inst, None, None);
+            }
+            if self.subscriptions.trades {
+                self.subscribe_trades(inst, None, None);
+            }
+            if self.subscriptions.mark_funding {
+                self.subscribe_mark_prices(inst, None, None);
+                self.subscribe_funding_rates(inst, None, None);
+            }
         }
         for bar_type in self.subscriptions.bar_types.clone() {
             self.subscribe_bars(bar_type, None, None);
@@ -1354,7 +1758,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        let inst = self.subscriptions.instrument_id;
+        let instruments = self.subscriptions.all_instruments();
         let is_backtest = matches!(self.mode, BridgeMode::Backtest { .. });
 
         if let BridgeMode::Backtest {
@@ -1368,14 +1772,20 @@ impl DataActor for VeloStrategyBridge {
         }
         self.release_buffered_backtest_reservations();
 
-        if is_backtest || self.subscriptions.book_deltas {
-            self.unsubscribe_book_deltas(inst, None, None);
-        }
-        if is_backtest || self.subscriptions.quotes {
-            self.unsubscribe_quotes(inst, None, None);
-        }
-        if self.subscriptions.trades {
-            self.unsubscribe_trades(inst, None, None);
+        for inst in instruments {
+            if is_backtest || self.subscriptions.book_deltas {
+                self.unsubscribe_book_deltas(inst, None, None);
+            }
+            if is_backtest || self.subscriptions.quotes {
+                self.unsubscribe_quotes(inst, None, None);
+            }
+            if self.subscriptions.trades {
+                self.unsubscribe_trades(inst, None, None);
+            }
+            if self.subscriptions.mark_funding {
+                self.unsubscribe_mark_prices(inst, None, None);
+                self.unsubscribe_funding_rates(inst, None, None);
+            }
         }
         for bar_type in self.subscriptions.bar_types.clone() {
             self.unsubscribe_bars(bar_type, None, None);
@@ -1395,26 +1805,98 @@ impl DataActor for VeloStrategyBridge {
         Ok(())
     }
 
+    fn on_mark_price(&mut self, mark_price: &MarkPriceUpdate) -> anyhow::Result<()> {
+        if self.warming_up || !self.subscriptions.contains_instrument(mark_price.instrument_id) {
+            return Ok(());
+        }
+        let entry = self
+            .mark_funding_state
+            .entry(mark_price.instrument_id)
+            .or_insert_with(|| MarkFundingEvent {
+                instrument_id: mark_price.instrument_id,
+                mark_price: 0.0,
+                index_price: 0.0,
+                funding_rate: 0.0,
+                next_funding_ts_ms: 0,
+                ts_event_ns: 0,
+            });
+        entry.mark_price = mark_price.value.as_f64();
+        entry.ts_event_ns = mark_price.ts_event.as_u64();
+        let ev = *entry;
+        self.emit_mark_funding(ev);
+        Ok(())
+    }
+
+    fn on_index_price(&mut self, index_price: &IndexPriceUpdate) -> anyhow::Result<()> {
+        if self.warming_up || !self.subscriptions.contains_instrument(index_price.instrument_id) {
+            return Ok(());
+        }
+        let entry = self
+            .mark_funding_state
+            .entry(index_price.instrument_id)
+            .or_insert_with(|| MarkFundingEvent {
+                instrument_id: index_price.instrument_id,
+                mark_price: 0.0,
+                index_price: 0.0,
+                funding_rate: 0.0,
+                next_funding_ts_ms: 0,
+                ts_event_ns: 0,
+            });
+        entry.index_price = index_price.value.as_f64();
+        entry.ts_event_ns = index_price.ts_event.as_u64();
+        let ev = *entry;
+        self.emit_mark_funding(ev);
+        Ok(())
+    }
+
+    fn on_funding_rate(&mut self, funding_rate: &FundingRateUpdate) -> anyhow::Result<()> {
+        if self.warming_up || !self.subscriptions.contains_instrument(funding_rate.instrument_id) {
+            return Ok(());
+        }
+        let entry = self
+            .mark_funding_state
+            .entry(funding_rate.instrument_id)
+            .or_insert_with(|| MarkFundingEvent {
+                instrument_id: funding_rate.instrument_id,
+                mark_price: 0.0,
+                index_price: 0.0,
+                funding_rate: 0.0,
+                next_funding_ts_ms: 0,
+                ts_event_ns: 0,
+            });
+        entry.funding_rate = funding_rate.rate.to_f64().unwrap_or(0.0);
+        entry.next_funding_ts_ms = funding_rate
+            .next_funding_ns
+            .map_or(0, |ns| ns.as_u64() / 1_000_000);
+        entry.ts_event_ns = funding_rate.ts_event.as_u64();
+        let ev = *entry;
+        self.emit_mark_funding(ev);
+        Ok(())
+    }
+
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if self.warming_up || deltas.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || !self.subscriptions.contains_instrument(deltas.instrument_id) {
             return Ok(());
         }
         self.telemetry
             .book_deltas_seen
             .fetch_add(1, Ordering::Relaxed);
 
+        let live_snapshot = if matches!(self.mode, BridgeMode::Live { .. }) && self.started {
+            let cache_rc = self.core.cache_rc();
+            let cache = cache_rc.borrow();
+            capture_book_snapshot(&cache, deltas.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, None)
+        } else {
+            None
+        };
+
         match &mut self.mode {
-            BridgeMode::Live {
-                market_tx, gaps, ..
-            } => {
-                if self.subscriptions.book_deltas
-                    && enqueue_market(
-                        market_tx,
-                        &mut gaps[0],
-                        BridgeMarketEvent::BookDeltas(Box::new(deltas.clone())),
-                    )
-                {
-                    self.record_market_event_drop("book_deltas");
+            BridgeMode::Live { mailbox, .. } => {
+                if let Some(snap) = live_snapshot {
+                    mailbox.push_book_snapshot(snap);
+                }
+                if self.subscriptions.book_deltas {
+                    mailbox.push_book_deltas(deltas.clone());
                 }
             }
             BridgeMode::Backtest { faulted, .. } => {
@@ -1442,19 +1924,42 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if self.warming_up || quote.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || !self.subscriptions.contains_instrument(quote.instrument_id) {
             return Ok(());
         }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
 
+        let live_snapshot = if matches!(self.mode, BridgeMode::Live { .. }) {
+            if self.started {
+                let cache_rc = self.core.cache_rc();
+                let cache = cache_rc.borrow();
+                capture_book_snapshot(
+                    &cache,
+                    quote.instrument_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    Some(quote),
+                )
+            } else {
+                Some(BookSnapshot {
+                    instrument_id: quote.instrument_id,
+                    bids: vec![(quote.bid_price.as_f64(), quote.bid_size.as_f64())],
+                    asks: vec![(quote.ask_price.as_f64(), quote.ask_size.as_f64())],
+                    ts_ms: quote.ts_event.as_u64() / 1_000_000,
+                })
+            }
+        } else {
+            None
+        };
+
         match &mut self.mode {
-            BridgeMode::Live {
-                market_tx, gaps, ..
-            } => {
-                if self.subscriptions.quotes
-                    && enqueue_market(market_tx, &mut gaps[1], BridgeMarketEvent::Quote(*quote))
-                {
-                    self.record_market_event_drop("quote");
+            BridgeMode::Live { mailbox, .. } => {
+                if let Some(snap) = live_snapshot {
+                    mailbox.push_book_snapshot(snap);
+                }
+                if self.subscriptions.quotes && mailbox.push_quote(*quote) {
+                    self.telemetry
+                        .conflated_quotes
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             BridgeMode::Backtest { faulted, .. } => {
@@ -1482,6 +1987,7 @@ impl DataActor for VeloStrategyBridge {
                 }
                 let wants_deltas = self.subscriptions.book_deltas;
                 let wants_quotes = self.subscriptions.quotes;
+                let timer_now_ms = self.maybe_backtest_timer(ts_ns);
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
@@ -1494,6 +2000,13 @@ impl DataActor for VeloStrategyBridge {
                         if *faulted {
                             return Ok(());
                         }
+                        let cache_ref = cache_rc.borrow();
+                        let book_snapshot = capture_book_snapshot(
+                            &cache_ref,
+                            quote.instrument_id,
+                            DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                            Some(quote),
+                        );
                         let deltas_for_ts = paired.filter(|_| wants_deltas);
                         let exec_events = std::mem::take(pending_exec_events);
                         let rejected_commands = std::mem::take(pending_command_rejections);
@@ -1502,11 +2015,13 @@ impl DataActor for VeloStrategyBridge {
                             execution_events: exec_events,
                             rejected_commands,
                             book_deltas: deltas_for_ts,
+                            book_snapshot,
                             quote: wants_quotes.then_some(*quote),
                             trade: None,
                             bar: None,
+                            mark_funding: None,
+                            timer_now_ms,
                         };
-                        let cache_ref = cache_rc.borrow();
                         handler.on_step_with_cache(input, &cache_ref)
                     }
                     BridgeMode::Live { .. } => return Ok(()),
@@ -1519,18 +2034,14 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        if self.warming_up || tick.instrument_id != self.subscriptions.instrument_id {
+        if self.warming_up || !self.subscriptions.contains_instrument(tick.instrument_id) {
             return Ok(());
         }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live {
-                market_tx, gaps, ..
-            } => {
-                if self.subscriptions.trades
-                    && enqueue_market(market_tx, &mut gaps[2], BridgeMarketEvent::Trade(*tick))
-                {
+            BridgeMode::Live { mailbox, .. } => {
+                if self.subscriptions.trades && mailbox.push_trade(*tick) {
                     self.record_market_event_drop("trade");
                 }
             }
@@ -1542,6 +2053,7 @@ impl DataActor for VeloStrategyBridge {
                     return Ok(());
                 }
                 let ts_ns = tick.ts_init.as_u64();
+                let timer_now_ms = self.maybe_backtest_timer(ts_ns);
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
@@ -1561,9 +2073,12 @@ impl DataActor for VeloStrategyBridge {
                             execution_events: exec_events,
                             rejected_commands,
                             book_deltas: None,
+                            book_snapshot: None,
                             quote: None,
                             trade: Some(*tick),
                             bar: None,
+                            mark_funding: None,
+                            timer_now_ms,
                         };
                         let cache_ref = cache_rc.borrow();
                         handler.on_step_with_cache(input, &cache_ref)
@@ -1583,15 +2098,8 @@ impl DataActor for VeloStrategyBridge {
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
 
         match &mut self.mode {
-            BridgeMode::Live {
-                market_tx, bar_tx, ..
-            } => {
-                let dropped = if let Some(tx) = bar_tx {
-                    tx.try_send(*bar).is_err()
-                } else {
-                    market_tx.try_send(BridgeMarketEvent::Bar(*bar)).is_err()
-                };
-                if dropped {
+            BridgeMode::Live { mailbox, .. } => {
+                if mailbox.push_bar(*bar) {
                     self.record_bar_drop();
                 }
             }
@@ -1603,6 +2111,7 @@ impl DataActor for VeloStrategyBridge {
                     return Ok(());
                 }
                 let ts_ns = bar.ts_init.as_u64();
+                let timer_now_ms = self.maybe_backtest_timer(ts_ns);
                 let cache_rc = self.core.cache_rc();
                 let output = match &mut self.mode {
                     BridgeMode::Backtest {
@@ -1622,9 +2131,12 @@ impl DataActor for VeloStrategyBridge {
                             execution_events: exec_events,
                             rejected_commands,
                             book_deltas: None,
+                            book_snapshot: None,
                             quote: None,
                             trade: None,
                             bar: Some(*bar),
+                            mark_funding: None,
+                            timer_now_ms,
                         };
                         let cache_ref = cache_rc.borrow();
                         handler.on_step_with_cache(input, &cache_ref)
@@ -1921,116 +2433,70 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_bar_channel_isolates_bars_from_quote_backpressure_and_counts_bar_drops() {
+    fn conflated_mailbox_keeps_latest_quote_and_counts_conflations() {
+        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mailbox = MarketMailbox::new(vec![inst]);
+        for i in 1..=1_000u64 {
+            let q = QuoteTick::new(
+                inst,
+                Price::from(format!("{}.0", 50_000 + i).as_str()),
+                Price::from(format!("{}.5", 50_000 + i).as_str()),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                (i * 1_000_000).into(),
+                (i * 1_000_000).into(),
+            );
+            mailbox.push_quote(q);
+        }
+        assert_eq!(mailbox.conflated_quotes.load(Ordering::Relaxed), 999);
+        let mut batch = StepBatch::default();
+        assert!(mailbox.drain_into_batch(&mut batch));
+        assert_eq!(batch.quotes.len(), 1);
+        assert_eq!(batch.quotes[0].ts_event.as_u64(), 1_000 * 1_000_000);
+        assert_eq!(batch.quotes[0].bid_price, Price::from("51000.0"));
+    }
+
+    #[test]
+    fn mailbox_isolates_bars_from_quote_bursts_and_counts_bar_drops() {
         let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
-        let (market_tx, mut market_rx) = mpsc::channel(2);
-        let (bar_tx, mut bar_rx) = mpsc::channel(3);
+        let mailbox = MarketMailbox::with_capacities(vec![inst], 8, 3);
         let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
         let telemetry = BridgeTelemetry::default();
 
         let mut bridge = VeloStrategyBridge::new_live(
             StrategyId::from("VELO-STRAT-TEST-1"),
-            BridgeSubscriptions {
-                instrument_id: inst,
-                quotes: true,
-                trades: false,
-                book_deltas: false,
-                bar_types: vec![bar_type],
-            },
-            market_tx,
-            exec_tx,
-            BridgeLiveWaiters::new(),
-            RiskAdmissionGate::in_memory(),
-            telemetry.clone(),
-        )
-        .with_live_bar_sender(bar_tx);
-
-        // Overflow market_tx (capacity 2) with 6 quotes -> 4 quotes dropped, 0 bars dropped.
-        for i in 0..6u64 {
-            bridge.on_quote(&sample_quote(inst, i + 1)).unwrap();
-        }
-        assert_eq!(telemetry.quotes_seen.load(Ordering::Relaxed), 6);
-        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 4);
-        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 0);
-
-        // Closed bars still queue cleanly onto dedicated bar_tx despite full market_tx.
-        for i in 0..3u64 {
-            bridge
-                .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
-                .unwrap();
-        }
-        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 3);
-        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 0);
-        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 4);
-
-        // Exceeding dedicated bar_tx capacity (3) increments both bars_dropped and market_events_dropped.
-        for i in 3..5u64 {
-            bridge
-                .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
-                .unwrap();
-        }
-        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 5);
-        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 2);
-        assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 6);
-
-        // Verify the 3 queued bars arrive in FIFO order and market_rx holds the 2 queued quotes.
-        for i in 0..3u64 {
-            let bar = bar_rx.try_recv().expect("queued bar");
-            assert_eq!(bar.ts_event.as_u64(), (i + 1) * 60_000_000_000);
-        }
-        assert!(bar_rx.try_recv().is_err());
-        assert!(matches!(
-            market_rx.try_recv(),
-            Ok(BridgeMarketEvent::Quote(_))
-        ));
-        assert!(matches!(
-            market_rx.try_recv(),
-            Ok(BridgeMarketEvent::Quote(_))
-        ));
-        assert!(market_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn live_bridge_without_dedicated_bar_sender_counts_bar_drops_on_market_overflow() {
-        let inst = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-        let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
-        let (market_tx, mut market_rx) = mpsc::channel(2);
-        let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
-        let telemetry = BridgeTelemetry::default();
-
-        let mut bridge = VeloStrategyBridge::new_live(
-            StrategyId::from("VELO-STRAT-TEST-2"),
-            BridgeSubscriptions {
-                instrument_id: inst,
-                quotes: false,
-                trades: false,
-                book_deltas: false,
-                bar_types: vec![bar_type],
-            },
-            market_tx,
+            BridgeSubscriptions::single(inst, true, false, false, vec![bar_type]),
+            Arc::clone(&mailbox),
             exec_tx,
             BridgeLiveWaiters::new(),
             RiskAdmissionGate::in_memory(),
             telemetry.clone(),
         );
 
-        for i in 0..4u64 {
+        for i in 0..6u64 {
+            bridge.on_quote(&sample_quote(inst, i + 1)).unwrap();
+        }
+        assert_eq!(telemetry.quotes_seen.load(Ordering::Relaxed), 6);
+        assert_eq!(telemetry.conflated_quotes.load(Ordering::Relaxed), 5);
+        assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 0);
+
+        for i in 0..5u64 {
             bridge
                 .on_bar(&sample_bar(bar_type, (i + 1) * 60_000_000_000))
                 .unwrap();
         }
-        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 4);
+        assert_eq!(telemetry.bars_seen.load(Ordering::Relaxed), 5);
         assert_eq!(telemetry.bars_dropped.load(Ordering::Relaxed), 2);
         assert_eq!(telemetry.market_events_dropped.load(Ordering::Relaxed), 2);
-        assert!(matches!(
-            market_rx.try_recv(),
-            Ok(BridgeMarketEvent::Bar(_))
-        ));
-        assert!(matches!(
-            market_rx.try_recv(),
-            Ok(BridgeMarketEvent::Bar(_))
-        ));
-        assert!(market_rx.try_recv().is_err());
+
+        let mut batch = StepBatch::default();
+        assert!(mailbox.drain_into_batch(&mut batch));
+        assert_eq!(batch.quotes.len(), 1);
+        assert_eq!(batch.quotes[0].ts_event.as_u64(), 6);
+        assert_eq!(batch.bars.len(), 3);
+        for (i, bar) in batch.bars.iter().enumerate() {
+            assert_eq!(bar.ts_event.as_u64(), (i as u64 + 1) * 60_000_000_000);
+        }
     }
 }

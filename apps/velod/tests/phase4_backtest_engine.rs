@@ -365,10 +365,13 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
                 handler: MountedHandler::Ready {
                     subscriptions: BridgeSubscriptions {
                         instrument_id: inst_id,
+                        extra_instruments: vec![],
                         quotes: true,
                         trades: false,
                         book_deltas: true,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
                     handler: Box::new(handler),
                 },
@@ -553,10 +556,13 @@ fn run_drawdown_fixture(
                 handler: MountedHandler::Ready {
                     subscriptions: BridgeSubscriptions {
                         instrument_id,
+                        extra_instruments: vec![],
                         quotes: true,
                         trades: false,
                         book_deltas: true,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
                     handler: Box::new(handler),
                 },
@@ -782,10 +788,13 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
                 handler: MountedHandler::Ready {
                     subscriptions: BridgeSubscriptions {
                         instrument_id: inst_id,
+                        extra_instruments: vec![],
                         quotes: true,
                         trades: false,
                         book_deltas: true,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
                     handler: Box::new(handler),
                 },

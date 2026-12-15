@@ -2,7 +2,11 @@
 //!
 //! Connects synchronously via `velo_command::ipc::connect_sync` to the one-shot endpoint
 //! created by `velod`, authenticates with the 32-byte raw token, and drives `StrategyRuntime`
-//! over `strategy_wire` v2 (`SyncWireReader` / `SyncWireWriter`).
+//! over binary `strategy_wire` v3 (`SyncWireReader` / `SyncWireWriter`).
+//!
+//! Fire-and-Forget trade execution: trades emitted by JS callbacks via `op_strategy_trade_bin`
+//! are buffered locally in `WireChannel::pending_trades` with zero intermediate IPC
+//! round-trips and flushed in one binary `0x10 StepDone` reply at callback completion.
 
 use std::{
     cell::RefCell,
@@ -16,13 +20,11 @@ use std::{
 
 use velo_command::{
     ipc::{Endpoint, SyncLocalClient, connect_sync},
-    strategy::{
-        LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyQuery,
-        StrategyQueryResult, StrategyTrade,
-    },
+    strategy::{StrategyQuery, StrategyQueryResult},
     strategy_wire::{
         STRATEGY_ENDPOINT_ENV, STRATEGY_INDICATORS_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV,
-        SyncWireReader, SyncWireWriter, WireError, WireReply, WireRequest, decode_token_hex,
+        SyncWireReader, SyncWireWriter, WireError, WireReply, WireRequest, WireTradeAction,
+        decode_token_hex,
     },
 };
 use velo_ts_runtime::{
@@ -45,26 +47,20 @@ struct WireChannel {
     reader: SyncWireReader<SyncLocalClient>,
     writer: SyncWireWriter<SyncLocalClient>,
     next_id: u32,
-    pending_trade_limit: usize,
+    pending_trades: Vec<WireTradeAction>,
 }
 
 impl WireChannel {
-    fn new(
-        read_stream: SyncLocalClient,
-        write_stream: SyncLocalClient,
-        pending_trade_limit: usize,
-    ) -> Self {
+    fn new(read_stream: SyncLocalClient, write_stream: SyncLocalClient) -> Self {
         Self {
             reader: SyncWireReader::new(read_stream),
             writer: SyncWireWriter::new(write_stream),
             next_id: 1,
-            pending_trade_limit,
+            pending_trades: Vec::new(),
         }
     }
 
     fn receive(&mut self) -> Result<Option<WireRequest>, WireError> {
-        // A stale completion is fully framed. Discard it without touching
-        // this session's pending query or trade promise.
         loop {
             match self.reader.read_request() {
                 Err(WireError::StaleResult) => continue,
@@ -77,6 +73,14 @@ impl WireChannel {
         self.writer.write_reply(reply)
     }
 
+    fn sync_writer_context(&mut self) {
+        self.writer.sync_context(self.reader.context());
+    }
+
+    fn take_pending_trades(&mut self) -> Vec<WireTradeAction> {
+        std::mem::take(&mut self.pending_trades)
+    }
+
     fn allocate_id(&mut self) -> io::Result<u32> {
         let id = self.next_id;
         self.next_id = id
@@ -87,10 +91,6 @@ impl WireChannel {
 }
 
 impl StrategyHostChannel for WireChannel {
-    fn pending_trade_limit(&self) -> usize {
-        self.pending_trade_limit
-    }
-
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let id = self.allocate_id()?;
         self.send(&WireReply::Query { id, query })
@@ -111,20 +111,18 @@ impl StrategyHostChannel for WireChannel {
         }
     }
 
-    fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
+    fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
         if !self
             .reader
             .context()
             .session()
             .map_err(io::Error::other)?
-            .authorize(&trade)
+            .authorize(&action.trade)
         {
             return Err(io::Error::other("unauthorized instrument"));
         }
-        let id = self.allocate_id()?;
-        self.send(&WireReply::Trade { id, trade, after })
-            .map_err(io::Error::other)?;
-        Ok(id)
+        self.pending_trades.push(action);
+        Ok(())
     }
 }
 
@@ -142,15 +140,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             format!("Missing required environment variable {STRATEGY_SOURCE_ENV}")
         })?);
     let indicator_dir = env::var_os(STRATEGY_INDICATORS_ENV).map(PathBuf::from);
-    let pending_trade_limit = match env::var(STRATEGY_PENDING_TRADES_ENV) {
-        Ok(value) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|limit| (1..=LIVE_PENDING_TRADES).contains(limit))
-            .ok_or("Invalid strategy pending trade limit")?,
-        Err(env::VarError::NotPresent) => SIMULATED_PENDING_TRADES,
-        Err(error) => return Err(error.into()),
-    };
 
     let mut stream = connect_sync(&endpoint)?;
     stream.write_all(&token)?;
@@ -162,11 +151,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let write_stream = stream.try_clone()?;
 
-    let connection = Rc::new(RefCell::new(WireChannel::new(
-        stream,
-        write_stream,
-        pending_trade_limit,
-    )));
+    let connection = Rc::new(RefCell::new(WireChannel::new(stream, write_stream)));
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(run_loop(connection, source_path, indicator_dir))
 }
@@ -209,18 +194,25 @@ async fn run_loop(
                 updates,
                 expected_version,
             } if !stopping => match runtime.update_params(updates, expected_version).await {
-                Ok((version, params, logs)) => (
-                    WireReply::ParamsUpdated {
-                        version,
-                        params,
-                        logs,
-                    },
-                    false,
-                ),
-                Err(message) => (
-                    failure(message),
-                    !runtime.is_oom() && runtime.guard_fault().is_none(),
-                ),
+                Ok((version, params, logs)) => {
+                    // `on_param_change` is read-only; drop any stray trades defensively.
+                    let _ = connection.borrow_mut().take_pending_trades();
+                    (
+                        WireReply::ParamsUpdated {
+                            version,
+                            params,
+                            logs,
+                        },
+                        false,
+                    )
+                }
+                Err(message) => {
+                    let _ = connection.borrow_mut().take_pending_trades();
+                    (
+                        failure(message),
+                        !runtime.is_oom() && runtime.guard_fault().is_none(),
+                    )
+                }
             },
             other => {
                 let result = match other {
@@ -228,10 +220,6 @@ async fn run_loop(
                         instrument_id,
                         source,
                     } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
-                    WireRequest::TradeResult { id, result } => {
-                        let session = connection.borrow().reader.context().session()?.session_id;
-                        runtime.complete_trade(session, id, &result).await
-                    }
                     WireRequest::FinishStop if stopping => Ok(Vec::new()),
                     _ if stopping => {
                         Err("Unexpected request while the strategy is stopping".to_owned())
@@ -243,6 +231,7 @@ async fn run_loop(
                         bar_type_table,
                         initial_params,
                     } if bound.is_none() => {
+                        connection.borrow_mut().sync_writer_context();
                         bound = Some(session.clone());
                         runtime
                             .start_session(
@@ -256,6 +245,27 @@ async fn run_loop(
                     }
                     WireRequest::Warmup(enabled) if bound.is_some() && enabled != warming_up => {
                         warming_up = enabled;
+                        Ok(Vec::new())
+                    }
+                    WireRequest::StepBatch(batch) if bound.is_some() => {
+                        runtime.process_step_batch(&batch, warming_up).await
+                    }
+                    WireRequest::TimerTick(now_ms) if bound.is_some() => {
+                        runtime.invoke_timer(now_ms).await
+                    }
+                    WireRequest::MarkFunding(event)
+                        if bound
+                            .as_ref()
+                            .is_some_and(|s| s.instrument_table.contains(&event.instrument_id)) =>
+                    {
+                        runtime.invoke_mark_funding(&event).await
+                    }
+                    WireRequest::BookSnapshot(snapshot)
+                        if bound.as_ref().is_some_and(|s| {
+                            s.instrument_table.contains(&snapshot.instrument_id)
+                        }) =>
+                    {
+                        runtime.update_book_snapshot(snapshot);
                         Ok(Vec::new())
                     }
                     WireRequest::Quote(quote)
@@ -307,7 +317,9 @@ async fn run_loop(
                     WireRequest::Quote(_)
                     | WireRequest::TradeTick(_)
                     | WireRequest::BookDeltas(_)
-                    | WireRequest::Bar(_) => {
+                    | WireRequest::Bar(_)
+                    | WireRequest::MarkFunding(_)
+                    | WireRequest::BookSnapshot(_) => {
                         Err("Market event does not match the strategy's instrument".to_owned())
                     }
                     WireRequest::Stop if bound.is_some() => {
@@ -316,8 +328,9 @@ async fn run_loop(
                     }
                     _ => Err("Unexpected strategy lifecycle request".to_owned()),
                 };
+                let trades = connection.borrow_mut().take_pending_trades();
                 let reply = match result {
-                    Ok(logs) => WireReply::Completed { logs },
+                    Ok(logs) => WireReply::StepDone { trades, logs },
                     Err(message) => failure(message),
                 };
                 (reply, false)

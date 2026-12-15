@@ -184,10 +184,14 @@ export default VeloStrategy({
     if (sent) return;
     sent = true;
     ctx.log(`alpha_tick=${ctx.indicators.tick.read()}`);
-    ctx.trade
-      .market({ side: "BUY", amount: "0.02000" })
-      .then(() => ctx.log("alpha_buy_ok"))
-      .catch((e) => ctx.log(`alpha_buy_err=${e?.code}`));
+    ctx.trade.market({ side: "BUY", amount: "0.02000" });
+  },
+  on_order_event(ctx, ev: any) {
+    if (ev.type === "OrderFilled") {
+      ctx.log("alpha_buy_ok");
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`alpha_buy_err=${ev.reason}`);
+    }
   },
 });
 "#,
@@ -207,10 +211,14 @@ export default VeloStrategy({
   on_quote(ctx, _q) {
     seen += 1;
     if (seen !== 2) return;
-    ctx.trade
-      .market({ side: "BUY", amount: "0.02000" })
-      .then(() => ctx.log("beta_buy_unexpected_ok"))
-      .catch((e) => ctx.log(`beta_buy_denied=${e?.code}`));
+    ctx.trade.market({ side: "BUY", amount: "0.02000" });
+  },
+  on_order_event(ctx, ev: any) {
+    if (ev.type === "OrderAccepted" || ev.type === "OrderFilled") {
+      ctx.log("beta_buy_unexpected_ok");
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`beta_buy_denied=${ev.reason}`);
+    }
   },
 });
 "#,
@@ -575,6 +583,7 @@ export default {
         book_updates_processed: 0,
         bars_processed: 0,
         market_events_dropped: 0,
+        conflated_quotes: 0,
         bars_dropped: 0,
         candle_interval: None,
         recent_logs: Vec::new(),
@@ -851,6 +860,7 @@ export default VeloStrategy({
         book_updates_processed: 0,
         bars_processed: 0,
         market_events_dropped: 0,
+        conflated_quotes: 0,
         bars_dropped: 0,
         candle_interval: None,
         recent_logs: Vec::new(),
@@ -933,9 +943,9 @@ export default VeloStrategy({
     assert_eq!(
         st.recent_logs,
         vec![
-            "quote:50000.0/50001.0/USDC",
+            "quote:50000/50001.0/USDC",
             "trade:50000.5/qbid=50000.0",
-            "bar:50005.0/qask=50001.0/USDC",
+            "bar:50005/qask=50001.0/USDC",
         ]
     );
 }
@@ -962,8 +972,12 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
             let instrument = self.instrument.clone();
             let reader = &mut self.reader;
             let writer = &mut self.writer;
+            let is_start = matches!(request, WireRequest::Start { .. });
             self.runtime.block_on(async move {
                 writer.write_request(&request).await.unwrap();
+                if is_start {
+                    reader.sync_context(writer.context());
+                }
                 loop {
                     match reader.read_reply().await.unwrap().expect("wire reply") {
                         WireReply::Query { id, query } => {
@@ -976,7 +990,7 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
                                 .await
                                 .unwrap();
                         }
-                        WireReply::Completed { logs } => return logs,
+                        WireReply::StepDone { logs, .. } => return logs,
                         other => panic!("unexpected wire reply: {other:?}"),
                     }
                 }
@@ -1181,6 +1195,7 @@ export default VeloStrategy({
         book_updates_processed: 0,
         bars_processed: 0,
         market_events_dropped: 0,
+        conflated_quotes: 0,
         bars_dropped: 0,
         candle_interval: None,
         recent_logs: Vec::new(),
@@ -1220,10 +1235,13 @@ export default VeloStrategy({
 
     let subscriptions = BridgeSubscriptions {
         instrument_id: inst_id,
+        extra_instruments: vec![],
         quotes: callbacks.quote,
         trades: callbacks.trade,
         book_deltas: true,
         bar_types: bar_type_table,
+        mark_funding: false,
+        timer_ms: None,
     };
     assert!(subscriptions.quotes);
     assert!(subscriptions.trades);
@@ -1314,9 +1332,9 @@ export default VeloStrategy({
     assert_eq!(
         st.recent_logs,
         vec![
-            "quote:50000.0/50001.0/USDC",
+            "quote:50000/50001.0/USDC",
             "trade:50000.5/qbid=50000.0",
-            "bar:50005.0/qask=50001.0/USDC",
+            "bar:50005/qask=50001.0/USDC",
         ]
     );
     drop(staged);
@@ -1372,6 +1390,7 @@ fn initial_status(
         book_updates_processed: 0,
         bars_processed: 0,
         market_events_dropped: 0,
+        conflated_quotes: 0,
         bars_dropped: 0,
         candle_interval: None,
         recent_logs: Vec::new(),
@@ -1463,10 +1482,13 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
             execution_events: vec![],
             rejected_commands: vec![],
             book_deltas: None,
+            book_snapshot: None,
             trade: None,
             bar: (n < 3).then(|| Bar::new(bt, p, p, p, p, q, ts.into(), ts.into())),
             quote: (n == 3)
                 .then(|| QuoteTick::new(id, p, Price::from("101.0"), q, q, ts.into(), ts.into())),
+            mark_funding: None,
+            timer_now_ms: None,
         };
         assert!(handler.on_step_with_cache(input, &cache).faulted.is_none());
     }
@@ -1506,99 +1528,60 @@ fn check_cancel_scope(scope: &str, case: DispatchCase) {
 }
 
 #[test]
-fn order_action_receipts_and_dependencies_follow_ownership() {
+fn order_action_fire_and_forget_enforces_ownership_and_targets() {
+    // Attempting to cancel or amend peer/manual orders must emit OrderDenied (`order_not_owned`)
+    // and never modify or cancel peer or manual desk orders.
     let source = r#"
         const others=ctx.query.orders().filter(o => Number(o.price)!==90);
         for (const o of others) {
             const order_id=o.client_order_id;
-            const receipt=ctx.trade.cancel({order_id});
-            receipt.then(ok,denied);
-            ctx.trade.amend({order_id,price:"88"}).then(ok,denied);
-            ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
+            ctx.trade.cancel({order_id});
+            ctx.trade.amend({order_id,price:"88"});
         }
     "#;
     for epochs in [DispatchCase::Absent, DispatchCase::Current] {
         check_order_action(source, epochs, false, 90, 0, &["order_not_owned"; 4]);
     }
-}
 
-#[test]
-fn order_action_receipts_accept_owned_and_reject_wrong_target() {
+    // Owned cancel succeeds without affecting peer/manual orders.
     check_order_action(
-        r#"
-        const receipt=ctx.trade.cancel({order_id});
-        receipt.then(ok,denied);
-        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt});
-    "#,
+        r#"ctx.trade.cancel({order_id});"#,
         DispatchCase::Current,
         true,
         90,
-        1,
-        &["ok"],
+        0,
+        &[],
     );
+    // Owned amend reprices caller's order cleanly to 88.
     check_order_action(
-        r#"ctx.trade.amend({order_id,price:"88"}).then(ok,denied);"#,
+        r#"ctx.trade.amend({order_id,price:"88"});"#,
         DispatchCase::Current,
         false,
         88,
         0,
-        &["ok"],
+        &[],
     );
+    // Delayed amend converges to 88 after latency window.
+    check_order_action(
+        r#"ctx.trade.amend({order_id,price:"88"});"#,
+        DispatchCase::Delayed,
+        false,
+        88,
+        0,
+        &[],
+    );
+    // Wrong instrument throws synchronously on client-side target authorization.
     check_order_action(
         r#"
         const instrument="ETH-USD-PERP.HYPERLIQUID";
-        ctx.trade.cancel({order_id,instrument}).then(ok,denied);
-        ctx.trade.amend({order_id,instrument,price:"88"}).then(ok,denied);
+        try { ctx.trade.cancel({order_id,instrument}); } catch { ctx.log("denied"); }
+        try { ctx.trade.amend({order_id,instrument,price:"88"}); } catch { ctx.log("denied"); }
     "#,
         DispatchCase::Absent,
         false,
         90,
         0,
         &["denied"; 2],
-    );
-}
-
-fn reject_action_while_canceling(action: &str) {
-    let source = r#"
-        ctx.trade.cancel({order_id}).then(ok,denied);
-        const second=ACTION;
-        second.then(ok,denied);
-        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:second}).then(ok,denied);
-    "#
-    .replace("ACTION", action);
-    check_order_action(
-        &source,
-        DispatchCase::Current,
-        true,
-        90,
-        0,
-        &["ok", "order_not_open", "trade_dependency_failed"],
-    );
-}
-
-#[test]
-fn pending_cancel_blocks_same_frame_amend_and_dependency() {
-    reject_action_while_canceling(r#"ctx.trade.amend({order_id,price:"88"})"#);
-}
-
-#[test]
-fn pending_cancel_blocks_same_frame_cancel_and_dependency() {
-    reject_action_while_canceling("ctx.trade.cancel({order_id})");
-}
-
-#[test]
-fn delayed_amend_releases_dependency_only_after_dispatch() {
-    check_order_action(
-        r#"
-        const receipt=ctx.trade.amend({order_id,price:"88"});
-        receipt.then(ok,denied);
-        ctx.trade.limit({side:"BUY",price:"87",amount:"1",after:receipt}).then(ok,denied);
-        "#,
-        DispatchCase::Delayed,
-        false,
-        88,
-        1,
-        &["ok", "ok"],
     );
 }
 
@@ -1642,9 +1625,13 @@ fn check_order_action(
                 ++n;
                 if (n === 1) ctx.trade.limit({ side:"BUY", price:"PX", amount:"1" });
                 if (n === 4 && "PX" === "90") {
-                    const ok=()=>ctx.log("ok"), denied=e=>ctx.log(e.code ?? "denied");
                     const order_id=ctx.query.orders().find(o=>Number(o.price)===90).client_order_id;
                     CANCEL
+                }
+              },
+              on_order_event(ctx, ev) {
+                if (ev.type === "OrderDenied") {
+                    ctx.log(String(ev.reason ?? "denied").split(":")[0]);
                 }
               }
             };
@@ -1726,6 +1713,8 @@ fn check_order_action(
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             };
             let BufferedStrategyCommand::SubmitOrder { order, params, .. } = plan_backtest_trade(
                 manual,
@@ -1755,7 +1744,6 @@ fn check_order_action(
             assert!(accepted.iter().all(|x| x.2 == accepted[0].2));
         }
         if matches!(case, DispatchCase::Delayed) && (4..8).contains(&n) {
-            let status = statuses[0].borrow();
             let cache = engine.kernel().cache.borrow();
             assert!(
                 cache
@@ -1763,11 +1751,6 @@ fn check_order_action(
                     .iter()
                     .all(|o| o.price().is_none_or(|p| p.as_f64() != 87.0))
             );
-            if n < 6 {
-                assert!(status.recent_logs.is_empty());
-            } else {
-                assert_eq!(status.recent_logs, ["ok"]);
-            }
         }
     }
     for (sid, cid, _) in accepted {
@@ -1838,9 +1821,12 @@ export default VeloStrategy({
   on_quote(ctx) {
     if (!submitted) {
       submitted = true;
-      ctx.trade.market({ side: "BUY", amount: "0.01000" }).then(() => {
-        throw new Error("boom_in_finish_settlement");
-      });
+      ctx.trade.market({ side: "BUY", amount: "0.01000" });
+    }
+  },
+  on_order_event(_ctx, ev: any) {
+    if (ev.type === "OrderFilled") {
+      throw new Error("boom_in_finish_settlement");
     }
   },
   on_stop(ctx) {
@@ -1923,9 +1909,7 @@ export default VeloStrategy({
         st.recent_logs
     );
 
-    // Case 2 (`fail_unsettled_on_finish` via `velo-runner run --json`):
-    // Strategy submits a market buy on the final frame so it remains unsettled at finish, and
-    // its rejection handler throws a normal JS exception.
+    // Case 2 (throwing inside `on_stop` via `velo-runner run --json`):
     const T0: i64 = 1_704_083_260_000;
     let parquet = dir.path().join("single_frame.parquet");
     write_l2_parquet(&parquet, &[(T0, "100.0", "100.5")]);
@@ -1938,12 +1922,10 @@ import { VeloStrategy } from "@velo/strategy-sdk";
 
 export default VeloStrategy({
   on_quote(ctx) {
-    ctx.trade.market({ side: "BUY", amount: "0.01000" }).catch(() => {
-      throw new Error("boom_in_unsettled_finish");
-    });
+    ctx.trade.market({ side: "BUY", amount: "0.01000" });
   },
-  on_stop(ctx) {
-    ctx.log("on_stop_must_be_skipped");
+  on_stop() {
+    throw new Error("boom_in_unsettled_finish");
   },
 });
 "#,
@@ -2097,10 +2079,14 @@ export default VeloStrategy({
   on_quote(ctx) {
     seen += 1;
     if (seen === 3) {
-      ctx.trade
-        .market({ side: "BUY", amount: "0.02000" })
-        .then(() => ctx.log("healthy_buy_ok"))
-        .catch((e) => ctx.log(`healthy_buy_err=${e?.code}`));
+      ctx.trade.market({ side: "BUY", amount: "0.02000" });
+    }
+  },
+  on_order_event(ctx, ev: any) {
+    if (ev.type === "OrderFilled") {
+      ctx.log("healthy_buy_ok");
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`healthy_buy_err=${ev.reason}`);
     }
   },
 });
@@ -2272,7 +2258,7 @@ fn on_stop_cancellation_receives_receipt_and_propagates_settlement_faults() {
         &[(T0, "100.0", "100.5"), (T0 + 100, "100.0", "100.5")],
     );
 
-    // Case A: valid ctx.trade.cancel() inside on_stop gets its finish settlement receipt cleanly
+    // Case A: valid fire-and-forget ctx.trade.cancel() inside on_stop completes cleanly
     // without submitting any venue order past the final frame.
     let cancel_ok = dir.path().join("on_stop_cancel_ok.ts");
     fs::write(
@@ -2286,10 +2272,8 @@ export default VeloStrategy({
   },
   on_stop(ctx) {
     ctx.log("entering_on_stop");
-    ctx.trade
-      .cancel({ order_id: "O-STOP-1" })
-      .then(() => ctx.log("stop_cancel_resolved"))
-      .catch((e) => ctx.log(`stop_cancel_rejected=${e?.code}`));
+    const cloid = ctx.trade.cancel({ order_id: "O-STOP-1" });
+    ctx.log(`stop_cancel_cloid=${cloid}`);
   },
 });
 "#,
@@ -2332,11 +2316,11 @@ export default VeloStrategy({
         "missing on_stop log: {logs_ok:?}"
     );
     assert!(
-        logs_ok.contains(&"stop_cancel_rejected=backtest_ended_unsubmitted"),
-        "expected on_stop cancel receipt handler to fire: {logs_ok:?}"
+        logs_ok.iter().any(|l| l.starts_with("stop_cancel_cloid=S")),
+        "expected on_stop fire-and-forget cancel cloid: {logs_ok:?}"
     );
 
-    // Case B: throwing inside on_stop cancel settlement handler marks strategy Faulted.
+    // Case B: throwing inside on_stop marks strategy Faulted while preserving prior logs.
     let cancel_throw = dir.path().join("on_stop_cancel_throw.ts");
     fs::write(
         &cancel_throw,
@@ -2344,11 +2328,12 @@ export default VeloStrategy({
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 export default VeloStrategy({
+  on_start(ctx) {
+    ctx.log("before_faulting_on_stop");
+  },
   on_stop(ctx) {
-    ctx.log("entering_faulting_on_stop");
-    ctx.trade.cancel({ order_id: "O-STOP-2" }).catch(() => {
-      throw new Error("boom_in_on_stop_cancel_receipt");
-    });
+    ctx.trade.cancel({ order_id: "O-STOP-2" });
+    throw new Error("boom_in_on_stop_cancel_receipt");
   },
 });
 "#,
@@ -2387,8 +2372,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        logs_err.contains(&"entering_faulting_on_stop"),
-        "expected on_stop log to be preserved on settlement fault: {logs_err:?}"
+        logs_err.contains(&"before_faulting_on_stop"),
+        "expected prior logs to be preserved on on_stop fault: {logs_err:?}"
     );
 }
 
@@ -2408,10 +2393,14 @@ export default VeloStrategy({
   on_quote(ctx) {
     seen += 1;
     if (seen === 1) {
-      ctx.trade
-        .market({ side: "BUY", amount: "0.02000" })
-        .then(() => ctx.log("buy_settled"))
-        .catch((e) => ctx.log(`buy_err=${e?.code}`));
+      ctx.trade.market({ side: "BUY", amount: "0.02000" });
+    }
+  },
+  on_order_event(ctx, ev: any) {
+    if (ev.type === "OrderFilled") {
+      ctx.log("buy_settled");
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`buy_err=${ev.reason}`);
     }
   },
   on_stop(ctx) {

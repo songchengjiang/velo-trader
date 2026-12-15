@@ -114,7 +114,7 @@ fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
             // Exceeding max_order_notional (0.1 * 50000 = 5000 > 2500) is rejected in O(1).
             let too_big = Command::parse_repl("limit buy 0.1 50000 --symbol BTC").unwrap();
             let err = ctx.execute_manual_command(&too_big, None).await.unwrap_err();
-            assert_eq!(err.code, "risk_limit_exceeded", "{err:?}");
+            assert_eq!(err.code, "risk_order_limit", "{err:?}");
 
             // Market buy + close position + nuke kill switch.
             let buy_cmd = Command::parse_repl("buy 0.01 --symbol BTC").unwrap();

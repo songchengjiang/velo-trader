@@ -180,10 +180,13 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 handler: MountedHandler::Ready {
                     subscriptions: BridgeSubscriptions {
                         instrument_id: instrument.id(),
+                        extra_instruments: vec![],
                         quotes: true,
                         trades: false,
                         book_deltas: true,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,
@@ -363,10 +366,13 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                 handler: MountedHandler::Ready {
                     subscriptions: BridgeSubscriptions {
                         instrument_id: instrument.id(),
+                        extra_instruments: vec![],
                         quotes: true,
                         trades: false,
                         book_deltas: true,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,

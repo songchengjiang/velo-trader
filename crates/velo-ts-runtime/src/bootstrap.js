@@ -4,23 +4,117 @@
   const { runMicrotasks, ops } = globalThis.Deno.core;
   const {
     op_strategy_query: queryOp,
-    op_strategy_trade: tradeOp,
+    op_strategy_trade_bin: tradeBinOp,
+    op_strategy_book: bookOp,
     op_strategy_indicator_read: indicatorReadOp,
   } = ops;
-  // deno_core's defaults include host printing, which would corrupt stdout frames.
   delete globalThis.Deno;
   delete globalThis.__bootstrap;
   delete globalThis.console;
 
-  const { create, defineProperty, freeze, isFrozen, keys, setPrototypeOf, hasOwn } = Object;
+  const { create, freeze, keys, setPrototypeOf, hasOwn } = Object;
+  const { apply } = Reflect;
+  const isArray = Array.isArray;
+  const arrayIncludes = Array.prototype.includes;
+  const arrayPush = Array.prototype.push;
+  const stringSlice = String.prototype.slice;
+  const stringify = JSON.stringify;
+  const isFiniteNumber = Number.isFinite;
+  const isSafeInteger = Number.isSafeInteger;
+  const integerString = String;
+  const ErrorType = TypeError;
+  const StrategyError = Error;
+
+  // Pre-allocated binary trade buffer (zero JSON.stringify on hot path)
+  const tradeBuf = new Uint8Array(64 * 1024);
+  const tradeView = new DataView(tradeBuf.buffer);
+  let encOff = 0;
+
+  function encReset() {
+    encOff = 0;
+  }
+  function encU8(v) {
+    tradeBuf[encOff++] = v & 0xff;
+  }
+  function encU16(v) {
+    tradeView.setUint16(encOff, v, true);
+    encOff += 2;
+  }
+  function encU32(v) {
+    tradeView.setUint32(encOff, v >>> 0, true);
+    encOff += 4;
+  }
+  function encU64(v) {
+    const lo = v >>> 0;
+    const hi = Math.floor(v / 4294967296) >>> 0;
+    tradeView.setUint32(encOff, lo, true);
+    tradeView.setUint32(encOff + 4, hi, true);
+    encOff += 8;
+  }
+  function encAsciiStr(s) {
+    const str = typeof s === "number" ? String(s) : s;
+    if (typeof str !== "string") {
+      throw new ErrorType("Expected string or finite number");
+    }
+    const lenPos = encOff;
+    encOff += 2;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        tradeBuf[encOff++] = code;
+        bytes++;
+      } else if (code < 0x800) {
+        tradeBuf[encOff++] = 0xc0 | (code >> 6);
+        tradeBuf[encOff++] = 0x80 | (code & 0x3f);
+        bytes += 2;
+      } else {
+        tradeBuf[encOff++] = 0xe0 | (code >> 12);
+        tradeBuf[encOff++] = 0x80 | ((code >> 6) & 0x3f);
+        tradeBuf[encOff++] = 0x80 | (code & 0x3f);
+        bytes += 3;
+      }
+    }
+    tradeView.setUint16(lenPos, bytes, true);
+  }
+  function encOptStr(v) {
+    if (v === undefined || v === null) {
+      encU8(0);
+    } else {
+      encU8(1);
+      encAsciiStr(v);
+    }
+  }
+  function encSide(side) {
+    if (side === "BUY" || side === "buy") return 1;
+    if (side === "SELL" || side === "sell") return 2;
+    throw new ErrorType(`Invalid order side: ${String(side)}`);
+  }
+  function encTif(tif) {
+    if (tif === undefined || tif === null) return 0;
+    if (tif === "gtc" || tif === "GTC") return 1;
+    if (tif === "ioc" || tif === "IOC") return 2;
+    if (tif === "alo" || tif === "ALO") return 3;
+    throw new ErrorType(`Invalid tif: ${String(tif)}`);
+  }
+
   let routing;
+  let runTag = "1";
+  let tradeSeq = 0;
+
   function configureRouting(session) {
     const table = freeze(session.instrument_table);
+    const idToIdx = create(null);
     const roles = create(null);
+    const roleIdx = create(null);
+    for (let i = 0; i < table.length; i++) {
+      idToIdx[table[i]] = i;
+    }
     for (let i = 0; i < session.roles.length; i++) {
       const name = session.roles[i][0];
       const index = session.roles[i][1];
       roles[name] = table[index];
+      roleIdx[name] = index;
     }
     const trade = create(null);
     for (let i = 0; i < session.tradable_indices.length; i++) {
@@ -30,41 +124,57 @@
     for (let i = 0; i < table.length; i++) {
       subscriptions[table[i]] = freeze(session.subscriptions[i]);
     }
+    const sid = typeof session.session_id === "bigint"
+      ? Number(session.session_id & 0xffffffffn)
+      : (session.session_id >>> 0);
+    runTag = (sid >>> 0).toString(36);
+    tradeSeq = 0;
     routing = freeze({
-      table, roles: freeze(roles), trade: freeze(trade), subscriptions: freeze(subscriptions),
+      table,
+      idToIdx: freeze(idToIdx),
+      roles: freeze(roles),
+      roleIdx: freeze(roleIdx),
+      trade: freeze(trade),
+      subscriptions: freeze(subscriptions),
       single: session.roles.length === 0 && table.length === 1,
     });
   }
-  function resolveTarget(options, trading, required = false) {
-    const explicit = options !== undefined && hasOwn(options, "instrument");
-    if (options !== undefined && "instrument" in options && !explicit) throw new ErrorType("Inherited instrument is invalid");
-    const name = explicit ? options.instrument : undefined;
-    if (!routing || (!explicit && (required || !routing.single))) {
-      throw new ErrorType("An explicit instrument is required");
+
+  function resolveInstrumentIdx(name, trading, required = false) {
+    if (!routing) throw new ErrorType("Unbound session");
+    if (name === undefined) {
+      if (required || !routing.single) {
+        throw new ErrorType("An explicit instrument is required");
+      }
+      if (trading && !routing.trade[routing.table[0]]) {
+        throw new ErrorType("Unknown or read-only instrument");
+      }
+      return 0;
     }
-    const id = explicit ? (typeof name === "string" && (routing.roles[name] ?? name)) : routing.table[0];
-    if (!id || id === "*" || !apply(arrayIncludes, routing.table, [id]) || (trading && !routing.trade[id])) {
+    if (typeof name !== "string" || name === "*") {
       throw new ErrorType("Unknown or read-only instrument");
     }
-    return id;
+    let idx = routing.roleIdx[name];
+    if (idx === undefined) idx = routing.idToIdx[name];
+    if (idx === undefined) {
+      const upper = name.toUpperCase() + "-USD-PERP.HYPERLIQUID";
+      idx = routing.idToIdx[upper];
+    }
+    if (idx === undefined || (trading && !routing.trade[routing.table[idx]])) {
+      throw new ErrorType("Unknown or read-only instrument");
+    }
+    return idx;
   }
-  const { apply } = Reflect;
-  const isArray = Array.isArray;
-  const arrayIncludes = Array.prototype.includes;
-  const arrayPush = Array.prototype.push;
-  const PromiseType = Promise;
-  const promiseThen = Promise.prototype.then;
-  const WeakMapType = WeakMap;
-  const weakMapGet = WeakMap.prototype.get;
-  const weakMapSet = WeakMap.prototype.set;
-  const stringSlice = String.prototype.slice;
-  const stringify = JSON.stringify;
-  const isFiniteNumber = Number.isFinite;
-  const isSafeInteger = Number.isSafeInteger;
-  const integerString = String;
-  const ErrorType = TypeError;
-  const StrategyError = Error;
-  const ignore = () => {};
+
+  function resolveTargetIdx(options, trading, required = false) {
+    if (options === undefined) return resolveInstrumentIdx(undefined, trading, required);
+    const explicit = hasOwn(options, "instrument");
+    if ("instrument" in options && !explicit) {
+      throw new ErrorType("Inherited instrument is invalid");
+    }
+    return resolveInstrumentIdx(explicit ? options.instrument : undefined, trading, required);
+  }
+
   const executionHooks = freeze({
     __proto__: null,
     OrderAccepted: "on_order_event",
@@ -78,11 +188,21 @@
     PositionClosed: "on_position_event",
   });
   const names = [
-    "on_start", "on_param_change", "on_quote", "on_trade", "on_book_deltas", "on_bar",
-    "on_order_event", "on_position_event", "on_stop",
+    "on_start",
+    "on_param_change",
+    "on_quote",
+    "on_trade",
+    "on_book_deltas",
+    "on_bar",
+    "on_timer",
+    "on_mark_funding",
+    "on_order_event",
+    "on_position_event",
+    "on_stop",
   ];
   const paramSpecFields = ["type", "default", "min", "max", "unit", "enum", "description"];
-  const paramChangeReadOnlyTradeMessage = "Strategy on_param_change is read-only and cannot submit trades";
+  const paramChangeReadOnlyTradeMessage =
+    "Strategy on_param_change is read-only and cannot submit trades";
   function makeReadOnlyTrade(message) {
     const deny = () => {
       throw new StrategyError(message);
@@ -92,14 +212,13 @@
       limit: deny,
       stop: deny,
       take: deny,
-      scale: deny,
       batch: deny,
-      trailing: deny,
-      cancel: deny,
       amend: deny,
+      batchModify: deny,
+      cancel: deny,
+      batchCancel: deny,
       cancelAll: deny,
       close: deny,
-      protect: deny,
     });
   }
   const paramChangeReadOnlyTrade = makeReadOnlyTrade(paramChangeReadOnlyTradeMessage);
@@ -112,29 +231,24 @@
     }
   }
 
+  function validateDecimalInput(value, label, required = false) {
+    if (value === undefined || value === null) {
+      if (required) throw new ErrorType(`Strategy trade ${label} is required`);
+      return;
+    }
+    if (typeof value === "number") {
+      if (!isFiniteNumber(value)) throw new ErrorType(`Invalid strategy trade ${label}`);
+      return;
+    }
+    if (typeof value !== "string") {
+      throw new ErrorType(`Invalid strategy trade ${label}`);
+    }
+  }
+
   function commandError(error) {
     const failure = new StrategyError(error.message);
     failure.code = error.code;
     return failure;
-  }
-
-  function freezeTimedEvent(event) {
-    // serde_v8 preserves large integers as BigInt. Use strings at the strategy boundary.
-    event.ts_event = integerString(event.ts_event);
-    event.ts_init = integerString(event.ts_init);
-    freeze(event);
-  }
-
-  function freezeBookDeltas(event) {
-    event.sequence = integerString(event.sequence);
-    for (let i = 0; i < event.deltas.length; i++) {
-      const delta = event.deltas[i];
-      delta.sequence = integerString(delta.sequence);
-      delta.order.order_id = integerString(delta.order.order_id);
-      freeze(delta.order);
-      freezeTimedEvent(delta);
-    }
-    freeze(event.deltas);
   }
 
   function synchronous(result, label) {
@@ -164,14 +278,10 @@
 
   function validateParamPrimitive(value, label) {
     if (typeof value === "number") {
-      if (!isFiniteNumber(value)) {
-        throw new ErrorType(`${label} must be a finite number`);
-      }
+      if (!isFiniteNumber(value)) throw new ErrorType(`${label} must be a finite number`);
       return value;
     }
-    if (typeof value === "string" || typeof value === "boolean") {
-      return value;
-    }
+    if (typeof value === "string" || typeof value === "boolean") return value;
     throw new ErrorType(`${label} must be a finite number, boolean, or string`);
   }
 
@@ -192,25 +302,15 @@
           throw new ErrorType(`Unknown field '${field}' in ${label}`);
         }
       }
-      if (typeof spec.type !== "string") {
-        throw new ErrorType(`${label} type must be a string`);
-      }
-      if (spec.default === undefined) {
-        throw new ErrorType(`${label} requires a default value`);
-      }
+      if (typeof spec.type !== "string") throw new ErrorType(`${label} type must be a string`);
+      if (spec.default === undefined) throw new ErrorType(`${label} requires a default value`);
       const clean = create(null);
       clean.type = spec.type;
       clean.default = validateParamPrimitive(spec.default, `${label} default`);
-      if (spec.min !== undefined) {
-        clean.min = validateParamPrimitive(spec.min, `${label} min`);
-      }
-      if (spec.max !== undefined) {
-        clean.max = validateParamPrimitive(spec.max, `${label} max`);
-      }
+      if (spec.min !== undefined) clean.min = validateParamPrimitive(spec.min, `${label} min`);
+      if (spec.max !== undefined) clean.max = validateParamPrimitive(spec.max, `${label} max`);
       if (spec.unit !== undefined) {
-        if (typeof spec.unit !== "string") {
-          throw new ErrorType(`${label} unit must be a string`);
-        }
+        if (typeof spec.unit !== "string") throw new ErrorType(`${label} unit must be a string`);
         clean.unit = spec.unit;
       }
       if (spec.description !== undefined) {
@@ -236,7 +336,7 @@
 
   function prepareIndicators(declarations) {
     const subscriptions = {
-      inputs: { quote: false, trade: false, book_deltas: false, bar: false },
+      inputs: { quote: false, trade: false, book_deltas: false, bar: false, mark_funding: false, timer_ms: null },
       timeframes: setPrototypeOf([], null),
     };
     const native = create(null);
@@ -278,11 +378,11 @@
           const { inputs, create: factory } = declaration;
           requireObject(inputs, `${label} inputs`);
           if (typeof factory !== "function") throw new ErrorType(`${label} create must be a function`);
-          const names = keys(inputs);
-          if (names.length === 0) throw new ErrorType(`${label} requires a market input`);
+          const inputNames = keys(inputs);
+          if (inputNames.length === 0) throw new ErrorType(`${label} requires a market input`);
           const bindings = setPrototypeOf([], null);
-          for (let j = 0; j < names.length; j++) {
-            const name = names[j];
+          for (let j = 0; j < inputNames.length; j++) {
+            const name = inputNames[j];
             const input = inputs[name];
             requireObject(input, `${label} input '${name}'`);
             const { type, timeframe } = input;
@@ -301,10 +401,12 @@
           if (typeof kind !== "string") throw new ErrorType(`${label} kind must be a string`);
           registerInput(config.input, config.timeframe, label);
           native[alias] = config;
-          reads[alias] = freeze({ read: () => {
-            const result = indicatorReadOp(alias);
-            return result === null ? undefined : freeze(result);
-          } });
+          reads[alias] = freeze({
+            read: () => {
+              const result = indicatorReadOp(alias);
+              return result === null ? undefined : result;
+            },
+          });
         }
       }
     }
@@ -314,30 +416,37 @@
         const { alias, label, factory, bindings } = custom[i];
         let instance = synchronous(apply(factory, undefined, []), `${label} create`);
         requireObject(instance, `${label} instance`);
-        let update = instance.update;
-        if (typeof update !== "function") throw new ErrorType(`${label} update must be a function`);
+        let updateFn = instance.update;
+        if (typeof updateFn !== "function") throw new ErrorType(`${label} update must be a function`);
         let latest;
         const reset = () => {
           latest = undefined;
           instance = synchronous(apply(factory, undefined, []), label);
-          update = instance.update;
+          updateFn = instance.update;
         };
         reads[alias] = freeze({ read: () => latest });
         const applyInput = (name, event) => {
-          const result = synchronous(apply(update, instance, [name, event]), `${label} update`);
+          const result = synchronous(apply(updateFn, instance, [name, event]), `${label} update`);
           if (result !== undefined) latest = result;
         };
         for (let j = 0; j < bindings.length; j++) {
           const { name, type, timeframe, input } = bindings[j];
-          const id = resolveTarget(input, false);
+          const idx = resolveTargetIdx(input, false);
+          const id = routing.table[idx];
           if (!routing.subscriptions[id][type]) throw new ErrorType("Unsubscribed indicator source");
           const hook = `on_${type}`;
           let barType;
           if (type === "bar") {
-            barType = timeframe === undefined ? startup.bar_type :
-              startup.indicator_bars[id + "/" + timeframe] ?? startup.indicator_bars[timeframe];
-            if (typeof barType === "string" && !barType.startsWith(id + "-")) throw new ErrorType("Wrong bar instrument");
-            if (typeof barType !== "string") throw new ErrorType(`${label} input '${name}' has no candle subscription`);
+            barType =
+              timeframe === undefined
+                ? startup.bar_type
+                : startup.indicator_bars[id + "/" + timeframe] ?? startup.indicator_bars[timeframe];
+            if (typeof barType === "string" && !barType.startsWith(id + "-")) {
+              throw new ErrorType("Wrong bar instrument");
+            }
+            if (typeof barType !== "string") {
+              throw new ErrorType(`${label} input '${name}' has no candle subscription`);
+            }
           }
           if (updates[hook] === undefined) updates[hook] = setPrototypeOf([], null);
           apply(arrayPush, updates[hook], [{ id, barType, name, applyInput, reset }]);
@@ -369,125 +478,12 @@
     return { subscriptions, native, reads, bind, update, invalidate };
   }
 
-  function tradePayload(kind, fields, options) {
-    const trade = create(null);
-    trade.kind = kind;
-    if (options === undefined) options = create(null);
-    if (options === null || typeof options !== "object" || isArray(options)) {
-      throw new ErrorType("Strategy trade options must be an object");
-    }
-    const owned = hasOwn(options, "all_owned");
-    if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
-    if (owned) {
-      if (kind !== "cancel_all" || "instrument" in options || options.all_owned !== true) {
-        throw new ErrorType("cancelAll requires exactly one scope");
-      }
-      trade.kind = "cancel_all_owned";
-    } else {
-      trade.instrument_id = resolveTarget(options, true, kind === "cancel_all");
-    }
-    const supplied = keys(options);
-    for (let i = 0; i < supplied.length; i++) {
-      const field = supplied[i];
-      if (field !== "kind" && field !== "after" && field !== "instrument" && field !== "all_owned" && !apply(arrayIncludes, fields, [field])) {
-        throw new ErrorType(`Unknown strategy trade option: ${field}`);
-      }
-    }
-    for (let i = 0; i < fields.length; i++) {
-      const field = fields[i];
-      const value = options[field];
-      if (value === undefined) continue;
-      if (typeof value !== "boolean" && typeof value !== "string" && !isFiniteNumber(value)) {
-        throw new ErrorType(`Invalid strategy trade option: ${field}`);
-      }
-      trade[field] = value;
-    }
-    validateInteger(trade.slippage_bps, "trade slippage_bps");
-    validateInteger(trade.slices, "trade slices");
-    validateInteger(trade.minutes, "trade minutes");
-    validateInteger(trade.duration_ms, "trade duration_ms");
-    validateInteger(trade.repeg_threshold_ticks, "trade repeg_threshold_ticks");
-    validateInteger(trade.seed, "trade seed");
-    return trade;
-  }
-
-  const batchOrderFields = freeze({
-    __proto__: null,
-    market: ["side", "amount", "slippage_bps", "reduce_only"],
-    limit: ["side", "amount", "price", "tif", "reduce_only"],
-    stop: ["side", "amount", "trigger", "limit_price", "reduce_only"],
-    take: ["side", "amount", "trigger", "limit_price", "reduce_only"],
-  });
-
-  function batchTradePayload(options) {
-    requireObject(options, "Strategy batch trade options");
-    const supplied = keys(options);
-    for (let i = 0; i < supplied.length; i++) {
-      const field = supplied[i];
-      if (field !== "orders" && field !== "after" && field !== "instrument") {
-        throw new ErrorType(`Unknown strategy trade option: ${field}`);
-      }
-    }
-    const rawOrders = options.orders;
-    if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
-      throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
-    }
-    const id = resolveTarget(options, true);
-    const orders = setPrototypeOf([], null);
-    for (let i = 0; i < rawOrders.length; i++) {
-      const item = rawOrders[i];
-      requireObject(item, `Strategy batch order[${i}]`);
-      if ("instrument" in item && resolveTarget(item, true) !== id) {
-        throw new ErrorType("Mixed instrument batch");
-      }
-      const kind = item.kind;
-      const fields = typeof kind === "string" ? batchOrderFields[kind] : undefined;
-      if (fields === undefined) {
-        throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
-      }
-      const orderKeys = keys(item);
-      for (let j = 0; j < orderKeys.length; j++) {
-        const field = orderKeys[j];
-        if (field !== "kind" && field !== "instrument" && !apply(arrayIncludes, fields, [field])) {
-          throw new ErrorType(`Unknown strategy batch order option: ${field}`);
-        }
-      }
-      const leg = create(null);
-      leg.kind = kind;
-      for (let j = 0; j < fields.length; j++) {
-        const field = fields[j];
-        const value = item[field];
-        if (value === undefined) continue;
-        if (typeof value !== "boolean" && typeof value !== "string" && !isFiniteNumber(value)) {
-          throw new ErrorType(`Invalid strategy batch order option: ${field}`);
-        }
-        leg[field] = value;
-      }
-      validateInteger(leg.slippage_bps, "batch trade slippage_bps");
-      if (leg.slippage_bps !== undefined && (leg.slippage_bps < 0 || leg.slippage_bps > 10000)) {
-        throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
-      }
-      if (kind === "stop" && (leg.amount === undefined || String(leg.amount).trim() === "")) {
-        throw new ErrorType("Strategy batch stop order requires an explicit amount");
-      }
-      apply(arrayPush, orders, [leg]);
-    }
-    const trade = create(null);
-    trade.kind = "batch";
-    trade.instrument_id = id;
-    trade.orders = orders;
-    return trade;
-  }
-
-  return function prepare(namespace, maxPendingTrades) {
+  return function prepare(namespace, _maxPendingTrades) {
     const strategy = namespace.default;
     if (strategy === null || typeof strategy !== "object") {
       throw new ErrorType("Strategy must default-export an object");
     }
 
-    if (strategy.roles !== undefined || strategy.bindings !== undefined) {
-      throw new ErrorType("Multi-role strategy declarations require P0-3b and an explicit full binding");
-    }
     const hooks = create(null);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
@@ -497,6 +493,15 @@
       }
       hooks[name] = hook;
     }
+
+    let timerMs = null;
+    if (strategy.timer_ms !== undefined) {
+      if (!isSafeInteger(strategy.timer_ms) || strategy.timer_ms < 1) {
+        throw new ErrorType("Strategy timer_ms must be a positive safe integer");
+      }
+      timerMs = strategy.timer_ms;
+    }
+
     const indicators = prepareIndicators(strategy.indicators);
     const paramSpecs = prepareParams(strategy.params);
     let mainBarType;
@@ -505,60 +510,31 @@
     let liveParamVersion = 1;
     let pendingParams;
     let pendingParamVersion;
-
-    const tradePromises = new WeakMapType();
-    const pendingTrades = create(null);
-    let pendingTradeCount = 0;
     let logs;
+
     const log = (message) => {
-      if (typeof message !== "string") {
-        throw new ErrorType("ctx.log requires a string");
-      }
+      if (typeof message !== "string") throw new ErrorType("ctx.log requires a string");
       if (logs !== undefined && logs.length < maxLogLines) {
         apply(arrayPush, logs, [apply(stringSlice, message, [0, maxLogLength])]);
       }
     };
-    function completeTrade(id, result) {
-      const pending = pendingTrades[id];
-      if (pending === undefined) throw new StrategyError("Unexpected strategy trade result");
-      delete pendingTrades[id];
-      pendingTradeCount--;
 
-      logs = setPrototypeOf([], null);
-      try {
-        if (result.status === "error") {
-          const error = commandError(result.error);
-          error.request_id = id;
-          pending.record.state = "failed";
-          pending.reject(error);
-        } else {
-          pending.record.state = result.dependency_succeeded === true ? "succeeded" : "failed";
-          pending.resolve(result.data);
-        }
-        runMicrotasks();
-        return logs;
-      } finally {
-        logs = undefined;
-      }
+    function nextCloid() {
+      tradeSeq++;
+      return "S" + runTag + "-" + tradeSeq;
     }
 
-    function tradeDependency(after) {
-      if (after === undefined) return 0;
-      const predecessor = apply(weakMapGet, tradePromises, [after]);
-      if (predecessor === undefined) {
-        throw new ErrorType("Strategy trade after must be a Promise returned directly by ctx.trade");
+    function checkUnknownKeys(obj, allowed, label) {
+      const supplied = keys(obj);
+      for (let i = 0; i < supplied.length; i++) {
+        const f = supplied[i];
+        if (!apply(arrayIncludes, allowed, [f])) {
+          throw new ErrorType(`Unknown ${label}: ${f}`);
+        }
       }
-      if (predecessor.state === "failed") {
-        throw commandError({
-          code: "strategy_trade_dependency_failed",
-          message: "The preceding strategy trade failed",
-        });
-      }
-      return predecessor.state === "pending" ? predecessor.id : 0;
     }
 
     function invoke(name, event, details) {
-      if (name === undefined) return completeTrade(event, details);
       if (name === "__input_gap") {
         indicators.invalidate(event[0], event[1]);
         return setPrototypeOf([], null);
@@ -588,10 +564,11 @@
         if (name === undefined) throw new StrategyError(`Unknown execution event: ${type}`);
         event = data;
         event.type = type;
+        if (event.ts_event !== undefined) event.ts_event = integerString(event.ts_event);
+        if (event.ts_init !== undefined) event.ts_init = integerString(event.ts_init);
         if (event.ts_opened !== undefined) event.ts_opened = integerString(event.ts_opened);
         if (event.ts_closed != null) event.ts_closed = integerString(event.ts_closed);
         if (event.duration !== undefined) event.duration = integerString(event.duration);
-        if (event.info != null) freeze(event.info);
       }
       if ((name === "on_start" || name === "__prepare") && details !== undefined) {
         mainBarType = details.bar_type ?? undefined;
@@ -607,13 +584,18 @@
         indicators.update(apply(stringSlice, name, [9]), event);
         return setPrototypeOf([], null);
       }
+
       logs = setPrototypeOf([], null);
       let active = true;
-      function request(query, options) {
-        if (!active) {
-          throw new StrategyError("Strategy queries require the current callback context");
-        }
 
+      function ensureActive(action) {
+        if (!active) {
+          throw new StrategyError(`Strategy ${action} require the current callback context`);
+        }
+      }
+
+      function request(query, options) {
+        ensureActive("queries");
         setPrototypeOf(query, null);
         if (options !== undefined && options !== null) {
           query.instrument = options.instrument;
@@ -623,116 +605,392 @@
         validateInteger(query.page, "query page");
         validateInteger(query.from_ms, "query from_ms");
         validateInteger(query.to_ms, "query to_ms");
-        if (apply(arrayIncludes, ["instrument", "quote", "leverage", "funding"], [query.kind])) {
-          const name = query.instrument;
-          const id = name === undefined && routing.single
-            ? routing.table[0]
-            : typeof name === "string" && (routing.roles[name] ?? name);
-          let canonical;
-          for (let i = 0; i < routing.table.length; i++) {
-            const candidate = routing.table[i];
-            if (candidate === id || (typeof id === "string" && candidate === id.toUpperCase() + "-USD-PERP.HYPERLIQUID")) {
-              canonical = candidate;
-            }
+        if (apply(arrayIncludes, ["instrument", "quote", "book", "leverage", "funding"], [query.kind])) {
+          let idx;
+          try {
+            idx = resolveInstrumentIdx(query.instrument, false);
+          } catch {
+            throw commandError({ code: "unknown_instrument", message: "Unknown instrument" });
           }
-          if (!canonical) throw commandError({code:"unknown_instrument",message:"Unknown instrument"});
           delete query.instrument;
-          query.instrument_id = canonical;
+          query.instrument_id = routing.table[idx];
         }
         const result = queryOp(stringify(query));
-        if (result.status === "error") {
-          throw commandError(result.error);
-        }
+        if (result.status === "error") throw commandError(result.error);
         return result.data;
       }
-      function submitTrade(kind, fields, options) {
-        const record = { id: 0, state: "failed" };
-        const promise = new PromiseType((resolve, reject) => {
-          if (!active) {
-            throw new StrategyError("Strategy trades require the current callback context");
-          }
-          if (name === "on_stop" && kind !== "cancel") {
-            throw new StrategyError("Strategy on_stop may only cancel a specific order");
-          }
 
-          const trade = stringify(tradePayload(kind, fields, options));
-          const after = tradeDependency(options?.after);
-          if (pendingTradeCount >= maxPendingTrades) {
-            throw new StrategyError(`At most ${maxPendingTrades} strategy trades may be pending`);
-          }
-          const id = tradeOp(trade, after);
-          record.id = id;
-          record.state = "pending";
-          pendingTrades[id] = { resolve, reject, record };
-          pendingTradeCount++;
-        });
-        apply(weakMapSet, tradePromises, [promise, record]);
-        // Keep fire-and-forget rejections handled and let callers observe the original Promise.
-        apply(promiseThen, promise, [undefined, ignore]);
-        return promise;
+      function readBook(instrument, depth) {
+        ensureActive("book reads");
+        const idx = resolveInstrumentIdx(instrument, false);
+        const d = depth === undefined ? 20 : depth;
+        if (!isSafeInteger(d) || d < 1 || d > 100) {
+          throw new ErrorType("ctx.book depth must be an integer in 1..=100");
+        }
+        const local = bookOp(idx, d);
+        if (local !== null) return local;
+        return null;
       }
-      function submitBatchTrade(options) {
-        const record = { id: 0, state: "failed" };
-        const promise = new PromiseType((resolve, reject) => {
-          if (!active) {
-            throw new StrategyError("Strategy trades require the current callback context");
-          }
-          if (name === "on_stop") {
-            throw new StrategyError("Strategy on_stop may only cancel a specific order");
-          }
-          const trade = stringify(batchTradePayload(options));
-          const after = tradeDependency(options?.after);
-          if (pendingTradeCount >= maxPendingTrades) {
-            throw new StrategyError(`At most ${maxPendingTrades} strategy trades may be pending`);
-          }
-          const id = tradeOp(trade, after);
-          record.id = id;
-          record.state = "pending";
-          pendingTrades[id] = { resolve, reject, record };
-          pendingTradeCount++;
-        });
-        apply(weakMapSet, tradePromises, [promise, record]);
-        apply(promiseThen, promise, [undefined, ignore]);
-        return promise;
+
+      function checkTradeAllowed(isCancel) {
+        ensureActive("trades");
+        if (name === "on_stop" && !isCancel) {
+          throw new StrategyError("Strategy on_stop may only cancel orders");
+        }
       }
+
+      function flushTradeBin(cloid) {
+        tradeBinOp(tradeBuf.subarray(0, encOff));
+        return cloid;
+      }
+
+      function encodeMarket(options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy market trade options");
+        checkUnknownKeys(
+          options,
+          ["instrument", "side", "amount", "slippage_bps", "sl", "tp", "reduce_only", "ttl_ms"],
+          "strategy trade option",
+        );
+        const idx = resolveTargetIdx(options, true);
+        validateDecimalInput(options.amount, "amount", true);
+        validateDecimalInput(options.sl, "sl");
+        validateDecimalInput(options.tp, "tp");
+        validateInteger(options.slippage_bps, "trade slippage_bps");
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(1); // TRADE_TAG_MARKET
+        encU16(idx);
+        encAsciiStr(cloid);
+        encU8(encSide(options.side));
+        const hasSlip = options.slippage_bps !== undefined;
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
+        if (hasSlip) encU32(options.slippage_bps);
+        if (hasTtl) encU64(options.ttl_ms);
+        encAsciiStr(options.amount);
+        encOptStr(options.sl);
+        encOptStr(options.tp);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeLimit(options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy limit trade options");
+        checkUnknownKeys(
+          options,
+          ["instrument", "side", "amount", "price", "tif", "sl", "tp", "reduce_only", "ttl_ms"],
+          "strategy trade option",
+        );
+        const idx = resolveTargetIdx(options, true);
+        validateDecimalInput(options.amount, "amount", true);
+        validateDecimalInput(options.price, "price", true);
+        validateDecimalInput(options.sl, "sl");
+        validateDecimalInput(options.tp, "tp");
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(2); // TRADE_TAG_LIMIT
+        encU16(idx);
+        encAsciiStr(cloid);
+        encU8(encSide(options.side));
+        encU8(encTif(options.tif));
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+        if (hasTtl) encU64(options.ttl_ms);
+        encAsciiStr(options.amount);
+        encAsciiStr(options.price);
+        encOptStr(options.sl);
+        encOptStr(options.tp);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeTrigger(tag, requireAmount, options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy trigger trade options");
+        checkUnknownKeys(
+          options,
+          ["instrument", "side", "amount", "trigger", "limit_price", "reduce_only", "ttl_ms"],
+          "strategy trade option",
+        );
+        const idx = resolveTargetIdx(options, true);
+        validateDecimalInput(options.amount, "amount", requireAmount);
+        validateDecimalInput(options.trigger, "trigger", true);
+        validateDecimalInput(options.limit_price, "limit_price");
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(tag);
+        encU16(idx);
+        encAsciiStr(cloid);
+        encU8(encSide(options.side));
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+        if (hasTtl) encU64(options.ttl_ms);
+        if (requireAmount) {
+          encAsciiStr(options.amount);
+        } else {
+          encOptStr(options.amount);
+        }
+        encAsciiStr(options.trigger);
+        encOptStr(options.limit_price);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeCancel(options) {
+        checkTradeAllowed(true);
+        requireObject(options, "Strategy cancel options");
+        checkUnknownKeys(options, ["instrument", "order_id"], "strategy trade option");
+        const idx = resolveTargetIdx(options, true);
+        if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+          throw new ErrorType("Strategy cancel requires order_id");
+        }
+        const cloid = nextCloid();
+        encReset();
+        encU8(5); // TRADE_TAG_CANCEL
+        encU16(idx);
+        encAsciiStr(cloid);
+        encAsciiStr(options.order_id);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeBatchCancel(options) {
+        checkTradeAllowed(true);
+        requireObject(options, "Strategy batchCancel options");
+        checkUnknownKeys(options, ["instrument", "order_ids"], "strategy trade option");
+        const idx = resolveTargetIdx(options, true);
+        const oids = options.order_ids;
+        if (!isArray(oids) || oids.length === 0 || oids.length > 50) {
+          throw new ErrorType("Strategy batchCancel requires 1 to 50 order_ids");
+        }
+        const cloid = nextCloid();
+        encReset();
+        encU8(6); // TRADE_TAG_BATCH_CANCEL
+        encU16(idx);
+        encAsciiStr(cloid);
+        encU16(oids.length);
+        for (let i = 0; i < oids.length; i++) {
+          if (typeof oids[i] !== "string" || oids[i].length === 0) {
+            throw new ErrorType(`Invalid order_ids[${i}]`);
+          }
+          encAsciiStr(oids[i]);
+        }
+        return flushTradeBin(cloid);
+      }
+
+      function encodeAmend(options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy amend options");
+        checkUnknownKeys(options, ["instrument", "order_id", "price", "amount", "ttl_ms"], "strategy trade option");
+        const idx = resolveTargetIdx(options, true);
+        if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+          throw new ErrorType("Strategy amend requires order_id");
+        }
+        validateDecimalInput(options.price, "price");
+        validateDecimalInput(options.amount, "amount");
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(7); // TRADE_TAG_AMEND
+        encU16(idx);
+        encAsciiStr(cloid);
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8(hasTtl ? 1 : 0);
+        if (hasTtl) encU64(options.ttl_ms);
+        encAsciiStr(options.order_id);
+        encOptStr(options.price);
+        encOptStr(options.amount);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeBatchModify(options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy batchModify options");
+        checkUnknownKeys(options, ["instrument", "modifies", "ttl_ms"], "strategy trade option");
+        const idx = resolveTargetIdx(options, true);
+        const modifies = options.modifies;
+        if (!isArray(modifies) || modifies.length === 0 || modifies.length > 50) {
+          throw new ErrorType("Strategy batchModify requires 1 to 50 legs");
+        }
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(8); // TRADE_TAG_BATCH_MODIFY
+        encU16(idx);
+        encAsciiStr(cloid);
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8(hasTtl ? 1 : 0);
+        if (hasTtl) encU64(options.ttl_ms);
+        encU16(modifies.length);
+        for (let i = 0; i < modifies.length; i++) {
+          const leg = modifies[i];
+          requireObject(leg, `batchModify[${i}]`);
+          checkUnknownKeys(leg, ["order_id", "price", "amount"], "batchModify leg option");
+          if (typeof leg.order_id !== "string" || leg.order_id.length === 0) {
+            throw new ErrorType(`batchModify[${i}] requires order_id`);
+          }
+          validateDecimalInput(leg.price, "price");
+          validateDecimalInput(leg.amount, "amount");
+          encAsciiStr(leg.order_id);
+          encOptStr(leg.price);
+          encOptStr(leg.amount);
+        }
+        return flushTradeBin(cloid);
+      }
+
+      function encodeCancelAll(options) {
+        checkTradeAllowed(true);
+        if (options === undefined) options = create(null);
+        requireObject(options, "Strategy cancelAll options");
+        const owned = hasOwn(options, "all_owned");
+        if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
+        const cloid = nextCloid();
+        encReset();
+        if (owned) {
+          if ("instrument" in options || options.all_owned !== true) {
+            throw new ErrorType("cancelAll requires exactly one scope");
+          }
+          encU8(10); // TRADE_TAG_CANCEL_ALL_OWNED
+          encU16(0);
+          encAsciiStr(cloid);
+        } else {
+          const idx = resolveTargetIdx(options, true, true);
+          encU8(9); // TRADE_TAG_CANCEL_ALL
+          encU16(idx);
+          encAsciiStr(cloid);
+        }
+        return flushTradeBin(cloid);
+      }
+
+      function encodeClose(options) {
+        checkTradeAllowed(false);
+        if (options === undefined) options = create(null);
+        requireObject(options, "Strategy close options");
+        checkUnknownKeys(options, ["instrument", "amount", "ttl_ms"], "strategy trade option");
+        const idx = resolveTargetIdx(options, true);
+        validateDecimalInput(options.amount, "amount");
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(11); // TRADE_TAG_CLOSE
+        encU16(idx);
+        encAsciiStr(cloid);
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8(hasTtl ? 1 : 0);
+        if (hasTtl) encU64(options.ttl_ms);
+        encOptStr(options.amount);
+        return flushTradeBin(cloid);
+      }
+
+      function encodeBatch(options) {
+        checkTradeAllowed(false);
+        requireObject(options, "Strategy batch trade options");
+        checkUnknownKeys(options, ["instrument", "orders", "ttl_ms"], "strategy trade option");
+        const rawOrders = options.orders;
+        if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
+          throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
+        }
+        const idx = resolveTargetIdx(options, true);
+        validateInteger(options.ttl_ms, "trade ttl_ms");
+        const cloid = nextCloid();
+        encReset();
+        encU8(12); // TRADE_TAG_BATCH
+        encU16(idx);
+        encAsciiStr(cloid);
+        const hasTtl = options.ttl_ms !== undefined;
+        encU8(hasTtl ? 1 : 0);
+        if (hasTtl) encU64(options.ttl_ms);
+        encU16(rawOrders.length);
+        for (let i = 0; i < rawOrders.length; i++) {
+          const item = rawOrders[i];
+          requireObject(item, `Strategy batch order[${i}]`);
+          if ("instrument" in item && resolveTargetIdx(item, true) !== idx) {
+            throw new ErrorType("Mixed instrument batch");
+          }
+          const kind = item.kind;
+          if (kind === "market") {
+            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "slippage_bps", "reduce_only"], "strategy batch order option");
+            validateInteger(item.slippage_bps, "batch trade slippage_bps");
+            if (item.slippage_bps !== undefined && item.slippage_bps > 10000) {
+              throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
+            }
+            validateDecimalInput(item.amount, "amount", true);
+            encU8(1);
+            encU8(encSide(item.side));
+            const hasSlip = item.slippage_bps !== undefined;
+            encU8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
+            if (hasSlip) encU32(item.slippage_bps);
+            encAsciiStr(item.amount);
+          } else if (kind === "limit") {
+            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "price", "tif", "reduce_only"], "strategy batch order option");
+            validateDecimalInput(item.amount, "amount", true);
+            validateDecimalInput(item.price, "price", true);
+            encU8(2);
+            encU8(encSide(item.side));
+            encU8(encTif(item.tif));
+            encU8(item.reduce_only ? 1 : 0);
+            encAsciiStr(item.amount);
+            encAsciiStr(item.price);
+          } else if (kind === "stop" || kind === "take") {
+            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "trigger", "limit_price", "reduce_only"], "strategy batch order option");
+            if (item.amount === undefined || String(item.amount).trim() === "") {
+              throw new ErrorType(`Strategy batch ${kind} order requires an explicit amount`);
+            }
+            validateDecimalInput(item.amount, "amount", true);
+            validateDecimalInput(item.trigger, "trigger", true);
+            validateDecimalInput(item.limit_price, "limit_price");
+            encU8(kind === "stop" ? 3 : 4);
+            encU8(encSide(item.side));
+            encU8(item.reduce_only ? 1 : 0);
+            encAsciiStr(item.amount);
+            encAsciiStr(item.trigger);
+            encOptStr(item.limit_price);
+          } else {
+            throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
+          }
+        }
+        return flushTradeBin(cloid);
+      }
+
       const ctx = create(null);
       ctx.log = log;
+      ctx.book = readBook;
       ctx.indicators = indicators.reads;
       ctx.params = liveParams;
       ctx.paramVersion = liveParamVersion;
-      ctx.query = freeze({
+      ctx.query = {
         quote: (instrument) => request({ kind: "quote", instrument }),
+        book: (instrument, depth) => request({ kind: "book", instrument, depth }),
         instrument: (instrument) => request({ kind: "instrument", instrument }),
         instruments: (page) => request({ kind: "instruments", page }),
         balance: (instrument) => request({ kind: "balance", instrument }),
         positions: (instrument) => request({ kind: "positions", instrument }),
         orders: (instrument) => request({ kind: "orders", instrument }),
         order: (id, instrument) => request({ kind: "order", id, instrument }),
-        history: (instrument) => request({ kind: "history", instrument }),
         fills: (options) => request({ kind: "fills" }, options),
         funding: (options) => request({ kind: "funding" }, options),
         leverage: (instrument) => request({ kind: "leverage", instrument }),
         status: () => request({ kind: "status" }),
-        pending: () => request({ kind: "pending" }),
         risk: () => request({ kind: "risk" }),
-      });
-      ctx.trade = name === "__update_params"
-        ? paramChangeReadOnlyTrade
-        : freeze({
-        market: (options) => submitTrade("market", ["side", "amount", "slippage_bps", "sl", "tp", "reduce_only"], options),
-        limit: (options) => submitTrade("limit", ["side", "amount", "price", "tif", "sl", "tp", "reduce_only"], options),
-        stop: (options) => submitTrade("stop", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
-        take: (options) => submitTrade("take", ["side", "amount", "trigger", "limit_price", "reduce_only"], options),
-        scale: (options) => submitTrade("scale", ["side", "amount", "slices", "from", "to", "cubic", "reduce_only"], options),
-        batch: (options) => submitBatchTrade(options),
-        trailing: (options) => submitTrade("trailing", ["side", "amount", "distance", "activation_price", "reduce_only"], options),
-        cancel: (options) => submitTrade("cancel", ["order_id"], options),
-        amend: (options) => submitTrade("amend", ["order_id", "price", "amount"], options),
-        cancelAll: (options) => submitTrade("cancel_all", [], options),
-        close: (options) => submitTrade("close", ["amount"], options),
-        protect: (options) => submitTrade("protect", ["amount", "sl", "tp"], options),
-      });
-      freeze(ctx);
+      };
+      ctx.trade =
+        name === "__update_params"
+          ? paramChangeReadOnlyTrade
+          : {
+              market: encodeMarket,
+              limit: encodeLimit,
+              stop: (opts) => encodeTrigger(3, false, opts),
+              take: (opts) => encodeTrigger(4, true, opts),
+              batch: encodeBatch,
+              amend: encodeAmend,
+              batchModify: encodeBatchModify,
+              cancel: encodeCancel,
+              batchCancel: encodeBatchCancel,
+              cancelAll: encodeCancelAll,
+              close: encodeClose,
+            };
+
       try {
         if (name === "__update_params") {
           const nextParamsObj = freezeNullRecord(event);
@@ -755,13 +1013,10 @@
           }
         }
         if (event !== undefined) {
-          if (!isFrozen(event)) {
-            if (name === "on_book_deltas") freezeBookDeltas(event);
-            freezeTimedEvent(event);
-          }
           indicators.update(name, event);
         }
-        const mainBar = name !== "on_bar" || mainBarType === undefined || event.bar_type === mainBarType;
+        const mainBar =
+          name !== "on_bar" || mainBarType === undefined || event.bar_type === mainBarType;
         const hook = hooks[name];
         if (hook !== undefined && mainBar) {
           const result = apply(hook, strategy, event === undefined ? [ctx] : [ctx, event]);
@@ -778,13 +1033,21 @@
     }
 
     const hasExecutionCallbacks =
-      hooks.on_order_event !== undefined ||
-      hooks.on_position_event !== undefined;
-    return [invoke, {
-      quote: hooks.on_quote !== undefined,
-      trade: hooks.on_trade !== undefined,
-      book_deltas: hooks.on_book_deltas !== undefined,
-      bar: hooks.on_bar !== undefined,
-    }, indicators.subscriptions, stringify(indicators.native), hasExecutionCallbacks, stringify(paramSpecs)];
+      hooks.on_order_event !== undefined || hooks.on_position_event !== undefined;
+    return [
+      invoke,
+      {
+        quote: hooks.on_quote !== undefined,
+        trade: hooks.on_trade !== undefined,
+        book_deltas: hooks.on_book_deltas !== undefined,
+        bar: hooks.on_bar !== undefined,
+        mark_funding: hooks.on_mark_funding !== undefined,
+        timer_ms: timerMs,
+      },
+      indicators.subscriptions,
+      stringify(indicators.native),
+      hasExecutionCallbacks,
+      stringify(paramSpecs),
+    ];
   };
 })();

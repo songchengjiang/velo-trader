@@ -371,14 +371,18 @@ mod tests {
                 .unwrap();
             assert_eq!(reader.read_request().unwrap(), Some(WireRequest::Stop));
             writer
-                .write_reply(&WireReply::Completed { logs: Vec::new() })
+                .write_reply(&WireReply::StepDone {
+                    trades: Vec::new(),
+                    logs: Vec::new(),
+                })
                 .unwrap();
             assert_eq!(
                 reader.read_request().unwrap(),
                 Some(WireRequest::FinishStop)
             );
             writer
-                .write_reply(&WireReply::Completed {
+                .write_reply(&WireReply::StepDone {
+                    trades: Vec::new(),
                     logs: vec!["bye".into()],
                 })
                 .unwrap();
@@ -401,7 +405,10 @@ mod tests {
         writer.write_request(&WireRequest::Stop).await.unwrap();
         assert_eq!(
             reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed { logs: Vec::new() })
+            Some(WireReply::StepDone {
+                trades: Vec::new(),
+                logs: Vec::new(),
+            })
         );
         writer
             .write_request(&WireRequest::FinishStop)
@@ -409,7 +416,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed {
+            Some(WireReply::StepDone {
+                trades: Vec::new(),
                 logs: vec!["bye".into()],
             })
         );

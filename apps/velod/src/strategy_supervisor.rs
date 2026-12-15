@@ -1,16 +1,13 @@
 //! Unified Nautilus-native TS strategy supervisor (`VeloStrategySupervisor`).
 //!
-//! Replaces legacy `apps/velod/src/strategy.rs`, `apps/velod/src/strategy/market_transport.rs`,
-//! `apps/velod/src/live/strategy_execution.rs`, and `crates/engine-dylib/src/strategy_bridge.rs`.
-//!
 //! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] (`BridgeMode::Live`)
-//!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`.
+//!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`, using a lock-free
+//!   [`MarketMailbox`] (`ConflatedMailbox`) + binary `strategy_wire` v3 `StepBatch`/`StepDone` +
+//!   Fire-and-Forget trade dispatch.
 //! - **Replay**: mounts [`MountedBacktestStrategy`] (`BridgeMode::Backtest`) with
-//!   synchronous [`SubprocessBacktestStepHandler`] into [`ReplayJobManager`] (supporting pre-mount
-//!   before `start` for zero missed frames as well as mid-replay pause-mount).
+//!   synchronous [`SubprocessBacktestStepHandler`] into [`ReplayJobManager`].
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
-//!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`) without `OfflineKernel`
-//!   or per-instrument OS relay threads.
+//!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`).
 
 mod async_host;
 mod backtest_handler;
@@ -39,10 +36,3 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(23);
 const FIXTURE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_FINISHED_RUNS: usize = 32;
-/// Default bounded capacity for high-frequency live market events (quotes, trades, L2 deltas)
-/// per strategy. Non-blocking `try_send` keeps slow TS strategies from blocking `LiveNode`.
-const LIVE_MARKET_CHANNEL_CAPACITY: usize = 4_096;
-/// Default bounded capacity for closed candle (`Bar`) events per strategy. Isolated from the
-/// high-frequency market queue so L2/quote storms cannot displace closed candles while still
-/// bounding memory under a stalled consumer.
-const LIVE_BAR_CHANNEL_CAPACITY: usize = 4_096;

@@ -33,6 +33,7 @@ pub struct Dataset {
     catalog: Arc<Catalog>,
     pub instruments: Vec<InstrumentAny>,
     pub bindings: Vec<(String, InstrumentId)>,
+    pub role_bindings: BTreeMap<String, Vec<(String, InstrumentId)>>,
     pub from: u64,
     pub to: u64,
     pub warmup_ms: u64,
@@ -47,6 +48,7 @@ impl Dataset {
         let catalog = Arc::new(Catalog::load(&path)?);
         let catalog_hash = catalog.fingerprint()?;
         let mut bindings = Vec::new();
+        let mut role_bindings = BTreeMap::new();
         let ids = if let Some(run) = run {
             let specs = run.specs().map_err(anyhow::Error::msg)?;
             let strategy = run
@@ -55,13 +57,13 @@ impl Dataset {
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| anyhow::anyhow!("invalid strategy filename"))?
                 .to_owned();
-            // Validate the entire role mapping (including alias collisions) before the runtime gate.
+            // Validate the entire role mapping (including alias collisions) before mounting.
             let roles = match &specs[0] {
                 BindingSpec::Roles(pairs) => pairs
                     .iter()
                     .map(|(name, _)| Role {
                         name: name.clone(),
-                        trade: false,
+                        trade: true,
                         depends_on: vec![],
                     })
                     .collect(),
@@ -80,13 +82,28 @@ impl Dataset {
                     catalog.resolve(s).map_err(|e| e.to_string())
                 })
                 .map_err(anyhow::Error::msg)?;
+            let mut all_ids = BTreeSet::new();
             for binding in normalized {
-                let Targets::Single(id) = binding.targets else {
-                    anyhow::bail!("multi-role execution requires P0-3b")
-                };
-                bindings.push((binding.binding_id, id));
+                match binding.targets {
+                    Targets::Single(id) => {
+                        all_ids.insert(id);
+                        bindings.push((binding.binding_id, id));
+                    }
+                    Targets::Roles(role_map) => {
+                        let pairs: Vec<(String, InstrumentId)> = role_map.into_iter().collect();
+                        let primary = pairs
+                            .first()
+                            .map(|(_, id)| *id)
+                            .ok_or_else(|| anyhow::anyhow!("empty role binding"))?;
+                        for (_, id) in &pairs {
+                            all_ids.insert(*id);
+                        }
+                        bindings.push((binding.binding_id.clone(), primary));
+                        role_bindings.insert(binding.binding_id, pairs);
+                    }
+                }
             }
-            bindings.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>()
+            all_ids
         } else {
             catalog.ids().collect()
         };
@@ -129,6 +146,7 @@ impl Dataset {
             catalog,
             instruments,
             bindings,
+            role_bindings,
             from,
             to,
             warmup_ms,
@@ -169,14 +187,17 @@ impl Dataset {
     }
 
     pub fn check_inputs(&self, sub: &BridgeSubscriptions) -> Result<()> {
-        let id = sub.instrument_id;
-        let bars = self.bars(id)?;
-        ensure!(
-            !sub.trades || self.catalog.streams(id)?.contains(&(Source::Trades, None)),
-            "missing trades for {id}"
-        );
+        let mut all_bars = BTreeSet::new();
+        for id in sub.all_instruments() {
+            let bars = self.bars(id)?;
+            ensure!(
+                !sub.trades || self.catalog.streams(id)?.contains(&(Source::Trades, None)),
+                "missing trades for {id}"
+            );
+            all_bars.extend(bars.into_values());
+        }
         for bt in &sub.bar_types {
-            ensure!(bars.values().any(|b| b == bt), "missing bars for {bt}")
+            ensure!(all_bars.contains(bt), "missing bars for {bt}")
         }
         Ok(())
     }

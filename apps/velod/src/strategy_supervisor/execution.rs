@@ -1,38 +1,107 @@
-use std::sync::atomic::AtomicU64;
+use std::{collections::HashMap, sync::atomic::AtomicU64};
 
 use nautilus_model::{
+    data::QuoteTick,
     identifiers::{InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
     types::{Price, Quantity},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use velo_command::{
     command::{Command, QueryTarget},
     protocol::{
-        CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, LimitResult,
-        MarketEstimate, OrderBatchItem, OrderBatchOutcome, OrderBatchResult, RecoveryState,
+        CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, RecoveryState,
         RecoveryStatus, RiskStatus,
     },
-    strategy::{StrategyQuery, StrategyTrade},
+    strategy::{BookSnapshot, StrategyQuery},
+    strategy_wire::WireTradeAction,
 };
-use velo_engine_core::backtest_strategy_core::{
-    confirmed_trade, instrument_to_info, normalize_strategy_data, order_to_status_report,
-    validate_order_id, validate_query_range,
+use velo_engine_core::{
+    backtest_strategy_core::{
+        instrument_to_info, normalize_strategy_data, validate_order_id, validate_query_range,
+    },
+    bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
 };
-use velod::order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission};
+use velod::order_planner::{OrderPlanner, PlanContext};
 
 use super::registry::{SupervisorBackend, check_run_epoch, error};
 
+fn resolve_query_instrument(
+    instruments: &[InstrumentAny],
+    target: Option<InstrumentId>,
+) -> Result<&InstrumentAny, CommandError> {
+    match target {
+        Some(id) => instruments.iter().find(|i| i.id() == id).ok_or_else(|| {
+            error(
+                "unauthorized_instrument",
+                "Target outside the strategy binding",
+            )
+        }),
+        None => instruments.first().ok_or_else(|| {
+            error("internal", "Strategy has no bound instruments")
+        }),
+    }
+}
+
 pub(super) async fn execute_strategy_query(
     backend: &SupervisorBackend,
-    bound: &InstrumentAny,
+    instruments: &[InstrumentAny],
     query: StrategyQuery,
 ) -> Result<Value, CommandError> {
-    query.check_target(bound.id())?;
+    if !instruments
+        .iter()
+        .any(|inst| query.check_target(inst.id()).is_ok())
+    {
+        return Err(error(
+            "unauthorized_instrument",
+            "Target outside the strategy binding",
+        ));
+    }
 
-    if matches!(query, StrategyQuery::Pending) {
-        return Ok(json!({ "total": 0, "orders": [] }));
+    if let StrategyQuery::Book {
+        instrument_id,
+        depth,
+    } = query
+    {
+        let inst = resolve_query_instrument(instruments, Some(instrument_id))?;
+        let d = depth.map_or(DEFAULT_BOOK_SNAPSHOT_DEPTH, usize::from);
+        let snap = match backend {
+            SupervisorBackend::Live { .. } => {
+                let slot = backend.live_slot()?;
+                let cache = slot.ctx.cache.borrow();
+                capture_book_snapshot(&cache, inst.id(), d, cache.quote(&inst.id())).unwrap_or(
+                    BookSnapshot {
+                        instrument_id: inst.id(),
+                        bids: Vec::new(),
+                        asks: Vec::new(),
+                        ts_ms: 0,
+                    },
+                )
+            }
+            SupervisorBackend::OfflinePaperFixture => {
+                let q = offline_paper_fixture_default_quote(inst.id());
+                BookSnapshot {
+                    instrument_id: inst.id(),
+                    bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
+                    asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
+                    ts_ms: q.ts_event.as_u64() / 1_000_000,
+                }
+            }
+            SupervisorBackend::Backtest { .. } => {
+                return Err(error(
+                    "unsupported_in_mode",
+                    "Book queries in replay are answered locally from BacktestEngine cache",
+                ));
+            }
+            SupervisorBackend::OfflineUnavailable(env) => {
+                return Err(crate::command::unconfigured_account(
+                    *env,
+                    "query the order book",
+                ));
+            }
+        };
+        return serde_json::to_value(snap)
+            .map_err(|e| error("strategy_query_serialization_failed", e.to_string()));
     }
 
     let (start_ms, end_ms) = match &query {
@@ -74,7 +143,7 @@ pub(super) async fn execute_strategy_query(
             instrument,
             false,
         ),
-        StrategyQuery::Orders { instrument } | StrategyQuery::History { instrument } => (
+        StrategyQuery::Orders { instrument } => (
             QueryTarget::Orders {
                 symbol: instrument.clone(),
             },
@@ -108,7 +177,7 @@ pub(super) async fn execute_strategy_query(
         ),
         StrategyQuery::Status => (QueryTarget::Status, None, false),
         StrategyQuery::Risk => (QueryTarget::Risk, None, false),
-        StrategyQuery::Pending => unreachable!(),
+        StrategyQuery::Book { .. } => unreachable!(),
     };
 
     let cmd = Command::Query { target };
@@ -128,7 +197,10 @@ pub(super) async fn execute_strategy_query(
         SupervisorBackend::Backtest { jobs, .. } => {
             jobs.execute_command(&cmd, instrument.as_deref()).await?
         }
-        SupervisorBackend::OfflinePaperFixture => evaluate_offline_paper_query(&cmd, bound)?,
+        SupervisorBackend::OfflinePaperFixture => {
+            let bound = resolve_query_instrument(instruments, None)?;
+            evaluate_offline_paper_query(&cmd, bound)?
+        }
         SupervisorBackend::OfflineUnavailable(env) => {
             return Err(crate::command::unconfigured_account(
                 *env,
@@ -219,10 +291,8 @@ fn evaluate_offline_paper_query(
     Ok(result)
 }
 
-pub(super) fn offline_paper_fixture_default_quote(
-    instrument_id: InstrumentId,
-) -> nautilus_model::data::QuoteTick {
-    nautilus_model::data::QuoteTick::new(
+pub(super) fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -> QuoteTick {
+    QuoteTick::new(
         instrument_id,
         Price::from("50000.0"),
         Price::from("50000.1"),
@@ -233,152 +303,72 @@ pub(super) fn offline_paper_fixture_default_quote(
     )
 }
 
-pub(super) async fn execute_strategy_trade(
+/// Fire-and-Forget synchronous dispatch for one [`WireTradeAction`] emitted during a callback.
+///
+/// Never awaits venue ACKs or REST endpoints. Returns `Err((instrument_id, err))` ONLY on
+/// immediate local planning, authorization, epoch, or `RiskGate` rejection so the supervisor
+/// can synthesize an `OrderDenied` execution event back to the strategy.
+pub(super) fn dispatch_strategy_trade_fire_and_forget(
     backend: &SupervisorBackend,
     strategy_id: StrategyId,
-    bound: &InstrumentAny,
-    trade: StrategyTrade,
-    last_quote: Option<nautilus_model::data::QuoteTick>,
+    instruments: &[InstrumentAny],
+    action: &WireTradeAction,
+    last_quotes: &HashMap<InstrumentId, QuoteTick>,
     intent_epoch: u64,
     epoch_gate: &AtomicU64,
-) -> Result<(Value, bool), CommandError> {
-    check_run_epoch(intent_epoch, epoch_gate)?;
-    trade.check_target(bound.id())?;
+) -> Result<(), (InstrumentId, CommandError)> {
+    let default_id = instruments[0].id();
+    let target_id = action.trade.target().unwrap_or(default_id);
+    if let Err(err) = check_run_epoch(intent_epoch, epoch_gate) {
+        return Err((target_id, err));
+    }
+    let inst = resolve_query_instrument(instruments, action.trade.target())
+        .map_err(|err| (target_id, err))?;
 
-    let (simulated, exchange, limit, market_estimate) = match backend {
+    match backend {
         SupervisorBackend::Live { environment, .. } => {
-            let slot = backend.live_slot()?;
+            let slot = backend.live_slot().map_err(|err| (inst.id(), err))?;
             if *environment != Environment::Paper && !slot.execute_enabled {
-                return Err(crate::command::unconfigured_account(*environment, "trade"));
+                return Err((
+                    inst.id(),
+                    crate::command::unconfigured_account(*environment, "trade"),
+                ));
             }
-            let exec = slot
-                .ctx
-                .execute_strategy_trade_with_epoch(strategy_id, intent_epoch, &trade, bound)
-                .await?;
-            (
-                *environment == Environment::Paper,
-                exec.exchange,
-                exec.limit,
-                exec.market_estimate,
-            )
+            slot.ctx
+                .dispatch_strategy_trade_fire_and_forget(strategy_id, &action.trade, inst)
+                .map_err(|err| (inst.id(), err))
         }
         SupervisorBackend::OfflinePaperFixture => {
-            let quote =
-                last_quote.or_else(|| Some(offline_paper_fixture_default_quote(bound.id())));
-            let planned = OrderPlanner::plan_strategy_trade(
-                &trade,
+            let quote = last_quotes
+                .get(&inst.id())
+                .copied()
+                .or_else(|| Some(offline_paper_fixture_default_quote(inst.id())));
+            OrderPlanner::plan_strategy_trade(
+                &action.trade,
                 &PlanContext {
                     trader_id: TraderId::from("TRADER-PAPER"),
                     strategy_id,
-                    instrument: bound,
+                    instrument: inst,
                     quote,
                     mark_price: None,
                     available_quote_balance: None,
                     open_position_qty: None,
                     ts_init: 0.into(),
                 },
-            )?;
-            if matches!(trade, StrategyTrade::Batch { .. }) {
-                let PlannedStrategyTrade::Submit(sub) = planned else {
-                    return Err(error(
-                        "internal",
-                        "Batch planner produced unexpected single submission",
-                    ));
-                };
-                let PlannedSubmission::List { orders, .. } = *sub else {
-                    return Err(error(
-                        "internal",
-                        "Batch planner produced unexpected single submission",
-                    ));
-                };
-                let items = orders
-                    .iter()
-                    .filter_map(|o| {
-                        let report = order_to_status_report(
-                            o,
-                            nautilus_model::identifiers::AccountId::from("PAPER-001"),
-                        )?;
-                        Some(OrderBatchItem {
-                            client_order_id: o.client_order_id().to_string(),
-                            outcome: OrderBatchOutcome::Accepted(report),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let accepted = items.len();
-                (
-                    true,
-                    Some(ExchangeResult::OrderBatch(OrderBatchResult {
-                        instrument: bound.id(),
-                        accepted,
-                        filled: 0,
-                        canceled: 0,
-                        denied: 0,
-                        rejected: 0,
-                        unknown: 0,
-                        orders: items,
-                    })),
-                    None,
-                    None,
-                )
-            } else {
-                let limit = if matches!(trade, StrategyTrade::Limit { .. }) {
-                    let entry_order = match &planned {
-                        PlannedStrategyTrade::Submit(sub) => match sub.as_ref() {
-                            PlannedSubmission::Single { order, .. } => Some(order),
-                            PlannedSubmission::List { orders, .. } => orders.first(),
-                        },
-                        _ => None,
-                    };
-                    entry_order.and_then(|o| {
-                        let limit_price = o.price()?;
-                        let quantity = o.quantity();
-                        let notional = bound
-                            .try_calculate_notional_value(quantity, limit_price, None)
-                            .ok()?;
-                        Some(LimitResult {
-                            instrument: bound.id(),
-                            quantity,
-                            limit_price,
-                            notional,
-                        })
-                    })
-                } else {
-                    None
-                };
-                (true, None, limit, None)
-            }
+            )
+            .map(|_| ())
+            .map_err(|err| (inst.id(), err))
         }
-        SupervisorBackend::Backtest { .. } => {
-            return Err(error(
+        SupervisorBackend::Backtest { .. } => Err((
+            inst.id(),
+            error(
                 "unsupported_in_mode",
                 "Use SubprocessBacktestStepHandler for historical strategy trade execution",
-            ));
-        }
-        SupervisorBackend::OfflineUnavailable(env) => {
-            return Err(crate::command::unconfigured_account(*env, "trade"));
-        }
-    };
-
-    let dependency_succeeded = match exchange.as_ref() {
-        Some(exchange) => confirmed_trade(exchange),
-        None => simulated,
-    };
-
-    #[derive(serde::Serialize)]
-    struct TradeResultPayload {
-        simulated: bool,
-        exchange: Option<ExchangeResult>,
-        limit: Option<LimitResult>,
-        market_estimate: Option<MarketEstimate>,
+            ),
+        )),
+        SupervisorBackend::OfflineUnavailable(env) => Err((
+            inst.id(),
+            crate::command::unconfigured_account(*env, "trade"),
+        )),
     }
-
-    let mut data = serde_json::to_value(TradeResultPayload {
-        simulated,
-        exchange,
-        limit,
-        market_estimate,
-    })
-    .map_err(|e| error("strategy_trade_serialization_failed", e.to_string()))?;
-    normalize_strategy_data(&mut data, None);
-    Ok((data, dependency_succeeded))
 }

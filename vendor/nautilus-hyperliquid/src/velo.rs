@@ -36,7 +36,6 @@ use serde_json::Value;
 
 use crate::{
     common::{
-        consts::INFLIGHT_MAX,
         enums::{HyperliquidEnvironment, HyperliquidOrderStatus, HyperliquidProductType},
         parse::normalize_or_validate_wire_price,
     },
@@ -45,8 +44,8 @@ use crate::{
         error::Result as HyperliquidResult,
         models::{
             Cloid, HyperliquidExchangeAction, HyperliquidExchangeGrouping,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeResponse,
-            HyperliquidTrailingRetracement, RESPONSE_STATUS_OK,
+            HyperliquidExchangeModifyOrderRequest, HyperliquidExchangePlaceOrderRequest,
+            HyperliquidExchangeResponse, HyperliquidTrailingRetracement, RESPONSE_STATUS_OK,
         },
         parse::parse_order_status_report_from_basic,
         query::InfoRequest,
@@ -58,10 +57,13 @@ use crate::{
 };
 
 /// Default shared in-flight WebSocket action window per Hyperliquid execution connection.
-pub const DEFAULT_WS_ACTION_LIMIT: usize = 24;
+pub const DEFAULT_WS_ACTION_LIMIT: usize = 64;
 
 /// Maximum supported WebSocket in-flight action window.
-pub const MAX_WS_ACTION_LIMIT: usize = INFLIGHT_MAX;
+pub const MAX_WS_ACTION_LIMIT: usize = 96;
+
+/// Slots reserved exclusively for high-priority cancels / reduce-only actions.
+pub const PRIORITY_RESERVED_WS_ACTION_SLOTS: usize = 16;
 
 /// Key carrying perpetual maximum leverage on `CryptoPerpetual.info`.
 pub const MAX_LEVERAGE_INFO_KEY: &str = "maxLeverage";
@@ -297,6 +299,25 @@ impl HyperliquidExecutionHandle {
                     .await
             }
         }
+    }
+
+    /// Sends a Hyperliquid `batchModify` action through the shared guarded `ActionWriter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OrderNotSent` when gated or any transport/venue error.
+    pub async fn batch_modify_orders(
+        &self,
+        modifies: Vec<HyperliquidExchangeModifyOrderRequest>,
+        expires_after: Option<u64>,
+    ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        let opens_exposure = modifies.iter().any(|m| !m.order.reduce_only);
+        let ws = self
+            .guarded_ws_for_order(opens_exposure)
+            .map_err(crate::http::error::Error::OrderNotSent)?;
+        let action = HyperliquidExchangeAction::BatchModify { modifies };
+        ws.post_action_exec_with_expires_after(&self.http_client, &action, expires_after)
+            .await
     }
 
     /// Sends a raw Hyperliquid info request through the shared HTTP client.

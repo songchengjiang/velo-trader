@@ -701,6 +701,8 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             "invalid_input",
         ),
@@ -717,6 +719,8 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             "invalid_input",
         ),
@@ -733,6 +737,8 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             "invalid_input",
         ),
@@ -748,24 +754,10 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             "invalid_slippage",
-        ),
-        (
-            "bad_slices",
-            StrategyTrade::Scale {
-                instrument_id: nautilus_model::identifiers::InstrumentId::from(
-                    "BTC-USD-PERP.HYPERLIQUID",
-                ),
-                side: OrderSide::Buy,
-                amount: "0.05".into(),
-                slices: 1,
-                from: "48000".into(),
-                to: "49000".into(),
-                cubic: None,
-                reduce_only: false,
-            },
-            "unsupported_command",
         ),
         (
             "empty_batch",
@@ -774,6 +766,8 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                     "BTC-USD-PERP.HYPERLIQUID",
                 ),
                 orders: vec![],
+                ttl_ms: None,
+                client_order_id: None,
             },
             "invalid_input",
         ),
@@ -786,6 +780,7 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
                 order_id: "VELO-LMT-1".into(),
                 price: None,
                 amount: None,
+                ttl_ms: None,
             },
             "invalid_argument",
         ),
@@ -816,6 +811,8 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
             sl: None,
             tp: None,
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
         },
         // 2. High-precision Stop-Limit order (tests trigger + limit quantization)
         StrategyTrade::Stop {
@@ -827,6 +824,8 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
             trigger: "51123.4567".into(),
             limit_price: Some("51150.1234".into()),
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
         },
         // 3. Batch order with high-precision Limit + Stop legs
         StrategyTrade::Batch {
@@ -849,6 +848,8 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
                     reduce_only: false,
                 },
             ],
+            ttl_ms: None,
+            client_order_id: None,
         },
     ]
 }
@@ -964,18 +965,21 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 let _ = ctx.cache.borrow_mut().add_quote(quote);
 
                 let sid = StrategyId::from("VELO-A2A-LIVE");
-                let (mkt_tx, _mkt_rx) = mpsc::channel(16);
+                let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
                 let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
                 ctx.attach_strategy(VeloStrategyBridge::new_live(
                     sid,
                     BridgeSubscriptions {
                         instrument_id: btc.id(),
+                        extra_instruments: vec![],
                         quotes: false,
                         trades: false,
                         book_deltas: false,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
-                    mkt_tx,
+                    mb,
                     exec_tx,
                     BridgeLiveWaiters::new(),
                     ctx.risk_gate(),
@@ -1030,6 +1034,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &big_order, &btc)
@@ -1052,6 +1058,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &exposure_order, &btc)
@@ -1076,6 +1084,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                         sl: None,
                         tp: None,
                         reduce_only: false,
+                        ttl_ms: None,
+                        client_order_id: None,
                     },
                     &btc,
                 )
@@ -1109,6 +1119,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &open_while_paused, &btc)
@@ -1130,6 +1142,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: true,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
                     .await
@@ -1182,18 +1196,21 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 let btc = ctx.resolve_instrument("BTC").unwrap();
 
                 let sid = StrategyId::from("VELO-A2A-PAPER");
-                let (mkt_tx, _mkt_rx) = mpsc::channel(16);
+                let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
                 let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
                 ctx.attach_strategy(VeloStrategyBridge::new_live(
                     sid,
                     BridgeSubscriptions {
                         instrument_id: btc.id(),
+                        extra_instruments: vec![],
                         quotes: false,
                         trades: false,
                         book_deltas: false,
                         bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
                     },
-                    mkt_tx,
+                    mb,
                     exec_tx,
                     BridgeLiveWaiters::new(),
                     ctx.risk_gate(),
@@ -1248,6 +1265,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &big_order, &btc)
@@ -1269,6 +1288,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &exposure_order, &btc)
@@ -1293,6 +1314,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                         sl: None,
                         tp: None,
                         reduce_only: false,
+                        ttl_ms: None,
+                        client_order_id: None,
                     },
                     &btc,
                 )
@@ -1313,6 +1336,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 let err = ctx
                     .execute_strategy_trade(sid, &open_while_paused, &btc)
@@ -1334,6 +1359,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     sl: None,
                     tp: None,
                     reduce_only: true,
+                    ttl_ms: None,
+                    client_order_id: None,
                 };
                 ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
                     .await
@@ -1421,6 +1448,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             Some(&hist_cache),
             100,
@@ -1448,6 +1477,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             Some(&hist_cache),
             100,
@@ -1476,6 +1507,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             },
             Some(&hist_cache),
             100,
@@ -1503,6 +1536,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 sl: None,
                 tp: None,
                 reduce_only: true,
+                ttl_ms: None,
+                client_order_id: None,
             },
             Some(&hist_cache),
             100,
@@ -1569,47 +1604,54 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
-let ran = false;
+let seen = 0;
+const tags: Record<string, string> = {};
 
 export default VeloStrategy({
   on_quote(ctx) {
-    if (ran) return;
-    ran = true;
+    seen += 1;
+    if (seen === 2) {
+      const orders: any[] = ctx.query.orders() ?? [];
+      const summary = orders
+        .filter((o) => (o.order_type === "LIMIT" && o.price === "48500.6") || o.order_type === "STOP_LIMIT")
+        .sort((a, b) => String(a.order_type).localeCompare(String(b.order_type)))
+        .map((o) => `${o.order_type}:${o.quantity}:${o.price}:${o.trigger_price ?? "none"}`)
+        .join("|");
+      ctx.log("ok:batch:" + summary);
+      return;
+    }
+    if (seen > 1) return;
 
-    void ctx.trade.limit({
+    tags[ctx.trade.limit({
       side: "BUY",
       amount: "0.01234999",
       price: "49123.456789",
       tif: "alo",
-    }).then(() => ctx.log("ok:limit_alo")).catch((e) => ctx.log("err:limit_alo:" + e.code));
+    })] = "limit_alo";
 
-    void ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "0.011119", price: "48500.5678", tif: "gtc" },
         { kind: "stop", side: "BUY", amount: "0.010009", trigger: "51500.4321", limit_price: "51600.9876" },
       ],
-    }).then((res) => {
-      const batch = res.exchange?.data;
-      const summary = (batch?.orders ?? []).map((o) => {
-        const rep = o.outcome?.data;
-        return `${rep?.order_type}:${rep?.quantity}:${rep?.price}:${rep?.trigger_price ?? "none"}`;
-      }).join("|");
-      ctx.log("ok:batch:" + summary);
-    }).catch((e) => ctx.log("err:batch:" + e.code));
+    });
 
-    void ctx.trade.limit({ side: "BUY", amount: "0.01; cancel all", price: "49000" })
-      .catch((e) => ctx.log("inv:inject:" + e.code));
-    void ctx.trade.limit({ side: "BUY", amount: "0.01", price: "49000$" })
-      .catch((e) => ctx.log("inv:price_suffix:" + e.code));
-    void ctx.trade.market({ side: "BUY", amount: "0.01", slippage_bps: 10001 })
-      .catch((e) => ctx.log("inv:slippage:" + e.code));
-    void ctx.trade.amend({ order_id: "VELO-LMT-1" })
-      .catch((e) => ctx.log("inv:amend:" + e.code));
-
-    void ctx.trade.limit({ side: "BUY", amount: "0.10000", price: "49000.0", tif: "gtc" })
-      .catch((e) => ctx.log("risk:order:" + e.code));
-    void ctx.trade.limit({ side: "BUY", amount: "0.04800", price: "50000.0", tif: "gtc" })
-      .catch((e) => ctx.log("risk:market:" + e.code));
+    tags[ctx.trade.limit({ side: "BUY", amount: "0.01; cancel all", price: "49000" })] = "inv:inject";
+    tags[ctx.trade.limit({ side: "BUY", amount: "0.01", price: "49000$" })] = "inv:price_suffix";
+    tags[ctx.trade.market({ side: "BUY", amount: "0.01", slippage_bps: 10001 })] = "inv:slippage";
+    tags[ctx.trade.amend({ order_id: "VELO-LMT-1" })] = "inv:amend";
+    tags[ctx.trade.limit({ side: "BUY", amount: "0.10000", price: "49000.0", tif: "gtc" })] = "risk:order";
+    tags[ctx.trade.limit({ side: "BUY", amount: "0.04800", price: "50000.0", tif: "gtc" })] = "risk:market";
+  },
+  on_order_event(ctx, ev: any) {
+    const cid = ev.client_order_id;
+    const tag = tags[cid];
+    if (ev.type === "OrderAccepted" && tag) {
+      ctx.log("ok:" + tag);
+    } else if (ev.type === "OrderDenied" && tag) {
+      const code = String(ev.reason ?? "").split(":")[0];
+      ctx.log(tag + ":" + code);
+    }
   },
 });
 "#,

@@ -48,9 +48,11 @@ use crate::{
 struct Waiter {
     tx: oneshot::Sender<PostResponse>,
     cancellation_token: CancellationToken,
+    epoch: Option<u64>,
     // When this is dropped, the permit is released, shrinking inflight
     _permit: OwnedSemaphorePermit,
     action_permit: Option<OwnedSemaphorePermit>,
+    _normal_action_permit: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Debug)]
@@ -109,7 +111,7 @@ impl PostRouter {
         cancellation_token: &CancellationToken,
     ) -> Result<oneshot::Receiver<PostResponse>> {
         let permit = self.reserve_slot().await?;
-        self.register_reserved(id, cancellation_token, permit, None)
+        self.register_reserved(id, cancellation_token, None, permit, None, None)
             .await
     }
 
@@ -125,8 +127,10 @@ impl PostRouter {
         &self,
         id: u64,
         cancellation_token: &CancellationToken,
+        epoch: Option<u64>,
         permit: OwnedSemaphorePermit,
         action_permit: Option<OwnedSemaphorePermit>,
+        normal_action_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<oneshot::Receiver<PostResponse>> {
         let (tx, rx) = oneshot::channel::<PostResponse>();
         let mut map = self.inner.lock().await;
@@ -138,8 +142,10 @@ impl PostRouter {
             Waiter {
                 tx,
                 cancellation_token: cancellation_token.clone(),
+                epoch,
                 _permit: permit,
                 action_permit,
+                _normal_action_permit: normal_action_permit,
             },
         );
         Ok(rx)
@@ -195,6 +201,52 @@ impl PostRouter {
         };
 
         if let Some(waiter) = waiter {
+            waiter.cancellation_token.cancel();
+        }
+    }
+
+    /// Cancels all action registrations matching `epoch`, releasing their permits in bulk.
+    #[allow(dead_code)]
+    pub(super) async fn cancel_all_for_epoch(&self, epoch: u64) {
+        let removed: Vec<Waiter> = {
+            let mut map = self.inner.lock().await;
+            let ids: Vec<u64> = map
+                .iter()
+                .filter_map(|(&id, w)| (w.epoch == Some(epoch)).then_some(id))
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for waiter in removed {
+            waiter.cancellation_token.cancel();
+        }
+    }
+
+    /// Cancels all action registrations strictly older than `epoch`.
+    pub(super) async fn cancel_all_for_epoch_lt(&self, epoch: u64) {
+        let removed: Vec<Waiter> = {
+            let mut map = self.inner.lock().await;
+            let ids: Vec<u64> = map
+                .iter()
+                .filter_map(|(&id, w)| w.epoch.is_some_and(|e| e < epoch).then_some(id))
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for waiter in removed {
+            waiter.cancellation_token.cancel();
+        }
+    }
+
+    /// Cancels all in-flight action registrations (called on disconnect or handler stop).
+    pub(super) async fn cancel_all_actions(&self) {
+        let removed: Vec<Waiter> = {
+            let mut map = self.inner.lock().await;
+            let ids: Vec<u64> = map
+                .iter()
+                .filter_map(|(&id, w)| w.action_permit.is_some().then_some(id))
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for waiter in removed {
             waiter.cancellation_token.cancel();
         }
     }

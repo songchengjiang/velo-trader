@@ -276,12 +276,15 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 sl: None,
                 tp: None,
                 reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
             };
             let amend_trade = StrategyTrade::Amend {
                 instrument_id: inst.id(),
                 order_id: cid.to_string(),
                 price: Some("49900".to_owned()),
                 amount: None,
+                ttl_ms: None,
             };
             let batch_legs = vec![StrategyBatchOrder::Limit {
                 side: OrderSide::Buy,

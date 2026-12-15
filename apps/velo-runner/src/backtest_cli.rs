@@ -18,7 +18,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use nautilus_model::{
     identifiers::{StrategyId, TraderId},
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny},
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -81,7 +81,7 @@ pub struct RunArgs {
     /// Independent Form A instances sharing one account.
     #[arg(long, requires = "data_dir", conflicts_with = "bind")]
     symbols: Option<String>,
-    /// Bind one symbol. Multi-role mappings require P0-3b.
+    /// Bind one symbol or multi-instrument roles (`ROLE=SYM,ROLE2=SYM2`).
     #[arg(long, requires = "data_dir")]
     bind: Option<String>,
     /// Strict v1 run file. Structural overrides are forbidden.
@@ -337,22 +337,39 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let mut mounted = Vec::with_capacity(args.strategies.len());
     let mut status_receivers = Vec::with_capacity(args.strategies.len());
 
-    let instances = if let Some(ds) = &dataset {
-        ds.bindings
-            .iter()
-            .map(|(_, id)| {
-                ds.instrument_by_id(*id)
-                    .map(|instrument| (&args.strategies[0], instrument.clone()))
-                    .map_err(|e| e.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        args.strategies
-            .iter()
-            .map(|path| (path, instrument.clone()))
-            .collect()
-    };
-    for (index, (strategy_path, instrument)) in instances.into_iter().enumerate() {
+    type StrategyInstance<'a> = (&'a PathBuf, InstrumentAny, Option<Vec<(String, InstrumentAny)>>);
+    let instances: Vec<StrategyInstance<'_>> =
+        if let Some(ds) = &dataset {
+            ds.bindings
+                .iter()
+                .map(|(binding_id, id)| {
+                    let primary = ds
+                        .instrument_by_id(*id)
+                        .map_err(|e| e.to_string())?
+                        .clone();
+                    let roles = if let Some(pairs) = ds.role_bindings.get(binding_id) {
+                        let resolved = pairs
+                            .iter()
+                            .map(|(role, role_id)| {
+                                ds.instrument_by_id(*role_id)
+                                    .map(|inst| (role.clone(), inst.clone()))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Some(resolved)
+                    } else {
+                        None
+                    };
+                    Ok((&args.strategies[0], primary, roles))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            args.strategies
+                .iter()
+                .map(|path| (path, instrument.clone(), None))
+                .collect()
+        };
+    for (index, (strategy_path, instrument, role_bindings)) in instances.into_iter().enumerate() {
         let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref())
             .map_err(|err| format!("Could not load {}: {err}", strategy_path.display()))?;
         let name = strategy_path
@@ -376,6 +393,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             book_updates_processed: 0,
             bars_processed: 0,
             market_events_dropped: 0,
+            conflated_quotes: 0,
             bars_dropped: 0,
             candle_interval: None,
             recent_logs: Vec::new(),
@@ -396,15 +414,27 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let factory = InProcessBacktestStepHandlerFactory::new(
-            staged,
-            strategy_id,
-            instrument.clone(),
-            None,
-            BTreeMap::new(),
-            guard_config,
-            status_tx,
-        )
+        let factory = if let Some(roles) = role_bindings {
+            InProcessBacktestStepHandlerFactory::new_multi(
+                staged,
+                strategy_id,
+                roles,
+                None,
+                BTreeMap::new(),
+                guard_config,
+                status_tx,
+            )
+        } else {
+            InProcessBacktestStepHandlerFactory::new(
+                staged,
+                strategy_id,
+                instrument.clone(),
+                None,
+                BTreeMap::new(),
+                guard_config,
+                status_tx,
+            )
+        }
         .with_raw_params(raw_params.clone())
         .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
         .with_catalog_bars(bars);

@@ -93,7 +93,7 @@ use crate::{
         rate_limits::exec_action_weight,
     },
     websocket::{
-        action_writer::ActionWriter,
+        action_writer::{ActionPriority, ActionWriter},
         book::{
             BookStreamOptions, BookStreamRegistration, BookStreamRegistry, BookStreamRelease,
             BookStreamUse, PendingBookWrite,
@@ -615,6 +615,9 @@ impl HyperliquidWebSocketClient {
                     match handler.next().await {
                         Some(NautilusWsMessage::Reconnected) => {
                             log::info!("WebSocket reconnected");
+                            post_router
+                                .cancel_all_for_epoch_lt(client.connection_epoch())
+                                .await;
                             let pending_unsubscribe = subscriptions.pending_unsubscribe_topics();
                             rate_limits.release_subscriptions(
                                 client_id,
@@ -670,6 +673,7 @@ impl HyperliquidWebSocketClient {
                 () = receive => {},
                 () = write_actions => {},
             }
+            post_router.cancel_all_actions().await;
             rate_limits.release_client(client_id);
             connection_permit.lock().take();
             log::debug!("Handler task completed");
@@ -844,6 +848,17 @@ impl HyperliquidWebSocketClient {
             .map_err(PostRequestError::into_error)
     }
 
+    pub async fn post_action_exec_with_expires_after(
+        &self,
+        signer: &HyperliquidHttpClient,
+        action: &HyperliquidExchangeAction,
+        expires_after: Option<u64>,
+    ) -> HyperliquidResult<HyperliquidExchangeResponse> {
+        self.post_action_result(signer, action, self.post_timeout, expires_after)
+            .await
+            .map_err(PostRequestError::into_error)
+    }
+
     pub(crate) async fn post_action_command(
         &self,
         signer: &HyperliquidHttpClient,
@@ -895,7 +910,12 @@ impl HyperliquidWebSocketClient {
             })?;
         }
         let response = self
-            .send_post_request_checked(PostRequest::Action { payload }, timeout, guard)
+            .send_post_request_checked(
+                PostRequest::Action { payload },
+                timeout,
+                guard,
+                action_priority(action),
+            )
             .await?;
 
         match response.response {
@@ -1470,7 +1490,8 @@ impl HyperliquidWebSocketClient {
         request: PostRequest,
         timeout: Duration,
     ) -> Result<PostResponse, PostRequestError> {
-        self.send_post_request_checked(request, timeout, None).await
+        self.send_post_request_checked(request, timeout, None, ActionPriority::Normal)
+            .await
     }
 
     async fn send_post_request_checked(
@@ -1478,6 +1499,7 @@ impl HyperliquidWebSocketClient {
         request: PostRequest,
         timeout: Duration,
         guard: Option<&OrderGuard>,
+        priority: ActionPriority,
     ) -> Result<PostResponse, PostRequestError> {
         let not_sent =
             |denial| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial));
@@ -1486,7 +1508,7 @@ impl HyperliquidWebSocketClient {
             && matches!(request, PostRequest::Action { .. })
         {
             return writer
-                .submit(self.post_ids.next(), request, epoch, timeout, guard)
+                .submit(self.post_ids.next(), request, epoch, timeout, guard, priority)
                 .await;
         }
         if let Some(guard) = guard {
@@ -2917,6 +2939,20 @@ impl Drop for HyperliquidWebSocketClient {
                 control.deregister();
             }
         }
+    }
+}
+
+fn action_priority(action: &HyperliquidExchangeAction) -> ActionPriority {
+    match action {
+        HyperliquidExchangeAction::Cancel { .. }
+        | HyperliquidExchangeAction::CancelByCloid { .. }
+        | HyperliquidExchangeAction::ScheduleCancel { .. } => ActionPriority::Priority,
+        HyperliquidExchangeAction::Order { orders, .. }
+            if !orders.is_empty() && orders.iter().all(|order| order.reduce_only) =>
+        {
+            ActionPriority::Priority
+        }
+        _ => ActionPriority::Normal,
     }
 }
 

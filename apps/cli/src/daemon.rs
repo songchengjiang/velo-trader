@@ -210,8 +210,8 @@ pub struct StartArgs {
     #[arg(long)]
     pub offline: bool,
 
-    /// In-flight WebSocket action POSTs for live or testnet execution (1..=100).
-    #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=100))]
+    /// In-flight WebSocket action POSTs for live or testnet execution (1..=96).
+    #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=96))]
     pub ws_action_inflight: Option<u16>,
 
     /// Maximum order submission rate as `<limit>/<HH:MM:SS>`.

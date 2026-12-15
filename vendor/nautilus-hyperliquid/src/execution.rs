@@ -628,6 +628,415 @@ impl HyperliquidExecutionClient {
         &self.velo_gates
     }
 
+    /// Submits multiple order modifications in a single Hyperliquid `batchModify` action,
+    /// registering each leg in `ws_dispatch_state` so pipelined `ModifyChain` updates correlate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only on unrecoverable internal failures; per-leg validation and venue
+    /// rejections emit `OrderModifyDenied` / `OrderModifyRejected`.
+    pub fn batch_modify_orders(&self, cmds: Vec<ModifyOrder>) -> anyhow::Result<()> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+
+        struct ValidLeg {
+            cmd: ModifyOrder,
+            venue_order_id: Option<VenueOrderId>,
+            old_venue_order_id: Option<VenueOrderId>,
+            target_total_qty: Quantity,
+            reduce_only: bool,
+            modify_target: HyperliquidExchangeModifyTarget,
+            request: HyperliquidExchangePlaceOrderRequest,
+            generated_cloid: Option<(ClientOrderId, Cloid)>,
+            modify_generation: Option<u64>,
+        }
+
+        let http_client = self.http_client.clone();
+        let should_normalize = self.config.normalize_prices;
+        let mut valid_legs: Vec<ValidLeg> = Vec::with_capacity(cmds.len());
+        let mut expires_after: Option<u64> = None;
+
+        for cmd in cmds {
+            let client_order_id = cmd.client_order_id;
+            let venue_order_id = cmd
+                .venue_order_id
+                .or_else(|| self.core.cache().venue_order_id(&client_order_id).copied());
+
+            let Some(order) = self.core.cache().order(&client_order_id).map(|o| o.clone()) else {
+                self.emitter.emit_order_modify_denied_event(
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    client_order_id,
+                    venue_order_id,
+                    "order not found in cache",
+                    self.clock.get_time_ns(),
+                    Some(cmd.command_id),
+                );
+                continue;
+            };
+
+            if !http_client.allows_instrument(cmd.instrument_id)
+                || !http_client.allows_instrument(order.instrument_id())
+            {
+                emit_modify_failure(
+                    &self.emitter,
+                    &cmd,
+                    venue_order_id,
+                    CommandFailure::not_sent("Order outside execution product scope"),
+                    self.clock.get_time_ns(),
+                );
+                continue;
+            }
+
+            if order.is_quote_quantity() {
+                self.emitter.emit_order_modify_denied_event(
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    client_order_id,
+                    venue_order_id,
+                    "quote-denominated quantity orders cannot be modified; cancel and resubmit",
+                    self.clock.get_time_ns(),
+                    Some(cmd.command_id),
+                );
+                continue;
+            }
+
+            let modify_target = match http_client.unique_cached_client_order_id_cloid(&client_order_id) {
+                Some(cloid) => HyperliquidExchangeModifyTarget::Cloid(cloid),
+                None => match venue_order_id.as_ref() {
+                    Some(voi) => match HyperliquidExchangeModifyTarget::from_venue_order_id(voi) {
+                        Ok(target) => target,
+                        Err(e) => {
+                            let reason = format!("Failed to parse venue_order_id '{voi}': {e}");
+                            self.emitter.emit_order_modify_denied_event(
+                                cmd.strategy_id,
+                                cmd.instrument_id,
+                                client_order_id,
+                                Some(*voi),
+                                &reason,
+                                self.clock.get_time_ns(),
+                                Some(cmd.command_id),
+                            );
+                            continue;
+                        }
+                    },
+                    None => {
+                        self.emitter.emit_order_modify_denied_event(
+                            cmd.strategy_id,
+                            cmd.instrument_id,
+                            client_order_id,
+                            None,
+                            "venue_order_id or unique cached CLOID is required for modify",
+                            self.clock.get_time_ns(),
+                            Some(cmd.command_id),
+                        );
+                        continue;
+                    }
+                },
+            };
+
+            let old_venue_order_id = venue_order_id.filter(|id| id.as_str().parse::<u64>().is_ok());
+            if matches!(modify_target, HyperliquidExchangeModifyTarget::Cloid(_))
+                && old_venue_order_id.is_none()
+            {
+                self.emitter.emit_order_modify_denied_event(
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    client_order_id,
+                    venue_order_id,
+                    "cached venue_order_id is required for CLOID modify",
+                    self.clock.get_time_ns(),
+                    Some(cmd.command_id),
+                );
+                continue;
+            }
+
+            let target_total_qty = cmd.quantity.unwrap_or(order.quantity());
+            let filled_qty = order.filled_qty();
+            if target_total_qty <= filled_qty {
+                let reason = format!(
+                    "modify quantity {target_total_qty} not greater than filled {filled_qty}"
+                );
+                self.emitter.emit_order_modify_denied_event(
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    client_order_id,
+                    venue_order_id,
+                    &reason,
+                    self.clock.get_time_ns(),
+                    Some(cmd.command_id),
+                );
+                continue;
+            }
+            let quantity = target_total_qty - filled_qty;
+            let symbol = cmd.instrument_id.symbol.inner();
+            let price_decimals = http_client.get_price_precision_for_symbol(symbol);
+            let Some(asset) = http_client.get_asset_index_for_symbol(symbol) else {
+                emit_modify_failure(
+                    &self.emitter,
+                    &cmd,
+                    venue_order_id,
+                    CommandFailure::not_sent(format!("Asset index not found for symbol {symbol}")),
+                    self.clock.get_time_ns(),
+                );
+                continue;
+            };
+            let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
+            if let Some(leg_exp) = self.resolve_expires_after_ms(cmd.params.as_ref()) {
+                expires_after = Some(expires_after.map_or(leg_exp, |cur| cur.min(leg_exp)));
+            }
+
+            let mut request = match order_to_hyperliquid_request_with_optional_decimals(
+                &order,
+                asset,
+                price_decimals,
+                should_normalize,
+                slippage_bps,
+                None,
+            ) {
+                Ok(mut req) => {
+                    let applied = (|| -> anyhow::Result<()> {
+                        if let Some(p) = cmd.price.or(order.price()) {
+                            req.price = normalize_or_validate_wire_price(
+                                p.as_decimal(),
+                                "Price",
+                                price_decimals,
+                                should_normalize,
+                            )?;
+                        } else if let Some(tp) = cmd.trigger_price {
+                            let is_buy = order.order_side() == OrderSide::Buy;
+                            let base = tp.as_decimal().normalize();
+                            let derived = derive_limit_from_trigger(base, is_buy, slippage_bps);
+                            let sig_rounded = round_to_sig_figs(derived, 5);
+                            req.price = clamp_price_to_precision(
+                                sig_rounded,
+                                price_decimals.unwrap_or(2),
+                                is_buy,
+                            )
+                            .normalize();
+                        }
+                        req.size = quantity.as_decimal().normalize();
+                        if let (Some(tp), HyperliquidExchangeOrderKind::Trigger { trigger }) =
+                            (cmd.trigger_price, &mut req.kind)
+                        {
+                            trigger.trigger_px = normalize_or_validate_wire_price(
+                                tp.as_decimal(),
+                                "Trigger price",
+                                price_decimals,
+                                should_normalize,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    match applied {
+                        Ok(()) => req,
+                        Err(e) => {
+                            emit_modify_failure(
+                                &self.emitter,
+                                &cmd,
+                                venue_order_id,
+                                CommandFailure::not_sent(format!(
+                                    "Order conversion failed for modify: {e}"
+                                )),
+                                self.clock.get_time_ns(),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    emit_modify_failure(
+                        &self.emitter,
+                        &cmd,
+                        venue_order_id,
+                        CommandFailure::not_sent(format!("Order conversion failed for modify: {e}")),
+                        self.clock.get_time_ns(),
+                    );
+                    continue;
+                }
+            };
+
+            let cached_before = http_client.cached_client_order_id_cloid(&client_order_id);
+            let cloid = http_client.get_or_generate_client_order_id_cloid(order.client_order_id());
+            let generated_cloid = cached_before.is_none().then_some((client_order_id, cloid));
+            request.cloid = Some(cloid);
+
+            valid_legs.push(ValidLeg {
+                cmd,
+                venue_order_id,
+                old_venue_order_id,
+                target_total_qty,
+                reduce_only: order.is_reduce_only(),
+                modify_target,
+                request,
+                generated_cloid,
+                modify_generation: None,
+            });
+        }
+
+        if valid_legs.is_empty() {
+            return Ok(());
+        }
+
+        let opens_exposure = valid_legs.iter().any(|leg| !leg.reduce_only);
+        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+            Ok(guard) => guard,
+            Err(denial) => {
+                let reason = denial.to_string();
+                for leg in &valid_legs {
+                    emit_modify_failure(
+                        &self.emitter,
+                        &leg.cmd,
+                        leg.venue_order_id,
+                        CommandFailure::not_sent(reason.clone()),
+                        self.clock.get_time_ns(),
+                    );
+                }
+                return Ok(());
+            }
+        };
+
+        let dispatch_state = self.ws_dispatch_state.clone();
+        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
+        if opens_exposure {
+            ws_client = ws_client
+                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
+        }
+
+        let mut modifies = Vec::with_capacity(valid_legs.len());
+        for leg in &mut valid_legs {
+            let cid = leg.cmd.client_order_id;
+            if let Some(cloid) = leg.request.cloid {
+                http_client.cache_client_order_id_cloid(cid, cloid);
+                ws_client.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), cid);
+            }
+            leg.modify_generation = leg.old_venue_order_id.map(|old_voi| {
+                let generation = dispatch_state.mark_pending_modify_with_causation(
+                    cid,
+                    old_voi,
+                    leg.target_total_qty,
+                    Some(leg.cmd.command_id),
+                );
+                dispatch_state.stash_modify_request(cid, leg.request.clone());
+                generation
+            });
+            modifies.push(HyperliquidExchangeModifyOrderRequest {
+                oid: leg.modify_target.clone(),
+                order: leg.request.clone(),
+            });
+        }
+
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let fallback_legs: Vec<(ModifyOrder, Option<VenueOrderId>, Option<u64>, Option<(ClientOrderId, Cloid)>)> =
+            valid_legs
+                .iter()
+                .map(|l| (l.cmd.clone(), l.venue_order_id, l.modify_generation, l.generated_cloid))
+                .collect();
+
+        if !self.spawn_task("batch_modify_orders", async move {
+            let action = HyperliquidExchangeAction::BatchModify { modifies };
+            match ws_client
+                .post_action_command(&http_client, &action, expires_after)
+                .await
+                .map_err(classify_post_failure)
+            {
+                Ok(response) => {
+                    let per_leg = extract_inner_errors(&response);
+                    if per_leg.len() == valid_legs.len() {
+                        for (leg, err) in valid_legs.into_iter().zip(per_leg) {
+                            if let Some(reason) = err {
+                                if let Some(generation) = leg.modify_generation {
+                                    dispatch_state.clear_modify_generation(
+                                        &leg.cmd.client_order_id,
+                                        generation,
+                                    );
+                                }
+                                remove_generated_modify_cloid(
+                                    &http_client,
+                                    &ws_client,
+                                    leg.generated_cloid,
+                                );
+                                emit_modify_failure(
+                                    &emitter,
+                                    &leg.cmd,
+                                    leg.venue_order_id,
+                                    CommandFailure::venue_rejected(reason),
+                                    clock.get_time_ns(),
+                                );
+                            }
+                        }
+                    } else if let Some(reason) = extract_inner_error(&response) {
+                        for leg in valid_legs {
+                            if let Some(generation) = leg.modify_generation {
+                                dispatch_state.clear_modify_generation(
+                                    &leg.cmd.client_order_id,
+                                    generation,
+                                );
+                            }
+                            remove_generated_modify_cloid(
+                                &http_client,
+                                &ws_client,
+                                leg.generated_cloid,
+                            );
+                            emit_modify_failure(
+                                &emitter,
+                                &leg.cmd,
+                                leg.venue_order_id,
+                                CommandFailure::venue_rejected(reason.clone()),
+                                clock.get_time_ns(),
+                            );
+                        }
+                    }
+                }
+                Err(failure) => {
+                    let ambiguous = matches!(failure, CommandFailure::Ambiguous(_));
+                    for leg in valid_legs {
+                        if !ambiguous {
+                            if let Some(generation) = leg.modify_generation {
+                                dispatch_state.clear_modify_generation(
+                                    &leg.cmd.client_order_id,
+                                    generation,
+                                );
+                            }
+                            remove_generated_modify_cloid(
+                                &http_client,
+                                &ws_client,
+                                leg.generated_cloid,
+                            );
+                        }
+                        emit_modify_failure(
+                            &emitter,
+                            &leg.cmd,
+                            leg.venue_order_id,
+                            failure.clone(),
+                            clock.get_time_ns(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }) {
+            for (cmd, venue_order_id, modify_generation, generated_cloid) in fallback_legs {
+                if let Some(generation) = modify_generation {
+                    self.ws_dispatch_state
+                        .clear_modify_generation(&cmd.client_order_id, generation);
+                }
+                remove_generated_modify_cloid(&self.http_client, &self.ws_client, generated_cloid);
+                emit_modify_failure(
+                    &self.emitter,
+                    &cmd,
+                    venue_order_id,
+                    CommandFailure::not_sent(TASK_SHUTDOWN_DENIAL_REASON),
+                    self.clock.get_time_ns(),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     fn arm_ws_client_for_order(
         &self,
         order_guard: OrderGuard,

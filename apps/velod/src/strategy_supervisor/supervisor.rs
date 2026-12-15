@@ -35,9 +35,9 @@ use super::{
     live_loop::supervise_async,
     process::{WireHostHandshake, kill_child, strategy_host_executable},
     registry::{
-        Control, ControlAction, ControlReply, ManagedRun, RunRegistry, SupervisorBackend,
-        apply_bridge_drops, error, instrument_required, is_active, looks_like_run_id,
-        matches_target, select_run, send_control, summarize_runs,
+        Control, ControlAction, ControlReply, ManagedRun, RunCounters, RunRegistry,
+        SupervisorBackend, apply_bridge_drops, apply_run_counters, error, instrument_required,
+        is_active, looks_like_run_id, matches_target, select_run, send_control, summarize_runs,
     },
 };
 
@@ -232,7 +232,7 @@ impl VeloStrategySupervisor {
         candle_interval: Option<&str>,
         workdir: Option<&Path>,
     ) -> Result<StrategyStatus, CommandError> {
-        self.check_binding(bind)?;
+        let resolved_bind = self.resolve_bindings(bind)?;
         let previous = {
             let runs = self.runs.lock().await;
             runs.entries
@@ -275,11 +275,18 @@ impl VeloStrategySupervisor {
                     ),
                 ));
             }
-            let instrument = self.resolve_target(explicit_instrument, instrument)?;
+            let (instruments, roles) = if !resolved_bind.is_empty() {
+                split_resolved_bindings(resolved_bind)
+            } else {
+                (
+                    vec![self.resolve_target(explicit_instrument, instrument)?],
+                    Vec::new(),
+                )
+            };
             let interval = candle_interval.or(previous_interval.as_deref());
             let start_workdir = previous_workdir.or_else(|| workdir.map(Path::to_path_buf));
             return self
-                .start(&name, instrument, interval, start_workdir, params)
+                .start(&name, instruments, roles, interval, start_workdir, params)
                 .await;
         }
 
@@ -290,9 +297,18 @@ impl VeloStrategySupervisor {
             ));
         }
 
+        let (instruments, roles) = if !resolved_bind.is_empty() {
+            split_resolved_bindings(resolved_bind)
+        } else {
+            (
+                vec![self.resolve_target(explicit_instrument, None)?],
+                Vec::new(),
+            )
+        };
         self.start(
             target,
-            self.resolve_target(explicit_instrument, None)?,
+            instruments,
+            roles,
             candle_interval,
             workdir.map(Path::to_path_buf),
             params,
@@ -345,29 +361,43 @@ impl VeloStrategySupervisor {
         }
     }
 
-    pub(super) fn check_binding(&self, bind: &[BindSpec]) -> Result<(), CommandError> {
+    pub(super) fn resolve_bindings(
+        &self,
+        bind: &[BindSpec],
+    ) -> Result<Vec<(String, InstrumentAny)>, CommandError> {
         if bind.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen_roles = std::collections::BTreeSet::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut resolved = Vec::with_capacity(bind.len());
         for b in bind {
-            if !seen.insert(self.resolve_instrument(&b.symbol)?.id()) {
+            let role = b.role.trim();
+            if role.is_empty() || role == "*" {
+                return Err(error("invalid_binding", "invalid role name"));
+            }
+            if !seen_roles.insert(role.to_owned()) {
+                return Err(error("invalid_binding", "duplicate role name"));
+            }
+            let inst = self.resolve_instrument(&b.symbol)?;
+            if !seen_ids.insert(inst.id()) {
                 return Err(error("invalid_binding", "duplicate role target"));
             }
+            resolved.push((role.to_owned(), inst));
         }
-        Err(error(
-            "unsupported_binding",
-            "multi-role execution requires multi-instrument phase",
-        ))
+        Ok(resolved)
     }
 
     pub(super) fn validate_launch(
         &self,
         params: &[ParamAssignment],
         probe: &mut WireHostHandshake,
-        id: nautilus_model::identifiers::InstrumentId,
+        instruments: &[InstrumentAny],
         bar: Option<BarType>,
     ) -> Result<(), CommandError> {
+        let id = instruments[0].id();
+        let extra_instruments: Vec<InstrumentId> =
+            instruments.iter().skip(1).map(Instrument::id).collect();
         if !params.is_empty() {
             let updates = params
                 .iter()
@@ -401,10 +431,13 @@ impl VeloStrategySupervisor {
             }
             jobs.check_subscription(&velod::bridge::BridgeSubscriptions {
                 instrument_id: id,
+                extra_instruments,
                 quotes: true,
                 book_deltas: true,
                 trades: probe.callbacks.trade || probe.indicators.inputs.trade,
                 bar_types: bars,
+                mark_funding: probe.callbacks.mark_funding,
+                timer_ms: probe.callbacks.timer_ms,
             })?;
         }
         Ok(())
@@ -413,12 +446,13 @@ impl VeloStrategySupervisor {
     async fn start(
         &self,
         target: &str,
-        instrument: InstrumentAny,
+        instruments: Vec<InstrumentAny>,
+        roles: Vec<(String, InstrumentId)>,
         candle_interval: Option<&str>,
         workdir: Option<PathBuf>,
         params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
-        let instrument_id = instrument.id();
+        let instrument_id = instruments[0].id();
 
         if matches!(&self.backend,SupervisorBackend::Backtest{jobs,..} if !jobs.has_catalog())
             && candle_interval.is_some()
@@ -474,7 +508,7 @@ impl VeloStrategySupervisor {
             )
             .await
             .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, instrument_id, bar_type) {
+            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, bar_type) {
                 kill_child(&mut probe.child).await;
                 return Err(e);
             }
@@ -484,7 +518,8 @@ impl VeloStrategySupervisor {
         };
         self.start_staged(
             name,
-            instrument,
+            instruments,
+            roles,
             candle_interval,
             bar_type,
             staged,
@@ -501,7 +536,8 @@ impl VeloStrategySupervisor {
     pub(super) async fn start_staged(
         &self,
         name: &str,
-        instrument: InstrumentAny,
+        instruments: Vec<InstrumentAny>,
+        roles: Vec<(String, InstrumentId)>,
         candle_interval: Option<&str>,
         bar_type: Option<BarType>,
         staged: StagedStrategy,
@@ -511,7 +547,7 @@ impl VeloStrategySupervisor {
         mut pre_handshake: Option<WireHostHandshake>,
         run_epoch: u64,
     ) -> Result<StrategyStatus, CommandError> {
-        let instrument_id = instrument.id();
+        let instrument_id = instruments[0].id();
         let started_res = {
             let mut runs = self.runs.lock().await;
             if runs.closing {
@@ -553,6 +589,7 @@ impl VeloStrategySupervisor {
             book_updates_processed: 0,
             bars_processed: 0,
             market_events_dropped: 0,
+            conflated_quotes: 0,
             bars_dropped: 0,
             candle_interval: candle_interval.map(str::to_owned),
             recent_logs: Vec::new(),
@@ -579,7 +616,8 @@ impl VeloStrategySupervisor {
                 let pending_limit = self.backend.pending_trade_limit();
                 let environment = self.backend.environment();
                 let host_bin_clone = host_bin.clone();
-                let instrument_clone = instrument.clone();
+                let instruments_clone = instruments.clone();
+                let roles_clone = roles.clone();
                 let (replay_ctrl_tx, replay_ctrl_rx) = mpsc::unbounded_channel();
 
                 self.start_replay_run_with_controls(
@@ -597,7 +635,8 @@ impl VeloStrategySupervisor {
                                 environment,
                                 staged,
                                 strategy_id,
-                                instrument_clone,
+                                instruments_clone,
+                                roles_clone,
                                 pending_limit,
                                 status_tx,
                                 paused,
@@ -618,18 +657,22 @@ impl VeloStrategySupervisor {
                 let epoch_gate_run = Arc::clone(&epoch_gate);
                 let telemetry = BridgeTelemetry::default();
                 let supervisor_telemetry = telemetry.clone();
+                let counters = Arc::new(RunCounters::default());
+                let supervisor_counters = Arc::clone(&counters);
 
                 let supervisor = tokio::task::spawn_local(async move {
                     let outcome = supervise_async(
                         host_bin,
                         staged,
-                        instrument,
+                        instruments,
+                        roles,
                         bar_type,
                         backend,
                         run_id,
                         run_epoch,
                         epoch_gate_run,
                         supervisor_telemetry.clone(),
+                        Arc::clone(&supervisor_counters),
                         pre_handshake,
                         &status_tx,
                         cmd_rx,
@@ -638,6 +681,7 @@ impl VeloStrategySupervisor {
                     .await;
                     status_tx.send_modify(|current| {
                         apply_bridge_drops(current, &supervisor_telemetry);
+                        apply_run_counters(current, &supervisor_counters);
                     });
                     finish_run(runs_weak, started, status_tx, outcome, false).await;
                 });
@@ -648,6 +692,7 @@ impl VeloStrategySupervisor {
                     workdir: resolved_workdir,
                     status: status_rx,
                     telemetry: Some(telemetry),
+                    counters: Some(counters),
                     commands,
                     shutdown: Some(shutdown_tx),
                     supervisor: Some(supervisor),
@@ -807,6 +852,18 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
         }
         summary
     }
+}
+
+fn split_resolved_bindings(
+    pairs: Vec<(String, InstrumentAny)>,
+) -> (Vec<InstrumentAny>, Vec<(String, InstrumentId)>) {
+    let mut instruments = Vec::with_capacity(pairs.len());
+    let mut roles = Vec::with_capacity(pairs.len());
+    for (role, inst) in pairs {
+        roles.push((role, inst.id()));
+        instruments.push(inst);
+    }
+    (instruments, roles)
 }
 
 fn coerce_param_value(raw: &str, expected: Option<StrategyParamType>) -> serde_json::Value {

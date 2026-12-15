@@ -1,65 +1,57 @@
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap},
     io,
     sync::{Arc, atomic::AtomicU64},
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use nautilus_model::{identifiers::StrategyId, instruments::InstrumentAny};
+use nautilus_model::{
+    data::QuoteTick,
+    identifiers::{InstrumentId, StrategyId},
+    instruments::{Instrument, InstrumentAny},
+};
 use serde_json::Value;
 use tokio::{
     io::{ReadHalf, WriteHalf},
     process::Child,
-    task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
 use velo_command::{
     ipc::LocalConnection,
     protocol::CommandError,
-    strategy::{StrategyExecutionEvent, StrategyQueryResult, StrategyTrade, StrategyTradeResult},
-    strategy_wire::{AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest},
+    strategy::{StrategyExecutionEvent, StrategyQueryResult},
+    strategy_wire::{
+        AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, WireTradeAction,
+    },
 };
 
 use super::{
     CALLBACK_TIMEOUT, QUERY_BUDGET, STOP_CLEANUP_TIMEOUT,
-    execution::{execute_strategy_query, execute_strategy_trade},
+    execution::{dispatch_strategy_trade_fire_and_forget, execute_strategy_query},
     process::WireHostHandshake,
     registry::{
-        SupervisorBackend, callback_timed_out, check_run_epoch, classify_param_error, error,
-        is_fatal_guard_fault, query_timed_out,
+        SupervisorBackend, callback_timed_out, classify_param_error, error, is_fatal_guard_fault,
+        query_timed_out,
     },
 };
-
-pub(super) struct QueuedTrade {
-    pub(super) id: u32,
-    pub(super) after: Option<u32>,
-    pub(super) trade: Result<StrategyTrade, CommandError>,
-}
-
-pub(super) type TradeTasks = FuturesUnordered<JoinHandle<(u32, StrategyTradeResult)>>;
 
 pub(super) struct AsyncHost {
     pub(super) child: Child,
     reader: AsyncWireReader<ReadHalf<LocalConnection>>,
     writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
     strategy_id: StrategyId,
-    instrument: InstrumentAny,
+    pub(super) instruments: Vec<InstrumentAny>,
     backend: SupervisorBackend,
     pub(super) run_epoch: u64,
     pub(super) epoch_gate: Arc<AtomicU64>,
-    last_trade_id: u32,
-    outstanding_trades: HashSet<u32>,
-    pub(super) pending_trades: VecDeque<QueuedTrade>,
     pub(super) execution_callbacks: bool,
-
-    pub(super) last_quote: Option<nautilus_model::data::QuoteTick>,
+    pub(super) last_quotes: HashMap<InstrumentId, QuoteTick>,
 }
 
 impl AsyncHost {
     pub(super) fn from_handshake(
         handshake: WireHostHandshake,
         strategy_id: StrategyId,
-        instrument: InstrumentAny,
+        instruments: Vec<InstrumentAny>,
         backend: SupervisorBackend,
         run_epoch: u64,
         epoch_gate: Arc<AtomicU64>,
@@ -69,16 +61,12 @@ impl AsyncHost {
             reader: handshake.reader,
             writer: handshake.writer,
             strategy_id,
-            instrument,
+            instruments,
             backend,
             run_epoch,
             epoch_gate,
-            last_trade_id: 0,
-            outstanding_trades: HashSet::new(),
-            pending_trades: VecDeque::new(),
             execution_callbacks: handshake.execution_callbacks,
-
-            last_quote: None,
+            last_quotes: HashMap::new(),
         }
     }
 
@@ -129,7 +117,7 @@ impl AsyncHost {
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(&self.backend, &self.instrument, query),
+                            execute_strategy_query(&self.backend, &self.instruments, query),
                         )
                         .await
                         {
@@ -148,21 +136,26 @@ impl AsyncHost {
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                WireReply::Ready { .. }
-                | WireReply::Trade { .. }
-                | WireReply::Completed { .. } => {
+                WireReply::Ready { .. } | WireReply::StepDone { .. } => {
                     return Err(io::Error::other("Invalid strategy param update response"));
                 }
             }
         }
     }
 
-    pub(super) async fn callback(&mut self, request: WireRequest) -> io::Result<Vec<String>> {
+    pub(super) async fn callback(
+        &mut self,
+        request: WireRequest,
+    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
         let mut query_budget = QUERY_BUDGET;
+        let is_start = matches!(request, WireRequest::Start { .. });
         timeout_at(deadline, self.send_callback(request))
             .await
             .map_err(callback_timed_out)??;
+        if is_start {
+            self.reader.sync_context(self.writer.context());
+        }
         loop {
             let reply = timeout_at(deadline, self.reader.read_reply())
                 .await
@@ -170,34 +163,8 @@ impl AsyncHost {
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
             match reply {
-                WireReply::Completed { logs } => return Ok(logs),
+                WireReply::StepDone { trades, logs } => return Ok((trades, logs)),
                 WireReply::Failed { message } => return Err(io::Error::other(message)),
-                WireReply::Trade { id, trade, after } => {
-                    if id <= self.last_trade_id || after.is_some_and(|dep| dep >= id || dep == 0) {
-                        return Err(io::Error::other("Invalid strategy trade request ID"));
-                    }
-                    self.last_trade_id = id;
-                    self.outstanding_trades.insert(id);
-                    let gated = if !self
-                        .writer
-                        .context()
-                        .session()
-                        .map_err(io::Error::other)?
-                        .authorize(&trade)
-                    {
-                        Err(error(
-                            "unauthorized_instrument",
-                            "Target outside the trading binding",
-                        ))
-                    } else {
-                        Ok(trade)
-                    };
-                    self.pending_trades.push_back(QueuedTrade {
-                        id,
-                        after,
-                        trade: gated,
-                    });
-                }
                 WireReply::Query { id, query } => {
                     let started = Instant::now();
                     let result = if query_budget.is_zero() {
@@ -205,7 +172,7 @@ impl AsyncHost {
                     } else {
                         match timeout(
                             query_budget,
-                            execute_strategy_query(&self.backend, &self.instrument, query),
+                            execute_strategy_query(&self.backend, &self.instruments, query),
                         )
                         .await
                         {
@@ -233,12 +200,7 @@ impl AsyncHost {
 
     async fn send_callback(&mut self, frame: WireRequest) -> io::Result<()> {
         match self.writer.write_request(&frame).await {
-            Ok(()) => {
-                if let WireRequest::TradeResult { id, .. } = &frame {
-                    self.outstanding_trades.remove(id);
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(failure @ WireError::FrameTooLarge { .. }) => {
                 let next = match frame {
                     WireRequest::QueryResult { id, .. } => WireRequest::QueryResult {
@@ -250,143 +212,68 @@ impl AsyncHost {
                             ),
                         },
                     },
-                    WireRequest::TradeResult { id, .. } => WireRequest::TradeResult {
-                        id,
-                        result: StrategyTradeResult::Error {
-                            error: error(
-                                "trade_receipt_too_large",
-                                "Trade receipt exceeds the IPC frame size limit.",
-                            ),
-                        },
-                    },
                     _ => return Err(io::Error::other(failure)),
                 };
                 self.writer
                     .write_request(&next)
                     .await
-                    .map_err(io::Error::other)?;
-                if let WireRequest::TradeResult { id, .. } = &next {
-                    self.outstanding_trades.remove(id);
-                }
-                Ok(())
+                    .map_err(io::Error::other)
             }
             Err(failure) => Err(io::Error::other(failure)),
         }
     }
 
-    pub(super) fn rejected_trade(&self) -> Option<usize> {
-        self.pending_trades
-            .iter()
-            .position(|req| req.trade.is_err())
-    }
-
-    pub(super) fn pop_rejected_trade(&mut self, index: usize) -> (u32, CommandError) {
-        let req = self.pending_trades.remove(index).expect("rejected trade");
-        (req.id, req.trade.unwrap_err())
-    }
-
-    pub(super) fn ready_trade(&self, in_flight: &TradeTasks) -> Option<usize> {
-        if in_flight.len() >= self.backend.pending_trade_limit() {
-            return None;
-        }
-        self.pending_trades.iter().position(|req| {
-            req.trade.is_ok()
-                && req
-                    .after
-                    .is_none_or(|dep| !self.outstanding_trades.contains(&dep))
-        })
-    }
-
-    pub(super) fn dispatch_ready(&mut self, strategy_id: StrategyId, in_flight: &TradeTasks) {
-        while let Some(index) = self.ready_trade(in_flight) {
-            let req = self.pending_trades.remove(index).expect("ready trade");
-            let id = req.id;
-            let trade = req.trade.expect("ok trade");
-            let backend = self.backend.clone();
-            let instrument = self.instrument.clone();
-            let last_quote = self.last_quote;
-            let intent_epoch = self.run_epoch;
-            let epoch_gate = Arc::clone(&self.epoch_gate);
-            in_flight.push(tokio::task::spawn_local(async move {
-                let res = if let Err(err) = check_run_epoch(intent_epoch, &epoch_gate) {
-                    StrategyTradeResult::Error { error: err }
-                } else {
-                    match execute_strategy_trade(
-                        &backend,
-                        strategy_id,
-                        &instrument,
-                        trade,
-                        last_quote,
-                        intent_epoch,
-                        &epoch_gate,
-                    )
-                    .await
-                    {
-                        Ok((data, dependency_succeeded)) => StrategyTradeResult::Ok {
-                            data,
-                            dependency_succeeded,
-                        },
-                        Err(error) => StrategyTradeResult::Error { error },
-                    }
-                };
-                (id, res)
-            }));
-        }
-    }
-
-    pub(super) async fn trade_result(
-        &mut self,
-        id: u32,
-        result: StrategyTradeResult,
-        running: bool,
-    ) -> io::Result<Vec<String>> {
-        let succeeded = matches!(
-            &result,
-            StrategyTradeResult::Ok {
-                dependency_succeeded: true,
-                ..
+    /// Dispatches Fire-and-Forget trade actions emitted by a callback synchronously.
+    /// Returns any local/risk rejection errors paired with `(cloid, instrument_id, error)`.
+    pub(super) fn dispatch_trades(
+        &self,
+        actions: &[WireTradeAction],
+    ) -> Vec<(String, InstrumentId, CommandError)> {
+        let mut denials = Vec::new();
+        let session = self.writer.context().session().ok();
+        for action in actions {
+            let target_id = action
+                .trade
+                .target()
+                .unwrap_or_else(|| self.instruments[0].id());
+            if let Some(sess) = session
+                && !sess.authorize(&action.trade)
+            {
+                denials.push((
+                    action.cloid.clone(),
+                    target_id,
+                    error(
+                        "unauthorized_instrument",
+                        "Target outside the trading binding",
+                    ),
+                ));
+                continue;
             }
-        );
-        if !succeeded {
-            for pending in &mut self.pending_trades {
-                if pending.after == Some(id) && pending.trade.is_ok() {
-                    pending.trade = Err(error(
-                        "trade_dependency_failed",
-                        "Dependent trade was canceled because the prerequisite trade did not succeed",
-                    ));
-                }
+            if let Err((inst_id, err)) = dispatch_strategy_trade_fire_and_forget(
+                &self.backend,
+                self.strategy_id,
+                &self.instruments,
+                action,
+                &self.last_quotes,
+                self.run_epoch,
+                &self.epoch_gate,
+            ) {
+                denials.push((action.cloid.clone(), inst_id, err));
             }
         }
-        if !running {
-            for pending in &mut self.pending_trades {
-                if pending.trade.is_ok() {
-                    pending.trade = Err(error(
-                        "strategy_paused",
-                        "Strategy paused before trade dispatch",
-                    ));
-                }
-            }
-        }
-        self.callback(WireRequest::TradeResult { id, result }).await
+        denials
     }
 
-    pub(super) async fn stop(
-        &mut self,
-        strategy_id: StrategyId,
-        mut in_flight: TradeTasks,
-    ) -> (Vec<String>, io::Result<()>) {
+    pub(super) async fn stop(&mut self) -> (Vec<String>, io::Result<()>) {
         let mut logs = Vec::new();
-        let result = timeout(
-            STOP_CLEANUP_TIMEOUT,
-            self.graceful_stop(strategy_id, &mut in_flight, &mut logs),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Strategy stop timed out waiting for trade or cancellation confirmation",
-            ))
-        });
+        let result = timeout(STOP_CLEANUP_TIMEOUT, self.graceful_stop(&mut logs))
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Strategy stop timed out waiting for cleanup",
+                ))
+            });
         if result.is_err() {
             let _ = self.terminate().await;
         }
@@ -407,54 +294,12 @@ impl AsyncHost {
             })?
     }
 
-    async fn graceful_stop(
-        &mut self,
-        strategy_id: StrategyId,
-        in_flight: &mut TradeTasks,
-        logs: &mut Vec<String>,
-    ) -> io::Result<()> {
-        while let Some(QueuedTrade { id, trade, .. }) = self.pending_trades.pop_front() {
-            let result = StrategyTradeResult::Error {
-                error: trade.err().unwrap_or_else(|| {
-                    error(
-                        "strategy_stopping",
-                        "Strategy stopped before trade dispatch",
-                    )
-                }),
-            };
-            logs.extend(
-                self.callback(WireRequest::TradeResult { id, result })
-                    .await?,
-            );
-        }
-        while let Some(task) = in_flight.next().await {
-            let (id, result) = task.map_err(io::Error::other)?;
-            logs.extend(
-                self.callback(WireRequest::TradeResult { id, result })
-                    .await?,
-            );
-        }
-        logs.extend(self.callback(WireRequest::Stop).await?);
-        let mut failed_cancel = None;
-        loop {
-            self.dispatch_ready(strategy_id, in_flight);
-            let (id, result) = if let Some(index) = self.rejected_trade() {
-                let (id, err) = self.pop_rejected_trade(index);
-                (id, StrategyTradeResult::Error { error: err })
-            } else if let Some(task) = in_flight.next().await {
-                task.map_err(io::Error::other)?
-            } else {
-                break;
-            };
-            if let StrategyTradeResult::Error { error } = &result {
-                failed_cancel.get_or_insert_with(|| error.message.clone());
-            }
-            logs.extend(
-                self.callback(WireRequest::TradeResult { id, result })
-                    .await?,
-            );
-        }
-        logs.extend(self.callback(WireRequest::FinishStop).await?);
+    async fn graceful_stop(&mut self, logs: &mut Vec<String>) -> io::Result<()> {
+        let (stop_trades, stop_logs) = self.callback(WireRequest::Stop).await?;
+        logs.extend(stop_logs);
+        let denials = self.dispatch_trades(&stop_trades);
+        let (_, finish_logs) = self.callback(WireRequest::FinishStop).await?;
+        logs.extend(finish_logs);
         let exit = timeout(CALLBACK_TIMEOUT, self.child.wait())
             .await
             .map_err(|_| {
@@ -468,9 +313,10 @@ impl AsyncHost {
                 "Strategy host exited unexpectedly ({exit})"
             )));
         }
-        if let Some(message) = failed_cancel {
+        if let Some((_, _, first_err)) = denials.into_iter().next() {
             return Err(io::Error::other(format!(
-                "Strategy stop cancellation failed: {message}"
+                "Strategy stop cancellation failed: {}",
+                first_err.message
             )));
         }
         Ok(())

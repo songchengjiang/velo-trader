@@ -286,6 +286,7 @@ impl VeloStrategySupervisor {
             workdir: resolved_workdir,
             status: status_rx,
             telemetry: None,
+            counters: None,
             commands,
             shutdown: Some(shutdown_tx),
             supervisor: Some(supervisor),

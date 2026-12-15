@@ -466,7 +466,7 @@ export default VeloStrategy({
         assert_eq!(warm["summary"]["frames"], 2, "{warm}");
         assert_eq!(
             warm["strategies"][0]["recent_logs"],
-            json!(["6000000000", "6900000000"])
+            json!(["6000", "6900"])
         );
         assert_eq!(warm["summary"]["fill_count"], 1, "{warm}");
         assert_eq!(warm["summary"]["max_drawdown"], "0.270005");

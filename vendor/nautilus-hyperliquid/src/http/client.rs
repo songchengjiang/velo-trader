@@ -1126,7 +1126,7 @@ impl HyperliquidHttpClient {
     /// Returns the cached CLOID for a client order ID when no other client
     /// order ID maps to the same CLOID.
     #[must_use]
-    pub(crate) fn unique_cached_client_order_id_cloid(
+    pub fn unique_cached_client_order_id_cloid(
         &self,
         client_order_id: &ClientOrderId,
     ) -> Option<Cloid> {

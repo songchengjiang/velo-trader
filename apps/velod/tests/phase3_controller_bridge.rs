@@ -43,7 +43,7 @@ use velo_venues::{
 };
 use velod::{
     bridge::{
-        BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
     live_host::{LiveNodeHost, LiveNodeHostConfig},
@@ -391,57 +391,66 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let sid_b = StrategyId::from("VELO-STRAT-B1");
             let sid_e = StrategyId::from("VELO-STRAT-E1");
 
-            let (mkt_tx_a, mut mkt_rx_a) = mpsc::channel(64);
+            let mb_a = velod::bridge::MarketMailbox::new(vec![btc_id]);
             let (exec_tx_a, mut exec_rx_a) = mpsc::unbounded_channel();
             let tel_a = BridgeTelemetry::default();
             let bridge_a = VeloStrategyBridge::new_live(
                 sid_a,
                 BridgeSubscriptions {
                     instrument_id: btc_id,
+                    extra_instruments: vec![],
                     quotes: true,
                     trades: false,
                     book_deltas: false,
                     bar_types: vec![],
+                    mark_funding: false,
+                    timer_ms: None,
                 },
-                mkt_tx_a,
+                mb_a.clone(),
                 exec_tx_a,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
                 tel_a.clone(),
             );
 
-            let (mkt_tx_b, mut mkt_rx_b) = mpsc::channel(64);
+            let mb_b = velod::bridge::MarketMailbox::new(vec![btc_id]);
             let (exec_tx_b, mut exec_rx_b) = mpsc::unbounded_channel();
             let tel_b = BridgeTelemetry::default();
             let bridge_b = VeloStrategyBridge::new_live(
                 sid_b,
                 BridgeSubscriptions {
                     instrument_id: btc_id,
+                    extra_instruments: vec![],
                     quotes: true,
                     trades: false,
                     book_deltas: false,
                     bar_types: vec![],
+                    mark_funding: false,
+                    timer_ms: None,
                 },
-                mkt_tx_b,
+                mb_b.clone(),
                 exec_tx_b,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
                 tel_b.clone(),
             );
 
-            let (mkt_tx_e, mut mkt_rx_e) = mpsc::channel(64);
+            let mb_e = velod::bridge::MarketMailbox::new(vec![eth_id]);
             let (exec_tx_e, _exec_rx_e) = mpsc::unbounded_channel();
             let tel_e = BridgeTelemetry::default();
             let bridge_e = VeloStrategyBridge::new_live(
                 sid_e,
                 BridgeSubscriptions {
                     instrument_id: eth_id,
+                    extra_instruments: vec![],
                     quotes: true,
                     trades: false,
                     book_deltas: false,
                     bar_types: vec![],
+                    mark_funding: false,
+                    timer_ms: None,
                 },
-                mkt_tx_e,
+                mb_e.clone(),
                 exec_tx_e,
                 BridgeLiveWaiters::new(),
                 ctx.risk_gate.clone(),
@@ -491,21 +500,27 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let _ = bcast.send(eth_bbo);
 
             // Both BTC strategies AND ETH strategy receive their respective quotes!
-            let qa = timeout(Duration::from_secs(3), mkt_rx_a.recv())
+            let recv_quote = |mb: std::sync::Arc<velod::bridge::MarketMailbox>| async move {
+                loop {
+                    let mut batch = velo_command::strategy_wire::StepBatch::default();
+                    if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
+                        return batch.quotes.pop().unwrap();
+                    }
+                    mb.notified().await;
+                }
+            };
+            let qa = timeout(Duration::from_secs(3), recv_quote(mb_a.clone()))
                 .await
-                .unwrap()
                 .unwrap();
-            let qb = timeout(Duration::from_secs(3), mkt_rx_b.recv())
+            let qb = timeout(Duration::from_secs(3), recv_quote(mb_b.clone()))
                 .await
-                .unwrap()
                 .unwrap();
-            let qe = timeout(Duration::from_secs(3), mkt_rx_e.recv())
+            let qe = timeout(Duration::from_secs(3), recv_quote(mb_e.clone()))
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(matches!(qa, BridgeMarketEvent::Quote(q) if q.instrument_id == btc_id));
-            assert!(matches!(qb, BridgeMarketEvent::Quote(q) if q.instrument_id == btc_id));
-            assert!(matches!(qe, BridgeMarketEvent::Quote(q) if q.instrument_id == eth_id));
+            assert_eq!(qa.instrument_id, btc_id);
+            assert_eq!(qb.instrument_id, btc_id);
+            assert_eq!(qe.instrument_id, eth_id);
 
             // Submit orders simultaneously from BOTH BTC strategies (A1 buys, B1 sells)
             let order_a = OrderAny::Limit(LimitOrder::new(
@@ -656,12 +671,12 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             .to_string();
             let _ = bcast.send(btc_bbo_2);
 
-            let qb2 = timeout(Duration::from_secs(3), mkt_rx_b.recv())
+            let qb2 = timeout(Duration::from_secs(3), recv_quote(mb_b.clone()))
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(
-                matches!(qb2, BridgeMarketEvent::Quote(q) if q.bid_price == Price::from("50100.0")),
+            assert_eq!(
+                qb2.bid_price,
+                Price::from("50100.0"),
                 "Strategy B1 must continue receiving BTC quotes after A1 is hot-removed"
             );
 

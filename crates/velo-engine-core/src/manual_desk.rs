@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     rc::Rc,
 };
@@ -85,7 +85,7 @@ struct PendingModifyWaiter {
 struct WaitersInner {
     order_acks: HashMap<ClientOrderId, oneshot::Sender<ManualOrderAck>>,
     cancel_acks: HashMap<ClientOrderId, oneshot::Sender<ManualActionAck>>,
-    modify_acks: HashMap<ClientOrderId, PendingModifyWaiter>,
+    modify_acks: HashMap<ClientOrderId, VecDeque<PendingModifyWaiter>>,
 }
 
 impl fmt::Debug for ManualDeskWaiters {
@@ -134,45 +134,46 @@ impl ManualDeskWaiters {
         client_order_id: ClientOrderId,
     ) -> oneshot::Receiver<ManualActionAck> {
         let (tx, rx) = oneshot::channel();
-        self.inner.borrow_mut().modify_acks.insert(
-            client_order_id,
-            PendingModifyWaiter {
+        self.inner
+            .borrow_mut()
+            .modify_acks
+            .entry(client_order_id)
+            .or_default()
+            .push_back(PendingModifyWaiter {
                 tx,
                 command_id: None,
-            },
-        );
+            });
         rx
     }
 
+    /// Registers a pipelined modify waiter (unlocks `ModifyChain` continuous price amends).
     pub fn try_register_modify(
         &self,
         client_order_id: ClientOrderId,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.modify_acks.contains_key(&client_order_id) {
-            anyhow::bail!(
-                "Order {client_order_id} already has an unconfirmed modify awaiting venue acknowledgment"
-            );
-        }
-        let (tx, rx) = oneshot::channel();
-        inner.modify_acks.insert(
-            client_order_id,
-            PendingModifyWaiter {
-                tx,
-                command_id: None,
-            },
-        );
-        Ok(rx)
+        Ok(self.register_modify(client_order_id))
     }
 
     pub fn bind_modify_command_id(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
-        if let Some(waiter) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id) {
+        if let Some(queue) = self.inner.borrow_mut().modify_acks.get_mut(client_order_id)
+            && let Some(waiter) = queue.iter_mut().rev().find(|w| w.command_id.is_none())
+        {
             waiter.command_id = Some(command_id);
         }
     }
 
     pub fn cancel_modify(&self, client_order_id: &ClientOrderId) {
-        self.inner.borrow_mut().modify_acks.remove(client_order_id);
+        let mut inner = self.inner.borrow_mut();
+        if let Some(queue) = inner.modify_acks.get_mut(client_order_id) {
+            if let Some(pos) = queue.iter().rposition(|w| w.command_id.is_none()) {
+                queue.remove(pos);
+            } else {
+                queue.pop_back();
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(client_order_id);
+            }
+        }
     }
 
     pub fn resolve_order(&self, client_order_id: &ClientOrderId, ack: ManualOrderAck) {
@@ -188,23 +189,28 @@ impl ManualDeskWaiters {
     }
 
     pub fn resolve_modify(&self, client_order_id: &ClientOrderId, ack: ManualActionAck) {
-        if let Some(waiter) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
-            let _ = waiter.tx.send(ack);
+        if let Some(queue) = self.inner.borrow_mut().modify_acks.remove(client_order_id) {
+            for waiter in queue {
+                let _ = waiter.tx.send(ack.clone());
+            }
         }
     }
 
     pub fn resolve_modify_for_update(&self, event: &OrderUpdated) {
         let mut inner = self.inner.borrow_mut();
-        let matches = inner
-            .modify_acks
-            .get(&event.client_order_id)
-            .is_some_and(|waiter| {
-                waiter
-                    .command_id
-                    .is_none_or(|id| event.causation_id == Some(id))
+        if let Some(queue) = inner.modify_acks.get_mut(&event.client_order_id) {
+            let pos = queue.iter().position(|w| match w.command_id {
+                Some(id) => event.causation_id == Some(id),
+                None => true,
             });
-        if matches && let Some(waiter) = inner.modify_acks.remove(&event.client_order_id) {
-            let _ = waiter.tx.send(ManualActionAck::Confirmed);
+            if let Some(idx) = pos
+                && let Some(waiter) = queue.remove(idx)
+            {
+                let _ = waiter.tx.send(ManualActionAck::Confirmed);
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(&event.client_order_id);
+            }
         }
     }
 
@@ -215,15 +221,19 @@ impl ManualDeskWaiters {
         ack: ManualActionAck,
     ) {
         let mut inner = self.inner.borrow_mut();
-        let matches = inner
-            .modify_acks
-            .get(client_order_id)
-            .is_some_and(|waiter| match waiter.command_id {
+        if let Some(queue) = inner.modify_acks.get_mut(client_order_id) {
+            let pos = queue.iter().position(|w| match w.command_id {
                 Some(expected) => causation_id == Some(expected),
                 None => true,
             });
-        if matches && let Some(waiter) = inner.modify_acks.remove(client_order_id) {
-            let _ = waiter.tx.send(ack);
+            if let Some(idx) = pos
+                && let Some(waiter) = queue.remove(idx)
+            {
+                let _ = waiter.tx.send(ack);
+            }
+            if queue.is_empty() {
+                inner.modify_acks.remove(client_order_id);
+            }
         }
     }
 }

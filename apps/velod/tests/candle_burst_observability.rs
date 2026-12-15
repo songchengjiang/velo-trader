@@ -517,8 +517,8 @@ impl Drop for RunningTestnetVelod {
 
 const CANDLE_PERF_TS: &str = r#"import { VeloStrategy } from "@velo/strategy-sdk";
 let count = 0;
-let firstTs = "";
-let lastTs = "";
+let firstTs = 0;
+let lastTs = 0;
 let gaps = 0;
 export default VeloStrategy({
   on_bar(ctx, b) {
@@ -526,7 +526,7 @@ export default VeloStrategy({
       firstTs = b.ts_event;
     }
     count++;
-    if (lastTs && BigInt(b.ts_event) - BigInt(lastTs) !== 60000000000n) {
+    if (lastTs && b.ts_event - lastTs !== 60000) {
       gaps++;
     }
     lastTs = b.ts_event;
@@ -584,10 +584,10 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     let perf = parse_bar_perf(&stopped[0].recent_logs);
     assert_eq!(perf["count"], expected_bars);
     assert_eq!(perf["gaps"], 0);
-    assert_eq!(perf["firstTs"], (base_ms * 1_000_000).to_string());
+    assert_eq!(perf["firstTs"], base_ms);
     assert_eq!(
         perf["lastTs"],
-        ((base_ms + ((expected_bars - 1) as u64) * MINUTE_MS) * 1_000_000).to_string()
+        base_ms + ((expected_bars - 1) as u64) * MINUTE_MS
     );
 
     daemon.shutdown().await;
@@ -673,7 +673,7 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     let perf = parse_bar_perf(&stopped[0].recent_logs);
     assert_eq!(perf["count"], expected_processed);
     assert_eq!(perf["gaps"], 1);
-    assert_eq!(perf["lastTs"], (recovery_bar_ms * 1_000_000).to_string());
+    assert_eq!(perf["lastTs"], recovery_bar_ms);
 
     daemon.shutdown().await;
 }

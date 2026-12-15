@@ -668,6 +668,7 @@ async fn order_gate_denies_recovering_halted_and_forwards_expires_after() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_url = format!("ws://{}", listener.local_addr().unwrap());
 
+    let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
     let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -682,6 +683,7 @@ async fn order_gate_denies_recovering_halted_and_forwards_expires_after() {
             json!({"type": "cancel", "data": {"statuses": ["success"]}}),
         )
         .await;
+        let _ = cancel_tx.send(()).await;
 
         // 2. reduce_only order with explicit expiresAfter passes while halted.
         let second = next_ws_post(&mut socket).await;
@@ -837,6 +839,9 @@ async fn order_gate_denies_recovering_halted_and_forwards_expires_after() {
             None,
         ))
         .unwrap();
+    timeout(Duration::from_secs(5), cancel_rx.recv())
+        .await
+        .expect("timed out waiting for cancel while recovering");
 
     // Open recovery, close opening (halted): reduce_only order with expiresAfter still succeeds.
     h.gates.mark_recovery_ready();
@@ -1038,4 +1043,94 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
         OrderEventAny::Denied(d) => assert!(d.reason.as_str().contains("disconnected")),
         other => panic!("expected Denied when disconnected, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expires_after() {
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let (seen_tx, mut seen_rx) = mpsc::channel::<Value>(2);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+
+        let payload = next_ws_post(&mut socket).await;
+        seen_tx.send(payload.clone()).await.unwrap();
+        send_post_ok(
+            &mut socket,
+            &payload["id"],
+            json!({
+                "type": "order",
+                "data": {"statuses": [{"resting": {"oid": 701}}, {"resting": {"oid": 702}}]}
+            }),
+        )
+        .await;
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 16, 10, true, None).await;
+    let btc = btc_perp_instrument();
+
+    let mut ord1 = make_limit_order("ORD-BM-1", OrderSide::Buy, "0.010", "48000", false);
+    let mut ord2 = make_limit_order("ORD-BM-2", OrderSide::Sell, "0.020", "52000", false);
+    for (ord, oid) in [(&mut ord1, "701"), (&mut ord2, "702")] {
+        ord.apply(OrderEventAny::Submitted(nautilus_model::events::OrderSubmitted::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("VELO-MANUAL-001"),
+            ord.instrument_id(),
+            ord.client_order_id(),
+            AccountId::from("HYPERLIQUID-001"),
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )))
+        .unwrap();
+        ord.apply(OrderEventAny::Accepted(nautilus_model::events::OrderAccepted::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("VELO-MANUAL-001"),
+            ord.instrument_id(),
+            ord.client_order_id(),
+            VenueOrderId::from(oid),
+            AccountId::from("HYPERLIQUID-001"),
+            UUID4::new(),
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+            false,
+        )))
+        .unwrap();
+    }
+
+    h.adapter
+        .batch_modify_orders(
+            &btc,
+            vec![
+                (ord1, Some(Price::from("48100")), Some(Quantity::from("0.015"))),
+                (ord2, Some(Price::from("51900")), None),
+            ],
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+
+    let posted = timeout(Duration::from_secs(3), seen_rx.recv())
+        .await
+        .expect("timed out waiting for batchModify WS post")
+        .unwrap();
+    let action = &posted["request"]["payload"]["action"];
+    assert_eq!(action["type"], "batchModify", "{posted}");
+    let modifies = action["modifies"].as_array().unwrap();
+    assert_eq!(modifies.len(), 2, "{action}");
+    assert_eq!(modifies[0]["order"]["p"], "48100", "{modifies:?}");
+    assert_eq!(modifies[0]["order"]["s"], "0.015", "{modifies:?}");
+    assert_eq!(modifies[1]["order"]["p"], "51900", "{modifies:?}");
+    assert_eq!(modifies[1]["order"]["s"], "0.02", "{modifies:?}");
+    assert!(
+        posted["request"]["payload"]["expiresAfter"].as_u64().is_some(),
+        "batchModify must propagate expiresAfter when ttl_ms is set: {posted}"
+    );
+
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
 }

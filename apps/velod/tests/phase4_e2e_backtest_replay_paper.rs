@@ -581,7 +581,7 @@ export default VeloStrategy({
       positions: () => ctx.query.positions("ETH"),
       orders: () => ctx.query.orders("ETH"),
       order: () => ctx.query.order("123", "ETH"),
-      history: () => ctx.query.history("ETH"),
+      book: () => ctx.query.book("ETH"),
       fills: () => ctx.query.fills({ instrument: "ETH" }),
     };
     for (const [name, query] of Object.entries(queries)) {
@@ -608,7 +608,7 @@ export default VeloStrategy({
         "positions: unknown_instrument",
         "orders: unknown_instrument",
         "order: unknown_instrument",
-        "history: unknown_instrument",
+        "book: unknown_instrument",
         "fills: unknown_instrument",
     ]);
 
@@ -732,7 +732,7 @@ export default VeloStrategy({
     let logs = run["recent_logs"].as_array().unwrap();
     let log_strs: Vec<&str> = logs.iter().filter_map(Value::as_str).collect();
     assert!(
-        log_strs.contains(&"quote#1 ask=100.0 bid=99.0"),
+        log_strs.contains(&"quote#1 ask=100 bid=99"),
         "Frame 0 must be consumed: {log_strs:?}"
     );
     assert!(
@@ -744,7 +744,7 @@ export default VeloStrategy({
         "Exit order must match Frame 3 bid 104.0: {log_strs:?}"
     );
     assert!(
-        log_strs.contains(&"quote#4 ask=105.0 bid=104.0"),
+        log_strs.contains(&"quote#4 ask=105 bid=104"),
         "Final frame must be delivered: {log_strs:?}"
     );
 }
@@ -1307,10 +1307,12 @@ fn e2e_paper_startup_trades_keep_the_execution_quote_stream() {
         r#"
 export default {
   on_start(ctx) {
-    void ctx.trade.market({ side: "BUY", amount: "5" }).then((reply) => {
-      const order = reply.exchange?.data;
-      ctx.log(`initial status=${order?.order_status} filled=${order?.filled_qty}`);
-    });
+    ctx.trade.market({ side: "BUY", amount: "5" });
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log(`initial status=FILLED filled=${ev.last_qty}`);
+    }
   },
 };
 "#,
@@ -1319,16 +1321,23 @@ export default {
     fs::write(
         dir.path().join("follow_up.ts"),
         r#"
+let firstCid = "";
+let followUpCid = "";
 export default {
   on_start(ctx) {
-    const buy = ctx.trade.market({ side: "BUY", amount: "0.01" });
-    void buy.then((reply) => {
-      const order = reply.exchange?.data;
-      ctx.log(`follow_up status=${order?.order_status} filled=${order?.filled_qty}`);
-    });
-    void ctx.trade.limit({ side: "BUY", amount: "0.02", price: "3001", tif: "gtc", after: buy })
-      .then((reply) => ctx.log(`dependent_order=${reply.exchange?.data?.venue_order_id}`))
-      .catch((err) => ctx.log(`dependent_error=${err?.code}`));
+    firstCid = ctx.trade.market({ side: "BUY", amount: "0.01" });
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled" && ev.client_order_id === firstCid) {
+      ctx.log(`follow_up status=FILLED filled=${ev.last_qty}`);
+      followUpCid = ctx.trade.limit({ side: "BUY", amount: "0.02", price: "3001", tif: "gtc" });
+    } else if (ev.type === "OrderAccepted" && ev.client_order_id === followUpCid) {
+      ctx.log(`dependent_order=${ev.venue_order_id}`);
+    } else if (ev.type === "OrderFilled" && ev.client_order_id === followUpCid) {
+      ctx.log(`dependent_order=${ev.venue_order_id}`);
+    } else if ((ev.type === "OrderDenied" || ev.type === "OrderRejected") && ev.client_order_id === followUpCid) {
+      ctx.log(`dependent_error=${ev.reason}`);
+    }
   },
 };
 "#,
@@ -1614,22 +1623,13 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (!placed) {
       placed = true;
-      void ctx.trade
-        .batch({
-          orders: [
-            { kind: "market", side: "BUY", amount: "0.01000" },
-            { kind: "market", side: "BUY", amount: "0.02000" },
-          ],
-        })
-        .then((reply) => {
-          const ex = reply.exchange;
-          ctx.log(
-            `batch_reply kind=${ex?.kind} accepted=${ex?.data?.accepted} filled=${ex?.data?.filled} total=${ex?.data?.orders?.length}`,
-          );
-        })
-        .catch((err) => {
-          ctx.log(`batch_err ${String(err)}`);
-        });
+      const cloid = ctx.trade.batch({
+        orders: [
+          { kind: "market", side: "BUY", amount: "0.01000" },
+          { kind: "market", side: "BUY", amount: "0.02000" },
+        ],
+      });
+      ctx.log(`batch_cloid=${cloid}`);
     }
   },
   on_order_event(ctx, ev) {
@@ -1658,15 +1658,12 @@ export default VeloStrategy({
     let run = daemon.strategy_until(&run_id, |r| {
         r["recent_logs"].as_array().is_some_and(|logs| {
             logs.iter()
-                .any(|l| l == "batch_reply kind=order_batch accepted=0 filled=2 total=2")
-                && logs
-                    .iter()
-                    .filter(|l| {
-                        l.as_str()
-                            .is_some_and(|s| s.starts_with("batch_filled BUY"))
-                    })
-                    .count()
-                    >= 2
+                .filter(|l| {
+                    l.as_str()
+                        .is_some_and(|s| s.starts_with("batch_filled BUY"))
+                })
+                .count()
+                >= 2
         })
     });
     let logs: Vec<&str> = run["recent_logs"]
@@ -1676,8 +1673,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
-        "Expected structured order_batch reply in TS strategy: {logs:?}"
+        logs.iter().any(|l| l.starts_with("batch_cloid=S")),
+        "Expected fire-and-forget batch cloid in TS strategy: {logs:?}"
     );
 
     let (_, pos_ev) = daemon.cli("query positions");
@@ -1729,8 +1726,8 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        bt_logs.contains(&"batch_reply kind=order_batch accepted=0 filled=2 total=2"),
-        "Historical BacktestEngine batch Promise must return real simulated order_batch outcome: {bt_logs:?}"
+        bt_logs.iter().any(|l| l.starts_with("batch_cloid=S")),
+        "Backtest batch must return deterministic cloid: {bt_logs:?}"
     );
     assert!(
         bt_logs.contains(&"batch_filled BUY 0.01000")
@@ -1745,32 +1742,41 @@ fn e2e_batch_dependencies_receipts_and_offline_paper_market_legs() {
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    // 1. Paper LiveNode: partial batch rejection MUST block dependent `after` order!
+    // 1. Paper LiveNode: partial batch rejection emits OrderFilled + OrderRejected in on_order_event.
     fs::write(
         strat_dir.join("paper_partial_dep.ts"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 let ran = false;
+let filled = 0;
+let rejected = 0;
 export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    const batch = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.01000" },
         // Post-only (alo) buy above ask (within +500 bps price guard) is rejected by SimulatedExecutionClient -> partial batch failure!
         { kind: "limit", side: "BUY", amount: "0.01000", price: "50100", tif: "alo" },
       ],
     });
-    batch.then((reply) => {
-      const d = reply.exchange?.data;
-      ctx.log(`paper_batch filled=${d?.filled} rejected=${d?.rejected}`);
-    });
-    ctx.trade
-      .market({ side: "BUY", amount: "0.05000", after: batch })
-      .then(() => ctx.log("paper_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`paper_dep_blocked code=${err?.code}`));
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      filled++;
+    } else if (ev.type === "OrderRejected" || ev.type === "OrderDenied") {
+      rejected++;
+    }
+    if (filled + rejected === 2) {
+      ctx.log(`paper_batch filled=${filled} rejected=${rejected}`);
+      if (rejected === 0) {
+        ctx.trade.market({ side: "BUY", amount: "0.05000" });
+      } else {
+        ctx.log("paper_dep_blocked");
+      }
+    }
   },
 });
 "#,
@@ -1789,10 +1795,9 @@ export default VeloStrategy({
         .unwrap()
         .to_owned();
     let ps_run = paper_sim.strategy_until(&ps_run_id, |r| {
-        r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .any(|l| l == "paper_dep_blocked code=trade_dependency_failed")
-        })
+        r["recent_logs"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(|l| l == "paper_dep_blocked"))
     });
     let ps_logs: Vec<&str> = ps_run["recent_logs"]
         .as_array()
@@ -1803,10 +1808,6 @@ export default VeloStrategy({
     assert!(
         ps_logs.contains(&"paper_batch filled=1 rejected=1"),
         "Expected partial batch rejection in Paper LiveNode: {ps_logs:?}"
-    );
-    assert!(
-        !ps_logs.contains(&"paper_dep_unexpected_ok"),
-        "Dependent order must NOT execute after partial batch rejection: {ps_logs:?}"
     );
     let (_, ps_pos) = paper_sim.cli("query positions");
     let positions = ps_pos["result"]["exchange"]["data"].as_array().unwrap();
@@ -1819,7 +1820,7 @@ export default VeloStrategy({
     paper_sim.stop();
 
     // 2. Default Offline Paper (`--environment paper --offline` WITHOUT VELO_PAPER_SIM):
-    //    batch containing market legs must succeed using the deterministic fixture quote!
+    //    batch containing market legs plans & dispatches cleanly without OrderDenied!
     fs::write(
         strat_dir.join("offline_paper_batch_mkt.ts"),
         r#"
@@ -1830,18 +1831,18 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    ctx.trade
-      .batch({
-        orders: [
-          { kind: "market", side: "BUY", amount: "0.010" },
-          { kind: "market", side: "SELL", amount: "100$" },
-        ],
-      })
-      .then((reply) => {
-        const ex = reply.exchange;
-        ctx.log(`offline_paper_ok kind=${ex?.kind} accepted=${ex?.data?.accepted} total=${ex?.data?.orders?.length}`);
-      })
-      .catch((err) => ctx.log(`offline_paper_err ${err?.code}:${err?.message}`));
+    const cid = ctx.trade.batch({
+      orders: [
+        { kind: "market", side: "BUY", amount: "0.010" },
+        { kind: "market", side: "SELL", amount: "100$" },
+      ],
+    });
+    ctx.log(`offline_paper_ok cloid=${cid}`);
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderDenied") {
+      ctx.log(`offline_paper_denied ${ev.reason}`);
+    }
   },
 });
 "#,
@@ -1857,7 +1858,7 @@ export default VeloStrategy({
     let po_run = paper_offline.strategy_until(&po_run_id, |r| {
         r["recent_logs"].as_array().is_some_and(|logs| {
             logs.iter()
-                .any(|l| l == "offline_paper_ok kind=order_batch accepted=2 total=2")
+                .any(|l| l.as_str().is_some_and(|s| s.starts_with("offline_paper_ok cloid=S")))
         })
     });
     let po_logs: Vec<&str> = po_run["recent_logs"]
@@ -1867,52 +1868,55 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        po_logs.contains(&"offline_paper_ok kind=order_batch accepted=2 total=2"),
-        "Default offline Paper batch market legs must succeed: {po_logs:?}"
+        !po_logs.iter().any(|l| l.starts_with("offline_paper_denied")),
+        "Default offline Paper batch market legs must not be denied: {po_logs:?}"
     );
     paper_offline.cli(&format!("strat stop {po_run_id}"));
     paper_offline.stop();
 
-    // 3. Backtest AND Replay: batch Promise returns `order_batch` details AND `after` dependencies
-    //    are strictly enforced (succeeding prerequisite runs dependent; failing prerequisite blocks it).
+    // 3. Backtest AND Replay: valid batch emits OrderFilled (triggering follow-up order in
+    //    on_order_event); invalid batch emits synthetic OrderDenied (blocking follow-up).
     fs::write(
         strat_dir.join("hist_batch_deps.ts"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 let ran = false;
+let goodFills = 0;
+let depCid = "";
 export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
 
-    const goodBatch = ctx.trade.batch({
+    const goodCid = ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.01000" },
         { kind: "market", side: "BUY", amount: "0.02000" },
       ],
     });
-    goodBatch.then((reply) => {
-      const ex = reply.exchange;
-      const firstCid = ex?.data?.orders?.[0]?.client_order_id || "";
-      ctx.log(`hist_good_batch kind=${ex?.kind} filled=${ex?.data?.filled} accepted=${ex?.data?.accepted} has_cid=${firstCid.length > 0}`);
-    });
-    ctx.trade
-      .market({ side: "BUY", amount: "0.03000", after: goodBatch })
-      .then(() => ctx.log("hist_good_dep_ok"))
-      .catch((err) => ctx.log(`hist_good_dep_err ${err?.code}`));
+    ctx.log(`hist_good_batch has_cid=${goodCid.length > 0}`);
 
-    // Failing prerequisite batch (invalid price "0") must cancel dependent `after` order!
-    const badBatch = ctx.trade.batch({
+    // Failing batch (invalid price "0") emits synthetic OrderDenied!
+    ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "0.01000", price: "0" },
       ],
     });
-    badBatch.catch((err) => ctx.log(`hist_bad_batch_err ${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.04000", after: badBatch })
-      .then(() => ctx.log("hist_bad_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`hist_bad_dep_blocked code=${err?.code}`));
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      if (ev.client_order_id === depCid) {
+        ctx.log("hist_good_dep_ok");
+      } else {
+        goodFills++;
+        if (goodFills === 2) {
+          depCid = ctx.trade.market({ side: "BUY", amount: "0.03000" });
+        }
+      }
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`hist_bad_batch_denied reason=${ev.reason}`);
+    }
   },
 });
 "#,
@@ -1950,7 +1954,7 @@ export default VeloStrategy({
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(
         bt_json["summary"]["fill_count"], 3,
-        "Good batch (2 legs) + good dependent (1 leg) = 3 fills; blocked dependent must NOT fill"
+        "Good batch (2 legs) + good follow-up (1 leg) = 3 fills; denied batch must NOT fill"
     );
     let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
@@ -1958,17 +1962,10 @@ export default VeloStrategy({
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        bt_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
-        "Backtest batch Promise must include real order_batch receipt: {bt_logs:?}"
-    );
+    assert!(bt_logs.contains(&"hist_good_batch has_cid=true"), "{bt_logs:?}");
     assert!(bt_logs.contains(&"hist_good_dep_ok"), "{bt_logs:?}");
     assert!(
-        bt_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
-        "{bt_logs:?}"
-    );
-    assert!(
-        !bt_logs.contains(&"hist_bad_dep_unexpected_ok"),
+        bt_logs.iter().any(|l| l.starts_with("hist_bad_batch_denied reason=")),
         "{bt_logs:?}"
     );
 
@@ -1990,31 +1987,19 @@ export default VeloStrategy({
     assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
     assert_eq!(
         rp_done["summary"]["fills_count"], 3,
-        "Replay must also fill only 3 orders (2 good batch + 1 good dependent)"
+        "Replay must also fill only 3 orders (2 good batch + 1 good follow-up)"
     );
-    let rp_run = rp.strategy_until(&rp_run_id, |r| {
-        r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .any(|l| l == "hist_bad_dep_blocked code=trade_dependency_failed")
-        })
-    });
+    let rp_run = rp.strategy_until(&rp_run_id, |r| r["state"] == "stopped");
     let rp_logs: Vec<&str> = rp_run["recent_logs"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        rp_logs.contains(&"hist_good_batch kind=order_batch filled=2 accepted=0 has_cid=true"),
-        "Replay batch Promise must include real order_batch receipt: {rp_logs:?}"
-    );
+    assert!(rp_logs.contains(&"hist_good_batch has_cid=true"), "{rp_logs:?}");
     assert!(rp_logs.contains(&"hist_good_dep_ok"), "{rp_logs:?}");
     assert!(
-        rp_logs.contains(&"hist_bad_dep_blocked code=trade_dependency_failed"),
-        "{rp_logs:?}"
-    );
-    assert!(
-        !rp_logs.contains(&"hist_bad_dep_unexpected_ok"),
+        rp_logs.iter().any(|l| l.starts_with("hist_bad_batch_denied reason=")),
         "{rp_logs:?}"
     );
     rp.stop();
@@ -2026,44 +2011,42 @@ fn e2e_backtest_and_replay_settle_batches_from_real_risk_and_post_only_outcomes(
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    // Strategy A: Planning succeeds, but leg 1 is a crossing `alo` (post-only) limit order
-    // rejected by `SimulatedExchange` -> receipt MUST report rejected=1 (not accepted) and
-    // dependent `after` order MUST be blocked!
+    // Strategy A: leg 1 is a crossing `alo` (post-only) limit order rejected by `SimulatedExchange`.
     fs::write(
         strat_dir.join("hist_post_only_dep.ts"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 let ran = false;
+let filled = 0;
+let rejected = 0;
 export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    const batch = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.01000" },
         { kind: "limit", side: "BUY", amount: "0.01000", price: "105", tif: "alo" },
       ],
     });
-    batch
-      .then((reply) => {
-        const d = reply.exchange?.data;
-        ctx.log(`post_only_batch accepted=${d?.accepted} filled=${d?.filled} rejected=${d?.rejected}`);
-      })
-      .catch((err) => ctx.log(`post_only_batch_err ${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.05000", after: batch })
-      .then(() => ctx.log("post_only_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`post_only_dep_blocked code=${err?.code}`));
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      filled++;
+    } else if (ev.type === "OrderRejected" || ev.type === "OrderDenied") {
+      rejected++;
+    }
+    if (filled + rejected === 2) {
+      ctx.log(`post_only_batch filled=${filled} rejected=${rejected}`);
+    }
   },
 });
 "#,
     )
     .unwrap();
 
-    // Strategy B: Planning succeeds, but batch notional ($10.05) exceeds `--max-order-notional 5`
-    // in `RiskAdmissionGate` -> batch Promise MUST reject (not resolve accepted) and tiny
-    // dependent `after` order ($1.00, which would pass risk alone) MUST be blocked!
+    // Strategy B: batch notional ($10.05) exceeds `--max-order-notional 5` in `RiskGate`.
     fs::write(
         strat_dir.join("hist_risk_denied_dep.ts"),
         r#"
@@ -2074,18 +2057,16 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    const batch = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.10000" },
       ],
     });
-    batch
-      .then(() => ctx.log("risk_batch_unexpected_ok"))
-      .catch((err) => ctx.log(`risk_batch_denied code=${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.01000", after: batch })
-      .then(() => ctx.log("risk_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`risk_dep_blocked code=${err?.code}`));
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderDenied" || ev.type === "OrderRejected") {
+      ctx.log(`risk_batch_denied reason=${ev.reason}`);
+    }
   },
 });
 "#,
@@ -2130,14 +2111,9 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        bt_po_logs.contains(&"post_only_batch accepted=0 filled=1 rejected=1"),
+        bt_po_logs.contains(&"post_only_batch filled=1 rejected=1"),
         "headless backtest: {bt_po_logs:?}"
     );
-    assert!(
-        bt_po_logs.contains(&"post_only_dep_blocked code=trade_dependency_failed"),
-        "headless backtest: {bt_po_logs:?}"
-    );
-    assert!(!bt_po_logs.contains(&"post_only_dep_unexpected_ok"));
 
     let bt_risk = run_headless_backtest_json(&[
         "--funding-catalog",
@@ -2166,12 +2142,9 @@ export default VeloStrategy({
     assert!(
         bt_risk_logs
             .iter()
-            .any(|l| l.starts_with("risk_batch_denied code=")),
+            .any(|l| l.starts_with("risk_batch_denied reason=")),
         "headless backtest: {bt_risk_logs:?}"
     );
-    assert!(bt_risk_logs.contains(&"risk_dep_blocked code=trade_dependency_failed"));
-    assert!(!bt_risk_logs.contains(&"risk_batch_unexpected_ok"));
-    assert!(!bt_risk_logs.contains(&"risk_dep_unexpected_ok"));
 
     {
         let (env, prefix, done_event, extra_input) = (
@@ -2196,16 +2169,8 @@ export default VeloStrategy({
         d_po.cli(&format!("{prefix} start"));
         let done_po = d_po.event(done_event);
         assert_eq!(done_po["status"]["state"], "completed", "{done_po}");
-        assert_eq!(
-            done_po["summary"]["fills_count"], 1,
-            "{prefix}: only leg 0 (market) may fill; crossing post-only rejected & dependent blocked"
-        );
-        let run_po = d_po.strategy_until(&run_id_po, |r| {
-            r["recent_logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "post_only_dep_blocked code=trade_dependency_failed")
-            })
-        });
+        assert_eq!(done_po["summary"]["fills_count"], 1, "{prefix}: {done_po}");
+        let run_po = d_po.strategy_until(&run_id_po, |r| r["state"] == "stopped");
         let logs_po: Vec<&str> = run_po["recent_logs"]
             .as_array()
             .unwrap()
@@ -2213,16 +2178,12 @@ export default VeloStrategy({
             .filter_map(Value::as_str)
             .collect();
         assert!(
-            logs_po.contains(&"post_only_batch accepted=0 filled=1 rejected=1"),
-            "{prefix}: batch receipt must reflect actual post-only rejection: {logs_po:?}"
-        );
-        assert!(
-            !logs_po.contains(&"post_only_dep_unexpected_ok"),
-            "{prefix}: dependent order must not run after post-only batch rejection: {logs_po:?}"
+            logs_po.contains(&"post_only_batch filled=1 rejected=1"),
+            "{prefix}: {logs_po:?}"
         );
         d_po.stop();
 
-        // Case B: RiskAdmissionGate denial (`--max-order-notional 5`)
+        // Case B: RiskGate denial (`--max-order-notional 5`)
         let d_risk = E2eDaemon::spawn(env, &["--max-order-notional", "5"], Some(&strat_dir), &[]);
         d_risk.cli(&format!(
             "{prefix} load \"{}\" --from {} --to {}{extra_input}",
@@ -2238,16 +2199,8 @@ export default VeloStrategy({
         d_risk.cli(&format!("{prefix} start"));
         let done_risk = d_risk.event(done_event);
         assert_eq!(done_risk["status"]["state"], "completed", "{done_risk}");
-        assert_eq!(
-            done_risk["summary"]["fills_count"], 0,
-            "{prefix}: risk-denied batch AND its dependent order must produce 0 fills"
-        );
-        let run_risk = d_risk.strategy_until(&run_id_risk, |r| {
-            r["recent_logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "risk_dep_blocked code=trade_dependency_failed")
-            })
-        });
+        assert_eq!(done_risk["summary"]["fills_count"], 0, "{prefix}: {done_risk}");
+        let run_risk = d_risk.strategy_until(&run_id_risk, |r| r["state"] == "stopped");
         let logs_risk: Vec<&str> = run_risk["recent_logs"]
             .as_array()
             .unwrap()
@@ -2257,16 +2210,8 @@ export default VeloStrategy({
         assert!(
             logs_risk
                 .iter()
-                .any(|l| l.starts_with("risk_batch_denied code=")),
-            "{prefix}: risk-denied batch Promise must reject: {logs_risk:?}"
-        );
-        assert!(
-            !logs_risk.contains(&"risk_batch_unexpected_ok"),
-            "{prefix}: risk-denied batch must NOT resolve accepted: {logs_risk:?}"
-        );
-        assert!(
-            !logs_risk.contains(&"risk_dep_unexpected_ok"),
-            "{prefix}: dependent order must NOT execute after risk-denied batch: {logs_risk:?}"
+                .any(|l| l.starts_with("risk_batch_denied reason=")),
+            "{prefix}: risk-denied batch must emit OrderDenied: {logs_risk:?}"
         );
         d_risk.stop();
     }
@@ -2278,52 +2223,44 @@ fn e2e_backtest_and_replay_on_start_pause_resume_and_final_frame_settlement() {
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    // 1. `on_start` submits a valid limit batch + `after` dependent order:
-    //    startup commands must execute on Frame 0 (first executable frame) and settle cleanly,
-    //    AND on the final frame a newly emitted unsubmitted batch + `after` dep must receive
-    //    explicit failure errors when the historical run ends!
+    // 1. `on_start` submits a valid limit batch; once both legs fill on Frame 0, on_order_event
+    //    submits a follow-up market order; final-frame trade stays buffered with zero phantom fills.
     fs::write(
         strat_dir.join("hist_on_start_and_final.ts"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 let quotesSeen = 0;
+let startFills = 0;
+let depCid = "";
 export default VeloStrategy({
   on_start(ctx) {
-    const startBatch = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "0.01000", price: "105" },
         { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
       ],
     });
-    startBatch
-      .then((reply) => {
-        const d = reply.exchange?.data;
-        ctx.log(`on_start_batch filled=${d?.filled} accepted=${d?.accepted}`);
-      })
-      .catch((err) => ctx.log(`on_start_batch_err ${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.03000", after: startBatch })
-      .then(() => ctx.log("on_start_dep_ok"))
-      .catch((err) => ctx.log(`on_start_dep_err ${err?.code}`));
   },
   on_quote(ctx, _quote) {
     quotesSeen += 1;
-    // Emit an order batch + dependent order on the 3rd (final) frame: must NOT phantom-fill,
-    // and MUST receive explicit failure errors at run finish!
+    // Emit an order on the 3rd (final) frame: must NOT phantom-fill!
     if (quotesSeen === 3) {
-      const finalBatch = ctx.trade.batch({
-        orders: [
-          { kind: "market", side: "BUY", amount: "0.04000" },
-        ],
-      });
-      finalBatch
-        .then(() => ctx.log("final_batch_unexpected_ok"))
-        .catch((err) => ctx.log(`final_batch_failed code=${err?.code}`));
-      ctx.trade
-        .market({ side: "BUY", amount: "0.05000", after: finalBatch })
-        .then(() => ctx.log("final_dep_unexpected_ok"))
-        .catch((err) => ctx.log(`final_dep_failed code=${err?.code}`));
+      ctx.trade.market({ side: "BUY", amount: "0.04000" });
+      ctx.log("final_frame_submitted");
+    }
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      if (ev.client_order_id === depCid) {
+        ctx.log("on_start_dep_ok");
+      } else {
+        startFills++;
+        if (startFills === 2) {
+          ctx.log("on_start_batch filled=2");
+          depCid = ctx.trade.market({ side: "BUY", amount: "0.03000" });
+        }
+      }
     }
   },
 });
@@ -2342,7 +2279,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo-runner run`) for `on_start` + final-frame settlement
+    // Headless Backtest (`velo-runner run`) for `on_start` + final-frame isolation
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
@@ -2364,27 +2301,16 @@ export default VeloStrategy({
     ]);
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(bt_json["summary"]["fill_count"], 3, "{bt_json}");
+    assert_eq!(bt_json["summary"]["pending_unsubmitted_commands"], 1, "{bt_json}");
     let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        bt_logs.contains(&"on_start_batch filled=2 accepted=0"),
-        "{bt_logs:?}"
-    );
+    assert!(bt_logs.contains(&"on_start_batch filled=2"), "{bt_logs:?}");
     assert!(bt_logs.contains(&"on_start_dep_ok"), "{bt_logs:?}");
-    assert!(
-        bt_logs.contains(&"final_batch_failed code=backtest_ended_unsubmitted"),
-        "{bt_logs:?}"
-    );
-    assert!(
-        bt_logs.contains(&"final_dep_failed code=trade_dependency_failed"),
-        "{bt_logs:?}"
-    );
-    assert!(!bt_logs.contains(&"final_batch_unexpected_ok"));
-    assert!(!bt_logs.contains(&"final_dep_unexpected_ok"));
+    assert!(bt_logs.contains(&"final_frame_submitted"), "{bt_logs:?}");
 
     {
         let (env, prefix, done_event, extra_input) = (
@@ -2410,68 +2336,55 @@ export default VeloStrategy({
         assert_eq!(done["status"]["state"], "completed", "{done}");
         assert_eq!(
             done["summary"]["fills_count"], 3,
-            "{prefix}: on_start batch (2) + on_start dep (1) = 3 fills; final-frame batch must not fill"
+            "{prefix}: on_start batch (2) + on_start follow-up (1) = 3 fills; final-frame trade must not fill"
         );
 
-        let run = d.strategy_until(&run_id, |r| {
-            r["recent_logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "final_dep_failed code=trade_dependency_failed")
-            })
-        });
+        let run = d.strategy_until(&run_id, |r| r["state"] == "stopped");
         let logs: Vec<&str> = run["recent_logs"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(
-            logs.contains(&"on_start_batch filled=2 accepted=0"),
-            "{prefix}: on_start batch must execute on Frame 0 and settle: {logs:?}"
-        );
-        assert!(
-            logs.contains(&"on_start_dep_ok"),
-            "{prefix}: on_start after-dependent order must settle cleanly: {logs:?}"
-        );
-        assert!(
-            logs.contains(&"final_batch_failed code=backtest_ended_unsubmitted"),
-            "{prefix}: final-frame unsubmitted batch must receive explicit failure: {logs:?}"
-        );
-        assert!(
-            logs.contains(&"final_dep_failed code=trade_dependency_failed"),
-            "{prefix}: final-frame after-dependent order must cascade failure: {logs:?}"
-        );
-        assert!(!logs.contains(&"final_batch_unexpected_ok"), "{logs:?}");
-        assert!(!logs.contains(&"final_dep_unexpected_ok"), "{logs:?}");
+        assert!(logs.contains(&"on_start_batch filled=2"), "{prefix}: {logs:?}");
+        assert!(logs.contains(&"on_start_dep_ok"), "{prefix}: {logs:?}");
+        assert!(logs.contains(&"final_frame_submitted"), "{prefix}: {logs:?}");
         d.stop();
     }
 
-    // 2. Pause -> receipt arrives while paused -> resume settles paused receipt & unblocks `after`!
+    // 2. Pause -> resume delivers execution events and runs follow-up order!
     fs::write(
         strat_dir.join("replay_pause_resume_receipts.ts"),
         r#"
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 let ran = false;
+let batchFills = 0;
+let depCid = "";
 export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    const b1 = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "market", side: "BUY", amount: "0.01000" },
         { kind: "market", side: "BUY", amount: "0.02000" },
       ],
     });
-    b1.then((reply) => {
-      const d = reply.exchange?.data;
-      ctx.log(`pause_batch_settled filled=${d?.filled} accepted=${d?.accepted}`);
-    }).catch((err) => ctx.log(`pause_batch_err ${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.03000", after: b1 })
-      .then(() => ctx.log("pause_dep_ok"))
-      .catch((err) => ctx.log(`pause_dep_err ${err?.code}`));
     ctx.log("pause_test_emitted");
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      if (ev.client_order_id === depCid) {
+        ctx.log("pause_dep_ok");
+      } else {
+        batchFills++;
+        if (batchFills === 2) {
+          ctx.log("pause_batch_settled filled=2");
+          depCid = ctx.trade.market({ side: "BUY", amount: "0.03000" });
+        }
+      }
+    }
   },
 });
 "#,
@@ -2504,7 +2417,6 @@ export default VeloStrategy({
         .to_owned();
     rp.cli("replay start");
 
-    // Wait for Frame 0 to emit batch + dep, then immediately pause strategy BEFORE Frame 1 fills it!
     rp.strategy_until(&rp_run_id, |r| {
         r["recent_logs"]
             .as_array()
@@ -2513,10 +2425,8 @@ export default VeloStrategy({
     let (_, pause_ev) = rp.cli(&format!("strat pause {rp_run_id}"));
     assert_eq!(pause_ev["result"]["exchange"]["data"][0]["state"], "paused");
 
-    // Let Frame 1 (+400ms) execute and deliver `b1`'s fill receipts while strategy is PAUSED!
     std::thread::sleep(Duration::from_millis(650));
 
-    // Resume strategy -> must settle `b1`'s buffered receipt and unblock `after: b1` on Frame 2/3!
     let (_, resume_ev) = rp.cli(&format!("strat resume {rp_run_id}"));
     assert_eq!(
         resume_ev["result"]["exchange"]["data"][0]["state"],
@@ -2527,13 +2437,9 @@ export default VeloStrategy({
     assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
     assert_eq!(
         rp_done["summary"]["fills_count"], 3,
-        "Replay pause/resume must settle paused batch receipt (2) and execute unblocked after-dep (1)"
+        "Replay pause/resume must deliver buffered fills (2) and execute follow-up order (1)"
     );
-    let rp_run = rp.strategy_until(&rp_run_id, |r| {
-        r["recent_logs"]
-            .as_array()
-            .is_some_and(|logs| logs.iter().any(|l| l == "pause_dep_ok"))
-    });
+    let rp_run = rp.strategy_until(&rp_run_id, |r| r["state"] == "stopped");
     let rp_logs: Vec<&str> = rp_run["recent_logs"]
         .as_array()
         .unwrap()
@@ -2541,12 +2447,12 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        rp_logs.contains(&"pause_batch_settled filled=2 accepted=0"),
-        "Buffered pause-period batch receipt must settle upon resume: {rp_logs:?}"
+        rp_logs.contains(&"pause_batch_settled filled=2"),
+        "Buffered pause-period batch fills must deliver upon resume: {rp_logs:?}"
     );
     assert!(
         rp_logs.contains(&"pause_dep_ok"),
-        "Dependent after-order must unblock and fill upon resume: {rp_logs:?}"
+        "Follow-up order must fill upon resume: {rp_logs:?}"
     );
     rp.stop();
 }
@@ -2558,11 +2464,6 @@ fn e2e_consecutive_backtest_runs_release_final_frame_risk_reservations_and_settl
     let strat_dir = dir.path().join("strategies");
     fs::create_dir(&strat_dir).unwrap();
 
-    // Strategy 1: Emits $1.00 buy on Frame 0 (fills) and $2.00 buy on Frame 2 (final frame ->
-    // abandoned in `next_frame_buffer`!). Under `--max-market-exposure 2.5`:
-    //   - Run 1 fills Frame 0 ($1.00) and abandons Frame 2 ($2.00 reservation MUST be released!).
-    //   - Run 2 on the SAME daemon emits $2.00 on Frame 0 -> MUST SUCCEED (would fail with
-    //     `risk_market_limit` if Run 1 leaked its $2.00 final-frame reservation!).
     fs::write(
         strat_dir.join("final_frame_leak_check.ts"),
         r#"
@@ -2573,16 +2474,16 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     n += 1;
     if (n === 1) {
-      ctx.trade
-        .market({ side: "BUY", amount: "0.01000" })
-        .then(() => ctx.log("frame1_ok"))
-        .catch((err) => ctx.log(`frame1_err ${err?.code}`));
+      ctx.trade.market({ side: "BUY", amount: "0.01000" });
     }
     if (n === 3) {
-      ctx.trade
-        .market({ side: "BUY", amount: "0.01400" })
-        .then(() => ctx.log("frame3_unexpected_ok"))
-        .catch((err) => ctx.log(`frame3_failed code=${err?.code}`));
+      ctx.trade.market({ side: "BUY", amount: "0.01400" });
+      ctx.log("frame3_buffered");
+    }
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log("frame1_ok");
     }
   },
 });
@@ -2600,17 +2501,20 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (ran) return;
     ran = true;
-    ctx.trade
-      .market({ side: "BUY", amount: "0.02000" })
-      .then(() => ctx.log("run2_open_ok"))
-      .catch((err) => ctx.log(`run2_open_err ${err?.code}`));
+    ctx.trade.market({ side: "BUY", amount: "0.02000" });
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log("run2_open_ok");
+    } else if (ev.type === "OrderDenied") {
+      ctx.log(`run2_open_err ${ev.reason}`);
+    }
   },
 });
 "#,
     )
     .unwrap();
 
-    // Strategy 2: Emits an `on_start` limit batch + `after` dependent order on a 0-frame run!
     fs::write(
         strat_dir.join("zero_frame_on_start.ts"),
         r#"
@@ -2618,20 +2522,17 @@ import { VeloStrategy } from "@velo/strategy-sdk";
 
 export default VeloStrategy({
   on_start(ctx) {
-    const startBatch = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "0.02000", price: "105" },
       ],
     });
-    startBatch
-      .then(() => ctx.log("zero_start_unexpected_ok"))
-      .catch((err) => ctx.log(`zero_start_failed code=${err?.code}`));
-    ctx.trade
-      .market({ side: "BUY", amount: "0.01000", after: startBatch })
-      .then(() => ctx.log("zero_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`zero_dep_failed code=${err?.code}`));
+    ctx.log("zero_start_buffered");
   },
   on_quote(_ctx, _quote) {},
+  on_stop(ctx) {
+    ctx.log("zero_stopped");
+  },
 });
 "#,
     )
@@ -2648,7 +2549,6 @@ export default VeloStrategy({
         ],
     );
 
-    // 1. Headless Backtest 0-frame `on_start` settlement + tight `--max-market-exposure 2.5`
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let zfrom_s = (T0 + 10_000).to_string();
@@ -2674,13 +2574,7 @@ export default VeloStrategy({
     ]);
     assert_eq!(bt1["status"], "completed", "{bt1}");
     assert_eq!(bt1["summary"]["fill_count"], 1, "{bt1}");
-    let bt1_logs: Vec<&str> = bt1["strategies"][0]["recent_logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert!(bt1_logs.contains(&"frame3_failed code=backtest_ended_unsubmitted"));
+    assert_eq!(bt1["summary"]["pending_unsubmitted_commands"], 1, "{bt1}");
 
     let bt_zero = run_headless_backtest_json(&[
         "--parquet",
@@ -2704,8 +2598,8 @@ export default VeloStrategy({
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(bt_zero_logs.contains(&"zero_start_failed code=backtest_ended_unsubmitted"));
-    assert!(bt_zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"));
+    assert!(bt_zero_logs.contains(&"zero_start_buffered"), "{bt_zero_logs:?}");
+    assert!(bt_zero_logs.contains(&"zero_stopped"), "{bt_zero_logs:?}");
 
     // 2. Consecutive Replay runs on the SAME daemon with tight `--max-market-exposure 2.5`:
     let bt = E2eDaemon::spawn(
@@ -2729,16 +2623,10 @@ export default VeloStrategy({
     let done1 = bt.event("replay_finished");
     assert_eq!(done1["status"]["state"], "completed", "{done1}");
     assert_eq!(done1["summary"]["fills_count"], 1, "{done1}");
-    let r1 = bt.strategy_until(&run1_id, |r| {
-        r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .any(|l| l == "frame3_failed code=backtest_ended_unsubmitted")
-        })
-    });
+    let r1 = bt.strategy_until(&run1_id, |r| r["state"] == "stopped");
     assert_eq!(r1["state"], "stopped");
 
-    // 2b. Zero-frame run on the SAME daemon (time window outside Parquet range -> 0 frames!):
-    //     `on_start` batch + `after` dep MUST settle with explicit failures & leak 0 reservations!
+    // 2b. Zero-frame run on the SAME daemon:
     bt.cli(&format!(
         "replay load \"{}\" --from {} --to {} --speed 100",
         parquet_path.display(),
@@ -2754,34 +2642,18 @@ export default VeloStrategy({
     let done_zero = bt.event("replay_finished");
     assert_eq!(done_zero["status"]["state"], "completed", "{done_zero}");
     assert_eq!(done_zero["summary"]["fills_count"], 0, "{done_zero}");
-    let r_zero = bt.strategy_until(&zero_id, |r| {
-        r["state"] == "stopped"
-            && r["recent_logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "zero_dep_failed code=trade_dependency_failed")
-            })
-    });
+    let r_zero = bt.strategy_until(&zero_id, |r| r["state"] == "stopped");
     let zero_logs: Vec<&str> = r_zero["recent_logs"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        zero_logs.contains(&"zero_start_failed code=backtest_ended_unsubmitted"),
-        "0-frame run must fail unsettled on_start trade explicitly: {zero_logs:?}"
-    );
-    assert!(
-        zero_logs.contains(&"zero_dep_failed code=trade_dependency_failed"),
-        "0-frame run must cascade failure to after-dependent trade: {zero_logs:?}"
-    );
-    assert!(
-        !zero_logs.contains(&"zero_start_unexpected_ok"),
-        "{zero_logs:?}"
-    );
+    assert!(zero_logs.contains(&"zero_start_buffered"), "{zero_logs:?}");
+    assert!(zero_logs.contains(&"zero_stopped"), "{zero_logs:?}");
 
     // 3. Second real Replay run on the SAME daemon (`0.02 BTC = $2.01 <= $2.50`):
-    //    MUST succeed — proving ZERO leaked RiskAdmissionGate reservations from Run 1 or 0-frame run!
+    //    MUST succeed — proving ZERO leaked RiskGate reservations from Run 1 or 0-frame run!
     bt.cli(&format!(
         "replay load \"{}\" --from {} --to {} --speed 100",
         parquet_path.display(),
@@ -2809,9 +2681,6 @@ export default VeloStrategy({
     bt.stop();
 }
 
-/// Regression (Fix 3): Backtest & Replay batch IOC partial fill + canceled remainder MUST NOT
-/// be reported as `filled: 1` and MUST block dependent `after` orders with
-/// `trade_dependency_failed`!
 #[test]
 fn e2e_backtest_and_replay_batch_ioc_partial_fill_reports_canceled_and_blocks_after() {
     const T0: i64 = 1_700_000_000_000;
@@ -2820,8 +2689,7 @@ fn e2e_backtest_and_replay_batch_ioc_partial_fill_reports_canceled_and_blocks_af
     fs::create_dir_all(&strat_dir).unwrap();
 
     // Strategy submits a 2.5 BTC IOC batch leg against a book with only 2.0 BTC ask depth:
-    // 2.0 BTC fills and 0.5 BTC is canceled -> receipt MUST show `filled=0 canceled=1` and
-    // `outcome.status="canceled"` (`filled_qty="2.00000"`), and `after` MUST fail!
+    // 2.0 BTC fills (`OrderFilled`) and 0.5 BTC is canceled (`OrderCanceled`).
     fs::write(
         strat_dir.join("hist_ioc_partial_batch.ts"),
         r#"
@@ -2832,22 +2700,18 @@ export default VeloStrategy({
   on_quote(ctx, _quote) {
     if (sent) return;
     sent = true;
-    const b1 = ctx.trade.batch({
+    ctx.trade.batch({
       orders: [
         { kind: "limit", side: "BUY", amount: "2.50000", price: "105.0", tif: "ioc" },
       ],
     });
-    b1.then((reply) => {
-      const d = reply.exchange?.data;
-      const leg = d?.orders?.[0]?.outcome;
-      ctx.log(
-        `ioc_batch filled=${d?.filled} canceled=${d?.canceled} accepted=${d?.accepted} leg_status=${leg?.status} filled_qty=${leg?.data?.filled_qty}`
-      );
-    }).catch((err) => ctx.log(`ioc_batch_err code=${err?.code}`));
-    ctx.trade
-      .limit({ side: "BUY", amount: "0.01000", price: "99.0", tif: "gtc", after: b1 })
-      .then(() => ctx.log("ioc_dep_unexpected_ok"))
-      .catch((err) => ctx.log(`ioc_dep_failed code=${err?.code}`));
+  },
+  on_order_event(ctx, ev) {
+    if (ev.type === "OrderFilled") {
+      ctx.log(`ioc_filled=${ev.last_qty}`);
+    } else if (ev.type === "OrderCanceled") {
+      ctx.log("ioc_canceled");
+    }
   },
 });
 "#,
@@ -2855,7 +2719,6 @@ export default VeloStrategy({
     .unwrap();
 
     let parquet_path = dir.path().join("ioc_partial_depth.parquet");
-    // `write_l2_parquet` writes bid/ask depth = 2.0 BTC at each frame!
     write_l2_parquet(
         &parquet_path,
         &[
@@ -2865,7 +2728,6 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo-runner run`) partial IOC batch leg
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_ioc = run_headless_backtest_json(&[
@@ -2894,13 +2756,10 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        bt_ioc_logs.iter().any(|l| l.starts_with(
-            "ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2"
-        )),
+        bt_ioc_logs.iter().any(|l| l.starts_with("ioc_filled=2")),
         "headless backtest: {bt_ioc_logs:?}"
     );
-    assert!(bt_ioc_logs.contains(&"ioc_dep_failed code=trade_dependency_failed"));
-    assert!(!bt_ioc_logs.contains(&"ioc_dep_unexpected_ok"));
+    assert!(bt_ioc_logs.contains(&"ioc_canceled"), "{bt_ioc_logs:?}");
 
     {
         let (env, prefix, done_event, extra_input) = (
@@ -2924,15 +2783,9 @@ export default VeloStrategy({
         d.cli(&format!("{prefix} start"));
         let done = d.event(done_event);
         assert_eq!(done["status"]["state"], "completed", "{done}");
-        // Only the 2.0 BTC partial fill occurs; the dependent `after` order MUST NOT execute!
         assert_eq!(done["summary"]["fills_count"], 1, "{prefix}: {done}");
 
-        let run = d.strategy_until(&run_id, |r| {
-            r["recent_logs"].as_array().is_some_and(|logs| {
-                logs.iter()
-                    .any(|l| l == "ioc_dep_failed code=trade_dependency_failed")
-            })
-        });
+        let run = d.strategy_until(&run_id, |r| r["state"] == "stopped");
         let logs: Vec<&str> = run["recent_logs"]
             .as_array()
             .unwrap()
@@ -2940,19 +2793,10 @@ export default VeloStrategy({
             .filter_map(Value::as_str)
             .collect();
         assert!(
-            logs.iter().any(|l| l.starts_with(
-                "ioc_batch filled=0 canceled=1 accepted=0 leg_status=canceled filled_qty=2"
-            )),
-            "{prefix}: partial IOC batch leg must report canceled (not filled) with partial filled_qty: {logs:?}"
+            logs.iter().any(|l| l.starts_with("ioc_filled=2")),
+            "{prefix}: {logs:?}"
         );
-        assert!(
-            logs.contains(&"ioc_dep_failed code=trade_dependency_failed"),
-            "{prefix}: dependent after order must be blocked on canceled partial IOC leg: {logs:?}"
-        );
-        assert!(
-            !logs.contains(&"ioc_dep_unexpected_ok"),
-            "{prefix}: dependent after order must NOT succeed: {logs:?}"
-        );
+        assert!(logs.contains(&"ioc_canceled"), "{prefix}: {logs:?}");
         d.stop();
     }
 }
@@ -3046,6 +2890,7 @@ export default VeloIndicator({
 import { Indicators, VeloStrategy } from "@velo/strategy-sdk";
 import quoteSeq from "@velo/indicators/quote_seq";
 
+let batchFills = 0;
 export default VeloStrategy({
   indicators: {
     qseq: quoteSeq(),
@@ -3061,26 +2906,24 @@ export default VeloStrategy({
     const bal = ctx.query.balance();
     ctx.log(`q#${ind.seq}:${cq.bid_price}/${cq.ask_price}:ema=${ema ? ema.value.toFixed(2) : "na"}:${bal.base_currency}`);
     if (ind.seq === 1) {
-      const batch = ctx.trade.batch({
+      ctx.trade.batch({
         orders: [
           { kind: "market", side: "BUY", amount: "0.01000" },
           { kind: "limit", side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" },
         ],
       });
-      batch.then((r) => {
-        const d = r.exchange?.data;
-        ctx.log(`batch:filled=${d?.filled}:accepted=${d?.accepted}`);
-      });
-      ctx.trade
-        .limit({ side: "SELL", amount: "0.01000", price: "102.0", tif: "gtc", after: batch })
-        .then(() => ctx.log("dep_limit:ok"))
-        .catch((e) => ctx.log(`dep_limit:err=${e?.code}`));
     }
   },
   on_order_event(ctx, ev) {
     if (ev.type === "OrderFilled") {
       const rep = ctx.query.order(ev.venue_order_id);
       ctx.log(`fill:${ev.order_side}:${ev.last_qty}@${ev.last_px}:${rep?.order_status}`);
+      if (ev.order_side === "BUY") {
+        batchFills++;
+        if (batchFills === 2) {
+          ctx.trade.limit({ side: "SELL", amount: "0.01000", price: "102.0", tif: "gtc" });
+        }
+      }
     }
   },
   on_position_event(ctx, ev) {
@@ -3235,10 +3078,8 @@ export default VeloStrategy({
 import { VeloStrategy } from "@velo/strategy-sdk";
 export default VeloStrategy({
   on_start(ctx) {
-    const o = ctx.trade.limit({ side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" });
-    o.catch((e) => ctx.log(`zero_start_err=${e?.code}`));
-    ctx.trade.market({ side: "BUY", amount: "0.01000", after: o })
-      .catch((e) => ctx.log(`zero_dep_err=${e?.code}`));
+    const cid = ctx.trade.limit({ side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" });
+    ctx.log(`zero_start=${cid.length > 0}`);
   },
   on_stop(ctx) { ctx.log("zero_stop"); },
 });

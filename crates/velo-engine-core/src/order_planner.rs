@@ -68,16 +68,34 @@ pub enum PlannedSubmission {
     },
 }
 
+/// One planned leg inside [`PlannedStrategyTrade::BatchModify`].
+#[derive(Clone, Debug)]
+pub struct PlannedAmendLeg {
+    pub client_order_id: ClientOrderId,
+    pub price: Option<Price>,
+    pub remaining_quantity: Option<Quantity>,
+}
+
 /// Output of [`OrderPlanner::plan_strategy_trade`].
 #[derive(Clone, Debug)]
 pub enum PlannedStrategyTrade {
     Submit(Box<PlannedSubmission>),
-    Cancel { client_order_id: ClientOrderId },
+    Cancel {
+        client_order_id: ClientOrderId,
+    },
+    BatchCancel {
+        client_order_ids: Vec<ClientOrderId>,
+    },
     CancelAll,
     Amend {
         client_order_id: ClientOrderId,
         price: Option<Price>,
         remaining_quantity: Option<Quantity>,
+        ttl_ms: Option<u64>,
+    },
+    BatchModify {
+        legs: Vec<PlannedAmendLeg>,
+        ttl_ms: Option<u64>,
     },
 }
 
@@ -107,6 +125,7 @@ impl OrderPlanner {
                 *slippage_bps,
                 *reduce_only,
                 *ttl_ms,
+                None,
             ),
             Command::Limit {
                 side,
@@ -132,6 +151,7 @@ impl OrderPlanner {
                     effective_post_only,
                     *reduce_only,
                     *ttl_ms,
+                    None,
                 )
             }
             Command::Stop {
@@ -149,8 +169,10 @@ impl OrderPlanner {
                 *limit,
                 true,
                 *reduce_only,
+                None,
+                None,
             ),
-            Command::Close { amount, .. } => Self::plan_close(ctx, *amount),
+            Command::Close { amount, .. } => Self::plan_close(ctx, *amount, None, None),
             _ => Err(CommandError::new(
                 "unsupported_command",
                 "Command is not a standard order submission",
@@ -170,12 +192,22 @@ impl OrderPlanner {
                 amount,
                 slippage_bps,
                 reduce_only,
+                ttl_ms,
+                client_order_id,
                 ..
             } => {
                 let amt = parse_amount(amount)?;
-                Self::plan_market(ctx, *side, amt, *slippage_bps, *reduce_only, None)
-                    .map(Box::new)
-                    .map(PlannedStrategyTrade::Submit)
+                Self::plan_market(
+                    ctx,
+                    *side,
+                    amt,
+                    *slippage_bps,
+                    *reduce_only,
+                    *ttl_ms,
+                    client_order_id.as_deref(),
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Limit {
                 side,
@@ -183,6 +215,8 @@ impl OrderPlanner {
                 price,
                 tif,
                 reduce_only,
+                ttl_ms,
+                client_order_id,
                 ..
             } => {
                 let amt = parse_amount(amount)?;
@@ -192,9 +226,19 @@ impl OrderPlanner {
                     Some(StrategyTimeInForce::Alo) => (TimeInForce::Gtc, true),
                     Some(StrategyTimeInForce::Gtc) | None => (TimeInForce::Gtc, false),
                 };
-                Self::plan_limit(ctx, *side, amt, px, order_tif, post_only, *reduce_only, None)
-                    .map(Box::new)
-                    .map(PlannedStrategyTrade::Submit)
+                Self::plan_limit(
+                    ctx,
+                    *side,
+                    amt,
+                    px,
+                    order_tif,
+                    post_only,
+                    *reduce_only,
+                    *ttl_ms,
+                    client_order_id.as_deref(),
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Stop {
                 side,
@@ -202,6 +246,8 @@ impl OrderPlanner {
                 trigger,
                 limit_price,
                 reduce_only,
+                ttl_ms,
+                client_order_id,
                 ..
             } => {
                 let amt = amount.as_deref().map(parse_amount).transpose()?;
@@ -210,9 +256,19 @@ impl OrderPlanner {
                     .as_deref()
                     .map(|s| parse_positive_decimal(s, "limit_price"))
                     .transpose()?;
-                Self::plan_trigger(ctx, *side, amt, trig, lim, true, *reduce_only)
-                    .map(Box::new)
-                    .map(PlannedStrategyTrade::Submit)
+                Self::plan_trigger(
+                    ctx,
+                    *side,
+                    amt,
+                    trig,
+                    lim,
+                    true,
+                    *reduce_only,
+                    *ttl_ms,
+                    client_order_id.as_deref(),
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
             }
             StrategyTrade::Take {
                 side,
@@ -220,6 +276,8 @@ impl OrderPlanner {
                 trigger,
                 limit_price,
                 reduce_only,
+                ttl_ms,
+                client_order_id,
                 ..
             } => {
                 let amt = parse_amount(amount)?;
@@ -228,22 +286,57 @@ impl OrderPlanner {
                     .as_deref()
                     .map(|s| parse_positive_decimal(s, "limit_price"))
                     .transpose()?;
-                Self::plan_trigger(ctx, *side, Some(amt), trig, lim, false, *reduce_only)
-                    .map(Box::new)
-                    .map(PlannedStrategyTrade::Submit)
+                Self::plan_trigger(
+                    ctx,
+                    *side,
+                    Some(amt),
+                    trig,
+                    lim,
+                    false,
+                    *reduce_only,
+                    *ttl_ms,
+                    client_order_id.as_deref(),
+                )
+                .map(Box::new)
+                .map(PlannedStrategyTrade::Submit)
             }
-            StrategyTrade::Close { amount, .. } => {
+            StrategyTrade::Close {
+                amount,
+                ttl_ms,
+                client_order_id,
+                ..
+            } => {
                 let amt = amount.as_deref().map(parse_amount).transpose()?;
-                Self::plan_close(ctx, amt)
+                Self::plan_close(ctx, amt, *ttl_ms, client_order_id.as_deref())
                     .map(Box::new)
                     .map(PlannedStrategyTrade::Submit)
             }
-            StrategyTrade::Batch { orders, .. } => Self::plan_batch(orders, ctx)
+            StrategyTrade::Batch {
+                orders,
+                ttl_ms,
+                client_order_id,
+                ..
+            } => Self::plan_batch_with_options(orders, ctx, *ttl_ms, client_order_id.as_deref())
                 .map(Box::new)
                 .map(PlannedStrategyTrade::Submit),
             StrategyTrade::Cancel { order_id, .. } => Ok(PlannedStrategyTrade::Cancel {
                 client_order_id: parse_order_id(order_id)?,
             }),
+            StrategyTrade::BatchCancel { order_ids, .. } => {
+                if order_ids.is_empty() || order_ids.len() > MAX_BATCH_ORDERS {
+                    return Err(invalid(format!(
+                        "Batch cancel requires between 1 and {MAX_BATCH_ORDERS} order IDs, got {}",
+                        order_ids.len()
+                    )));
+                }
+                let mut cids = Vec::with_capacity(order_ids.len());
+                for oid in order_ids {
+                    cids.push(parse_order_id(oid)?);
+                }
+                Ok(PlannedStrategyTrade::BatchCancel {
+                    client_order_ids: cids,
+                })
+            }
             StrategyTrade::CancelAll { .. } | StrategyTrade::CancelAllOwned {} => {
                 Ok(PlannedStrategyTrade::CancelAll)
             }
@@ -251,38 +344,41 @@ impl OrderPlanner {
                 order_id,
                 price,
                 amount,
+                ttl_ms,
                 ..
             } => {
-                let client_order_id = parse_order_id(order_id)?;
-                if price.is_none() && amount.is_none() {
-                    return Err(CommandError::new(
-                        "invalid_argument",
-                        "Amend requires at least one of price or amount",
-                    ));
-                }
-                let resolved_price = price
-                    .as_deref()
-                    .map(|s| normalize_price(ctx.instrument, parse_positive_decimal(s, "price")?))
-                    .transpose()?;
-                let remaining_quantity = amount
-                    .as_deref()
-                    .map(|s| {
-                        let d = parse_positive_decimal(s, "amount")?;
-                        normalize_qty(ctx.instrument, d)
-                    })
-                    .transpose()?;
+                let leg =
+                    plan_amend_leg(ctx.instrument, order_id, price.as_deref(), amount.as_deref())?;
                 Ok(PlannedStrategyTrade::Amend {
-                    client_order_id,
-                    price: resolved_price,
-                    remaining_quantity,
+                    client_order_id: leg.client_order_id,
+                    price: leg.price,
+                    remaining_quantity: leg.remaining_quantity,
+                    ttl_ms: *ttl_ms,
                 })
             }
-            StrategyTrade::Scale { .. }
-            | StrategyTrade::Trailing { .. }
-            | StrategyTrade::Protect { .. } => Err(CommandError::new(
-                "unsupported_command",
-                "Scale, trailing, and protect orders have been removed; use batch limit or stop orders",
-            )),
+            StrategyTrade::BatchModify {
+                modifies, ttl_ms, ..
+            } => {
+                if modifies.is_empty() || modifies.len() > MAX_BATCH_ORDERS {
+                    return Err(invalid(format!(
+                        "Batch modify requires between 1 and {MAX_BATCH_ORDERS} legs, got {}",
+                        modifies.len()
+                    )));
+                }
+                let mut legs = Vec::with_capacity(modifies.len());
+                for m in modifies {
+                    legs.push(plan_amend_leg(
+                        ctx.instrument,
+                        &m.order_id,
+                        m.price.as_deref(),
+                        m.amount.as_deref(),
+                    )?);
+                }
+                Ok(PlannedStrategyTrade::BatchModify {
+                    legs,
+                    ttl_ms: *ttl_ms,
+                })
+            }
         }
     }
 
@@ -305,6 +401,15 @@ impl OrderPlanner {
         legs: &[StrategyBatchOrder],
         ctx: &PlanContext<'_>,
     ) -> Result<PlannedSubmission, CommandError> {
+        Self::plan_batch_with_options(legs, ctx, None, None)
+    }
+
+    pub fn plan_batch_with_options(
+        legs: &[StrategyBatchOrder],
+        ctx: &PlanContext<'_>,
+        ttl_ms: Option<u64>,
+        base_cloid: Option<&str>,
+    ) -> Result<PlannedSubmission, CommandError> {
         if legs.is_empty() || legs.len() > MAX_BATCH_ORDERS {
             return Err(invalid(format!(
                 "Batch order requires between 1 and {MAX_BATCH_ORDERS} legs, got {}",
@@ -317,7 +422,8 @@ impl OrderPlanner {
         let mut slippage_by_cid = serde_json::Map::new();
         let mut limit_cap_by_cid = serde_json::Map::new();
 
-        for leg in legs {
+        for (leg_idx, leg) in legs.iter().enumerate() {
+            let leg_cloid = base_cloid.map(|b| format!("{b}-{leg_idx}"));
             match leg {
                 StrategyBatchOrder::Limit {
                     side,
@@ -333,7 +439,7 @@ impl OrderPlanner {
                         Some(StrategyTimeInForce::Alo) => (TimeInForce::Gtc, true),
                         Some(StrategyTimeInForce::Gtc) | None => (TimeInForce::Gtc, false),
                     };
-                    let cid = next_client_order_id("BLT");
+                    let cid = resolve_client_order_id(leg_cloid.as_deref(), "BLT")?;
                     orders.push(OrderAny::Limit(LimitOrder::new(
                         ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, *side, qty, px,
                         order_tif, None, post_only, *reduce_only, false, None, None, None, None,
@@ -360,7 +466,7 @@ impl OrderPlanner {
                     validate_slippage_bps(*slippage_bps)?;
                     let ref_px = reference_market_price(ctx, *side)?;
                     let qty = resolve_amount(ctx, parse_amount(amount)?, ref_px, *reduce_only)?;
-                    let cid = next_client_order_id("BMK");
+                    let cid = resolve_client_order_id(leg_cloid.as_deref(), "BMK")?;
                     if let Some(bps) = slippage_bps {
                         slippage_by_cid.insert(cid.to_string(), json!(*bps));
                     }
@@ -399,7 +505,7 @@ impl OrderPlanner {
                         .map(|s| normalize_price(ctx.instrument, parse_positive_decimal(s, "limit_price")?))
                         .transpose()?;
                     let qty = resolve_amount(ctx, parse_amount(amount)?, trig_px, *reduce_only)?;
-                    let cid = next_client_order_id("BST");
+                    let cid = resolve_client_order_id(leg_cloid.as_deref(), "BST")?;
                     let order = make_stop_order(ctx, cid, *side, qty, trig_px, lim_px, *reduce_only, Some(order_list_id));
                     orders.push(order);
                     let (ntl, eff_px) = trigger_notional_and_cap(ctx.instrument, *side, qty, trig_px, lim_px, cid, &mut limit_cap_by_cid);
@@ -428,7 +534,7 @@ impl OrderPlanner {
                         .map(|s| normalize_price(ctx.instrument, parse_positive_decimal(s, "limit_price")?))
                         .transpose()?;
                     let qty = resolve_amount(ctx, parse_amount(amount)?, trig_px, *reduce_only)?;
-                    let cid = next_client_order_id("BTP");
+                    let cid = resolve_client_order_id(leg_cloid.as_deref(), "BTP")?;
                     let order = make_take_order(ctx, cid, *side, qty, trig_px, lim_px, *reduce_only, Some(order_list_id));
                     orders.push(order);
                     let (ntl, eff_px) = trigger_notional_and_cap(ctx.instrument, *side, qty, trig_px, lim_px, cid, &mut limit_cap_by_cid);
@@ -455,6 +561,7 @@ impl OrderPlanner {
         if !limit_cap_by_cid.is_empty() {
             params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), serde_json::Value::Object(limit_cap_by_cid));
         }
+        attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
         let params: Params = serde_json::from_value(serde_json::Value::Object(params_obj)).unwrap();
         Ok(PlannedSubmission::List { orders, params: Some(params), risk })
     }
@@ -466,11 +573,12 @@ impl OrderPlanner {
         slippage_bps: Option<u32>,
         reduce_only: bool,
         ttl_ms: Option<u64>,
+        explicit_cid: Option<&str>,
     ) -> Result<PlannedSubmission, CommandError> {
         validate_slippage_bps(slippage_bps)?;
         let ref_px = reference_market_price(ctx, side)?;
         let qty = resolve_amount(ctx, amount, ref_px, reduce_only)?;
-        let cid = next_client_order_id("MKT");
+        let cid = resolve_client_order_id(explicit_cid, "MKT")?;
         let (budget_ntl, buy_cap) = market_budget_notional_and_cap(ctx.instrument, side, qty, ref_px, slippage_bps);
 
         let mut params_obj = serde_json::Map::new();
@@ -514,10 +622,11 @@ impl OrderPlanner {
         post_only: bool,
         reduce_only: bool,
         ttl_ms: Option<u64>,
+        explicit_cid: Option<&str>,
     ) -> Result<PlannedSubmission, CommandError> {
         let px = normalize_price(ctx.instrument, raw_price)?;
         let qty = resolve_amount(ctx, amount, px, reduce_only)?;
-        let cid = next_client_order_id("LMT");
+        let cid = resolve_client_order_id(explicit_cid, "LMT")?;
         let mut params_obj = serde_json::Map::new();
         attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
         let params = map_to_params(params_obj);
@@ -541,6 +650,7 @@ impl OrderPlanner {
         Ok(PlannedSubmission::Single { order, params, risk })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn plan_trigger(
         ctx: &PlanContext<'_>,
         side: OrderSide,
@@ -549,6 +659,8 @@ impl OrderPlanner {
         raw_limit: Option<Decimal>,
         is_stop: bool,
         reduce_only: bool,
+        ttl_ms: Option<u64>,
+        explicit_cid: Option<&str>,
     ) -> Result<PlannedSubmission, CommandError> {
         let trig_px = normalize_price(ctx.instrument, raw_trigger)?;
         let lim_px = raw_limit
@@ -566,7 +678,7 @@ impl OrderPlanner {
                 (normalize_qty(ctx.instrument, pos_qty)?, true, true)
             }
         };
-        let cid = next_client_order_id(if is_stop { "STP" } else { "TKP" });
+        let cid = resolve_client_order_id(explicit_cid, if is_stop { "STP" } else { "TKP" })?;
         let order = if is_stop {
             make_stop_order(ctx, cid, side, qty, trig_px, lim_px, effective_reduce_only, None)
         } else {
@@ -581,6 +693,7 @@ impl OrderPlanner {
         if !cap_map.is_empty() {
             params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), serde_json::Value::Object(cap_map));
         }
+        attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
         let risk = vec![ProposedRiskOrder {
             client_order_id: cid,
             instrument_id: ctx.instrument.id(),
@@ -602,6 +715,8 @@ impl OrderPlanner {
     fn plan_close(
         ctx: &PlanContext<'_>,
         amount: Option<Amount>,
+        ttl_ms: Option<u64>,
+        explicit_cid: Option<&str>,
     ) -> Result<PlannedSubmission, CommandError> {
         let Some((pos_side, pos_qty)) = ctx.open_position_qty else {
             return Err(CommandError::new("no_open_position", "No open position to close"));
@@ -621,8 +736,10 @@ impl OrderPlanner {
             Some(Amount::QuoteUsd(usd)) => (usd / ref_px.as_decimal()).min(pos_qty),
         };
         let qty = normalize_qty(ctx.instrument, target_base)?;
-        let cid = next_client_order_id("CLS");
+        let cid = resolve_client_order_id(explicit_cid, "CLS")?;
         let (budget_ntl, _) = market_budget_notional_and_cap(ctx.instrument, close_side, qty, ref_px, None);
+        let mut params_obj = serde_json::Map::new();
+        attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
         let order = OrderAny::Market(MarketOrder::new(
             ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, close_side, qty,
             TimeInForce::Ioc, UUID4::new(), ctx.ts_init, true, false,
@@ -639,7 +756,43 @@ impl OrderPlanner {
             notional: Some(budget_ntl),
             is_resting_limit: false,
         }];
-        Ok(PlannedSubmission::Single { order, params: None, risk })
+        Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk })
+    }
+}
+
+fn plan_amend_leg(
+    instrument: &InstrumentAny,
+    order_id: &str,
+    price: Option<&str>,
+    amount: Option<&str>,
+) -> Result<PlannedAmendLeg, CommandError> {
+    let client_order_id = parse_order_id(order_id)?;
+    if price.is_none() && amount.is_none() {
+        return Err(CommandError::new(
+            "invalid_argument",
+            "Amend requires at least one of price or amount",
+        ));
+    }
+    let resolved_price = price
+        .map(|s| normalize_price(instrument, parse_positive_decimal(s, "price")?))
+        .transpose()?;
+    let remaining_quantity = amount
+        .map(|s| {
+            let d = parse_positive_decimal(s, "amount")?;
+            normalize_qty(instrument, d)
+        })
+        .transpose()?;
+    Ok(PlannedAmendLeg {
+        client_order_id,
+        price: resolved_price,
+        remaining_quantity,
+    })
+}
+
+fn resolve_client_order_id(explicit: Option<&str>, prefix: &str) -> Result<ClientOrderId, CommandError> {
+    match explicit {
+        Some(raw) if !raw.trim().is_empty() => parse_order_id(raw),
+        _ => Ok(next_client_order_id(prefix)),
     }
 }
 

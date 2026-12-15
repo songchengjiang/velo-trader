@@ -357,10 +357,12 @@ fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
         "strat start alpha --bind a=ETH,b=ETH-USD-PERP.HYPERLIQUID",
         "invalid_binding",
     );
-    daemon.cli_error(
-        "strat start alpha --bind a=ETH,b=BTC",
-        "unsupported_binding",
-    );
+    let (_, multi_start) = daemon.cli("strat start alpha --bind a=ETH,b=BTC -p qty=0.01");
+    let multi_run_id = multi_start["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.cli(&format!("strat stop {multi_run_id}"));
     daemon.cli("strat start alpha --symbol ETH -p qty=0.02");
     daemon.cli("strat start alpha --symbol BTC -p qty=0.02");
     daemon.cli_error(

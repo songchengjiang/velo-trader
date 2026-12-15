@@ -3,14 +3,14 @@
 //! Runs zero-IPC, zero-serialization V8 strategy callbacks directly on `BacktestEngine`'s
 //! dedicated OS thread:
 //! - `InProcessChannel` implements `StrategyHostChannel` by directly borrowing
-//!   `Rc<RefCell<Cache>>` (**zero `unsafe`**) and delegating to
-//!   `velo_engine_core::backtest_strategy_core::answer_backtest_query`.
+//!   `Rc<RefCell<Cache>>` (**zero `unsafe`**) and buffering Fire-and-Forget
+//!   [`WireTradeAction`]s emitted via `op_strategy_trade_bin`.
 //! - `InProcessBacktestStepHandlerFactory` performs a single V8 initialization directly on
-//!   the engine thread (`build_on_engine_thread_with_stop_flag`), eliminating double V8 startup.
+//!   the engine thread (`build_on_engine_thread_with_stop_flag`), supporting both single-
+//!   and multi-instrument role bindings (`--bind ROLE=SYM,...`).
 //! - `InProcessBacktestStepHandler` composes `BacktestStrategyCore`, `StrategyRuntime` with
 //!   `guard.rs` (64 MiB OOM soft interrupt + generational watchdog + external `stop_flag`),
-//!   and a single-threaded Tokio runtime dropped on the same engine thread to obey V8
-//!   `Isolate` thread affinity.
+//!   and a single-threaded Tokio runtime dropped on the same engine thread.
 
 use std::{
     cell::RefCell,
@@ -23,7 +23,7 @@ use std::{
 use nautilus_common::cache::Cache;
 use nautilus_model::{
     data::{BarType, Data},
-    identifiers::StrategyId,
+    identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
 use rust_decimal::Decimal;
@@ -31,15 +31,15 @@ use serde_json::Value;
 use tokio::sync::watch;
 use velo_command::{
     strategy::{
-        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks,
-        StrategyParamSpec, StrategyParamType, StrategyQuery, StrategyQueryResult, StrategyState,
-        StrategyStatus, StrategyTrade, StrategyTradeResult,
+        StrategyExecutionEvent, StrategyMarketCallbacks, StrategyParamSpec, StrategyParamType,
+        StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
     },
-    strategy_wire::{Session, build_bar_type_table},
+    strategy_wire::{Session, WireTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_strategy_core::{
-        BacktestCallbackOutcome, BacktestStrategyCore, answer_backtest_query, bounded_message,
+        BacktestStrategyCore, answer_backtest_query_multi, bounded_message,
+        rejections_to_order_denied,
     },
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
@@ -52,72 +52,46 @@ use velo_ts_runtime::{
     read_source,
 };
 
-// The completion source owns the original session ID. Request numbering
-// starts at one again for every new strategy instance.
-#[derive(Default)]
-struct SessionTrades {
-    session_id: u64,
-    trades: RefCell<Vec<(u32, Option<u32>, StrategyTrade)>>,
-}
-type QueuedTradeList = Rc<SessionTrades>;
+type EmittedTrades = Rc<RefCell<Vec<WireTradeAction>>>;
 
 struct InProcessChannel {
     cache_rc: Rc<RefCell<Cache>>,
-    instrument: InstrumentAny,
-    emitted_trades: QueuedTradeList,
-    next_id: u32,
-    pending_trade_limit: usize,
+    instruments: Vec<InstrumentAny>,
+    emitted_trades: EmittedTrades,
 }
 
 impl InProcessChannel {
     fn new(
         cache_rc: Rc<RefCell<Cache>>,
-        instrument: InstrumentAny,
-        emitted_trades: QueuedTradeList,
-        pending_trade_limit: usize,
+        instruments: Vec<InstrumentAny>,
+        emitted_trades: EmittedTrades,
     ) -> Self {
         Self {
             cache_rc,
-            instrument,
+            instruments,
             emitted_trades,
-            next_id: 1,
-            pending_trade_limit,
         }
-    }
-
-    fn allocate_id(&mut self) -> io::Result<u32> {
-        let id = self.next_id;
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("Strategy request ID exhausted"))?;
-        Ok(id)
     }
 }
 
 impl StrategyHostChannel for InProcessChannel {
-    fn pending_trade_limit(&self) -> usize {
-        self.pending_trade_limit
-    }
-
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let cache = self.cache_rc.borrow();
-        let result = match answer_backtest_query(&self.instrument, query, Some(&cache)) {
+        let result = match answer_backtest_query_multi(&self.instruments, query, Some(&cache)) {
             Ok(data) => StrategyQueryResult::Ok { data },
             Err(error) => StrategyQueryResult::Error { error },
         };
         Ok(result)
     }
 
-    fn trade(&mut self, trade: StrategyTrade, after: Option<u32>) -> io::Result<u32> {
-        trade
-            .check_target(self.instrument.id())
-            .map_err(|e| io::Error::other(e.message))?;
-        let id = self.allocate_id()?;
-        self.emitted_trades
-            .trades
-            .borrow_mut()
-            .push((id, after, trade));
-        Ok(id)
+    fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+        if let Some(target) = action.trade.target()
+            && !self.instruments.iter().any(|inst| inst.id() == target)
+        {
+            return Err(io::Error::other("unauthorized instrument"));
+        }
+        self.emitted_trades.borrow_mut().push(action);
+        Ok(())
     }
 }
 
@@ -192,12 +166,12 @@ pub fn coerce_cli_params(
 pub struct InProcessBacktestStepHandlerFactory {
     staged: StagedStrategy,
     strategy_id: StrategyId,
-    instrument: InstrumentAny,
+    instruments: Vec<InstrumentAny>,
+    roles: Vec<(String, InstrumentId)>,
     bar_type: Option<BarType>,
     indicator_bars: BTreeMap<String, BarType>,
     initial_raw_params: BTreeMap<String, String>,
     catalog_bars: BTreeMap<String, BarType>,
-    pending_trade_limit: usize,
     guard_config: RuntimeGuardConfig,
     deferred_start_ns: Option<u64>,
     status_tx: watch::Sender<StrategyStatus>,
@@ -216,12 +190,42 @@ impl InProcessBacktestStepHandlerFactory {
         Self {
             staged,
             strategy_id,
-            instrument,
+            instruments: vec![instrument],
+            roles: Vec::new(),
             bar_type,
             indicator_bars,
             initial_raw_params: BTreeMap::new(),
             catalog_bars: BTreeMap::new(),
-            pending_trade_limit: SIMULATED_PENDING_TRADES,
+            deferred_start_ns: None,
+            guard_config,
+            status_tx,
+        }
+    }
+
+    pub fn new_multi(
+        staged: StagedStrategy,
+        strategy_id: StrategyId,
+        role_bindings: Vec<(String, InstrumentAny)>,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        guard_config: RuntimeGuardConfig,
+        status_tx: watch::Sender<StrategyStatus>,
+    ) -> Self {
+        let mut instruments = Vec::with_capacity(role_bindings.len());
+        let mut roles = Vec::with_capacity(role_bindings.len());
+        for (role, inst) in role_bindings {
+            roles.push((role, inst.id()));
+            instruments.push(inst);
+        }
+        Self {
+            staged,
+            strategy_id,
+            instruments,
+            roles,
+            bar_type,
+            indicator_bars,
+            initial_raw_params: BTreeMap::new(),
+            catalog_bars: BTreeMap::new(),
             deferred_start_ns: None,
             guard_config,
             status_tx,
@@ -263,18 +267,18 @@ impl InProcessBacktestStepHandlerFactory {
         {
             self.guard_config.stop_flag = Some(flag);
         }
+        if self.instruments.is_empty() {
+            return Err(io::Error::other(
+                "strategy must bind at least one instrument",
+            ));
+        }
 
         let tokio_rt = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut session = Session::all(self.instrument.id());
-        let emitted_trades = Rc::new(SessionTrades {
-            session_id: session.session_id,
-            ..Default::default()
-        });
+        let emitted_trades: EmittedTrades = Rc::new(RefCell::new(Vec::new()));
         let channel_impl = Rc::new(RefCell::new(InProcessChannel::new(
             Rc::clone(&cache_rc),
-            self.instrument.clone(),
+            self.instruments.clone(),
             Rc::clone(&emitted_trades),
-            self.pending_trade_limit,
         )));
         let shared_channel: SharedChannel = channel_impl;
 
@@ -345,8 +349,26 @@ impl InProcessBacktestStepHandlerFactory {
             trade: callbacks.trade || indicators.inputs.trade,
             book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
             bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
+            mark_funding: callbacks.mark_funding,
+            timer_ms: callbacks.timer_ms,
         };
-        let instrument_id = self.instrument.id();
+        let session_sub = StrategyMarketCallbacks {
+            bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
+            ..subscribed
+        };
+        let primary_id = self.instruments[0].id();
+        let extra_instruments: Vec<InstrumentId> = self
+            .instruments
+            .iter()
+            .skip(1)
+            .map(Instrument::id)
+            .collect();
+        let session = if self.roles.is_empty() && self.instruments.len() == 1 {
+            Session::single(primary_id, session_sub)
+        } else {
+            let subs = vec![session_sub; self.roles.len()];
+            Session::multi(self.roles, subs)
+        };
         let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
 
         let mut handler = InProcessBacktestStepHandler {
@@ -355,17 +377,13 @@ impl InProcessBacktestStepHandlerFactory {
             runtime,
             emitted_trades,
             tokio_rt,
-            core: BacktestStrategyCore::new(self.strategy_id, self.instrument),
+            core: BacktestStrategyCore::new_multi(self.strategy_id, self.instruments),
             callbacks: subscribed,
             execution_callbacks,
             status_tx: self.status_tx,
             finished: false,
         };
 
-        session.subscriptions[0] = StrategyMarketCallbacks {
-            bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
-            ..subscribed
-        };
         match handler.run_start(session, self.bar_type, self.indicator_bars, initial_params) {
             Ok((start_logs, start_cmds)) => {
                 let resolved_params = handler.runtime.params().clone();
@@ -395,11 +413,14 @@ impl InProcessBacktestStepHandlerFactory {
         }
 
         let subscriptions = BridgeSubscriptions {
-            instrument_id,
+            instrument_id: primary_id,
+            extra_instruments,
             quotes: subscribed.quote || execution_callbacks,
             trades: subscribed.trade,
             book_deltas: true, // Always subscribe L2 deltas so Two-Phase Frame Boundary flushes strictly on frame k+1
             bar_types,
+            mark_funding: subscribed.mark_funding,
+            timer_ms: subscribed.timer_ms,
         };
         Ok((Box::new(handler), subscriptions))
     }
@@ -439,7 +460,7 @@ pub struct InProcessBacktestStepHandler {
     _staged: StagedStrategy,
     // Drop order: `runtime` drops on `BacktestEngine`'s OS thread BEFORE `tokio_rt` and `_staged`.
     runtime: StrategyRuntime,
-    emitted_trades: QueuedTradeList,
+    emitted_trades: EmittedTrades,
     tokio_rt: tokio::runtime::Runtime,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
@@ -449,25 +470,41 @@ pub struct InProcessBacktestStepHandler {
 }
 
 impl InProcessBacktestStepHandler {
-    fn drain_emitted_trades(&self) -> Vec<(u32, Option<u32>, StrategyTrade)> {
-        std::mem::take(&mut *self.emitted_trades.trades.borrow_mut())
+    fn drain_emitted_trades(&self) -> Vec<WireTradeAction> {
+        std::mem::take(&mut *self.emitted_trades.borrow_mut())
     }
 
-    fn complete_trade_sync(
-        runtime: &mut StrategyRuntime,
-        tokio_rt: &tokio::runtime::Runtime,
-        emitted_trades: &QueuedTradeList,
-        id: u32,
-        result: StrategyTradeResult,
-    ) -> io::Result<BacktestCallbackOutcome> {
-        let logs = tokio_rt
-            .block_on(runtime.complete_trade(emitted_trades.session_id, id, &result))
-            .map_err(io::Error::other)?;
-        let queued_trades = std::mem::take(&mut *emitted_trades.trades.borrow_mut());
-        Ok(BacktestCallbackOutcome {
-            logs,
-            queued_trades,
-        })
+    fn plan_emitted(
+        &mut self,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        logs: &mut Vec<String>,
+    ) -> io::Result<Vec<BufferedStrategyCommand>> {
+        let actions = self.drain_emitted_trades();
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (mut commands, denials) =
+            self.core
+                .plan_fire_and_forget_trades(actions, cache, ts_event_ns);
+        if self.execution_callbacks && !denials.is_empty() {
+            for denial in &denials {
+                let denial_logs = self
+                    .tokio_rt
+                    .block_on(self.runtime.invoke_execution(denial))
+                    .map_err(io::Error::other)?;
+                logs.extend(denial_logs);
+            }
+            // Plan any follow-up commands emitted in response to synthetic denials (depth=1).
+            let follow_up = self.drain_emitted_trades();
+            if !follow_up.is_empty() {
+                let (follow_cmds, _) =
+                    self.core
+                        .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns);
+                commands.extend(follow_cmds);
+            }
+        }
+        Ok(commands)
     }
 
     fn run_start(
@@ -477,7 +514,7 @@ impl InProcessBacktestStepHandler {
         indicator_bars: BTreeMap<String, BarType>,
         initial_params: BTreeMap<String, Value>,
     ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let logs = self
+        let mut logs = self
             .tokio_rt
             .block_on(self.runtime.initialize_session(
                 session,
@@ -488,72 +525,8 @@ impl InProcessBacktestStepHandler {
                 self.deferred_start_ns.is_some(),
             ))
             .map_err(io::Error::other)?;
-        self.collect_startup(logs)
-    }
-
-    fn collect_startup(
-        &mut self,
-        mut logs: Vec<String>,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let queued = self.drain_emitted_trades();
-        self.core.extend_queued_trades(queued);
-        let runtime = &mut self.runtime;
-        let tokio_rt = &self.tokio_rt;
-        let emitted = &self.emitted_trades;
-        let (drain_logs, commands) = self.core.drain_queued_trades(
-            None,
-            self.deferred_start_ns.unwrap_or_default(),
-            &mut |id, result| Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result),
-        )?;
-        logs.extend(drain_logs);
-        Ok((logs, commands))
-    }
-
-    fn run_market_sync(
-        &mut self,
-        event: MarketEvent<'_>,
-        cache: &Cache,
-        ts_event_ns: u64,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = self
-            .tokio_rt
-            .block_on(self.runtime.invoke_market(event))
-            .map_err(io::Error::other)?;
-        let queued = self.drain_emitted_trades();
-        self.core.extend_queued_trades(queued);
-        let runtime = &mut self.runtime;
-        let tokio_rt = &self.tokio_rt;
-        let emitted = &self.emitted_trades;
-        let (drain_logs, commands) =
-            self.core
-                .drain_queued_trades(Some(cache), ts_event_ns, &mut |id, result| {
-                    Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-                })?;
-        logs.extend(drain_logs);
-        Ok((logs, commands))
-    }
-
-    fn run_execution_sync(
-        &mut self,
-        event: &StrategyExecutionEvent,
-        cache: Option<&Cache>,
-        ts_event_ns: u64,
-    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = self
-            .tokio_rt
-            .block_on(self.runtime.invoke_execution(event))
-            .map_err(io::Error::other)?;
-        let queued = self.drain_emitted_trades();
-        self.core.extend_queued_trades(queued);
-        let runtime = &mut self.runtime;
-        let tokio_rt = &self.tokio_rt;
-        let emitted = &self.emitted_trades;
-        let (drain_logs, commands) =
-            self.core
-                .drain_queued_trades(cache, ts_event_ns, &mut |id, result| {
-                    Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-                })?;
-        logs.extend(drain_logs);
+        let commands =
+            self.plan_emitted(None, self.deferred_start_ns.unwrap_or_default(), &mut logs)?;
         Ok((logs, commands))
     }
 
@@ -591,15 +564,14 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
     }
 
     fn open_trading_window(&mut self) -> io::Result<()> {
-        if self.deferred_start_ns.is_some() {
-            let logs = self
+        if let Some(start_ns) = self.deferred_start_ns.take() {
+            let mut logs = self
                 .tokio_rt
                 .block_on(self.runtime.invoke("on_start", None))
                 .map_err(io::Error::other)?;
-            let (logs, commands) = self.collect_startup(logs)?;
+            let commands = self.plan_emitted(None, start_ns, &mut logs)?;
             self.core.set_startup_commands(commands);
             self.core.publish_status(&self.status_tx, logs, |_| {});
-            self.deferred_start_ns = None;
         }
         Ok(())
     }
@@ -620,102 +592,176 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         if self.finished {
             return BacktestStepOutput::default();
         }
-        self.core
-            .observe_outcomes(&input.rejected_commands, &input.execution_events);
 
         let mut all_commands = self.core.take_startup_commands();
+        let mut step_logs = Vec::new();
+        let mut book_inc = 0_u64;
+        let mut quote_inc = 0_u64;
+        let mut trade_inc = 0_u64;
+        let mut bar_inc = 0_u64;
 
-        // 0. Settle any in-flight historical trades from REAL risk + simulated matching outcomes
-        //    BEFORE delivering new market events or unblocking `after`-dependent trades.
-        let settle_res = {
-            let runtime = &mut self.runtime;
-            let tokio_rt = &self.tokio_rt;
-            let emitted = &self.emitted_trades;
-            self.core.settle_completed_in_flight(
-                Some(cache),
-                input.ts_event_ns,
-                &mut |id, result| Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result),
-            )
-        };
-        match settle_res {
-            Ok((logs, cmds)) => {
-                self.core.publish_status(&self.status_tx, logs, |_| {});
-                all_commands.extend(cmds);
-            }
-            Err(e) => return self.fault_step(all_commands, e),
+        // 0. Refresh local L2 snapshot before callbacks so synchronous `ctx.book()` sees current depth.
+        if let Some(snapshot) = input.book_snapshot {
+            self.runtime.update_book_snapshot(snapshot);
         }
 
-        // 1. Deliver execution events (fills / position changes from Phase A) FIRST
+        // 1. Deliver execution events + synthetic OrderDenied from risk/submission rejections FIRST.
         if self.execution_callbacks {
-            for ev in &input.execution_events {
-                match self.run_execution_sync(ev, Some(cache), input.ts_event_ns) {
-                    Ok((logs, cmds)) => {
-                        self.core.publish_status(&self.status_tx, logs, |_| {});
-                        all_commands.extend(cmds);
+            let denials = rejections_to_order_denied(
+                self.core.strategy_id(),
+                self.core.instrument().id(),
+                &input.rejected_commands,
+                input.ts_event_ns,
+            );
+            for ev in input.execution_events.iter().chain(denials.iter()) {
+                match self
+                    .tokio_rt
+                    .block_on(self.runtime.invoke_execution(ev))
+                    .map_err(io::Error::other)
+                {
+                    Ok(mut logs) => {
+                        match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                            Ok(cmds) => all_commands.extend(cmds),
+                            Err(e) => return self.fault_step(all_commands, e),
+                        }
+                        step_logs.extend(logs);
                     }
                     Err(e) => return self.fault_step(all_commands, e),
                 }
             }
         }
 
-        // 2. Deliver L2 BookDeltas if subscribed
+        // 2. Deterministic backtest timer tick (if subscribed and due).
+        if self.callbacks.timer_ms.is_some()
+            && let Some(now_ms) = input.timer_now_ms
+        {
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_timer(now_ms))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                }
+                Err(e) => return self.fault_step(all_commands, e),
+            }
+        }
+
+        // 3. Mark price / funding rate update (if subscribed).
+        if self.callbacks.mark_funding
+            && let Some(ev) = input.mark_funding.as_ref()
+        {
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_mark_funding(ev))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                }
+                Err(e) => return self.fault_step(all_commands, e),
+            }
+        }
+
+        // 4. L2 BookDeltas
         if self.callbacks.book_deltas
             && let Some(deltas) = input.book_deltas.as_deref()
         {
-            match self.run_market_sync(MarketEvent::BookDeltas(deltas), cache, input.ts_event_ns) {
-                Ok((logs, cmds)) => {
-                    self.core.publish_status(&self.status_tx, logs, |s| {
-                        s.book_updates_processed += 1;
-                    });
-                    all_commands.extend(cmds);
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::BookDeltas(deltas)))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                    book_inc += 1;
                 }
                 Err(e) => return self.fault_step(all_commands, e),
             }
         }
 
-        // 3. Deliver QuoteTick if subscribed
+        // 5. QuoteTick
         if self.callbacks.quote
             && let Some(quote) = input.quote.as_ref()
         {
-            match self.run_market_sync(MarketEvent::Quote(quote), cache, input.ts_event_ns) {
-                Ok((logs, cmds)) => {
-                    self.core.publish_status(&self.status_tx, logs, |s| {
-                        s.quotes_processed += 1;
-                    });
-                    all_commands.extend(cmds);
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Quote(quote)))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                    quote_inc += 1;
                 }
                 Err(e) => return self.fault_step(all_commands, e),
             }
         }
 
-        // 4. Deliver TradeTick if subscribed
+        // 6. TradeTick
         if self.callbacks.trade
             && let Some(trade) = input.trade.as_ref()
         {
-            match self.run_market_sync(MarketEvent::Trade(trade), cache, input.ts_event_ns) {
-                Ok((logs, cmds)) => {
-                    self.core.publish_status(&self.status_tx, logs, |s| {
-                        s.trades_processed += 1;
-                    });
-                    all_commands.extend(cmds);
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Trade(trade)))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                    trade_inc += 1;
                 }
                 Err(e) => return self.fault_step(all_commands, e),
             }
         }
 
-        // 5. Deliver Bar if subscribed
+        // 7. Bar
         if self.callbacks.bar
             && let Some(bar) = input.bar.as_ref()
         {
-            match self.run_market_sync(MarketEvent::Bar(bar), cache, input.ts_event_ns) {
-                Ok((logs, cmds)) => {
-                    self.core.publish_status(&self.status_tx, logs, |s| {
-                        s.bars_processed += 1;
-                    });
-                    all_commands.extend(cmds);
+            match self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Bar(bar)))
+                .map_err(io::Error::other)
+            {
+                Ok(mut logs) => {
+                    match self.plan_emitted(Some(cache), input.ts_event_ns, &mut logs) {
+                        Ok(cmds) => all_commands.extend(cmds),
+                        Err(e) => return self.fault_step(all_commands, e),
+                    }
+                    step_logs.extend(logs);
+                    bar_inc += 1;
                 }
                 Err(e) => return self.fault_step(all_commands, e),
             }
+        }
+
+        if !step_logs.is_empty() || book_inc > 0 || quote_inc > 0 || trade_inc > 0 || bar_inc > 0 {
+            self.core.publish_status(&self.status_tx, step_logs, |s| {
+                s.book_updates_processed += book_inc;
+                s.quotes_processed += quote_inc;
+                s.trades_processed += trade_inc;
+                s.bars_processed += bar_inc;
+            });
         }
 
         BacktestStepOutput {
@@ -739,99 +785,30 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                 .send_modify(|s| s.state = StrategyState::Stopped);
             return;
         }
-        // Never invoke JS (`on_stop` or trade receipts) after OOM, timeout, cancellation, or fault.
+        // Never invoke JS after OOM, timeout, cancellation, or fault.
         if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
             return;
         }
         self.finished = true;
         self.core.clear_startup_commands();
-        self.core
-            .observe_outcomes(&trailing_rejections, &trailing_exec_events);
-
-        let settle_res = {
-            let runtime = &mut self.runtime;
-            let tokio_rt = &self.tokio_rt;
-            let emitted = &self.emitted_trades;
-            self.core
-                .settle_completed_in_flight(None, 0, &mut |id, result| {
-                    Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-                })
-        };
-        match settle_res {
-            Ok((logs, _)) => {
-                self.core.publish_status(&self.status_tx, logs, |_| {});
-            }
-            Err(err) => {
-                let msg = self
-                    .runtime
-                    .guard_fault()
-                    .map_or_else(|| err.to_string(), |f| f.message().to_owned());
-                self.status_tx.send_modify(|s| {
-                    s.state = StrategyState::Faulted;
-                    s.last_error = Some(bounded_message(&msg));
-                });
-                return;
-            }
-        }
-        if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
-            let msg = self
-                .runtime
-                .guard_fault()
-                .map_or("Strategy faulted during finish", |f| f.message());
-            self.status_tx.send_modify(|s| {
-                s.state = StrategyState::Faulted;
-                s.last_error = Some(bounded_message(msg));
-            });
-            return;
-        }
-
-        let fail_res = {
-            let runtime = &mut self.runtime;
-            let tokio_rt = &self.tokio_rt;
-            let emitted = &self.emitted_trades;
-            self.core.fail_unsettled_on_finish(&mut |id, result| {
-                Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-            })
-        };
-        match fail_res {
-            Ok(logs) => {
-                self.core.publish_status(&self.status_tx, logs, |_| {});
-            }
-            Err(err) => {
-                let msg = self
-                    .runtime
-                    .guard_fault()
-                    .map_or_else(|| err.to_string(), |f| f.message().to_owned());
-                self.status_tx.send_modify(|s| {
-                    s.state = StrategyState::Faulted;
-                    s.last_error = Some(bounded_message(&msg));
-                });
-                return;
-            }
-        }
-        if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
-            let msg = self
-                .runtime
-                .guard_fault()
-                .map_or("Strategy faulted during finish", |f| f.message());
-            self.status_tx.send_modify(|s| {
-                s.state = StrategyState::Faulted;
-                s.last_error = Some(bounded_message(msg));
-            });
-            return;
-        }
 
         if self.execution_callbacks {
-            for ev in &trailing_exec_events {
-                match self.run_execution_sync(ev, None, 0) {
-                    Ok((logs, _)) => {
+            let denials = rejections_to_order_denied(
+                self.core.strategy_id(),
+                self.core.instrument().id(),
+                &trailing_rejections,
+                0,
+            );
+            for ev in trailing_exec_events.iter().chain(denials.iter()) {
+                match self.tokio_rt.block_on(self.runtime.invoke_execution(ev)) {
+                    Ok(logs) => {
+                        let _ = self.drain_emitted_trades();
                         self.core.publish_status(&self.status_tx, logs, |_| {});
                     }
                     Err(err) => {
-                        let msg = err.to_string();
                         self.status_tx.send_modify(|s| {
                             s.state = StrategyState::Faulted;
-                            s.last_error = Some(bounded_message(&msg));
+                            s.last_error = Some(bounded_message(&err));
                         });
                         return;
                     }
@@ -839,9 +816,9 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             }
         }
 
-        // Run `on_stop` cleanly when the isolate is healthy.
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {
             Ok(stop_logs) => {
+                let _ = self.drain_emitted_trades();
                 self.core.publish_status(&self.status_tx, stop_logs, |_| {});
                 if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
                     let msg = self
@@ -854,50 +831,6 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                     });
                     return;
                 }
-
-                // Drain and settle any cancellations/trades emitted by `on_stop` (or trailing
-                // execution hooks) via the historical finish settlement path without submitting
-                // new venue orders past the final frame.
-                let stop_queued = self.drain_emitted_trades();
-                self.core.extend_queued_trades(stop_queued);
-                let stop_settle_res = {
-                    let runtime = &mut self.runtime;
-                    let tokio_rt = &self.tokio_rt;
-                    let emitted = &self.emitted_trades;
-                    self.core.fail_unsettled_on_finish(&mut |id, result| {
-                        Self::complete_trade_sync(runtime, tokio_rt, emitted, id, result)
-                    })
-                };
-                match stop_settle_res {
-                    Ok(logs) => {
-                        self.core.publish_status(&self.status_tx, logs, |_| {});
-                    }
-                    Err(err) => {
-                        let msg = self
-                            .runtime
-                            .guard_fault()
-                            .map_or_else(|| err.to_string(), |f| f.message().to_owned());
-                        self.status_tx.send_modify(|s| {
-                            s.state = StrategyState::Faulted;
-                            s.last_error = Some(bounded_message(&msg));
-                        });
-                        return;
-                    }
-                }
-                if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
-                    let msg = self
-                        .runtime
-                        .guard_fault()
-                        .map_or("Strategy faulted during on_stop settlement", |f| {
-                            f.message()
-                        });
-                    self.status_tx.send_modify(|s| {
-                        s.state = StrategyState::Faulted;
-                        s.last_error = Some(bounded_message(msg));
-                    });
-                    return;
-                }
-
                 self.status_tx.send_modify(|s| {
                     if matches!(
                         s.state,
@@ -918,75 +851,5 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                 });
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-
-    #[test]
-    fn in_process_old_completion_cannot_settle_reused_trade_id() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
-            .unwrap()
-            .instrument()
-            .clone();
-        let start = |session_id| {
-            let mut session = Session::all(instrument.id());
-            session.session_id = session_id;
-            let queue = Rc::new(SessionTrades {
-                session_id,
-                ..Default::default()
-            });
-            let channel: SharedChannel = Rc::new(RefCell::new(InProcessChannel::new(
-                Rc::default(),
-                instrument.clone(),
-                queue.clone(),
-                8,
-            )));
-            let (mut runtime, _, _) = rt
-                .block_on(StrategyRuntime::new(
-                    std::path::Path::new("session.ts"),
-                    r#"export default {on_start(ctx) {
-                    ctx.trade.market({side:"BUY",amount:"1"}).then(data=>ctx.log("receipt:"+data));
-                }}"#,
-                    Some(channel),
-                    None,
-                ))
-                .unwrap();
-            rt.block_on(runtime.start_session(
-                session,
-                None,
-                BTreeMap::new(),
-                vec![],
-                BTreeMap::new(),
-            ))
-            .unwrap();
-            let pending = queue.trades.take();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].0, 1);
-            (runtime, queue)
-        };
-        let (previous, old) = start(1);
-        drop(previous);
-        let (mut current, new) = start(2);
-        let settle = |runtime: &mut StrategyRuntime, queue: &QueuedTradeList, n: i32| {
-            InProcessBacktestStepHandler::complete_trade_sync(
-                runtime,
-                &rt,
-                queue,
-                1,
-                StrategyTradeResult::Ok {
-                    data: n.into(),
-                    dependency_succeeded: true,
-                },
-            )
-        };
-        assert!(settle(&mut current, &old, 42).is_err());
-        assert_eq!(settle(&mut current, &new, 43).unwrap().logs, ["receipt:43"]);
     }
 }

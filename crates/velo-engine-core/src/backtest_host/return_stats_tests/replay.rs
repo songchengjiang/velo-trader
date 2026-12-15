@@ -554,13 +554,13 @@ fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
     cfg.strategies.push(MountedBacktestStrategy {
         strategy_id: id,
         handler: MountedHandler::Ready {
-            subscriptions: BridgeSubscriptions {
-                instrument_id: InstrumentId::from(BTC),
-                quotes: true,
-                trades: false,
-                book_deltas: false,
-                bar_types: vec![],
-            },
+            subscriptions: BridgeSubscriptions::single(
+                InstrumentId::from(BTC),
+                true,
+                false,
+                false,
+                vec![],
+            ),
             handler: Box::new(BuyOnce(id, books.instrument().clone())),
         },
         telemetry: BridgeTelemetry::default(),
@@ -602,6 +602,8 @@ impl BacktestStepHandler for BuyOnce {
             sl: None,
             tp: None,
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
         };
         BacktestStepOutput {
             commands: vec![
@@ -629,13 +631,7 @@ fn run_pair(markets: &[&str], chunk_frames: usize, closes: &[[f64; 2]]) -> Backt
         cfg.strategies.push(MountedBacktestStrategy {
             strategy_id,
             handler: MountedHandler::Ready {
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: id,
-                    quotes: true,
-                    trades: false,
-                    book_deltas: false,
-                    bar_types: vec![],
-                },
+                subscriptions: BridgeSubscriptions::single(id, true, false, false, vec![]),
                 handler: Box::new(BuyOnce(strategy_id, instrument.clone())),
             },
             telemetry: BridgeTelemetry::default(),
@@ -700,6 +696,8 @@ impl BacktestStepHandler for OffsetOnce {
             sl: None,
             tp: None,
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
         };
         BacktestStepOutput {
             commands: vec![
@@ -746,13 +744,7 @@ fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
             cfg.strategies.push(MountedBacktestStrategy {
                 strategy_id: sid,
                 handler: MountedHandler::Ready {
-                    subscriptions: BridgeSubscriptions {
-                        instrument_id: id,
-                        quotes: true,
-                        trades: false,
-                        book_deltas: false,
-                        bar_types: vec![],
-                    },
+                    subscriptions: BridgeSubscriptions::single(id, true, false, false, vec![]),
                     handler,
                 },
                 telemetry: BridgeTelemetry::default(),
@@ -833,6 +825,8 @@ impl BacktestStepHandler for BuyBeforeDelayedFunding {
             sl: None,
             tp: None,
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
         };
         BacktestStepOutput {
             commands: vec![
@@ -878,13 +872,13 @@ fn review_missing_both_funding_inputs_must_fail_if_open_at_delayed_settlement() 
         cfg.strategies.push(MountedBacktestStrategy {
             strategy_id: id,
             handler: MountedHandler::Ready {
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: InstrumentId::from(BTC),
-                    quotes: true,
-                    trades: false,
-                    book_deltas: false,
-                    bar_types: vec![],
-                },
+                subscriptions: BridgeSubscriptions::single(
+                    InstrumentId::from(BTC),
+                    true,
+                    false,
+                    false,
+                    vec![],
+                ),
                 handler: Box::new(BuyBeforeDelayedFunding(id, books.instrument().clone())),
             },
             telemetry: BridgeTelemetry::default(),
@@ -950,13 +944,13 @@ fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
         cfg.strategies.push(MountedBacktestStrategy {
             strategy_id: id,
             handler: MountedHandler::Ready {
-                subscriptions: BridgeSubscriptions {
-                    instrument_id: instrument.id(),
-                    quotes: true,
-                    trades: false,
-                    book_deltas: false,
-                    bar_types: vec![],
-                },
+                subscriptions: BridgeSubscriptions::single(
+                    instrument.id(),
+                    true,
+                    false,
+                    false,
+                    vec![],
+                ),
                 handler: Box::new(BuyBeforeDelayedFunding(id, instrument)),
             },
             telemetry: BridgeTelemetry::default(),

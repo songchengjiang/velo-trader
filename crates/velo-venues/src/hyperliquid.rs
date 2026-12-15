@@ -49,6 +49,7 @@ use nautilus_model::{
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny},
+    orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
@@ -666,6 +667,70 @@ impl HyperliquidAdapter {
             "cancel_outcome_unknown",
             "No definitive Hyperliquid order cancellation result. Check open orders before retrying.",
         ))
+    }
+
+    /// Sends an atomic Hyperliquid `batchModify` WS action for multiple orders on `instrument`
+    /// in a single rate-limit token through the shared guarded `ActionWriter`.
+    pub async fn batch_modify_orders(
+        &self,
+        instrument: &InstrumentAny,
+        legs: Vec<(OrderAny, Option<Price>, Option<Quantity>)>,
+        ttl_ms: Option<u64>,
+    ) -> VenueResult<()> {
+        use nautilus_hyperliquid::{
+            common::parse::order_to_hyperliquid_request_with_asset,
+            http::models::{HyperliquidExchangeModifyOrderRequest, HyperliquidExchangeModifyTarget},
+        };
+        if legs.is_empty() {
+            return Ok(());
+        }
+        let handle = self.require_exec_handle()?;
+        let asset = Self::asset_index(&handle, instrument)?;
+        let price_decimals = instrument.price_precision();
+        let mut modifies = Vec::with_capacity(legs.len());
+        for (order, new_price, new_remaining_qty) in legs {
+            let oid = if let Some(cloid) = handle
+                .http_client
+                .unique_cached_client_order_id_cloid(&order.client_order_id())
+            {
+                HyperliquidExchangeModifyTarget::Cloid(cloid)
+            } else if let Some(voi) = order.venue_order_id() {
+                HyperliquidExchangeModifyTarget::from_venue_order_id(&voi)
+                    .map_err(|e| VenueError::invalid_input("invalid_order_id", e.to_string()))?
+            } else {
+                return Err(VenueError::invalid_input(
+                    "order_not_accepted",
+                    format!(
+                        "Order {} has no venue_order_id or cached CLOID",
+                        order.client_order_id()
+                    ),
+                ));
+            };
+            let mut req = order_to_hyperliquid_request_with_asset(
+                &order,
+                asset,
+                price_decimals,
+                false,
+                50,
+            )
+            .map_err(|e| VenueError::invalid_input("invalid_modify", e.to_string()))?;
+            if let Some(p) = new_price {
+                req.price = p.as_decimal().normalize();
+            }
+            if let Some(q) = new_remaining_qty {
+                req.size = q.as_decimal().normalize();
+            }
+            modifies.push(HyperliquidExchangeModifyOrderRequest { oid, order: req });
+        }
+        let expires_after = ttl_ms.map(|ms| {
+            let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
+            now_ms.saturating_add(ms)
+        });
+        let _ = handle
+            .batch_modify_orders(modifies, expires_after)
+            .await
+            .map_err(map_transport_error)?;
+        Ok(())
     }
 
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> VenueResult<QuoteTick> {

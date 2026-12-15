@@ -45,6 +45,26 @@ impl StrategyExecutionEvent {
     }
 }
 
+/// Mark price & funding rate update delivered to strategies (`on_mark_funding`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct MarkFundingEvent {
+    pub instrument_id: InstrumentId,
+    pub mark_price: f64,
+    pub index_price: f64,
+    pub funding_rate: f64,
+    pub next_funding_ts_ms: u64,
+    pub ts_event_ns: u64,
+}
+
+/// Top-N L2 order book snapshot cached locally for zero-latency `ctx.book(instrument?, depth?)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BookSnapshot {
+    pub instrument_id: InstrumentId,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+    pub ts_ms: u64,
+}
+
 /// Market callbacks registered by a strategy when its host loads the module.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct StrategyMarketCallbacks {
@@ -52,6 +72,10 @@ pub struct StrategyMarketCallbacks {
     pub trade: bool,
     pub book_deltas: bool,
     pub bar: bool,
+    #[serde(default)]
+    pub mark_funding: bool,
+    #[serde(default)]
+    pub timer_ms: Option<u64>,
 }
 
 /// Additional market data required by declared indicators.
@@ -105,6 +129,17 @@ pub enum StrategyBatchOrder {
     },
 }
 
+/// One leg inside [`StrategyTrade::BatchModify`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyBatchModifyLeg {
+    pub order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+}
+
 /// The daemon binds every operation to the run's account and instrument.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -118,6 +153,10 @@ pub enum StrategyTrade {
         tp: Option<String>,
         #[serde(default)]
         reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Limit {
         instrument_id: InstrumentId,
@@ -129,6 +168,10 @@ pub enum StrategyTrade {
         tp: Option<String>,
         #[serde(default)]
         reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Stop {
         instrument_id: InstrumentId,
@@ -138,6 +181,10 @@ pub enum StrategyTrade {
         limit_price: Option<String>,
         #[serde(default)]
         reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Take {
         instrument_id: InstrumentId,
@@ -147,36 +194,32 @@ pub enum StrategyTrade {
         limit_price: Option<String>,
         #[serde(default)]
         reduce_only: bool,
-    },
-    Scale {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        slices: u32,
-        from: String,
-        to: String,
-        cubic: Option<String>,
         #[serde(default)]
-        reduce_only: bool,
-    },
-    Trailing {
-        instrument_id: InstrumentId,
-        side: OrderSide,
-        amount: String,
-        distance: String,
-        activation_price: Option<String>,
+        ttl_ms: Option<u64>,
         #[serde(default)]
-        reduce_only: bool,
+        client_order_id: Option<String>,
     },
     Cancel {
         instrument_id: InstrumentId,
         order_id: String,
+    },
+    BatchCancel {
+        instrument_id: InstrumentId,
+        order_ids: Vec<String>,
     },
     Amend {
         instrument_id: InstrumentId,
         order_id: String,
         price: Option<String>,
         amount: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    BatchModify {
+        instrument_id: InstrumentId,
+        modifies: Vec<StrategyBatchModifyLeg>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
     },
     CancelAll {
         instrument_id: InstrumentId,
@@ -185,16 +228,18 @@ pub enum StrategyTrade {
     Close {
         instrument_id: InstrumentId,
         amount: Option<String>,
-    },
-    Protect {
-        instrument_id: InstrumentId,
-        amount: Option<String>,
-        sl: String,
-        tp: String,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Batch {
         instrument_id: InstrumentId,
         orders: Vec<StrategyBatchOrder>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
 }
 
@@ -205,17 +250,55 @@ impl StrategyTrade {
             | Self::Limit { instrument_id, .. }
             | Self::Stop { instrument_id, .. }
             | Self::Take { instrument_id, .. }
-            | Self::Scale { instrument_id, .. }
-            | Self::Trailing { instrument_id, .. }
             | Self::Cancel { instrument_id, .. }
+            | Self::BatchCancel { instrument_id, .. }
             | Self::Amend { instrument_id, .. }
+            | Self::BatchModify { instrument_id, .. }
             | Self::CancelAll { instrument_id, .. }
             | Self::Close { instrument_id, .. }
-            | Self::Protect { instrument_id, .. }
             | Self::Batch { instrument_id, .. } => Some(*instrument_id),
             Self::CancelAllOwned {} => None,
         }
     }
+
+    pub fn client_order_id(&self) -> Option<&str> {
+        match self {
+            Self::Market {
+                client_order_id, ..
+            }
+            | Self::Limit {
+                client_order_id, ..
+            }
+            | Self::Stop {
+                client_order_id, ..
+            }
+            | Self::Take {
+                client_order_id, ..
+            }
+            | Self::Close {
+                client_order_id, ..
+            }
+            | Self::Batch {
+                client_order_id, ..
+            } => client_order_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn ttl_ms(&self) -> Option<u64> {
+        match self {
+            Self::Market { ttl_ms, .. }
+            | Self::Limit { ttl_ms, .. }
+            | Self::Stop { ttl_ms, .. }
+            | Self::Take { ttl_ms, .. }
+            | Self::Amend { ttl_ms, .. }
+            | Self::BatchModify { ttl_ms, .. }
+            | Self::Close { ttl_ms, .. }
+            | Self::Batch { ttl_ms, .. } => *ttl_ms,
+            _ => None,
+        }
+    }
+
     pub fn check_target(&self, id: InstrumentId) -> Result<(), CommandError> {
         if self.target().is_some_and(|target| target != id) {
             return Err(CommandError::new(
@@ -229,7 +312,10 @@ impl StrategyTrade {
     pub fn creates_order(&self) -> bool {
         !matches!(
             self,
-            Self::Cancel { .. } | Self::CancelAll { .. } | Self::CancelAllOwned {}
+            Self::Cancel { .. }
+                | Self::BatchCancel { .. }
+                | Self::CancelAll { .. }
+                | Self::CancelAllOwned {}
         )
     }
 }
@@ -252,24 +338,17 @@ impl StrategyTimeInForce {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum StrategyTradeResult {
-    Ok {
-        data: serde_json::Value,
-        dependency_succeeded: bool,
-    },
-    Error {
-        error: CommandError,
-    },
-}
-
 /// Queries available to a strategy. Account identity is bound by the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyQuery {
     Quote {
         instrument_id: InstrumentId,
+    },
+    Book {
+        instrument_id: InstrumentId,
+        #[serde(default)]
+        depth: Option<u16>,
     },
     Instrument {
         instrument_id: InstrumentId,
@@ -290,9 +369,6 @@ pub enum StrategyQuery {
         id: String,
         instrument: Option<String>,
     },
-    History {
-        instrument: Option<String>,
-    },
     Fills {
         instrument: Option<String>,
         from_ms: Option<u64>,
@@ -307,7 +383,6 @@ pub enum StrategyQuery {
         instrument_id: InstrumentId,
     },
     Status,
-    Pending,
     Risk,
 }
 
@@ -315,6 +390,7 @@ impl StrategyQuery {
     pub fn instrument_id(&self) -> Option<InstrumentId> {
         match self {
             Self::Quote { instrument_id }
+            | Self::Book { instrument_id, .. }
             | Self::Instrument { instrument_id }
             | Self::Funding { instrument_id, .. }
             | Self::Leverage { instrument_id } => Some(*instrument_id),
@@ -736,6 +812,8 @@ pub struct StrategyStatus {
     pub market_events_dropped: u64,
     #[serde(default)]
     pub bars_dropped: u64,
+    #[serde(default)]
+    pub conflated_quotes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candle_interval: Option<String>,
     pub recent_logs: Vec<String>,
@@ -806,6 +884,8 @@ mod tests {
                     reduce_only: false,
                 },
             ],
+            ttl_ms: Some(1500),
+            client_order_id: Some("S1-1".into()),
         };
         assert!(trade.creates_order());
         let wire = serde_json::to_value(&trade).unwrap();

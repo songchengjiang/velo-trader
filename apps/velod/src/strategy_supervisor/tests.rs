@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use futures_util::FutureExt as _;
 use nautilus_model::{
     data::Bar,
     identifiers::{InstrumentId, StrategyId},
@@ -20,7 +19,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     time::timeout,
 };
 use velo_command::{
@@ -38,16 +37,14 @@ use velo_command::{
 };
 use velo_engine_core::strategy_staging::StagedStrategy;
 use velod::bridge::{
-    BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeMarketEvent,
-    BridgeSubscriptions,
+    BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, MarketMailbox,
 };
 
 use crate::replay_manager::ReplayJobManager;
 
 use super::{
     CALLBACK_TIMEOUT, SubprocessBacktestStepHandler, SupervisorBackend, VeloStrategySupervisor,
-    execution::{execute_strategy_trade, offline_paper_fixture_default_quote},
-    live_loop::MarketFeedStream,
+    execution::{dispatch_strategy_trade_fire_and_forget, offline_paper_fixture_default_quote},
     process::{
         build_strategy_host_command, collect_whitelisted_host_env, complete_host_handshake,
         generate_wire_token, next_strategy_endpoint,
@@ -56,7 +53,7 @@ use super::{
 };
 
 #[test]
-fn live_market_feed_prioritizes_bars_and_keeps_each_open_input_readable() {
+fn live_market_mailbox_conflates_quotes_and_preserves_bars() {
     let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let bar = Bar::new(
         nautilus_model::data::BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
@@ -69,47 +66,16 @@ fn live_market_feed_prioritizes_bars_and_keeps_each_open_input_readable() {
         60_000_000_000u64.into(),
     );
     let quote = offline_paper_fixture_default_quote(instrument);
+    let mailbox = MarketMailbox::new(vec![instrument]);
+    assert!(!mailbox.push_quote(quote));
+    assert!(mailbox.push_quote(quote));
+    assert!(!mailbox.push_bar(bar));
 
-    for close_bars_first in [true, false] {
-        let (market_tx, market_rx) = mpsc::channel(1);
-        let (bar_tx, bar_rx) = mpsc::channel(1);
-        let mut feed = MarketFeedStream::Live {
-            market_rx,
-            market_closed: false,
-            bar_rx: Some(bar_rx),
-        };
-        market_tx.try_send(BridgeMarketEvent::Quote(quote)).unwrap();
-        bar_tx.try_send(bar).unwrap();
-
-        assert!(matches!(
-            feed.next_market().now_or_never(),
-            Some(Some(BridgeMarketEvent::Bar(actual))) if actual == bar
-        ));
-
-        if close_bars_first {
-            drop(bar_tx);
-            assert!(matches!(
-                feed.next_market().now_or_never(),
-                Some(Some(BridgeMarketEvent::Quote(actual))) if actual == quote
-            ));
-            assert!(feed.next_market().now_or_never().is_none());
-            drop(market_tx);
-        } else {
-            drop(market_tx);
-            assert!(matches!(
-                feed.next_market().now_or_never(),
-                Some(Some(BridgeMarketEvent::Quote(actual))) if actual == quote
-            ));
-            assert!(feed.next_market().now_or_never().is_none());
-            bar_tx.try_send(bar).unwrap();
-            assert!(matches!(
-                feed.next_market().now_or_never(),
-                Some(Some(BridgeMarketEvent::Bar(actual))) if actual == bar
-            ));
-            drop(bar_tx);
-        }
-        assert!(matches!(feed.next_market().now_or_never(), Some(None)));
-    }
+    let mut batch = velo_command::strategy_wire::StepBatch::default();
+    assert!(mailbox.drain_into_batch(&mut batch));
+    assert_eq!(batch.quotes, vec![quote]);
+    assert_eq!(batch.bars, vec![bar]);
+    assert_eq!(mailbox.conflated_quotes.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -201,27 +167,35 @@ fn child_stdout_noise_helper() {
         reader.read_request().expect("read Start"),
         Some(WireRequest::Start { .. })
     ));
+    writer.sync_context(reader.context());
     writer
-        .write_reply(&WireReply::Completed { logs: Vec::new() })
-        .expect("send CompletedEmpty");
+        .write_reply(&WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
+        .expect("send StepDone");
 
     assert_eq!(
         reader.read_request().expect("read Stop"),
         Some(WireRequest::Stop)
     );
     writer
-        .write_reply(&WireReply::Completed {
+        .write_reply(&WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["clean-stop".into()],
         })
-        .expect("send CompletedWithLogs");
+        .expect("send StepDone with logs");
 
     assert_eq!(
         reader.read_request().expect("read FinishStop"),
         Some(WireRequest::FinishStop)
     );
     writer
-        .write_reply(&WireReply::Completed { logs: Vec::new() })
-        .expect("send final CompletedEmpty");
+        .write_reply(&WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
+        .expect("send final StepDone");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -336,15 +310,20 @@ async fn child_stdout_noise_does_not_corrupt_strategy_wire_frames() {
         })
         .await
         .unwrap();
+    hs.reader.sync_context(hs.writer.context());
     assert_eq!(
         hs.reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed { logs: Vec::new() })
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
     );
 
     hs.writer.write_request(&WireRequest::Stop).await.unwrap();
     assert_eq!(
         hs.reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["clean-stop".into()],
         })
     );
@@ -355,7 +334,10 @@ async fn child_stdout_noise_does_not_corrupt_strategy_wire_frames() {
         .unwrap();
     assert_eq!(
         hs.reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed { logs: Vec::new() })
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
     );
     let status = timeout(CALLBACK_TIMEOUT, hs.child.wait())
         .await
@@ -420,6 +402,7 @@ fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
             book_updates_processed: 0,
             bars_processed: 0,
             market_events_dropped: 0,
+            conflated_quotes: 0,
             bars_dropped: 0,
             candle_interval: None,
             recent_logs: Vec::new(),
@@ -509,10 +492,13 @@ fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
                             }),
                             BridgeSubscriptions {
                                 instrument_id,
+                                extra_instruments: vec![],
                                 quotes: true,
                                 trades: false,
                                 book_deltas: true,
                                 bar_types: vec![],
+                                mark_funding: false,
+                                timer_ms: None,
                             },
                         ))
                     },
@@ -640,6 +626,7 @@ fn replay_shutdown_during_on_start_kills_child_and_never_mounts() {
             book_updates_processed: 0,
             bars_processed: 0,
             market_events_dropped: 0,
+            conflated_quotes: 0,
             bars_dropped: 0,
             candle_interval: None,
             recent_logs: Vec::new(),
@@ -793,6 +780,7 @@ fn replay_start_preserves_terminal_state_published_before_or_during_mount() {
                 book_updates_processed: 0,
                 bars_processed: 0,
                 market_events_dropped: 0,
+                conflated_quotes: 0,
                 bars_dropped: 0,
                 candle_interval: None,
                 recent_logs: Vec::new(),
@@ -820,10 +808,13 @@ fn replay_start_preserves_terminal_state_published_before_or_during_mount() {
                             Box::new(NoopHandler),
                             BridgeSubscriptions {
                                 instrument_id,
+                                extra_instruments: vec![],
                                 quotes: true,
                                 trades: false,
                                 book_deltas: true,
                                 bar_types: vec![],
+                                mark_funding: false,
+                                timer_ms: None,
                             },
                         ))
                     },
@@ -881,17 +872,22 @@ fn stale_run_epoch_trade_intent_is_deterministically_rejected() {
             sl: None,
             tp: None,
             reduce_only: false,
+            ttl_ms: None,
+            client_order_id: Some("S1-1".into()),
         };
-        let err = execute_strategy_trade(
+        let action = velo_command::strategy_wire::WireTradeAction {
+            cloid: "S1-1".into(),
+            trade,
+        };
+        let (_, err) = dispatch_strategy_trade_fire_and_forget(
             &SupervisorBackend::OfflinePaperFixture,
             StrategyId::from("VELO-STRAT-STALE"),
-            &inst,
-            trade,
-            None,
+            std::slice::from_ref(&inst),
+            &action,
+            &HashMap::new(),
             1,
             &gate,
         )
-        .await
         .unwrap_err();
         assert_eq!(err.code, "stale_run_epoch");
     });

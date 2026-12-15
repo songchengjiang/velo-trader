@@ -1,6 +1,7 @@
-//! End-to-end `strategy_wire` v2 transport tests against the real `velo-runner` binary
-//! (`VELO_RUNNER_MODE=strategy-host`), including >128 KiB `OrderBookDeltas` & `QueryResult`
-//! payloads over the one-shot local IPC transport.
+//! End-to-end `strategy_wire` v3 transport tests against the real `velo-runner` binary
+//! (`VELO_RUNNER_MODE=strategy-host`), including binary `StepBatch`/`StepDone`, >128 KiB
+//! `OrderBookDeltas` & `QueryResult`, Fire-and-Forget binary trades, `ctx.book()`,
+//! `on_timer`, and `on_mark_funding`.
 
 use std::{
     collections::BTreeMap, env, fs, path::PathBuf, process::Stdio, str::FromStr, time::Duration,
@@ -17,11 +18,11 @@ use tokio::{io::AsyncReadExt as _, process::Command, time::timeout};
 use velo_command::{
     ipc::{Endpoint, LocalListener},
     protocol::Environment,
-    strategy::{SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyQueryResult},
+    strategy::{BookSnapshot, MarkFundingEvent, StrategyQuery, StrategyQueryResult, StrategyTrade},
     strategy_wire::{
-        AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
-        STRATEGY_ENDPOINT_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV, WIRE_TOKEN_BYTES,
-        WireReply, WireRequest, build_bar_type_table, encode_token_hex,
+        AsyncWireReader, AsyncWireWriter, PREFACE, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
+        STRATEGY_ENDPOINT_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV, Session, StepBatch,
+        WIRE_TOKEN_BYTES, WireReply, WireRequest, build_bar_type_table, encode_token_hex,
     },
 };
 
@@ -41,21 +42,21 @@ export default VeloStrategy({
         ctx.log("started");
     },
     on_quote(ctx, quote) {
-        // Silent on first quote to exercise 8-byte CompletedEmpty fast path;
+        // Silent on first quote to exercise 12-byte StepDone fast path;
         // verify query >128KiB and bound instrument_id on second quote.
-        if (quote.bid_price === "50001.5") {
+        if (quote.bid_price === 50001.5) {
             const res = ctx.query.instruments();
             ctx.log("query_len:" + quote.instrument_id + ":" + String(res.blob.length));
         }
     },
     on_trade(ctx, trade) {
-        ctx.log("trade:" + trade.trade_id + ":" + trade.price);
+        ctx.log("trade:" + trade.trade_id + ":" + String(trade.price));
     },
     on_book_deltas(ctx, book) {
         ctx.log("deltas:" + String(book.deltas.length));
     },
     on_bar(ctx, bar) {
-        ctx.log("bar:" + bar.bar_type + ":" + bar.close);
+        ctx.log("bar:" + bar.bar_type + ":" + String(bar.close));
     },
     on_stop(ctx) {
         ctx.log("stopped");
@@ -78,10 +79,6 @@ export default VeloStrategy({
         .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
         .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
         .env(STRATEGY_SOURCE_ENV, &strategy_path)
-        .env(
-            STRATEGY_PENDING_TRADES_ENV,
-            SIMULATED_PENDING_TRADES.to_string(),
-        )
         .kill_on_drop(true);
     for name in [
         "PATH",
@@ -113,7 +110,7 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(received_token, token);
 
-    tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &PREFACE)
         .await
         .unwrap();
     let (read_half, write_half) = tokio::io::split(conn);
@@ -145,7 +142,7 @@ export default VeloStrategy({
     // 1. Start
     writer
         .write_request(&WireRequest::Start {
-            session: velo_command::strategy_wire::Session::all(instrument_id),
+            session: Session::all(instrument_id),
             bar_type: Some(bt_1m),
             indicator_bars,
             bar_type_table,
@@ -153,14 +150,16 @@ export default VeloStrategy({
         })
         .await
         .unwrap();
+    reader.sync_context(writer.context());
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["started".into()],
         })
     );
 
-    // 2. Quote #1 -> silent (CompletedEmpty)
+    // 2. Quote #1 -> silent (12-byte StepDone fast path)
     writer
         .write_request(&WireRequest::Quote(QuoteTick::new(
             instrument_id,
@@ -175,7 +174,10 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed { logs: Vec::new() })
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
     );
 
     // 3. Quote #2 -> triggers >128 KiB QueryResult roundtrip
@@ -207,7 +209,8 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec![format!("query_len:{instrument_id}:{}", 160 * 1024)],
         })
     );
@@ -227,12 +230,13 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["trade:TRD-999:50001.25".into()],
         })
     );
 
-    // 5. Large OrderBookDeltas (> 128 KiB: 2,500 deltas * 69B + 29B = 172,529 bytes)
+    // 5. Large OrderBookDeltas (> 128 KiB)
     let mut deltas = Vec::with_capacity(2_500);
     deltas.push(OrderBookDelta::clear(
         instrument_id,
@@ -271,7 +275,8 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["deltas:2500".into()],
         })
     );
@@ -292,7 +297,8 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec![format!("bar:{bt_1m}:50050.5")],
         })
     );
@@ -301,7 +307,8 @@ export default VeloStrategy({
     writer.write_request(&WireRequest::Stop).await.unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed {
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
             logs: vec!["stopped".into()],
         })
     );
@@ -311,7 +318,10 @@ export default VeloStrategy({
         .unwrap();
     assert_eq!(
         reader.read_reply().await.unwrap(),
-        Some(WireReply::Completed { logs: Vec::new() })
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
     );
 
     let exit = timeout(Duration::from_secs(3), child.wait())
@@ -322,25 +332,27 @@ export default VeloStrategy({
 }
 
 #[tokio::test]
-async fn strategy_wire_host_rejects_v1_before_ready_and_runs_v2() {
-    use velo_command::strategy::{
-        StrategyQuery, StrategyQueryResult, StrategyTrade, StrategyTradeResult,
-    };
-
+async fn strategy_wire_host_rejects_v2_before_ready_and_runs_v3_step_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let strategy_path = tmp.path().join("wire_probe.ts");
     std::fs::write(
         &strategy_path,
         r#"
 export default {
+  timer_ms: 100,
   on_start(_ctx: any) {},
-  on_quote(ctx: any) {
+  on_timer(ctx: any, now_ms: number) {
+    const book = ctx.book(undefined, 2);
+    ctx.log(`timer:${now_ms}:${book ? book.bids[0][0] : "none"}`);
+  },
+  on_mark_funding(ctx: any, ev: any) {
+    ctx.log(`mark:${ev.mark_price}:${ev.funding_rate}`);
+  },
+  on_quote(ctx: any, q: any) {
     const orders = ctx.query.orders();
     ctx.log(`orders_ok:${orders.length}`);
-    ctx.trade.limit({ side: "buy", amount: "0.01", price: "49000" }).then(
-      () => ctx.log("limit_ok"),
-      (err: any) => ctx.log(`limit_err:${err?.code ?? "unknown"}`),
-    );
+    const cloid = ctx.trade.limit({ side: "buy", amount: "0.01", price: String(q.bid_price - 100), ttl_ms: 5000 });
+    ctx.log(`cloid:${cloid}`);
   },
 };
 "#,
@@ -349,6 +361,7 @@ export default {
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
+    // Legacy v2 preface must be rejected immediately before Ready.
     let (_, mut old, mut old_reader, _old_writer) =
         spawn_runner(&strategy_path, "legacy-host").await;
     assert!(
@@ -359,101 +372,122 @@ export default {
             .success()
     );
     assert!(!matches!(old_reader.read_reply().await, Ok(Some(_))));
-    {
-        let (_, mut child, mut reader, mut writer) = spawn_runner(&strategy_path, "new-host").await;
-        assert!(matches!(
-            reader.read_reply().await,
-            Ok(Some(WireReply::Ready { .. }))
-        ));
-        writer
-            .write_request(&WireRequest::Start {
-                session: velo_command::strategy_wire::Session::all(instrument_id),
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: Vec::new(),
-                initial_params: BTreeMap::new(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed { logs: Vec::new() })
-        );
 
-        writer
-            .write_request(&WireRequest::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from("50000.0"),
-                Price::from("50001.0"),
-                Quantity::from("1.0"),
-                Quantity::from("1.0"),
-                200u64.into(),
-                201u64.into(),
-            )))
-            .await
-            .unwrap();
-
-        let mut seen_orders_query = false;
-        let mut trade_ids = Vec::new();
-        let logs = loop {
-            match reader.read_reply().await.unwrap().expect("reply") {
-                WireReply::Query { id, query } => {
-                    assert!(matches!(query, StrategyQuery::Orders { .. }));
-                    seen_orders_query = true;
-                    writer
-                        .write_request(&WireRequest::QueryResult {
-                            id,
-                            result: StrategyQueryResult::Ok {
-                                data: serde_json::json!([]),
-                            },
-                        })
-                        .await
-                        .unwrap();
-                }
-                WireReply::Trade { id, trade, .. } => {
-                    trade_ids.push(id);
-                    assert!(matches!(trade, StrategyTrade::Limit { .. }));
-                }
-                WireReply::Completed { logs } => break logs,
-                other => panic!("unexpected reply: {other:?}"),
-            }
-        };
-        assert!(seen_orders_query);
-        assert_eq!(trade_ids.len(), 1);
-        assert!(logs.contains(&"orders_ok:0".to_owned()), "logs={logs:?}");
-
-        for id in trade_ids {
-            writer
-                .write_request(&WireRequest::TradeResult {
-                    id,
-                    result: StrategyTradeResult::Ok {
-                        data: serde_json::json!({ "ok": true }),
-                        dependency_succeeded: true,
-                    },
-                })
-                .await
-                .unwrap();
-            match reader.read_reply().await.unwrap().expect("Completed") {
-                WireReply::Completed { logs } => assert!(logs.contains(&"limit_ok".to_owned())),
-                other => panic!("expected Completed, got {other:?}"),
-            }
+    // v3 host runs binary StepBatch -> StepDone with trades + book + timer + mark_funding.
+    let (_, mut child, mut reader, mut writer) = spawn_runner(&strategy_path, "v3-host").await;
+    match reader.read_reply().await.unwrap() {
+        Some(WireReply::Ready { callbacks, .. }) => {
+            assert_eq!(callbacks.timer_ms, Some(100));
+            assert!(callbacks.mark_funding);
+            assert!(callbacks.quote);
         }
-
-        writer.write_request(&WireRequest::Stop).await.unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        writer
-            .write_request(&WireRequest::FinishStop)
-            .await
-            .unwrap();
-        let _ = reader.read_reply().await.unwrap();
-        assert!(
-            timeout(Duration::from_secs(3), child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
+        other => panic!("Expected Ready, got {other:?}"),
     }
+    writer
+        .write_request(&WireRequest::Start {
+            session: Session::all(instrument_id),
+            bar_type: None,
+            indicator_bars: BTreeMap::new(),
+            bar_type_table: Vec::new(),
+            initial_params: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    reader.sync_context(writer.context());
+    assert_eq!(
+        reader.read_reply().await.unwrap(),
+        Some(WireReply::StepDone {
+            trades: Vec::new(),
+            logs: Vec::new(),
+        })
+    );
+
+    let batch = StepBatch {
+        timer_now_ms: Some(1_700_000_000_100),
+        book_snapshots: vec![BookSnapshot {
+            instrument_id,
+            bids: vec![(50000.0, 2.5), (49999.0, 5.0)],
+            asks: vec![(50001.0, 1.5)],
+            ts_ms: 1_700_000_000_100,
+        }],
+        mark_funding: vec![MarkFundingEvent {
+            instrument_id,
+            mark_price: 50000.5,
+            index_price: 50000.2,
+            funding_rate: 0.0001,
+            next_funding_ts_ms: 0,
+            ts_event_ns: 1_700_000_000_100_000_000,
+        }],
+        quotes: vec![QuoteTick::new(
+            instrument_id,
+            Price::from("50000.0"),
+            Price::from("50001.0"),
+            Quantity::from("1.0"),
+            Quantity::from("1.0"),
+            200u64.into(),
+            201u64.into(),
+        )],
+        ..StepBatch::default()
+    };
+    writer
+        .write_request(&WireRequest::StepBatch(Box::new(batch)))
+        .await
+        .unwrap();
+
+    let mut seen_orders_query = false;
+    let (trades, logs) = loop {
+        match reader.read_reply().await.unwrap().expect("reply") {
+            WireReply::Query { id, query } => {
+                assert!(matches!(query, StrategyQuery::Orders { .. }));
+                seen_orders_query = true;
+                writer
+                    .write_request(&WireRequest::QueryResult {
+                        id,
+                        result: StrategyQueryResult::Ok {
+                            data: serde_json::json!([]),
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            WireReply::StepDone { trades, logs } => break (trades, logs),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    };
+    assert!(seen_orders_query);
+    assert_eq!(trades.len(), 1);
+    assert!(trades[0].cloid.starts_with('S'));
+    match &trades[0].trade {
+        StrategyTrade::Limit {
+            price,
+            ttl_ms,
+            client_order_id,
+            ..
+        } => {
+            assert_eq!(price, "49900");
+            assert_eq!(*ttl_ms, Some(5000));
+            assert_eq!(client_order_id.as_deref(), Some(trades[0].cloid.as_str()));
+        }
+        other => panic!("expected Limit, got {other:?}"),
+    }
+    assert!(logs.contains(&"timer:1700000000100:50000".to_owned()), "logs={logs:?}");
+    assert!(logs.contains(&"mark:50000.5:0.0001".to_owned()), "logs={logs:?}");
+    assert!(logs.contains(&"orders_ok:0".to_owned()), "logs={logs:?}");
+
+    writer.write_request(&WireRequest::Stop).await.unwrap();
+    let _ = reader.read_reply().await.unwrap();
+    writer
+        .write_request(&WireRequest::FinishStop)
+        .await
+        .unwrap();
+    let _ = reader.read_reply().await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 // Helper to spawn real `velo-runner` strategy-host and perform handshake.
@@ -491,8 +525,12 @@ async fn spawn_runner(
     let mut got = [0u8; WIRE_TOKEN_BYTES];
     conn.read_exact(&mut got).await.unwrap();
     assert_eq!(got, token);
-    let version = if ns_suffix == "legacy-host" { 1 } else { 2 };
-    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x56, version])
+    let preface = if ns_suffix == "legacy-host" {
+        [0x56, 2]
+    } else {
+        PREFACE
+    };
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &preface)
         .await
         .unwrap();
     let (rh, wh) = tokio::io::split(conn);
@@ -502,85 +540,6 @@ async fn spawn_runner(
         AsyncWireReader::new(rh),
         AsyncWireWriter::new(wh),
     )
-}
-
-#[tokio::test]
-async fn subprocess_ignores_previous_session_receipt_when_id_is_reused() {
-    use tokio::io::AsyncWriteExt as _;
-    use velo_command::{
-        strategy::StrategyTradeResult,
-        strategy_wire::{Session, encode_request_frame},
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("restart.ts");
-    fs::write(
-        &path,
-        r#"export default {
-        on_start(ctx) {
-            ctx.trade.market({side:"BUY", amount:"1"}).then(n => ctx.log("receipt:"+n));
-        }
-    }"#,
-    )
-    .unwrap();
-    let mut old_frame = Vec::new();
-    for session_id in [1, 2] {
-        let (_, mut child, mut reader, mut writer) =
-            spawn_runner(&path, &format!("restart-{session_id}")).await;
-        assert!(matches!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Ready { .. })
-        ));
-        let mut session = Session::all("BTC-USD-PERP.HYPERLIQUID".into());
-        session.session_id = session_id;
-        writer
-            .write_request(&WireRequest::Start {
-                session,
-                bar_type: None,
-                indicator_bars: BTreeMap::new(),
-                bar_type_table: vec![],
-                initial_params: BTreeMap::new(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Trade { id: 1, .. })
-        ));
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Completed { logs: vec![] })
-        );
-        let result = |n: i32| WireRequest::TradeResult {
-            id: 1,
-            result: StrategyTradeResult::Ok {
-                data: n.into(),
-                dependency_succeeded: true,
-            },
-        };
-        if session_id == 1 {
-            encode_request_frame(&mut old_frame, &result(42), writer.context_mut()).unwrap();
-            child.kill().await.unwrap();
-            continue;
-        }
-        // Simulate a delayed old frame just before the current settlement.
-        let mut valid = Vec::new();
-        encode_request_frame(&mut valid, &result(43), writer.context_mut()).unwrap();
-        let mut pipe = writer.into_inner();
-        pipe.write_all(&old_frame).await.unwrap();
-        pipe.write_all(&valid).await.unwrap();
-        pipe.flush().await.unwrap();
-        assert_eq!(
-            timeout(Duration::from_secs(5), reader.read_reply())
-                .await
-                .unwrap()
-                .unwrap(),
-            Some(WireReply::Completed {
-                logs: vec!["receipt:43".to_owned()]
-            })
-        );
-        drop(pipe);
-        child.kill().await.unwrap();
-    }
 }
 
 #[tokio::test]
@@ -681,9 +640,7 @@ async fn indicator_aliases_are_validated_before_ready() {
             );
             writer
                 .write_request(&WireRequest::Start {
-                    session: velo_command::strategy_wire::Session::all(
-                        "BTC-USD-PERP.HYPERLIQUID".into(),
-                    ),
+                    session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
                     bar_type_table: vec![],
@@ -691,12 +648,13 @@ async fn indicator_aliases_are_validated_before_ready() {
                 })
                 .await
                 .unwrap();
+            reader.sync_context(writer.context());
             let started = timeout(Duration::from_secs(5), reader.read_reply())
                 .await
                 .unwrap()
                 .unwrap();
             assert!(
-                matches!(started, Some(WireReply::Completed { .. })),
+                matches!(started, Some(WireReply::StepDone { .. })),
                 "{i} {started:?}"
             );
         } else {

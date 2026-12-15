@@ -48,7 +48,6 @@ use super::{
 pub(crate) struct SizingInputs {
     pub balance: Option<Decimal>,
     pub position: Option<(OrderSide, Decimal)>,
-    pub position_id: Option<nautilus_model::identifiers::PositionId>,
 }
 
 impl LiveNodeContext {
@@ -115,7 +114,6 @@ impl LiveNodeContext {
         Ok(SizingInputs {
             balance,
             position,
-            position_id: local.map(|(_, id)| id),
         })
     }
 

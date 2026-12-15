@@ -25,7 +25,7 @@ use velo_command::{
 };
 use velod::{
     bridge::{
-        BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry,
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
     live_host::{LiveNodeContext, LiveNodeHost},
@@ -108,18 +108,21 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
 
                     // 3. Hot-plug a VeloStrategyBridge via Controller inside Paper LiveNode!
                     let sid = StrategyId::from("VELO-PAPER-S1");
-                    let (mkt_tx, mut mkt_rx) = mpsc::channel(32);
+                    let mb = velod::bridge::MarketMailbox::new(vec![btc_id]);
                     let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
                     let bridge = VeloStrategyBridge::new_live(
                         sid,
                         BridgeSubscriptions {
                             instrument_id: btc_id,
+                            extra_instruments: vec![],
                             quotes: true,
                             trades: false,
                             book_deltas: false,
                             bar_types: vec![],
+                            mark_funding: false,
+                            timer_ms: None,
                         },
-                        mkt_tx,
+                        mb.clone(),
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate.clone(),
@@ -132,13 +135,18 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     assert_eq!(msgbus::exact_subscriber_count_quotes(quote_topic), 2);
 
                     // Strategy receives live fixture quote stream
-                    let q = timeout(Duration::from_secs(3), mkt_rx.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    assert!(
-                        matches!(q, BridgeMarketEvent::Quote(qt) if qt.instrument_id == btc_id)
-                    );
+                    let q = timeout(Duration::from_secs(3), async {
+                        loop {
+                            let mut batch = velo_command::strategy_wire::StepBatch::default();
+                            if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
+                                return batch.quotes.pop().unwrap();
+                            }
+                            mb.notified().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(q.instrument_id, btc_id);
 
                     // Strategy submits market buy -> fills via SimulatedExchange with isolated PositionId!
                     let order = OrderAny::Market(MarketOrder::new(
@@ -225,28 +233,31 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     let eth_id = eth.id();
     let eth_topic = get_quotes_topic(eth_id);
     let make_bridge = |strategy_id, quotes| {
-        let (market_tx, market_rx) = mpsc::channel(32);
+        let mb = velod::bridge::MarketMailbox::new(vec![eth_id]);
         let (exec_tx, _) = mpsc::unbounded_channel();
         let bridge = VeloStrategyBridge::new_live(
             strategy_id,
             BridgeSubscriptions {
                 instrument_id: eth_id,
+                extra_instruments: vec![],
                 quotes,
                 trades: false,
                 book_deltas: false,
                 bar_types: vec![],
+                mark_funding: false,
+                timer_ms: None,
             },
-            market_tx,
+            mb.clone(),
             exec_tx,
             BridgeLiveWaiters::new(),
             ctx.risk_gate(),
             BridgeTelemetry::default(),
         );
-        (bridge, market_rx)
+        (bridge, mb)
     };
 
     let batch_id = StrategyId::from("VELO-PAPER-BATCH");
-    let (bridge, mut market_rx) = make_bridge(batch_id, false);
+    let (bridge, market_mb) = make_bridge(batch_id, false);
     ctx.attach_strategy(bridge).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 0);
     assert_eq!(ctx.data_engine.borrow().subscribed_quotes(), [btc_id]);
@@ -266,10 +277,8 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
     let first_id = ClientOrderId::from(receipt.orders[0].client_order_id.as_str());
     let second_id = ClientOrderId::from(receipt.orders[1].client_order_id.as_str());
-    assert!(matches!(
-        market_rx.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    let mut empty_batch = velo_command::strategy_wire::StepBatch::default();
+    assert!(!market_mb.drain_into_batch(&mut empty_batch));
 
     ctx.remove_strategy(&batch_id).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
@@ -316,7 +325,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
 
     // The BTC observer was removed first. For ETH, release the desk first.
     let observer_id = StrategyId::from("VELO-PAPER-OBSERVER");
-    let (observer, mut observer_rx) = make_bridge(observer_id, true);
+    let (observer, observer_mb) = make_bridge(observer_id, true);
     ctx.attach_strategy(observer).unwrap();
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 2);
     ctx.controller
@@ -328,10 +337,18 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
         0
     );
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
-    let update = timeout(Duration::from_secs(3), observer_rx.recv())
-        .await
-        .expect("Desk cleanup stopped the ETH observer");
-    assert!(matches!(update, Some(BridgeMarketEvent::Quote(q)) if q.instrument_id == eth_id));
+    let update = timeout(Duration::from_secs(3), async {
+        loop {
+            let mut batch = velo_command::strategy_wire::StepBatch::default();
+            if observer_mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
+                return batch.quotes.pop().unwrap();
+            }
+            observer_mb.notified().await;
+        }
+    })
+    .await
+    .expect("Desk cleanup stopped the ETH observer");
+    assert_eq!(update.instrument_id, eth_id);
     timeout(Duration::from_secs(3), async {
         while ctx.data_engine.borrow().subscribed_quotes() != [eth_id] {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -407,7 +424,7 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         .execute_manual_command(&over_cmd, Some("BTC"))
                         .await
                         .expect_err("Paper opening exceeding max_market_exposure must be rejected");
-                    assert_eq!(err.code, "risk_limit_exceeded", "got: {err:?}");
+                    assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
 
                     // 3. Also verify Paper batch IOC partial fill + canceled remainder (Fix 3):
                     //    FixtureDataClient quotes ask_size = 2.0 BTC; submitting a 2.5 BTC IOC
@@ -415,18 +432,21 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                     //    `canceled == 1`, `filled == 0`, `OrderBatchOutcome::Canceled(report)`
                     //    with `filled_qty == 2.0 < quantity == 2.5`!
                     let sid = StrategyId::from("VELO-PAPER-IOC-BATCH");
-                    let (mkt_tx, _mkt_rx) = mpsc::channel(32);
+                    let mb = velod::bridge::MarketMailbox::new(vec![btc_id]);
                     let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
                     let bridge = VeloStrategyBridge::new_live(
                         sid,
                         BridgeSubscriptions {
                             instrument_id: btc_id,
+                            extra_instruments: vec![],
                             quotes: false,
                             trades: false,
                             book_deltas: false,
                             bar_types: vec![],
+                            mark_funding: false,
+                            timer_ms: None,
                         },
-                        mkt_tx,
+                        mb,
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate.clone(),
@@ -695,4 +715,224 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
             .unwrap();
         })
         .await;
+}
+
+
+#[test]
+fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget() {
+    let _guard = PAPER_NODE_LOCK.blocking_lock();
+    use velo_command::strategy::{StrategyBatchModifyLeg, StrategyTimeInForce, StrategyTrade};
+
+    let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(local.run_until(async {
+                let host = LiveNodeHost::build_paper(
+                    TraderId::from("TRADER-PAPER-HFT"),
+                    Venue::from("HYPERLIQUID"),
+                    Money::new(100_000.0, Currency::USDC()),
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                host.run_hosted(move |ctx| async move {
+                    ctx.wait_until_running(Duration::from_secs(5)).await?;
+                    let btc = ctx.resolve_instrument("BTC").unwrap();
+                    let eth = ctx.resolve_instrument("ETH").unwrap();
+                    let btc_id = btc.id();
+                    let eth_id = eth.id();
+
+                    // Mount ONE multi-instrument HFT strategy subscribed to BOTH BTC and ETH via MarketMailbox.
+                    let sid = StrategyId::from("VELO-PAPER-HFT-MM");
+                    let mb = velod::bridge::MarketMailbox::new(vec![btc_id, eth_id]);
+                    let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
+                    let bridge = VeloStrategyBridge::new_live(
+                        sid,
+                        BridgeSubscriptions {
+                            instrument_id: btc_id,
+                            extra_instruments: vec![eth_id],
+                            quotes: true,
+                            trades: false,
+                            book_deltas: false,
+                            bar_types: vec![],
+                            mark_funding: false,
+                            timer_ms: Some(50),
+                        },
+                        mb.clone(),
+                        exec_tx,
+                        BridgeLiveWaiters::new(),
+                        ctx.risk_gate(),
+                        BridgeTelemetry::default(),
+                    );
+                    ctx.attach_strategy(bridge).unwrap();
+
+                    // Verify mailbox receives quotes & book snapshots for BOTH BTC and ETH!
+                    let mut seen_btc = false;
+                    let mut seen_eth = false;
+                    let mut seen_snap = false;
+                    timeout(Duration::from_secs(3), async {
+                        while !(seen_btc && seen_eth && seen_snap) {
+                            let mut batch = velo_command::strategy_wire::StepBatch::default();
+                            if mb.drain_into_batch(&mut batch) {
+                                for q in &batch.quotes {
+                                    if q.instrument_id == btc_id {
+                                        seen_btc = true;
+                                    } else if q.instrument_id == eth_id {
+                                        seen_eth = true;
+                                    }
+                                }
+                                if !batch.book_snapshots.is_empty() {
+                                    seen_snap = true;
+                                }
+                            } else {
+                                mb.notified().await;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("multi-instrument MarketMailbox did not receive both BTC & ETH quotes + book snapshot");
+
+                    // Fire-and-Forget place two resting BTC quotes + one ETH hedge quote with deterministic cloids.
+                    for (inst, cloid, side, px) in [
+                        (&btc, "SHFT-1", OrderSide::Buy, "48000.0"),
+                        (&btc, "SHFT-2", OrderSide::Sell, "52000.0"),
+                        (&eth, "SHFT-3", OrderSide::Buy, "2800.0"),
+                    ] {
+                        ctx.dispatch_strategy_trade_fire_and_forget(
+                            sid,
+                            &StrategyTrade::Limit {
+                                instrument_id: inst.id(),
+                                side,
+                                amount: "0.0100".into(),
+                                price: px.into(),
+                                tif: Some(StrategyTimeInForce::Gtc),
+                                sl: None,
+                                tp: None,
+                                reduce_only: false,
+                                ttl_ms: Some(10_000),
+                                client_order_id: Some(cloid.into()),
+                            },
+                            inst,
+                        )
+                        .expect("fire-and-forget limit dispatch should succeed");
+                    }
+
+                    // Wait for all 3 orders to be Accepted via exec_rx.
+                    let mut accepted = std::collections::HashSet::new();
+                    timeout(Duration::from_secs(3), async {
+                        while accepted.len() < 3 {
+                            if let Some(StrategyExecutionEvent::OrderAccepted(ev)) = exec_rx.recv().await {
+                                accepted.insert(ev.client_order_id.to_string());
+                            }
+                        }
+                    })
+                    .await
+                    .expect("all 3 multi-instrument fire-and-forget orders must be accepted");
+                    assert!(accepted.contains("SHFT-1"));
+                    assert!(accepted.contains("SHFT-2"));
+                    assert!(accepted.contains("SHFT-3"));
+
+                    // Issue TWO consecutive BatchModify calls back-to-back WITHOUT waiting for first ACK
+                    // (verifies atomic BatchModify + unlocked VecDeque ModifyChain pipelining!).
+                    ctx.dispatch_strategy_trade_fire_and_forget(
+                        sid,
+                        &StrategyTrade::BatchModify {
+                            instrument_id: btc_id,
+                            modifies: vec![
+                                StrategyBatchModifyLeg {
+                                    order_id: "SHFT-1".into(),
+                                    price: Some("48100.0".into()),
+                                    amount: None,
+                                },
+                                StrategyBatchModifyLeg {
+                                    order_id: "SHFT-2".into(),
+                                    price: Some("51900.0".into()),
+                                    amount: None,
+                                },
+                            ],
+                            ttl_ms: Some(5_000),
+                        },
+                        &btc,
+                    )
+                    .expect("first BatchModify must succeed");
+
+                    ctx.dispatch_strategy_trade_fire_and_forget(
+                        sid,
+                        &StrategyTrade::BatchModify {
+                            instrument_id: btc_id,
+                            modifies: vec![
+                                StrategyBatchModifyLeg {
+                                    order_id: "SHFT-1".into(),
+                                    price: Some("48200.0".into()),
+                                    amount: None,
+                                },
+                                StrategyBatchModifyLeg {
+                                    order_id: "SHFT-2".into(),
+                                    price: Some("51800.0".into()),
+                                    amount: None,
+                                },
+                            ],
+                            ttl_ms: Some(5_000),
+                        },
+                        &btc,
+                    )
+                    .expect("second pipelined BatchModify (ModifyChain) must not be rejected");
+
+                    // Wait until both resting BTC orders reflect the final pipelined prices.
+                    let cid1 = ClientOrderId::from("SHFT-1");
+                    let cid2 = ClientOrderId::from("SHFT-2");
+                    timeout(Duration::from_secs(3), async {
+                        loop {
+                            let ok = {
+                                let cache = ctx.cache.borrow();
+                                let p1 = cache.order(&cid1).and_then(|o| o.price());
+                                let p2 = cache.order(&cid2).and_then(|o| o.price());
+                                p1 == Some(Price::from("48200.0"))
+                                    && p2 == Some(Price::from("51800.0"))
+                            };
+                            if ok {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("pipelined BatchModify final prices did not converge");
+
+                    // Clean up via BatchCancel fire-and-forget.
+                    ctx.dispatch_strategy_trade_fire_and_forget(
+                        sid,
+                        &StrategyTrade::BatchCancel {
+                            instrument_id: btc_id,
+                            order_ids: vec!["SHFT-1".into(), "SHFT-2".into()],
+                        },
+                        &btc,
+                    )
+                    .expect("BatchCancel must succeed");
+
+                    ctx.remove_strategy(&sid).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }));
+        let _ = tx.blocking_send(res.map_err(|p| {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "panic in multi-instrument HFT test".to_owned())
+        }));
+    });
+    if let Err(msg) = rx.blocking_recv().unwrap() {
+        panic!("Paper multi-instrument HFT MM test panicked: {msg}");
+    }
 }

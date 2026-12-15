@@ -447,7 +447,7 @@ fn cli_surface_preserves_option_a_and_validates_opt_guards() {
 #[test]
 fn holdout_total_and_partial_failures_report_explicit_status_exit_code_and_human_output() {
     let dir = tempfile::tempdir().unwrap();
-    let holdout_start_ns = (T0 + 24_000) * 1_000_000;
+    let holdout_start_ms = T0 + 24_000;
 
     // 1. Total holdout failure: every top-K trial throws only in the holdout window.
     let total_strat = dir.path().join("total_holdout_fail.ts");
@@ -457,14 +457,14 @@ fn holdout_total_and_partial_failures_report_explicit_status_exit_code_and_human
             r#"
 import {{ VeloStrategy }} from "@velo/strategy-sdk";
 
-const HOLDOUT_START_NS = {holdout_start_ns}n;
+const HOLDOUT_START_MS = {holdout_start_ms};
 let entered = false;
 export default VeloStrategy({{
   params: {{
     bias: {{ type: "integer", default: 1, min: 1, max: 3 }},
   }},
   on_quote(ctx, q) {{
-    if (BigInt(q.ts_event) >= HOLDOUT_START_NS) {{
+    if (q.ts_event >= HOLDOUT_START_MS) {{
       throw new Error("holdout_only_boom");
     }}
     if (entered) return;
@@ -587,7 +587,7 @@ export default VeloStrategy({{
             r#"
 import {{ VeloStrategy }} from "@velo/strategy-sdk";
 
-const HOLDOUT_START_NS = {holdout_start_ns}n;
+const HOLDOUT_START_MS = {holdout_start_ms};
 let entered = false;
 export default VeloStrategy({{
   params: {{
@@ -595,7 +595,7 @@ export default VeloStrategy({{
   }},
   on_quote(ctx, q) {{
     const b = ctx.params.bias as number;
-    if (BigInt(q.ts_event) >= HOLDOUT_START_NS && b === 2) {{
+    if (q.ts_event >= HOLDOUT_START_MS && b === 2) {{
       throw new Error("partial_holdout_boom");
     }}
     if (entered) return;
