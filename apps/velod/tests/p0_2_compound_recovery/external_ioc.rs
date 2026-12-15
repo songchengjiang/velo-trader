@@ -293,8 +293,20 @@ async fn both_orders(
     fills: Vec<Value>,
     expected: usize,
 ) {
+    // Keep the last status and the complete history visible simultaneously.
+    let status = rows.last().unwrap().clone();
     for _ in 0..2 {
-        venue.external_ioc(json!(rows), fills.clone());
+        venue.ioc_observations(status.clone(), rows.clone(), fills.clone());
+        let direct = daemon.account_command("query order 72222 for BTC").await;
+        if expected == 0 {
+            assert_eq!(direct.unwrap_err().code, "invalid_snapshot");
+        } else {
+            let Some(ExchangeResult::OrderStatus(Some(report))) = direct.unwrap() else {
+                panic!("missing order")
+            };
+            assert_eq!(report.order_status, OrderStatus::Canceled);
+            assert_eq!(report.filled_qty.as_decimal(), quantity("0.007"));
+        }
         for cmd in ["query history for BTC", "query history"] {
             history(daemon, cmd, expected).await;
         }
@@ -565,4 +577,184 @@ async fn history_rechecks_recent_and_clipped_page_evidence() {
             daemon.crash();
         }
     }
+}
+
+#[tokio::test]
+async fn earliest_close_bounds_fills_even_with_a_later_identical_notice() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    let t = now_ms() - 1000;
+    let last = terminal(t, true, A);
+    let mut early = last.clone();
+    early["statusTimestamp"] = json!(t + 5);
+    let mut rows = vec![early, last.clone()];
+    let mut fills = legs(t, true, A);
+    both_orders(&venue, &daemon, rows.clone(), fills.clone(), 0).await;
+    fills[1]["time"] = json!(t + 5);
+    both_orders(&venue, &daemon, rows.clone(), fills.clone(), 1).await;
+    // A surplus trade after the first terminal cannot be silently dropped
+    // even if enough volume was already executed exactly at the boundary.
+    fills.push(legs(t, true, A).remove(1));
+    fills[2]["tid"] = json!(99555);
+    fills[2]["hash"] = json!(format!("0x{:064x}", 99555));
+    both_orders(&venue, &daemon, rows.clone(), fills, 0).await;
+    rows[0]["status"] = json!("open");
+    rows[0]["order"]["sz"] = json!("0.007");
+    both_orders(&venue, &daemon, rows, legs(t, true, A), 1).await;
+    venue.ioc_observations(last, vec![], legs(t, true, A));
+    assert_eq!(
+        daemon
+            .command("query order 72222 for BTC")
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_snapshot"
+    );
+    assert!(cached_fills(&daemon).await.is_empty());
+    assert_sends(&venue, 0, 0);
+    daemon.crash();
+}
+
+#[tokio::test]
+async fn paired_order_and_history_require_the_limit_at_execution() {
+    for buy in [true, false] {
+        let case = Case::new();
+        let venue = Venue::new(case.root()).await;
+        let daemon = case.spawn(&venue, &[]).await;
+        connect(&daemon, &case.db_path()).await;
+        let t = now_ms() - 500;
+        let last = terminal(t, buy, A);
+        let better = if buy { "48000" } else { "49000" };
+        let worse = if buy { "49000" } else { "48000" };
+        let mut before = last.clone();
+        before["status"] = json!("open");
+        before["order"]["sz"] = json!("0.010");
+        before["statusTimestamp"] = json!(t);
+        let mut amended = before.clone();
+        amended["order"]["sz"] = json!("0.007");
+        amended["statusTimestamp"] = json!(t + 5);
+        for (first, px, at, ok) in [
+            (better, "48500", 1, 0),
+            (better, better, 1, 1),
+            (worse, worse, 1, 1),
+            (better, worse, 1, 0),
+            (better, "48500", 5, 0),
+            (better, better, 5, 1),
+            (worse, worse, 5, 0),
+        ] {
+            before["order"]["limitPx"] = json!(first);
+            let mut fills = legs(t, buy, A);
+            fills[0]["px"] = json!(px);
+            fills[0]["time"] = json!(t + at);
+            both_orders(
+                &venue,
+                &daemon,
+                vec![before.clone(), amended.clone(), last.clone()],
+                fills,
+                ok,
+            )
+            .await;
+        }
+        daemon.crash();
+    }
+}
+
+#[tokio::test]
+async fn reused_oid_projects_only_the_matching_venue_lifetime() {
+    let case = Case::new();
+    let venue = Venue::new(case.root()).await;
+    let daemon = case.spawn(&venue, &[]).await;
+    connect(&daemon, &case.db_path()).await;
+    let ExchangeResult::Order(local) = exchange(&daemon, BUY).await else {
+        panic!()
+    };
+    let cid = local.client_order_id.unwrap();
+    let oid = local.venue_order_id.to_string().parse::<u64>().unwrap();
+    let wire = deterministic_cloid_hex(cid);
+    let ledger = format!("query ledger order {oid} for BTC");
+    until("bound",||async{matches!(exchange(&daemon,&ledger).await,ExchangeResult::OrderStatus(Some(r)) if r.client_order_id==Some(cid)).then_some(())}).await;
+    daemon.command("cancel all for BTC").await.unwrap();
+    venue.order_update(oid);
+    let local = until("canceled", || async {
+        match exchange(&daemon, &ledger).await {
+            ExchangeResult::OrderStatus(Some(row)) if row.order_status == OrderStatus::Canceled => {
+                Some(row)
+            }
+            _ => None,
+        }
+    })
+    .await;
+    let pre = venue.counts();
+    let current = local.ts_accepted.as_millis();
+    let mut active = terminal(current, true, &wire);
+    active["order"]["oid"] = json!(oid);
+    active["order"]["tif"] = json!("Gtc");
+    active["order"]["reduceOnly"] = json!(false);
+    active["order"]["limitPx"] = json!("49000");
+    let direct = format!("query order {oid} for BTC");
+    for start in [current - 60_000, current - 11, current + 11] {
+        let mut other = terminal(start, true, A);
+        other["order"]["oid"] = json!(oid);
+        other["order"]["cloid"] = Value::Null;
+        let mut trades = legs(start, true, A);
+        for trade in &mut trades {
+            trade["cloid"] = Value::Null;
+        }
+        trades.extend(legs(current, true, &wire));
+        for trade in &mut trades {
+            trade["oid"] = json!(oid);
+        }
+        let mut history = vec![active.clone(), other.clone()];
+        if start == current - 11 {
+            // A delayed cancellation reminder for the old IOC arrives
+            // after the GTC's fills. It cannot swallow their lifetime.
+            let mut reminder = other.clone();
+            reminder["statusTimestamp"] = json!(current + 12);
+            history.push(reminder);
+        }
+        for status in [&other, &active] {
+            history.reverse();
+            trades.reverse();
+            venue.ioc_observations(status.clone(), history.clone(), trades.clone());
+            let ExchangeResult::OrderStatus(Some(order)) = exchange(&daemon, &direct).await else {
+                panic!()
+            };
+            let expected = (status["order"]["timestamp"] == current).then_some(cid);
+            assert_eq!(order.client_order_id, expected);
+            let Some(ExchangeResult::OrderHistory(rows)) =
+                daemon.account_command("query history").await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert_eq!(
+                    row.client_order_id,
+                    (row.ts_accepted.as_millis() == current).then_some(cid)
+                );
+            }
+            for cmd in ["query fills", "query fills for BTC"] {
+                let Some(ExchangeResult::Fills(rows)) = daemon.account_command(cmd).await.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(rows.len(), 4);
+                for row in rows {
+                    assert_eq!(
+                        row.client_order_id,
+                        (current..=current + 10)
+                            .contains(&row.ts_event.as_millis())
+                            .then_some(cid)
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(pre.order_attempts, venue.counts().order_attempts);
+    assert_eq!(pre.cancel_attempts, venue.counts().cancel_attempts);
+    assert!(cached_fills(&daemon).await.is_empty());
+    assert_eq!(pending_orders(&daemon).await.total, 0);
+    daemon.crash();
 }

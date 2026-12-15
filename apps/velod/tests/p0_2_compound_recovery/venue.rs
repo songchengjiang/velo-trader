@@ -96,6 +96,7 @@ struct Ledger {
     order_status_override: Option<Order>,
     historical_sample: Vec<Value>,
     external_ioc: Option<(Value, Vec<Value>)>,
+    ioc_status: Option<Value>,
     overlap_conflict: Option<bool>,
     fills: BTreeMap<u64, Value>,
     fill_fee: &'static str,
@@ -315,6 +316,12 @@ impl Ledger {
     }
 
     fn info(&mut self, request: &Value) -> Value {
+        if let Some(status) = &self.ioc_status
+            && request["type"] == "orderStatus"
+            && request["oid"] == status["order"]["oid"]
+        {
+            return json!({"status":"order","order":status});
+        }
         if let Some((order, fills)) = &self.external_ioc {
             match request["type"].as_str() {
                 Some("orderStatus") if request["oid"] == order["order"]["oid"] => {
@@ -543,6 +550,7 @@ impl Venue {
             order_status_override: None,
             historical_sample: vec![],
             external_ioc: None,
+            ioc_status: None,
             overlap_conflict: None,
             fills: BTreeMap::new(),
             fill_fee: "0.0",
@@ -635,7 +643,15 @@ impl Venue {
     }
 
     pub fn external_ioc(&self, order: Value, fills: Vec<Value>) {
-        self.ledger.lock().unwrap().external_ioc = Some((order, fills));
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.ioc_status = None;
+        ledger.external_ioc = Some((order, fills));
+    }
+
+    pub fn ioc_observations(&self, status: Value, history: Vec<Value>, fills: Vec<Value>) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.ioc_status = Some(status);
+        ledger.external_ioc = Some((Value::Array(history), fills));
     }
 
     pub fn clip_ioc_history(&self, oid: u64, rows: usize, omit_order: bool) {

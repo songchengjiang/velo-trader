@@ -64,6 +64,7 @@ fn order_query_error(err: velo_venues::VenueError) -> CommandError {
 
 struct IocEvidence {
     interval: std::ops::RangeInclusive<u64>,
+    closed_at: u64,
     side: Option<OrderSide>,
     limits: Vec<(u64, Price)>,
     activation: Option<u64>,
@@ -80,6 +81,7 @@ impl IocEvidence {
                 .activation
                 .is_some_and(|at| fill.ts_event.as_millis() < at)
             || !self.interval.contains(&fill.ts_event.as_millis())
+            || fill.ts_event.as_millis() > self.closed_at
         {
             return Err(CommandError::new(
                 "invalid_snapshot",
@@ -89,6 +91,10 @@ impl IocEvidence {
         // Missing CLOIDs neither contradict a known ID nor grant ownership.
         // Remember the first value even if the order itself had no CLOID.
         if let Some(id) = fill.client_order_id {
+            let id = self
+                .local
+                .filter(|cid| same_ioc_id(*cid, id, self.local))
+                .unwrap_or(id);
             let expected = *self.client_id.get_or_insert(id);
             if !same_ioc_id(expected, id, self.local) {
                 return Err(CommandError::new(
@@ -364,24 +370,56 @@ impl LiveNodeContext {
         reports: &mut [OrderView],
         scope: Option<InstrumentId>,
     ) -> Result<(), CommandError> {
+        self.resolve_orders(reports, scope).await?;
+        // No borrow across I/O. A callback may have superseded the OID
+        // mapping or updated a recovered IOC while evidence was in flight.
+        for view in reports {
+            if let Some(local) = &view.binding {
+                let current = self.bound_report(
+                    local.instrument_id,
+                    local.venue_order_id,
+                    local.client_order_id,
+                    local.order_side,
+                );
+                if !current.is_some_and(|r| {
+                    r.client_order_id == local.client_order_id
+                        && r.ts_accepted == local.ts_accepted
+                        && r.ts_last == local.ts_last
+                        && r.quantity == local.quantity
+                        && r.filled_qty == local.filled_qty
+                        && r.order_status == local.order_status
+                }) {
+                    return Err(CommandError::new(
+                        "invalid_snapshot",
+                        "Order binding changed during query",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn resolve_orders(
+        &self,
+        reports: &mut [OrderView],
+        scope: Option<InstrumentId>,
+    ) -> Result<(), CommandError> {
         let mut unresolved = Vec::new();
         for view in reports {
+            let binding = view.alias();
             let row = &mut view.report;
-            let mut binding = None;
-            if view.unique_lifetime
-                && let Some(local) = self.bound_report(
-                    row.instrument_id,
-                    row.venue_order_id,
-                    row.client_order_id,
-                    row.order_side,
-                )
+            if let Some(local) = &view.binding
+                && row.client_order_id.is_some()
             {
-                binding = local.client_order_id;
                 row.client_order_id = binding;
-                // The venue's IOC leg can be clipped to the executable quantity.
-                // The reconciled order has the original amount and booked trades.
-                if local.reduce_only && local.time_in_force == TimeInForce::Ioc {
-                    *row = local;
+                // A clipped local leg needs its reconciled quantity. Do not
+                // substitute a local order for an unrelated exchange report.
+                if row.reduce_only
+                    && row.time_in_force == TimeInForce::Ioc
+                    && local.reduce_only
+                    && local.time_in_force == TimeInForce::Ioc
+                {
+                    *row = local.clone();
                     continue;
                 }
             }
@@ -391,12 +429,7 @@ impl LiveNodeContext {
             if row.order_status == OrderStatus::Filled
                 || (row.order_status == OrderStatus::Canceled && !row.filled_qty.is_zero())
             {
-                unresolved.push((
-                    row,
-                    binding,
-                    std::mem::take(&mut view.limits),
-                    view.activation,
-                ));
+                unresolved.push(view);
             }
         }
         if unresolved.is_empty() {
@@ -410,7 +443,8 @@ impl LiveNodeContext {
             .await
             .map_err(|e| CommandError::new("invalid_snapshot", e))?;
         let mut external = Vec::new();
-        for (row, binding, limits, activation) in unresolved {
+        for view in unresolved {
+            let row = &mut view.report;
             if row.client_order_id.is_some_and(|id| {
                 pending.orders.iter().any(|intent| {
                     intent.instrument.as_deref() == Some(row.instrument_id.to_string().as_str())
@@ -425,7 +459,7 @@ impl LiveNodeContext {
                 row.filled_qty = Quantity::zero(row.quantity.precision);
                 row.cancel_reason = Some("execution_unverified".into());
             } else if row.reduce_only && row.time_in_force == TimeInForce::Ioc {
-                external.push((row, binding, limits, activation));
+                external.push(view);
             }
         }
         if external.is_empty() {
@@ -437,17 +471,26 @@ impl LiveNodeContext {
         // Never feed these display-only rows to the intent or execution ledger.
         let (mut start, mut end) = (u64::MAX, 0);
         let mut windows = HashMap::new();
-        for (row, binding, limits, activation) in &mut external {
+        for view in &mut external {
+            let row = &view.report;
             let first = row.ts_accepted.as_millis();
-            let last = row.ts_last.as_millis();
+            let mut last = row.ts_last.as_millis();
+            // A delayed repeat cannot extend this observation over a
+            // subsequent lifetime, including a different type of order.
+            if let Some(next) = view.next_acceptance {
+                last = last.min(next.saturating_sub(1));
+            }
             let key = (row.instrument_id, row.venue_order_id);
             let evidence = IocEvidence {
+                // Read through the last notice to detect contradictory late
+                // trades. Only the first terminal can close this interval.
                 interval: first..=last,
+                closed_at: view.closed_at.unwrap_or(last),
                 side: row.order_side,
-                limits: std::mem::take(limits),
-                activation: *activation,
+                limits: std::mem::take(&mut view.limits),
+                activation: view.activation,
                 client_id: row.client_order_id,
-                local: *binding,
+                local: view.alias(),
                 traded: Decimal::ZERO,
             };
             if first == 0 || first > last {
@@ -494,12 +537,16 @@ impl LiveNodeContext {
                     })?;
             }
         }
-        for (row, _, _, _) in external {
-            let actual = windows[&(row.instrument_id, row.venue_order_id)]
+        for view in external {
+            let row = &mut view.report;
+            let evidence = windows[&(row.instrument_id, row.venue_order_id)]
                 .iter()
                 .find(|e| *e.interval.start() == row.ts_accepted.as_millis())
-                .expect("registered order interval")
-                .traded;
+                .expect("registered order interval");
+            let actual = evidence.traded;
+            if evidence.local.is_some() && evidence.client_id == evidence.local {
+                row.client_order_id = evidence.local;
+            }
             row.filled_qty = Quantity::from_decimal_dp(actual, row.quantity.precision)
                 .ok()
                 .filter(|q| {
@@ -532,14 +579,58 @@ impl LiveNodeContext {
         if !self.live_execution_enabled {
             return Ok(self.query_order_from_cache(id));
         }
-        let ext = self.require_extension(self.primary_venue)?;
-        let result = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_status(id))
-            .await
-            .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
-            .map_err(order_query_error)?;
-        let mut views = self.order_views(result.into_iter().collect(), scope)?;
-        self.normalize_orders(&mut views, scope).await?;
-        Ok(views.pop().map(|view| view.report))
+        // One deadline for the status, at most one history snapshot and
+        // the shared fill proof. Never issue one request per amendment.
+        timeout(VENUE_QUERY_TIMEOUT, async {
+            let ext = self.require_extension(self.primary_venue)?;
+            let Some(status) = ext
+                .query_order_status(id)
+                .await
+                .map_err(order_query_error)?
+            else {
+                return Ok(None);
+            };
+            self.check_account_row(status.account_id, status.instrument_id, scope)?;
+            let accepted = status.ts_accepted;
+            let instrument = status.instrument_id;
+            let oid = status.venue_order_id;
+            let terminal_ioc = status.reduce_only
+                && status.time_in_force == TimeInForce::Ioc
+                && (status.order_status == OrderStatus::Filled
+                    || (status.order_status == OrderStatus::Canceled
+                        && !status.filled_qty.is_zero()));
+            let mut rows = Vec::new();
+            if terminal_ioc
+                || self
+                    .bound_report(instrument, oid, status.client_order_id, status.order_side)
+                    .is_some()
+            {
+                rows = ext
+                    .query_order_history(Some(instrument))
+                    .await
+                    .map_err(order_query_error)?;
+                rows.retain(|r| r.instrument_id == instrument && r.venue_order_id == oid);
+                if terminal_ioc && !rows.iter().any(|r| r.ts_accepted == accepted) {
+                    return Err(CommandError::new(
+                        "invalid_snapshot",
+                        "Missing order history for IOC execution",
+                    ));
+                }
+            }
+            rows.push(status);
+            let mut views = self.order_views(rows, Some(instrument))?;
+            views.retain(|view| view.report.ts_accepted == accepted);
+            if views.len() != 1 {
+                return Err(CommandError::new(
+                    "invalid_snapshot",
+                    "Ambiguous order lifetime",
+                ));
+            }
+            self.normalize_orders(&mut views, Some(instrument)).await?;
+            Ok(views.pop().map(|view| view.report))
+        })
+        .await
+        .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
     }
 
     pub(super) async fn query_order_history(
@@ -578,22 +669,54 @@ impl LiveNodeContext {
             return Ok(self.query_fills_from_cache(scope, start, end));
         }
         let ext = self.require_extension(self.primary_venue)?;
-        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_fills(scope, start, end))
-            .await
-            .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))?
-            .map_err(venue_err_to_cmd)?;
+        // Only an already bound OID could need an alias. One history
+        // request covers every such key, including account-wide queries.
+        let (mut rows, views) = timeout(VENUE_QUERY_TIMEOUT, async {
+            let rows = ext
+                .query_fills(scope, start, end)
+                .await
+                .map_err(venue_err_to_cmd)?;
+            let mut keys = HashSet::new();
+            for fill in &rows {
+                self.check_account_row(fill.account_id, fill.instrument_id, scope)?;
+                if self
+                    .cache
+                    .borrow()
+                    .client_order_id(&fill.venue_order_id)
+                    .is_some()
+                {
+                    keys.insert((fill.instrument_id, fill.venue_order_id));
+                }
+            }
+            let mut views = HashMap::new();
+            if !keys.is_empty() {
+                let mut history = ext
+                    .query_order_history(scope)
+                    .await
+                    .map_err(order_query_error)?;
+                history.retain(|r| keys.contains(&(r.instrument_id, r.venue_order_id)));
+                for view in self.order_views(history, scope)? {
+                    if view.alias().is_some() {
+                        views.insert(
+                            (view.report.instrument_id, view.report.venue_order_id),
+                            view,
+                        );
+                    }
+                }
+            }
+            Ok::<_, CommandError>((rows, views))
+        })
+        .await
+        .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))??;
         // A duplicate can be the only row with an ID. Check all rows before
         // deciding which one to display, within the canonical instrument.
         let mut clients = HashMap::new();
         for row in &mut rows {
-            self.check_account_row(row.account_id, row.instrument_id, scope)?;
-            if let Some(local) = self.bound_report(
-                row.instrument_id,
-                row.venue_order_id,
-                row.client_order_id,
-                Some(row.order_side),
-            ) {
-                row.client_order_id = local.client_order_id;
+            if let Some(cid) = views
+                .get(&(row.instrument_id, row.venue_order_id))
+                .and_then(|view| view.fill_alias(row))
+            {
+                row.client_order_id = Some(cid);
             }
             if let Some(id) = row.client_order_id {
                 let key = (row.instrument_id, row.venue_order_id, row.trade_id);

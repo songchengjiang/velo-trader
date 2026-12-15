@@ -136,7 +136,10 @@ struct MockVenueState {
     bbo_tx: tokio::sync::broadcast::Sender<Value>,
     twap_seen: std::sync::atomic::AtomicBool,
     fail_twap_history: std::sync::atomic::AtomicBool,
-    twap_fail_count: AtomicU64,
+    fail_fast: std::sync::atomic::AtomicBool,
+    hold_twap: std::sync::atomic::AtomicBool,
+    twap_waiting: tokio::sync::Notify,
+    release_twap: tokio::sync::Notify,
     hold_post_twap_ch: std::sync::atomic::AtomicBool,
     release_ch: tokio::sync::Notify,
 }
@@ -157,7 +160,10 @@ impl MockVenueState {
             bbo_tx,
             twap_seen: std::sync::atomic::AtomicBool::new(false),
             fail_twap_history: std::sync::atomic::AtomicBool::new(false),
-            twap_fail_count: AtomicU64::new(0),
+            fail_fast: std::sync::atomic::AtomicBool::new(false),
+            hold_twap: std::sync::atomic::AtomicBool::new(false),
+            twap_waiting: tokio::sync::Notify::new(),
+            release_twap: tokio::sync::Notify::new(),
             hold_post_twap_ch: std::sync::atomic::AtomicBool::new(false),
             release_ch: tokio::sync::Notify::new(),
         })
@@ -386,11 +392,19 @@ async fn spawn_mock_http_server(
                         json!(list)
                     }
                     "twapHistory" => {
+                        if state.hold_twap.load(Ordering::SeqCst) {
+                            state.twap_waiting.notify_one();
+                            state.release_twap.notified().await;
+                        }
                         if state.fail_twap_history.load(Ordering::SeqCst) {
-                            state.twap_fail_count.fetch_add(1, Ordering::SeqCst);
                             let body = r#"{"error":"simulated twapHistory outage"}"#;
+                            let status = if state.fail_fast.load(Ordering::SeqCst) {
+                                "400 Bad Request"
+                            } else {
+                                "500 Internal Server Error"
+                            };
                             let resp = format!(
-                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
@@ -5423,6 +5437,15 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
 
 #[test]
 fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
+    resume_parked_chase(false);
+}
+
+#[test]
+fn resume_overlapping_retry_defers_chase_and_rejects_opening_until_ready() {
+    resume_parked_chase(true);
+}
+
+fn resume_parked_chase(overlap: bool) {
     let _guard = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -5526,7 +5549,6 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
         // rebuild its RiskAdmissionGate reservation, and re-peg cleanly on a BBO move!
         state.twap_seen.store(false, Ordering::SeqCst);
         state.fail_twap_history.store(true, Ordering::SeqCst);
-        state.twap_fail_count.store(0, Ordering::SeqCst);
         state.received_actions.lock().unwrap().clear();
 
         let host = LiveNodeHost::build(&registry, make_cfg("TRADER-RESREC-S2")).unwrap();
@@ -5556,16 +5578,6 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             mgr.attach_context(&ctx);
             mgr.recover_from_db().await.unwrap();
 
-            // Wait until the watcher has failed multiple times and entered the 1s-2s retry
-            // backoff so `reconcile_lock` is guaranteed free when `Action::Resume` runs.
-            timeout(Duration::from_secs(5), async {
-                while state_s2.twap_fail_count.load(Ordering::SeqCst) < 3 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("watcher did not enter retry backoff after twapHistory outage");
-
             // 1. Run `Action::Halt` while parked in `WaitingForReconciliation`.
             let halt_cmd = parse_command("halt").unwrap();
             ctx.execute_manual_command(&halt_cmd, None)
@@ -5581,14 +5593,46 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
             assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
 
-            // 2. Restore `twapHistory` and immediately run `Action::Resume` — `Action::Resume`
-            //    acquires `reconcile_lock`, completes venue reconciliation while `paused == true`,
-            //    preserves the parked `Paused` parent, then clears `paused` and restores it!
+            // Wait on the same single-flight operation, not an HTTP request
+            // counter. The future returns *after* a failed snapshot and unlock.
+            // Keep the initial 500 outage. For the barrier request return a
+            // non-retriable response, so the watcher's next attempt is not
+            // already queued behind a sequence of transport retries.
+            state_s2.fail_fast.store(true, Ordering::SeqCst);
+            let failure = timeout(Duration::from_secs(5), ctx.reconcile_account_recovery())
+                .await.expect("outage snapshot did not finish").unwrap_err();
+            assert!(failure.contains("twapHistory"), "{failure}");
+            assert!(!state_s2.twap_seen.load(Ordering::SeqCst));
+            if overlap {
+                // Hold the next watcher retry inside the account snapshot.
+                state_s2.hold_twap.store(true, Ordering::SeqCst);
+                timeout(Duration::from_secs(5), state_s2.twap_waiting.notified())
+                    .await.expect("watcher did not retry the failed snapshot");
+            }
             state_s2.fail_twap_history.store(false, Ordering::SeqCst);
             let resume_cmd = parse_command("resume").unwrap();
             ctx.execute_manual_command(&resume_cmd, None)
                 .await
                 .expect("resume completing reconciliation must succeed");
+
+            if overlap {
+                use velo_command::protocol::RecoveryState;
+                assert_eq!(ctx.recovery_status().state, RecoveryState::WaitingForReconciliation);
+                assert_eq!(mgr.awaiting_startup_reconcile_count(), 1);
+                let open = parse_command("limit buy 0.010 at 49000").unwrap();
+                let blocked = ctx.execute_manual_command(&open, Some("BTC")).await.unwrap_err();
+                assert_eq!(blocked.code, "reconciliation_required");
+                assert!(state_s2.received_actions.lock().unwrap().is_empty());
+                assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+                assert!(!state_s2.twap_seen.load(Ordering::SeqCst));
+                state_s2.hold_twap.store(false, Ordering::SeqCst);
+                state_s2.release_twap.notify_one();
+                timeout(Duration::from_secs(5), async {
+                    while ctx.recovery_status().state != RecoveryState::Ready {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("retry did not complete");
+            }
 
             assert_eq!(
                 ctx.recovery_status().state,

@@ -142,6 +142,9 @@ struct MockVenueState {
     user_fills: Mutex<Vec<Value>>,
     // When enabled, model the account-wide rolling window and track inclusive range reads.
     fill_ranges: Mutex<Option<Vec<(u64, u64)>>>,
+    hold_trade_evidence: AtomicBool,
+    evidence_started: tokio::sync::Notify,
+    release_evidence: tokio::sync::Notify,
     active_extra_hip3_dex: Mutex<Option<(String, String)>>,
     all_dexs_ws_count: AtomicU64,
     reject_all_dexs_ws: AtomicBool,
@@ -203,6 +206,9 @@ impl MockVenueState {
             historical_orders: Mutex::new(Vec::new()),
             user_fills: Mutex::new(Vec::new()),
             fill_ranges: Mutex::new(None),
+            hold_trade_evidence: AtomicBool::new(false),
+            evidence_started: tokio::sync::Notify::new(),
+            release_evidence: tokio::sync::Notify::new(),
             active_extra_hip3_dex: Mutex::new(None),
             all_dexs_ws_count: AtomicU64::new(0),
             reject_all_dexs_ws: AtomicBool::new(false),
@@ -665,7 +671,13 @@ async fn spawn_mock_http_server(
                                 .collect(),
                         )
                     }
-                    "userFills" => Value::Array(state.user_fills.lock().unwrap().clone()),
+                    "userFills" => {
+                        if state.hold_trade_evidence.swap(false, Ordering::SeqCst) {
+                            state.evidence_started.notify_one();
+                            state.release_evidence.notified().await;
+                        }
+                        Value::Array(state.user_fills.lock().unwrap().clone())
+                    }
                     "userFillsByTime" | "userFunding" => {
                         json!([])
                     }

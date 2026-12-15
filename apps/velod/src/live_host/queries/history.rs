@@ -6,7 +6,10 @@ pub(super) struct OrderView {
     pub report: OrderStatusReport,
     pub limits: Vec<(u64, Price)>,
     pub activation: Option<u64>,
-    pub unique_lifetime: bool,
+    // The display timestamp may be a repeat, not a new execution window.
+    pub closed_at: Option<u64>,
+    pub next_acceptance: Option<u64>,
+    pub binding: Option<OrderStatusReport>,
 }
 
 fn conflict(oid: VenueOrderId) -> CommandError {
@@ -36,7 +39,67 @@ fn priority(status: OrderStatus) -> u8 {
     }
 }
 
+impl OrderView {
+    pub(super) fn alias(&self) -> Option<ClientOrderId> {
+        self.binding.as_ref()?.client_order_id
+    }
+
+    pub(super) fn fill_alias(&self, fill: &FillReport) -> Option<ClientOrderId> {
+        let cid = self.alias()?;
+        let row = &self.report;
+        let at = fill.ts_event.as_millis();
+        if Some(fill.order_side) != row.order_side
+            || at < row.ts_accepted.as_millis()
+            || self.closed_at.is_some_and(|end| at > end)
+            || self.activation.is_some_and(|start| at < start)
+            || row.client_order_id.or(fill.client_order_id).is_none()
+            || [row.client_order_id, fill.client_order_id]
+                .into_iter()
+                .flatten()
+                .any(|id| !same_ioc_id(cid, id, Some(cid)))
+        {
+            return None;
+        }
+        Some(cid)
+    }
+}
+
 impl LiveNodeContext {
+    fn binding_fits(&self, local: &OrderStatusReport, rows: &[OrderStatusReport]) -> bool {
+        // Replayed orders are initialized *now*. Their reconciliation
+        // acceptance carries the actual venue timestamp. Using init_event
+        // as the start would silently detach pre-restart executions.
+        if let Some(cid) = local.client_order_id
+            && let Some(order) = self.cache.borrow().order(&cid)
+            // The execution adapter can synthesize a reconciliation
+            // acceptance for a live WS acknowledgement too.
+            && order.init_event().reconciliation
+            && let Some(accepted) = order.events().iter().find_map(|event| match event {
+                nautilus_model::events::OrderEventAny::Accepted(e)
+                    if e.reconciliation && e.venue_order_id == local.venue_order_id =>
+                {
+                    Some(e.ts_event)
+                }
+                _ => None,
+            })
+        {
+            return rows.iter().any(|r| r.ts_accepted == accepted);
+        }
+        // A live acknowledgement can carry a local timestamp. It can
+        // veto a stale alias outside the adapter's reconnect disorder
+        // allowance, never establish ownership or time an execution.
+        const DISORDER_MS: u64 = 30_000;
+        let first = rows[0].ts_accepted.as_millis();
+        let end = rows
+            .iter()
+            .filter(|r| r.order_status.is_closed())
+            .map(|r| r.ts_last.as_millis())
+            .min();
+        end.is_none_or(|t| t.saturating_add(DISORDER_MS) >= local.ts_accepted.as_millis())
+            && (!local.order_status.is_closed()
+                || first <= local.ts_last.as_millis().saturating_add(DISORDER_MS))
+    }
+
     pub(super) fn order_views(
         &self,
         rows: Vec<OrderStatusReport>,
@@ -56,47 +119,69 @@ impl LiveNodeContext {
             // order. A newer status timestamp alone never starts a lifetime.
             group.sort_by_key(|r| (r.ts_accepted, r.ts_last));
             let mut start = 0;
-            let mut end = group[0].ts_last;
-            let mut closed = false;
-            for index in 0..group.len() {
-                if closed && group[index].ts_accepted > end {
-                    views.push(self.select_order(&mut group[start..index], false)?);
+            let mut closed_at = None;
+            let mut segments = Vec::new();
+            for (index, row) in group.iter().enumerate() {
+                if closed_at.is_some_and(|end| row.ts_accepted > end) {
+                    segments.push(start..index);
                     start = index;
-                    closed = false;
+                    closed_at = None;
                 }
-                let row = &group[index];
-                end = end.max(row.ts_last);
-                closed |= row.order_status.is_closed();
+                if row.order_status.is_closed() {
+                    closed_at =
+                        Some(closed_at.map_or(row.ts_last, |end: UnixNanos| end.min(row.ts_last)));
+                }
             }
-            views.push(self.select_order(&mut group[start..], start == 0)?);
+            segments.push(start..group.len());
+
+            let first = &group[0];
+            let candidate =
+                self.bound_report(first.instrument_id, first.venue_order_id, None, None);
+            let mut claimed = false;
+            for range in &segments {
+                let rows = &mut group[range.clone()];
+                let binding = candidate.as_ref().filter(|local| {
+                    let Some(cid) = local.client_order_id else {
+                        return false;
+                    };
+                    let explicit = rows.iter().any(|r| {
+                        r.client_order_id
+                            .is_some_and(|id| same_ioc_id(cid, id, Some(cid)))
+                    });
+                    // With no parent ID only an explicit matching fill can
+                    // establish the alias, and never across reused OIDs.
+                    let absent = rows.iter().all(|r| r.client_order_id.is_none());
+                    rows[0].order_side == local.order_side
+                        && (explicit || (absent && segments.len() == 1))
+                        && self.binding_fits(local, rows)
+                });
+                if binding.is_some() && claimed {
+                    return Err(conflict(rows[0].venue_order_id));
+                }
+                claimed |= binding.is_some();
+                let mut view = Self::select_order(rows, binding.cloned())?;
+                view.next_acceptance = group.get(range.end).map(|r| r.ts_accepted.as_millis());
+                views.push(view);
+            }
         }
         Ok(views)
     }
 
     fn select_order(
-        &self,
         rows: &mut [OrderStatusReport],
-        unique_lifetime: bool,
+        binding: Option<OrderStatusReport>,
     ) -> Result<OrderView, CommandError> {
         rows.sort_by_key(|r| (r.ts_last, priority(r.order_status), r.client_order_id));
         let mut limits = Vec::new();
         let mut observed = None;
         let mut activation = None;
+        let local = binding.as_ref().and_then(|r| r.client_order_id);
         let ioc = rows
             .iter()
             .any(|r| r.reduce_only && r.time_in_force == TimeInForce::Ioc);
-        if ioc {
-            let last = rows.last().unwrap();
-            let oid = last.venue_order_id;
-            let local = if unique_lifetime && rows.len() > 1 {
-                self.bound_report(last.instrument_id, oid, None, last.order_side)
-                    .and_then(|r| r.client_order_id)
-            } else {
-                None
-            };
-            let mut closed = None;
-            let mut previous = None;
-            let mut template = None;
+        let last = rows.last().unwrap();
+        let oid = last.venue_order_id;
+        if ioc || local.is_some() {
             for row in rows.iter() {
                 if row.order_side != last.order_side || row.ts_accepted > row.ts_last {
                     return Err(conflict(oid));
@@ -111,7 +196,13 @@ impl LiveNodeContext {
                         return Err(conflict(oid));
                     }
                 }
-
+            }
+        }
+        if ioc {
+            let mut closed = None;
+            let mut previous = None;
+            let mut template = None;
+            for row in rows.iter() {
                 // Only an observed activation links a trigger template to
                 // another order type. A template can have no size or TIF.
                 if conditional(row.order_type)
@@ -201,7 +292,7 @@ impl LiveNodeContext {
             .max_by_key(|r| (r.filled_qty, priority(r.order_status), r.ts_last))
             .unwrap()
             .clone();
-        if ioc {
+        if ioc || local.is_some() {
             report.client_order_id = observed;
         }
         if conditional(report.order_type) {
@@ -224,7 +315,13 @@ impl LiveNodeContext {
             report,
             limits,
             activation,
-            unique_lifetime,
+            next_acceptance: None,
+            closed_at: rows
+                .iter()
+                .filter(|r| r.order_status.is_closed())
+                .map(|r| r.ts_last.as_millis())
+                .min(),
+            binding,
         })
     }
 }

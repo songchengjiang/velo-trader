@@ -1086,6 +1086,37 @@ fn external_ioc_alias_requires_current_account_and_both_cache_directions() {
                         .filled_qty()
                         .is_zero()
                 );
+                if case == "bound" {
+                    // Supersede the reverse mapping *after* history has been
+                    // checked but before the evidence request can complete.
+                    state.hold_trade_evidence.store(true, Ordering::SeqCst);
+                    let query = parse_command("query history for BTC").unwrap();
+                    let replacement = VenueOrderId::from("86000");
+                    let (result, ()) =
+                        tokio::join!(ctx.execute_manual_command(&query, None), async {
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                state.evidence_started.notified(),
+                            )
+                            .await
+                            .expect("evidence request");
+                            ctx.cache
+                                .borrow_mut()
+                                .add_venue_order_id(&cid, &replacement, true)
+                                .unwrap();
+                            state.release_evidence.notify_one();
+                        });
+                    assert_eq!(result.unwrap_err().code, "invalid_snapshot");
+                    assert_eq!(ctx.cache.borrow().venue_order_id(&cid), Some(&replacement));
+                    assert!(
+                        ctx.cache
+                            .borrow()
+                            .order(&cid)
+                            .unwrap()
+                            .filled_qty()
+                            .is_zero()
+                    );
+                }
             }
             assert!(
                 ctx.try_pending_orders_async()
