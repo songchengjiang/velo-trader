@@ -43,7 +43,8 @@ use velod::bridge::{
 use crate::replay_manager::ReplayJobManager;
 
 use super::{
-    CALLBACK_TIMEOUT, SubprocessBacktestStepHandler, SupervisorBackend, VeloStrategySupervisor,
+    CALLBACK_TIMEOUT, SupervisorBackend, VeloStrategySupervisor,
+    backtest_handler::SubprocessBacktestStepHandler,
     execution::{dispatch_strategy_trade_fire_and_forget, offline_paper_fixture_default_quote},
     process::{
         build_strategy_host_command, collect_whitelisted_host_env, complete_host_handshake,

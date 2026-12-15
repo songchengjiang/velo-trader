@@ -162,9 +162,6 @@ pub struct SubprocessBacktestStepHandler {
     finished: bool,
 }
 
-#[allow(dead_code)]
-pub type TsBacktestStepHandler = SubprocessBacktestStepHandler;
-
 impl SubprocessBacktestStepHandler {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn spawn_and_start_with_controls(
@@ -188,7 +185,7 @@ impl SubprocessBacktestStepHandler {
         Self::finish_start_inner(staged, runtime, handshake, strategy_id, instruments, roles, status_tx, paused, cancel.as_deref(), control_rx)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub(super) fn finish_start_from_handshake(
         staged: StagedStrategy, runtime: tokio::runtime::Runtime, handshake: WireHostHandshake,

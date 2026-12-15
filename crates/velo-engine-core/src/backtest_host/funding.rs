@@ -3,7 +3,11 @@
 use super::*;
 use anyhow::{Context, Result, ensure};
 use nautilus_common::cache::Cache;
-use nautilus_model::accounts::AccountAny;
+use nautilus_model::{
+    accounts::AccountAny,
+    data::{FundingRateUpdate, MarkPriceUpdate},
+    types::Price,
+};
 use serde_json::{Value, json};
 
 pub const HOUR_MS: u64 = 3_600_000;
@@ -145,6 +149,7 @@ pub(super) struct FundingClock {
     plan: FundingPlan,
     instruments: Vec<InstrumentId>,
     next_ms: Cell<u64>,
+    emitted_mf_ms: Cell<Option<u64>>,
     end_ms: u64,
     pub disabled: bool,
     pub total: Cell<Decimal>,
@@ -172,15 +177,66 @@ impl FundingClock {
             plan: plan.unwrap_or_default(),
             instruments,
             next_ms: Cell::new(cfg.from_ms),
+            emitted_mf_ms: Cell::new(None),
             end_ms,
             total: Cell::new(Decimal::ZERO),
             journal: Rc::default(),
         })
     }
 
+    /// Publishes historical mark-price & funding-rate updates from the `FundingPlan`
+    /// onto Nautilus `msgbus` so strategies subscribed to `on_mark_funding` work identically
+    /// in Backtest, Replay, Paper, and Live.
+    fn emit_mark_funding_through(&self, through_ms: u64) {
+        if self.plan.periods.is_empty() {
+            return;
+        }
+        let prev = self.emitted_mf_ms.get();
+        let mut to_emit = Vec::new();
+        let mut max_ms = prev.unwrap_or(0);
+        for (&(_, id), row) in &self.plan.periods {
+            if row.event_ms > through_ms || row.event_ms >= self.end_ms {
+                continue;
+            }
+            if prev.is_some_and(|p| row.event_ms <= p) {
+                continue;
+            }
+            max_ms = max_ms.max(row.event_ms);
+            to_emit.push((id, row.event_ms, row.oracle_price, row.hourly_rate));
+        }
+        if to_emit.is_empty() {
+            return;
+        }
+        self.emitted_mf_ms.set(Some(max_ms));
+        for (id, event_ms, oracle_px, hourly_rate) in to_emit {
+            let Ok(ms_i64) = i64::try_from(event_ms) else { continue };
+            let Some(ts) = UnixNanos::from_millis_checked(ms_i64) else { continue };
+            if let Some(px) = oracle_px {
+                let dp = self.cache.borrow().instrument(&id).map(Instrument::price_precision);
+                if let Some(dp) = dp
+                    && let Ok(price) = Price::from_decimal_dp(px, dp)
+                {
+                    let topic = msgbus::switchboard::get_mark_price_topic(id);
+                    msgbus::publish_mark_price(topic, &MarkPriceUpdate::new(id, price, ts, ts));
+                }
+            }
+            if let Some(rate) = hourly_rate {
+                let next_ns = i64::try_from(event_ms.saturating_add(HOUR_MS))
+                    .ok()
+                    .and_then(UnixNanos::from_millis_checked);
+                let topic = msgbus::switchboard::get_funding_rate_topic(id);
+                msgbus::publish_funding_rate(
+                    topic,
+                    &FundingRateUpdate::new(id, rate, Some(60), next_ns, ts, ts),
+                );
+            }
+        }
+    }
+
     /// Each call drains whole timestamp groups and retains a cursor across
     /// engine chunks. A market gap needs no fabricated quote or strategy tick.
     pub fn advance(&self, sampler: &PortfolioSampler, through_ms: u64) -> Result<()> {
+        self.emit_mark_funding_through(through_ms);
         while self.next_ms.get() < self.end_ms && self.next_ms.get() <= through_ms {
             let cursor = self.next_ms.get();
             // A sparse stream may start years after the requested lower

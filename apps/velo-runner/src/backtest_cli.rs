@@ -59,30 +59,32 @@ enum Commands {
 pub struct SimArgs {
     #[arg(long = "prob-fill-on-limit", default_value_t = 1.0, value_name = "PROB")] pub prob_fill_on_limit: f64,
     #[arg(long = "prob-slippage", default_value_t = 0.0, value_name = "PROB")] pub prob_slippage: f64,
-    #[arg(long = "latency-insert-ms", default_value_t = 0, value_name = "MS")] pub latency_insert_ms: u64,
-    #[arg(long = "latency-update-ms", default_value_t = 0, value_name = "MS")] pub latency_update_ms: u64,
-    #[arg(long = "latency-cancel-ms", default_value_t = 0, value_name = "MS")] pub latency_cancel_ms: u64,
+    #[arg(long = "submit-latency-ms", alias = "latency-insert-ms", default_value_t = 0, value_name = "MS")] pub submit_latency_ms: u64,
+    #[arg(long = "latency-update-ms", value_name = "MS")] pub latency_update_ms: Option<u64>,
+    #[arg(long = "cancel-latency-ms", alias = "latency-cancel-ms", value_name = "MS")] pub cancel_latency_ms: Option<u64>,
     #[arg(long = "maker-fee", allow_hyphen_values = true, value_parser = any_decimal, value_name = "DEC")] pub maker_fee: Option<Decimal>,
     #[arg(long = "taker-fee", value_parser = non_negative_decimal, value_name = "DEC")] pub taker_fee: Option<Decimal>,
-    #[arg(long = "default-leverage", value_parser = positive_decimal, value_name = "DEC")] pub default_leverage: Option<Decimal>,
-    #[arg(long = "trade-execution", default_value_t = false)] pub trade_execution: bool,
+    #[arg(long = "leverage", alias = "default-leverage", value_parser = positive_decimal, value_name = "DEC")] pub default_leverage: Option<Decimal>,
+    #[arg(long = "trade-execution", default_value_t = true, action = clap::ArgAction::Set)] pub trade_execution: bool,
+    #[arg(long = "no-trade-execution", default_value_t = false)] pub no_trade_execution: bool,
     #[arg(long = "verify-hash", default_value_t = false)] pub verify_hash: bool,
 }
 
 impl SimArgs {
     pub fn to_sim_params(&self, seed: u64) -> SimExecutionParams {
         let d = SimExecutionParams::default();
+        let cancel_latency_ms = self.cancel_latency_ms.unwrap_or(self.submit_latency_ms);
         SimExecutionParams {
             prob_fill_on_limit: self.prob_fill_on_limit,
             prob_slippage: self.prob_slippage,
             random_seed: (seed != 0).then_some(seed),
-            latency_insert_ms: self.latency_insert_ms,
-            latency_update_ms: self.latency_update_ms,
-            latency_cancel_ms: self.latency_cancel_ms,
+            latency_insert_ms: self.submit_latency_ms,
+            latency_update_ms: self.latency_update_ms.unwrap_or(cancel_latency_ms),
+            latency_cancel_ms: cancel_latency_ms,
             maker_fee: self.maker_fee.unwrap_or(d.maker_fee),
             taker_fee: self.taker_fee.unwrap_or(d.taker_fee),
             default_leverage: self.default_leverage.unwrap_or(d.default_leverage),
-            trade_execution: self.trade_execution,
+            trade_execution: self.trade_execution && !self.no_trade_execution,
         }
     }
 }

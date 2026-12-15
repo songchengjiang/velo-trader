@@ -163,16 +163,14 @@ impl ReplayJobManager {
             let mut st = self.state.lock().await;
             if let Some(idx) = st.pre_mounted.iter().position(|s| s.strategy_id == strategy_id) {
                 let mut strat = st.pre_mounted.remove(idx);
-                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-                std::thread::Builder::new().name("velo-replay-premount-ctrl".into()).spawn(move || {
+                let (strat, out) = tokio::task::spawn_blocking(move || {
                     let out = if let MountedHandler::Ready { handler, .. } = &mut strat.handler {
                         handler.poll_controls(&nautilus_common::cache::Cache::default(), 0)
                     } else { velod::bridge::BacktestStepOutput::default() };
-                    let _ = done_tx.send((strat, out));
-                }).map_err(|e| CommandError::new("strategy_control_failed", format!("Failed to spawn replay control thread: {e}")))?;
-                let (strat, out) = done_rx.await.map_err(|_| CommandError::new("strategy_control_failed", "Replay pre-mount control thread exited unexpectedly"))?;
+                    (strat, out)
+                }).await.map_err(|_| CommandError::new("strategy_control_failed", "Replay pre-mount control task exited unexpectedly"))?;
                 if let Some(faulted) = out.faulted {
-                    let _ = std::thread::Builder::new().name("velo-replay-premount-drop".into()).spawn(move || drop(strat));
+                    drop(tokio::task::spawn_blocking(move || drop(strat)));
                     return Err(CommandError::new("strategy_control_failed", faulted));
                 }
                 let pos = idx.min(st.pre_mounted.len());
@@ -194,15 +192,12 @@ impl ReplayJobManager {
             }
         };
         if let Some(mut removed) = removed_premount {
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let _ = std::thread::Builder::new().name("velo-replay-premount-stop".into()).spawn(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 if let MountedHandler::Ready { handler, .. } = &mut removed.handler {
                     handler.on_finish_with_context(Vec::new(), Vec::new());
                 }
                 drop(removed);
-                let _ = done_tx.send(());
-            });
-            let _ = done_rx.await;
+            }).await;
             return Ok(());
         }
         if let Some(handle) = active_handle { handle.detach_strategy(strategy_id).await?; }

@@ -40,7 +40,7 @@ impl Default for SimExecutionParams {
             maker_fee: HYPERLIQUID_MAKER_FEE,
             taker_fee: HYPERLIQUID_TAKER_FEE,
             default_leverage: Decimal::ONE,
-            trade_execution: false,
+            trade_execution: true,
         }
     }
 }

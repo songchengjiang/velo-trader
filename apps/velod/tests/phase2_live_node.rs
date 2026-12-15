@@ -35,8 +35,11 @@ async fn wait_for_quote(ctx: &velod::live_host::LiveNodeContext, id: InstrumentI
     .expect("timed out waiting for fixture quote");
 }
 
+static LIVE_NODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
+    let _lock = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -221,4 +224,96 @@ fn hyperliquid_live_options_default_dms_enabled_and_freshness_enforced() {
         now_ns.into(),
     );
     assert!(quote.bid_price < quote.ask_price);
+}
+
+#[test]
+fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt() {
+    let _lock = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use nautilus_model::{identifiers::Venue, types::Currency};
+    use velo_engine_core::risk_gate::RiskLimitUpdate;
+    use velo_storage::{AuditEvent, AuditLog, AuditRecord};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let audit_path = tmp.path().join("audit-paper.jsonl");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let mut host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-AUDIT"),
+            Venue::from("HYPERLIQUID"),
+            Money::new(100_000.0, Currency::USDC()),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let audit_log = AuditLog::open(&audit_path).unwrap();
+        host.ctx.audit_log = audit_log.clone();
+        host.ctx
+            .risk_gate
+            .configure(
+                RiskLimitUpdate {
+                    max_daily_loss: Some(Decimal::new(1, 2)), // 0.01 USDC so taker fee on fill triggers auto-halt!
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        host.ctx.risk_gate.on_equity_update(Decimal::from(100_000));
+
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            wait_for_quote(&ctx, InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")).await;
+
+            // 1. Place resting limit -> Submitted + Accepted, then cancel -> Canceled.
+            let limit_res = ctx
+                .execute_manual_command(&Command::parse_repl("limit buy 0.01 48000").unwrap(), Some("BTC"))
+                .await
+                .unwrap();
+            let cid = match limit_res.exchange {
+                Some(ExchangeResult::Order(o)) => o.client_order_id.unwrap().to_string(),
+                other => panic!("expected Order, got {other:?}"),
+            };
+            ctx.execute_manual_command(&Command::parse_repl(&format!("cancel {cid}")).unwrap(), Some("BTC"))
+                .await
+                .unwrap();
+
+            // 2. Execute market buy -> Submitted + Accepted + Filled -> fill updates equity (taker fee > 0.01 USDC)!
+            ctx.execute_manual_command(&Command::parse_repl("buy 0.1").unwrap(), Some("BTC"))
+                .await
+                .unwrap();
+
+            // Wait briefly for simulated fill to settle and trigger fill-time equity update.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Next opening order must trigger real-time daily-loss auto-halt!
+            let breach = ctx
+                .execute_manual_command(&Command::parse_repl("limit buy 0.01 48000").unwrap(), Some("BTC"))
+                .await
+                .unwrap_err();
+            assert_eq!(breach.code, "risk_breach_halted", "{breach:?}");
+            assert!(ctx.risk_gate.is_paused());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(audit_log);
+    }));
+
+    // Wait briefly for background OS audit writer to flush and close.
+    std::thread::sleep(Duration::from_millis(150));
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let records: Vec<AuditRecord> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderSubmitted { .. })), "missing OrderSubmitted in {records:?}");
+    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderAccepted { .. })), "missing OrderAccepted in {records:?}");
+    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderCanceled { .. })), "missing OrderCanceled in {records:?}");
+    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderFilled { .. })), "missing OrderFilled in {records:?}");
 }

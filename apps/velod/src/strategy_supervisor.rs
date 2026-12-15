@@ -23,8 +23,6 @@ mod tests;
 
 use std::time::Duration;
 
-#[allow(unused_imports)]
-pub use backtest_handler::{SubprocessBacktestStepHandler, TsBacktestStepHandler};
 pub use registry::SupervisorBackend;
 pub use supervisor::VeloStrategySupervisor;
 

@@ -31,7 +31,7 @@ use super::{
 };
 
 impl VeloStrategySupervisor {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
     pub(super) async fn start_replay_run<F>(
         &self,

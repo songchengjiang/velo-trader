@@ -1,12 +1,79 @@
 use std::{collections::HashSet, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 
+use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
-use nautilus_model::{identifiers::{InstrumentId, StrategyId}, instruments::Instrument};
+use nautilus_model::{events::{AccountState, OrderEventAny}, identifiers::{InstrumentId, StrategyId}, instruments::Instrument, orders::Order, types::Currency};
 use tokio::{sync::watch, time::{Instant, timeout}};
+use velo_storage::{AuditEvent, AuditRecord};
 
 use crate::manual_desk::MANUAL_DESK_STRATEGY_ID;
 
-use super::{LiveNodeContext, LiveNodeHost, compute_effective_reconcile_grace};
+use super::{LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription, compute_effective_reconcile_grace};
+
+const ACCOUNT_EVENT_PATTERN: &str = "events.account.*";
+
+struct AccountEventSubscription(TypedHandler<AccountState>);
+impl Drop for AccountEventSubscription {
+    fn drop(&mut self) { msgbus::unsubscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), &self.0); }
+}
+
+fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscription, AccountEventSubscription) {
+    let (audit, risk, cache, acct_id, venue) = (
+        ctx.audit_log.clone(), ctx.risk_gate.clone(), std::rc::Rc::clone(&ctx.cache), ctx.account_id, ctx.primary_venue,
+    );
+    let risk_fill = risk.clone();
+    let order_handler = TypedHandler::from(move |event: &OrderEventAny| match event {
+        OrderEventAny::Submitted(e) => {
+            let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(
+                || ("unknown".to_owned(), "0".to_owned(), None),
+                |o| (format!("{:?}", o.order_side()).to_lowercase(), o.quantity().to_string(), o.price().map(|p| p.to_string())),
+            );
+            audit.record(AuditRecord::now(AuditEvent::OrderSubmitted {
+                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(),
+                side, qty, price, strategy_id: Some(e.strategy_id.to_string()),
+            }));
+        }
+        OrderEventAny::Accepted(e) => audit.record(AuditRecord::now(AuditEvent::OrderAccepted {
+            client_order_id: e.client_order_id.to_string(), venue_order_id: e.venue_order_id.to_string(),
+            instrument_id: e.instrument_id.to_string(),
+        })),
+        OrderEventAny::Filled(e) => {
+            audit.record(AuditRecord::now(AuditEvent::OrderFilled {
+                client_order_id: e.client_order_id.to_string(), venue_order_id: e.venue_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(), last_qty: e.last_qty.to_string(),
+                last_px: e.last_px.to_string(), liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
+            }));
+            // Portfolio applies fill commissions to Cache synchronously after events.order.* handlers;
+            // sample the updated equity on the next LocalSet tick (zero blocking, exact post-fill balance).
+            let (c, r) = (std::rc::Rc::clone(&cache), risk_fill.clone());
+            tokio::task::spawn_local(async move {
+                if let Some(total) = c.borrow().account_for_venue(&venue)
+                    .and_then(|a| a.balance(Some(Currency::USDC())).copied())
+                    .map(|b| b.total.as_decimal())
+                {
+                    r.on_equity_update(total);
+                }
+            });
+        }
+        OrderEventAny::Canceled(e) => audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
+            client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: None,
+        })),
+        OrderEventAny::Rejected(e) => audit.record(AuditRecord::now(AuditEvent::OrderRejected {
+            client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
+        })),
+        _ => {}
+    });
+    let account_handler = TypedHandler::from(move |state: &AccountState| {
+        if state.account_id == acct_id
+            && let Some(bal) = state.balances.iter().find(|b| b.currency == Currency::USDC()).or_else(|| state.balances.first())
+        {
+            risk.on_equity_update(bal.total.as_decimal());
+        }
+    });
+    msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), order_handler.clone(), None);
+    msgbus::subscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), account_handler.clone(), None);
+    (OrderEventSubscription(order_handler), AccountEventSubscription(account_handler))
+}
 
 pub(super) struct WatcherGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -49,6 +116,7 @@ fn spawn_ready_watcher(
     initial_ready_tx: Option<watch::Sender<bool>>,
 ) -> WatcherGuard {
     WatcherGuard::new(tokio::task::spawn_local(async move {
+        let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
         let (mut changes, manual_sid, mut claimed) = (None, StrategyId::from(MANUAL_DESK_STRATEGY_ID), HashSet::new());
         loop {
             tokio::select! {

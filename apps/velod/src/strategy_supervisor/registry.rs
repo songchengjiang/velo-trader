@@ -8,7 +8,7 @@ use velo_command::{
 };
 use velo_engine_core::backtest_strategy_core::bounded_message;
 use velod::bridge::BridgeTelemetry;
-use crate::{local::{LiveBackendSlot, LiveSlotState, SharedLiveState}, replay_manager::ReplayJobManager};
+use crate::{local::{LiveBackendSlot, SharedLiveState}, replay_manager::ReplayJobManager};
 use super::{CONTROL_TIMEOUT, MAX_FINISHED_RUNS};
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
@@ -30,10 +30,7 @@ impl SupervisorBackend {
     }
     pub(super) fn live_slot(&self) -> Result<LiveBackendSlot, CommandError> {
         match self {
-            Self::Live { state, .. } => match &*state.borrow() {
-                LiveSlotState::Ready(slot) => Ok((**slot).clone()),
-                LiveSlotState::Unavailable(reason) => Err(error("live_node_unavailable", format!("Live node is currently unavailable ({reason})."))),
-            },
+            Self::Live { state, .. } => Ok(state.borrow().clone()),
             _ => Err(error("internal", "Expected live supervisor backend")),
         }
     }

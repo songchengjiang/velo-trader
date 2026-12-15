@@ -43,27 +43,18 @@ pub struct LiveBackendSlot {
     pub ws_action_inflight: Option<usize>,
 }
 
-#[derive(Clone)]
-pub enum LiveSlotState {
-    Ready(Box<LiveBackendSlot>),
-    #[allow(dead_code)]
-    Unavailable(String),
-}
-
-pub type SharedLiveState = Rc<RefCell<LiveSlotState>>;
+pub type SharedLiveState = Rc<RefCell<LiveBackendSlot>>;
 
 pub fn new_shared_live_state(
     ctx: LiveNodeContext,
     execute_enabled: bool,
     ws_action_inflight: Option<usize>,
 ) -> SharedLiveState {
-    Rc::new(RefCell::new(LiveSlotState::Ready(Box::new(
-        LiveBackendSlot {
-            ctx,
-            execute_enabled,
-            ws_action_inflight,
-        },
-    ))))
+    Rc::new(RefCell::new(LiveBackendSlot {
+        ctx,
+        execute_enabled,
+        ws_action_inflight,
+    }))
 }
 
 fn register_supervisor_emergency_participant(
@@ -130,10 +121,8 @@ pub async fn run_with_node_exit(
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
-    if let LocalBackend::Live { state } = &backend
-        && let LiveSlotState::Ready(slot) = &*state.borrow()
-    {
-        register_supervisor_emergency_participant(&slot.ctx, &supervisor);
+    if let LocalBackend::Live { state } = &backend {
+        register_supervisor_emergency_participant(&state.borrow().ctx, &supervisor);
     }
     let (accepting, stop_accepting) = watch::channel(());
     let (ipc_shutdown_tx, mut ipc_shutdown_rx) = watch::channel(false);
@@ -292,9 +281,8 @@ fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> 
         info.execute_enabled = false;
         info.ws_action_inflight = None;
     }
-    if let LocalBackend::Live { state } = backend
-        && let LiveSlotState::Ready(slot) = &*state.borrow()
-    {
+    if let LocalBackend::Live { state } = backend {
+        let slot = state.borrow();
         let live_venue_exec = matches!(
             info.environment,
             Environment::Testnet | Environment::Mainnet
@@ -385,15 +373,7 @@ async fn dispatch_request(
             Ok((simulated, res))
         }
         LocalBackend::Live { state } => {
-            let slot = match &*state.borrow() {
-                LiveSlotState::Ready(slot) => (**slot).clone(),
-                LiveSlotState::Unavailable(reason) => {
-                    return Err(CommandError::new(
-                        "live_node_unavailable",
-                        format!("Live node is currently unavailable ({reason})."),
-                    ));
-                }
-            };
+            let slot = state.borrow().clone();
             if environment != Environment::Paper && !slot.execute_enabled {
                 return dispatch_readonly_live(&slot.ctx, result, environment, explicit_or_session)
                     .await;

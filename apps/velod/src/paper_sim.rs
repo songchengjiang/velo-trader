@@ -10,7 +10,8 @@ use nautilus_common::{
     factories::{ClientConfig, DataClientFactory, SimulatedExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
     messages::{
-        DataEvent, ExecutionEvent, data::{SubscribeQuotes, UnsubscribeQuotes},
+        DataEvent, ExecutionEvent,
+        data::{SubscribeFundingRates, SubscribeMarkPrices, SubscribeQuotes, UnsubscribeFundingRates, UnsubscribeMarkPrices, UnsubscribeQuotes},
         execution::{BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList},
     },
     msgbus::{self, MStr, Pattern, TypedHandler},
@@ -19,7 +20,7 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::AccountAny,
-    data::{Bar, BarSpecification, BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{Bar, BarSpecification, BarType, BookOrder, Data, FundingRateUpdate, MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType, OmsType, OrderSide, PriceType, RecordFlag},
     events::AccountState, identifiers::{AccountId, ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny}, types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -257,7 +258,9 @@ impl DataClientFactory for FixtureDataClientFactory {
         Ok(Box::new(FixtureDataClient {
             client_id: ClientId::from(name), venue: cfg.venue, tick_interval: cfg.tick_interval,
             fail_connect_error: cfg.fail_connect_error.clone(), connected: AtomicBool::new(false),
-            subscribed_quotes: Arc::new(std::sync::Mutex::new(HashSet::new())), tasks: HashMap::new(),
+            subscribed_quotes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            subscribed_mark_funding: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            tasks: HashMap::new(),
         }))
     }
     fn name(&self) -> &'static str { "VELO-PAPER-FIXTURE" }
@@ -271,6 +274,7 @@ struct FixtureDataClient {
     fail_connect_error: Option<String>,
     connected: AtomicBool,
     subscribed_quotes: Arc<std::sync::Mutex<HashSet<InstrumentId>>>,
+    subscribed_mark_funding: Arc<std::sync::Mutex<HashSet<InstrumentId>>>,
     tasks: HashMap<InstrumentId, JoinHandle<()>>,
 }
 
@@ -337,17 +341,54 @@ impl DataClient for FixtureDataClient {
         let sender = get_data_event_sender();
         for inst_id in cmd.instrument_ids {
             if !self.subscribed_quotes.lock().unwrap().insert(inst_id) { continue; }
-            let (interval, tx) = (self.tick_interval, sender.clone());
+            let (interval, tx, mf_set) = (self.tick_interval, sender.clone(), Arc::clone(&self.subscribed_mark_funding));
             self.tasks.insert(inst_id, tokio::spawn(async move {
                 let mut tick = 0u64;
                 loop {
-                    let q = Self::fixture_quote(inst_id, (tick % 5) as f64, get_atomic_clock_realtime().get_time_ns());
+                    let now = get_atomic_clock_realtime().get_time_ns();
+                    let q = Self::fixture_quote(inst_id, (tick % 5) as f64, now);
                     if tx.send(DataEvent::Data(Data::Quote(q))).is_err() { break; }
+                    if mf_set.lock().unwrap().contains(&inst_id) {
+                        let next_ns = UnixNanos::from(now.as_u64().saturating_add(3_600_000_000_000));
+                        let _ = tx.send(DataEvent::Data(Data::MarkPrice(MarkPriceUpdate::new(inst_id, q.bid_price, now, now))));
+                        let _ = tx.send(DataEvent::Data(Data::FundingRate(FundingRateUpdate::new(inst_id, Decimal::new(1, 4), Some(60), Some(next_ns), now, now))));
+                    }
                     tick = tick.wrapping_add(1);
                     tokio::time::sleep(interval).await;
                 }
             }));
         }
+        Ok(())
+    }
+
+    fn subscribe_mark_prices(&mut self, cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
+        let sender = get_data_event_sender();
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let next_ns = UnixNanos::from(now.as_u64().saturating_add(3_600_000_000_000));
+        let mut set = self.subscribed_mark_funding.lock().unwrap();
+        for inst_id in cmd.instrument_ids {
+            set.insert(inst_id);
+            let q = Self::fixture_quote(inst_id, 0.0, now);
+            let _ = sender.send(DataEvent::Data(Data::MarkPrice(MarkPriceUpdate::new(inst_id, q.bid_price, now, now))));
+            let _ = sender.send(DataEvent::Data(Data::FundingRate(FundingRateUpdate::new(inst_id, Decimal::new(1, 4), Some(60), Some(next_ns), now, now))));
+        }
+        Ok(())
+    }
+
+    fn unsubscribe_mark_prices(&mut self, cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {
+        let mut set = self.subscribed_mark_funding.lock().unwrap();
+        for id in &cmd.instrument_ids { set.remove(id); }
+        Ok(())
+    }
+
+    fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
+        self.subscribed_mark_funding.lock().unwrap().extend(cmd.instrument_ids);
+        Ok(())
+    }
+
+    fn unsubscribe_funding_rates(&mut self, cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
+        let mut set = self.subscribed_mark_funding.lock().unwrap();
+        for id in &cmd.instrument_ids { set.remove(id); }
         Ok(())
     }
 
