@@ -267,7 +267,61 @@ fn spawn_ready_watcher(
             }
         }
         ready_ctx.detach_startup_reconciliation_capture();
+        if ready_ctx.live_execution_enabled && !ready_ctx.extensions.is_empty() {
+            tokio::select! {
+                biased;
+                () = wait_watcher_cancel(&mut cancel_rx) => {},
+                () = monitor_live_account(&ready_ctx) => {},
+            }
+        }
     }))
+}
+
+// The execution stream handles live events. Repair missed events and orders submitted
+// by other clients with a fresh account snapshot after reconnect and periodically.
+async fn monitor_live_account(ctx: &LiveNodeContext) {
+    let Some(gate) = ctx.connection_gate.as_ref() else {
+        return;
+    };
+    let mut changes = gate.subscribe();
+    let activity = ctx
+        .extensions
+        .get(&ctx.primary_venue)
+        .and_then(|ext| ext.account_activity());
+    let mut next = Instant::now() + Duration::from_secs(20);
+    let mut earliest = Instant::now();
+    let mut scheduled = false;
+    while ctx.is_running() {
+        tokio::select! {
+            biased;
+            changed = changes.changed() => {
+                if changed.is_err() { break; }
+                ctx.risk_gate.set_orphan_reconcile_required(true);
+                next = Instant::now();
+            }
+            () = tokio::time::sleep_until(next), if gate.state().ready => {
+                if !ctx.is_running() { break; }
+                if ctx.is_nuke_in_progress() {
+                    next = Instant::now() + Duration::from_secs(3);
+                    continue;
+                }
+                scheduled = false;
+                let ok = ctx.reconcile_account_recovery().await.is_ok();
+                let now = Instant::now();
+                earliest = now + Duration::from_secs(8);
+                next = now + Duration::from_secs(if ok { 20 } else { 3 });
+            }
+            () = async {
+                if let Some(signal) = &activity {
+                    signal.notified().await;
+                }
+            }, if activity.is_some() && !scheduled && gate.state().ready => {
+                // Coalesce a burst of split fills. Never postpone a retry or reconnect.
+                scheduled = true;
+                next = next.min(earliest.max(Instant::now() + Duration::from_millis(300)));
+            }
+        }
+    }
 }
 
 /// A running [`LiveNodeHost`] spawned onto the current `LocalSet` that can be cleanly stopped

@@ -23,7 +23,7 @@ use tokio::{
 };
 use ustr::Ustr;
 use velo_command::{
-    dsl::{Action, CompiledCommand, MarginMode},
+    dsl::{Action, CompiledCommand, MarginMode, Unit},
     ipc::MAX_FRAME_BYTES,
     protocol::{
         CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
@@ -215,19 +215,18 @@ impl LiveNodeContext {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
                             .transpose()?;
-                        let fills = self.query_fills_from_cache(
-                            inst.as_ref().map(Instrument::id),
-                            *start_ms,
-                            *end_ms,
-                        );
+                        let fills = self
+                            .query_fills(inst.as_ref().map(Instrument::id), *start_ms, *end_ms)
+                            .await?;
                         result.exchange = Some(ExchangeResult::Fills(fills));
                     }
                     "history" => {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
                             .transpose()?;
-                        let history =
-                            self.query_order_history_from_cache(inst.as_ref().map(Instrument::id));
+                        let history = self
+                            .query_order_history(inst.as_ref().map(Instrument::id))
+                            .await?;
                         result.exchange = Some(ExchangeResult::OrderHistory(history));
                     }
                     "quote" => {
@@ -236,7 +235,7 @@ impl LiveNodeContext {
                         result.quote = Some(quote);
                     }
                     "balance" | "balances" => {
-                        let account = self.query_account_from_cache()?;
+                        let account = self.query_account().await?;
                         result.exchange = Some(ExchangeResult::Account(account));
                     }
                     "positions" => {
@@ -273,7 +272,7 @@ impl LiveNodeContext {
                         let id_str = order_id.as_deref().ok_or_else(|| {
                             CommandError::new("invalid_argument", "Order ID required")
                         })?;
-                        let report = self.query_order_from_cache(id_str);
+                        let report = self.query_order_status(id_str).await?;
                         result.exchange = Some(ExchangeResult::OrderStatus(report));
                     }
                     "leverage" => {
@@ -576,6 +575,28 @@ impl LiveNodeContext {
         if live_close && is_cancelled(&cancel) {
             return Err(close_disconnected_error());
         }
+        // A second UI may have used margin or changed the position since the last
+        // background snapshot. Resolve percentage sizes from the account at planning time.
+        let percent = match &command.action {
+            Action::Market { amount, .. }
+            | Action::Limit { amount, .. }
+            | Action::Scale { amount, .. }
+            | Action::Take { amount, .. }
+            | Action::Stop {
+                amount: Some(amount),
+                ..
+            } => amount.unit == Unit::Percent,
+            _ => false,
+        };
+        let needs_position = live_close
+            || self.live_execution_enabled
+                && (matches!(
+                    command.action,
+                    Action::Protect { .. } | Action::Stop { amount: None, .. }
+                ) || percent && command.reduce_only);
+        if self.live_execution_enabled && percent && !command.reduce_only {
+            self.query_account().await?;
+        }
         let quote = if live_close {
             let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
             match cached_quote {
@@ -596,7 +617,7 @@ impl LiveNodeContext {
             .account(&self.account_id)
             .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
             .map(|m| m.as_decimal());
-        let open_pos = if live_close {
+        let open_pos = if needs_position {
             tokio::select! {
                 biased;
                 () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),

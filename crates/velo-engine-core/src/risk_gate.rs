@@ -20,7 +20,7 @@ use std::{
 };
 
 use nautilus_common::cache::Cache;
-use nautilus_core::{Params, UUID4};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TradingState},
@@ -28,6 +28,7 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
+    reports::OrderStatusReport,
 };
 use nautilus_risk::engine::RiskEngine;
 use rust_decimal::Decimal;
@@ -410,16 +411,22 @@ pub enum PositionSyncTarget {
     },
 }
 
-/// Conservative exposure reservation for an instrument whose post-`twapHistory` authoritative
-/// venue position snapshot exceeded local `Cache` during cold start or account-wide recovery
-/// retry (e.g., a TWAP filled its final slice and turned terminal between position bootstrap and
-/// `twapHistory`). Released via the same `(target, state_version)` causal snapshot rule once
-/// local `Cache` catches up to a subsequent quiescent authoritative venue snapshot.
+/// Authoritative net position when the strategy fill ledger differs from the account.
+/// This replaces the cache quantity, including on reductions, reversals and closes.
 #[derive(Clone, Debug)]
 struct StartupPositionLag {
-    reserved_qty: Decimal,
+    venue_qty: Decimal,
+    cache_qty: Decimal,
     fallback_ref_px: Decimal,
     state_version: u64,
+}
+
+/// Fully covered account positions, staged until balances and orders also succeed.
+#[derive(Debug, Default)]
+pub struct AccountPositionSync {
+    pub cache_before: HashMap<InstrumentId, Decimal>,
+    pub synced_targets: HashMap<InstrumentId, Vec<PositionSyncTarget>>,
+    pub differences: Vec<StartupPositionLagInput>,
 }
 
 /// Input describing a post-`twapHistory` authoritative position lag discovered during startup
@@ -427,7 +434,7 @@ struct StartupPositionLag {
 #[derive(Clone, Debug)]
 pub struct StartupPositionLagInput {
     pub instrument_id: InstrumentId,
-    pub lag_qty: Decimal,
+    pub venue_qty: Decimal,
     pub fallback_ref_px: Decimal,
 }
 
@@ -557,6 +564,7 @@ struct RiskGateState {
     /// Independent count of external/unattributed open orders observed on the venue by the latest
     /// authoritative account-wide open-order reconciliation.
     orphan_open_order_count: u32,
+    account_orders: AccountOrdersSnapshot,
     /// Independent latch armed whenever external orphan open orders exist or authoritative live
     /// open-order reconciliation has not yet succeeded (NEVER bypassed when exposure limits are
     /// unset or DB is fresh).
@@ -606,6 +614,7 @@ impl Default for RiskGateState {
             unknown_twaps: HashMap::new(),
             twap_reconcile_required: false,
             orphan_open_order_count: 0,
+            account_orders: AccountOrdersSnapshot::default(),
             orphan_reconcile_required: false,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             owner_epoch: 1,
@@ -1007,11 +1016,7 @@ impl RiskAdmissionGate {
         self.sync_opening_gates(opening_blocked);
     }
 
-    /// Applies the exact deduplicated count of external/unattributed venue open orders confirmed
-    /// by a full account-wide authoritative venue open-order reconciliation.
-    ///
-    /// ONLY an authoritative count of `0` clears the orphan latch; any `count > 0` keeps opening
-    /// orders and `resume` blocked fail-closed with `reason=orphan_open_orders`.
+    /// Unresolved orders must block new exposure.
     pub fn apply_authoritative_orphan_open_orders(&self, orphan_count: u32) {
         let opening_blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
@@ -1020,6 +1025,30 @@ impl RiskAdmissionGate {
             Self::opening_blocked_locked(&guard)
         };
         self.sync_opening_gates(opening_blocked);
+    }
+
+    /// Read exactly the same open orders used for exposure checks, including updates
+    /// from the execution stream received after the snapshot began.
+    #[must_use]
+    pub fn open_order_reports(
+        &self,
+        cache: &Cache,
+        account: nautilus_model::identifiers::AccountId,
+        instrument: Option<InstrumentId>,
+    ) -> Vec<OrderStatusReport> {
+        let guard = self.state.lock().expect("risk gate state poisoned");
+        let snapshot = &guard.account_orders;
+        let mut reports: Vec<_> = snapshot.current(cache, instrument).cloned().collect();
+        reports.extend(
+            cache
+                .orders_open(None, instrument.as_ref(), None, None, None)
+                .into_iter()
+                .filter(|order| snapshot.use_cached(order))
+                .filter_map(|order| {
+                    crate::backtest_strategy_core::order_to_status_report(&order, account)
+                }),
+        );
+        reports
     }
 
     /// Returns the current count of external orphan open orders observed by authoritative
@@ -1740,7 +1769,8 @@ impl RiskAdmissionGate {
         let target_price = (new_price > Decimal::ZERO).then(|| new_price.normalize());
 
         let confirmed_reduce = reduce_only
-            && is_confirmed_non_reversing_reduce_only(
+            && confirmed_account_reduction(
+                &guard,
                 cache,
                 instrument_id,
                 side,
@@ -1821,7 +1851,7 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_market_exposure {
-            let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+            let (observed, active_cids) = observed_market_exposure(cache, instrument_id, &guard);
             let reserved =
                 compute_total_reserved_exposure(&guard, cache, &active_cids, instrument_id, None)?;
             let total = observed
@@ -1839,7 +1869,7 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_account_exposure {
-            let (observed, active_cids) = observed_account_exposure(cache)?;
+            let (observed, active_cids) = observed_account_exposure(cache, &guard)?;
             let reserved =
                 compute_total_account_reserved_exposure(&guard, cache, &active_cids, None)?;
             let total = observed
@@ -2068,7 +2098,7 @@ impl RiskAdmissionGate {
         }
 
         let valuation = if reduce_only
-            && is_confirmed_non_reversing_reduce_only(cache, instrument_id, side, quantity, None)
+            && confirmed_account_reduction(&guard, cache, instrument_id, side, quantity, None)
         {
             None
         } else {
@@ -2148,7 +2178,8 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_market_exposure {
-            let (observed, mut active_cids) = observed_market_exposure(cache, instrument_id);
+            let (observed, mut active_cids) =
+                observed_market_exposure(cache, instrument_id, &guard);
             active_cids.insert(client_order_id);
             let reserved =
                 compute_total_reserved_exposure(guard, cache, &active_cids, instrument_id, None)?;
@@ -2167,7 +2198,7 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_account_exposure {
-            let (observed, mut active_cids) = observed_account_exposure(cache)?;
+            let (observed, mut active_cids) = observed_account_exposure(cache, &guard)?;
             active_cids.insert(client_order_id);
             let reserved =
                 compute_total_account_reserved_exposure(guard, cache, &active_cids, None)?;
@@ -2268,7 +2299,7 @@ impl RiskAdmissionGate {
             ));
         }
         if let Some(limit) = settings.max_market_exposure {
-            let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+            let (observed, active_cids) = observed_market_exposure(cache, instrument_id, &guard);
             let net_reserved = compute_total_reserved_exposure(
                 &guard,
                 cache,
@@ -2290,7 +2321,7 @@ impl RiskAdmissionGate {
             }
         }
         if let Some(limit) = settings.max_account_exposure {
-            let (observed, active_cids) = observed_account_exposure(cache)?;
+            let (observed, active_cids) = observed_account_exposure(cache, &guard)?;
             let net_reserved = compute_total_account_reserved_exposure(
                 &guard,
                 cache,
@@ -2387,7 +2418,7 @@ impl RiskAdmissionGate {
             ));
         }
         if let Some(limit) = settings.max_market_exposure {
-            let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+            let (observed, active_cids) = observed_market_exposure(cache, instrument_id, &guard);
             let net_reserved = compute_total_reserved_exposure(
                 &guard,
                 cache,
@@ -2416,7 +2447,7 @@ impl RiskAdmissionGate {
             }
         }
         if let Some(limit) = settings.max_account_exposure {
-            let (observed, active_cids) = observed_account_exposure(cache)?;
+            let (observed, active_cids) = observed_account_exposure(cache, &guard)?;
             let net_reserved = compute_total_account_reserved_exposure(
                 &guard,
                 cache,
@@ -2520,7 +2551,8 @@ impl RiskAdmissionGate {
         let overflow = (child_notional - reserved_remaining_notional).max(Decimal::ZERO);
         if overflow > Decimal::ZERO {
             if let Some(limit) = settings.max_market_exposure {
-                let (observed, active_cids) = observed_market_exposure(cache, instrument_id);
+                let (observed, active_cids) =
+                    observed_market_exposure(cache, instrument_id, &guard);
                 let existing_reserved = compute_total_reserved_exposure(
                     &guard,
                     cache,
@@ -2544,7 +2576,7 @@ impl RiskAdmissionGate {
                 }
             }
             if let Some(limit) = settings.max_account_exposure {
-                let (observed, active_cids) = observed_account_exposure(cache)?;
+                let (observed, active_cids) = observed_account_exposure(cache, &guard)?;
                 let existing_reserved =
                     compute_total_account_reserved_exposure(&guard, cache, &active_cids, None)?;
                 let total = observed
@@ -2776,8 +2808,8 @@ impl RiskAdmissionGate {
         cache: &Cache,
         instrument_id: InstrumentId,
     ) -> Decimal {
-        let (_, active_cids) = observed_market_exposure(cache, instrument_id);
         let guard = self.state.lock().expect("risk gate state poisoned");
+        let (_, active_cids) = observed_market_exposure(cache, instrument_id, &guard);
         compute_parent_algo_exposure_best_effort(&guard, cache, &active_cids, instrument_id)
     }
 
@@ -2789,8 +2821,8 @@ impl RiskAdmissionGate {
         cache: &Cache,
         instrument_id: InstrumentId,
     ) -> bool {
-        let (_, active_cids) = observed_market_exposure(cache, instrument_id);
         let guard = self.state.lock().expect("risk gate state poisoned");
+        let (_, active_cids) = observed_market_exposure(cache, instrument_id, &guard);
         compute_parent_algo_exposure(&guard, cache, &active_cids, instrument_id, None).is_err()
     }
 
@@ -2887,66 +2919,58 @@ impl RiskAdmissionGate {
         self.sync_opening_gates(opening_blocked);
     }
 
-    /// Atomically completes account-wide TWAP + post-`twapHistory` authoritative position
-    /// reconciliation in one lock acquisition:
-    ///
-    /// - Re-verifies that `Cache` signed position did not drift during the snapshot
-    ///   (`cache_before == cache_after`) for every checked instrument; returns `false` and keeps
-    ///   `twap_reconcile_required = true` if any instrument drifted.
-    /// - For instruments synced with the authoritative snapshot, releases ONLY the pre-captured
-    ///   `(target, state_version)` entries whose `state_version` still matches.
-    /// - For instruments where authoritative venue position diverges from `Cache` (e.g., a TWAP
-    ///   executed its final slice and turned terminal between position bootstrap and `twapHistory`),
-    ///   installs/updates a versioned `StartupPositionLag` reservation so opening orders cannot
-    ///   exceed `max_market_exposure` before `Cache` catches up.
-    /// - Clears `twap_reconcile_required = false` atomically ONLY when `clear_reconcile_required`
-    ///   is `true` (i.e. all supported clearinghouses—including HIP-3—returned complete coverage).
-    pub fn complete_account_twap_position_reconciliation(
+    /// Commit account positions and open orders together. A stream fill during the
+    /// fetch invalidates the position baseline. No strategy ownership or events are inferred.
+    #[must_use]
+    pub fn apply_account_snapshot(
         &self,
         cache: &Cache,
-        cache_before_by_inst: &HashMap<InstrumentId, Decimal>,
-        synced_captured_by_inst: &HashMap<InstrumentId, Vec<PositionSyncTarget>>,
-        position_lags: &[StartupPositionLagInput],
-        clear_reconcile_required: bool,
+        started: UnixNanos,
+        orders: Vec<OrderStatusReport>,
+        positions: Option<AccountPositionSync>,
     ) -> bool {
-        for (&inst_id, &before_qty) in cache_before_by_inst {
-            let after_qty = observed_signed_position_qty(cache, inst_id);
-            if after_qty != before_qty {
-                return false;
-            }
+        if let Some(sync) = &positions
+            && (sync
+                .cache_before
+                .iter()
+                .any(|(&id, &before)| observed_signed_position_qty(cache, id) != before)
+                || sync
+                    .differences
+                    .iter()
+                    .any(|d| !sync.cache_before.contains_key(&d.instrument_id)))
+        {
+            return false;
         }
-
-        let opening_blocked = {
+        let blocked = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
-
-            // 1. Release pre-captured sync targets for instruments confirmed quiescent & synced.
-            for (&inst_id, captured) in synced_captured_by_inst {
-                release_captured_targets_locked(&mut guard, inst_id, captured);
-            }
-
-            // 2. Install/refresh versioned startup position lag reservations for any instrument
-            //    where authoritative post-`twapHistory` venue position still leads local `Cache`.
-            for lag in position_lags {
-                if lag.lag_qty <= Decimal::ZERO {
-                    continue;
+            if let Some(sync) = positions {
+                // Only release entries whose version was captured before the venue request.
+                for (id, captured) in sync.synced_targets {
+                    release_captured_targets_locked(&mut guard, id, &captured);
                 }
-                let state_version = guard.next_state_version();
-                guard.startup_position_lags.insert(
-                    lag.instrument_id,
-                    StartupPositionLag {
-                        reserved_qty: lag.lag_qty,
-                        fallback_ref_px: lag.fallback_ref_px,
-                        state_version,
-                    },
-                );
-            }
-
-            if clear_reconcile_required {
+                for diff in sync.differences {
+                    let state_version = guard.next_state_version();
+                    guard.startup_position_lags.insert(
+                        diff.instrument_id,
+                        StartupPositionLag {
+                            venue_qty: diff.venue_qty,
+                            cache_qty: sync.cache_before[&diff.instrument_id],
+                            fallback_ref_px: diff.fallback_ref_px,
+                            state_version,
+                        },
+                    );
+                }
                 guard.twap_reconcile_required = false;
             }
+            guard.account_orders = AccountOrdersSnapshot {
+                started: Some(started),
+                orders,
+            };
+            guard.orphan_open_order_count = 0;
+            guard.orphan_reconcile_required = false;
             Self::opening_blocked_locked(&guard)
         };
-        self.sync_opening_gates(opening_blocked);
+        self.sync_opening_gates(blocked);
         true
     }
 
@@ -3190,6 +3214,21 @@ impl RiskAdmissionGate {
         }
         let mut guard = self.state.lock().expect("risk gate state poisoned");
         release_captured_targets_locked(&mut guard, instrument_id, captured);
+        if authoritative_venue_signed_qty.is_zero()
+            && !cache_after_signed_qty.is_zero()
+            && !guard.startup_position_lags.contains_key(&instrument_id)
+        {
+            let state_version = guard.next_state_version();
+            guard.startup_position_lags.insert(
+                instrument_id,
+                StartupPositionLag {
+                    venue_qty: Decimal::ZERO,
+                    cache_qty: cache_after_signed_qty,
+                    fallback_ref_px: Decimal::ZERO,
+                    state_version,
+                },
+            );
+        }
         true
     }
 
@@ -3331,7 +3370,7 @@ impl RiskAdmissionGate {
                 if let Some(limit) = settings.max_market_exposure {
                     for (instrument_id, proposed) in &proposed_by_inst {
                         let (observed, active_cids) =
-                            observed_market_exposure(cache, *instrument_id);
+                            observed_market_exposure(cache, *instrument_id, &guard);
                         let reserved = compute_total_reserved_exposure(
                             &guard,
                             cache,
@@ -3357,7 +3396,7 @@ impl RiskAdmissionGate {
                 }
 
                 if let Some(limit) = settings.max_account_exposure {
-                    let (observed, active_cids) = observed_account_exposure(cache)?;
+                    let (observed, active_cids) = observed_account_exposure(cache, &guard)?;
                     let reserved =
                         compute_total_account_reserved_exposure(&guard, cache, &active_cids, None)?;
                     let total = observed
@@ -3397,6 +3436,23 @@ impl RiskAdmissionGate {
     }
 }
 
+fn confirmed_account_reduction(
+    guard: &RiskGateState,
+    cache: &Cache,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    quantity: Decimal,
+    entry: Option<(OrderSide, Decimal)>,
+) -> bool {
+    let cached = observed_signed_position_qty(cache, instrument_id);
+    let net = match guard.startup_position_lags.get(&instrument_id) {
+        Some(lag) if lag.cache_qty == cached => lag.venue_qty,
+        Some(_) => Decimal::ZERO, // new fills require a fresh position check
+        None => cached,
+    };
+    confirms_reduction(net, side, quantity, entry)
+}
+
 /// Returns `true` ONLY when `reduce_only` is confirmed non-reversing against either an existing
 /// open position in `cache` or an opening entry leg in the same atomic bracket order list.
 #[must_use]
@@ -3410,7 +3466,23 @@ pub fn is_confirmed_non_reversing_reduce_only(
     if quantity <= Decimal::ZERO {
         return false;
     }
-    let signed_pos = observed_signed_position_qty(cache, instrument_id);
+    confirms_reduction(
+        observed_signed_position_qty(cache, instrument_id),
+        side,
+        quantity,
+        bracket_entry,
+    )
+}
+
+fn confirms_reduction(
+    signed_pos: Decimal,
+    side: OrderSide,
+    quantity: Decimal,
+    bracket_entry: Option<(OrderSide, Decimal)>,
+) -> bool {
+    if quantity <= Decimal::ZERO {
+        return false;
+    }
     let reduces_existing = match side {
         OrderSide::Sell => signed_pos > Decimal::ZERO && quantity <= signed_pos,
         OrderSide::Buy => signed_pos < Decimal::ZERO && quantity <= signed_pos.abs(),
@@ -3439,7 +3511,8 @@ fn validate_opening_price_protection_locked(
 ) -> Result<(), CommandError> {
     // ONLY confirmed non-reversing `reduce_only` orders are exempt.
     if order.reduce_only
-        && is_confirmed_non_reversing_reduce_only(
+        && confirmed_account_reduction(
+            guard,
             cache,
             order.instrument_id,
             order.side,
@@ -3767,9 +3840,27 @@ fn compute_twap_exposure(
     // 3. Cold-start / recovery post-`twapHistory` authoritative position lag reservations
     if let Some(lag) = guard.startup_position_lags.get(&instrument_id) {
         let px = live_ref_px.unwrap_or(lag.fallback_ref_px);
-        total = total
-            .checked_add(lag.reserved_qty * px)
-            .ok_or_else(|| CommandError::new("risk_unavailable", "TWAP exposure overflow"))?;
+        // The account-wide snapshot already includes fills from every client. Until the
+        // next snapshot, a changed cache may reflect either catch-up or a new execution.
+        let current = observed_signed_position_qty(cache, instrument_id);
+        let qty = if current == lag.cache_qty {
+            lag.venue_qty.abs()
+        } else {
+            (lag.venue_qty + (current - lag.cache_qty))
+                .abs()
+                .max(lag.venue_qty.abs())
+                .max(current.abs())
+        };
+        if qty > Decimal::ZERO && px <= Decimal::ZERO {
+            return Err(CommandError::new(
+                "risk_price_unbounded",
+                format!("Missing price for position on {instrument_id}"),
+            ));
+        }
+        total = qty
+            .checked_mul(px)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(|| CommandError::new("risk_unavailable", "Position exposure overflow"))?;
     }
 
     Ok(total)
@@ -3901,6 +3992,66 @@ fn compute_parent_algo_exposure_best_effort(
         .fold(Decimal::ZERO, |acc, v| acc + v)
 }
 
+/// A successful snapshot replaces all older accepted orders, including orders now absent.
+/// Leave submissions without a venue ID and newer execution events in the execution cache.
+#[derive(Debug, Default, Clone)]
+struct AccountOrdersSnapshot {
+    started: Option<UnixNanos>,
+    orders: Vec<OrderStatusReport>,
+}
+
+impl AccountOrdersSnapshot {
+    fn use_cached(&self, order: &OrderAny) -> bool {
+        order.venue_order_id().is_none() || self.started.is_none_or(|ts| order.ts_last() > ts)
+    }
+
+    fn current<'a>(
+        &'a self,
+        cache: &'a Cache,
+        instrument: Option<InstrumentId>,
+    ) -> impl Iterator<Item = &'a OrderStatusReport> {
+        self.orders.iter().filter(move |row| {
+            if instrument.is_some_and(|id| row.instrument_id != id) {
+                return false;
+            }
+            !cache
+                .client_order_id(&row.venue_order_id)
+                .and_then(|cid| cache.order(cid))
+                .is_some_and(|order| {
+                    order.instrument_id() == row.instrument_id
+                        && order.venue_order_id() == Some(row.venue_order_id)
+                        && self.use_cached(&order)
+                })
+        })
+    }
+
+    fn exposure(
+        &self,
+        cache: &Cache,
+        instrument: Option<InstrumentId>,
+    ) -> Result<Decimal, CommandError> {
+        let mut total = Decimal::ZERO;
+        for row in self.current(cache, instrument).filter(|r| !r.reduce_only) {
+            let px = row
+                .price
+                .max(row.trigger_price)
+                .map(|p| p.as_decimal())
+                .filter(|p| *p > Decimal::ZERO)
+                .ok_or_else(|| {
+                    CommandError::new("risk_price_unbounded", "Open order has no price")
+                })?;
+            let remaining = row.quantity.as_decimal() - row.filled_qty.as_decimal();
+            total = remaining
+                .checked_mul(px)
+                .and_then(|v| total.checked_add(v))
+                .ok_or_else(|| {
+                    CommandError::new("risk_unavailable", "Open order exposure overflow")
+                })?;
+        }
+        Ok(total)
+    }
+}
+
 fn compute_total_reserved_exposure(
     guard: &RiskGateState,
     cache: &Cache,
@@ -3921,10 +4072,12 @@ fn compute_total_reserved_exposure(
         .map(|entry| entry.overlap_notional)
         .fold(Decimal::ZERO, |acc, v| acc + v);
     let twap_reserved = compute_twap_exposure(guard, cache, instrument_id)?;
+    let open_orders = guard.account_orders.exposure(cache, Some(instrument_id))?;
     let parent_reserved =
         compute_parent_algo_exposure(guard, cache, active_cids, instrument_id, exclude_parent_id)?;
     regular_reserved
         .checked_add(amend_overlap)
+        .and_then(|v| v.checked_add(open_orders))
         .and_then(|v| v.checked_add(twap_reserved))
         .and_then(|v| v.checked_add(parent_reserved))
         .ok_or_else(|| CommandError::new("risk_unavailable", "Reserved market exposure overflow"))
@@ -3938,6 +4091,7 @@ fn compute_total_account_reserved_exposure(
     active_cids: &HashSet<ClientOrderId>,
     exclude_parent_id: Option<&str>,
 ) -> Result<Decimal, CommandError> {
+    let open_orders = guard.account_orders.exposure(cache, None)?;
     let regular_reserved: Decimal = guard
         .reservations
         .iter()
@@ -3982,6 +4136,7 @@ fn compute_total_account_reserved_exposure(
 
     regular_reserved
         .checked_add(amend_overlap)
+        .and_then(|v| v.checked_add(open_orders))
         .and_then(|v| v.checked_add(twap_reserved))
         .and_then(|v| v.checked_add(parent_reserved))
         .ok_or_else(|| CommandError::new("risk_unavailable", "Reserved account exposure overflow"))
@@ -3991,11 +4146,20 @@ fn compute_total_account_reserved_exposure(
 /// ZERO cross-symbol netting (`sum(|instrument_position_notional|) + sum(open_non_reduce_orders)`).
 fn observed_account_exposure(
     cache: &Cache,
+    guard: &RiskGateState,
 ) -> Result<(Decimal, std::collections::HashSet<ClientOrderId>), CommandError> {
     let mut exposure = Decimal::ZERO;
-    let mut active_cids = std::collections::HashSet::new();
+    let snapshot = &guard.account_orders;
+    let mut active_cids: HashSet<_> = snapshot
+        .current(cache, None)
+        .filter(|r| !r.reduce_only)
+        .filter_map(|r| r.client_order_id)
+        .collect();
 
     for pos in cache.positions_open(None, None, None, None, None) {
+        if guard.startup_position_lags.contains_key(&pos.instrument_id) {
+            continue;
+        }
         let qty = pos.quantity.as_decimal().abs();
         if qty <= Decimal::ZERO {
             continue;
@@ -4024,7 +4188,7 @@ fn observed_account_exposure(
     }
 
     for order in cache.orders_open(None, None, None, None, None) {
-        if order.is_reduce_only() {
+        if order.is_reduce_only() || !snapshot.use_cached(&order) {
             continue;
         }
         let remaining = order.leaves_qty().as_decimal();
@@ -4058,15 +4222,24 @@ fn observed_account_exposure(
 fn observed_market_exposure(
     cache: &Cache,
     instrument_id: InstrumentId,
+    guard: &RiskGateState,
 ) -> (Decimal, std::collections::HashSet<ClientOrderId>) {
     let mut exposure = Decimal::ZERO;
-    let mut active_cids = std::collections::HashSet::new();
+    let snapshot = &guard.account_orders;
+    let mut active_cids: HashSet<_> = snapshot
+        .current(cache, Some(instrument_id))
+        .filter(|r| !r.reduce_only)
+        .filter_map(|r| r.client_order_id)
+        .collect();
 
     // 1. Open positions
     let quote_mid = cache
         .quote(&instrument_id)
         .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
     for pos in cache.positions_open(None, Some(&instrument_id), None, None, None) {
+        if guard.startup_position_lags.contains_key(&instrument_id) {
+            continue;
+        }
         let ref_px = quote_mid.unwrap_or(pos.avg_px_open);
         let qty = pos.quantity.as_decimal().abs();
         exposure += qty * ref_px;
@@ -4074,7 +4247,7 @@ fn observed_market_exposure(
 
     // 2. Open non-reduce-only orders
     for order in cache.orders_open(None, Some(&instrument_id), None, None, None) {
-        if order.is_reduce_only() {
+        if order.is_reduce_only() || !snapshot.use_cached(&order) {
             continue;
         }
         let remaining = order.leaves_qty().as_decimal();
@@ -4666,13 +4839,9 @@ mod tests {
 
     #[test]
     fn allocate_child_enforces_overflow_and_twap_reconcile_without_leaking_budget_or_rate() {
-        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_core::UnixNanos;
         use nautilus_model::{
-            enums::{OrderSide, TimeInForce},
-            events::OrderAccepted,
-            identifiers::{AccountId, StrategyId, TraderId, VenueOrderId},
             instruments::{CryptoPerpetual, InstrumentAny},
-            orders::{LimitOrder, OrderAny},
             types::{Currency, Price, Quantity},
         };
 
@@ -4789,52 +4958,7 @@ mod tests {
 
         // Verify `restore_parent_algo` does NOT double-count an open child in Cache or consume
         // any rate-limit tokens (even though the 1/60s rate limit is already exhausted!).
-        let open_cid = ClientOrderId::from("VELO-ALGO-RESTORE-S0-A0");
-        let mut open_order = OrderAny::Limit(LimitOrder::new(
-            TraderId::from("TRADER-1"),
-            StrategyId::from("VELO-MANUAL-001"),
-            inst_id,
-            open_cid,
-            OrderSide::Buy,
-            Quantity::from("0.0200"), // 0.02 * $50,000 = $1,000 (exact cap!)
-            Price::from("50000.00"),
-            TimeInForce::Gtc,
-            None,
-            false,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::from(20u64),
-        ));
-        open_order
-            .apply(nautilus_model::events::OrderEventAny::Accepted(
-                OrderAccepted::new(
-                    TraderId::from("TRADER-1"),
-                    StrategyId::from("VELO-MANUAL-001"),
-                    inst_id,
-                    open_cid,
-                    VenueOrderId::from("V-RESTORE"),
-                    AccountId::from("HYPERLIQUID-001"),
-                    UUID4::new(),
-                    UnixNanos::from(21u64),
-                    UnixNanos::from(21u64),
-                    false,
-                ),
-            ))
-            .unwrap();
-        cache.add_order(open_order, None, None, false).unwrap();
-
+        let open_cid = cache_test_order(&mut cache, inst_id);
         gate.restore_parent_algo(
             "ALGO-RESTORE",
             inst_id,
@@ -5310,6 +5434,224 @@ mod tests {
         );
         let pos = Position::new(inst, fill);
         cache.add_position(&pos, OmsType::Netting).unwrap();
+    }
+
+    fn cache_test_order(cache: &mut Cache, inst_id: InstrumentId) -> ClientOrderId {
+        use nautilus_core::UnixNanos;
+        use nautilus_model::{
+            enums::TimeInForce,
+            events::OrderAccepted,
+            identifiers::{AccountId, StrategyId, TraderId},
+            orders::LimitOrder,
+            types::{Price, Quantity},
+        };
+        let open_cid = ClientOrderId::from("VELO-ALGO-RESTORE-S0-A0");
+        let mut open_order = OrderAny::Limit(LimitOrder::new(
+            TraderId::from("TRADER-1"),
+            StrategyId::from("VELO-MANUAL-001"),
+            inst_id,
+            open_cid,
+            OrderSide::Buy,
+            Quantity::from("0.0200"), // 0.02 * $50,000 = $1,000 (exact cap!)
+            Price::from("50000.00"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(20u64),
+        ));
+        open_order
+            .apply(nautilus_model::events::OrderEventAny::Accepted(
+                OrderAccepted::new(
+                    TraderId::from("TRADER-1"),
+                    StrategyId::from("VELO-MANUAL-001"),
+                    inst_id,
+                    open_cid,
+                    VenueOrderId::from("V-RESTORE"),
+                    AccountId::from("HYPERLIQUID-001"),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                    false,
+                ),
+            ))
+            .unwrap();
+        cache.add_order(open_order, None, None, false).unwrap();
+
+        open_cid
+    }
+
+    #[test]
+    fn venue_net_replaces_strategy_position_on_reduction_reversal_and_close() {
+        let instrument = make_perp_instrument("BTC-USD-PERP");
+        let id = instrument.id();
+        let mut cache = Cache::default();
+        add_open_long_position(&mut cache, &instrument, "2.0000", "100.00");
+        for net in [1_i32, -1, 0] {
+            for market in [false, true] {
+                let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+                    max_market_exposure: market.then_some(Decimal::from(200)),
+                    max_account_exposure: (!market).then_some(Decimal::from(200)),
+                    ..Default::default()
+                });
+                let sync = |before| AccountPositionSync {
+                    cache_before: HashMap::from([(id, before)]),
+                    differences: vec![StartupPositionLagInput {
+                        instrument_id: id,
+                        venue_qty: Decimal::from(net),
+                        fallback_ref_px: Decimal::from(100),
+                    }],
+                    ..Default::default()
+                };
+                assert!(!gate.apply_account_snapshot(
+                    &cache,
+                    UnixNanos::from(30),
+                    vec![],
+                    Some(sync(Decimal::ONE))
+                ));
+                assert!(gate.apply_account_snapshot(
+                    &cache,
+                    UnixNanos::from(31),
+                    vec![],
+                    Some(sync(Decimal::TWO))
+                ));
+                let proposed = |cid: &str, n: i32| ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from(cid),
+                    instrument_id: id,
+                    reduce_only: false,
+                    notional: Some(Decimal::from(n)),
+                };
+                gate.admit(&cache, &[proposed("FIRST", 200 - net.abs() * 100)])
+                    .unwrap();
+                assert!(gate.admit(&cache, &[proposed("SECOND", 1)]).is_err());
+            }
+        }
+    }
+
+    fn account_order(
+        id: InstrumentId,
+        oid: &str,
+        price: &str,
+        qty: &str,
+        filled: &str,
+    ) -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::from("HYPERLIQUID-001"),
+            id,
+            None,
+            VenueOrderId::from(oid),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            nautilus_model::enums::OrderStatus::PartiallyFilled,
+            Quantity::from(qty),
+            Quantity::from(filled),
+            UnixNanos::from(20),
+            UnixNanos::from(21),
+            UnixNanos::from(22),
+            None,
+        )
+        .with_price(Price::from(price))
+    }
+
+    #[test]
+    fn snapshot_replaces_cached_copy_in_both_limits_and_clears_on_cancel() {
+        let mut cache = Cache::default();
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let cid = cache_test_order(&mut cache, id);
+        let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+            max_market_exposure: Some(Decimal::from(1100)),
+            max_account_exposure: Some(Decimal::from(1100)),
+            ..Default::default()
+        });
+        let account = AccountId::from("HYPERLIQUID-001");
+        let row =
+            account_order(id, "V-RESTORE", "50000", "0.0200", "0.0100").with_client_order_id(cid);
+        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(22), vec![row], None));
+        let reports = gate.open_order_reports(&cache, account, None);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].filled_qty, Quantity::from("0.0100"));
+        assert_eq!(reports[0].client_order_id, Some(cid));
+        let proposed = |cid: &str, notional: u32| ProposedRiskOrder {
+            client_order_id: ClientOrderId::from(cid),
+            instrument_id: id,
+            reduce_only: false,
+            notional: Some(Decimal::from(notional)),
+        };
+        gate.admit(&cache, &[proposed("FIRST", 600)]).unwrap();
+        assert!(gate.admit(&cache, &[proposed("SECOND", 1)]).is_err());
+        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(23), vec![], None));
+        assert!(gate.open_order_reports(&cache, account, None).is_empty());
+        gate.admit(&cache, &[proposed("NEW", 500)]).unwrap();
+        // A stream acceptance newer than the snapshot is still visible.
+        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(20), vec![], None));
+        assert_eq!(gate.open_order_reports(&cache, account, None).len(), 1);
+    }
+
+    #[test]
+    fn account_orders_reserve_only_non_reducing_remaining_exposure() {
+        let cache = Cache::default();
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let row = account_order(btc, "992", "80", "2", "1");
+        let proposed = |instrument_id| ProposedRiskOrder {
+            instrument_id,
+            client_order_id: ClientOrderId::from("NEW-ORDER"),
+            reduce_only: false,
+            notional: Some(Decimal::from(30)),
+        };
+        for market in [true, false] {
+            let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+                max_market_exposure: market.then_some(Decimal::from(100)),
+                max_account_exposure: (!market).then_some(Decimal::from(100)),
+                ..Default::default()
+            });
+            gate.set_orphan_reconcile_required(true);
+            assert!(gate.apply_account_snapshot(
+                &cache,
+                UnixNanos::from(22),
+                vec![row.clone()],
+                None
+            ));
+            assert!(!gate.account_reconcile_blocking());
+            let order = proposed(if market { btc } else { eth });
+            let err = gate
+                .admit(&cache, std::slice::from_ref(&order))
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                if market {
+                    "risk_market_limit"
+                } else {
+                    "risk_account_limit"
+                }
+            );
+            assert!(gate.apply_account_snapshot(
+                &cache,
+                UnixNanos::from(23),
+                vec![row.clone().with_reduce_only(true)],
+                None
+            ));
+            gate.admit(&cache, &[order]).unwrap();
+            assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(24), vec![], None));
+            assert!(
+                gate.open_order_reports(&cache, row.account_id, None)
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

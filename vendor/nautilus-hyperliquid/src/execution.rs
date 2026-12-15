@@ -3755,6 +3755,9 @@ impl HyperliquidExecutionClient {
                 match event {
                     Some(msg) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
+                            if source == ReportSource::Account && !reports.is_empty() {
+                                velo_gates.account_activity.notify_one();
+                            }
                             for mut report in reports {
                                 let (instrument_id, oid) = match &report {
                                     ExecutionReport::Fill(r) => (r.instrument_id, r.venue_order_id),

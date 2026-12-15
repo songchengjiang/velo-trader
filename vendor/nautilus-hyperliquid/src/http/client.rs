@@ -2988,6 +2988,37 @@ impl HyperliquidHttpClient {
             .map(Some)
     }
 
+    /// Query the account's open or terminal order by OID, raw CLOID, or local client ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key is invalid or the venue report cannot be retrieved.
+    pub async fn request_order_status_by_key(
+        &self,
+        user: &str,
+        id: &str,
+    ) -> Result<Option<OrderStatusReport>> {
+        let account_id = self
+            .account_id
+            .ok_or_else(|| Error::bad_request("Account ID not set"))?;
+        let response = if let Ok(oid) = id.parse::<u64>() {
+            self.info_order_status(user, oid).await?
+        } else if id.starts_with("0x") {
+            self.info_order_status_by_cloid(user, Cloid::from_hex(id).map_err(Error::bad_request)?)
+                .await?
+        } else {
+            let cid =
+                ClientOrderId::new_checked(id).map_err(|e| Error::bad_request(e.to_string()))?;
+            return self.request_order_status_report_by_cloid(user, &cid).await;
+        };
+        response
+            .into_order()
+            .map(|entry| {
+                self.order_status_report_from_entry(entry, account_id, self.clock.get_time_ns())
+            })
+            .transpose()
+    }
+
     // Queries `orderStatus`, which also returns closed orders, unlike the open-order search
     pub(crate) async fn request_order_status_report_by_cloid(
         &self,
@@ -3181,6 +3212,53 @@ impl HyperliquidHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> Result<Vec<FillReport>> {
         let fills_response = self.info_user_fills(user).await?;
+        self.checked_account_fills(fills_response, instrument_id)
+    }
+
+    /// Fetch individual fills in an inclusive time window using the same trade ID resolver
+    /// as the execution stream. Repeat the boundary millisecond so partial fills are not lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a failed, incomplete or non-advancing page.
+    pub async fn request_fill_reports_by_time(
+        &self,
+        user: &str,
+        instrument_id: Option<InstrumentId>,
+        start_ms: u64,
+        end_ms: Option<u64>,
+    ) -> Result<Vec<FillReport>> {
+        let end = end_ms.unwrap_or_else(|| self.clock.get_time_ns().as_millis());
+        let mut cursor = start_ms;
+        let mut fills = Vec::new();
+        while cursor <= end {
+            let request = InfoRequest::user_fills_by_time(user, cursor, Some(end));
+            let response = self.send_info_request_raw(&request).await?;
+            let page: HyperliquidFills = serde_json::from_value(response).map_err(Error::Serde)?;
+            let full = page.len() >= 2000;
+            let last = page.iter().map(|f| f.time).max().unwrap_or(cursor);
+            fills.extend(
+                page.into_iter()
+                    .filter(|f| (cursor..=end).contains(&f.time) && (!full || f.time < last)),
+            );
+            if !full {
+                break;
+            }
+            if last <= cursor || last > end {
+                return Err(Error::bad_request(
+                    "Cannot paginate user fills without losing trades",
+                ));
+            }
+            cursor = last;
+        }
+        self.checked_account_fills(fills, instrument_id)
+    }
+
+    fn checked_account_fills(
+        &self,
+        fills_response: HyperliquidFills,
+        instrument_id: Option<InstrumentId>,
+    ) -> Result<Vec<FillReport>> {
         let sweep = self.fill_reports_from_response(fills_response, instrument_id)?;
 
         if !sweep.complete {

@@ -1558,3 +1558,158 @@ fn effective_reconcile_grace_and_wave_scaled_position_timeout_respect_budgets() 
         Duration::from_secs(123)
     );
 }
+
+#[test]
+fn sync_account_requires_complete_snapshot_even_without_limits() {
+    use nautilus_model::{
+        enums::{AccountType, OrderSide},
+        events::AccountState,
+        types::{AccountBalance, Money},
+    };
+    use velo_venues::{
+        VenueExtension, VenueOpenOrder, VenuePositionSnapshot, VenueResult, VenueTwapHistoryEntry,
+    };
+    #[derive(Debug)]
+    struct OtherClient {
+        account: AccountId,
+        id: InstrumentId,
+        has_order: AtomicBool,
+        missing_position: AtomicBool,
+        missing_price: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl VenueExtension for OtherClient {
+        fn venue(&self) -> Venue {
+            self.id.venue
+        }
+        async fn query_account_state(&self) -> VenueResult<AccountState> {
+            let cash = Money::from("1234 USDC");
+            Ok(AccountState::new(
+                self.account,
+                AccountType::Margin,
+                vec![AccountBalance::new(cash, Money::from("0 USDC"), cash)],
+                vec![],
+                true,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                None,
+            ))
+        }
+        async fn query_all_position_snapshots(
+            &self,
+            _: &[InstrumentAny],
+        ) -> VenueResult<VenuePositionSnapshot> {
+            let mut snapshot = VenuePositionSnapshot::default();
+            if self.missing_position.load(Ordering::SeqCst) {
+                snapshot.failed_clearinghouses.push("missing".into());
+            } else {
+                snapshot.covered_instruments.insert(self.id);
+            }
+            Ok(snapshot)
+        }
+        async fn query_all_twap_history(
+            &self,
+            _: &[InstrumentAny],
+        ) -> VenueResult<Vec<VenueTwapHistoryEntry>> {
+            Ok(Vec::new())
+        }
+        async fn query_open_orders(&self, _: &[InstrumentAny]) -> VenueResult<Vec<VenueOpenOrder>> {
+            if !self.has_order.load(Ordering::SeqCst) {
+                return Ok(vec![]);
+            }
+            Ok(vec![VenueOpenOrder {
+                instrument_id: self.id,
+                venue_order_id: "789".into(),
+                cloid: None,
+                side: OrderSide::Buy,
+                quantity: Decimal::from(3),
+                filled_qty: Decimal::ONE,
+                order_type: nautilus_model::enums::OrderType::Limit,
+                time_in_force: nautilus_model::enums::TimeInForce::Gtc,
+                post_only: false,
+                ts_accepted: UnixNanos::from(100),
+                limit_price: (!self.missing_price.load(Ordering::SeqCst))
+                    .then_some(Decimal::from(100)),
+                trigger_price: None,
+                reduce_only: false,
+            }])
+        }
+    }
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let registry = VenueRegistry::with_defaults();
+            let venue = registry.default_venue();
+            let mut host = LiveNodeHost::build_paper(
+                &registry,
+                TraderId::from("TRADER-EXT"),
+                venue,
+                Money::from("1000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let ctx = &mut host.ctx;
+            let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+            let inst = fixture.instrument();
+            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            let venue_state = Arc::new(OtherClient {
+                account: ctx.account_id,
+                id: inst.id(),
+                has_order: AtomicBool::new(true),
+                missing_position: AtomicBool::new(true),
+                missing_price: AtomicBool::new(false),
+            });
+            ctx.extensions.insert(venue, venue_state.clone());
+            ctx.live_execution_enabled = true;
+            ctx.risk_gate.set_orphan_reconcile_required(true);
+            let error = ctx.reconcile_account_recovery().await.unwrap_err();
+            assert!(error.contains("Incomplete clearinghouse"), "{error}");
+            assert!(ctx.risk_gate.account_reconcile_blocking());
+            assert!(ctx.query_open_orders_from_cache(None).is_empty());
+            venue_state.missing_position.store(false, Ordering::SeqCst);
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert!(!ctx.risk_gate.account_reconcile_blocking());
+            let command = velo_command::dsl::compile("query orders").unwrap();
+            let result = ctx.execute_manual_command(&command, None).await.unwrap();
+            let Some(ExchangeResult::Orders(orders)) = result.exchange else {
+                panic!("missing open orders");
+            };
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].venue_order_id.as_str(), "789");
+            assert_eq!(orders[0].filled_qty.as_decimal(), Decimal::ONE);
+            assert_eq!(orders[0].quantity.as_decimal(), Decimal::from(3));
+            assert_eq!(
+                orders[0].order_status,
+                nautilus_model::enums::OrderStatus::PartiallyFilled
+            );
+            assert_eq!(
+                ctx.query_account_from_cache().unwrap().balances[0].total,
+                Money::from("1234 USDC")
+            );
+            // Unavailable history must not quietly turn into an empty local result.
+            for cmd in ["query history", "query fills", "query order 789"] {
+                let command = velo_command::dsl::compile(cmd).unwrap();
+                assert!(
+                    ctx.execute_manual_command(&command, None).await.is_err(),
+                    "{cmd}"
+                );
+            }
+            venue_state.missing_price.store(true, Ordering::SeqCst);
+            assert!(ctx.reconcile_account_recovery().await.is_err());
+            assert!(ctx.risk_gate.account_reconcile_blocking());
+            assert_eq!(ctx.query_open_orders_from_cache(None).len(), 1);
+            venue_state.has_order.store(false, Ordering::SeqCst);
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert!(ctx.query_open_orders_from_cache(None).is_empty());
+            assert!(!ctx.risk_gate.account_reconcile_blocking());
+        });
+}

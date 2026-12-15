@@ -3705,7 +3705,7 @@ async fn corrupt_database_and_missing_same_version_shape_are_refused_and_preserv
 }
 
 #[tokio::test]
-async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening() {
+async fn new_database_syncs_external_order_without_adoption() {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     venue.seed_external_order(EXTERNAL_CLOID);
@@ -3821,48 +3821,23 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
     assert!(!pending_before && !pending_after && !adopted_before_reap && !adopted_after_reap);
     assert!(order_open, "original external order must remain open");
     assert!(risk_before.max_market_exposure.is_none());
-    let marker = "reason=orphan_open_orders";
+    assert_eq!(status.state, RecoveryState::Ready);
+    assert!(status.execution_connected && status.last_error.is_none());
+    assert_eq!(orphan_count, Some(0));
+    assert!(matches!(attempt, Ok(Some(ExchangeResult::Order(_)))));
+    assert!(matches!(halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused));
+    assert!(matches!(resume, Ok(Some(ExchangeResult::RiskStatus(risk))) if !risk.paused));
+    assert_eq!(ipc_pause, [false, false, true, false]);
+    assert!(!persisted_before.unwrap_or_default() && !persisted_after_open.unwrap_or_default());
     assert_eq!(
-        (
-            status.state,
-            status.execution_connected,
-            orphan_count,
-            status
-                .last_error
-                .as_deref()
-                .is_some_and(|error| has_marker(error, marker)),
-            rejects_with(attempt.as_ref().err(), "reconciliation_required", &[marker]),
-            matches!(&halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused),
-            rejects_with(resume.as_ref().err(), "reconciliation_required", &[marker]),
-            ipc_pause,
-            [
-                persisted_before.unwrap_or_default(),
-                persisted_after_open.unwrap_or_default(),
-            ],
-            [
-                persisted_after_halt,
-                persisted_after_resume,
-                persisted_after_reap,
-            ],
-            sends.order_attempts,
-            sends.accepted_cloids,
-        ),
-        (
-            RecoveryState::WaitingForReconciliation,
-            true,
-            Some(1),
-            true,
-            true,
-            true,
-            true,
-            [false, false, true, true],
-            [false, false],
-            [Some(true); 3],
-            0,
-            0,
-        ),
-        "orphan reconciliation must reject openings before halt, preserve the committed halt on rejected resume, and send nothing"
+        [
+            persisted_after_halt,
+            persisted_after_resume,
+            persisted_after_reap
+        ],
+        [Some(true), Some(false), Some(false)]
     );
+    assert_eq!((sends.order_attempts, sends.accepted_cloids), (1, 1));
 }
 
 async fn assert_orphan_seen(daemon: &Daemon, venue: &Venue) {

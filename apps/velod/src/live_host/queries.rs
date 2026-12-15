@@ -83,6 +83,19 @@ impl LiveNodeContext {
             .map_err(venue_err_to_cmd)
     }
 
+    pub(super) async fn query_account(&self) -> Result<AccountState, CommandError> {
+        if !self.live_execution_enabled {
+            return self.query_account_from_cache();
+        }
+        let state = self
+            .fetch_account_balance()
+            .await
+            .map_err(|err| CommandError::new("exchange_query_failed", err))?
+            .ok_or_else(|| CommandError::new("account_not_configured", "No account snapshot"))?;
+        self.portfolio.borrow_mut().update_account(&state);
+        Ok(state)
+    }
+
     pub(super) fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
         let cache = self.cache.borrow();
         let account = cache.account(&self.account_id).ok_or_else(|| {
@@ -191,12 +204,116 @@ impl LiveNodeContext {
         &self,
         instrument_id: Option<InstrumentId>,
     ) -> Vec<OrderStatusReport> {
+        self.risk_gate
+            .open_order_reports(&self.cache.borrow(), self.account_id, instrument_id)
+    }
+
+    fn check_account_row(
+        &self,
+        account: nautilus_model::identifiers::AccountId,
+        id: InstrumentId,
+        filter: Option<InstrumentId>,
+    ) -> Result<(), CommandError> {
+        if account != self.account_id
+            || id.venue != self.primary_venue
+            || filter.is_some_and(|scope| scope != id)
+        {
+            return Err(CommandError::new(
+                "invalid_snapshot",
+                format!("Unexpected account or instrument for {id}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn normalize_order(
+        &self,
+        report: &mut OrderStatusReport,
+        scope: Option<InstrumentId>,
+    ) -> Result<(), CommandError> {
+        self.check_account_row(report.account_id, report.instrument_id, scope)?;
         let cache = self.cache.borrow();
-        cache
-            .orders_open(None, instrument_id.as_ref(), None, None, None)
-            .into_iter()
-            .filter_map(|o| order_to_status_report(&o, self.account_id))
-            .collect()
+        if let Some(o) = cache
+            .client_order_id(&report.venue_order_id)
+            .and_then(|cid| cache.order(cid))
+            && o.account_id() == Some(report.account_id)
+            && o.instrument_id() == report.instrument_id
+            && o.venue_order_id() == Some(report.venue_order_id)
+        {
+            report.client_order_id = Some(o.client_order_id());
+        }
+        use nautilus_model::enums::OrderStatus;
+        if report.order_status == OrderStatus::Accepted && !report.filled_qty.is_zero() {
+            report.order_status = OrderStatus::PartiallyFilled;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn query_order_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<OrderStatusReport>, CommandError> {
+        if !self.live_execution_enabled {
+            return Ok(self.query_order_from_cache(id));
+        }
+        let ext = self.require_extension(self.primary_venue)?;
+        let mut result = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_status(id))
+            .await
+            .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
+            .map_err(venue_err_to_cmd)?;
+        if let Some(row) = &mut result {
+            self.normalize_order(row, None)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn query_order_history(
+        &self,
+        scope: Option<InstrumentId>,
+    ) -> Result<Vec<OrderStatusReport>, CommandError> {
+        if !self.live_execution_enabled {
+            return Ok(self.query_order_history_from_cache(scope));
+        }
+        let ext = self.require_extension(self.primary_venue)?;
+        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_order_history(scope))
+            .await
+            .map_err(|_| {
+                CommandError::new("exchange_query_timeout", "Order history query timed out")
+            })?
+            .map_err(venue_err_to_cmd)?;
+        for row in &mut rows {
+            self.normalize_order(row, scope)?;
+        }
+        rows.sort_by_key(|r| r.ts_last);
+        Ok(rows)
+    }
+
+    pub(super) async fn query_fills(
+        &self,
+        scope: Option<InstrumentId>,
+        start: Option<u64>,
+        end: Option<u64>,
+    ) -> Result<Vec<FillReport>, CommandError> {
+        if !self.live_execution_enabled {
+            return Ok(self.query_fills_from_cache(scope, start, end));
+        }
+        let ext = self.require_extension(self.primary_venue)?;
+        let mut rows = timeout(VENUE_QUERY_TIMEOUT, ext.query_fills(scope, start, end))
+            .await
+            .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))?
+            .map_err(venue_err_to_cmd)?;
+        for row in &rows {
+            self.check_account_row(row.account_id, row.instrument_id, scope)?;
+        }
+        let mut seen = HashSet::new();
+        rows.retain(|r| {
+            let ms = r.ts_event.as_millis();
+            start.is_none_or(|s| ms >= s)
+                && end.is_none_or(|e| ms <= e)
+                && seen.insert((r.venue_order_id, r.trade_id))
+        });
+        rows.sort_by_key(|r| r.ts_event);
+        Ok(rows)
     }
 
     fn recovered_order_report(&self, order: &OrderAny) -> Option<OrderStatusReport> {
