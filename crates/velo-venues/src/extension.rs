@@ -9,6 +9,7 @@ use nautilus_model::{
     enums::OrderSide,
     identifiers::{InstrumentId, Venue},
     instruments::InstrumentAny,
+    reports::{FillReport, OrderStatusReport},
     types::{Money, Price},
 };
 
@@ -33,6 +34,66 @@ pub trait VenueExtension: Debug + Send + Sync {
     /// Primary account address or venue account identifier, when configured.
     fn account_address(&self) -> Option<String> {
         None
+    }
+
+    /// Optional account-wide signal for order and fill updates on the private stream.
+    fn account_activity(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
+
+    /// Fetch the venue's complete balance and margin event for the connected account.
+    async fn query_account_state(&self) -> VenueResult<nautilus_model::events::AccountState> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_account_state",
+        ))
+    }
+
+    /// Venue account history, independent of which client submitted an order.
+    /// Preserve repeated observations for the caller to validate before display.
+    async fn query_order_history(
+        &self,
+        _instrument: Option<InstrumentId>,
+    ) -> VenueResult<Vec<OrderStatusReport>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_order_history",
+        ))
+    }
+
+    /// Lookup by venue order ID or client order ID, including closed orders.
+    async fn query_order_status(&self, _id: &str) -> VenueResult<Option<OrderStatusReport>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_order_status",
+        ))
+    }
+
+    /// Account fills, optionally filtered by an inclusive millisecond time range.
+    /// May contain duplicates. Verify client IDs against local bindings before
+    /// counting a trade once within its account, instrument and order.
+    async fn query_fills(
+        &self,
+        _instrument: Option<InstrumentId>,
+        _start_ms: Option<u64>,
+        _end_ms: Option<u64>,
+    ) -> VenueResult<Vec<FillReport>> {
+        Err(VenueError::unsupported_on_venue(
+            self.venue(),
+            "query_fills",
+        ))
+    }
+
+    /// Evidence for terminal orders in an inclusive venue-time interval. A capped
+    /// recent account window is not sufficient proof of the executed quantity.
+    async fn query_order_fills(
+        &self,
+        instrument: Option<InstrumentId>,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> VenueResult<Vec<FillReport>> {
+        self.query_fills(instrument, Some(start_ms), Some(end_ms))
+            .await
     }
 
     /// Updates leverage and margin mode for a perpetual instrument.
@@ -204,6 +265,36 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
+    /// Discover once per reconciliation. Orders and positions must cover the very same
+    /// clearinghouses, even when local metadata was loaded before a DEX was listed.
+    async fn account_dexes(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<Option<String>>> {
+        Ok(vec![None])
+    }
+
+    /// Notify the caller as soon as a required clearinghouse fails, even
+    /// while collecting the remaining coverage and partial diagnostics.
+    async fn positions_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        _dexes: &[Option<String>],
+        _on_failure: &(dyn Fn() + Sync),
+    ) -> VenueResult<VenuePositionSnapshot> {
+        self.query_all_position_snapshots(instruments).await
+    }
+
+    /// Report invalid snapshots before waiting for slower DEXes in the batch.
+    async fn orders_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        _dexes: &[Option<String>],
+        _on_failure: &(dyn Fn() + Sync),
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
+        self.query_open_orders(instruments).await
+    }
+
     /// Queries authoritative account-wide position snapshots across ALL supported clearinghouses
     /// (e.g. Hyperliquid default perpetuals + every HIP-3 dex present in `instruments`),
     /// reporting exact instrument coverage and any failed clearinghouses.
@@ -219,6 +310,7 @@ pub trait VenueExtension: Debug + Send + Sync {
 
     /// Queries authoritative resting open orders directly from the venue across all active dexes
     /// represented by `instruments` (failing closed if any active dex query fails).
+    /// Implementations must bound discovery and the entire sweep, including rate-limit waits.
     async fn query_open_orders(
         &self,
         _instruments: &[InstrumentAny],

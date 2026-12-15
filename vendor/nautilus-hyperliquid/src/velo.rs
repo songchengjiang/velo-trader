@@ -105,6 +105,8 @@ pub struct HyperliquidExecutionGates {
     /// Open unless the account has been halted (`halt` closes opening orders while
     /// allowing `reduce_only` orders and cancellations).
     pub opening: OrderGate,
+    /// Coalesced signal for refreshing the account view after private stream activity.
+    pub account_activity: Arc<tokio::sync::Notify>,
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -123,6 +125,7 @@ impl HyperliquidExecutionGates {
             connection: OrderGate::new(OrderDenial::Disconnected),
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
+            account_activity: Arc::default(),
         }
     }
 
@@ -541,8 +544,7 @@ pub struct ClampedOrderReportProvenance {
 #[derive(Clone, Debug, Default)]
 pub struct HyperliquidExecutionHandleSlot {
     handle: Arc<RwLock<Option<HyperliquidExecutionHandle>>>,
-    clamped_order_reports:
-        Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
+    clamped_order_reports: Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidExecutionHandleSlot {

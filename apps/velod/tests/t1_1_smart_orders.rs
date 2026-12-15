@@ -136,7 +136,10 @@ struct MockVenueState {
     bbo_tx: tokio::sync::broadcast::Sender<Value>,
     twap_seen: std::sync::atomic::AtomicBool,
     fail_twap_history: std::sync::atomic::AtomicBool,
-    twap_fail_count: AtomicU64,
+    twap_bad_request_delay: Mutex<Option<Duration>>,
+    hold_twap: std::sync::atomic::AtomicBool,
+    twap_waiting: tokio::sync::Notify,
+    release_twap: tokio::sync::Notify,
     hold_post_twap_ch: std::sync::atomic::AtomicBool,
     release_ch: tokio::sync::Notify,
 }
@@ -157,7 +160,10 @@ impl MockVenueState {
             bbo_tx,
             twap_seen: std::sync::atomic::AtomicBool::new(false),
             fail_twap_history: std::sync::atomic::AtomicBool::new(false),
-            twap_fail_count: AtomicU64::new(0),
+            twap_bad_request_delay: Mutex::new(None),
+            hold_twap: std::sync::atomic::AtomicBool::new(false),
+            twap_waiting: tokio::sync::Notify::new(),
+            release_twap: tokio::sync::Notify::new(),
             hold_post_twap_ch: std::sync::atomic::AtomicBool::new(false),
             release_ch: tokio::sync::Notify::new(),
         })
@@ -355,7 +361,7 @@ async fn spawn_mock_http_server(
                             "crossMaintenanceMarginUsed": "0.0",
                             "withdrawable": "100000.0",
                             "assetPositions": asset_positions,
-                            "time": 1_700_000_000_000u64
+                            "time": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis()
                         })
                     }
                     "spotClearinghouseState" => json!({ "balances": [] }),
@@ -370,7 +376,7 @@ async fn spawn_mock_http_server(
                                     "limitPx": o.limit_px,
                                     "sz": o.sz,
                                     "oid": o.oid,
-                                    "timestamp": 1_700_000_000_000u64,
+                                    "timestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis(),
                                     "origSz": o.sz,
                                     "reduceOnly": false,
                                     "isTrigger": false,
@@ -386,11 +392,26 @@ async fn spawn_mock_http_server(
                         json!(list)
                     }
                     "twapHistory" => {
+                        if state.hold_twap.load(Ordering::SeqCst) {
+                            state.twap_waiting.notify_one();
+                            state.release_twap.notified().await;
+                        }
                         if state.fail_twap_history.load(Ordering::SeqCst) {
-                            state.twap_fail_count.fetch_add(1, Ordering::SeqCst);
                             let body = r#"{"error":"simulated twapHistory outage"}"#;
+                            let delay = *state.twap_bad_request_delay.lock().unwrap();
+                            let status = if let Some(delay) = delay {
+                                // Real HTTP latency even with the retry clock stopped.
+                                if !delay.is_zero() {
+                                    tokio::task::spawn_blocking(move || std::thread::sleep(delay))
+                                        .await
+                                        .unwrap();
+                                }
+                                "400 Bad Request"
+                            } else {
+                                "500 Internal Server Error"
+                            };
                             let resp = format!(
-                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
@@ -617,7 +638,7 @@ async fn spawn_mock_ws_server(
                                             "limitPx": limit_px,
                                             "sz": sz,
                                             "oid": oid,
-                                            "timestamp": 1_700_000_000_000u64,
+                                            "timestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis(),
                                             "origSz": sz,
                                         });
                                         if let Some(ref c) = cloid {
@@ -626,7 +647,7 @@ async fn spawn_mock_ws_server(
                                         updates.push(json!({
                                             "order": order_obj,
                                             "status": "open",
-                                            "statusTimestamp": 1_700_000_000_000u64
+                                            "statusTimestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis()
                                         }));
                                     }
                                     if !updates.is_empty() {
@@ -5423,6 +5444,22 @@ fn transient_slow_startup_reconcile_preserves_halt_then_resume_on_parked_chase()
 
 #[test]
 fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
+    resume_parked_chase(false, Duration::ZERO);
+}
+
+#[test]
+fn resume_completing_reconciliation_survives_slow_failure_before_retry() {
+    for ms in [350, 750] {
+        resume_parked_chase(false, Duration::from_millis(ms));
+    }
+}
+
+#[test]
+fn resume_overlapping_retry_defers_chase_and_rejects_opening_until_ready() {
+    resume_parked_chase(true, Duration::ZERO);
+}
+
+fn resume_parked_chase(overlap: bool, delay: Duration) {
     let _guard = LIVE_NODE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -5459,7 +5496,7 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             intent_db_path: Some(db_path.clone()),
             preopened_intent_db: None,
             max_order_notional: None,
-            max_market_exposure: Some(Decimal::from(30_000)),
+            max_market_exposure: Some(Decimal::from(1_000)),
             max_account_exposure: None,
             max_adverse_price_bps: None,
             max_spread_bps: None,
@@ -5526,7 +5563,6 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
         // rebuild its RiskAdmissionGate reservation, and re-peg cleanly on a BBO move!
         state.twap_seen.store(false, Ordering::SeqCst);
         state.fail_twap_history.store(true, Ordering::SeqCst);
-        state.twap_fail_count.store(0, Ordering::SeqCst);
         state.received_actions.lock().unwrap().clear();
 
         let host = LiveNodeHost::build(&registry, make_cfg("TRADER-RESREC-S2")).unwrap();
@@ -5556,16 +5592,6 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             mgr.attach_context(&ctx);
             mgr.recover_from_db().await.unwrap();
 
-            // Wait until the watcher has failed multiple times and entered the 1s-2s retry
-            // backoff so `reconcile_lock` is guaranteed free when `Action::Resume` runs.
-            timeout(Duration::from_secs(5), async {
-                while state_s2.twap_fail_count.load(Ordering::SeqCst) < 3 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("watcher did not enter retry backoff after twapHistory outage");
-
             // 1. Run `Action::Halt` while parked in `WaitingForReconciliation`.
             let halt_cmd = parse_command("halt").unwrap();
             ctx.execute_manual_command(&halt_cmd, None)
@@ -5581,14 +5607,56 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
             assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
 
-            // 2. Restore `twapHistory` and immediately run `Action::Resume` — `Action::Resume`
-            //    acquires `reconcile_lock`, completes venue reconciliation while `paused == true`,
-            //    preserves the parked `Paused` parent, then clears `paused` and restores it!
+            // A completed failure releases this lock but cannot exclude a queued
+            // retry. In the synchronous case stop the watcher's backoff clock
+            // before requesting the lock. A blocking task inhibits Tokio's
+            // automatic clock advance during loopback I/O, with a real watchdog.
+            // The overlap case instead lets the watcher acquire and hold it.
+            let retry_barrier = (!overlap).then(|| {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let watchdog = tokio::task::spawn_blocking(move || {
+                    wait.recv_timeout(Duration::from_secs(5))
+                });
+                tokio::time::pause();
+                (release, watchdog)
+            });
+            *state_s2.twap_bad_request_delay.lock().unwrap() = Some(delay);
+            let started = std::time::Instant::now();
+            let failure = timeout(Duration::from_secs(5), ctx.reconcile_account_recovery())
+                .await.expect("outage snapshot did not finish").unwrap_err();
+            assert!(failure.contains("twapHistory"), "{failure}");
+            assert!(started.elapsed() >= delay);
+            assert!(!state_s2.twap_seen.load(Ordering::SeqCst));
+            if overlap {
+                // Hold the next watcher retry inside the account snapshot.
+                state_s2.hold_twap.store(true, Ordering::SeqCst);
+                timeout(Duration::from_secs(5), state_s2.twap_waiting.notified())
+                    .await.expect("watcher did not retry the failed snapshot");
+            }
             state_s2.fail_twap_history.store(false, Ordering::SeqCst);
             let resume_cmd = parse_command("resume").unwrap();
             ctx.execute_manual_command(&resume_cmd, None)
                 .await
                 .expect("resume completing reconciliation must succeed");
+
+            if overlap {
+                use velo_command::protocol::RecoveryState;
+                assert_eq!(ctx.recovery_status().state, RecoveryState::WaitingForReconciliation);
+                assert_eq!(mgr.awaiting_startup_reconcile_count(), 1);
+                let open = parse_command("limit buy 0.010 at 49000").unwrap();
+                let blocked = ctx.execute_manual_command(&open, Some("BTC")).await.unwrap_err();
+                assert_eq!(blocked.code, "reconciliation_required");
+                assert!(state_s2.received_actions.lock().unwrap().is_empty());
+                assert_eq!(state_s2.open_orders.lock().unwrap()[0].oid, original_oid);
+                assert!(!state_s2.twap_seen.load(Ordering::SeqCst));
+                state_s2.hold_twap.store(false, Ordering::SeqCst);
+                state_s2.release_twap.notify_one();
+                timeout(Duration::from_secs(5), async {
+                    while ctx.recovery_status().state != RecoveryState::Ready {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("retry did not complete");
+            }
 
             assert_eq!(
                 ctx.recovery_status().state,
@@ -5599,6 +5667,11 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
                 state_s2.twap_seen.load(Ordering::SeqCst),
                 "twapHistory must have succeeded during Action::Resume"
             );
+            if let Some((release, watchdog)) = retry_barrier {
+                tokio::time::resume();
+                release.send(()).expect("retry barrier expired");
+                watchdog.await.unwrap().unwrap();
+            }
             let after_resume = mgr
                 .query_parents(Some("BTC"))
                 .unwrap()
@@ -5620,10 +5693,18 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             let reserved_in_gate = ctx
                 .risk_gate
                 .parent_algo_reserved_exposure(&empty_cache, btc_id);
-            assert!(
-                reserved_in_gate >= Decimal::from(500),
-                "RiskAdmissionGate parent reservation must be rebuilt immediately on resume (got {reserved_in_gate})"
-            );
+            // An empty local cache still has the account snapshot. Its active child
+            // must be charged exactly once, across snapshot and parent reservation.
+            let rows = ctx.risk_gate.open_order_reports(&empty_cache, ctx.account_id, Some(btc_id));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].venue_order_id.as_str(), original_oid.to_string());
+            let resting = rows[0].price.unwrap().as_decimal() * (rows[0].quantity.as_decimal() - rows[0].filled_qty.as_decimal());
+            assert_eq!(resting + reserved_in_gate, Decimal::from(500));
+            assert!(ctx.risk_gate.has_parent_algo_reservation(&pid));
+            let over = parse_command("limit buy 0.016 at 49000").unwrap();
+            let denied = ctx.execute_manual_command(&over, Some("BTC")).await.unwrap_err();
+            assert_eq!(denied.code, "risk_market_limit");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
 
             // 3. Push a moved BBO tick and confirm the resumed Chase re-pegs cleanly to 50020!
             state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_007_000);
@@ -5640,6 +5721,14 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             })
             .await
             .expect("Chase preserved across resume-driven reconciliation did not re-peg to 50020");
+
+            let within = parse_command("limit buy 0.010 at 49000").unwrap();
+            ctx.execute_manual_command(&within, Some("BTC")).await.expect("old child released on cancel");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 2);
+            ctx.reconcile_account_recovery().await.unwrap();
+            let denied = ctx.execute_manual_command(&within, Some("BTC")).await.unwrap_err();
+            assert_eq!(denied.code, "risk_market_limit");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 2);
 
             mgr.shutdown().await;
             Ok(())

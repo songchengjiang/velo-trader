@@ -158,9 +158,12 @@ impl LiveNodeContext {
         &self,
         paused: bool,
     ) -> Result<(RiskStatus, PauseApplyOutcome), CommandError> {
-        let transition = self
-            .risk_gate
-            .prepare_set_paused(paused, Some(&self.risk_engine))?;
+        let transition = if !paused && self.can_defer_parked_resume() {
+            self.risk_gate.prepare_parked_resume(&self.risk_engine)?
+        } else {
+            self.risk_gate
+                .prepare_set_paused(paused, Some(&self.risk_engine))?
+        };
         let Some(store) = transition.store() else {
             let (status, outcome) =
                 self.risk_gate
@@ -243,6 +246,18 @@ impl LiveNodeContext {
             }
             (true, PauseApplyOutcome::AppliedDeferred { .. }) => {}
         }
+    }
+
+    pub(super) fn can_defer_parked_resume(&self) -> bool {
+        self.reconcile_lock.try_lock().is_err()
+            && self
+                .smart_order_manager()
+                .is_some_and(|mgr| mgr.awaiting_startup_reconcile_count() > 0)
+            && !self.risk_gate.restored_reconcile_required()
+            && !self.is_nuke_in_progress()
+            && !self
+                .latest_nuke_report()
+                .is_some_and(|report| report.latched)
     }
 
     pub(crate) fn complete_deferred_smart_order_recovery_if_ready(&self) {

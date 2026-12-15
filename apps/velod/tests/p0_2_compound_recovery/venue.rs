@@ -21,6 +21,9 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use super::process::until;
 
+#[path = "dex_round.rs"]
+pub mod dex_round;
+
 pub const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
 pub const POSITION_SNAPSHOT_FAULT: &str = "fixture position snapshot unavailable";
 
@@ -89,12 +92,16 @@ pub struct Counts {
 }
 
 struct Ledger {
+    dex_refresh: Option<Arc<dex_round::Round>>,
     journal: File,
     rate_limited_markets: Vec<String>,
     counts: Counts,
     orders: BTreeMap<u64, Order>,
     order_status_override: Option<Order>,
     historical_sample: Vec<Value>,
+    external_ioc: Option<(Value, Vec<Value>)>,
+    ioc_status: Option<Value>,
+    overlap_conflict: Option<bool>,
     fills: BTreeMap<u64, Value>,
     fill_fee: &'static str,
     twaps: Vec<Value>,
@@ -313,6 +320,49 @@ impl Ledger {
     }
 
     fn info(&mut self, request: &Value) -> Value {
+        if let Some(round) = &self.dex_refresh
+            && let Some(response) = round.info(request)
+        {
+            return response;
+        }
+        if let Some(status) = &self.ioc_status
+            && request["type"] == "orderStatus"
+            && request["oid"] == status["order"]["oid"]
+        {
+            return json!({"status":"order","order":status});
+        }
+        if let Some((order, fills)) = &self.external_ioc {
+            match request["type"].as_str() {
+                Some("orderStatus") if request["oid"] == order["order"]["oid"] => {
+                    return json!({"status":"order","order":order});
+                }
+                Some("historicalOrders") if order.is_array() => return order.clone(),
+                Some("historicalOrders") => return json!([order]),
+                Some("userFills") => {
+                    let mut recent = fills[fills.len().saturating_sub(2000)..].to_vec();
+                    if self.overlap_conflict == Some(false) {
+                        recent.last_mut().unwrap()["cloid"] = json!("other");
+                    }
+                    return Value::Array(recent);
+                }
+                Some("userFillsByTime") => {
+                    let start = request["startTime"].as_u64().unwrap();
+                    let end = request["endTime"].as_u64().unwrap();
+                    let mut page: Vec<_> = fills
+                        .iter()
+                        .filter(|f| (start..=end).contains(&f["time"].as_u64().unwrap()))
+                        .take(2000)
+                        .cloned()
+                        .collect();
+                    if self.overlap_conflict == Some(true) && page.len() == 2000 {
+                        page.last_mut().unwrap()["cloid"] = json!("other");
+                    }
+                    self.record(json!({"event":"ioc_range","start":start,"end":end}));
+                    return Value::Array(page);
+                }
+                _ => {}
+            }
+        }
         let mut meta = json!({
             "universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50, "onlyIsolated": false}],
             "marginTables": [], "collateralToken": 0
@@ -502,12 +552,16 @@ impl Venue {
         let journal_path = root.join("venue-ledger.jsonl");
         let journal = File::create_new(&journal_path).unwrap();
         let ledger = Arc::new(Mutex::new(Ledger {
+            dex_refresh: None,
             journal,
             rate_limited_markets: Vec::new(),
             counts: Counts::default(),
             orders: BTreeMap::new(),
             order_status_override: None,
             historical_sample: vec![],
+            external_ioc: None,
+            ioc_status: None,
+            overlap_conflict: None,
             fills: BTreeMap::new(),
             fill_fee: "0.0",
             twaps: vec![],
@@ -592,6 +646,22 @@ impl Venue {
     // trade ledger and account-wide history intact.
     pub fn override_order_status(&self, snapshot: Order) {
         self.ledger.lock().unwrap().order_status_override = Some(snapshot);
+    }
+
+    pub fn conflict_on_overlap(&self, clipped_page: bool) {
+        self.ledger.lock().unwrap().overlap_conflict = Some(clipped_page);
+    }
+
+    pub fn external_ioc(&self, order: Value, fills: Vec<Value>) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.ioc_status = None;
+        ledger.external_ioc = Some((order, fills));
+    }
+
+    pub fn ioc_observations(&self, status: Value, history: Vec<Value>, fills: Vec<Value>) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.ioc_status = Some(status);
+        ledger.external_ioc = Some((Value::Array(history), fills));
     }
 
     pub fn clip_ioc_history(&self, oid: u64, rows: usize, omit_order: bool) {
@@ -1026,6 +1096,10 @@ async fn http_server(
                                 };
                                 if after_twap_history && position_gate.wait_for(|hold| !hold).await.is_err() { return }
                             }
+                            let round = ledger.lock().unwrap().dex_refresh.clone();
+                            if let Some(round) = round {
+                                round.before(&body).await;
+                            }
                             Some(ledger.lock().unwrap().info(&body))
                         }
                         "/exchange" => ledger.lock().unwrap().action(&body["action"]),
@@ -1104,7 +1178,12 @@ async fn ws_client(
                                 let payload = ledger.lock().unwrap().info(&body["request"]["payload"]);
                                 Some(json!({"type": "info", "payload": payload}))
                             } else {
-                                ledger.lock().unwrap().action(&body["request"]["payload"]["action"])
+                                let action = &body["request"]["payload"]["action"];
+                                let mut ledger = ledger.lock().unwrap();
+                                if let Some(round) = &ledger.dex_refresh {
+                                    round.record_ws(action);
+                                }
+                                ledger.action(action)
                                     .map(|payload| json!({"type": "action", "payload": payload}))
                             };
                             response.into_iter().map(|response| json!({"channel": "post", "data": {"id": body["id"], "response": response}})).collect()

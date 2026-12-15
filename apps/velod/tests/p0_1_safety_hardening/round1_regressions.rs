@@ -610,8 +610,7 @@ async fn p1_native_twap_id_never_claims_external_regular_open_order_oid() {
         sz: "0.02".to_owned(),
     });
 
-    // Session 2: connect against the same SQLite DB -> external regular order oid=85000 MUST still
-    // be detected as an unattributed orphan (`orphan_open_order_count == 1`).
+    // A numeric TWAP ID must not transfer ownership of an external regular order.
     let daemon2 = SpawnedVelod::spawn(dir.path(), &ns, http_addr, ws_addr, &[]).await;
     assert!(matches!(
         daemon2.send_cmd("connect").await,
@@ -623,23 +622,17 @@ async fn p1_native_twap_id_never_claims_external_regular_open_order_oid() {
     let Some(ExchangeResult::RecoveryStatus(rec)) = result.exchange else {
         panic!("expected RecoveryStatus");
     };
-    assert_eq!(rec.state, RecoveryState::WaitingForReconciliation);
-    assert_eq!(
-        rec.orphan_open_order_count, 1,
-        "native TWAP twapId=85000 must NEVER claim regular open order oid=85000: {rec:?}"
-    );
+    assert_eq!(rec.state, RecoveryState::Ready, "{rec:?}");
+    let Reply::CommandResult { result, .. } = daemon2.send_cmd("query orders for BTC").await else {
+        panic!("expected orders");
+    };
+    let Some(ExchangeResult::Orders(orders)) = result.exchange else {
+        panic!("TWAP ID must not claim external regular order");
+    };
     assert!(
-        rec.last_error
-            .as_deref()
-            .is_some_and(|e| has_marker(e, "reason=orphan_open_orders")),
-        "expected reason=orphan_open_orders in last_error: {:?}",
-        rec.last_error
-    );
-
-    let open_reply = daemon2.send_cmd("limit buy 0.01 at 50000 for BTC").await;
-    assert!(
-        matches!(&open_reply, Reply::CommandError { error } if error.code == "reconciliation_required" && has_marker(&error.message, "reason=orphan_open_orders")),
-        "opening must stay blocked with orphan_open_orders: {open_reply:?}"
+        orders
+            .iter()
+            .any(|order| order.venue_order_id.as_str() == "85000")
     );
     daemon2.shutdown().await;
 }

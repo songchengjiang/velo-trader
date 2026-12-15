@@ -20,12 +20,14 @@ use std::{
 use clap::Parser;
 use nautilus_model::enums::OrderStatus;
 use tokio::{sync::oneshot, time::timeout};
+#[cfg(test)]
+use velo_command::ipc::read_frame;
 use velo_command::{
     dsl::{
         Action, COMMAND_HELP, COMMAND_HELP_NOTES, CommandHelp, ReplayCommand, StrategyCommand,
         compile, help_for_expression,
     },
-    ipc::{Endpoint, connect, read_frame, write_frame},
+    ipc::{Endpoint, connect, write_frame},
     protocol::{
         AttachedProtectionState, CANCEL_BATCH_CONFIRM_TIMEOUT, CommandError, CommandResult,
         DaemonInfo, Environment, ExchangeResult, GuardedCommandRequest, IpcRequest, Reply, Request,
@@ -1778,8 +1780,8 @@ async fn send_command_on_endpoint(
     })?;
 
     let reply: Reply = timeout(command_timeout, async {
-        write_frame(&mut stream, &wire_request).await?;
-        let frame: Option<Reply> = read_frame(&mut stream).await?;
+        write_frame(&mut stream, &wire_request.with_reply_fragments()).await?;
+        let frame = velo_command::ipc::read_reply(&mut stream).await?;
         frame.ok_or_else(|| {
             Box::<dyn Error>::from(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

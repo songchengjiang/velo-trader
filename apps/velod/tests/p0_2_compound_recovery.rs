@@ -1,5 +1,9 @@
 //! Real-process fault injection against the loopback-only Hyperliquid adapter.
 
+#[path = "p0_2_compound_recovery/dex_refresh.rs"]
+mod dex_refresh;
+#[path = "p0_2_compound_recovery/external_ioc.rs"]
+mod external_ioc;
 #[path = "p0_2_compound_recovery/process.rs"]
 mod process;
 #[path = "p0_2_compound_recovery/venue.rs"]
@@ -105,8 +109,15 @@ async fn exchange(daemon: &Daemon, expression: &str) -> ExchangeResult {
         .expect("exchange result")
 }
 
-async fn cached_fills(daemon: &Daemon) -> Vec<FillReport> {
+async fn venue_fills(daemon: &Daemon) -> Vec<FillReport> {
     let ExchangeResult::Fills(fills) = exchange(daemon, "query fills for BTC").await else {
+        panic!("venue fills reply")
+    };
+    fills
+}
+
+async fn cached_fills(daemon: &Daemon) -> Vec<FillReport> {
+    let ExchangeResult::Fills(fills) = exchange(daemon, "query ledger fills for BTC").await else {
         panic!("fills reply")
     };
     fills
@@ -404,31 +415,55 @@ fn assert_cache_exposure(
     entry_px: Decimal,
     open: Decimal,
 ) {
-    assert_eq!(error.code, "risk_market_limit");
-    // The risk gate reports gross local Cache exposure and its independent reservations.
-    // With these single-price, same-side fills, either the fixed quote midpoint or
-    // the entry price supplies the position mark, depending on quote subscription.
+    assert_gross_exposure(error, position_qty, entry_px, open, false);
+}
+
+fn exposure_components(error: &CommandError) -> (Decimal, Decimal) {
     let observed = error
         .message
         .split_once("(venue ")
         .and_then(|(_, tail)| tail.split_once(", reserved "))
         .map(|(observed, rest)| (quantity(observed), rest))
         .expect("risk refusal with a local exposure breakdown");
-    assert!(
-        [entry_px, quantity("50000")]
-            .iter()
-            .any(|px| quantity(position_qty) * px + open == observed.0),
-        "unexpected cached position exposure with open order notional {open}: {error:?}"
-    );
     let (reserved, _) = observed
         .1
         .split_once(", new ")
         .expect("reservation breakdown");
-    assert_eq!(quantity(reserved), Decimal::ZERO, "{error:?}");
-    eprintln!(
-        "local risk cache gross={}, reservations={reserved}",
-        observed.0
+    let reserved = quantity(reserved);
+    (observed.0, reserved)
+}
+
+fn assert_gross_exposure(
+    error: &CommandError,
+    position_qty: &str,
+    entry_px: Decimal,
+    open: Decimal,
+    cold_position: bool,
+) {
+    assert_eq!(error.code, "risk_market_limit");
+    // The risk gate reports gross local Cache exposure and its independent reservations.
+    // With these single-price, same-side fills, either the fixed quote midpoint or
+    // the entry price supplies the position mark, depending on quote subscription.
+    let (gross, reserved) = exposure_components(error);
+    // A cold-start position delta is itself reserved until the execution
+    // cache catches up. Resting orders may also have a pending reservation.
+    let position = if cold_position {
+        quantity(position_qty) * entry_px.max(quantity("50000"))
+    } else {
+        Decimal::ZERO
+    };
+    assert!(
+        reserved >= Decimal::ZERO && reserved <= open + position,
+        "{error:?}"
     );
+    assert!(gross >= Decimal::ZERO, "{error:?}");
+    assert!(
+        [entry_px, quantity("50000")]
+            .iter()
+            .any(|px| quantity(position_qty) * px + open == gross + reserved),
+        "unexpected position plus resting order exposure {open}: {error:?}"
+    );
+    eprintln!("local risk cache gross={}, reservations={reserved}", gross);
 }
 
 #[tokio::test]
@@ -494,6 +529,7 @@ async fn s1_durable_unsent_and_lost_ack_then_two_restarts_and_ws_reconnect() {
         .await
         .expect("lost ACK order recovered by original CID");
     assert_eq!(recovered.venue_order_id.as_str(), accepted.oid.to_string());
+    assert!(venue_order(&third, unsent_cid).await.is_none());
     let recovered_unsent = cached_order(&third, unsent_cid)
         .await
         .expect("unsent intent remains visible under its original CID");
@@ -893,6 +929,22 @@ async fn s2_handover_fences_old_cloid_releases_on_terminal_and_delivers_new_fill
         .unwrap();
     let target_cid = target_report.client_order_id.as_ref().unwrap().as_str();
     let target_fills = fills_for_child(&book, &new_order, target_cid, &["0.001"]);
+    let direct = venue_fills(&daemon).await;
+    assert_eq!(
+        fills_for_child(&direct, &child, source_cid, &["0.001", "0.004", "0.006"]),
+        source_fills,
+    );
+    assert_eq!(
+        fills_for_child(&direct, &new_order, target_cid, &["0.001"]),
+        target_fills
+    );
+    assert_eq!(
+        venue_order(&daemon, &new_order.oid.to_string())
+            .await
+            .unwrap()
+            .client_order_id,
+        target_report.client_order_id
+    );
     let target_owner = format!("VELO-STRAT-{}", target.run_id);
     let position_callbacks: Vec<_> = delivered
         .recent_logs
@@ -1295,8 +1347,12 @@ async fn s4_waiting_snapshot_rejects_open_and_allows_safety_action_and_late_fill
         .command(BUY)
         .await
         .expect_err("opening while waiting must be denied");
-    assert_eq!(denial.code, "risk_market_limit");
-    assert!(denial.message.contains("TWAP") && denial.message.contains("reconcil"));
+    assert_eq!(denial.code, "reconciliation_required");
+    assert!(denial.message.contains("reconcil"));
+    assert_eq!(
+        after.status().await.state,
+        RecoveryState::WaitingForReconciliation
+    );
     eprintln!("degraded opening denied={}", denial.code);
     venue.order_update(oid);
     until(
@@ -1455,9 +1511,18 @@ async fn pending_orders(daemon: &Daemon) -> PendingOrders {
     pending
 }
 
-async fn cached_order(daemon: &Daemon, id: &str) -> Option<OrderStatusReport> {
+async fn venue_order(daemon: &Daemon, id: &str) -> Option<OrderStatusReport> {
     let ExchangeResult::OrderStatus(report) =
         exchange(daemon, &format!("query order {id} for BTC")).await
+    else {
+        panic!("venue order lookup reply")
+    };
+    report
+}
+
+async fn cached_order(daemon: &Daemon, id: &str) -> Option<OrderStatusReport> {
+    let ExchangeResult::OrderStatus(report) =
+        exchange(daemon, &format!("query ledger order {id} for BTC")).await
     else {
         panic!("order lookup reply")
     };
@@ -1514,11 +1579,12 @@ async fn check_close_exposure(daemon: &Daemon, expected: Decimal) {
         .command("limit buy 0.200 at 49000 for BTC")
         .await
         .expect_err("probe exceeds the market limit even with no position");
-    assert_cache_exposure(
+    assert_gross_exposure(
         &refused,
         &expected.to_string(),
         quantity("50000"),
         Decimal::ZERO,
+        true,
     );
 }
 
@@ -1534,6 +1600,14 @@ async fn delayed_close_case(expression: &str, size: &str, local: &str, clipped: 
     venue.seed_position(local);
     let mut daemon = case.spawn(&venue, LIMIT).await;
     connect(&daemon, &path).await;
+    // Freeze publication of the next full account snapshot, not the price
+    // feed or orderStatus. This makes the two positions distinguishable:
+    // the local fill book starts at 0.03 and the other client reduced the
+    // actual clearinghouse to 0.01 before this close was submitted.
+    let snapshots = venue.counts().recovery_position_holds;
+    if local != requested {
+        venue.hold_position_snapshot(true);
+    }
     venue.seed_position(requested);
     check_close_exposure(&daemon, local).await;
     venue.partial_next_ioc(part);
@@ -1668,6 +1742,34 @@ async fn delayed_close_case(expression: &str, size: &str, local: &str, clipped: 
             check_close_exposure(&daemon, position).await;
             assert_sends(&venue, 1, 1);
         }
+        if restart == 0 && local != requested {
+            venue
+                .wait_count("account refresh after execution", |c| {
+                    c.recovery_position_holds > snapshots
+                })
+                .await;
+            venue.hold_position_snapshot(false);
+            until(
+                "account exposure switches to the independent clearinghouse",
+                || async {
+                    let refused = daemon
+                        .command("limit buy 0.200 at 49000 for BTC")
+                        .await
+                        .unwrap_err();
+                    assert_eq!(refused.code, "risk_market_limit");
+                    let (gross, reserved) = exposure_components(&refused);
+                    if gross + reserved == (requested - part) * quantity("50000") {
+                        return Some(());
+                    }
+                    assert_eq!(gross + reserved, (local - part) * quantity("50000"));
+                    None
+                },
+            )
+            .await;
+            check_close_exposure(&daemon, requested - part).await;
+            assert_fills(&daemon, &venue, &[tid], size).await;
+            assert_sends(&venue, 1, 1);
+        }
         assert_positions(&daemon, &venue, "0.01000", &(requested - part).to_string()).await;
         assert_eq!(
             observe_ioc_cleanup(&daemon, &path, &order.cloid, "after replay").await,
@@ -1710,6 +1812,21 @@ async fn close_ioc_query_does_not_skip_an_older_fill_on_reconnect() {
     venue.order_update(old.oid);
     Daemon::finish(buy, submitting).await.unwrap();
     let missed = venue.book_fill(old.oid, 180_000, quantity("0.00200"));
+    // Seeding a position can generate a synthetic reconciliation trade.
+    // Neither that trade nor the HTTP query may book this venue execution.
+    assert_fills(&daemon, &venue, &[], "0").await;
+    let direct = venue_fills(&daemon).await;
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].last_qty.as_decimal(), quantity("0.00200"));
+    assert_eq!(direct[0].venue_order_id.as_str(), old.oid.to_string());
+    assert_fills(&daemon, &venue, &[], "0").await;
+    assert!(
+        cached_order(&daemon, &old.oid.to_string())
+            .await
+            .unwrap()
+            .filled_qty
+            .is_zero()
+    );
 
     // Only account history knows about this trade. Make it older than the
     // reconnect overlap before querying a different order, without a POST
@@ -1963,6 +2080,8 @@ async fn close_ioc_requires_complete_history_only_for_its_own_oid() {
                 && row["feed"] == "userFills"
                 && row["fill_ids"] == json!([tid, unlisted_oid + 200_000])
         }));
+        let invalid = daemon.command("query fills for BTC").await.unwrap_err();
+        assert_eq!(invalid.code, "venue_transport_error");
         if unlisted_oid == order.oid {
             assert_eq!(receipt.unwrap_err().code, "order_outcome_unknown");
             assert!(ioc_intent(&path, &order.cloid).is_some());
@@ -2067,6 +2186,12 @@ async fn clipped_history_at_depth(held: bool, amount: &str, rows: usize) {
             let report = cached_order(&daemon, &order.oid.to_string())
                 .await
                 .expect("visible immediately");
+            let direct = venue_order(&daemon, &order.oid.to_string()).await.unwrap();
+            assert_eq!(direct.client_order_id, report.client_order_id);
+            assert_eq!(direct.order_status, report.order_status);
+            assert_eq!(direct.quantity, report.quantity);
+            assert_eq!(direct.filled_qty, report.filled_qty);
+            assert_eq!(direct.cancel_reason, report.cancel_reason);
             assert_eq!(report.venue_order_id.as_str(), order.oid.to_string());
             assert_eq!(report.account_id.as_str(), ACCOUNT_ID);
             assert_eq!(report.instrument_id.to_string(), BTC);
@@ -2118,6 +2243,13 @@ async fn clipped_history_at_depth(held: bool, amount: &str, rows: usize) {
                 .collect();
             assert_eq!(sells.len(), 1, "no additional position adjustment");
             let f = sells[0];
+            let direct_fills = venue_fills(&daemon).await;
+            let direct_fill = direct_fills
+                .iter()
+                .find(|trade| trade.trade_id == f.trade_id)
+                .unwrap();
+            assert_eq!(direct_fill.client_order_id, report.client_order_id);
+            assert_eq!(direct_fill.last_qty, f.last_qty);
             assert_eq!(f.venue_order_id, report.venue_order_id);
             assert_eq!(f.client_order_id, report.client_order_id);
             assert_eq!(f.account_id, report.account_id);
@@ -2184,6 +2316,8 @@ async fn fill_identity_survives_rejected_traffic_after_ioc_cleanup_and_during_bu
         ioc_pending(&d, &path, &close.cloid, ready.pending_count).await,
         IOC_CLEARED
     );
+    let invalid = d.command("query fills for BTC").await.unwrap_err();
+    assert_eq!(invalid.code, "venue_transport_error");
     let mut ids = assert_fills(&d, &venue, &[tid], "0.005").await;
     check_close_exposure(&d, quantity("0.005")).await;
     exchange(&d, "limit buy 0.01000 at 50000 for BTC").await;
@@ -2472,10 +2606,29 @@ async fn ioc_evidence_case(rows: usize, conflict: Option<(bool, &str)>, hide: bo
                 .iter()
                 .filter(|r| r.venue_order_id.as_str() == order.oid.to_string())
                 .collect();
-            assert_eq!(matches.len(), usize::from(report.is_some()));
+            assert_eq!(history.len(), rows);
+            assert_eq!(matches.len(), 1, "the venue still reports the disputed row");
+            let ExchangeResult::OrderHistory(ledger) =
+                exchange(&daemon, "query ledger history for BTC").await
+            else {
+                panic!("ledger history")
+            };
+            assert_eq!(
+                ledger
+                    .iter()
+                    .filter(|r| r.venue_order_id.as_str() == order.oid.to_string())
+                    .count(),
+                usize::from(report.is_some())
+            );
             check_close_exposure(&daemon, original - actual).await;
             assert_sends(&venue, 1, 1);
             if invalid {
+                assert_eq!(matches[0].order_status, OrderStatus::Submitted);
+                assert!(matches[0].filled_qty.is_zero());
+                assert_eq!(
+                    matches[0].cancel_reason.as_deref(),
+                    Some("execution_unverified")
+                );
                 assert!(report.is_none() && sells.is_empty());
                 continue;
             }
@@ -2574,6 +2727,8 @@ async fn capped_ioc_history_retains_intent_without_terminal_or_complete_trades()
             );
             assert_eq!(pending, (1, true, true));
             assert_eq!(ioc_intent(&path, &order.cloid).as_ref(), Some(&intent));
+            let direct = venue_order(&daemon, &order.oid.to_string()).await;
+            assert!(direct.is_none_or(|r| r.order_status != OrderStatus::Filled));
             if let Some(wire) = &wire {
                 // An actual trade may attach to the known local order. It
                 // cannot prove a terminal outcome when the order is absent.
@@ -2887,6 +3042,11 @@ async fn run_partial_ioc(terminal_push: bool) {
     } else {
         None
     };
+    let direct = before
+        .command(&format!("query order {cid} for BTC"))
+        .await
+        .unwrap_err();
+    assert_eq!(direct.code, "exchange_query_timeout");
     let before_kill = ioc_intent(&path, &order.cloid);
     let wire_before_kill = venue.trace();
     assert!(
@@ -3705,7 +3865,7 @@ async fn corrupt_database_and_missing_same_version_shape_are_refused_and_preserv
 }
 
 #[tokio::test]
-async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening() {
+async fn new_database_syncs_external_order_without_adoption() {
     let case = Case::new();
     let venue = Venue::new(case.root()).await;
     venue.seed_external_order(EXTERNAL_CLOID);
@@ -3821,48 +3981,23 @@ async fn new_database_with_orphan_order_reconciles_read_only_and_blocks_opening(
     assert!(!pending_before && !pending_after && !adopted_before_reap && !adopted_after_reap);
     assert!(order_open, "original external order must remain open");
     assert!(risk_before.max_market_exposure.is_none());
-    let marker = "reason=orphan_open_orders";
+    assert_eq!(status.state, RecoveryState::Ready);
+    assert!(status.execution_connected && status.last_error.is_none());
+    assert_eq!(orphan_count, Some(0));
+    assert!(matches!(attempt, Ok(Some(ExchangeResult::Order(_)))));
+    assert!(matches!(halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused));
+    assert!(matches!(resume, Ok(Some(ExchangeResult::RiskStatus(risk))) if !risk.paused));
+    assert_eq!(ipc_pause, [false, false, true, false]);
+    assert!(!persisted_before.unwrap_or_default() && !persisted_after_open.unwrap_or_default());
     assert_eq!(
-        (
-            status.state,
-            status.execution_connected,
-            orphan_count,
-            status
-                .last_error
-                .as_deref()
-                .is_some_and(|error| has_marker(error, marker)),
-            rejects_with(attempt.as_ref().err(), "reconciliation_required", &[marker]),
-            matches!(&halt, Ok(Some(ExchangeResult::RiskStatus(risk))) if risk.paused),
-            rejects_with(resume.as_ref().err(), "reconciliation_required", &[marker]),
-            ipc_pause,
-            [
-                persisted_before.unwrap_or_default(),
-                persisted_after_open.unwrap_or_default(),
-            ],
-            [
-                persisted_after_halt,
-                persisted_after_resume,
-                persisted_after_reap,
-            ],
-            sends.order_attempts,
-            sends.accepted_cloids,
-        ),
-        (
-            RecoveryState::WaitingForReconciliation,
-            true,
-            Some(1),
-            true,
-            true,
-            true,
-            true,
-            [false, false, true, true],
-            [false, false],
-            [Some(true); 3],
-            0,
-            0,
-        ),
-        "orphan reconciliation must reject openings before halt, preserve the committed halt on rejected resume, and send nothing"
+        [
+            persisted_after_halt,
+            persisted_after_resume,
+            persisted_after_reap
+        ],
+        [Some(true), Some(false), Some(false)]
     );
+    assert_eq!((sends.order_attempts, sends.accepted_cloids), (1, 1));
 }
 
 async fn assert_orphan_seen(daemon: &Daemon, venue: &Venue) {

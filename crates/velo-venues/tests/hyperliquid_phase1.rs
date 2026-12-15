@@ -726,6 +726,35 @@ fn data_gates_close_on_stale_and_disconnect_and_reopen_on_fresh() {
 }
 
 #[tokio::test]
+async fn opening_lease_cannot_survive_a_reconciled_connection_change() {
+    use nautilus_hyperliquid::websocket::OrderGuard;
+    let gates = HyperliquidExecutionGates::new();
+    gates.opening.bind_account_connection(&gates.connection);
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert!(gates.acquire_order_guard(true).is_err());
+    gates
+        .opening
+        .confirm_account_snapshot(gates.connection.state().generation);
+    let order = gates.acquire_order_guard(true).unwrap();
+    let single = OrderGuard::acquire([gates.opening.clone()]).unwrap();
+    gates.mark_disconnected();
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert!(gates.acquire_order_guard(false).is_ok());
+    assert!(gates.acquire_order_guard(true).is_err());
+    gates
+        .opening
+        .confirm_account_snapshot(gates.connection.state().generation);
+    assert!(gates.acquire_order_guard(true).is_ok());
+    assert!(order.check().is_err());
+    assert!(single.check().is_err());
+    timeout(Duration::from_secs(1), single.invalidated())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_before_conversion() {
     let http_url = spawn_mock_info_server(None).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2339,6 +2368,20 @@ async fn spawn_reconcile_mock_info_server(
                     "frontendOpenOrders" | "openOrders" => frontend_orders,
                     "historicalOrders" => historical_orders,
                     "userFills" => user_fills,
+                    "userFillsByTime" => {
+                        let start = parsed["startTime"].as_u64().unwrap();
+                        let end = parsed["endTime"].as_u64().unwrap();
+                        Value::Array(
+                            user_fills
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter(|f| (start..=end).contains(&f["time"].as_u64().unwrap()))
+                                .take(2000)
+                                .cloned()
+                                .collect(),
+                        )
+                    }
                     "orderStatus" => {
                         let oid = parsed["oid"].as_u64().unwrap_or(0);
                         order_status_by_oid
@@ -2465,6 +2508,73 @@ fn make_fill_row(oid: u64, tid: u64, sz: &str, px: &str, ts_ms: u64) -> Value {
         "tid": tid,
         "feeToken": "USDC"
     })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn account_queries_include_untracked_terminal_orders_and_paginate_fills_at_the_same_millisecond()
+ {
+    use nautilus_hyperliquid::http::client::HyperliquidHttpClient;
+    let ts = 1_795_000_002_000;
+    let oid = 123456;
+    let row = make_historical_row(
+        oid,
+        "0x00000000000000000000000000001234",
+        "Limit",
+        "Gtc",
+        false,
+        ("0.020", "0.010", "48500.0"),
+        ("canceled", ts),
+    );
+    let mut fills = Vec::new();
+    for n in 0..2003 {
+        fills.push(make_fill_row(oid, n + 1, "0.00001", "48500.0", ts + n / 3));
+    }
+    let info_url = spawn_reconcile_mock_info_server(
+        json!([]),
+        json!([row.clone()]),
+        Value::Array(fills),
+        std::collections::HashMap::from([(oid, json!({"status":"order", "order":row}))]),
+    )
+    .await;
+    let mut client = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 10, None).unwrap();
+    client.set_base_info_url(info_url);
+    client.set_account_id(AccountId::from("HYPERLIQUID-001"));
+    let btc = btc_5dp_instrument();
+    client.cache_instrument(&btc);
+    let history = client
+        .request_historical_order_status_reports(TEST_ACCOUNT_ADDR, Some(btc.id()))
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    let order = client
+        .request_order_status_by_key(TEST_ACCOUNT_ADDR, "123456")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        order.order_status,
+        nautilus_model::enums::OrderStatus::Canceled
+    );
+    assert_eq!(order.venue_order_id, history[0].venue_order_id);
+    assert!(
+        client
+            .request_order_status_by_key(TEST_ACCOUNT_ADDR, "999")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reports = client
+        .request_fill_reports_by_time(TEST_ACCOUNT_ADDR, Some(btc.id()), ts, Some(ts + 667))
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 2003);
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|r| r.ts_event.as_millis() == ts + 666)
+            .count(),
+        3
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

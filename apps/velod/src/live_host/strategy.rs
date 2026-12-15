@@ -2,8 +2,6 @@ use futures_util::future::join_all;
 use nautilus_common::actor::registry::try_get_actor_unchecked;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
-    accounts::Account,
-    enums::{OrderSide, PositionSide},
     identifiers::StrategyId,
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -193,29 +191,76 @@ impl LiveNodeContext {
         } else {
             None
         };
-        let (avail_balance, open_pos, open_pos_id) = {
-            let cache = self.cache.borrow();
-            let balance = cache
-                .account(&self.account_id)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = cache
-                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    ((side, p.quantity.as_decimal().abs()), p.id)
-                });
-            match pos {
-                Some((qty, pid)) => (balance, Some(qty), Some(pid)),
-                None => (balance, None, None),
+        let need = match trade {
+            StrategyTrade::Market {
+                amount,
+                reduce_only,
+                ..
             }
+            | StrategyTrade::Limit {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Take {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Scale {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Trailing {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Twap {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Chase {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Swarm {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::LocalTwap {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyTrade::Stop {
+                amount: Some(amount),
+                reduce_only,
+                ..
+            } if amount.trim_end().ends_with('%') => Some(*reduce_only),
+            StrategyTrade::Close {
+                amount: Some(amount),
+                ..
+            }
+            | StrategyTrade::Protect {
+                amount: Some(amount),
+                ..
+            } if amount.trim_end().ends_with('%') => Some(true),
+            _ => None,
         };
-
+        let sizing = self
+            .sizing_inputs(
+                instrument,
+                Some(strategy_id),
+                need == Some(false),
+                need == Some(true),
+            )
+            .await?;
+        let open_pos_id = sizing.position_id;
         let planned = OrderPlanner::plan_strategy_trade(
             trade,
             &PlanContext {
@@ -224,8 +269,8 @@ impl LiveNodeContext {
                 instrument,
                 quote,
                 mark_price: None,
-                available_quote_balance: avail_balance,
-                open_position_qty: open_pos,
+                available_quote_balance: sizing.balance,
+                open_position_qty: sizing.position,
                 ts_init: get_atomic_clock_realtime().get_time_ns(),
             },
         )
@@ -622,29 +667,38 @@ impl LiveNodeContext {
         self.require_running()?;
 
         let quote = self.query_quote(instrument).await.ok();
-        let (avail_balance, open_pos, open_pos_id) = {
-            let cache = self.cache.borrow();
-            let balance = cache
-                .account(&self.account_id)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = cache
-                .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    ((side, p.quantity.as_decimal().abs()), p.id)
-                });
-            match pos {
-                Some((qty, pid)) => (balance, Some(qty), Some(pid)),
-                None => (balance, None, None),
+        let mut balance = false;
+        let mut position = false;
+        for leg in legs {
+            let (StrategyBatchOrder::Market {
+                amount,
+                reduce_only,
+                ..
             }
-        };
-
+            | StrategyBatchOrder::Limit {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyBatchOrder::Take {
+                amount,
+                reduce_only,
+                ..
+            }
+            | StrategyBatchOrder::Stop {
+                amount,
+                reduce_only,
+                ..
+            }) = leg;
+            if amount.trim_end().ends_with('%') {
+                balance |= !reduce_only;
+                position |= reduce_only;
+            }
+        }
+        let sizing = self
+            .sizing_inputs(instrument, Some(strategy_id), balance, position)
+            .await?;
+        let open_pos_id = sizing.position_id;
         let planned = OrderPlanner::plan_batch(
             legs,
             &PlanContext {
@@ -653,8 +707,8 @@ impl LiveNodeContext {
                 instrument,
                 quote,
                 mark_price: None,
-                available_quote_balance: avail_balance,
-                open_position_qty: open_pos,
+                available_quote_balance: sizing.balance,
+                open_position_qty: sizing.position,
                 ts_init: get_atomic_clock_realtime().get_time_ns(),
             },
         )?;

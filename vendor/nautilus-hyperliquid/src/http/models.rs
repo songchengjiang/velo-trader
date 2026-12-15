@@ -686,13 +686,13 @@ pub struct HyperliquidOrderInfo {
     #[serde(
         rename = "limitPx",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub limit_px: Decimal,
     /// Order size.
     #[serde(
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub sz: Decimal,
     /// Order ID.
@@ -703,7 +703,7 @@ pub struct HyperliquidOrderInfo {
     #[serde(
         rename = "origSz",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "crate::common::fills::exact_decimal"
     )]
     pub orig_sz: Decimal,
     /// Optional client order ID (hex representation of the venue CLOID).

@@ -39,6 +39,10 @@ impl VenueOpeningGate {
 }
 
 impl OpeningGate for VenueOpeningGate {
+    fn account_snapshot_current(&self) -> bool {
+        self.0.account_snapshot_current()
+    }
+
     fn close(&self) {
         self.0.close();
     }

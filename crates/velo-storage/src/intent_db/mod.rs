@@ -702,23 +702,39 @@ impl VeloIntentDatabase {
     ///
     /// Returns [`IntentDbError`] if the writer stopped or the SQLite update failed.
     pub fn clear_restored_reconcile_flag(&self) -> Result<(), IntentDbError> {
+        self.write_restored_reconcile_flag(false, || true)
+            .map(|_| ())
+    }
+
+    /// Revalidate after waiting for the SQLite write lock, before committing the clear.
+    pub fn write_restored_reconcile_flag(
+        &self,
+        required: bool,
+        current: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<bool, IntentDbError> {
         let (reply, rx) = mpsc::sync_channel(1);
-        self.send_cmd(DbCommand::ClearRestoredReconcile { reply })
-            .map_err(|_| IntentDbError::WriterStopped {
-                context: "clear_restored_reconcile_flag",
-            })?;
+        self.send_cmd(DbCommand::SetRestoredReconcile {
+            required,
+            current: Box::new(current),
+            reply,
+        })
+        .map_err(|_| IntentDbError::WriterStopped {
+            context: "clear_restored_reconcile_flag",
+        })?;
         let res = rx.recv().map_err(|_| IntentDbError::WriterStopped {
             context: "clear_restored_reconcile_flag",
         })?;
-        res.map_err(|err| IntentDbError::Sqlite {
-            context: format!("failed to clear restored_requires_reconcile: {err}"),
+        if !res.map_err(|err| IntentDbError::Sqlite {
+            context: format!("failed to write restored_requires_reconcile: {err}"),
             source: rusqlite::Error::InvalidQuery,
-        })?;
+        })? {
+            return Ok(false);
+        }
         self.inner
             .health
             .restored_requires_reconcile
-            .store(false, Ordering::Release);
-        Ok(())
+            .store(required, Ordering::Release);
+        Ok(true)
     }
 
     /// Returns a weak liveness handle that expires strictly AFTER [`IntentDbInner::drop`]

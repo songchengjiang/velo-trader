@@ -245,8 +245,14 @@ impl Daemon {
     async fn send(&self, req: IpcRequest) -> Option<Reply> {
         tokio::time::timeout(WAIT, async {
             let mut conn = connect(&self.endpoint).await.ok()?;
-            write_frame(&mut conn, &req).await.ok()?;
-            read_frame(&mut conn).await.ok().flatten()
+            write_frame(&mut conn, &req.with_reply_fragments())
+                .await
+                .ok()?;
+            velo_command::ipc::read_reply(&mut conn)
+                .await
+                .inspect_err(|e| eprintln!("read reply failed: {e}"))
+                .ok()
+                .flatten()
         })
         .await
         .expect("deadline for owned daemon IPC")
@@ -269,7 +275,7 @@ impl Daemon {
     pub async fn begin(&self, expression: &str) -> LocalClient {
         tokio::time::timeout(WAIT, async {
             let mut conn = connect(&self.endpoint).await.expect("owned daemon IPC");
-            write_frame(&mut conn, &self.request(expression))
+            write_frame(&mut conn, &self.request(expression).with_reply_fragments())
                 .await
                 .expect("send owned daemon command");
             conn
@@ -290,6 +296,19 @@ impl Daemon {
         Self::result(expression, self.send(self.request(expression)).await)
     }
 
+    /// Issue a real account-wide request, with no implicit BTC session.
+    pub async fn account_command(
+        &self,
+        expression: &str,
+    ) -> Result<Option<ExchangeResult>, CommandError> {
+        let request = IpcRequest::Command(Request {
+            expression: expression.to_owned(),
+            instrument: None,
+            workdir: Some(self.workdir.clone()),
+        });
+        Self::result(expression, self.send(request).await)
+    }
+
     pub async fn finish(
         expression: &str,
         conn: LocalClient,
@@ -302,7 +321,7 @@ impl Daemon {
         mut conn: LocalClient,
         deadline: Duration,
     ) -> Result<Option<ExchangeResult>, CommandError> {
-        let response = tokio::time::timeout(deadline, read_frame(&mut conn))
+        let response = tokio::time::timeout(deadline, velo_command::ipc::read_reply(&mut conn))
             .await
             .expect("command reply deadline")
             .expect("command frame");

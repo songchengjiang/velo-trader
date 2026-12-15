@@ -49,11 +49,20 @@ pub struct OrderGateState {
     pub ready: bool,
 }
 
+#[derive(Debug)]
+struct AccountSnapshotGate {
+    connection: OrderGate,
+    confirmed: std::sync::atomic::AtomicU64,
+}
+
 /// A synchronous readiness edge, with leases that expire permanently when it closes.
 #[derive(Clone, Debug)]
 pub struct OrderGate {
     state: watch::Sender<OrderGateState>,
     denial: OrderDenial,
+    // Shared by every clone, including guards acquired by the WS writer. Only
+    // the opening gate is bound; cancellation and reduction remain available.
+    snapshot: Arc<std::sync::OnceLock<AccountSnapshotGate>>,
 }
 
 impl OrderGate {
@@ -64,11 +73,37 @@ impl OrderGate {
                 ready: false,
             }),
             denial,
+            snapshot: Arc::default(),
         }
     }
 
+    /// Require a successful account read on this exact connection before opening.
+    pub fn bind_account_connection(&self, connection: &Self) {
+        self.snapshot
+            .set(AccountSnapshotGate {
+                connection: connection.clone(),
+                confirmed: std::sync::atomic::AtomicU64::new(u64::MAX),
+            })
+            .expect("account connection already bound");
+    }
+
+    pub fn confirm_account_snapshot(&self, generation: u64) {
+        if let Some(snapshot) = self.snapshot.get() {
+            snapshot.confirmed.store(generation, Ordering::Release);
+        }
+    }
+
+    pub fn account_snapshot_current(&self) -> bool {
+        self.snapshot.get().is_none_or(|snapshot| {
+            let state = *snapshot.connection.state.borrow();
+            state.ready && snapshot.confirmed.load(Ordering::Acquire) == state.generation
+        })
+    }
+
     pub fn state(&self) -> OrderGateState {
-        *self.state.borrow()
+        let mut state = *self.state.borrow();
+        state.ready &= self.account_snapshot_current();
+        state
     }
 
     pub fn subscribe(&self) -> watch::Receiver<OrderGateState> {
@@ -116,9 +151,15 @@ impl OrderGuard {
         let guard = Self {
             gates: gates
                 .into_iter()
-                .map(|gate| {
+                .flat_map(|gate| {
+                    // Keep the original connection lease even if an opening
+                    // lease is acquired alone or the watcher coalesces edges.
+                    let connection = gate.snapshot.get().map(|snapshot| {
+                        let connection = &snapshot.connection;
+                        (connection.clone(), connection.state().generation)
+                    });
                     let generation = gate.state().generation;
-                    (gate, generation)
+                    std::iter::once((gate, generation)).chain(connection)
                 })
                 .collect(),
             pre_send_deadline: None,
