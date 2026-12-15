@@ -965,7 +965,13 @@ impl LiveNodeContext {
 
         // The venue bounds discovery and each batch of requests. Only it knows the full
         // DEX set (which may exceed the cache) and the cost of open orders vs positions.
-        let open_orders = match ext.orders_in_dexes(instruments, dexes).await {
+        let risk = &self.risk_gate;
+        let open_orders = match ext
+            .orders_in_dexes(instruments, dexes, &|| {
+                risk.set_orphan_reconcile_required(true)
+            })
+            .await
+        {
             Ok(rows) => rows,
             Err(err) => {
                 self.risk_gate.set_orphan_reconcile_required(true);
@@ -1390,9 +1396,12 @@ impl LiveNodeContext {
 
             let snapshot_budget = position_snapshot_timeout_for_instruments(instruments)
                 .max(position_snapshot_timeout_for_dexes(dexes.len()));
+            let risk = &self.risk_gate;
             let snapshot = match timeout(
                 snapshot_budget,
-                ext.positions_in_dexes(instruments, dexes),
+                ext.positions_in_dexes(instruments, dexes, &|| {
+                    risk.set_orphan_reconcile_required(true)
+                }),
             )
             .await
             {
@@ -1441,6 +1450,30 @@ impl LiveNodeContext {
                     .iter()
                     .filter(|i| matches!(i, InstrumentAny::CryptoPerpetual(_)))
                     .all(|i| snapshot.covered_instruments.contains(&i.id()));
+            // Cache drift can retry a complete read. It must never discard
+            // evidence that a required clearinghouse failed.
+            if !complete_coverage {
+                self.risk_gate.set_twap_reconcile_required(true);
+                let detail = if !snapshot.failed_clearinghouses.is_empty() {
+                    format!(
+                        "failed {} clearinghouse(s): {}",
+                        snapshot.failed_clearinghouses.len(),
+                        snapshot.failed_clearinghouses.join(", ")
+                    )
+                } else {
+                    let uncovered = instruments
+                        .iter()
+                        .filter(|i| {
+                            matches!(i, InstrumentAny::CryptoPerpetual(_))
+                                && !snapshot.covered_instruments.contains(&i.id())
+                        })
+                        .count();
+                    format!("{uncovered} perpetual instrument(s) uncovered")
+                };
+                return Err(format!(
+                    "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
+                ));
+            }
 
             let mut synced_captured_by_inst = HashMap::new();
             let mut position_lags = Vec::new();
@@ -1490,28 +1523,6 @@ impl LiveNodeContext {
                 self.risk_gate.observed_signed_position_qty(&cache, id) != before
             }) {
                 continue;
-            }
-            if !complete_coverage {
-                self.risk_gate.set_twap_reconcile_required(true);
-                let detail = if !snapshot.failed_clearinghouses.is_empty() {
-                    format!(
-                        "failed {} clearinghouse(s): {}",
-                        snapshot.failed_clearinghouses.len(),
-                        snapshot.failed_clearinghouses.join(", ")
-                    )
-                } else {
-                    let uncovered = instruments
-                        .iter()
-                        .filter(|i| {
-                            matches!(i, InstrumentAny::CryptoPerpetual(_))
-                                && !snapshot.covered_instruments.contains(&i.id())
-                        })
-                        .count();
-                    format!("{uncovered} perpetual instrument(s) uncovered")
-                };
-                return Err(format!(
-                    "Incomplete clearinghouse position snapshot coverage during reconciliation ({detail})"
-                ));
             }
             return Ok(Some(AccountPositionSync {
                 cache_before: cache_before_by_inst,

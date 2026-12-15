@@ -1,9 +1,6 @@
 //! Short-lived, read-only Hyperliquid open-order snapshots for large HIP-3 universes.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 use nautilus_hyperliquid::velo::HyperliquidExecutionHandle;
 use nautilus_network::{
@@ -30,10 +27,10 @@ impl SnapshotFeed {
         &self,
         handle: &HyperliquidExecutionHandle,
         dexes: &BTreeSet<Option<String>>,
-    ) -> BTreeMap<String, Value> {
-        let mut snapshots = BTreeMap::new();
+        mut accept: impl FnMut(&str, Value) -> super::VenueResult<()>,
+    ) -> super::VenueResult<()> {
         if dexes.len() <= REST_ONLY_LIMIT {
-            return snapshots;
+            return Ok(());
         }
         let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
         for batch in names.chunks(MAX_SUBSCRIPTIONS) {
@@ -46,6 +43,7 @@ impl SnapshotFeed {
             *next = Some(Instant::now() + Duration::from_millis(50 * batch.len() as u64));
             drop(next);
             let mut pending: BTreeSet<_> = batch.iter().copied().collect();
+            let mut invalid = None;
             let _ = timeout(SNAPSHOT_TIMEOUT, async {
                 let config = WebSocketConfig::builder()
                     .url(handle.ws_client.url().to_owned())
@@ -107,16 +105,23 @@ impl SnapshotFeed {
                     let Some(dex) = data["dex"].as_str() else {
                         continue;
                     };
-                    if batch.binary_search(&dex).is_ok() {
+                    if let Ok(index) = batch.binary_search(&dex) {
+                        let dex = batch[index];
                         pending.remove(dex);
-                        snapshots.insert(dex.to_owned(), data["orders"].take());
+                        if let Err(err) = accept(dex, data["orders"].take()) {
+                            invalid = Some(err);
+                            break;
+                        }
                     }
                 }
                 let _ = timeout(Duration::from_millis(300), client.disconnect()).await;
                 Some(())
             })
             .await;
+            if let Some(err) = invalid {
+                return Err(err);
+            }
         }
-        snapshots
+        Ok(())
     }
 }

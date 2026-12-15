@@ -9,7 +9,10 @@ mod open_orders;
 use std::{cmp::Reverse, collections::HashSet, num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use futures_util::stream::{self, StreamExt};
+use futures_util::{
+    FutureExt,
+    stream::{self, StreamExt},
+};
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_hyperliquid::{
     common::{
@@ -1041,13 +1044,14 @@ impl VenueExtension for HyperliquidExtension {
         &self,
         instruments: &[InstrumentAny],
     ) -> VenueResult<VenuePositionSnapshot> {
-        self.positions_in_dexes(instruments, &[None]).await
+        self.positions_in_dexes(instruments, &[None], &|| {}).await
     }
 
     async fn positions_in_dexes(
         &self,
         instruments: &[InstrumentAny],
         dexes: &[Option<String>],
+        on_failure: &(dyn Fn() + Sync),
     ) -> VenueResult<VenuePositionSnapshot> {
         let handle = self.require_exec_handle()?;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
@@ -1095,6 +1099,7 @@ impl VenueExtension for HyperliquidExtension {
                 snapshot.positions.extend(outcome.positions);
                 snapshot.covered_instruments.extend(outcome.covered);
                 if let Some(failure) = outcome.failure {
+                    on_failure();
                     snapshot.failed_clearinghouses.push(failure);
                 }
             }
@@ -1161,6 +1166,11 @@ impl VenueExtension for HyperliquidExtension {
                             ts_init,
                         )
                     }
+                    .inspect(|outcome| {
+                        if outcome.failure.is_some() {
+                            on_failure();
+                        }
+                    })
                 },
             )
             .await;
@@ -1182,7 +1192,7 @@ impl VenueExtension for HyperliquidExtension {
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenueOpenOrder>> {
         let dexes = self.account_dexes(instruments).await?;
-        self.orders_in_dexes(instruments, &dexes).await
+        self.orders_in_dexes(instruments, &dexes, &|| {}).await
     }
 
     async fn account_dexes(
@@ -1225,6 +1235,7 @@ impl VenueExtension for HyperliquidExtension {
         &self,
         instruments: &[InstrumentAny],
         dexes: &[Option<String>],
+        on_failure: &(dyn Fn() + Sync),
     ) -> VenueResult<Vec<VenueOpenOrder>> {
         let handle = self.require_exec_handle()?;
         let by_coin = instruments
@@ -1234,17 +1245,17 @@ impl VenueExtension for HyperliquidExtension {
         let dexes = dexes.iter().cloned().collect();
         // Default REST includes spot. For large universes multiplex named DEXes on one
         // short-lived socket and fill only the coverage gaps via frontendOpenOrders.
-        let mut snapshots = self.order_feed.snapshots(&handle, &dexes).await;
+        let mut sweep = OrderSweep::default();
+        self.order_feed
+            .snapshots(&handle, &dexes, |dex, rows| {
+                sweep
+                    .accept(Some(dex), rows, &by_coin)
+                    .inspect_err(|_| on_failure())
+            })
+            .await?;
         let dexes: Vec<_> = dexes.into_iter().collect();
-        sweep_open_orders(&dexes, &by_coin, |dex| {
-            let snapshot = dex.and_then(|name| snapshots.remove(name));
-            let handle = &handle;
-            async move {
-                match snapshot {
-                    Some(orders) => Ok(orders),
-                    None => handle.frontend_open_orders(dex).await,
-                }
-            }
+        sweep_open_orders(&dexes, &by_coin, sweep, on_failure, |dex| {
+            handle.frontend_open_orders(dex)
         })
         .await
     }
@@ -1633,6 +1644,33 @@ fn cancel_venue_order_unknown() -> VenueError {
     )
 }
 
+// Validate within and across sources as they arrive. Materialize successful
+// rows in DEX order so scheduling cannot change the public query order.
+#[derive(Default)]
+struct OrderSweep {
+    seen: std::collections::HashMap<u64, (Option<String>, Value)>,
+    rows: std::collections::BTreeMap<Option<String>, Vec<VenueOpenOrder>>,
+}
+
+impl OrderSweep {
+    fn accept(
+        &mut self,
+        dex: Option<&str>,
+        response: Value,
+        by_coin: &std::collections::HashMap<ustr::Ustr, &InstrumentAny>,
+    ) -> VenueResult<()> {
+        // While other subscriptions are pending the feed can replace a
+        // DEX's entire snapshot. Keep every other source in the conflict set.
+        let key = dex.map(str::to_owned);
+        if self.rows.contains_key(&key) {
+            self.seen.retain(|_, (source, _)| *source != key);
+        }
+        let rows = parse_frontend_open_orders(response, by_coin, dex, &mut self.seen)?;
+        self.rows.insert(key, rows);
+        Ok(())
+    }
+}
+
 /// Query every DEX, including idle DEXes absent from order history. Once the shared REST
 /// bucket is empty, frontendOpenOrders costs 20 weight at 1,200/min (one request/second).
 /// Finish each bounded batch before admitting more waiters: the limiter isn't FIFO, so a
@@ -1640,23 +1678,24 @@ fn cancel_venue_order_unknown() -> VenueError {
 async fn sweep_open_orders<'a, F, Fut>(
     dexes: &'a [Option<String>],
     by_coin: &std::collections::HashMap<ustr::Ustr, &InstrumentAny>,
+    mut sweep: OrderSweep,
+    on_failure: &(dyn Fn() + Sync),
     mut fetch: F,
 ) -> VenueResult<Vec<VenueOpenOrder>>
 where
     F: FnMut(Option<&'a str>) -> Fut,
     Fut: Future<Output = Result<Value, HyperliquidError>>,
 {
-    let mut open_orders = Vec::new();
-    let mut seen_oids = std::collections::HashMap::new();
     for batch in dexes.chunks(OPEN_ORDERS_MAX_CONCURRENCY) {
         // A cold bucket needs one second per order request and 100ms per
         // clearinghouse read. Allow concurrent history, balance and discovery
         // traffic even below the multiplexing threshold.
         let budget = OPEN_ORDERS_DEX_TIMEOUT
             + Duration::from_secs(batch.len() as u64 + (dexes.len() as u64).div_ceil(10) + 3);
-        let requests = batch.iter().map(|dex| {
+        let mut requests = stream::FuturesUnordered::new();
+        for dex in batch.iter().filter(|dex| !sweep.rows.contains_key(*dex)) {
             let request = fetch(dex.as_deref());
-            async move {
+            requests.push(async move {
                 let response = timeout(budget, request).await.map_err(|_| {
                     let label = dex.as_deref().unwrap_or("default");
                     VenueError::Transport {
@@ -1668,22 +1707,30 @@ where
                         ),
                     }
                 })?;
-                response.map_err(map_transport_error)
+                response.map(|rows| (dex, rows)).map_err(map_transport_error)
+            });
+        }
+        // Drain this bounded batch without letting a slower response
+        // delay the latch or replace the first validation error.
+        let mut invalid = None;
+        while let Some(response) = requests.next().await {
+            if invalid.is_some() {
+                continue;
             }
-        });
-        for (dex, response) in batch
-            .iter()
-            .zip(futures_util::future::try_join_all(requests).await?)
-        {
-            open_orders.extend(parse_frontend_open_orders(
-                response,
-                by_coin,
-                dex.as_deref(),
-                &mut seen_oids,
-            )?);
+            let (dex, rows) = response?;
+            if let Err(err) = sweep.accept(dex.as_deref(), rows, by_coin) {
+                on_failure();
+                invalid = Some(err);
+            }
+        }
+        if let Some(err) = invalid {
+            return Err(err);
         }
     }
-    Ok(open_orders)
+    Ok(dexes
+        .iter()
+        .flat_map(|dex| sweep.rows.remove(dex).expect("each DEX covered"))
+        .collect())
 }
 
 fn parse_frontend_open_orders(
@@ -2086,10 +2133,11 @@ mod tests {
                 .chain((1..count).map(|i| Some(format!("dex{i}"))))
                 .collect();
             let by_coin = Default::default();
-            let orders = sweep_open_orders(&dexes, &by_coin, |_| async {
-                limiter.acquire_open_orders(20).await;
-                Ok(json!([]))
-            });
+            let orders =
+                sweep_open_orders(&dexes, &by_coin, OrderSweep::default(), &|| {}, |_| async {
+                    limiter.acquire_open_orders(20).await;
+                    Ok(json!([]))
+                });
             let account = timeout(Duration::from_secs(10), async {
                 limiter.acquire(2).await;
                 limiter.acquire(2).await;
@@ -2150,14 +2198,20 @@ mod tests {
             .chain((1..296).map(|i| Some(format!("dex{i}"))))
             .collect();
         let start = tokio::time::Instant::now();
-        let orders = sweep_open_orders(&dexes, &Default::default(), |dex| {
-            let limiter = &limiter;
-            async move {
-                limiter.acquire(20).await;
-                let id = dex.map_or(0, |s| s[3..].parse::<u64>().unwrap());
-                Ok(json!([{"coin": "BTC", "oid": id + 1, "side": "B", "sz": "1"}]))
-            }
-        })
+        let orders = sweep_open_orders(
+            &dexes,
+            &Default::default(),
+            OrderSweep::default(),
+            &|| {},
+            |dex| {
+                let limiter = &limiter;
+                async move {
+                    limiter.acquire(20).await;
+                    let id = dex.map_or(0, |s| s[3..].parse::<u64>().unwrap());
+                    Ok(json!([{"coin": "BTC", "oid": id + 1, "side": "B", "sz": "1"}]))
+                }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(orders.len(), dexes.len());
@@ -2166,9 +2220,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cross_dex_conflict_latches_before_the_last_reply() {
+        for reverse in [false, true] {
+            let mut dexes = [None, Some("xyz".to_owned()), Some("slow".to_owned())];
+            if reverse {
+                dexes.swap(0, 1);
+            }
+            let blocked = AtomicBool::new(false);
+            let notify = || blocked.store(true, Ordering::SeqCst);
+            let by_coin = Default::default();
+            let read = sweep_open_orders(
+                &dexes,
+                &by_coin,
+                OrderSweep::default(),
+                &notify,
+                |dex| async move {
+                    if dex == Some("slow") {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(json!([{"coin":"BTC","oid":70001,"side":"B","sz":"1"}]))
+                },
+            );
+            tokio::pin!(read);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            assert!(blocked.load(Ordering::SeqCst));
+            // The late timeout cannot overwrite the conflict.
+            assert!(
+                read.await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Conflicting open orders")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn open_orders_late_timeout_rejects_entire_sweep() {
         let dexes: Vec<_> = (0..49).map(|i| Some(format!("dex{i}"))).collect();
-        let err = sweep_open_orders(&dexes, &Default::default(), |dex| async move {
+        let err = sweep_open_orders(&dexes, &Default::default(), OrderSweep::default(), &|| {}, |dex| async move {
             if dex == Some("dex48") {
                 std::future::pending::<()>().await;
             }
@@ -2685,6 +2774,14 @@ mod tests {
                         }
                     });
                     if dex == "dex295" {
+                        // A newer snapshot for this DEX arrives before the
+                        // slowest subscription. It replaces the earlier one.
+                        frame["data"]["orders"] = json!([{
+                            "coin":"dex295:ASSET","oid":295,"side":"B","sz":"2"
+                        }]);
+                        ws.send(Message::Text(frame.to_string().into()))
+                            .await
+                            .unwrap();
                         frame["data"]["orders"] = json!([{
                             "coin":"dex295:ASSET","oid":295,"side":"B","sz":"1",
                             "cloid":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

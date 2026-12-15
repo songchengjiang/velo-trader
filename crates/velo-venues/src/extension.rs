@@ -274,18 +274,23 @@ pub trait VenueExtension: Debug + Send + Sync {
         Ok(vec![None])
     }
 
+    /// Notify the caller as soon as a required clearinghouse fails, even
+    /// while collecting the remaining coverage and partial diagnostics.
     async fn positions_in_dexes(
         &self,
         instruments: &[InstrumentAny],
         _dexes: &[Option<String>],
+        _on_failure: &(dyn Fn() + Sync),
     ) -> VenueResult<VenuePositionSnapshot> {
         self.query_all_position_snapshots(instruments).await
     }
 
+    /// Report invalid snapshots before waiting for slower DEXes in the batch.
     async fn orders_in_dexes(
         &self,
         instruments: &[InstrumentAny],
         _dexes: &[Option<String>],
+        _on_failure: &(dyn Fn() + Sync),
     ) -> VenueResult<Vec<VenueOpenOrder>> {
         self.query_open_orders(instruments).await
     }

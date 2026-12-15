@@ -21,6 +21,9 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use super::process::until;
 
+#[path = "dex_round.rs"]
+pub mod dex_round;
+
 pub const ACCOUNT: &str = "0x0000000000000000000000000000000000000001";
 pub const POSITION_SNAPSHOT_FAULT: &str = "fixture position snapshot unavailable";
 
@@ -89,6 +92,7 @@ pub struct Counts {
 }
 
 struct Ledger {
+    dex_refresh: Option<Arc<dex_round::Round>>,
     journal: File,
     rate_limited_markets: Vec<String>,
     counts: Counts,
@@ -316,6 +320,11 @@ impl Ledger {
     }
 
     fn info(&mut self, request: &Value) -> Value {
+        if let Some(round) = &self.dex_refresh
+            && let Some(response) = round.info(request)
+        {
+            return response;
+        }
         if let Some(status) = &self.ioc_status
             && request["type"] == "orderStatus"
             && request["oid"] == status["order"]["oid"]
@@ -543,6 +552,7 @@ impl Venue {
         let journal_path = root.join("venue-ledger.jsonl");
         let journal = File::create_new(&journal_path).unwrap();
         let ledger = Arc::new(Mutex::new(Ledger {
+            dex_refresh: None,
             journal,
             rate_limited_markets: Vec::new(),
             counts: Counts::default(),
@@ -1086,6 +1096,10 @@ async fn http_server(
                                 };
                                 if after_twap_history && position_gate.wait_for(|hold| !hold).await.is_err() { return }
                             }
+                            let round = ledger.lock().unwrap().dex_refresh.clone();
+                            if let Some(round) = round {
+                                round.before(&body).await;
+                            }
                             Some(ledger.lock().unwrap().info(&body))
                         }
                         "/exchange" => ledger.lock().unwrap().action(&body["action"]),
@@ -1164,7 +1178,12 @@ async fn ws_client(
                                 let payload = ledger.lock().unwrap().info(&body["request"]["payload"]);
                                 Some(json!({"type": "info", "payload": payload}))
                             } else {
-                                ledger.lock().unwrap().action(&body["request"]["payload"]["action"])
+                                let action = &body["request"]["payload"]["action"];
+                                let mut ledger = ledger.lock().unwrap();
+                                if let Some(round) = &ledger.dex_refresh {
+                                    round.record_ws(action);
+                                }
+                                ledger.action(action)
                                     .map(|payload| json!({"type": "action", "payload": payload}))
                             };
                             response.into_iter().map(|response| json!({"channel": "post", "data": {"id": body["id"], "response": response}})).collect()
