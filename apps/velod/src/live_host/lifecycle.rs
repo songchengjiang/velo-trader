@@ -1,5 +1,4 @@
 use std::{
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -114,26 +113,18 @@ fn spawn_ready_watcher(
                         // `RiskEngine::TradingState::Reducing`) while `reduce_only` and `cancel`
                         // remain available as soon as `recovery_gate` opens.
                         if ready_ctx.live_execution_enabled {
-                            ready_ctx.freeze_startup_reconciliation_capture();
                             if ready_ctx.extension(None).is_some() {
                                 ready_ctx.risk_gate.set_orphan_reconcile_required(true);
                             }
                             let settings = ready_ctx.risk_gate.settings();
                             let needs_twap_reconcile = settings.max_market_exposure.is_some()
-                                || settings.max_account_exposure.is_some()
-                                || ready_ctx.risk_gate.restored_reconcile_required();
+                                || settings.max_account_exposure.is_some();
                             if needs_twap_reconcile {
                                 ready_ctx.risk_gate.set_twap_reconcile_required(true);
                             }
                             if ready_ctx.risk_gate.account_reconcile_blocking() {
                                 *ready_ctx.last_reconcile_error.borrow_mut() =
                                     Some("Initial account reconciliation in progress".to_owned());
-                            } else if ready_ctx.risk_gate.startup_intent_cleanup_blocked()
-                                && ready_ctx.last_reconcile_error.borrow().is_none()
-                            {
-                                *ready_ctx.last_reconcile_error.borrow_mut() = Some(
-                                    "Startup terminal order_intents cleanup in progress".to_owned(),
-                                );
                             }
                         }
                         ready_ctx
@@ -199,11 +190,8 @@ fn spawn_ready_watcher(
                         // running concurrently with any parked slow startup cleanup / reconcile
                         // future so neither starves the other while `LocalSet` stays responsive.
                         let post_ready_recovery = async {
-                            if ready_ctx.live_execution_enabled {
-                                ready_ctx.recover_nuke_task_on_startup().await;
-                                if !ready_ctx.defer_smart_order_recovery {
-                                    ready_ctx.recover_smart_orders_on_startup().await;
-                                }
+                            if ready_ctx.live_execution_enabled && !ready_ctx.defer_smart_order_recovery {
+                                ready_ctx.recover_smart_orders_on_startup().await;
                             }
                         };
                         let pending_reconcile_stage = async {
@@ -271,7 +259,6 @@ fn spawn_ready_watcher(
                 }
             }
         }
-        ready_ctx.detach_startup_reconciliation_capture();
         if ready_ctx.live_execution_enabled && !ready_ctx.extensions.is_empty() {
             tokio::select! {
                 biased;
@@ -347,7 +334,6 @@ pub struct HostedLiveNode {
     initial_ready_rx: watch::Receiver<bool>,
     stopping: Arc<AtomicBool>,
     unexpected_exit_armed: Arc<AtomicBool>,
-    nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     node_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -481,7 +467,6 @@ impl HostedLiveNode {
     /// Propagates any error returned by `LiveNode::run_with_mode`.
     pub async fn stop_and_dispose(mut self) -> anyhow::Result<()> {
         self.stopping.store(true, Ordering::Release);
-        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let state = self.stop_handle.state();
         self.stop_handle.stop();
@@ -502,7 +487,6 @@ impl HostedLiveNode {
 impl Drop for HostedLiveNode {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        self.nuke_state.abort_background_task();
         let _ = self.cancel_watcher.send(true);
         let _ = self.abort_startup.send(true);
         self.stop_handle.stop();
@@ -514,14 +498,6 @@ impl Drop for HostedLiveNode {
 
 impl Drop for LiveNodeHost {
     fn drop(&mut self) {
-        self.ctx.nuke_state.abort_background_task();
-        // Nautilus `LiveNode` does not dispose itself on `Drop`. Without explicit disposal,
-        // thread-local `MessageBus` handlers and actor/component registries retain
-        // `Rc<RefCell<Cache>>` (and any attached `VeloIntentDatabase` with its background
-        // writer/checkpointer threads) until process exit. On Windows, `ExitProcess` terminates
-        // background threads before running main-thread TLS destructors, which causes
-        // `IntentDbInner::drop` -> `JoinHandle::join()` to panic in `std/src/thread/lifecycle.rs`
-        // ("threads should not terminate unexpectedly") and abort with `0xC0000409`.
         self.node.dispose();
     }
 }
@@ -538,10 +514,8 @@ impl LiveNodeHost {
         mut self,
         unexpected_exit: Option<tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>>,
     ) -> (LiveNodeContext, HostedLiveNode) {
-        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
-        let nuke_state = Rc::clone(&self.ctx.nuke_state);
         let stop_handle = self.ctx.node_handle.clone();
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let cancel_watcher_inner = cancel_watcher.clone();
@@ -563,7 +537,6 @@ impl LiveNodeHost {
                 }
             };
             watcher.finish(&cancel_watcher_inner).await;
-            self.ctx.nuke_state.abort_background_task();
             tokio::task::yield_now().await;
             // Explicitly drop `self` here so `LiveNode::dispose()` completes before `node_task`
             // finishes and releases thread-local `MessageBus`, `Cache`, and `VeloIntentDatabase`.
@@ -590,7 +563,6 @@ impl LiveNodeHost {
                 initial_ready_rx,
                 stopping,
                 unexpected_exit_armed,
-                nuke_state,
                 node_task: Some(node_task),
             },
         )
@@ -607,7 +579,6 @@ impl LiveNodeHost {
         F: FnOnce(LiveNodeContext) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        self.ctx.prepare_startup_intent_cleanup();
         let ctx = self.ctx.clone();
         let ready_ctx = self.ctx.clone();
         let stop_handle = self.ctx.node_handle.clone();
@@ -621,7 +592,6 @@ impl LiveNodeHost {
         let host_result = tokio::select! {
             node_res = &mut node_fut => {
                 watcher.finish(&cancel_watcher).await;
-                self.ctx.nuke_state.abort_background_task();
                 tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
@@ -631,7 +601,6 @@ impl LiveNodeHost {
         };
 
         watcher.finish(&cancel_watcher).await;
-        self.ctx.nuke_state.abort_background_task();
         tokio::task::yield_now().await;
         stop_handle.stop();
         let node_result = node_fut.await;

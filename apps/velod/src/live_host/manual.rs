@@ -189,13 +189,6 @@ impl LiveNodeContext {
                         "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
                     ));
                 }
-                if self.risk_gate.restored_reconcile_required() {
-                    return Err(CommandError::new(
-                        "reconciliation_required",
-                        "Post-restore reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
-                    ));
-                }
-                self.nuke_manager().record_explicit_resume().await?;
                 if self.risk_gate.latest_halt_issue_seq() > resume_started_halt_seq
                     || self.is_nuke_in_progress()
                 {
@@ -219,7 +212,7 @@ impl LiveNodeContext {
                 };
                 let report = self
                     .nuke_manager()
-                    .execute_nuke_bounded(*all, *force_close_all, scope, self.nuke_inline_wait)
+                    .execute_nuke(*all, *force_close_all, scope)
                     .await?;
                 result.exchange = Some(ExchangeResult::Nuke(report));
                 return Ok(result);
@@ -672,15 +665,11 @@ impl LiveNodeContext {
                 result.exchange = Some(ExchangeResult::TwapCancel(cancel));
                 return Ok(result);
             }
-            Action::ResolveTwap {
-                attempt_seq,
-                twap_id,
-            } => {
-                let status = self
-                    .resolve_unknown_native_twap(*attempt_seq, *twap_id, instrument_query)
-                    .await?;
-                result.exchange = Some(ExchangeResult::RecoveryStatus(status));
-                return Ok(result);
+            Action::ResolveTwap { .. } => {
+                return Err(CommandError::new(
+                    "unsupported_command",
+                    "`resolve twap` has been removed along with SQLite intent journaling",
+                ));
             }
             Action::CloseAll => {
                 let inst = instrument_query

@@ -4,14 +4,7 @@ mod replay_manager;
 mod reporting;
 mod strategy_supervisor;
 
-use std::{
-    cell::RefCell,
-    io,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, io, process::ExitCode, rc::Rc, sync::Arc};
 
 use clap::Parser;
 use nautilus_model::{
@@ -26,16 +19,13 @@ use tokio::{
     task::LocalSet,
 };
 use velo_command::{
-    data_dir::{
-        current_ipc_namespace, ensure_private_dir, intent_db_path_in, legacy_cwd_intent_db_path,
-        velo_data_dir,
-    },
     ipc::{Endpoint, LocalListener},
     protocol::{
         CommandError, DEFAULT_ORDER_RATE_LIMIT, DaemonInfo, lossy_log_path,
         parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
+use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
     DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, MIN_DMS_TIMEOUT_SECS, VenueCredentials,
@@ -43,7 +33,6 @@ use velo_venues::{
 };
 use velod::{
     Environment, Service, ServiceError,
-    intent_db::VeloIntentDatabase,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
@@ -197,17 +186,6 @@ enum RunError {
     WsActionEnvironment,
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
-    #[error(
-        "found legacy {environment} intent database at '{}' while '{}' is missing or empty; refusing to create an empty database and risk losing pending order recovery state. Move the legacy database (and any -wal/-shm files) to '{}' before restarting",
-        legacy_path.display(),
-        target_path.display(),
-        target_path.display()
-    )]
-    LegacyIntentDb {
-        environment: Environment,
-        legacy_path: PathBuf,
-        target_path: PathBuf,
-    },
     #[error("could not start {0} execution: {1}")]
     Execution(
         Environment,
@@ -232,7 +210,6 @@ impl RunError {
             Self::ReplayClearRiskLimits | Self::WsActionEnvironment | Self::InvalidConfig(_) => {
                 "invalid_execution_environment"
             }
-            Self::LegacyIntentDb { .. } => "legacy_intent_db_migration_required",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Execution(_, _) => "execution_init_failed",
@@ -399,76 +376,6 @@ fn book_feed_label(mode: BookFeedMode) -> &'static str {
     }
 }
 
-fn resolve_live_intent_db_path(
-    environment: Environment,
-    data_dir: &Path,
-    namespace: Option<&str>,
-    cwd: &Path,
-) -> Result<Option<PathBuf>, RunError> {
-    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
-        return Ok(None);
-    }
-    let target_path = intent_db_path_in(data_dir, environment, namespace)
-        .map_err(|e| RunError::InvalidConfig(format!("failed to resolve intent DB path: {e}")))?;
-    let target_initialized = match std::fs::metadata(&target_path) {
-        Ok(meta) => meta.len() > 0,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(RunError::InvalidConfig(format!(
-                "failed to inspect intent DB {}: {e}",
-                target_path.display()
-            )));
-        }
-    };
-    if !target_initialized && let Some(legacy_path) = legacy_cwd_intent_db_path(cwd, environment) {
-        let legacy_exists = legacy_path.try_exists().map_err(|e| {
-            RunError::InvalidConfig(format!(
-                "failed to inspect legacy intent DB {}: {e}",
-                legacy_path.display()
-            ))
-        })?;
-        if legacy_exists {
-            return Err(RunError::LegacyIntentDb {
-                environment,
-                legacy_path,
-                target_path,
-            });
-        }
-    }
-    ensure_private_dir(data_dir).map_err(|e| {
-        RunError::InvalidConfig(format!(
-            "failed to create data directory {}: {e}",
-            data_dir.display()
-        ))
-    })?;
-    if let Some(parent) = target_path.parent() {
-        ensure_private_dir(parent).map_err(|e| {
-            RunError::InvalidConfig(format!(
-                "failed to create state directory {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    // Do NOT pre-create a 0-byte DB file or open `-wal`/`-shm` sidecars read-write before
-    // `VeloIntentDatabase::open` acquires `DbFileLock` and runs its locked read-only WAL-consistent
-    // precheck; private permissions are enforced inside `VeloIntentDatabase::open` strictly AFTER
-    // precheck succeeds.
-    Ok(Some(target_path))
-}
-
-fn intent_db_path(environment: Environment) -> Result<Option<PathBuf>, RunError> {
-    if !matches!(environment, Environment::Testnet | Environment::Mainnet) {
-        return Ok(None);
-    }
-    let data_dir = velo_data_dir()
-        .map_err(|e| RunError::InvalidConfig(format!("failed to resolve Velo data dir: {e}")))?;
-    let namespace = current_ipc_namespace()
-        .map_err(|e| RunError::InvalidConfig(format!("invalid VELO_IPC_NAMESPACE: {e}")))?;
-    let cwd = std::env::current_dir()
-        .map_err(|e| RunError::InvalidConfig(format!("failed to read current directory: {e}")))?;
-    resolve_live_intent_db_path(environment, &data_dir, namespace.as_deref(), &cwd)
-}
-
 struct ProductionLiveHostFactory {
     registry: Arc<VenueRegistry>,
     primary_venue: Venue,
@@ -495,44 +402,6 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             .map_err(|err| CommandError::new(code, err.to_string()))
     }
 
-    fn open_intent_db(
-        &self,
-        environment: Environment,
-    ) -> Result<Option<VeloIntentDatabase>, CommandError> {
-        let Some(path) = intent_db_path(environment)
-            .map_err(|err| CommandError::new(err.code(), err.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
-        let db = VeloIntentDatabase::open(&path, environment, account_id)
-            .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
-        let code = match environment {
-            Environment::Mainnet => "mainnet_execution_init_failed",
-            Environment::Testnet => "testnet_execution_init_failed",
-            _ => "execution_init_failed",
-        };
-        db.load_risk_settings().map_err(|err| {
-            let err_code = err
-                .downcast_ref::<velod::IntentDbError>()
-                .map_or(code, |e| e.code());
-            CommandError::new(
-                err_code,
-                format!("failed to read persisted risk settings: {err}"),
-            )
-        })?;
-        db.load_latest_nuke_task().map_err(|err| {
-            let err_code = err
-                .downcast_ref::<velod::IntentDbError>()
-                .map_or(code, |e| e.code());
-            CommandError::new(
-                err_code,
-                format!("failed to read persisted emergency stop state: {err}"),
-            )
-        })?;
-        Ok(Some(db))
-    }
-
     fn build_host(&self, req: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError> {
         let env = venue_env(req.environment).ok_or_else(|| {
             CommandError::new(
@@ -545,6 +414,21 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             _ => "TRADER-TESTNET",
         });
         let account_id = AccountId::from(format!("{}-001", self.primary_venue).as_str());
+        let code = match req.environment {
+            Environment::Mainnet => "mainnet_execution_init_failed",
+            Environment::Testnet => "testnet_execution_init_failed",
+            _ => "execution_init_failed",
+        };
+        let risk_config_store = req
+            .connect_execution
+            .then(|| RiskConfigStore::for_environment(req.environment))
+            .transpose()
+            .map_err(|err| CommandError::new(code, err.to_string()))?;
+        let audit_log = req
+            .connect_execution
+            .then(|| AuditLog::for_environment(req.environment))
+            .transpose()
+            .map_err(|err| CommandError::new(code, err.to_string()))?;
         let cfg = LiveNodeHostConfig {
             trader_id,
             venue: self.primary_venue,
@@ -565,8 +449,8 @@ impl LiveHostFactory for ProductionLiveHostFactory {
                     .flatten(),
                 ..VenueLiveOptions::default()
             },
-            intent_db_path: None,
-            preopened_intent_db: req.preopened_intent_db,
+            risk_config_store,
+            audit_log,
             max_order_notional: req.max_order_notional,
             max_market_exposure: req.max_market_exposure,
             max_account_exposure: req.max_account_exposure,
@@ -576,11 +460,6 @@ impl LiveHostFactory for ProductionLiveHostFactory {
             defer_risk_limit_commit: req.defer_risk_limit_commit,
             max_order_submit_rate: Some(req.max_order_submit_rate),
             max_order_modify_rate: Some(req.max_order_modify_rate),
-        };
-        let code = match req.environment {
-            Environment::Mainnet => "mainnet_execution_init_failed",
-            Environment::Testnet => "testnet_execution_init_failed",
-            _ => "execution_init_failed",
         };
         let mut host = LiveNodeHost::build(&self.registry, cfg)
             .map_err(|err| CommandError::new(code, err.to_string()))?;
@@ -936,7 +815,6 @@ async fn run_hot_swappable_live_node(
         environment,
         connect_execution: false,
         credentials: None,
-        preopened_intent_db: None,
         ws_action_inflight: presets.ws_action_inflight,
         max_order_notional: None,
         max_market_exposure: None,
@@ -1250,126 +1128,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn live_intent_db_uses_data_dir_and_guards_against_unmigrated_legacy_cwd_db() {
-        let root = tempfile::tempdir().unwrap();
-        let data_dir = root.path().join("data");
-        let legacy_cwd = root.path().join("work-with-legacy");
-        let clean_cwd = root.path().join("work-clean");
-        std::fs::create_dir_all(&legacy_cwd).unwrap();
-        std::fs::create_dir_all(&clean_cwd).unwrap();
-
-        // Non-live environments do not use an intent DB.
-        assert_eq!(
-            resolve_live_intent_db_path(Environment::Paper, &data_dir, None, &legacy_cwd).unwrap(),
-            None
-        );
-
-        // Legacy file in cwd without target DB -> fail fast for BOTH default and namespaced runs.
-        let legacy = legacy_cwd.join(".velo-testnet.sqlite3");
-        std::fs::write(&legacy, b"legacy-sqlite-sentinel").unwrap();
-
-        let err = resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
-            .unwrap_err();
-        assert_eq!(err.code(), "legacy_intent_db_migration_required");
-        let msg = err.to_string();
-        assert!(msg.contains(".velo-testnet.sqlite3"), "{msg}");
-        assert!(msg.contains("velo-testnet.sqlite3"), "{msg}");
-        assert!(!data_dir.join("state").join("velo-testnet.sqlite3").exists());
-
-        // Namespaced launches MUST NOT bypass the legacy cwd guard when the target DB is absent.
-        let ns_err = resolve_live_intent_db_path(
-            Environment::Testnet,
-            &data_dir,
-            Some("ci-test"),
-            &legacy_cwd,
-        )
-        .unwrap_err();
-        assert_eq!(ns_err.code(), "legacy_intent_db_migration_required");
-        let expected_ns_target =
-            intent_db_path_in(&data_dir, Environment::Testnet, Some("ci-test")).unwrap();
-        assert!(!expected_ns_target.exists());
-
-        // With a clean cwd (no legacy DB), path resolves cleanly WITHOUT pre-creating a 0-byte DB file.
-        let namespaced = resolve_live_intent_db_path(
-            Environment::Testnet,
-            &data_dir,
-            Some("ci-test"),
-            &clean_cwd,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(namespaced, expected_ns_target);
-        assert!(
-            !namespaced.exists(),
-            "resolve_live_intent_db_path must NOT pre-create a 0-byte DB file before locked precheck"
-        );
-        assert!(data_dir.join("state").is_dir());
-
-        // Empty (0-byte) placeholder target file MUST STILL trip the legacy cwd guard!
-        let target = data_dir.join("state").join("velo-testnet.sqlite3");
-        std::fs::write(&target, b"").unwrap();
-        let empty_err =
-            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
-                .unwrap_err();
-        assert_eq!(empty_err.code(), "legacy_intent_db_migration_required");
-
-        // An empty namespaced target placeholder also trips the legacy cwd guard.
-        std::fs::write(&namespaced, b"").unwrap();
-        let empty_ns_err = resolve_live_intent_db_path(
-            Environment::Testnet,
-            &data_dir,
-            Some("ci-test"),
-            &legacy_cwd,
-        )
-        .unwrap_err();
-        assert_eq!(empty_ns_err.code(), "legacy_intent_db_migration_required");
-        std::fs::remove_file(&namespaced).unwrap();
-
-        // Migrated non-empty target DB + existing -wal/-shm sidecars pass without being mutated RW.
-        let target_wal = data_dir.join("state").join("velo-testnet.sqlite3-wal");
-        let target_shm = data_dir.join("state").join("velo-testnet.sqlite3-shm");
-        std::fs::write(&target, b"migrated").unwrap();
-        std::fs::write(&target_wal, b"wal").unwrap();
-        std::fs::write(&target_shm, b"shm").unwrap();
-        let resolved =
-            resolve_live_intent_db_path(Environment::Testnet, &data_dir, None, &legacy_cwd)
-                .unwrap()
-                .unwrap();
-        assert_eq!(resolved, target);
-        assert_eq!(std::fs::read(&target).unwrap(), b"migrated");
-        assert_eq!(std::fs::read(&target_wal).unwrap(), b"wal");
-        assert_eq!(std::fs::read(&target_shm).unwrap(), b"shm");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                std::fs::metadata(data_dir.join("state"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            // Opening a fresh DB enforces 0o600 permissions strictly inside VeloIntentDatabase::open.
-            let opened = VeloIntentDatabase::open(
-                &namespaced,
-                Environment::Testnet,
-                AccountId::from("HYPERLIQUID-001"),
-            )
-            .unwrap();
-            assert_eq!(
-                std::fs::metadata(&namespaced).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            drop(opened);
-        }
     }
 
     #[test]

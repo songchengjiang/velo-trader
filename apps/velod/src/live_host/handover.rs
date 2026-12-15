@@ -1,7 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{
-    cache::Cache,
     messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand},
     msgbus::{self, switchboard::MessagingSwitchboard, typed_handler::TypedHandler},
 };
@@ -15,8 +14,6 @@ use nautilus_model::{
 use tokio::{sync::oneshot, time::timeout};
 use velo_command::protocol::{CANCEL_BATCH_CONFIRM_TIMEOUT, CancelBatchStatus, CommandError};
 
-use crate::intent_db::VeloIntentDatabase;
-
 use super::{
     LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_EVENT_PATTERN, OrderEventSubscription,
     VENUE_QUERY_TIMEOUT,
@@ -29,7 +26,7 @@ impl LiveNodeContext {
     pub async fn cancel_strategy_orders_for_handover(
         &self,
         strategy_id: StrategyId,
-        instrument_id: Option<InstrumentId>,
+        _instrument_id: Option<InstrumentId>,
         deadline: tokio::time::Instant,
     ) -> Result<usize, CommandError> {
         let remaining_budget = |cap: Duration| -> Result<Duration, CommandError> {
@@ -396,20 +393,6 @@ impl LiveNodeContext {
                 }
             }
 
-            // Check persisted intent DB for any pending/OutcomeUnknown records (strictly fail-closed).
-            // Note: `db.pending_native_attempts()` runs synchronously at the end of this call.
-            if let Some(db) = &self.intent_db {
-                let _ = remaining_budget(Duration::from_secs(1))?;
-                collect_unresolved_intent_db_orders(
-                    db,
-                    &self.cache,
-                    strategy_id,
-                    instrument_id,
-                    &mut unresolved,
-                )
-                .await?;
-            }
-
             // Synchronous post-check barrier (ZERO `.await` across this block and return):
             // verify `strategy_native_twaps`, `strategy_pending_native_twaps`, and `cache`
             // simultaneously so no concurrent `resolve twap` promotion can escape handover.
@@ -476,76 +459,4 @@ impl LiveNodeContext {
         let _ = remaining_budget(Duration::from_secs(1))?;
         Ok(canceled_count)
     }
-}
-
-pub(super) async fn collect_unresolved_intent_db_orders(
-    db: &VeloIntentDatabase,
-    cache: &RefCell<Cache>,
-    strategy_id: StrategyId,
-    instrument_id: Option<InstrumentId>,
-    unresolved: &mut Vec<String>,
-) -> Result<(), CommandError> {
-    use nautilus_common::cache::database::CacheDatabaseAdapter as _;
-
-    let rows = db.list_order_intents().map_err(|err| {
-        CommandError::new(
-            "handover_db_check_failed",
-            format!(
-                "Handover held: failed to read persisted order intents ({err}); source strategy remains paused."
-            ),
-        )
-    })?;
-    for row in rows {
-        let cached_owner = cache
-            .borrow()
-            .order(&row.client_order_id)
-            .map(|o| o.strategy_id());
-        let blocks_handover = match cached_owner {
-            Some(owner) => owner == strategy_id,
-            None => {
-                let matches_instrument = instrument_id.is_none_or(|inst| row.instrument_id == inst);
-                let persisted = db
-                    .load_order(&row.client_order_id)
-                    .await
-                    .map_err(|err| {
-                        CommandError::new(
-                            "handover_db_check_failed",
-                            format!(
-                                "Handover held: failed to inspect persisted intent {} ({err}); source strategy remains paused.",
-                                row.client_order_id
-                            ),
-                        )
-                    })?;
-                persisted.is_some_and(|order| order.strategy_id() == strategy_id)
-                    || matches_instrument
-            }
-        };
-        if blocks_handover {
-            let cid = row.client_order_id.to_string();
-            if !unresolved.contains(&cid) {
-                unresolved.push(cid);
-            }
-        }
-    }
-    let native_rows = db.pending_native_attempts().map_err(|err| {
-        CommandError::new(
-            "handover_db_check_failed",
-            format!(
-                "Handover held: failed to read pending native order attempts ({err}); source strategy remains paused."
-            ),
-        )
-    })?;
-    let inst_str = instrument_id.map(|id| id.to_string());
-    for row in native_rows {
-        if inst_str
-            .as_deref()
-            .is_none_or(|inst| row.instrument_id == inst)
-        {
-            let id = format!("TWAP-UNKNOWN-{}", row.sequence);
-            if !unresolved.contains(&id) {
-                unresolved.push(id);
-            }
-        }
-    }
-    Ok(())
 }

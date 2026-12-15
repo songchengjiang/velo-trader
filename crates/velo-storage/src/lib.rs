@@ -1,13 +1,9 @@
-//! SQLite WAL persistence, single clean schema precheck, exclusive database locking, online
-//! backup/restore, and [`velo_engine_core::RiskStateStore`] / [`velo_engine_core::OrderIntentStore`]
-//! implementations for `velo-trader`.
+//! Lean persistence layer for Velo Trader:
+//! - [`risk_config`]: atomic JSON risk configuration (`<velo_data_dir>/config/risk-<env>.json`).
+//! - [`audit_log`]: non-blocking bounded asynchronous JSONL audit log (`<velo_data_dir>/logs/audit-<env>-YYYYMMDD.jsonl`).
 
-pub mod intent_db;
+pub mod audit_log;
+pub mod risk_config;
 
-pub use intent_db::{
-    AccountRiskSettings, CLEAN_CREATE_SCHEMA_SQL, CURRENT_FORMAT_VERSION, CURRENT_SCHEMA_VERSION,
-    DbBackupReceipt, DbHealthSummary, DbRestoreReceipt, IntentDbError, LATEST_SCHEMA_VERSION,
-    NativeOrderAttempt, NukeTaskState, OrderListStageGuard, PersistedNukeTask,
-    PersistedOrderIntent, PersistedSmartOrderParent, RiskLimitUpdate, VeloIntentDatabase,
-    VeloIntentDatabaseFactory, deterministic_cloid_hex, parent_to_persisted, persisted_to_parent,
-};
+pub use audit_log::{AuditEvent, AuditLog, AuditRecord};
+pub use risk_config::{PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit};

@@ -5,28 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ahash.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
-bytes.workspace = true
-nautilus-common.workspace = true
-nautilus-core.workspace = true
-nautilus-model.workspace = true
-rusqlite = { version = "=0.44.0", features = ["bundled", "backup"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-smart-orders.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-ustr.workspace = true
 velo-command.workspace = true
-velo-engine-core.workspace = true
-velo-venues.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "time", "net"] }
+tempfile.workspace = true

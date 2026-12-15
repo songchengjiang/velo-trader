@@ -208,7 +208,7 @@ pub(super) async fn supervise_async(
                         exec_tx,
                         BridgeLiveWaiters::new(),
                         ctx.risk_gate(),
-                        velod::engine_adapters::intent_store_from_db(ctx.intent_db()),
+                        None,
                         telemetry.clone(),
                     )
                     .with_instance_filter(InstanceEventFilter {

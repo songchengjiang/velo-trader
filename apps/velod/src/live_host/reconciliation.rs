@@ -20,13 +20,12 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
 use velo_command::protocol::{
-    CommandError, NATIVE_TWAP_PRICE_NOTICE, RecoveryStatus, TwapCancelResult, TwapPlacedResult,
+    CommandError, NATIVE_TWAP_PRICE_NOTICE, TwapCancelResult, TwapPlacedResult,
 };
 use velo_engine_core::risk_gate::{
     AccountPositionSync, NativeTwap, OrderBookFreshness, RiskAdmissionGate,
     extract_opening_price_checks,
 };
-use velo_storage::{deterministic_cloid_hex, persisted_to_parent};
 use velo_venues::{OrderDenial, OrderGate, OrderGuard, VenueTwapParams};
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT, venue_err_to_cmd};
@@ -137,202 +136,18 @@ pub(super) fn native_twap_diagnostic(mut err: CommandError) -> CommandError {
 }
 
 impl LiveNodeContext {
-    /// Explicitly resolves an unconfirmed `OutcomeUnknown` native TWAP attempt after operator
-    /// verification against venue `twapHistory`:
-    ///
-    /// - `Some(venue_twap_id)`: persists `venue_order_id` to SQLite, promotes the unknown
-    ///   reservation into a tracked `ActiveNativeTwap::Running` entry under `venue_twap_id`, and
-    ///   runs authoritative `twapHistory` + quiescent post-terminal position-sync reconciliation.
-    /// - `None`: persists `"operator_confirmed_not_accepted"` to SQLite and clears the unknown
-    ///   reservation.
-    pub async fn resolve_unknown_native_twap(
-        &self,
-        attempt_seq: i64,
-        twap_id: Option<u64>,
-        instrument_hint: Option<&str>,
-    ) -> Result<RecoveryStatus, CommandError> {
-        let Some(db) = self.intent_db.clone() else {
-            return Err(CommandError::new(
-                "unsupported_command",
-                "Intent database is not configured in this mode",
-            ));
-        };
-        let pending = {
-            let _guard = self.enter_blocking_db_op();
-            let db_for_read = db.clone();
-            tokio::task::spawn_blocking(move || db_for_read.pending_native_attempts())
-                .await
-                .map_err(|e| {
-                    CommandError::new("journal_error", format!("journal task failed: {e}"))
-                })?
-                .map_err(|e| CommandError::new("journal_error", e.to_string()))?
-        };
-        let attempt = pending
-            .into_iter()
-            .find(|a| a.sequence == attempt_seq)
-            .ok_or_else(|| {
-                CommandError::new(
-                    "not_found",
-                    format!(
-                        "No pending OutcomeUnknown native attempt found for sequence {attempt_seq}"
-                    ),
-                )
-            })?;
-        if !attempt.intent.starts_with("twap ") {
-            return Err(CommandError::new(
-                "invalid_input",
-                format!("Pending attempt {attempt_seq} is not a native TWAP attempt"),
-            ));
-        }
-        let cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{attempt_seq}").as_str());
-
-        match twap_id {
-            Some(tid) => {
-                let known_ids = {
-                    let _guard = self.enter_blocking_db_op();
-                    let db_for_read = db.clone();
-                    tokio::task::spawn_blocking(move || db_for_read.known_native_venue_order_ids())
-                        .await
-                        .map_err(|e| {
-                            CommandError::new("journal_error", format!("journal task failed: {e}"))
-                        })?
-                        .map_err(|e| CommandError::new("journal_error", e.to_string()))?
-                };
-                if known_ids.contains(&tid.to_string()) {
-                    return Err(CommandError::new(
-                        "invalid_input",
-                        format!("Venue TWAP id {tid} is already bound to another attempt"),
-                    ));
-                }
-                let inst = if let Ok(inst_id) = attempt.instrument_id.parse::<InstrumentId>() {
-                    self.cache
-                        .borrow()
-                        .instrument(&inst_id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            CommandError::new(
-                                "unknown_instrument",
-                                format!("Instrument {inst_id} not loaded in cache"),
-                            )
-                        })?
-                } else {
-                    self.resolve_instrument(instrument_hint.unwrap_or("BTC"))?
-                };
-                {
-                    let _guard = self.enter_blocking_db_op();
-                    let db_for_write = db.clone();
-                    let tid_str = tid.to_string();
-                    tokio::task::spawn_blocking(move || {
-                        db_for_write.resolve_native_accepted(attempt_seq, &tid_str)
-                    })
-                    .await
-                    .map_err(|e| {
-                        CommandError::new("journal_error", format!("journal task failed: {e}"))
-                    })?
-                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
-                }
-                if let Some(owner) = self
-                    .strategy_pending_native_twaps
-                    .borrow_mut()
-                    .remove(&attempt_seq)
-                {
-                    self.strategy_native_twaps
-                        .borrow_mut()
-                        .insert((owner.identity.owner_strategy_id, tid), owner);
-                }
-                self.risk_gate.bind_unknown_native_twap(&cid, tid);
-                self.reconcile_active_native_twaps(&inst).await;
-            }
-            None => {
-                {
-                    let _guard = self.enter_blocking_db_op();
-                    let db_for_write = db.clone();
-                    tokio::task::spawn_blocking(move || {
-                        db_for_write
-                            .resolve_native_rejected(attempt_seq, "operator_confirmed_not_accepted")
-                    })
-                    .await
-                    .map_err(|e| {
-                        CommandError::new("journal_error", format!("journal task failed: {e}"))
-                    })?
-                    .map_err(|e| CommandError::new("journal_error", e.to_string()))?;
-                }
-                self.strategy_pending_native_twaps
-                    .borrow_mut()
-                    .remove(&attempt_seq);
-                self.risk_gate.dismiss_unknown_native_twap(&cid);
-            }
-        }
-
-        Ok(self.recovery_status_async().await)
-    }
-
-    /// Persists a confirmed zero-send or venue-rejected native TWAP rejection to SQLite,
-    /// strictly awaiting and verifying that `resolve_native_rejected` committed to that exact
-    /// SQLite row BEFORE clearing `strategy_pending_native_twaps` and releasing `twap_cid`.
-    ///
-    /// If `resolve_native_rejected` fails to commit even after bounded retry, preserves
-    /// `OutcomeUnknown` pending reconciliation (keeping `strategy_pending_native_twaps` and
-    /// fail-closed unknown TWAP risk exposure intact) instead of silently ignoring the write
-    /// error.
     #[expect(clippy::too_many_arguments)]
     async fn finalize_confirmed_rejected_native_twap(
         &self,
-        inst: &InstrumentAny,
+        _inst: &InstrumentAny,
         twap_cid: ClientOrderId,
         attempt_seq: Option<i64>,
-        qty: Quantity,
-        exposure_price: Option<Decimal>,
-        reduce_only: bool,
-        reason: &str,
+        _qty: Quantity,
+        _exposure_price: Option<Decimal>,
+        _reduce_only: bool,
+        _reason: &str,
     ) -> Result<(), String> {
-        const MAX_REJECT_PERSIST_ATTEMPTS: usize = 3;
-        if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
-            let mut last_err = None;
-            for attempt in 0..MAX_REJECT_PERSIST_ATTEMPTS {
-                let res = {
-                    let _guard = self.enter_blocking_db_op();
-                    let db_for_write = db.clone();
-                    let reason_owned = reason.to_owned();
-                    tokio::task::spawn_blocking(move || {
-                        db_for_write.resolve_native_rejected(seq, &reason_owned)
-                    })
-                    .await
-                };
-                match res {
-                    Ok(Ok(())) => {
-                        last_err = None;
-                        break;
-                    }
-                    Ok(Err(err)) => {
-                        last_err = Some(err.to_string());
-                    }
-                    Err(join_err) => {
-                        last_err = Some(format!("rejection persistence task failed: {join_err}"));
-                    }
-                }
-                if attempt + 1 < MAX_REJECT_PERSIST_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }
-            if let Some(err_msg) = last_err {
-                // Fail-closed: SQLite did NOT commit the rejection row, so preserve
-                // `OutcomeUnknown` pending reconciliation and keep exposure reserved.
-                if !reduce_only {
-                    let unknown_cid = ClientOrderId::from(format!("TWAP-UNKNOWN-{seq}").as_str());
-                    self.risk_gate.mark_reserved_native_twap_unknown(
-                        twap_cid,
-                        crate::risk_gate::UnknownNativeTwapInput {
-                            cid: unknown_cid,
-                            attempt_seq: Some(seq),
-                            instrument_id: inst.id(),
-                            qty: Some(qty.as_decimal()),
-                            fallback_ref_px: exposure_price.expect("opening TWAP has a valuation"),
-                        },
-                    );
-                }
-                return Err(err_msg);
-            }
+        if let Some(seq) = attempt_seq {
             self.strategy_pending_native_twaps.borrow_mut().remove(&seq);
         }
         self.risk_gate.release(&twap_cid);
@@ -370,45 +185,7 @@ impl LiveNodeContext {
             .await?;
         let mut exposure_price = admitted.map(|v| v.exposure_price);
 
-        // Persist native attempt before dispatch for crash recovery, offloaded onto
-        // `spawn_blocking` so the single-threaded `LocalSet` stays responsive while strictly
-        // preserving persist-before-send.
-        let attempt_intent = if reduce_only {
-            format!("twap {side} {qty} {minutes}m reduce")
-        } else {
-            format!("twap {side} {qty} {minutes}m")
-        };
-        let attempt_seq = match self.intent_db.clone() {
-            Some(db) => {
-                let _guard = self.enter_blocking_db_op();
-                let inst_id = inst.id();
-                let intent_owned = attempt_intent.clone();
-                match tokio::task::spawn_blocking(move || {
-                    db.record_native_attempt(inst_id, &intent_owned)
-                })
-                .await
-                {
-                    Ok(Ok(seq)) => Some(seq),
-                    Ok(Err(e)) => {
-                        self.risk_gate.release(&twap_cid);
-                        return Err(CommandError::new("journal_error", e.to_string()));
-                    }
-                    Err(join_err) => {
-                        self.risk_gate.release(&twap_cid);
-                        return Err(CommandError::new(
-                            "journal_error",
-                            format!("intent persistence task failed: {join_err}"),
-                        ));
-                    }
-                }
-            }
-            None => None,
-        };
-        if let (Some(owner), Some(seq)) = (strategy_owner.as_ref(), attempt_seq) {
-            self.strategy_pending_native_twaps
-                .borrow_mut()
-                .insert(seq, owner.clone());
-        }
+        let attempt_seq: Option<i64> = None;
 
         // Post-SQLite pre-send re-validation: SQLite WAL write contention can delay commit past
         // the quote freshness budget or while spread/connection/exposure changes. Re-validate
@@ -500,14 +277,6 @@ impl LiveNodeContext {
                         qty.as_decimal(),
                         exposure_price.expect("opening TWAP has a valuation"),
                     );
-                }
-                if let (Some(db), Some(seq)) = (self.intent_db.clone(), attempt_seq) {
-                    let _guard = self.enter_blocking_db_op();
-                    let tid_str = twap_id.to_string();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db.resolve_native_accepted(seq, &tid_str)
-                    })
-                    .await;
                 }
                 Ok(TwapPlacedResult {
                     price_protection: NATIVE_TWAP_PRICE_NOTICE.into(),
@@ -766,14 +535,6 @@ impl LiveNodeContext {
             let ids = insts.iter().map(Instrument::id).collect();
             (ids, insts)
         };
-        if self.risk_gate.startup_intent_cleanup_blocked()
-            && let Err(err) = self.cleanup_startup_terminal_order_intents().await
-        {
-            self.risk_gate
-                .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
-            *self.last_reconcile_error.borrow_mut() = Some(err.clone());
-            return Err(err);
-        }
 
         let fail_closed = |err: &String| {
             self.risk_gate.set_orphan_reconcile_required(true);
@@ -846,67 +607,7 @@ impl LiveNodeContext {
                 if let Some(state) = account {
                     self.portfolio.borrow_mut().update_account(&state);
                 }
-                if self.risk_gate.restored_reconcile_required() {
-                    if self.risk_gate.needs_account_twap_reconcile()
-                        || self.risk_gate.orphan_reconcile_required()
-                    {
-                        let msg = "account reconciliation is still required".to_owned();
-                        *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                        return Err(msg);
-                    }
-                    let _guard = self.enter_blocking_db_op();
-                    let connection = self.connection_gate.clone();
-                    let db = self.intent_db.clone();
-                    let clear_res = tokio::task::spawn_blocking(move || {
-                        let current = move || {
-                            connection.as_ref().is_none_or(|g| {
-                                let state = g.state();
-                                state.ready && Some(state.generation) == generation
-                            })
-                        };
-                        let Some(db) = db else { return Ok(current()) };
-                        let check = current.clone();
-                        let committed = db
-                            .write_restored_reconcile_flag(false, check)
-                            .map_err(|e| e.to_string())?;
-                        if committed && !current() {
-                            db.write_restored_reconcile_flag(true, || true)
-                                .map_err(|e| e.to_string())?;
-                            return Ok(false);
-                        }
-                        Ok::<_, String>(committed)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|result| result);
-                    if let Err(err) = clear_res.and_then(|committed| {
-                        if committed {
-                            Ok(())
-                        } else {
-                            Err("Connection changed during restore".to_owned())
-                        }
-                    }) {
-                        self.risk_gate.set_orphan_reconcile_required(true);
-                        *self.last_reconcile_error.borrow_mut() = Some(err.clone());
-                        return Err(err);
-                    }
-                    if self.connection_gate.as_ref().is_some_and(|g| {
-                        let state = g.state();
-                        !state.ready || Some(state.generation) != generation
-                    }) {
-                        self.risk_gate.set_orphan_reconcile_required(true);
-                        if let Some(db) = self.intent_db.clone() {
-                            tokio::task::spawn_blocking(move || {
-                                db.write_restored_reconcile_flag(true, || true)
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .map_err(|e| e.to_string())?;
-                        }
-                        return Err("Connection changed after restore commit".into());
-                    }
-                    self.risk_gate.set_restored_reconcile_required(false);
-                }
+                self.risk_gate.set_restored_reconcile_required(false);
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
                 *self.last_reconcile_error.borrow_mut() = None;
@@ -997,78 +698,12 @@ impl LiveNodeContext {
             return Err("Open-order snapshot contains a different venue".into());
         }
 
-        let strict = self.risk_gate.restored_reconcile_required()
-            || self.is_nuke_in_progress()
+        let strict = self.is_nuke_in_progress()
             || self
                 .latest_nuke_report()
                 .is_some_and(|report| report.latched);
-        // Collect strictly same-type reliable regular-order identifiers from SQLite
-        // (`order_intents` and `smart_order_parents`) scoped to `(environment, account, venue)`.
-        // NEVER mix native TWAP `twapId` receipts from `native_order_attempts` into regular
-        // `frontendOpenOrders` `oid` attribution — those live in separate venue ID namespaces.
-        let primary_venue = self.primary_venue;
-        let (known_regular_cloids, known_regular_cids) = if let Some(db) =
-            self.intent_db.clone().filter(|_| strict)
-        {
-            let _guard = self.enter_blocking_db_op();
-            let load_res = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let mut known_cloids: HashSet<String> = HashSet::new();
-                let mut known_cids: HashSet<ClientOrderId> = HashSet::new();
-                let intents = db.list_order_intents().map_err(|err| {
-                    format!(
-                        "Failed to read local order_intents during orphan reconciliation: {err}"
-                    )
-                })?;
-                for intent in intents {
-                    if intent.instrument_id.venue != primary_venue {
-                        continue;
-                    }
-                    known_cids.insert(intent.client_order_id);
-                    known_cloids.insert(intent.cloid.to_ascii_lowercase());
-                    known_cloids.insert(
-                        deterministic_cloid_hex(intent.client_order_id).to_ascii_lowercase(),
-                    );
-                }
-                let parents = db.load_smart_order_parents(usize::MAX).map_err(|err| {
-                    format!(
-                        "Failed to read local smart_order_parents during orphan reconciliation: {err}"
-                    )
-                })?;
-                for row in parents {
-                    if !row
-                        .instrument_id
-                        .parse::<InstrumentId>()
-                        .is_ok_and(|id| id.venue == primary_venue)
-                    {
-                        continue;
-                    }
-                    if let Ok(parent) = persisted_to_parent(&row)
-                        && let Some(active_cid) = parent.active_child_id.as_deref()
-                    {
-                        let cid = ClientOrderId::from(active_cid);
-                        known_cids.insert(cid);
-                        known_cloids.insert(deterministic_cloid_hex(cid).to_ascii_lowercase());
-                    }
-                }
-                Ok((known_cloids, known_cids))
-            })
-            .await;
-            match load_res {
-                Ok(Ok(sets)) => sets,
-                Ok(Err(err)) => {
-                    self.risk_gate.set_orphan_reconcile_required(true);
-                    return Err(err);
-                }
-                Err(join_err) => {
-                    self.risk_gate.set_orphan_reconcile_required(true);
-                    return Err(format!(
-                        "Local orphan reconciliation SQLite task failed: {join_err}"
-                    ));
-                }
-            }
-        } else {
-            (HashSet::new(), HashSet::new())
-        };
+        let (known_regular_cloids, known_regular_cids): (HashSet<String>, HashSet<ClientOrderId>) =
+            (HashSet::new(), HashSet::new());
 
         let cache = self.cache.borrow();
         let mut seen = HashSet::new();
@@ -1259,52 +894,8 @@ impl LiveNodeContext {
         if !self.live_execution_enabled || self.extensions.is_empty() {
             return Ok(None);
         }
-        let pending_attempts = match self.intent_db.clone() {
-            Some(db) => {
-                let res = if self.is_blocking_db_op_in_flight() {
-                    let _guard = self.enter_blocking_db_op();
-                    match tokio::task::spawn_blocking(move || db.pending_native_attempts()).await {
-                        Ok(res) => res,
-                        Err(join_err) => Err(anyhow::anyhow!(
-                            "Failed to read pending native attempts (task failed): {join_err}"
-                        )),
-                    }
-                } else {
-                    db.pending_native_attempts()
-                };
-                match res {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        self.risk_gate.set_twap_reconcile_required(true);
-                        return Err(format!("Failed to read pending native attempts: {err}"));
-                    }
-                }
-            }
-            None => Vec::new(),
-        };
-        // 1. Load any unconfirmed `OutcomeUnknown` opening TWAP attempts from SQLite fail-closed.
-        //    These are NEVER heuristically auto-claimed from `twapHistory`; operators explicitly
-        //    resolve them via `resolve twap <seq> <twap-id|none>`.
-        for attempt in pending_attempts {
-            if !attempt.intent.starts_with("twap ") || attempt.intent.ends_with(" reduce") {
-                continue;
-            }
-            let Ok(inst_id) = attempt.instrument_id.parse::<InstrumentId>() else {
-                continue;
-            };
-            let parsed_qty = parse_native_twap_intent_qty(&attempt.intent);
-            let ref_px = self.resolve_twap_startup_ref_px(inst_id, None).await;
-            self.risk_gate
-                .mark_native_twap_unknown(crate::risk_gate::UnknownNativeTwapInput {
-                    cid: ClientOrderId::from(format!("TWAP-UNKNOWN-{}", attempt.sequence).as_str()),
-                    attempt_seq: Some(attempt.sequence),
-                    instrument_id: inst_id,
-                    qty: parsed_qty,
-                    fallback_ref_px: ref_px,
-                });
-        }
 
-        // 2. Fetch account-wide `twapHistory` across ALL supported clearinghouses (default + HIP-3).
+        // Fetch account-wide `twapHistory` across ALL supported clearinghouses (default + HIP-3).
         let ext = match self.require_extension(self.primary_venue) {
             Ok(ext) => ext,
             Err(err) => {
@@ -1569,17 +1160,4 @@ impl LiveNodeContext {
         }
         Decimal::ONE
     }
-}
-
-/// Parses contract quantity from a persisted native TWAP intent (`"twap <SIDE> <QTY> <MIN>m[ reduce]"`).
-fn parse_native_twap_intent_qty(intent: &str) -> Option<Decimal> {
-    let mut parts = intent.split_whitespace();
-    if parts.next()? != "twap" {
-        return None;
-    }
-    let _side = parts.next()?;
-    let qty_str = parts.next()?;
-    Decimal::from_str_exact(qty_str)
-        .ok()
-        .filter(|q| *q > Decimal::ZERO)
 }

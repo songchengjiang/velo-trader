@@ -66,7 +66,7 @@ impl Endpoint {
     }
 }
 
-pub(crate) fn namespace_hash(namespace: &str) -> io::Result<String> {
+pub fn namespace_hash(namespace: &str) -> io::Result<String> {
     validate_namespace(namespace)?;
     let hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
     Ok(hash[..16].to_owned())
@@ -250,6 +250,7 @@ async fn read_reply_bytes<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn reply_fragments_round_trip_and_reject_truncation_or_reordering() {
     for size in [

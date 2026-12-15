@@ -202,7 +202,6 @@ impl VenuePlugin for HyperliquidPlugin {
                 gates: exec_gates.clone(),
                 handle_slot: exec_handle_slot.clone(),
                 auto_open_recovery_on_connect: opts.auto_open_recovery_on_connect,
-                intent_persistence_fence: opts.intent_persistence_fence.clone(),
                 default_order_ttl_ms: opts.default_order_ttl_ms,
             };
 
@@ -1482,17 +1481,6 @@ impl VenueExtension for HyperliquidExtension {
 
     fn instrument_market_gate(&self, instrument_id: InstrumentId) -> Option<OrderGate> {
         Some(self.data_gates.instrument_gate(instrument_id))
-    }
-
-    fn reconciliation_clamped_order_raw_filled_qty(
-        &self,
-    ) -> std::collections::HashMap<(InstrumentId, nautilus_model::identifiers::VenueOrderId), Decimal>
-    {
-        self.exec_handle_slot
-            .clamped_order_reports_snapshot()
-            .into_iter()
-            .map(|(key, prov)| (key, prov.raw_venue_filled_qty))
-            .collect()
     }
 }
 

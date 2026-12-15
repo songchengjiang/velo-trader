@@ -11,10 +11,11 @@ use rust_decimal::Decimal;
 use tokio::time::Instant;
 use velo_command::protocol::Environment;
 use velo_engine_core::RiskLimitUpdate;
+use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{VenueEnvironment, VenueLiveOptions, VenueRegistry};
 
 use crate::{
-    intent_db::{VeloIntentDatabase, VeloIntentDatabaseFactory},
+    engine_adapters::RiskConfigStoreAdapter,
     manual_desk::{ManualDeskWaiters, VeloManualDesk},
     risk_gate::RiskAdmissionGate,
 };
@@ -51,16 +52,7 @@ impl LiveNodeHost {
     ///
     /// Returns an error if venue registration, intent DB opening, or `LiveNodeBuilder::build()` fails.
     pub fn build(registry: &VenueRegistry, cfg: LiveNodeHostConfig) -> anyhow::Result<Self> {
-        let intent_db = match (cfg.preopened_intent_db, &cfg.intent_db_path) {
-            (Some(db), _) => Some(db),
-            (None, Some(path)) => Some(VeloIntentDatabase::open(
-                path,
-                env_from_venue_env(cfg.venue_env),
-                cfg.account_id,
-            )?),
-            (None, None) => None,
-        };
-
+        let _ = env_from_venue_env(cfg.venue_env);
         let limit_update = RiskLimitUpdate {
             max_order_notional: cfg.max_order_notional,
             max_market_exposure: cfg.max_market_exposure,
@@ -68,22 +60,27 @@ impl LiveNodeHost {
             max_adverse_price_bps: cfg.max_adverse_price_bps,
             max_spread_bps: cfg.max_spread_bps,
         };
-        let risk_gate = match &intent_db {
-            Some(db) if cfg.defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
-                Arc::new(db.clone()),
-                cfg.clear_risk_limits,
-                limit_update,
-            )?,
-            Some(db) => {
-                if cfg.clear_risk_limits {
-                    db.clear_risk_limits_with_price_guard(
-                        cfg.max_adverse_price_bps,
-                        cfg.max_spread_bps,
-                    )?;
-                } else if !limit_update.is_empty() {
-                    db.configure_risk_limits(limit_update)?;
+        let risk_gate = match cfg.risk_config_store {
+            Some(store) => {
+                let adapter = Arc::new(RiskConfigStoreAdapter::new(store));
+                if cfg.defer_risk_limit_commit {
+                    RiskAdmissionGate::with_store_staged_limits(
+                        adapter,
+                        cfg.clear_risk_limits,
+                        limit_update,
+                    )?
+                } else {
+                    use velo_engine_core::RiskStateStore as _;
+                    if cfg.clear_risk_limits {
+                        adapter.clear_risk_limits_with_price_guard(
+                            cfg.max_adverse_price_bps,
+                            cfg.max_spread_bps,
+                        )?;
+                    } else if !limit_update.is_empty() {
+                        adapter.configure_risk_limits(limit_update)?;
+                    }
+                    RiskAdmissionGate::with_store(adapter)?
                 }
-                RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }
             None => {
                 RiskAdmissionGate::in_memory_with_settings(velo_engine_core::AccountRiskSettings {
@@ -97,13 +94,9 @@ impl LiveNodeHost {
             }
         };
         if cfg.live_options.connect_execution {
-            // Independent external orphan open-order latch armed from birth regardless of whether
-            // exposure limits are configured or whether the DB is fresh.
             risk_gate.set_orphan_reconcile_required(true);
             let settings = risk_gate.settings();
             if settings.max_market_exposure.is_some() || settings.max_account_exposure.is_some() {
-                // Fail-closed from birth until startup account-wide `twapHistory` +
-                // post-`twapHistory` authoritative position reconciliation succeeds.
                 risk_gate.set_twap_reconcile_required(true);
             }
         }
@@ -114,7 +107,7 @@ impl LiveNodeHost {
             load_state: false,
             save_state: false,
             exec_engine: LiveExecutionEngineConfig {
-                load_cache: intent_db.is_some(),
+                load_cache: false,
                 reconciliation: cfg.live_options.connect_execution,
                 ..LiveExecutionEngineConfig::default()
             },
@@ -137,14 +130,9 @@ impl LiveNodeHost {
         node_config.timeout_disconnection = Duration::from_secs(5);
         node_config.delay_post_stop = Duration::from_millis(250);
 
-        let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloLiveNode");
+        let builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloLiveNode");
 
-        let mut live_options = cfg.live_options;
-        if let Some(db) = &intent_db {
-            live_options.intent_persistence_fence = Some(db.persistence_fence());
-            builder = builder
-                .with_cache_database_factory(Box::new(VeloIntentDatabaseFactory::new(db.clone())));
-        }
+        let live_options = cfg.live_options;
 
         let plugin = registry.get(&cfg.venue)?;
         let registration =
@@ -164,13 +152,7 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(
-            manual_waiters.clone(),
-            risk_gate.clone(),
-            intent_db
-                .clone()
-                .map(|db| Arc::new(db) as Arc<dyn velo_engine_core::OrderIntentStore>),
-        );
+        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);
@@ -199,9 +181,7 @@ impl LiveNodeHost {
         extensions.insert(cfg.venue, registration.extension);
 
         let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
-        if let Some(db) = &intent_db {
-            nuke_state.seed_from_db(db, risk_gate.owner_epoch());
-        }
+        let audit_log = cfg.audit_log.unwrap_or_else(AuditLog::noop);
 
         let ctx = LiveNodeContext {
             trader_id: cfg.trader_id,
@@ -217,7 +197,7 @@ impl LiveNodeHost {
             data_engine,
             manual_waiters,
             risk_gate,
-            intent_db,
+            audit_log,
             extensions,
             connection_gate: registration.connection_gate,
             recovery_gate: registration.recovery_gate,
@@ -240,8 +220,6 @@ impl LiveNodeHost {
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
-            startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
-            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })
@@ -456,7 +434,7 @@ impl LiveNodeHost {
             data_engine,
             manual_waiters,
             risk_gate,
-            intent_db: None,
+            audit_log: AuditLog::noop(),
             extensions,
             connection_gate: None,
             recovery_gate: None,
@@ -479,17 +457,12 @@ impl LiveNodeHost {
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
-            startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
-            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })
     }
 
-    /// Hermetic offline `LiveNodeHost` builder for hot-swap tests: uses offline
-    /// [`FixtureDataClientFactory`] + simulated execution with a real SQLite
-    /// [`VeloIntentDatabase`] (and real [`DbFileLock`]) when `preopened_intent_db` or
-    /// `intent_db_path` is `Some`.
+    /// Hermetic offline `LiveNodeHost` builder for tests.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn build_offline_live_for_test(
@@ -498,8 +471,7 @@ impl LiveNodeHost {
         venue: Venue,
         account_id: AccountId,
         connect_execution: bool,
-        intent_db_path: Option<&Path>,
-        preopened_intent_db: Option<VeloIntentDatabase>,
+        risk_config_path: Option<&Path>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
@@ -513,8 +485,7 @@ impl LiveNodeHost {
             venue,
             account_id,
             connect_execution,
-            intent_db_path,
-            preopened_intent_db,
+            risk_config_path,
             max_order_notional,
             max_market_exposure,
             clear_risk_limits,
@@ -525,9 +496,6 @@ impl LiveNodeHost {
         )
     }
 
-    /// Hermetic offline `LiveNodeHost` builder whose `DataClient::connect()` fails with
-    /// `fail_connect_error` *after* `spawn_hosted`, exercising early `LiveNode::run_with_mode`
-    /// error exit during hot-swap startup.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn build_early_exit_live_for_test(
@@ -536,8 +504,7 @@ impl LiveNodeHost {
         venue: Venue,
         account_id: AccountId,
         connect_execution: bool,
-        intent_db_path: Option<&Path>,
-        preopened_intent_db: Option<VeloIntentDatabase>,
+        risk_config_path: Option<&Path>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
@@ -552,8 +519,7 @@ impl LiveNodeHost {
             venue,
             account_id,
             connect_execution,
-            intent_db_path,
-            preopened_intent_db,
+            risk_config_path,
             max_order_notional,
             max_market_exposure,
             clear_risk_limits,
@@ -571,8 +537,7 @@ impl LiveNodeHost {
         venue: Venue,
         account_id: AccountId,
         connect_execution: bool,
-        intent_db_path: Option<&Path>,
-        preopened_intent_db: Option<VeloIntentDatabase>,
+        risk_config_path: Option<&Path>,
         max_order_notional: Option<Decimal>,
         max_market_exposure: Option<Decimal>,
         clear_risk_limits: bool,
@@ -581,34 +546,29 @@ impl LiveNodeHost {
         max_order_modify_rate: Option<&str>,
         fail_connect_error: Option<String>,
     ) -> anyhow::Result<Self> {
-        let intent_db = match (preopened_intent_db, intent_db_path) {
-            (Some(db), _) => Some(db),
-            (None, Some(path)) => Some(VeloIntentDatabase::open(
-                path,
-                Environment::Testnet,
-                account_id,
-            )?),
-            (None, None) => None,
-        };
-
         let limit_update = RiskLimitUpdate {
             max_order_notional,
             max_market_exposure,
             ..RiskLimitUpdate::default()
         };
-        let risk_gate = match &intent_db {
-            Some(db) if defer_risk_limit_commit => RiskAdmissionGate::with_store_staged_limits(
-                Arc::new(db.clone()),
-                clear_risk_limits,
-                limit_update,
-            )?,
-            Some(db) => {
-                if clear_risk_limits {
-                    db.clear_risk_limits()?;
-                } else if !limit_update.is_empty() {
-                    db.configure_risk_limits(limit_update)?;
+        let risk_gate = match risk_config_path {
+            Some(path) => {
+                let adapter = Arc::new(RiskConfigStoreAdapter::new(RiskConfigStore::new(path)));
+                if defer_risk_limit_commit {
+                    RiskAdmissionGate::with_store_staged_limits(
+                        adapter,
+                        clear_risk_limits,
+                        limit_update,
+                    )?
+                } else {
+                    use velo_engine_core::RiskStateStore as _;
+                    if clear_risk_limits {
+                        adapter.clear_risk_limits()?;
+                    } else if !limit_update.is_empty() {
+                        adapter.configure_risk_limits(limit_update)?;
+                    }
+                    RiskAdmissionGate::with_store(adapter)?
                 }
-                RiskAdmissionGate::with_store(Arc::new(db.clone()))?
             }
             None => RiskAdmissionGate::in_memory(max_order_notional, max_market_exposure),
         };
@@ -619,7 +579,7 @@ impl LiveNodeHost {
             load_state: false,
             save_state: false,
             exec_engine: LiveExecutionEngineConfig {
-                load_cache: intent_db.is_some(),
+                load_cache: false,
                 reconciliation: false,
                 ..LiveExecutionEngineConfig::default()
             },
@@ -643,10 +603,6 @@ impl LiveNodeHost {
         node_config.delay_post_stop = Duration::from_millis(25);
 
         let mut builder = LiveNodeBuilder::from_config(node_config)?.with_name("VeloTestLiveNode");
-        if let Some(db) = &intent_db {
-            builder = builder
-                .with_cache_database_factory(Box::new(VeloIntentDatabaseFactory::new(db.clone())));
-        }
 
         builder = builder.add_data_client(
             Some(venue.as_str().to_owned()),
@@ -689,13 +645,7 @@ impl LiveNodeHost {
         };
 
         let manual_waiters = ManualDeskWaiters::new();
-        let manual_desk = VeloManualDesk::new(
-            manual_waiters.clone(),
-            risk_gate.clone(),
-            intent_db
-                .clone()
-                .map(|db| Arc::new(db) as Arc<dyn velo_engine_core::OrderIntentStore>),
-        );
+        let manual_desk = VeloManualDesk::new(manual_waiters.clone(), risk_gate.clone(), None);
         if let Err(err) = node.add_strategy(manual_desk) {
             node.dispose();
             return Err(err);
@@ -712,9 +662,6 @@ impl LiveNodeHost {
         let data_engine = kernel.data_engine.clone();
 
         let nuke_state = Rc::new(crate::nuke_manager::NukeManagerState::new());
-        if let Some(db) = &intent_db {
-            nuke_state.seed_from_db(db, risk_gate.owner_epoch());
-        }
 
         let ctx = LiveNodeContext {
             trader_id,
@@ -730,7 +677,7 @@ impl LiveNodeHost {
             data_engine,
             manual_waiters,
             risk_gate,
-            intent_db,
+            audit_log: AuditLog::noop(),
             extensions: HashMap::new(),
             connection_gate: None,
             recovery_gate: None,
@@ -753,8 +700,6 @@ impl LiveNodeHost {
             smart_order_manager: Rc::new(RefCell::new(None)),
             active_strategy_instances: Rc::new(RefCell::new(HashMap::new())),
             order_instance_stamps: Rc::new(RefCell::new(HashMap::new())),
-            startup_intent_cleanup: Rc::new(RefCell::new(Default::default())),
-            blocking_db_ops_in_flight: Rc::new(std::cell::Cell::new(0)),
         };
 
         Ok(Self { node, ctx })

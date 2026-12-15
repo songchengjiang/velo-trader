@@ -49,7 +49,7 @@ fn same_ioc_id(
         expected == cid
             && actual
                 .as_str()
-                .eq_ignore_ascii_case(&velo_storage::deterministic_cloid_hex(cid))
+                .eq_ignore_ascii_case(&velo_venues::derive_cloid_hex(cid))
     })
 }
 
@@ -401,7 +401,7 @@ impl LiveNodeContext {
                 id != cid
                     && !id
                         .as_str()
-                        .eq_ignore_ascii_case(&velo_storage::deterministic_cloid_hex(cid))
+                        .eq_ignore_ascii_case(&velo_venues::derive_cloid_hex(cid))
             })
         {
             return None;
@@ -783,15 +783,6 @@ impl LiveNodeContext {
     }
 
     fn recovered_order_report(&self, order: &OrderAny) -> Option<OrderStatusReport> {
-        if let Some(oid) = order.venue_order_id()
-            && let Some(outcome) = self.startup_intent_cleanup.borrow().venue_only_iocs.get(&(
-                order.instrument_id(),
-                order.client_order_id(),
-                oid,
-            ))
-        {
-            return Some(outcome.clone());
-        }
         order_to_status_report(order, self.account_id)
     }
 
@@ -872,9 +863,9 @@ mod tests {
     #[test]
     fn ioc_alias_requires_the_verified_local_binding() {
         let local = ClientOrderId::from("VELO-CLS-local");
-        let alias = ClientOrderId::from(velo_storage::deterministic_cloid_hex(local).as_str());
+        let alias = ClientOrderId::from(velo_venues::derive_cloid_hex(local).as_str());
         let other = ClientOrderId::from("VELO-CLS-other");
-        let wrong = ClientOrderId::from(velo_storage::deterministic_cloid_hex(other).as_str());
+        let wrong = ClientOrderId::from(velo_venues::derive_cloid_hex(other).as_str());
         assert!(same_ioc_id(local, alias, Some(local)));
         assert!(same_ioc_id(local, local, None));
         assert!(!same_ioc_id(local, alias, None));

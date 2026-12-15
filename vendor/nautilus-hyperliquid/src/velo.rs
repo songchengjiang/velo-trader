@@ -15,11 +15,8 @@
 //!    `CryptoPerpetual.info["maxLeverage"]`.
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -28,7 +25,7 @@ use dashmap::DashMap;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId},
     instruments::Instrument,
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
@@ -38,7 +35,7 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     websocket::{TransportBackend, WebSocketClient, WebSocketConfig, channel_message_handler},
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
@@ -534,20 +531,10 @@ fn parse_all_dexs_clearinghouse_state_envelope(
     Ok(parsed)
 }
 
-/// Provenance recorded whenever reduce-only fill normalization down-clamps a venue
-/// `OrderStatusReport` relative to the venue's raw `origSz - sz` executed quantity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClampedOrderReportProvenance {
-    pub raw_venue_quantity: Decimal,
-    pub raw_venue_filled_qty: Decimal,
-    pub clamped_filled_qty: Decimal,
-}
-
-/// Thread-safe slot populated with [`HyperliquidExecutionHandle`] when the execution client is built.
+/// Thread-safe slot populated with [HyperliquidExecutionHandle] when the execution client is built.
 #[derive(Clone, Debug, Default)]
 pub struct HyperliquidExecutionHandleSlot {
     handle: Arc<RwLock<Option<HyperliquidExecutionHandle>>>,
-    clamped_order_reports: Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidExecutionHandleSlot {
@@ -567,448 +554,6 @@ impl HyperliquidExecutionHandleSlot {
     pub fn get(&self) -> Option<HyperliquidExecutionHandle> {
         self.handle.read().clone()
     }
-
-    /// Returns the shared down-clamped order report provenance map populated during reconciliation.
-    #[must_use]
-    pub(crate) fn clamped_order_reports_store(
-        &self,
-    ) -> Arc<DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>> {
-        Arc::clone(&self.clamped_order_reports)
-    }
-
-    /// Returns a snapshot of all down-clamped reduce-only order reports recorded during
-    /// reconciliation (`(instrument_id, venue_order_id) -> ClampedOrderReportProvenance`).
-    #[must_use]
-    pub fn clamped_order_reports_snapshot(
-        &self,
-    ) -> HashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance> {
-        self.clamped_order_reports
-            .iter()
-            .map(|entry| (*entry.key(), *entry.value()))
-            .collect()
-    }
-}
-
-/// Committed persistence state published by the background intent database writer.
-/// Maximum number of recent failed sequence ranges retained for per-order error isolation.
-const MAX_FAILED_SEQ_RANGES: usize = 256;
-
-/// Maximum number of pending `ClientOrderId -> seq` entries cached before opportunistic pruning.
-const MAX_TRACKED_ORDER_SEQS: usize = 4_096;
-
-/// Contiguous sequence range of SQLite intent writes that failed to commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FailedSeqRange {
-    pub start_seq: u64,
-    pub end_seq: u64,
-    pub error: Arc<str>,
-}
-
-/// Watermark published by the background SQLite intent writer thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PersistenceWatermark {
-    /// Highest sequence number completely processed by the writer (committed OR failed).
-    pub processed_seq: u64,
-    /// Highest sequence number durably committed to SQLite WAL.
-    pub committed_seq: u64,
-    /// Bounded history of failed sequence ranges so transient SQLite failures reject ONLY the
-    /// affected orders/batches and never permanently poison subsequent recovered orders.
-    pub failed_ranges: Arc<Vec<FailedSeqRange>>,
-    /// If `failed_ranges` ever overflows [`MAX_FAILED_SEQ_RANGES`], any sequence `<=` this
-    /// watermark conservatively fails rather than silently succeeding.
-    pub evicted_failed_through_seq: u64,
-}
-
-impl PersistenceWatermark {
-    fn evaluate_range(&self, start_seq: u64, end_seq: u64) -> Option<Result<(), String>> {
-        if end_seq == 0 {
-            return Some(Ok(()));
-        }
-        let start = start_seq.min(end_seq);
-        if let Some(failed) = self
-            .failed_ranges
-            .iter()
-            .rev()
-            .find(|r| r.start_seq <= end_seq && r.end_seq >= start)
-        {
-            return Some(Err(failed.error.to_string()));
-        }
-        if start <= self.evicted_failed_through_seq {
-            return Some(Err(
-                "order intent persistence failure history overflowed; refusing dispatch".to_owned(),
-            ));
-        }
-        if self.processed_seq >= end_seq {
-            if self.committed_seq >= end_seq {
-                return Some(Ok(()));
-            }
-            return Some(Err(
-                "order intent was not durably committed to SQLite".to_owned()
-            ));
-        }
-        None
-    }
-
-    fn evaluate_seqs(&self, seqs: &[u64]) -> Option<Result<(), String>> {
-        if seqs.is_empty() {
-            return Some(Err(
-                "order persistence identity list is empty; refusing dispatch".to_owned(),
-            ));
-        }
-        let mut max_seq = 0u64;
-        for &seq in seqs {
-            if seq == 0 {
-                return Some(Err(
-                    "invalid zero order persistence sequence; refusing dispatch".to_owned(),
-                ));
-            }
-            if let Some(failed) = self
-                .failed_ranges
-                .iter()
-                .rev()
-                .find(|r| r.start_seq <= seq && r.end_seq >= seq)
-            {
-                return Some(Err(failed.error.to_string()));
-            }
-            if seq <= self.evicted_failed_through_seq {
-                return Some(Err(
-                    "order intent persistence failure history overflowed; refusing dispatch"
-                        .to_owned(),
-                ));
-            }
-            max_seq = max_seq.max(seq);
-        }
-        if self.processed_seq >= max_seq {
-            if self.committed_seq >= max_seq {
-                return Some(Ok(()));
-            }
-            return Some(Err(
-                "order intent was not durably committed to SQLite".to_owned()
-            ));
-        }
-        None
-    }
-}
-
-/// Lightweight async persistence fence shared between `VeloIntentDatabase` (on `LocalSet` +
-/// background writer thread) and `HyperliquidExecutionClient` (on the multi-threaded Tokio
-/// runtime).
-///
-/// Guarantees that every order's pre-submission SQLite intent commits before its WS frame is
-/// dispatched, while overlapping SQLite WAL commit with EIP-712 signing off `LocalSet` and
-/// isolating transient write failures to the affected sequence range so recovered orders
-/// (including `reduce-only` exits) can proceed normally.
-#[derive(Clone, Debug)]
-pub struct IntentPersistenceFence {
-    enqueued_seq: Arc<AtomicU64>,
-    rx: tokio::sync::watch::Receiver<PersistenceWatermark>,
-    order_seqs: Arc<Mutex<HashMap<ClientOrderId, u64>>>,
-}
-
-/// Write-side controller owned by the dedicated background SQLite writer thread.
-#[derive(Debug)]
-pub struct IntentPersistenceWriter {
-    tx: tokio::sync::watch::Sender<PersistenceWatermark>,
-}
-
-impl IntentPersistenceFence {
-    /// Creates a matched `(fence, writer)` pair starting at sequence `0`.
-    #[must_use]
-    pub fn new() -> (Self, IntentPersistenceWriter) {
-        let (tx, rx) = tokio::sync::watch::channel(PersistenceWatermark::default());
-        let fence = Self {
-            enqueued_seq: Arc::new(AtomicU64::new(0)),
-            rx,
-            order_seqs: Arc::new(Mutex::new(HashMap::new())),
-        };
-        (fence, IntentPersistenceWriter { tx })
-    }
-
-    /// Allocates the next monotonically increasing intent write sequence number.
-    #[must_use]
-    pub fn allocate_seq(&self) -> u64 {
-        self.enqueued_seq.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    /// Associates a `ClientOrderId` with the exact sequence number allocated by `add_order`.
-    pub fn record_order_seq(&self, client_order_id: ClientOrderId, seq: u64) {
-        let mut map = self.order_seqs.lock();
-        if map.len() >= MAX_TRACKED_ORDER_SEQS {
-            let processed = self.rx.borrow().processed_seq;
-            map.retain(|_, s| *s > processed);
-        }
-        map.insert(client_order_id, seq);
-    }
-
-    /// Resolves and consumes the exact sequence number for EVERY order in `client_order_ids`.
-    ///
-    /// Strictly fail-closed: if `client_order_ids` is empty OR ANY `ClientOrderId` is missing
-    /// from the persistence tracker (e.g. never recorded or previously evicted), returns `Err`
-    /// instead of falling back to another order's latest committed sequence.
-    pub fn resolve_order_seqs(
-        &self,
-        client_order_ids: &[ClientOrderId],
-    ) -> Result<Vec<u64>, String> {
-        if client_order_ids.is_empty() {
-            return Err(
-                "missing SQLite intent persistence tracking: empty client_order_ids".to_owned(),
-            );
-        }
-        let mut map = self.order_seqs.lock();
-        for cid in client_order_ids {
-            if !map.contains_key(cid) {
-                return Err(format!(
-                    "missing SQLite intent persistence tracking for client_order_id {cid}; refusing dispatch"
-                ));
-            }
-        }
-        let mut seqs = Vec::with_capacity(client_order_ids.len());
-        for cid in client_order_ids {
-            if let Some(seq) = map.remove(cid) {
-                seqs.push(seq);
-            }
-        }
-        Ok(seqs)
-    }
-
-    /// Resolves a fail-closed [`PersistenceBarrier`] verifying every leg in `client_order_ids`.
-    #[must_use]
-    pub fn resolve_barrier(&self, client_order_ids: &[ClientOrderId]) -> PersistenceBarrier {
-        match self.resolve_order_seqs(client_order_ids) {
-            Ok(seqs) => PersistenceBarrier::for_sequences(self.clone(), seqs),
-            Err(reason) => PersistenceBarrier::missing_identity(reason),
-        }
-    }
-
-    /// Captures the highest intent write sequence number enqueued so far.
-    #[must_use]
-    pub fn current_seq(&self) -> u64 {
-        self.enqueued_seq.load(Ordering::Acquire)
-    }
-
-    /// Returns the highest sequence number durably committed to SQLite WAL.
-    #[must_use]
-    pub fn committed_seq(&self) -> u64 {
-        self.rx.borrow().committed_seq
-    }
-
-    /// Waits asynchronously until the exact sequence `target_seq` is durably committed to SQLite WAL.
-    ///
-    /// Returns `Err(reason)` if `target_seq` failed to persist or if the writer stopped before
-    /// committing it. Transient failures at earlier sequence numbers do NOT fail `target_seq`.
-    pub async fn wait_persisted(&self, target_seq: u64) -> Result<(), String> {
-        self.wait_persisted_range(target_seq, target_seq).await
-    }
-
-    /// Waits asynchronously until every sequence in `start_seq..=end_seq` is durably committed to
-    /// SQLite WAL.
-    ///
-    /// Returns `Err(reason)` if ANY sequence in `start_seq..=end_seq` failed to persist, or if the
-    /// writer stops before processing `end_seq`. Failures strictly before `start_seq` do not block
-    /// recovered writes in `start_seq..=end_seq`.
-    pub async fn wait_persisted_range(&self, start_seq: u64, end_seq: u64) -> Result<(), String> {
-        if end_seq == 0 {
-            return Ok(());
-        }
-        {
-            let state = self.rx.borrow();
-            if let Some(res) = state.evaluate_range(start_seq, end_seq) {
-                return res;
-            }
-        }
-        let mut rx = self.rx.clone();
-        loop {
-            {
-                let state = rx.borrow_and_update();
-                if let Some(res) = state.evaluate_range(start_seq, end_seq) {
-                    return res;
-                }
-            }
-            if rx.changed().await.is_err() {
-                let state = rx.borrow();
-                if let Some(res) = state.evaluate_range(start_seq, end_seq) {
-                    return res;
-                }
-                return Err(
-                    "intent database writer stopped before committing order intent".to_owned(),
-                );
-            }
-        }
-    }
-    /// Waits asynchronously until every individual sequence in `seqs` is durably committed to
-    /// SQLite WAL. Strictly fails if ANY sequence failed, was evicted, or is zero.
-    pub async fn wait_persisted_seqs(&self, seqs: &[u64]) -> Result<(), String> {
-        {
-            let state = self.rx.borrow();
-            if let Some(res) = state.evaluate_seqs(seqs) {
-                return res;
-            }
-        }
-        let mut rx = self.rx.clone();
-        loop {
-            {
-                let state = rx.borrow_and_update();
-                if let Some(res) = state.evaluate_seqs(seqs) {
-                    return res;
-                }
-            }
-            if rx.changed().await.is_err() {
-                let state = rx.borrow();
-                if let Some(res) = state.evaluate_seqs(seqs) {
-                    return res;
-                }
-                return Err(
-                    "intent database writer stopped before committing order intent".to_owned(),
-                );
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum BarrierTarget {
-    /// Every sequence in `seqs` must be durably committed to SQLite WAL; once verified,
-    /// `verified` latches to `true` across all clones (un-evictable durability proof).
-    Sequences {
-        fence: IntentPersistenceFence,
-        seqs: Arc<[u64]>,
-        verified: Arc<AtomicBool>,
-    },
-    /// Already restored from SQLite on disk during startup recovery.
-    AlreadyVerified,
-    /// Fail-closed: one or more order identities lacked a persistence sequence mapping.
-    MissingIdentity(Arc<str>),
-}
-
-/// Three-state persistence barrier distinguishing:
-/// 1. Confirmed durable commit (with un-evictable verified proof latch across clones),
-/// 2. Confirmed write failure (explicit error),
-/// 3. Missing/unknown CID identity (fail-closed rejection, never substituting another order's seq).
-#[derive(Clone, Debug)]
-pub struct PersistenceBarrier {
-    target: BarrierTarget,
-}
-
-impl PersistenceBarrier {
-    /// Creates a new unverified barrier guarding the contiguous range `start_seq..=end_seq`.
-    #[must_use]
-    pub fn new(fence: IntentPersistenceFence, start_seq: u64, end_seq: u64) -> Self {
-        if end_seq == 0 {
-            return Self::already_verified();
-        }
-        let start = start_seq.min(end_seq);
-        let end = start_seq.max(end_seq);
-        let seqs: Vec<u64> = (start..=end).collect();
-        Self::for_sequences(fence, seqs)
-    }
-
-    /// Creates a new unverified barrier guarding every exact sequence in `seqs`.
-    #[must_use]
-    pub fn for_sequences(fence: IntentPersistenceFence, seqs: Vec<u64>) -> Self {
-        if seqs.is_empty() {
-            return Self::missing_identity(
-                "missing SQLite intent persistence tracking: empty sequence set",
-            );
-        }
-        Self {
-            target: BarrierTarget::Sequences {
-                fence,
-                seqs: Arc::from(seqs),
-                verified: Arc::new(AtomicBool::new(false)),
-            },
-        }
-    }
-
-    /// Creates a fail-closed barrier for missing/evicted CID persistence tracking.
-    #[must_use]
-    pub fn missing_identity(reason: impl Into<String>) -> Self {
-        Self {
-            target: BarrierTarget::MissingIdentity(Arc::from(reason.into())),
-        }
-    }
-
-    /// Creates a barrier for intents already restored from SQLite on disk during startup recovery.
-    #[must_use]
-    pub fn already_verified() -> Self {
-        Self {
-            target: BarrierTarget::AlreadyVerified,
-        }
-    }
-
-    /// Returns `true` if this barrier has already been verified as durably committed to SQLite.
-    #[must_use]
-    pub fn is_verified(&self) -> bool {
-        match &self.target {
-            BarrierTarget::Sequences { verified, .. } => verified.load(Ordering::Acquire),
-            BarrierTarget::AlreadyVerified => true,
-            BarrierTarget::MissingIdentity(_) => false,
-        }
-    }
-
-    /// Waits until every guarded order leg is durably committed to SQLite WAL, latching
-    /// `verified = true` upon success, or returning `Err` on failure or missing identity.
-    pub async fn wait(&self) -> Result<(), String> {
-        match &self.target {
-            BarrierTarget::AlreadyVerified => Ok(()),
-            BarrierTarget::MissingIdentity(reason) => Err(reason.to_string()),
-            BarrierTarget::Sequences {
-                fence,
-                seqs,
-                verified,
-            } => {
-                if verified.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                fence.wait_persisted_seqs(seqs).await?;
-                verified.store(true, Ordering::Release);
-                Ok(())
-            }
-        }
-    }
-}
-
-impl IntentPersistenceWriter {
-    /// Advances the durable watermark after a SQLite transaction commits.
-    pub fn mark_committed(&self, seq: u64) {
-        self.tx.send_modify(|state| {
-            if seq > state.processed_seq {
-                state.processed_seq = seq;
-            }
-            if seq > state.committed_seq {
-                state.committed_seq = seq;
-            }
-        });
-    }
-
-    /// Records a persistence failure for the exact sequence range `start_seq..=end_seq`,
-    /// unblocking waiting orders in that range with an explicit error while allowing subsequent
-    /// recovered writes (`seq > end_seq`) to commit and pass the fence normally.
-    pub fn mark_failed_range(&self, start_seq: u64, end_seq: u64, error: impl Into<String>) {
-        let start = start_seq.min(end_seq);
-        let end = start_seq.max(end_seq);
-        let msg: Arc<str> = Arc::from(error.into());
-        self.tx.send_modify(|state| {
-            if end > state.processed_seq {
-                state.processed_seq = end;
-            }
-            let ranges = Arc::make_mut(&mut state.failed_ranges);
-            ranges.push(FailedSeqRange {
-                start_seq: start,
-                end_seq: end,
-                error: Arc::clone(&msg),
-            });
-            while ranges.len() > MAX_FAILED_SEQ_RANGES {
-                let evicted = ranges.remove(0);
-                state.evicted_failed_through_seq =
-                    state.evicted_failed_through_seq.max(evicted.end_seq);
-            }
-        });
-    }
-
-    /// Marks persistence as failed for a single sequence number `failed_seq`.
-    pub fn mark_failed(&self, failed_seq: u64, error: impl Into<String>) {
-        self.mark_failed_range(failed_seq, failed_seq, error);
-    }
 }
 
 /// Velo runtime hooks passed to [`crate::execution::HyperliquidExecutionClient::new_with_velo`]
@@ -1025,9 +570,6 @@ pub struct HyperliquidExecutionVeloConfig {
     /// Set to `false` when an external host (like `LiveNodeHost`) opens `recovery` only after
     /// `perform_startup_reconciliation()` succeeds.
     pub auto_open_recovery_on_connect: bool,
-    /// Optional async persistence fence ensuring pre-submission SQLite order intents commit
-    /// before the signed WS action frame is dispatched to the venue.
-    pub intent_persistence_fence: Option<IntentPersistenceFence>,
     /// Optional default order TTL in milliseconds translated to Hyperliquid `expiresAfter`.
     pub default_order_ttl_ms: Option<u64>,
 }
@@ -1039,7 +581,6 @@ impl Default for HyperliquidExecutionVeloConfig {
             gates: HyperliquidExecutionGates::new(),
             handle_slot: HyperliquidExecutionHandleSlot::new(),
             auto_open_recovery_on_connect: true,
-            intent_persistence_fence: None,
             default_order_ttl_ms: None,
         }
     }

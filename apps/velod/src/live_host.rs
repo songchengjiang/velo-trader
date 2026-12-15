@@ -18,7 +18,6 @@ mod lifecycle;
 mod manual;
 mod queries;
 mod reconciliation;
-mod startup_intent_cleanup;
 mod strategy;
 #[cfg(test)]
 mod tests;
@@ -59,7 +58,6 @@ use velo_venues::{
 };
 
 use crate::{
-    intent_db::VeloIntentDatabase,
     manual_desk::{ManualDeskWaiters, ManualOrderAck},
     order_planner::OrderPlanner,
     risk_gate::RiskAdmissionGate,
@@ -68,10 +66,8 @@ use crate::{
 pub use lifecycle::HostedLiveNode;
 pub(crate) use reconciliation::{
     compute_effective_reconcile_grace, count_clearinghouse_dexes,
-    position_snapshot_timeout_for_dexes, position_snapshot_timeout_for_instruments,
+    position_snapshot_timeout_for_dexes,
 };
-#[doc(hidden)]
-pub use startup_intent_cleanup::StartupIntentCleanupDiagnostics;
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,10 +102,8 @@ pub struct LiveNodeHostConfig {
     pub account_id: AccountId,
     pub live_options: VenueLiveOptions,
     pub credentials: Option<VenueCredentials>,
-    pub intent_db_path: Option<std::path::PathBuf>,
-    /// Optional pre-opened & locked [`VeloIntentDatabase`] handle retained from preflight so
-    /// DB validation and `DbFileLock` acquisition complete before stopping a read-only host.
-    pub preopened_intent_db: Option<VeloIntentDatabase>,
+    pub risk_config_store: Option<velo_storage::RiskConfigStore>,
+    pub audit_log: Option<velo_storage::AuditLog>,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
     pub max_account_exposure: Option<Decimal>,
@@ -141,7 +135,7 @@ pub struct LiveNodeContext {
     pub data_engine: Rc<RefCell<DataEngine>>,
     pub manual_waiters: ManualDeskWaiters,
     pub risk_gate: RiskAdmissionGate,
-    pub intent_db: Option<VeloIntentDatabase>,
+    pub audit_log: velo_storage::AuditLog,
     pub extensions: HashMap<Venue, Arc<dyn VenueExtension>>,
     pub connection_gate: Option<OrderGate>,
     pub recovery_gate: Option<OrderGate>,
@@ -171,8 +165,6 @@ pub struct LiveNodeContext {
         Rc<RefCell<Option<std::rc::Weak<crate::smart_order_manager::SmartOrderManager>>>>,
     active_strategy_instances: Rc<RefCell<HashMap<StrategyId, ActiveStrategyInstance>>>,
     order_instance_stamps: crate::bridge::SharedOrderInstanceStamps,
-    startup_intent_cleanup: Rc<RefCell<startup_intent_cleanup::StartupIntentCleanupState>>,
-    blocking_db_ops_in_flight: Rc<std::cell::Cell<usize>>,
 }
 
 /// Registered active TS strategy instance tracked on [`LiveNodeContext`] for strict

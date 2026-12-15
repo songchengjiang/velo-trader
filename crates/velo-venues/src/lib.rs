@@ -24,11 +24,9 @@ pub use nautilus_hyperliquid::{
     common::parse::derive_market_order_limit_price,
     http::models::Cloid,
     velo::{
-        DEFAULT_WS_ACTION_LIMIT, IntentPersistenceFence, IntentPersistenceWriter,
-        MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION,
+        DEFAULT_WS_ACTION_LIMIT, MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION,
         PARAMS_EXPIRES_AFTER_MS, PARAMS_GROUPING, PARAMS_ORDER_LIMIT_PRICE_CAP,
-        PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT,
-        PARAMS_TRAILING_RETRACEMENT_PX, PersistenceWatermark,
+        PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT, PARAMS_TRAILING_RETRACEMENT_PX,
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };

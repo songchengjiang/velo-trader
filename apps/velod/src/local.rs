@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -39,7 +39,6 @@ use velo_command::{
 use velo_venues::{BookFeedMode, VenueCredentials};
 
 use velod::{
-    intent_db::VeloIntentDatabase,
     live_host::{HostedLiveNode, LiveNodeContext, LiveNodeHost, instrument_to_info},
     smart_order_manager::SmartOrderManager,
 };
@@ -115,7 +114,6 @@ pub struct LiveHostBuildRequest {
     pub environment: Environment,
     pub connect_execution: bool,
     pub credentials: Option<VenueCredentials>,
-    pub preopened_intent_db: Option<VeloIntentDatabase>,
     pub ws_action_inflight: usize,
     pub max_order_notional: Option<Decimal>,
     pub max_market_exposure: Option<Decimal>,
@@ -147,10 +145,6 @@ pub struct ConnectOverrides {
 /// Injectable builder & pre-validator for single-process in-place `LiveNodeHost` hot-swap.
 pub trait LiveHostFactory {
     fn load_credentials(&self, environment: Environment) -> Result<VenueCredentials, CommandError>;
-    fn open_intent_db(
-        &self,
-        environment: Environment,
-    ) -> Result<Option<VeloIntentDatabase>, CommandError>;
     fn build_host(&self, request: LiveHostBuildRequest) -> Result<LiveNodeHost, CommandError>;
     fn startup_timeout(&self) -> Duration {
         Duration::from_secs(20)
@@ -173,7 +167,6 @@ pub struct LiveHotSwapController {
     unexpected_exit_tx: Option<mpsc::UnboundedSender<anyhow::Result<()>>>,
     transition_lock: tokio::sync::Mutex<()>,
     risk_presets_consumed: Arc<AtomicBool>,
-    draining_db_liveness: RefCell<Option<Weak<()>>>,
 }
 
 impl LiveHotSwapController {
@@ -194,7 +187,6 @@ impl LiveHotSwapController {
             unexpected_exit_tx,
             transition_lock: tokio::sync::Mutex::new(()),
             risk_presets_consumed: Arc::new(AtomicBool::new(false)),
-            draining_db_liveness: RefCell::new(None),
         }
     }
 
@@ -218,7 +210,6 @@ impl LiveHotSwapController {
             environment: self.environment,
             connect_execution: false,
             credentials: None,
-            preopened_intent_db: None,
             ws_action_inflight: self.presets.ws_action_inflight,
             max_order_notional: None,
             max_market_exposure: None,
@@ -276,42 +267,27 @@ impl LiveHotSwapController {
             Ok(()) => {
                 if is_live_exec {
                     let consumed_flag = Arc::clone(&self.risk_presets_consumed);
-                    if ctx.is_startup_intent_cleanup_in_flight()
-                        || ctx.risk_gate.startup_intent_cleanup_blocked()
-                    {
-                        ctx.defer_staged_risk_limit_commit_until_cleanup(Some(consumed_flag));
-                    } else {
-                        let risk_gate = ctx.risk_gate.clone();
-                        let commit_res = tokio::task::spawn_blocking(move || {
-                            risk_gate.commit_staged_risk_limits()?;
-                            consumed_flag.store(true, Ordering::Release);
-                            Ok::<(), anyhow::Error>(())
-                        })
-                        .await;
-                        let commit_err = match commit_res {
-                            Ok(Ok(())) => None,
-                            Ok(Err(err)) => Some(err.to_string()),
-                            Err(join_err) => {
-                                Some(format!("risk-limit commit task failed: {join_err}"))
-                            }
-                        };
-                        if let Some(err) = commit_err {
-                            smart_orders.detach_context();
-                            drop(ctx);
-                            let _ = hosted.stop_and_dispose().await;
-                            return Err(StartHostFailure::Failed(CommandError::new(
-                                err_code,
-                                format!("failed to commit risk limits to intent database: {err}"),
-                            )));
+                    let risk_gate = ctx.risk_gate.clone();
+                    let commit_res = tokio::task::spawn_blocking(move || {
+                        risk_gate.commit_staged_risk_limits()?;
+                        consumed_flag.store(true, Ordering::Release);
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await;
+                    let commit_err = match commit_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err.to_string()),
+                        Err(join_err) => {
+                            Some(format!("risk-limit commit task failed: {join_err}"))
                         }
-                    }
-                    if let Err(err) = smart_orders.recover_from_db().await {
+                    };
+                    if let Some(err) = commit_err {
                         smart_orders.detach_context();
                         drop(ctx);
                         let _ = hosted.stop_and_dispose().await;
                         return Err(StartHostFailure::Failed(CommandError::new(
                             err_code,
-                            format!("failed to recover persisted smart orders: {}", err.message),
+                            format!("failed to commit risk limits: {err}"),
                         )));
                     }
                 }
@@ -423,60 +399,8 @@ impl LiveHotSwapController {
             ));
         }
 
-        // 4. If a prior disconnected host still has a detached blocking DB task winding down
-        //    its final `IntentDbInner::drop` (releasing `DbFileLock`), wait briefly for it to
-        //    finish before opening the database. If an external lock is still held, we fall
-        //    through and `open_intent_db` fails closed with `db_locked`.
-        let draining_token = self.draining_db_liveness.borrow().clone();
-        if let Some(weak) = draining_token {
-            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            while weak.strong_count() > 0 && tokio::time::Instant::now() < drain_deadline {
-                tokio::select! {
-                    biased;
-                    () = wait_stop_accepting(stop_accepting) => {
-                        return Err(CommandError::new("shutting_down", "velod is shutting down"));
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
-                }
-            }
-            if weak.strong_count() == 0 {
-                *self.draining_db_liveness.borrow_mut() = None;
-            }
-        }
-
-        // Pre-validate credentials & open/lock/validate intent DB BEFORE stopping read-only host.
+        // Pre-validate credentials BEFORE stopping read-only host.
         let credentials = self.factory.load_credentials(self.environment)?;
-        let preopened_intent_db = self.factory.open_intent_db(self.environment)?;
-        if let Some(db) = &preopened_intent_db {
-            let code = self.execution_init_error_code();
-            db.load_risk_settings().map_err(|err| {
-                let err_code = err
-                    .downcast_ref::<velod::IntentDbError>()
-                    .map_or(code, |e| e.code());
-                CommandError::new(
-                    err_code,
-                    format!("failed to read persisted risk settings: {err}"),
-                )
-            })?;
-            db.load_latest_nuke_task().map_err(|err| {
-                let err_code = err
-                    .downcast_ref::<velod::IntentDbError>()
-                    .map_or(code, |e| e.code());
-                CommandError::new(
-                    err_code,
-                    format!("failed to read persisted emergency stop state: {err}"),
-                )
-            })?;
-            db.load_active_smart_order_parents().map_err(|err| {
-                let err_code = err
-                    .downcast_ref::<velod::IntentDbError>()
-                    .map_or(code, |e| e.code());
-                CommandError::new(
-                    err_code,
-                    format!("failed to read persisted smart orders: {err}"),
-                )
-            })?;
-        }
 
         // Resolve effective overrides: inline connect > one-shot startup preset > persisted DB / default.
         let effective_ws = overrides
@@ -573,7 +497,6 @@ impl LiveHotSwapController {
             environment: self.environment,
             connect_execution: true,
             credentials: Some(credentials),
-            preopened_intent_db,
             ws_action_inflight: effective_ws,
             max_order_notional: effective_notional,
             max_market_exposure: effective_exposure,
@@ -818,21 +741,7 @@ impl LiveHotSwapController {
             ));
         }
 
-        // 6. Enter Transitioning, detach smart orders, stop & dispose live LiveNodeHost (flushes WAL + unlocks DbFileLock).
-        let old_db_token = {
-            let guard = self.state.borrow();
-            if let LiveSlotState::Ready(slot) = &*guard {
-                slot.ctx
-                    .intent_db
-                    .as_ref()
-                    .map(VeloIntentDatabase::liveness_token)
-            } else {
-                None
-            }
-        };
-        if old_db_token.is_some() {
-            *self.draining_db_liveness.borrow_mut() = old_db_token;
-        }
+        // 6. Enter Transitioning, detach smart orders, stop & dispose live LiveNodeHost.
         smart_orders.detach_context();
         *self.state.borrow_mut() = LiveSlotState::Transitioning;
         let old_host = self.active_host.borrow_mut().take();

@@ -97,8 +97,8 @@ use crate::{
     },
     outcome_settlement::{OutcomeSettlementTracker, build_settlement_fills},
     velo::{
-        ClampedOrderReportProvenance, HyperliquidExecutionGates, HyperliquidExecutionHandle,
-        HyperliquidExecutionVeloConfig, IntentPersistenceFence, PersistenceBarrier,
+        HyperliquidExecutionGates, HyperliquidExecutionHandle,
+        HyperliquidExecutionVeloConfig,
         TrailingStopResponseOutcome, apply_close_position_semantics, build_trailing_stop_action,
         is_close_position_params, parse_trailing_stop_response, requested_grouping,
     },
@@ -150,10 +150,7 @@ pub struct HyperliquidExecutionClient {
     outcome_settlement_tracker: Arc<Mutex<OutcomeSettlementTracker>>,
     velo_gates: HyperliquidExecutionGates,
     auto_open_recovery_on_connect: bool,
-    intent_persistence_fence: Option<IntentPersistenceFence>,
     default_order_ttl_ms: Option<u64>,
-    clamped_order_reports:
-        Arc<dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidExecutionClient {
@@ -416,19 +413,11 @@ impl HyperliquidExecutionClient {
             let parent = orders.remove(0);
             let parent_request = requests.remove(0);
             let parent_id = parent.client_order_id();
-            let restored_barrier = self
-                .intent_persistence_fence
-                .as_ref()
-                .map(|_| PersistenceBarrier::already_verified());
             let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
                 .drain(..)
                 .zip(requests.drain(..))
                 .filter(|(order, _)| order.is_active_local())
-                .map(|(order, request)| StagedBracketChild {
-                    order,
-                    request,
-                    persistence_barrier: restored_barrier.clone(),
-                })
+                .map(|(order, request)| StagedBracketChild { order, request })
                 .partition(|child| child.order.status() == OrderStatus::Initialized);
 
             if (staged_children.is_empty() && active_children.is_empty())
@@ -588,7 +577,6 @@ impl HyperliquidExecutionClient {
             .context("invalid Hyperliquid WebSocket action limit")?;
         ws_client.set_post_timeout(Duration::from_secs(config.ws_post_timeout_secs));
 
-        let clamped_order_reports = velo_config.handle_slot.clamped_order_reports_store();
         let resolved_address = http_client.get_account_address()?;
         velo_config.handle_slot.set(HyperliquidExecutionHandle {
             ws_client: ws_client.clone(),
@@ -630,9 +618,7 @@ impl HyperliquidExecutionClient {
             outcome_settlement_tracker: Arc::new(Mutex::new(OutcomeSettlementTracker::new())),
             velo_gates,
             auto_open_recovery_on_connect: velo_config.auto_open_recovery_on_connect,
-            intent_persistence_fence: velo_config.intent_persistence_fence,
             default_order_ttl_ms: velo_config.default_order_ttl_ms,
-            clamped_order_reports,
         })
     }
 
@@ -646,16 +632,12 @@ impl HyperliquidExecutionClient {
         &self,
         order_guard: OrderGuard,
         opens_exposure: bool,
-        client_order_ids: &[ClientOrderId],
+        _client_order_ids: &[ClientOrderId],
     ) -> HyperliquidWebSocketClient {
         let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
         if opens_exposure {
             ws_client = ws_client
                 .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
-        if let Some(fence) = &self.intent_persistence_fence {
-            ws_client =
-                ws_client.with_persistence_barriers([fence.resolve_barrier(client_order_ids)]);
         }
         ws_client
     }
@@ -833,7 +815,6 @@ impl HyperliquidExecutionClient {
             account_address: self.get_account_address()?,
             deferred_iocs: self.deferred_iocs.clone(),
             started: self.core.is_started(),
-            clamped_order_reports: Arc::clone(&self.clamped_order_reports),
         })
     }
 
@@ -1685,13 +1666,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
 
-        let all_cids: Vec<ClientOrderId> =
-            valid_orders.iter().map(Order::client_order_id).collect();
-        let group_persistence_barrier = self
-            .intent_persistence_fence
-            .as_ref()
-            .map(|fence| fence.resolve_barrier(&all_cids));
-
         let (submission_grouping, staged_children) =
             if grouping == HyperliquidExchangeGrouping::NormalTpsl {
                 let parent = valid_orders.remove(0);
@@ -1699,11 +1673,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 let children = valid_orders
                     .drain(..)
                     .zip(hyperliquid_orders.drain(..))
-                    .map(|(order, request)| StagedBracketChild {
-                        order,
-                        request,
-                        persistence_barrier: group_persistence_barrier.clone(),
-                    })
+                    .map(|(order, request)| StagedBracketChild { order, request })
                     .collect();
                 let staged_children = Some((parent.client_order_id(), children));
                 valid_orders.push(parent);
@@ -1719,9 +1689,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         if opens_exposure {
             ws_client = ws_client
                 .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
-        if let Some(barrier) = group_persistence_barrier {
-            ws_client = ws_client.with_persistence_barriers([barrier]);
         }
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
@@ -2540,7 +2507,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
         let dispatch_state = self.ws_dispatch_state.clone();
-        let clamped_order_reports = Arc::clone(&self.clamped_order_reports);
         let clock = self.clock;
 
         let recovery_context = self
@@ -2643,7 +2609,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             &http_client,
                             &account_address,
                             &mut report,
-                            Some(&clamped_order_reports),
                         )
                         .await;
 
@@ -3069,11 +3034,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             });
 
             if let Some(fill_totals) = &fill_totals {
-                clamp_filled_reports_to_fills(
-                    &mut historical_reports,
-                    fill_totals,
-                    Some(&self.clamped_order_reports),
-                );
+                clamp_filled_reports_to_fills(&mut historical_reports, fill_totals);
             }
             order_reports.extend(historical_reports);
         }
@@ -3286,8 +3247,6 @@ struct HyperliquidReportClient {
     http_client: HyperliquidHttpClient,
     ws_client: HyperliquidWebSocketClient,
     account_address: String,
-    clamped_order_reports:
-        Arc<dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
 
 impl HyperliquidReportClient {
@@ -3386,13 +3345,7 @@ impl HyperliquidReportClient {
         }
 
         if let Some(report) = &mut report {
-            clamp_reduce_only_report_to_fills(
-                &self.http_client,
-                account_address,
-                report,
-                Some(&self.clamped_order_reports),
-            )
-            .await;
+            clamp_reduce_only_report_to_fills(&self.http_client, account_address, report).await;
         }
 
         if let Some(report) = &report {
@@ -3575,9 +3528,6 @@ async fn clamp_reduce_only_report_to_fills(
     http_client: &HyperliquidHttpClient,
     account_address: &str,
     report: &mut OrderStatusReport,
-    clamped_order_reports: Option<
-        &dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>,
-    >,
 ) {
     if !is_clampable_reduce_only_report(report) || !report.reduce_only {
         return;
@@ -3604,11 +3554,7 @@ async fn clamp_reduce_only_report_to_fills(
     match http_client.fill_reports_from_response(fills_response, Some(report.instrument_id)) {
         Ok(fill_sweep) if fill_sweep.complete => {
             let fill_totals = fill_totals_by_order(&fill_sweep.reports);
-            clamp_filled_reports_to_fills(
-                std::slice::from_mut(report),
-                &fill_totals,
-                clamped_order_reports,
-            );
+            clamp_filled_reports_to_fills(std::slice::from_mut(report), &fill_totals);
         }
         Ok(_) => log::debug!(
             "Fill history incomplete, keeping venue quantity for reduce-only order {venue_order_id}"
@@ -3644,9 +3590,6 @@ fn fill_totals_by_order(fills: &[FillReport]) -> AHashMap<(InstrumentId, VenueOr
 fn clamp_filled_reports_to_fills(
     reports: &mut [OrderStatusReport],
     fill_totals: &AHashMap<(InstrumentId, VenueOrderId), Decimal>,
-    clamped_order_reports: Option<
-        &dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>,
-    >,
 ) {
     for report in reports {
         if !is_clampable_reduce_only_report(report) {
@@ -3660,13 +3603,6 @@ fn clamp_filled_reports_to_fills(
 
         let raw_filled_qty = report.filled_qty.as_decimal();
         if fill_total.is_zero() || fill_total >= raw_filled_qty {
-            if let Some(clamped) = clamped_order_reports
-                && fill_total >= raw_filled_qty
-            {
-                clamped.remove_if(&(report.instrument_id, report.venue_order_id), |_, prev| {
-                    fill_total >= prev.raw_venue_filled_qty
-                });
-            }
             continue;
         }
 
@@ -3697,16 +3633,6 @@ fn clamp_filled_reports_to_fills(
             report.quantity,
             report.filled_qty,
         );
-        if let Some(clamped) = clamped_order_reports {
-            clamped.insert(
-                (report.instrument_id, report.venue_order_id),
-                ClampedOrderReportProvenance {
-                    raw_venue_quantity: report.quantity.as_decimal(),
-                    raw_venue_filled_qty: raw_filled_qty,
-                    clamped_filled_qty: filled_qty.as_decimal(),
-                },
-            );
-        }
         if report.order_status == OrderStatus::Filled {
             report.quantity = filled_qty;
         }
@@ -4609,7 +4535,6 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
-    persistence_barrier: Option<PersistenceBarrier>,
 }
 
 #[derive(Debug, Default)]
@@ -5631,13 +5556,6 @@ async fn post_order_batch(
     }
 }
 
-fn collect_staged_child_barriers(children: &[StagedBracketChild]) -> Vec<PersistenceBarrier> {
-    children
-        .iter()
-        .filter_map(|child| child.persistence_barrier.clone())
-        .collect()
-}
-
 #[expect(clippy::too_many_arguments)]
 fn spawn_staged_children(
     children: Vec<StagedBracketChild>,
@@ -5650,8 +5568,6 @@ fn spawn_staged_children(
     clock: &'static AtomicTime,
     task_spawner: &TaskSpawner,
 ) {
-    let child_barriers = collect_staged_child_barriers(&children);
-
     let (orders, requests): (Vec<_>, Vec<_>) = children
         .into_iter()
         .map(|child| (child.order, child.request))
@@ -5659,10 +5575,7 @@ fn spawn_staged_children(
 
     let denied_orders = orders.clone();
     let task_emitter = emitter.clone();
-    let mut ws_client = ws_client.clone();
-    if !child_barriers.is_empty() {
-        ws_client = ws_client.with_persistence_barriers(child_barriers);
-    }
+    let ws_client = ws_client.clone();
     let http_client = http_client.clone();
     let child_spawner = task_spawner.clone();
 
@@ -7152,49 +7065,7 @@ mod tests {
                 },
                 cloid: Some(Cloid::from_client_order_id(ClientOrderId::from(id))),
             },
-            persistence_barrier: None,
         }
-    }
-
-    #[rstest]
-    fn test_staged_bracket_barriers_preserve_verified_proof_and_block_unverified_failure() {
-        use super::collect_staged_child_barriers;
-        use crate::velo::{IntentPersistenceFence, PersistenceBarrier};
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (fence, writer) = IntentPersistenceFence::new();
-        let group_barrier = PersistenceBarrier::new(fence.clone(), 10, 12);
-        let mut sl = staged_child("O-SL", "O-TP");
-        let mut tp = staged_child("O-TP", "O-SL");
-        sl.persistence_barrier = Some(group_barrier.clone());
-        tp.persistence_barrier = Some(group_barrier.clone());
-
-        // Parent verifies the shared group barrier once all 3 intents commit.
-        writer.mark_committed(12);
-        rt.block_on(group_barrier.wait())
-            .expect("committed group must verify barrier");
-        assert!(group_barrier.is_verified());
-
-        // Trigger >= 260 unrelated failure ranges so failed_ranges evicts past seq 12.
-        for i in 0..265u64 {
-            let s = 20 + i;
-            writer.mark_failed(s, "unrelated transient failure");
-        }
-        writer.mark_committed(500);
-
-        // Staged children sharing the verified proof still pass without false eviction failure!
-        let barriers = collect_staged_child_barriers(&[sl, tp]);
-        assert_eq!(barriers.len(), 2);
-        for b in &barriers {
-            rt.block_on(b.wait())
-                .expect("verified child barrier must survive >256 unrelated failure evictions");
-        }
-
-        // An unverified barrier on a failed sequence range still blocks dispatch.
-        let unverified = PersistenceBarrier::new(fence, 20, 22);
-        assert!(rt.block_on(unverified.wait()).is_err());
     }
 
     #[rstest]

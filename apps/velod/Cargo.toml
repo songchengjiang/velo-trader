@@ -44,7 +44,6 @@ arrow-array = "60.2"
 arrow-schema = "60.2"
 futures-util = { version = "0.3", features = ["sink"] }
 parquet = { version = "60.2", default-features = false, features = ["arrow"] }
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 tokio-tungstenite = "0.30"

@@ -389,17 +389,4 @@ pub trait VenueExtension: Debug + Send + Sync {
     fn instrument_market_gate(&self, _instrument_id: InstrumentId) -> Option<OrderGate> {
         self.market_gate()
     }
-
-    /// Returns raw venue executed quantities (`origSz - remainingSz`) for any reconciliation
-    /// `OrderStatusReport`s that were down-clamped to `userFills` during adapter normalization
-    /// (e.g. reduce-only `Filled` / remainder-canceled IOC clamping), so fail-closed startup
-    /// cleanup can distinguish genuinely complete fills from down-clamped reports.
-    fn reconciliation_clamped_order_raw_filled_qty(
-        &self,
-    ) -> std::collections::HashMap<
-        (InstrumentId, nautilus_model::identifiers::VenueOrderId),
-        rust_decimal::Decimal,
-    > {
-        std::collections::HashMap::new()
-    }
 }
