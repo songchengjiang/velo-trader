@@ -33,7 +33,7 @@ use velo_command::{
         AccountConnectionStatus, CLOSE_RESPONSE_TRUNCATED_CODE, CancelBatchResult,
         CancelBatchStatus, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CloseBatchSummary,
         CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
-        InstrumentPage, IpcRequest, Reply, Request, is_unsubmitted_close_error,
+        InstrumentPage, IpcRequest, Reply, Request, RequestFrame, is_unsubmitted_close_error,
     },
 };
 use velo_venues::{BookFeedMode, VenueCredentials};
@@ -1116,11 +1116,24 @@ async fn serve(
     let request = tokio::select! {
         biased;
         _ = stop_accepting.changed() => return,
-        request = timeout(FRAME_TIMEOUT, read_frame::<_, IpcRequest>(&mut stream)) => request,
+        request = timeout(FRAME_TIMEOUT, read_frame::<_, RequestFrame>(&mut stream)) => request,
     };
 
-    let (request, expected_execute_mode) = match request {
-        Ok(Ok(Some(IpcRequest::Control(ControlRequest::DaemonInfo)))) => {
+    let frame = match request {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Err(error)) => {
+            let reply = Reply::CommandError {
+                error: frame_error(error),
+            };
+            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+            reports.send(Report::Command(Box::new(reply)));
+            return;
+        }
+        Ok(Ok(None)) | Err(_) => return,
+    };
+
+    let (request, expected_execute_mode) = match frame.request {
+        IpcRequest::Control(ControlRequest::DaemonInfo) => {
             let reply = if backend.is_transitioning() {
                 Reply::CommandError {
                     error: transition_in_progress_error(),
@@ -1133,26 +1146,17 @@ async fn serve(
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
             return;
         }
-        Ok(Ok(Some(IpcRequest::Control(ControlRequest::Shutdown)))) => {
+        IpcRequest::Control(ControlRequest::Shutdown) => {
             // Trigger graceful shutdown, acknowledge immediately, and exit serve() so the
             // connection permit is dropped before `connection_permits.acquire_many(...)`.
             let _ = ipc_shutdown_tx.send(true);
             let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
             return;
         }
-        Ok(Ok(Some(IpcRequest::GuardedCommand(guarded)))) => {
+        IpcRequest::GuardedCommand(guarded) => {
             (guarded.guarded_command, Some(guarded.expected_execute_mode))
         }
-        Ok(Ok(Some(IpcRequest::Command(request)))) => (request, None),
-        Ok(Err(error)) => {
-            let reply = Reply::CommandError {
-                error: frame_error(error),
-            };
-            let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
-            reports.send(Report::Command(Box::new(reply)));
-            return;
-        }
-        Ok(Ok(None)) | Err(_) => return,
+        IpcRequest::Command(request) => (request, None),
     };
 
     // Never park DSL commands waiting for a command permit while holding one of the reserved
@@ -1228,22 +1232,17 @@ async fn serve(
     }
     limit_close_batch_reply_with_journal(&mut reply, persist_outcome.as_journal_status());
 
-    let sent = timeout(
+    let _ = timeout(
         FRAME_TIMEOUT,
-        velo_command::ipc::write_reply(&mut write_half, &reply),
+        velo_command::ipc::write_command_reply(
+            &mut write_half,
+            &reply,
+            frame.accept_reply_fragments,
+        ),
     )
     .await;
     if !is_close_batch {
         reports.send(Report::Command(Box::new(reply)));
-    }
-    if matches!(sent, Ok(Err(FrameError::InvalidLength { .. }))) {
-        let reply = Reply::CommandError {
-            error: CommandError::new(
-                "response_too_large",
-                "The result exceeds the CLI response size limit. Check the velod output.",
-            ),
-        };
-        let _ = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
     }
 }
 

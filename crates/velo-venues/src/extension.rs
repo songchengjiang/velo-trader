@@ -81,6 +81,18 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
+    /// Evidence for terminal orders in an inclusive venue-time interval. A capped
+    /// recent account window is not sufficient proof of the executed quantity.
+    async fn query_order_fills(
+        &self,
+        instrument: Option<InstrumentId>,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> VenueResult<Vec<FillReport>> {
+        self.query_fills(instrument, Some(start_ms), Some(end_ms))
+            .await
+    }
+
     /// Updates leverage and margin mode for a perpetual instrument.
     async fn set_leverage(
         &self,

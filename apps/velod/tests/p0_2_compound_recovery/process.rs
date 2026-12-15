@@ -245,7 +245,9 @@ impl Daemon {
     async fn send(&self, req: IpcRequest) -> Option<Reply> {
         tokio::time::timeout(WAIT, async {
             let mut conn = connect(&self.endpoint).await.ok()?;
-            write_frame(&mut conn, &req).await.ok()?;
+            write_frame(&mut conn, &req.with_reply_fragments())
+                .await
+                .ok()?;
             velo_command::ipc::read_reply(&mut conn)
                 .await
                 .inspect_err(|e| eprintln!("read reply failed: {e}"))
@@ -273,7 +275,7 @@ impl Daemon {
     pub async fn begin(&self, expression: &str) -> LocalClient {
         tokio::time::timeout(WAIT, async {
             let mut conn = connect(&self.endpoint).await.expect("owned daemon IPC");
-            write_frame(&mut conn, &self.request(expression))
+            write_frame(&mut conn, &self.request(expression).with_reply_fragments())
                 .await
                 .expect("send owned daemon command");
             conn

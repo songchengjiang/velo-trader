@@ -644,3 +644,305 @@ fn percentage_sizing_refreshes_required_inputs_before_parent_or_wire_order() {
         wt.abort();
     });
 }
+
+fn make_historical_row(
+    oid: u64,
+    cloid: &str,
+    order_type: &str,
+    tif: &str,
+    reduce_only: bool,
+    (orig_sz, sz, limit_px): (&str, &str, &str),
+    (status, ts_ms): (&str, u64),
+) -> Value {
+    json!({
+        "order": {
+            "coin": "BTC",
+            "side": "A",
+            "limitPx": limit_px,
+            "sz": sz,
+            "oid": oid,
+            "timestamp": ts_ms,
+            "triggerCondition": "N/A",
+            "isTrigger": false,
+            "triggerPx": "0.0",
+            "children": [],
+            "isPositionTpsl": false,
+            "reduceOnly": reduce_only,
+            "orderType": order_type,
+            "origSz": orig_sz,
+            "tif": tif,
+            "cloid": cloid
+        },
+        "status": status,
+        "statusTimestamp": ts_ms + 10
+    })
+}
+
+fn make_fill_row(oid: u64, tid: u64, sz: &str, px: &str, ts_ms: u64) -> Value {
+    json!({
+        "coin": "BTC",
+        "px": px,
+        "sz": sz,
+        "side": "A",
+        "time": ts_ms,
+        "startPosition": "0.1",
+        "dir": "Close Long",
+        "closedPnl": "0.0",
+        "hash": format!("0x{:064x}", tid),
+        "oid": oid,
+        "crossed": true,
+        "fee": "0.01",
+        "tid": tid,
+        "feeToken": "USDC"
+    })
+}
+#[test]
+fn external_terminal_ioc_incomplete_fill_window() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        *state.position_szi.lock().unwrap() = "0".into();
+        let (http, ht) = spawn_mock_http_server(state.clone()).await;
+        let (ws, wt) = spawn_mock_ws_server(state.clone()).await;
+        let cfg = make_live_config(http, ws, dir.path().join("evidence.sqlite3"), None, None);
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let oid = 72222u64;
+            let ts = get_atomic_clock_realtime().get_time_ns().as_millis() - 4000;
+            let h = make_historical_row(
+                oid,
+                "0x0000000000000000000000000000d00d",
+                "Limit",
+                "Ioc",
+                true,
+                ("0.0100", "0.0030", "48500.0"),
+                ("canceled", ts),
+            );
+            *state.historical_orders.lock().unwrap() = vec![h];
+            assert!(
+                ctx.cache
+                    .borrow()
+                    .client_order_id(&nautilus_model::identifiers::VenueOrderId::from("72222"))
+                    .is_none()
+            );
+            let f1 = make_fill_row(oid, 10, "0.0030", "48500.0", ts + 1);
+            let mut f2 = make_fill_row(oid, 11, "0.0040", "48500.0", ts + 2);
+            f2["startPosition"] = json!("0.097");
+
+            *state.fill_ranges.lock().unwrap() = Some(Vec::new());
+            let commands = ["query history for BTC", "query order 72222 for BTC"];
+            for other in [0, 1998, 1999, 2000] {
+                let mut book = vec![f1.clone(), f2.clone()];
+                if other == 2000 {
+                    book[1]["time"] = json!(ts + 1);
+                }
+                for i in 0..other {
+                    let mut unrelated =
+                        make_fill_row(93000 + i, 1000 + i, "0.0010", "48500.0", ts + 20 + i);
+                    unrelated["coin"] = json!("ETH");
+                    book.push(unrelated);
+                }
+                *state.user_fills.lock().unwrap() = book;
+                for cmd in commands {
+                    let result = ctx
+                        .execute_manual_command(&parse_command(cmd).unwrap(), None)
+                        .await
+                        .unwrap();
+                    let row = match result.exchange.unwrap() {
+                        ExchangeResult::OrderHistory(mut rows) => rows.remove(0),
+                        ExchangeResult::OrderStatus(Some(order)) => order,
+                        _ => panic!("missing evidence"),
+                    };
+                    eprintln!(
+                        "external IOC newer={other} {cmd} {:?} original={} actual={}",
+                        row.order_status, row.quantity, row.filled_qty
+                    );
+                    assert_eq!(row.order_status, OrderStatus::Canceled);
+                    assert_eq!(row.quantity.as_decimal(), Decimal::new(1, 2));
+                    assert_eq!(row.filled_qty.as_decimal(), Decimal::new(7, 3));
+                    let ranges =
+                        std::mem::take(state.fill_ranges.lock().unwrap().as_mut().unwrap());
+                    if other >= 1998 {
+                        assert_eq!(ranges, [(ts, ts + 10)]);
+                    } else {
+                        assert!(ranges.is_empty());
+                    }
+                }
+            }
+
+            // Repeated identical trades are not additional execution. One account read serves
+            // both orders, including an IOC clipped to the only known executed amount.
+            let mut second = make_historical_row(
+                72223,
+                "0x0000000000000000000000000000d00e",
+                "Limit",
+                "Ioc",
+                true,
+                ("0.0030", "0.0000", "48500.0"),
+                ("filled", ts + 12),
+            );
+            let mut second_fill = make_fill_row(72223, 12, "0.0030", "48500.0", ts + 12);
+            second_fill["startPosition"] = json!("0.093");
+            state.historical_orders.lock().unwrap().push(second.clone());
+            {
+                let mut fills = state.user_fills.lock().unwrap();
+                fills.insert(0, f1.clone());
+                fills.insert(3, second_fill);
+            }
+            let result = ctx
+                .execute_manual_command(&parse_command(commands[0]).unwrap(), None)
+                .await
+                .unwrap();
+            let Some(ExchangeResult::OrderHistory(rows)) = result.exchange else {
+                panic!("history")
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].filled_qty.as_decimal(), Decimal::new(7, 3));
+            assert_eq!(rows[1].filled_qty.as_decimal(), Decimal::new(3, 3));
+            assert_eq!(rows[1].order_status, OrderStatus::Canceled);
+            assert_eq!(
+                rows[1].cancel_reason.as_deref(),
+                Some(velo_command::protocol::ORIGINAL_QUANTITY_UNKNOWN)
+            );
+            assert_eq!(
+                state.fill_ranges.lock().unwrap().as_ref().unwrap(),
+                &[(ts, ts + 22)]
+            );
+
+            second["statusTimestamp"] = json!(ts);
+            state.historical_orders.lock().unwrap()[1] = second;
+            assert_eq!(
+                ctx.execute_manual_command(&parse_command(commands[0]).unwrap(), None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "invalid_snapshot"
+            );
+            state.historical_orders.lock().unwrap().truncate(1);
+            for incomplete in [vec![f2], Vec::new()] {
+                *state.user_fills.lock().unwrap() = incomplete;
+                for cmd in commands {
+                    assert_eq!(
+                        ctx.execute_manual_command(&parse_command(cmd).unwrap(), None)
+                            .await
+                            .unwrap_err()
+                            .code,
+                        "invalid_snapshot"
+                    );
+                }
+            }
+            assert!(
+                ctx.cache
+                    .borrow()
+                    .client_order_id(&nautilus_model::identifiers::VenueOrderId::from("72222"))
+                    .is_none()
+            );
+            assert!(
+                ctx.try_pending_orders_async()
+                    .await
+                    .unwrap()
+                    .orders
+                    .is_empty()
+            );
+            let ledger = ctx
+                .execute_manual_command(&parse_command("query ledger fills for BTC").unwrap(), None)
+                .await
+                .unwrap();
+            assert!(matches!(ledger.exchange, Some(ExchangeResult::Fills(rows)) if rows.is_empty()));
+            let history = ctx
+                .execute_manual_command(&parse_command("query ledger history for BTC").unwrap(), None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(history.exchange, Some(ExchangeResult::OrderHistory(rows)) if rows.is_empty())
+            );
+            assert!(state.actions().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        ht.abort();
+        wt.abort();
+    });
+}
+
+#[test]
+fn external_ioc_rejects_missing_backfill_and_a_stalled_millisecond() {
+    run_isolated_local_test(|| async {
+        let dir = TempDir::new().unwrap();
+        let state = MockVenueState::new();
+        *state.position_szi.lock().unwrap() = "0".into();
+        let (http, ht) = spawn_mock_http_server(state.clone()).await;
+        let (ws, wt) = spawn_mock_ws_server(state.clone()).await;
+        let cfg = make_live_config(http, ws, dir.path().join("missing.sqlite3"), None, None);
+        let host = LiveNodeHost::build(&VenueRegistry::with_defaults(), cfg).unwrap();
+        host.run_hosted(move |ctx| async move {
+            wait_until_running(&ctx).await;
+            let ts = get_atomic_clock_realtime().get_time_ns().as_millis() - 4000;
+            let oid = 72222;
+            *state.fill_ranges.lock().unwrap() = Some(Vec::new());
+            *state.historical_orders.lock().unwrap() = vec![make_historical_row(
+                oid,
+                "0x0000000000000000000000000000d00d",
+                "Limit",
+                "Ioc",
+                true,
+                ("0.0070", "0.0000", "48500.0"),
+                ("filled", ts),
+            )];
+            let mut book = vec![make_fill_row(oid, 11, "0.0040", "48500.0", ts + 2)];
+            book.extend(
+                (0..2000).map(|i| make_fill_row(93000 + i, 1000 + i, "0.0010", "48500.0", ts + 20)),
+            );
+            *state.user_fills.lock().unwrap() = book;
+            for cmd in ["query history for BTC", "query order 72222 for BTC"] {
+                let error = ctx
+                    .execute_manual_command(&parse_command(cmd).unwrap(), None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, "invalid_snapshot");
+                assert!(error.message.contains("Unverified IOC trades"));
+                state
+                    .user_fills
+                    .lock()
+                    .unwrap()
+                    .retain(|row| row["oid"] != oid);
+            }
+            assert_eq!(
+                state.fill_ranges.lock().unwrap().as_ref().unwrap(),
+                &[(ts, ts + 10); 2]
+            );
+            // Two thousand rows at one millisecond cannot be advanced safely,
+            // even if a seemingly complete target trade is present.
+            {
+                let mut fills = state.user_fills.lock().unwrap();
+                for fill in fills.iter_mut() {
+                    fill["time"] = json!(ts + 1);
+                }
+                fills[0] = make_fill_row(oid, 10, "0.0070", "48500.0", ts + 1);
+            }
+            let err = ctx
+                .execute_manual_command(&parse_command("query history for BTC").unwrap(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains("Cannot paginate user fills"),
+                "{err:?}"
+            );
+            assert!(state.actions().is_empty());
+            assert!(
+                ctx.try_pending_orders_async()
+                    .await
+                    .unwrap()
+                    .orders
+                    .is_empty()
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        ht.abort();
+        wt.abort();
+    });
+}

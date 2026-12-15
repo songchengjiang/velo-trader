@@ -3250,6 +3250,31 @@ impl HyperliquidHttpClient {
         self.checked_account_fills(fills_response, instrument_id)
     }
 
+    /// Resolve terminal orders from a single account snapshot. Check the raw
+    /// count before product filtering, conversion or trade-ID deduplication.
+    /// A full page may cut through a millisecond or an individual order. Use
+    /// the inclusive paginated read instead of summing overlapping sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on incomplete, invalid or non-advancing fill pages.
+    pub async fn request_order_fill_reports(
+        &self,
+        user: &str,
+        instrument_id: Option<InstrumentId>,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<Vec<FillReport>> {
+        let mut recent = self.info_user_fills(user).await?;
+        if recent.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT {
+            return self
+                .request_fill_reports_by_time(user, instrument_id, start_ms, Some(end_ms))
+                .await;
+        }
+        recent.retain(|fill| (start_ms..=end_ms).contains(&fill.time));
+        self.checked_account_fills(recent, instrument_id)
+    }
+
     /// Fetch individual fills in an inclusive time window using the same trade ID resolver
     /// as the execution stream. Repeat the boundary millisecond so partial fills are not lost.
     ///
@@ -3270,7 +3295,7 @@ impl HyperliquidHttpClient {
             let request = InfoRequest::user_fills_by_time(user, cursor, Some(end));
             let response = self.send_info_request_raw(&request).await?;
             let page: HyperliquidFills = serde_json::from_value(response).map_err(Error::Serde)?;
-            let full = page.len() >= 2000;
+            let full = page.len() >= HYPERLIQUID_RECENT_HISTORY_LIMIT;
             let last = page.iter().map(|f| f.time).max().unwrap_or(cursor);
             fills.extend(
                 page.into_iter()

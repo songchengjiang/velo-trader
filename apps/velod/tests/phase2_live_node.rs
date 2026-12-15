@@ -140,6 +140,8 @@ struct MockVenueState {
     clearinghouse_http_count: AtomicU64,
     historical_orders: Mutex<Vec<Value>>,
     user_fills: Mutex<Vec<Value>>,
+    // When enabled, model the account-wide rolling window and track inclusive range reads.
+    fill_ranges: Mutex<Option<Vec<(u64, u64)>>>,
     active_extra_hip3_dex: Mutex<Option<(String, String)>>,
     all_dexs_ws_count: AtomicU64,
     reject_all_dexs_ws: AtomicBool,
@@ -200,6 +202,7 @@ impl MockVenueState {
             clearinghouse_http_count: AtomicU64::new(0),
             historical_orders: Mutex::new(Vec::new()),
             user_fills: Mutex::new(Vec::new()),
+            fill_ranges: Mutex::new(None),
             active_extra_hip3_dex: Mutex::new(None),
             all_dexs_ws_count: AtomicU64::new(0),
             reject_all_dexs_ws: AtomicBool::new(false),
@@ -628,6 +631,39 @@ async fn spawn_mock_http_server(
                     "userAbstraction" => json!("disabled"),
                     "historicalOrders" => {
                         Value::Array(state.historical_orders.lock().unwrap().clone())
+                    }
+                    "orderStatus" if state.fill_ranges.lock().unwrap().is_some() => {
+                        let orders = state.historical_orders.lock().unwrap();
+                        orders
+                            .iter()
+                            .find(|r| r["order"]["oid"] == req_json["oid"])
+                            .map_or_else(
+                                || json!({"status":"unknownOid"}),
+                                |row| json!({"status":"order","order":row}),
+                            )
+                    }
+                    "userFills" if state.fill_ranges.lock().unwrap().is_some() => {
+                        let all = state.user_fills.lock().unwrap();
+                        Value::Array(all[all.len().saturating_sub(2000)..].to_vec())
+                    }
+                    "userFillsByTime" if state.fill_ranges.lock().unwrap().is_some() => {
+                        let from = req_json["startTime"].as_u64().unwrap();
+                        let to = req_json["endTime"].as_u64().unwrap();
+                        state
+                            .fill_ranges
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .unwrap()
+                            .push((from, to));
+                        let all = state.user_fills.lock().unwrap();
+                        Value::Array(
+                            all.iter()
+                                .filter(|f| (from..=to).contains(&f["time"].as_u64().unwrap()))
+                                .take(2000)
+                                .cloned()
+                                .collect(),
+                        )
                     }
                     "userFills" => Value::Array(state.user_fills.lock().unwrap().clone()),
                     "userFillsByTime" | "userFunding" => {

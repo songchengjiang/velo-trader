@@ -94,6 +94,25 @@ pub enum IpcRequest {
     Command(Request),
 }
 
+/// Protocol 7.0 extension. Legacy command readers ignore the extra top-level
+/// field. Its absence promises a single JSON reply even for history and fills.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RequestFrame {
+    #[serde(flatten)]
+    pub request: IpcRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_reply_fragments: bool,
+}
+
+impl IpcRequest {
+    pub fn with_reply_fragments(self) -> RequestFrame {
+        RequestFrame {
+            accept_reply_fragments: !matches!(self, Self::Control(_)),
+            request: self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DbHealthSummary {
     pub schema_version: u32,

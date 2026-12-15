@@ -129,14 +129,46 @@ const REPLY_PREFIX: &[u8] = b"\0VR1";
 const PART_HEADER: usize = 12;
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Write a complete reply or one legacy-readable error. Size validation
+/// precedes the first byte, so a transport failure must never be retried.
+pub async fn write_command_reply<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    reply: &crate::protocol::Reply,
+    accept_reply_fragments: bool,
+) -> Result<(), FrameError> {
+    use crate::protocol::{CommandError, Reply};
+    let result = if accept_reply_fragments {
+        write_reply(stream, reply).await
+    } else {
+        write_frame(stream, reply).await
+    };
+    if let Err(FrameError::InvalidLength { .. }) = result {
+        let message = if !fragmentable(reply) {
+            "The result exceeds the 64 KiB response limit. Check the velod output."
+        } else if accept_reply_fragments {
+            "The result exceeds the 16 MiB response limit. Narrow the query."
+        } else {
+            "The result exceeds 64 KiB. Upgrade the velo CLI to receive multi-frame replies."
+        };
+        let error = CommandError::new("response_too_large", message);
+        return write_frame(stream, &Reply::CommandError { error }).await;
+    }
+    result
+}
+
+fn fragmentable(reply: &crate::protocol::Reply) -> bool {
+    use crate::protocol::{ExchangeResult, Reply};
+    matches!(reply, Reply::CommandResult { result, .. } if matches!(
+        result.exchange, Some(ExchangeResult::OrderHistory(_) | ExchangeResult::Fills(_))
+    ))
+}
+
+/// Low-level writer for peers which have already negotiated fragments.
 pub async fn write_reply<W: AsyncWrite + Unpin>(
     stream: &mut W,
     reply: &crate::protocol::Reply,
 ) -> Result<(), FrameError> {
-    use crate::protocol::{ExchangeResult, Reply};
-    if !matches!(reply, Reply::CommandResult { result, .. } if matches!(
-        result.exchange, Some(ExchangeResult::OrderHistory(_) | ExchangeResult::Fills(_))
-    )) {
+    if !fragmentable(reply) {
         return write_frame(stream, reply).await;
     }
     let body = serde_json::to_vec(reply).map_err(FrameError::InvalidMessage)?;
@@ -323,6 +355,120 @@ fn frame_header(length: usize) -> Result<[u8; FRAME_HEADER_BYTES], FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_capability_is_opt_in_and_preserves_the_command_envelope() {
+        use crate::protocol::{IpcRequest, RequestFrame};
+        use serde_json::json;
+        for envelope in [
+            json!({"expression":"query history"}),
+            json!({"guarded_command":{"expression":"query fills"}, "expected_execute_mode":false}),
+            json!({"control":"daemon_info"}),
+            json!({"control":"shutdown"}),
+        ] {
+            let legacy: RequestFrame = serde_json::from_value(envelope.clone()).unwrap();
+            assert!(!legacy.accept_reply_fragments);
+            let wire = serde_json::to_value(legacy.request.with_reply_fragments()).unwrap();
+            let current: RequestFrame = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                current.accept_reply_fragments,
+                envelope.get("control").is_none()
+            );
+            let old: IpcRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(serde_json::to_value(old).unwrap(), envelope);
+            assert_eq!(serde_json::to_value(current.request).unwrap(), envelope);
+        }
+        assert!(
+            serde_json::from_value::<RequestFrame>(
+                json!({"expression":"query history","accept_reply_fragments":"true"})
+            )
+            .is_err()
+        );
+    }
+
+    fn sized_reply(len: usize, fills: bool) -> crate::protocol::Reply {
+        use crate::{
+            dsl::compile,
+            protocol::{CommandResult, ExchangeResult, Reply},
+        };
+        let mut command = compile(if fills {
+            "query fills"
+        } else {
+            "query history"
+        })
+        .unwrap();
+        command.instrument = Some("".into());
+        let mut reply = Reply::CommandResult {
+            simulated: true,
+            result: CommandResult {
+                command,
+                limit: None,
+                quote: None,
+                market_estimate: None,
+                exchange: Some(if fills {
+                    ExchangeResult::Fills(vec![])
+                } else {
+                    ExchangeResult::OrderHistory(vec![])
+                }),
+            },
+        };
+        let pad = len - serde_json::to_vec(&reply).unwrap().len();
+        if let Reply::CommandResult { result, .. } = &mut reply {
+            result.command.instrument = Some("x".repeat(pad - 3) + "终");
+        }
+        assert_eq!(serde_json::to_vec(&reply).unwrap().len(), len);
+        reply
+    }
+
+    #[tokio::test]
+    async fn negotiated_history_and_fills_return_whole_results_or_one_json_error() {
+        use crate::protocol::Reply;
+        for n in [
+            MAX_FRAME_BYTES,
+            MAX_FRAME_BYTES + 1,
+            MAX_REPLY_BYTES,
+            MAX_REPLY_BYTES + 1,
+        ] {
+            for fills in [false, true] {
+                let reply = sized_reply(n, fills);
+                for capable in [false, true] {
+                    let mut wire = Vec::new();
+                    write_command_reply(&mut wire, &reply, capable)
+                        .await
+                        .unwrap();
+                    let mut bytes = wire.as_slice();
+                    if n > if capable {
+                        MAX_REPLY_BYTES
+                    } else {
+                        MAX_FRAME_BYTES
+                    } {
+                        let Some(Reply::CommandError { error }) =
+                            read_frame(&mut bytes).await.unwrap()
+                        else {
+                            panic!("missing single frame error")
+                        };
+                        assert_eq!(error.code, "response_too_large");
+                        assert!(
+                            error
+                                .message
+                                .contains(if capable { "16 MiB" } else { "Upgrade" })
+                        );
+                    } else {
+                        let read = if capable {
+                            read_reply(&mut bytes).await.unwrap()
+                        } else {
+                            read_frame(&mut bytes).await.unwrap()
+                        };
+                        assert_eq!(
+                            serde_json::to_vec(&read.unwrap()).unwrap(),
+                            serde_json::to_vec(&reply).unwrap()
+                        );
+                    }
+                    assert!(bytes.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn shared_namespace_keeps_environment_endpoints_distinct() {

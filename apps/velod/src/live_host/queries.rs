@@ -322,16 +322,53 @@ impl LiveNodeContext {
             return Ok(());
         }
 
-        // A venue-only IOC may arrive before the next recovery pass. A single
-        // fill read covers the entire history query. Never infer the execution
-        // from origSz minus sz, which includes quantities canceled by the venue.
+        // One shared account read for the history, bounded by venue timestamps.
+        // Only the matched trades within each order's own lifetime are evidence.
+        // Never feed these display-only rows to the intent or execution ledger.
+        let (mut start, mut end) = (u64::MAX, 0);
+        let mut windows = HashMap::new();
+        for row in &external {
+            let first = row.ts_accepted.as_millis();
+            let last = row.ts_last.as_millis();
+            let key = (row.instrument_id, row.venue_order_id, row.order_side);
+            if first == 0 || first > last || windows.insert(key, first..=last).is_some() {
+                return Err(CommandError::new(
+                    "invalid_snapshot",
+                    format!("Ambiguous IOC interval for {}", row.venue_order_id),
+                ));
+            }
+            start = start.min(first);
+            end = end.max(last);
+        }
+        let ext = self.require_extension(self.primary_venue)?;
+        let fills = timeout(
+            VENUE_QUERY_TIMEOUT,
+            ext.query_order_fills(scope, start, end),
+        )
+        .await
+        .map_err(|_| CommandError::new("exchange_query_timeout", "IOC fill query timed out"))?
+        .map_err(venue_err_to_cmd)?;
         let mut traded = HashMap::new();
-        for fill in self.query_fills(scope, None, None).await? {
+        let mut seen = HashSet::new();
+        for fill in fills {
+            self.check_account_row(fill.account_id, fill.instrument_id, scope)?;
             let key = (
                 fill.instrument_id,
                 fill.venue_order_id,
                 Some(fill.order_side),
             );
+            let Some(window) = windows.get(&key) else {
+                continue;
+            };
+            if !window.contains(&fill.ts_event.as_millis()) {
+                return Err(CommandError::new(
+                    "invalid_snapshot",
+                    "IOC trade outside order lifetime",
+                ));
+            }
+            if !seen.insert((key, fill.trade_id)) {
+                continue;
+            }
             let sum = traded.entry(key).or_insert(Decimal::ZERO);
             *sum = sum
                 .checked_add(fill.last_qty.as_decimal())
@@ -346,6 +383,9 @@ impl LiveNodeContext {
                     q.as_decimal() == actual
                         && actual > Decimal::ZERO
                         && actual <= row.quantity.as_decimal()
+                        // Contradictory venue terms can veto the result but
+                        // cannot supply execution evidence for a missing trade.
+                        && row.filled_qty.as_decimal() == actual
                 })
                 .ok_or_else(|| {
                     CommandError::new(

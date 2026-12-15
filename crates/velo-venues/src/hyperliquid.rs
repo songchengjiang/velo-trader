@@ -423,6 +423,20 @@ impl VenueExtension for HyperliquidExtension {
         .map_err(map_transport_error)
     }
 
+    async fn query_order_fills(
+        &self,
+        instrument: Option<InstrumentId>,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> VenueResult<Vec<FillReport>> {
+        let handle = self.require_exec_handle()?;
+        handle
+            .http_client
+            .request_order_fill_reports(&handle.account_address, instrument, start_ms, end_ms)
+            .await
+            .map_err(map_transport_error)
+    }
+
     async fn set_leverage(
         &self,
         instrument: &InstrumentAny,

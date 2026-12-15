@@ -1780,7 +1780,7 @@ async fn send_command_on_endpoint(
     })?;
 
     let reply: Reply = timeout(command_timeout, async {
-        write_frame(&mut stream, &wire_request).await?;
+        write_frame(&mut stream, &wire_request.with_reply_fragments()).await?;
         let frame = velo_command::ipc::read_reply(&mut stream).await?;
         frame.ok_or_else(|| {
             Box::<dyn Error>::from(io::Error::new(
