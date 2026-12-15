@@ -2531,7 +2531,9 @@ mod tests {
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-CORRECTIVE-CAUSATION");
-        let context = make_context(cid);
+        let mut context = make_context(cid);
+        context.quantity = Quantity::from("0.0100");
+        context.price = Some(Price::from("50000.0"));
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
@@ -2552,8 +2554,8 @@ mod tests {
                 size: rust_decimal_macros::dec!(0.0100),
                 reduce_only: false,
                 kind: crate::http::models::HyperliquidExchangeOrderKind::Limit {
-                    limit: crate::http::models::HyperliquidExchangeLimitOrder {
-                        tif: crate::http::models::HyperliquidExchangeTimeInForce::Gtc,
+                    limit: crate::http::models::HyperliquidExchangeLimitParams {
+                        tif: crate::http::models::HyperliquidExchangeTif::Gtc,
                     },
                 },
                 cloid: None,

@@ -189,6 +189,7 @@ impl VenuePlugin for HyperliquidPlugin {
                 .normalize_prices(opts.normalize_prices)
                 .include_builder_attribution(opts.include_builder_attribution)
                 .ws_post_timeout_secs(opts.ws_post_timeout_secs)
+                .maybe_scheduled_cancel_timeout_secs(opts.scheduled_cancel_timeout_secs)
                 .maybe_account_address(creds.account_address.clone())
                 .maybe_vault_address(creds.vault_address.clone())
                 .maybe_base_url_http(opts.base_url_http.clone())
@@ -202,6 +203,7 @@ impl VenuePlugin for HyperliquidPlugin {
                 handle_slot: exec_handle_slot.clone(),
                 auto_open_recovery_on_connect: opts.auto_open_recovery_on_connect,
                 intent_persistence_fence: opts.intent_persistence_fence.clone(),
+                default_order_ttl_ms: opts.default_order_ttl_ms,
             };
 
             builder = builder.add_exec_client_with_routing(

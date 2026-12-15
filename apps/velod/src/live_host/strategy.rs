@@ -187,7 +187,7 @@ impl LiveNodeContext {
                 | StrategyTrade::CancelAlgo { .. }
         );
         let quote = if needs_quote {
-            self.query_quote(instrument).await.ok()
+            Some(self.cached_quote(instrument)?)
         } else {
             None
         };
@@ -356,7 +356,7 @@ impl LiveNodeContext {
                     || existing_order.leaves_qty().as_decimal(),
                     |q| q.as_decimal(),
                 );
-                let amend_quote = self.query_quote(instrument).await.ok();
+                let amend_quote = Some(self.cached_quote(instrument)?);
                 let amend_token = {
                     let book = self.order_book_freshness(instrument.id(), amend_quote);
                     let cache = self.cache.borrow();
@@ -666,7 +666,7 @@ impl LiveNodeContext {
     ) -> Result<OrderBatchResult, CommandError> {
         self.require_running()?;
 
-        let quote = self.query_quote(instrument).await.ok();
+        let quote = Some(self.cached_quote(instrument)?);
         let mut balance = false;
         let mut position = false;
         for leg in legs {

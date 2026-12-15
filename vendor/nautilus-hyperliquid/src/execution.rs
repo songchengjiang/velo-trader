@@ -122,6 +122,9 @@ const RECONNECT_RECOVERY_MARGIN: DurationNanos = DurationNanos::from_secs(30);
 // The history endpoints can lag the live state by seconds, so recovery reads them again after this
 const RECONNECT_FOLLOW_UP_DELAY: Duration = Duration::from_secs(5);
 
+// Exponential backoff schedule (ms) when retrying reconnect execution-report recovery.
+const RECONNECT_RECOVERY_BACKOFF_MS: [u64; 5] = [200, 400, 800, 1_600, 3_000];
+
 // Preserve the expected CLOID across empty or contradictory later snapshots.
 type DeferredIocs = Arc<dashmap::DashMap<VenueOrderId, Option<ClientOrderId>>>;
 
@@ -148,6 +151,7 @@ pub struct HyperliquidExecutionClient {
     velo_gates: HyperliquidExecutionGates,
     auto_open_recovery_on_connect: bool,
     intent_persistence_fence: Option<IntentPersistenceFence>,
+    default_order_ttl_ms: Option<u64>,
     clamped_order_reports:
         Arc<dashmap::DashMap<(InstrumentId, VenueOrderId), ClampedOrderReportProvenance>>,
 }
@@ -197,6 +201,23 @@ impl HyperliquidExecutionClient {
         params
             .and_then(|p| p.get_u64("market_order_slippage_bps"))
             .map_or(self.config.market_order_slippage_bps, |v| v as u32)
+    }
+
+    fn resolve_expires_after_ms(&self, params: Option<&Params>) -> Option<u64> {
+        if let Some(p) = params {
+            if let Some(ms) = p.get_u64(crate::velo::PARAMS_EXPIRES_AFTER_MS) {
+                return Some(ms);
+            }
+            if let Some(ms) = p
+                .get_str(crate::velo::PARAMS_EXPIRES_AFTER_MS)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return Some(ms);
+            }
+        }
+        self.default_order_ttl_ms
+            .filter(|&ttl| ttl > 0)
+            .and_then(|ttl| self.clock.get_time_ms().checked_add(ttl))
     }
 
     fn resolve_order_slippage_bps(
@@ -610,6 +631,7 @@ impl HyperliquidExecutionClient {
             velo_gates,
             auto_open_recovery_on_connect: velo_config.auto_open_recovery_on_connect,
             intent_persistence_fence: velo_config.intent_persistence_fence,
+            default_order_ttl_ms: velo_config.default_order_ttl_ms,
             clamped_order_reports,
         })
     }
@@ -1222,6 +1244,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let price_decimals = http_client.get_price_precision_for_symbol(symbol);
 
+        let expires_after = self.resolve_expires_after_ms(cmd.params.as_ref());
+
         // Route TrailingStopMarket directly to Hyperliquid's native trailingStop action.
         if order.order_type() == OrderType::TrailingStopMarket {
             let action = match build_trailing_stop_action(
@@ -1274,7 +1298,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 emitter.emit_order_submitted(&order);
 
                 match ws_client
-                    .post_action_command(&http_client, &action)
+                    .post_action_command(&http_client, &action, expires_after)
                     .await
                     .map_err(classify_post_failure)
                 {
@@ -1481,7 +1505,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             );
 
             match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, expires_after)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -1530,6 +1554,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let http_client = self.http_client.clone();
         let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
+        let expires_after = self.resolve_expires_after_ms(cmd.params.as_ref());
         let close_position = is_close_position_params(cmd.params.as_ref());
         let explicit_grouping = requested_grouping(cmd.params.as_ref());
 
@@ -1722,6 +1747,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 hyperliquid_orders,
                 submission_grouping,
                 builder,
+                expires_after,
                 &emitter,
                 &ws_client,
                 &http_client,
@@ -1806,6 +1832,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let symbol = cmd.instrument_id.symbol.inner();
         let should_normalize = self.config.normalize_prices;
         let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
+        let expires_after = self.resolve_expires_after_ms(cmd.params.as_ref());
 
         // A modify replaces a base-denominated size, and a quote target cannot
         // be reconciled against the venue's base-denominated fill reports.
@@ -2040,7 +2067,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             };
 
             let failure = match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, expires_after)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -2198,7 +2225,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 };
 
             let failure = match ws_client
-                .post_action_command(&http_client, &action)
+                .post_action_command(&http_client, &action, None)
                 .await
                 .map_err(classify_post_failure)
             {
@@ -3737,13 +3764,14 @@ impl HyperliquidExecutionClient {
             let mut ts_last_report = ts_start;
             let mut recovery_window: Option<RecoveryWindow> = None;
             let mut reconnect_generation = 0;
-            let mut recovered_reports = None;
+            let (reconnect_tx, mut reconnect_rx) =
+                tokio::sync::mpsc::unbounded_channel::<ReconnectRecoveryBatch>();
             let (follow_up_tx, mut follow_up_rx) =
                 tokio::sync::mpsc::unbounded_channel::<FollowUpHistory>();
 
             loop {
-                let (event, source) = next_execution_event(
-                    &mut recovered_reports,
+                let (event, source, recovery_open) = next_execution_event(
+                    &mut reconnect_rx,
                     &mut recovery_window,
                     &mut follow_up_rx,
                     &mut ws_client,
@@ -3968,6 +3996,14 @@ impl HyperliquidExecutionClient {
                                     }
                                 }
                             }
+                            if let Some((connection_generation, recovery_generation)) =
+                                recovery_open
+                            {
+                                let current = velo_gates.connection.state();
+                                if current.ready && current.generation == connection_generation {
+                                    velo_gates.recovery.open(recovery_generation);
+                                }
+                            }
                         }
                         NautilusWsMessage::ClearinghouseState(data) => {
                             let state = data.clearinghouse_state;
@@ -4007,35 +4043,16 @@ impl HyperliquidExecutionClient {
 
                             let recovery_generation = velo_gates.recovery.state().generation;
                             let connection = velo_gates.connection.state();
-                            recovered_reports = fetch_reconnect_reports(
+                            spawn_reconnect_recovery(
                                 &ws_client,
                                 &http_client,
                                 &dispatch_state,
                                 &subscription_address,
-                                window.ts_start,
-                            )
-                            .await
-                            .inspect(|reports| {
-                                log::info!(
-                                    "Recovered {} execution reports missed while disconnected",
-                                    reports.len(),
-                                );
-                                let current = velo_gates.connection.state();
-                                if current.ready && current.generation == connection.generation {
-                                    velo_gates.recovery.open(recovery_generation);
-                                }
-                            })
-                            .inspect_err(|e| {
-                                log::error!(
-                                    "Failed to recover execution reports missed while disconnected: {e:#}"
-                                );
-                            })
-                            .ok();
-
-                            spawn_follow_up_history_read(
-                                &http_client,
-                                &subscription_address,
                                 window,
+                                connection.generation,
+                                recovery_generation,
+                                &velo_gates,
+                                reconnect_tx.clone(),
                                 follow_up_tx.clone(),
                                 &session_spawner,
                             );
@@ -4150,33 +4167,44 @@ enum ReportSource {
     ReleasedTerminal,
 }
 
+struct ReconnectRecoveryBatch {
+    reports: Vec<ExecutionReport>,
+    connection_generation: u64,
+    recovery_generation: u64,
+}
+
 async fn next_execution_event(
-    recovered_reports: &mut Option<Vec<ExecutionReport>>,
+    reconnect_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ReconnectRecoveryBatch>,
     recovery_window: &mut Option<RecoveryWindow>,
     follow_up_rx: &mut tokio::sync::mpsc::UnboundedReceiver<FollowUpHistory>,
     ws_client: &mut HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
-) -> (Option<NautilusWsMessage>, ReportSource) {
-    // Recovered reports take the live path ahead of the messages queued behind the
-    // reconnect, so dispatch sees events in venue order.
-    if let Some(reports) = recovered_reports.take() {
-        return (
-            Some(NautilusWsMessage::ExecutionReports(reports)),
-            ReportSource::Account,
-        );
-    }
-
+) -> (Option<NautilusWsMessage>, ReportSource, Option<(u64, u64)>) {
     // Released terminal reports take the same path, so bracket siblings react to them.
-    // Follow-up history is built here, against the dispatch state it replays into
-    let (mut event, source) = tokio::select! {
-        event = ws_client.next_event() => (event, ReportSource::Account),
-        reports = dispatch_state.recv_query_reports() => {
-            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::OrderQuery)
-        }
+    // Follow-up history is built here, against the dispatch state it replays into.
+    // Reconnect recovery batches take priority once ready so recovered reports are
+    // delivered ahead of newly queued live events without ever blocking the WS reader.
+    let (mut event, source, recovery_open) = tokio::select! {
+        biased;
+        Some(batch) = reconnect_rx.recv() => (
+            Some(NautilusWsMessage::ExecutionReports(batch.reports)),
+            ReportSource::Account,
+            Some((batch.connection_generation, batch.recovery_generation)),
+        ),
+        event = ws_client.next_event() => (event, ReportSource::Account, None),
+        reports = dispatch_state.recv_query_reports() => (
+            Some(NautilusWsMessage::ExecutionReports(reports)),
+            ReportSource::OrderQuery,
+            None,
+        ),
         released = dispatch_state.recv_released_cancels() => {
             let reports = released.into_iter().map(ExecutionReport::Order).collect();
-            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::ReleasedTerminal)
+            (
+                Some(NautilusWsMessage::ExecutionReports(reports)),
+                ReportSource::ReleasedTerminal,
+                None,
+            )
         }
         Some((orders, fills, window)) = follow_up_rx.recv() => {
             let reports = reconnect_reports_from_history(
@@ -4200,7 +4228,11 @@ async fn next_execution_event(
             })
             .inspect_err(|e| log::error!("Failed the follow-up history read: {e:#}"))
             .unwrap_or_default();
-            (Some(NautilusWsMessage::ExecutionReports(reports)), ReportSource::Account)
+            (
+                Some(NautilusWsMessage::ExecutionReports(reports)),
+                ReportSource::Account,
+                None,
+            )
         }
     };
 
@@ -4213,7 +4245,7 @@ async fn next_execution_event(
         });
     }
 
-    (event, source)
+    (event, source, recovery_open)
 }
 
 fn ts_venue(report: &ExecutionReport) -> Option<UnixNanos> {
@@ -4230,21 +4262,125 @@ fn ts_venue(report: &ExecutionReport) -> Option<UnixNanos> {
     }
 }
 
-async fn fetch_reconnect_reports(
+#[expect(clippy::too_many_arguments)]
+fn spawn_reconnect_recovery(
+    ws_client: &HyperliquidWebSocketClient,
+    http_client: &HyperliquidHttpClient,
+    dispatch_state: &Arc<WsDispatchState>,
+    account_address: &str,
+    window: RecoveryWindow,
+    connection_generation: u64,
+    recovery_generation: u64,
+    velo_gates: &HyperliquidExecutionGates,
+    reconnect_tx: tokio::sync::mpsc::UnboundedSender<ReconnectRecoveryBatch>,
+    follow_up_tx: tokio::sync::mpsc::UnboundedSender<FollowUpHistory>,
+    task_spawner: &TaskSpawner,
+) {
+    let ws_client = ws_client.clone();
+    let http_client = http_client.clone();
+    let dispatch_state = Arc::clone(dispatch_state);
+    let account_address = account_address.to_string();
+    let velo_gates = velo_gates.clone();
+    let follow_up_spawner = task_spawner.clone();
+
+    if let Err(e) = task_spawner.spawn(async move {
+        let mut conn_rx = velo_gates.connection.subscribe();
+        let mut waited_subscriptions = false;
+
+        for attempt in 0usize.. {
+            if reconnect_tx.is_closed()
+                || velo_gates.connection.state().generation != connection_generation
+            {
+                return;
+            }
+
+            if !waited_subscriptions {
+                if let Err(e) = ws_client
+                    .wait_for_subscriptions_confirmed(RECONNECT_SUBSCRIPTION_TIMEOUT)
+                    .await
+                {
+                    log::warn!("{e}; recovering missed execution reports regardless");
+                }
+                waited_subscriptions = true;
+                if reconnect_tx.is_closed()
+                    || velo_gates.connection.state().generation != connection_generation
+                {
+                    return;
+                }
+            }
+
+            match fetch_reconnect_reports_after_confirm(
+                &ws_client,
+                &http_client,
+                &dispatch_state,
+                &account_address,
+                window.ts_start,
+            )
+            .await
+            {
+                Ok(reports) => {
+                    if velo_gates.connection.state().generation != connection_generation {
+                        return;
+                    }
+                    log::info!(
+                        "Recovered {} execution reports missed while disconnected",
+                        reports.len(),
+                    );
+                    if reconnect_tx
+                        .send(ReconnectRecoveryBatch {
+                            reports,
+                            connection_generation,
+                            recovery_generation,
+                        })
+                        .is_ok()
+                    {
+                        spawn_follow_up_history_read(
+                            &http_client,
+                            &account_address,
+                            window,
+                            follow_up_tx,
+                            &follow_up_spawner,
+                        );
+                    }
+                    return;
+                }
+                Err(e) => {
+                    let delay_ms = RECONNECT_RECOVERY_BACKOFF_MS
+                        [attempt.min(RECONNECT_RECOVERY_BACKOFF_MS.len() - 1)];
+                    log::error!(
+                        "Failed to recover execution reports missed while disconnected (attempt {}): {e:#}; retrying in {delay_ms}ms",
+                        attempt + 1,
+                    );
+                    let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = conn_rx.changed() => {
+                                if changed.is_err()
+                                    || velo_gates.connection.state().generation != connection_generation
+                                {
+                                    return;
+                                }
+                            }
+                            () = &mut sleep => break,
+                        }
+                    }
+                }
+            }
+        }
+    }) {
+        log::warn!("Skipping Hyperliquid reconnect recovery task after shutdown began: {e}");
+    }
+}
+
+async fn fetch_reconnect_reports_after_confirm(
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
     account_address: &str,
     ts_last_report: UnixNanos,
 ) -> anyhow::Result<Vec<ExecutionReport>> {
-    // History read before the venue resumes both streams could miss an event in between
-    if let Err(e) = ws_client
-        .wait_for_subscriptions_confirmed(RECONNECT_SUBSCRIPTION_TIMEOUT)
-        .await
-    {
-        log::warn!("{e}; recovering missed execution reports regardless");
-    }
-
     let (orders, fills) = read_history(http_client, account_address).await?;
 
     reconnect_reports_from_history(
@@ -5209,7 +5345,7 @@ async fn submit_cancel_action(
     clock: &'static AtomicTime,
 ) {
     match ws_client
-        .post_action_command(http_client, &action)
+        .post_action_command(http_client, &action, None)
         .await
         .map_err(classify_post_failure)
     {
@@ -5398,6 +5534,7 @@ async fn post_order_batch(
     requests: Vec<HyperliquidExchangePlaceOrderRequest>,
     grouping: HyperliquidExchangeGrouping,
     builder: Option<crate::http::models::HyperliquidExchangeBuilderFee>,
+    expires_after: Option<u64>,
     emitter: &ExecutionEventEmitter,
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
@@ -5432,7 +5569,7 @@ async fn post_order_batch(
     );
 
     match ws_client
-        .post_action_command(http_client, &action)
+        .post_action_command(http_client, &action, expires_after)
         .await
         .map_err(classify_post_failure)
     {
@@ -5544,6 +5681,7 @@ fn spawn_staged_children(
             requests,
             HyperliquidExchangeGrouping::Na,
             builder,
+            None,
             &task_emitter,
             &ws_client,
             &http_client,
@@ -7020,6 +7158,8 @@ mod tests {
 
     #[rstest]
     fn test_staged_bracket_barriers_preserve_verified_proof_and_block_unverified_failure() {
+        use super::collect_staged_child_barriers;
+        use crate::velo::{IntentPersistenceFence, PersistenceBarrier};
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -9531,7 +9671,7 @@ mod tests {
             fast: None,
         };
         let failure = client
-            .post_action_command(&signer, &action)
+            .post_action_command(&signer, &action, None)
             .await
             .map_err(classify_post_failure)
             .unwrap_err();
@@ -9577,7 +9717,7 @@ mod tests {
             for action in &actions {
                 outcomes.push(
                     client
-                        .post_action_command(&signer, action)
+                        .post_action_command(&signer, action, None)
                         .await
                         .map_err(classify_post_failure),
                 );
@@ -10177,5 +10317,279 @@ mod tests {
             time,
             rust_decimal_macros::dec!(0.0),
         )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_reconnect_recovery_retries_on_429_without_blocking_ws_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{http::StatusCode, response::IntoResponse};
+
+        #[derive(Clone)]
+        struct RetryState {
+            attempts: Arc<AtomicUsize>,
+            first_attempt_seen: Arc<tokio::sync::Notify>,
+            ts_ms: u64,
+        }
+
+        async fn retry_info(
+            State(state): State<RetryState>,
+            Json(request): Json<Value>,
+        ) -> Response {
+            let frames: Value = load_test_data("ws_account_states.json");
+            match request["type"].as_str().unwrap_or_default() {
+                "clearinghouseState" => {
+                    Json(frames["perp"]["data"]["clearinghouseState"].clone()).into_response()
+                }
+                "spotClearinghouseState" => {
+                    Json(frames["spot"]["data"]["spotState"].clone()).into_response()
+                }
+                "userAbstraction" => Json(Value::String("disabled".to_owned())).into_response(),
+                "historicalOrders" => {
+                    let n = state.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        state.first_attempt_seen.notify_one();
+                    }
+                    if n <= 2 {
+                        (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response()
+                    } else {
+                        Json(Value::Array(vec![])).into_response()
+                    }
+                }
+                "userFills" => {
+                    let fill = btc_user_fill(
+                        101,
+                        "0xrecovered",
+                        state.ts_ms,
+                        "0x0000000000000000000000000000000a",
+                    );
+                    Json(serde_json::to_value(vec![fill]).unwrap()).into_response()
+                }
+                _ => Json(Value::Array(vec![])).into_response(),
+            }
+        }
+
+        async fn retry_ws(State(state): State<RetryState>, upgrade: WebSocketUpgrade) -> Response {
+            use futures_util::SinkExt;
+            upgrade.on_upgrade(move |socket| async move {
+                let (mut sink, mut stream) = socket.split();
+                let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+                let writer = tokio::spawn(async move {
+                    while let Some(msg) = out_rx.recv().await {
+                        if sink.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let mut reconnected = false;
+                while let Some(Ok(Message::Text(text))) = stream.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    if request["method"] != "subscribe" {
+                        continue;
+                    }
+
+                    let subscription = &request["subscription"];
+                    let response = json!({
+                        "channel": "subscriptionResponse",
+                        "data": { "method": "subscribe", "subscription": subscription },
+                    });
+                    let _ = out_tx.send(Message::Text(response.to_string().into()));
+
+                    if !reconnected && subscription["type"] == "userEvents" {
+                        reconnected = true;
+                        let _ = out_tx.send(Message::Text(RECONNECTED.into()));
+
+                        // Spawn a separate task so re-subscription ACKs keep flowing immediately.
+                        let state = state.clone();
+                        let live_tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            state.first_attempt_seen.notified().await;
+                            let live_event = json!({
+                                "channel": "user",
+                                "data": {
+                                    "fills": [{
+                                        "coin": "BTC",
+                                        "px": "100000.0",
+                                        "sz": "0.002",
+                                        "side": "B",
+                                        "time": state.ts_ms + 1,
+                                        "startPosition": "0.0",
+                                        "dir": "Open Long",
+                                        "closedPnl": "0.0",
+                                        "hash": "0xlivews",
+                                        "oid": 202,
+                                        "crossed": false,
+                                        "fee": "0.08",
+                                        "tid": 2,
+                                        "feeToken": "USDC",
+                                        "cloid": "0x0000000000000000000000000000000b",
+                                    }]
+                                }
+                            });
+                            let _ = live_tx.send(Message::Text(live_event.to_string().into()));
+                        });
+                    }
+                }
+                drop(out_tx);
+                let _ = writer.await;
+            })
+        }
+
+        let frames: Value = load_test_data("ws_account_states.json");
+        let ts_ms = frames["perp"]["data"]["clearinghouseState"]["time"]
+            .as_u64()
+            .unwrap();
+        let ts_start = UnixNanos::from_millis(ts_ms);
+        let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ts_start)));
+        let state = RetryState {
+            attempts: Arc::new(AtomicUsize::new(0)),
+            first_attempt_seen: Arc::new(tokio::sync::Notify::new()),
+            ts_ms,
+        };
+        let app = Router::new()
+            .route("/info", post(retry_info))
+            .route("/ws", get(retry_ws))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let wallet = PrivateKeySigner::random();
+        let key = Zeroizing::new(format!("{:#x}", wallet.to_bytes()));
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-RETRY"),
+            *HYPERLIQUID_CLIENT_ID,
+            *HYPERLIQUID_VENUE,
+            OmsType::Netting,
+            AccountId::from("HYPERLIQUID-001"),
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let config = HyperliquidExecutionClientConfig {
+            private_key: Some(SecretString::from(key.to_string())),
+            environment: HyperliquidEnvironment::Testnet,
+            base_url_http: Some(format!("http://{address}/info")),
+            base_url_exchange: Some(format!("http://{address}/exchange")),
+            base_url_ws: Some(format!("ws://{address}/ws")),
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::set_exec_event_sender(sender);
+        let mut client = HyperliquidExecutionClient::new(core, config).unwrap();
+        client.clock = clock;
+        let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
+        let defs = parse_perp_instruments(&meta, 0).unwrap();
+        let instrument = create_instrument_from_def(&defs[0], ts_start).unwrap();
+        client.http_client.cache_instrument(&instrument);
+        client.ws_client.merge_instruments(&[instrument]);
+        client.start().unwrap();
+        client.start_ws_stream().await.unwrap();
+
+        let mut saw_live_before_recovery = false;
+        let mut saw_recovered = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_recovered {
+                let event = receiver
+                    .recv()
+                    .await
+                    .expect("execution event channel closed");
+                if let ExecutionEvent::Report(EngineExecutionReport::Fill(fill)) = event {
+                    if fill.venue_order_id == VenueOrderId::from("202") {
+                        // Must arrive while reconnect recovery is still retrying (< 3 attempts)
+                        // and while recovery_gate is still closed.
+                        assert!(
+                            !client.velo_gates.recovery.state().ready,
+                            "live WS fill arrived while recovery_gate should still be closed during 429 retries",
+                        );
+                        saw_live_before_recovery = true;
+                    } else if fill.venue_order_id == VenueOrderId::from("101") {
+                        saw_recovered = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reconnect recovery must retry past 429 failures and deliver both live and recovered fills");
+
+        assert!(
+            saw_live_before_recovery,
+            "live WS stream must remain unblocked during reconnect recovery retries"
+        );
+        wait_until_async(
+            || async { client.velo_gates.recovery.state().ready },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            state.attempts.load(Ordering::SeqCst) >= 3,
+            "expected at least 3 historicalOrders attempts (2 failures + 1 success)"
+        );
+
+        client.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[rstest]
+    fn test_resolve_expires_after_ms_from_params_and_default_ttl() {
+        let clock: &'static AtomicTime =
+            Box::leak(Box::new(AtomicTime::new(false, UnixNanos::from_millis(1_700_000_000_000))));
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-EXP"),
+            *HYPERLIQUID_CLIENT_ID,
+            *HYPERLIQUID_VENUE,
+            OmsType::Netting,
+            AccountId::from("HYPERLIQUID-001"),
+            AccountType::Margin,
+            None,
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let wallet = PrivateKeySigner::random();
+        let key = Zeroizing::new(format!("{:#x}", wallet.to_bytes()));
+        let config = HyperliquidExecutionClientConfig {
+            private_key: Some(SecretString::from(key.to_string())),
+            environment: HyperliquidEnvironment::Testnet,
+            ..Default::default()
+        };
+        let velo = crate::velo::HyperliquidExecutionVeloConfig {
+            default_order_ttl_ms: Some(5_000),
+            ..Default::default()
+        };
+        let mut client = HyperliquidExecutionClient::new_with_velo(core, config, velo).unwrap();
+        client.clock = clock;
+
+        // Default TTL fallback when params are absent.
+        assert_eq!(
+            client.resolve_expires_after_ms(None),
+            Some(1_700_000_005_000)
+        );
+
+        // Explicit per-order integer param overrides default TTL.
+        let mut map = indexmap::IndexMap::new();
+        map.insert(
+            crate::velo::PARAMS_EXPIRES_AFTER_MS.to_owned(),
+            serde_json::json!(1_700_000_099_000u64),
+        );
+        let params = nautilus_core::Params::new(map);
+        assert_eq!(
+            client.resolve_expires_after_ms(Some(&params)),
+            Some(1_700_000_099_000)
+        );
+
+        // Explicit per-order string param also parses cleanly.
+        let mut str_map = indexmap::IndexMap::new();
+        str_map.insert(
+            crate::velo::PARAMS_EXPIRES_AFTER_MS.to_owned(),
+            serde_json::json!("1700000077000"),
+        );
+        let str_params = nautilus_core::Params::new(str_map);
+        assert_eq!(
+            client.resolve_expires_after_ms(Some(&str_params)),
+            Some(1_700_000_077_000)
+        );
     }
 }

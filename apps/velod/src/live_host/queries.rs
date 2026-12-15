@@ -169,6 +169,39 @@ impl LiveNodeContext {
         ))
     }
 
+    /// Reads a quote strictly from the in-memory `Cache` without performing any venue HTTP REST
+    /// fallback. Returns `quote_unavailable` when absent or `quote_stale` when outside the
+    /// configured freshness budget.
+    pub fn cached_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
+        let quote = self
+            .cache
+            .borrow()
+            .quote(&instrument.id())
+            .copied()
+            .ok_or_else(|| {
+                CommandError::new(
+                    "quote_unavailable",
+                    format!(
+                        "No cached quote available for {}; refusing strategy REST fallback",
+                        instrument.id()
+                    ),
+                )
+            })?;
+        if let Some(budget) = self.risk_gate.price_freshness_budget() {
+            let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+            if let Err(reason) = remaining_quote_freshness(&quote, now_ns, budget) {
+                return Err(CommandError::new(
+                    "quote_stale",
+                    format!(
+                        "Cached quote for {} is stale ({reason}); refusing strategy REST fallback",
+                        instrument.id()
+                    ),
+                ));
+            }
+        }
+        Ok(quote)
+    }
+
     /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot
     /// so `RiskEngine`, opening price protection, and execution adapters have a fresh two-sided
     /// orderbook reference.

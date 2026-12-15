@@ -37,8 +37,9 @@ use velo_command::{
     },
 };
 use velo_venues::{
-    AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT,
-    VenueCredentials, VenueEnvironment, VenueLiveOptions, VenueRegistry,
+    AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
+    DEFAULT_WS_ACTION_LIMIT, MAX_WS_ACTION_LIMIT, MIN_DMS_TIMEOUT_SECS, VenueCredentials,
+    VenueEnvironment, VenueLiveOptions, VenueRegistry,
 };
 use velod::{
     Environment, Service, ServiceError,
@@ -108,6 +109,10 @@ struct Args {
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     clear_risk_limits: bool,
 
+    /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, minimum 15; pass 0 to disable).
+    #[arg(long, conflicts_with = "offline", value_parser = dms_timeout_secs_parser)]
+    dms_timeout_secs: Option<u64>,
+
     /// Stop when standard input closes, for use by a process supervisor.
     #[arg(long)]
     shutdown_on_stdin_eof: bool,
@@ -167,6 +172,19 @@ fn adverse_price_bps(input: &str) -> Result<u32, String> {
 
 fn spread_bps(input: &str) -> Result<u32, String> {
     parse_spread_bps(input)
+}
+
+fn dms_timeout_secs_parser(input: &str) -> Result<u64, String> {
+    let secs = input
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "Enter 0 (disable) or an integer >= 15 seconds".to_owned())?;
+    if secs != 0 && secs < MIN_DMS_TIMEOUT_SECS {
+        return Err(format!(
+            "DMS timeout must be 0 (disable) or at least {MIN_DMS_TIMEOUT_SECS} seconds"
+        ));
+    }
+    Ok(secs)
 }
 
 #[derive(Debug, Error)]
@@ -456,6 +474,7 @@ struct ProductionLiveHostFactory {
     primary_venue: Venue,
     base_url_http: Option<String>,
     base_url_ws: Option<String>,
+    scheduled_cancel_timeout_secs: Option<u64>,
 }
 
 impl LiveHostFactory for ProductionLiveHostFactory {
@@ -540,6 +559,10 @@ impl LiveHostFactory for ProductionLiveHostFactory {
                 book_feed: req.book_feed,
                 base_url_http: self.base_url_http.clone(),
                 base_url_ws: self.base_url_ws.clone(),
+                scheduled_cancel_timeout_secs: req
+                    .connect_execution
+                    .then_some(self.scheduled_cancel_timeout_secs)
+                    .flatten(),
                 ..VenueLiveOptions::default()
             },
             intent_db_path: None,
@@ -798,11 +821,17 @@ fn run(args: Args) -> Result<(), RunError> {
                     max_order_modify_rate,
                     book_feed: args.book_feed,
                 };
+                let scheduled_cancel_timeout_secs = match args.dms_timeout_secs {
+                    Some(0) => None,
+                    Some(secs) => Some(secs),
+                    None => Some(DEFAULT_DMS_TIMEOUT_SECS),
+                };
                 let factory = Box::new(ProductionLiveHostFactory {
                     registry: Arc::clone(&registry),
                     primary_venue,
                     base_url_http: testnet_http_url,
                     base_url_ws: testnet_ws_url,
+                    scheduled_cancel_timeout_secs,
                 });
 
                 run_hot_swappable_live_node(

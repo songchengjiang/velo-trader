@@ -95,6 +95,9 @@ pub const PARAMS_TRAILING_RETRACEMENT_PCT: &str = "trailing_retracement_pct";
 /// Optional exact decimal price distance override for trailing stop retracement (e.g. `"450"`).
 pub const PARAMS_TRAILING_RETRACEMENT_PX: &str = "trailing_retracement_px";
 
+/// Optional absolute Unix millisecond deadline (`expiresAfter`) for an exchange action.
+pub const PARAMS_EXPIRES_AFTER_MS: &str = "velo_expires_after_ms";
+
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
@@ -1025,6 +1028,8 @@ pub struct HyperliquidExecutionVeloConfig {
     /// Optional async persistence fence ensuring pre-submission SQLite order intents commit
     /// before the signed WS action frame is dispatched to the venue.
     pub intent_persistence_fence: Option<IntentPersistenceFence>,
+    /// Optional default order TTL in milliseconds translated to Hyperliquid `expiresAfter`.
+    pub default_order_ttl_ms: Option<u64>,
 }
 
 impl Default for HyperliquidExecutionVeloConfig {
@@ -1035,6 +1040,7 @@ impl Default for HyperliquidExecutionVeloConfig {
             handle_slot: HyperliquidExecutionHandleSlot::new(),
             auto_open_recovery_on_connect: true,
             intent_persistence_fence: None,
+            default_order_ttl_ms: None,
         }
     }
 }

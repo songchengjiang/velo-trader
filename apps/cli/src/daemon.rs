@@ -140,6 +140,10 @@ pub struct StartArgs {
     /// Clear the stored notional and exposure limits for the configured account when live trading is activated.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     pub clear_risk_limits: bool,
+
+    /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, min 15; 0 disables).
+    #[arg(long, conflicts_with = "offline")]
+    pub dms_timeout_secs: Option<u64>,
 }
 
 /// Returns true if raw CLI arguments contain the removed `--execute` flag before `--`.
@@ -404,6 +408,7 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
         max_adverse_price_bps: None,
         max_spread_bps: None,
         clear_risk_limits: false,
+        dms_timeout_secs: None,
     }
 }
 
@@ -454,6 +459,10 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     }
     if spec.clear_risk_limits {
         args.push("--clear-risk-limits".to_owned());
+    }
+    if let Some(secs) = spec.dms_timeout_secs {
+        args.push("--dms-timeout-secs".to_owned());
+        args.push(secs.to_string());
     }
     args
 }

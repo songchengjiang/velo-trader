@@ -1713,3 +1713,209 @@ fn sync_account_requires_complete_snapshot_even_without_limits() {
             assert!(!ctx.risk_gate.account_reconcile_blocking());
         });
 }
+
+#[test]
+fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing_or_stale() {
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_model::{
+        data::QuoteTick,
+        enums::{OrderSide, TimeInForce},
+        identifiers::StrategyId,
+        orders::{OrderAny, limit::LimitOrder},
+        types::{Money, Price, Quantity},
+    };
+    use std::sync::atomic::AtomicUsize;
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTrade};
+    use velo_venues::VenueResult;
+
+    #[derive(Debug)]
+    struct CountingQuoteExtension {
+        venue: Venue,
+        quote_http_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VenueExtension for CountingQuoteExtension {
+        fn venue(&self) -> Venue {
+            self.venue
+        }
+
+        async fn query_quote(&self, inst: &InstrumentAny) -> VenueResult<QuoteTick> {
+            self.quote_http_calls.fetch_add(1, Ordering::SeqCst);
+            let now = get_atomic_clock_realtime().get_time_ns();
+            Ok(QuoteTick::new(
+                inst.id(),
+                Price::from("50000.0"),
+                Price::from("50001.0"),
+                Quantity::from("1.0"),
+                Quantity::from("1.0"),
+                now,
+                now,
+            ))
+        }
+    }
+
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let registry = VenueRegistry::with_defaults();
+        let venue = registry.default_venue();
+        let host = LiveNodeHost::build_paper(
+            &registry,
+            TraderId::from("TRADER-NO-HTTP"),
+            venue,
+            Money::from("10000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let InstrumentAny::CryptoPerpetual(mut eth_perp) = fixture.instrument().clone() else {
+            panic!("fixture must be a perpetual");
+        };
+        eth_perp.id = InstrumentId::new(
+            nautilus_model::identifiers::Symbol::from("NOQUOTE-USD-PERP"),
+            venue,
+        );
+        eth_perp.raw_symbol = nautilus_model::identifiers::Symbol::from("NOQUOTE");
+        let inst = InstrumentAny::CryptoPerpetual(eth_perp);
+        let quote_http_calls = Arc::new(AtomicUsize::new(0));
+        let quote_http_calls_check = Arc::clone(&quote_http_calls);
+        host.run_hosted(move |mut ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            ctx.extensions.insert(
+                venue,
+                Arc::new(CountingQuoteExtension {
+                    venue,
+                    quote_http_calls: Arc::clone(&quote_http_calls),
+                }),
+            );
+            ctx.risk_gate
+                .set_price_freshness_budget(Some(Duration::from_secs(5)));
+
+            let strategy_id = StrategyId::from("STRAT-NO-HTTP");
+            let cid = ClientOrderId::from("O-NO-HTTP-1");
+            let existing = OrderAny::Limit(LimitOrder::new(
+                ctx.trader_id,
+                strategy_id,
+                inst.id(),
+                cid,
+                OrderSide::Buy,
+                Quantity::from("0.01"),
+                Price::from("50000.0"),
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                nautilus_core::UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+            ));
+            ctx.cache
+                .borrow_mut()
+                .add_order(existing, None, None, false)
+                .unwrap();
+
+            let limit_trade = StrategyTrade::Limit {
+                instrument_id: inst.id(),
+                side: OrderSide::Buy,
+                amount: "0.01".to_owned(),
+                price: "50000".to_owned(),
+                tif: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+            };
+            let amend_trade = StrategyTrade::Amend {
+                instrument_id: inst.id(),
+                order_id: cid.to_string(),
+                price: Some("49900".to_owned()),
+                amount: None,
+            };
+            let batch_legs = vec![StrategyBatchOrder::Limit {
+                side: OrderSide::Buy,
+                amount: "0.01".to_owned(),
+                price: "50000".to_owned(),
+                tif: None,
+                reduce_only: false,
+            }];
+
+            // Case 1: Cache has no quote at all -> immediate quote_unavailable with 0 HTTP calls.
+            let err = ctx
+                .execute_strategy_trade(strategy_id, &limit_trade, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_unavailable", "{err:?}");
+
+            let err = ctx
+                .execute_strategy_trade(strategy_id, &amend_trade, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_unavailable", "{err:?}");
+
+            let err = ctx
+                .execute_strategy_batch(strategy_id, &batch_legs, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_unavailable", "{err:?}");
+            assert_eq!(quote_http_calls.load(Ordering::SeqCst), 0);
+
+            // Case 2: Cache has a stale quote (60s old > 5s budget) -> immediate quote_stale with 0 HTTP calls.
+            let stale_ts = get_atomic_clock_realtime()
+                .get_time_ns()
+                .as_u64()
+                .saturating_sub(60_000_000_000);
+            ctx.cache
+                .borrow_mut()
+                .add_quote(QuoteTick::new(
+                    inst.id(),
+                    Price::from("50000.0"),
+                    Price::from("50001.0"),
+                    Quantity::from("1.0"),
+                    Quantity::from("1.0"),
+                    stale_ts.into(),
+                    stale_ts.into(),
+                ))
+                .unwrap();
+
+            let err = ctx
+                .execute_strategy_trade(strategy_id, &limit_trade, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_stale", "{err:?}");
+
+            let err = ctx
+                .execute_strategy_trade(strategy_id, &amend_trade, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_stale", "{err:?}");
+
+            let err = ctx
+                .execute_strategy_batch(strategy_id, &batch_legs, &inst)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "quote_stale", "{err:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(quote_http_calls_check.load(Ordering::SeqCst), 0);
+    }));
+}

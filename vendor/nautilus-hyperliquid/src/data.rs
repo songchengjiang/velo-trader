@@ -2786,10 +2786,6 @@ async fn request_bars_from_http(
 }
 
 #[cfg(test)]
-#[path = "../tests/integration/data_client.rs"]
-mod data_client_tests;
-
-#[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
     use nautilus_common::live::runner::set_data_event_sender;

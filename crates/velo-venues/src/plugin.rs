@@ -17,6 +17,12 @@ use crate::{
 
 pub use velo_venues_core::{BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions};
 
+/// Default account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds.
+pub const DEFAULT_DMS_TIMEOUT_SECS: u64 = 30;
+
+/// Minimum allowed Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds.
+pub const MIN_DMS_TIMEOUT_SECS: u64 = 15;
+
 /// Options controlling how a [`VenuePlugin`] registers live clients into a [`LiveNodeBuilder`].
 #[derive(Clone, Debug)]
 pub struct VenueLiveOptions {
@@ -34,6 +40,11 @@ pub struct VenueLiveOptions {
     pub include_builder_attribution: bool,
     pub auto_open_recovery_on_connect: bool,
     pub intent_persistence_fence: Option<IntentPersistenceFence>,
+    /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds.
+    /// Defaults to `Some(30)` in live execution mode (`None` disables DMS).
+    pub scheduled_cancel_timeout_secs: Option<u64>,
+    /// Optional default order TTL in milliseconds forwarded as Hyperliquid `expiresAfter`.
+    pub default_order_ttl_ms: Option<u64>,
 }
 
 impl Default for VenueLiveOptions {
@@ -53,6 +64,8 @@ impl Default for VenueLiveOptions {
             include_builder_attribution: false,
             auto_open_recovery_on_connect: false,
             intent_persistence_fence: None,
+            scheduled_cancel_timeout_secs: Some(DEFAULT_DMS_TIMEOUT_SECS),
+            default_order_ttl_ms: None,
         }
     }
 }

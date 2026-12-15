@@ -25,15 +25,16 @@ pub use nautilus_hyperliquid::{
     http::models::Cloid,
     velo::{
         DEFAULT_WS_ACTION_LIMIT, IntentPersistenceFence, IntentPersistenceWriter,
-        MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION, PARAMS_GROUPING,
-        PARAMS_ORDER_LIMIT_PRICE_CAP, PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT,
+        MAX_LEVERAGE_INFO_KEY, MAX_WS_ACTION_LIMIT, PARAMS_CLOSE_POSITION,
+        PARAMS_EXPIRES_AFTER_MS, PARAMS_GROUPING, PARAMS_ORDER_LIMIT_PRICE_CAP,
+        PARAMS_ORDER_SLIPPAGE_BPS, PARAMS_TRAILING_RETRACEMENT_PCT,
         PARAMS_TRAILING_RETRACEMENT_PX, PersistenceWatermark,
     },
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };
 pub use plugin::{
-    BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueLiveOptions,
-    VenueLiveRegistration, VenuePlugin,
+    BookFeedMode, DEFAULT_DMS_TIMEOUT_SECS, MIN_DMS_TIMEOUT_SECS, SimulatedVenueConfig,
+    SimulatedVenueOptions, VenueLiveOptions, VenueLiveRegistration, VenuePlugin,
 };
 pub use registry::VenueRegistry;
 
