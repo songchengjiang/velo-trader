@@ -250,6 +250,31 @@ pub trait VenueExtension: Debug + Send + Sync {
         ))
     }
 
+    /// Discover once per reconciliation. Orders and positions must cover the very same
+    /// clearinghouses, even when local metadata was loaded before a DEX was listed.
+    async fn account_dexes(
+        &self,
+        _instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<Option<String>>> {
+        Ok(vec![None])
+    }
+
+    async fn positions_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        _dexes: &[Option<String>],
+    ) -> VenueResult<VenuePositionSnapshot> {
+        self.query_all_position_snapshots(instruments).await
+    }
+
+    async fn orders_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        _dexes: &[Option<String>],
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
+        self.query_open_orders(instruments).await
+    }
+
     /// Queries authoritative account-wide position snapshots across ALL supported clearinghouses
     /// (e.g. Hyperliquid default perpetuals + every HIP-3 dex present in `instruments`),
     /// reporting exact instrument coverage and any failed clearinghouses.

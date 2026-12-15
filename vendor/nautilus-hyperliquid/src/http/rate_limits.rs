@@ -46,6 +46,10 @@ pub struct WeightedLimiter {
     capacity: f64,       // tokens per minute (e.g., 1200)
     refill_per_sec: f64, // capacity / 60
     state: tokio::sync::Mutex<State>,
+    // FIFO for expensive operations only. Cheap reads (quotes, clearinghouses,
+    // status) and post-response debits never wait behind an entire batch.
+    heavy: tokio::sync::Mutex<()>,
+    open_orders: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -60,6 +64,8 @@ impl WeightedLimiter {
         Self {
             capacity: cap,
             refill_per_sec: cap / 60.0,
+            heavy: tokio::sync::Mutex::new(()),
+            open_orders: tokio::sync::Mutex::new(()),
             state: tokio::sync::Mutex::new(State {
                 tokens: cap,
                 last_refill: tokio::time::Instant::now(),
@@ -67,9 +73,22 @@ impl WeightedLimiter {
         }
     }
 
+    /// At most one background DEX request can queue ahead of a balance
+    /// request. Release the turn before HTTP so a warm bucket still supports
+    /// concurrent requests and a slow DEX cannot block unrelated reads.
+    pub async fn acquire_open_orders(&self, weight: u32) {
+        let _turn = self.open_orders.lock().await;
+        self.acquire(weight).await;
+    }
+
     /// Acquire `weight` tokens, sleeping until available.
     pub async fn acquire(&self, weight: u32) {
         let need = weight as f64;
+        let _turn = if weight >= 20 {
+            Some(self.heavy.lock().await)
+        } else {
+            None
+        };
 
         loop {
             let mut st = self.state.lock().await;

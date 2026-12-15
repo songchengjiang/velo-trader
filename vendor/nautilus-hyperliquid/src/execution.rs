@@ -4005,6 +4005,8 @@ impl HyperliquidExecutionClient {
 
                             recovery_window = Some(window);
 
+                            let recovery_generation = velo_gates.recovery.state().generation;
+                            let connection = velo_gates.connection.state();
                             recovered_reports = fetch_reconnect_reports(
                                 &ws_client,
                                 &http_client,
@@ -4018,8 +4020,9 @@ impl HyperliquidExecutionClient {
                                     "Recovered {} execution reports missed while disconnected",
                                     reports.len(),
                                 );
-                                if velo_gates.connection.state().ready {
-                                    velo_gates.mark_recovery_ready();
+                                let current = velo_gates.connection.state();
+                                if current.ready && current.generation == connection.generation {
+                                    velo_gates.recovery.open(recovery_generation);
                                 }
                             })
                             .inspect_err(|e| {

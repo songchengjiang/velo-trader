@@ -702,7 +702,7 @@ impl LiveNodeContext {
     /// durably in SQLite `db_meta`) on explicit full success.
     pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
         let _guard = self.reconcile_lock.lock().await;
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked(false).await
     }
 
     pub(super) async fn reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
@@ -714,7 +714,7 @@ impl LiveNodeContext {
         {
             return Ok(());
         }
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked(false).await
     }
 
     pub(super) async fn try_reconcile_account_recovery_if_needed(&self) -> Result<(), String> {
@@ -728,13 +728,34 @@ impl LiveNodeContext {
         {
             return Ok(());
         }
-        self.run_account_recovery_locked().await
+        self.run_account_recovery_locked(true).await
     }
 
-    async fn run_account_recovery_locked(&self) -> Result<(), String> {
+    async fn run_account_recovery_locked(&self, interactive: bool) -> Result<(), String> {
         if !self.live_execution_enabled {
             return Ok(());
         }
+        // Only release the startup latch after all three components have succeeded.
+        let generation = self
+            .connection_gate
+            .as_ref()
+            .map(|gate| gate.state().generation);
+        if self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| !g.state().ready)
+        {
+            self.risk_gate.set_orphan_reconcile_required(true);
+            return Err("Execution disconnected before account reconciliation".into());
+        }
+        if self
+            .opening_gate
+            .as_ref()
+            .is_some_and(|g| !g.account_snapshot_current())
+        {
+            self.risk_gate.set_orphan_reconcile_required(true);
+        }
+        let cursor = crate::risk_gate::AccountOrderCursor::capture(&self.cache.borrow());
         let (all_instrument_ids, all_instruments): (Vec<InstrumentId>, Vec<InstrumentAny>) = {
             let cache = self.cache.borrow();
             let insts: Vec<InstrumentAny> = cache
@@ -754,17 +775,47 @@ impl LiveNodeContext {
             return Err(err);
         }
 
-        // Only release the startup latch after all three components have succeeded.
-        let generation = self
-            .connection_gate
-            .as_ref()
-            .map(|gate| gate.state().generation);
-        let started = get_atomic_clock_realtime().get_time_ns();
-        let (orders, positions, account) = tokio::join!(
-            self.reconcile_startup_open_orders(&all_instruments),
-            self.reconcile_startup_native_twaps(&all_instruments),
-            self.fetch_account_balance(),
-        );
+        let fail_closed = |err: &String| {
+            self.risk_gate.set_orphan_reconcile_required(true);
+            *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+        };
+        let collect = async {
+            let dexes = if let Some(ext) = self.extensions.get(&self.primary_venue) {
+                ext.account_dexes(&all_instruments)
+                    .await
+                    .map_err(|err| format!("Account DEX discovery failed: {err}"))
+                    .inspect_err(fail_closed)?
+            } else {
+                vec![None]
+            };
+            // Latch each error in the poll that observes it, without waiting for
+            // unrelated slow branches or discarding their recovery diagnostics.
+            let (orders, positions, account) = tokio::join!(
+                async {
+                    self.reconcile_startup_open_orders(&all_instruments, &dexes)
+                        .await
+                        .inspect_err(fail_closed)
+                },
+                async {
+                    self.reconcile_startup_native_twaps(&all_instruments, &dexes)
+                        .await
+                        .inspect_err(fail_closed)
+                },
+                async { self.fetch_account_balance().await.inspect_err(fail_closed) },
+            );
+            Ok::<_, String>((orders, positions, account))
+        };
+        // A user command may help retry a failed read, but must not inherit
+        // minutes of DEX rate-limit waits. Bound only reads, never a restore
+        // commit. The watcher will perform a full retry while we remain closed.
+        let (orders, positions, account) = if interactive {
+            timeout(Duration::from_secs(5), collect)
+                .await
+                .map_err(|_| "Account read exceeded interactive retry budget".to_owned())
+                .inspect_err(fail_closed)??
+        } else {
+            collect.await?
+        };
         let complete = orders.and_then(|orders| {
             let positions = positions?;
             let account = account?;
@@ -774,9 +825,12 @@ impl LiveNodeContext {
                     return Err("Connection changed during account reconciliation".into());
                 }
             }
+            if let (Some(gate), Some(generation)) = (&self.opening_gate, generation) {
+                gate.confirm_account_snapshot(generation);
+            }
             if !self.risk_gate.apply_account_snapshot(
                 &self.cache.borrow(),
-                started,
+                cursor,
                 orders,
                 positions,
             ) {
@@ -800,29 +854,58 @@ impl LiveNodeContext {
                         *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
                         return Err(msg);
                     }
-                    let clear_res = {
-                        let _guard = self.enter_blocking_db_op();
-                        let risk_gate = self.risk_gate.clone();
-                        tokio::task::spawn_blocking(move || risk_gate.complete_restored_reconcile())
-                            .await
-                    };
-                    match clear_res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            let msg = format!("failed to clear restored_requires_reconcile: {err}");
-                            eprintln!("velod live_host: {msg}");
-                            *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                            return Err(msg);
+                    let _guard = self.enter_blocking_db_op();
+                    let connection = self.connection_gate.clone();
+                    let db = self.intent_db.clone();
+                    let clear_res = tokio::task::spawn_blocking(move || {
+                        let current = move || {
+                            connection.as_ref().is_none_or(|g| {
+                                let state = g.state();
+                                state.ready && Some(state.generation) == generation
+                            })
+                        };
+                        let Some(db) = db else { return Ok(current()) };
+                        let check = current.clone();
+                        let committed = db
+                            .write_restored_reconcile_flag(false, check)
+                            .map_err(|e| e.to_string())?;
+                        if committed && !current() {
+                            db.write_restored_reconcile_flag(true, || true)
+                                .map_err(|e| e.to_string())?;
+                            return Ok(false);
                         }
-                        Err(join_err) => {
-                            let msg = format!(
-                                "failed to clear restored_requires_reconcile (task failed): {join_err}"
-                            );
-                            eprintln!("velod live_host: {msg}");
-                            *self.last_reconcile_error.borrow_mut() = Some(msg.clone());
-                            return Err(msg);
+                        Ok::<_, String>(committed)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|result| result);
+                    if let Err(err) = clear_res.and_then(|committed| {
+                        if committed {
+                            Ok(())
+                        } else {
+                            Err("Connection changed during restore".to_owned())
                         }
+                    }) {
+                        self.risk_gate.set_orphan_reconcile_required(true);
+                        *self.last_reconcile_error.borrow_mut() = Some(err.clone());
+                        return Err(err);
                     }
+                    if self.connection_gate.as_ref().is_some_and(|g| {
+                        let state = g.state();
+                        !state.ready || Some(state.generation) != generation
+                    }) {
+                        self.risk_gate.set_orphan_reconcile_required(true);
+                        if let Some(db) = self.intent_db.clone() {
+                            tokio::task::spawn_blocking(move || {
+                                db.write_restored_reconcile_flag(true, || true)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                        }
+                        return Err("Connection changed after restore commit".into());
+                    }
+                    self.risk_gate.set_restored_reconcile_required(false);
                 }
                 self.risk_gate
                     .sync_to_risk_engine(&self.risk_engine, &all_instrument_ids);
@@ -869,6 +952,7 @@ impl LiveNodeContext {
     async fn reconcile_startup_open_orders(
         &self,
         instruments: &[InstrumentAny],
+        dexes: &[Option<String>],
     ) -> Result<Vec<OrderStatusReport>, String> {
         let Ok(ext) = self.require_extension(self.primary_venue) else {
             // Pure offline simulated test harnesses without a venue extension skip venue query.
@@ -881,7 +965,7 @@ impl LiveNodeContext {
 
         // The venue bounds discovery and each batch of requests. Only it knows the full
         // DEX set (which may exceed the cache) and the cost of open orders vs positions.
-        let open_orders = match ext.query_open_orders(instruments).await {
+        let open_orders = match ext.orders_in_dexes(instruments, dexes).await {
             Ok(rows) => rows,
             Err(err) => {
                 self.risk_gate.set_orphan_reconcile_required(true);
@@ -1164,6 +1248,7 @@ impl LiveNodeContext {
     async fn reconcile_startup_native_twaps(
         &self,
         instruments: &[InstrumentAny],
+        dexes: &[Option<String>],
     ) -> Result<Option<AccountPositionSync>, String> {
         if !self.live_execution_enabled || self.extensions.is_empty() {
             return Ok(None);
@@ -1303,10 +1388,11 @@ impl LiveNodeContext {
                 }
             }
 
-            let snapshot_budget = position_snapshot_timeout_for_instruments(instruments);
+            let snapshot_budget = position_snapshot_timeout_for_instruments(instruments)
+                .max(position_snapshot_timeout_for_dexes(dexes.len()));
             let snapshot = match timeout(
                 snapshot_budget,
-                ext.query_all_position_snapshots(instruments),
+                ext.positions_in_dexes(instruments, dexes),
             )
             .await
             {
@@ -1373,12 +1459,11 @@ impl LiveNodeContext {
                     .get(&id)
                     .copied()
                     .unwrap_or((Decimal::ZERO, None));
-                if before_qty == venue_qty || venue_qty.is_zero() {
-                    if let Some(captured) = captured_by_inst.remove(&id)
-                        && !captured.is_empty()
-                    {
-                        synced_captured_by_inst.insert(id, captured);
-                    }
+                if (before_qty == venue_qty || venue_qty.is_zero())
+                    && let Some(captured) = captured_by_inst.remove(&id)
+                    && !captured.is_empty()
+                {
+                    synced_captured_by_inst.insert(id, captured);
                 }
                 if before_qty != venue_qty {
                     let fallback_ref_px = venue_px

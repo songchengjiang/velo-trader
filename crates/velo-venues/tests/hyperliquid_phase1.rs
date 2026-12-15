@@ -726,6 +726,35 @@ fn data_gates_close_on_stale_and_disconnect_and_reopen_on_fresh() {
 }
 
 #[tokio::test]
+async fn opening_lease_cannot_survive_a_reconciled_connection_change() {
+    use nautilus_hyperliquid::websocket::OrderGuard;
+    let gates = HyperliquidExecutionGates::new();
+    gates.opening.bind_account_connection(&gates.connection);
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert!(gates.acquire_order_guard(true).is_err());
+    gates
+        .opening
+        .confirm_account_snapshot(gates.connection.state().generation);
+    let order = gates.acquire_order_guard(true).unwrap();
+    let single = OrderGuard::acquire([gates.opening.clone()]).unwrap();
+    gates.mark_disconnected();
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    assert!(gates.acquire_order_guard(false).is_ok());
+    assert!(gates.acquire_order_guard(true).is_err());
+    gates
+        .opening
+        .confirm_account_snapshot(gates.connection.state().generation);
+    assert!(gates.acquire_order_guard(true).is_ok());
+    assert!(order.check().is_err());
+    assert!(single.check().is_err());
+    timeout(Duration::from_secs(1), single.invalidated())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn order_gate_denies_disconnected_recovering_halted_and_gates_order_list_before_conversion() {
     let http_url = spawn_mock_info_server(None).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

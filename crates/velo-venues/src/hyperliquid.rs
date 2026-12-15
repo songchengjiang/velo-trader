@@ -1032,6 +1032,14 @@ impl VenueExtension for HyperliquidExtension {
         &self,
         instruments: &[InstrumentAny],
     ) -> VenueResult<VenuePositionSnapshot> {
+        self.positions_in_dexes(instruments, &[None]).await
+    }
+
+    async fn positions_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        dexes: &[Option<String>],
+    ) -> VenueResult<VenuePositionSnapshot> {
         let handle = self.require_exec_handle()?;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
 
@@ -1047,8 +1055,8 @@ impl VenueExtension for HyperliquidExtension {
                     .push(inst.clone());
             }
         }
-        if by_dex.is_empty() {
-            by_dex.insert(None, Vec::new());
+        for dex in dexes {
+            by_dex.entry(dex.clone()).or_default();
         }
 
         let mut snapshot = VenuePositionSnapshot::default();
@@ -1164,7 +1172,14 @@ impl VenueExtension for HyperliquidExtension {
         &self,
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenueOpenOrder>> {
-        let handle = self.require_exec_handle()?;
+        let dexes = self.account_dexes(instruments).await?;
+        self.orders_in_dexes(instruments, &dexes).await
+    }
+
+    async fn account_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+    ) -> VenueResult<Vec<Option<String>>> {
         let http = self.http_client();
 
         // Independently verify full account-wide perp DEX coverage directly from the venue
@@ -1188,18 +1203,26 @@ impl VenueExtension for HyperliquidExtension {
 
         let mut dexes: std::collections::BTreeSet<Option<String>> =
             authoritative_dexes.into_iter().collect();
-        let mut by_coin: std::collections::HashMap<ustr::Ustr, &InstrumentAny> =
-            std::collections::HashMap::with_capacity(instruments.len());
+        dexes.insert(None);
         for inst in instruments {
             if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
                 dexes.insert(Self::dex_for_instrument(inst));
             }
-            by_coin.insert(inst.raw_symbol().inner(), inst);
         }
-        if dexes.is_empty() {
-            dexes.insert(None);
-        }
+        Ok(dexes.into_iter().collect())
+    }
 
+    async fn orders_in_dexes(
+        &self,
+        instruments: &[InstrumentAny],
+        dexes: &[Option<String>],
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
+        let handle = self.require_exec_handle()?;
+        let by_coin = instruments
+            .iter()
+            .map(|inst| (inst.raw_symbol().inner(), inst))
+            .collect();
+        let dexes = dexes.iter().cloned().collect();
         // Default REST includes spot. For large universes multiplex named DEXes on one
         // short-lived socket and fill only the coverage gaps via frontendOpenOrders.
         let mut snapshots = self.order_feed.snapshots(&handle, &dexes).await;
@@ -1295,12 +1318,17 @@ impl VenueExtension for HyperliquidExtension {
         results.sort_by(|(a, _), (b, _)| a.cmp(b));
 
         let mut open_orders = Vec::new();
-        let mut seen_oids = HashSet::new();
+        let mut seen_oids = std::collections::HashMap::new();
         for (dex, res) in results {
             let dex_label = dex.as_deref().unwrap_or("default");
             match res {
                 Ok(response) => {
-                    match parse_frontend_open_orders(response, &by_coin, &mut seen_oids) {
+                    match parse_frontend_open_orders(
+                        response,
+                        &by_coin,
+                        dex.as_deref(),
+                        &mut seen_oids,
+                    ) {
                         Ok(parsed) => open_orders.extend(parsed),
                         Err(err) => {
                             coverage_errors.push(format!(
@@ -1610,13 +1638,13 @@ where
     Fut: Future<Output = Result<Value, HyperliquidError>>,
 {
     let mut open_orders = Vec::new();
-    let mut seen_oids = HashSet::new();
+    let mut seen_oids = std::collections::HashMap::new();
     for batch in dexes.chunks(OPEN_ORDERS_MAX_CONCURRENCY) {
-        let budget = if dexes.len() > open_orders::REST_ONLY_LIMIT {
-            OPEN_ORDERS_DEX_TIMEOUT + Duration::from_secs(batch.len() as u64)
-        } else {
-            OPEN_ORDERS_DEX_TIMEOUT
-        };
+        // A cold bucket needs one second per order request and 100ms per
+        // clearinghouse read. Allow concurrent history, balance and discovery
+        // traffic even below the multiplexing threshold.
+        let budget = OPEN_ORDERS_DEX_TIMEOUT
+            + Duration::from_secs(batch.len() as u64 + (dexes.len() as u64).div_ceil(10) + 3);
         let requests = batch.iter().map(|dex| {
             let request = fetch(dex.as_deref());
             async move {
@@ -1634,10 +1662,14 @@ where
                 response.map_err(map_transport_error)
             }
         });
-        for response in futures_util::future::try_join_all(requests).await? {
+        for (dex, response) in batch
+            .iter()
+            .zip(futures_util::future::try_join_all(requests).await?)
+        {
             open_orders.extend(parse_frontend_open_orders(
                 response,
                 by_coin,
+                dex.as_deref(),
                 &mut seen_oids,
             )?);
         }
@@ -1648,7 +1680,8 @@ where
 fn parse_frontend_open_orders(
     response: Value,
     by_coin: &std::collections::HashMap<ustr::Ustr, &InstrumentAny>,
-    seen_oids: &mut HashSet<u64>,
+    source: Option<&str>,
+    seen_oids: &mut std::collections::HashMap<u64, (Option<String>, Value)>,
 ) -> VenueResult<Vec<VenueOpenOrder>> {
     let Value::Array(rows) = response else {
         return Err(VenueError::InvalidSnapshot {
@@ -1672,9 +1705,6 @@ fn parse_frontend_open_orders(
                 message: format!("Hyperliquid open order on {coin} is missing a valid oid"),
             }
         })?;
-        if !seen_oids.insert(oid) {
-            continue;
-        }
         let side = match row["side"].as_str() {
             Some("B") => OrderSide::Buy,
             Some("A") => OrderSide::Sell,
@@ -1730,7 +1760,7 @@ fn parse_frontend_open_orders(
                     parse_trigger_order_type(market, &kind)
                 }),
         };
-        orders.push(VenueOpenOrder {
+        let order = VenueOpenOrder {
             instrument_id,
             venue_order_id: oid.to_string(),
             cloid,
@@ -1755,7 +1785,20 @@ fn parse_frontend_open_orders(
                 .and_then(|s| Decimal::from_str_exact(s).ok())
                 .filter(|v| *v > Decimal::ZERO),
             reduce_only,
-        });
+        };
+        // Compare every wire attribute (including ones not represented in the
+        // risk model) and the originating clearinghouse before deduplicating.
+        if let Some((dex, original)) = seen_oids.get(&oid) {
+            if dex.as_deref() != source || *original != row {
+                return Err(VenueError::InvalidSnapshot {
+                    venue: *HYPERLIQUID_VENUE,
+                    message: format!("Conflicting open orders for oid {oid}"),
+                });
+            }
+            continue;
+        }
+        seen_oids.insert(oid, (source.map(str::to_owned), row));
+        orders.push(order);
     }
     Ok(orders)
 }
@@ -2015,6 +2058,70 @@ mod tests {
     use crate::extension::VenueExtension;
 
     #[tokio::test(start_paused = true)]
+    async fn open_orders_share_depleted_quota_with_account_reads_at_multiplex_boundary() {
+        use nautilus_hyperliquid::http::rate_limits::WeightedLimiter;
+        for count in [36, 40, 41] {
+            let limiter = WeightedLimiter::per_minute(1_200);
+            limiter.acquire(1_200).await;
+            let dexes: Vec<_> = std::iter::once(None)
+                .chain((1..count).map(|i| Some(format!("dex{i}"))))
+                .collect();
+            let by_coin = Default::default();
+            let orders = sweep_open_orders(&dexes, &by_coin, |_| async {
+                limiter.acquire_open_orders(20).await;
+                Ok(json!([]))
+            });
+            let account = timeout(Duration::from_secs(10), async {
+                limiter.acquire(2).await;
+                limiter.acquire(2).await;
+                limiter.acquire(20).await;
+            });
+            let positions = async {
+                limiter.acquire(20).await;
+                for _ in &dexes {
+                    limiter.acquire(2).await;
+                }
+            };
+            let (orders, account, ()) = tokio::join!(orders, account, positions);
+            account.expect("balance must not starve behind open orders");
+            assert!(orders.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_oid_requires_identical_source_and_fields_in_either_order() {
+        let row = json!({"coin":"BTC", "oid":7, "side":"B", "sz":"0.01", "reduceOnly":false});
+        for (field, value) in [
+            ("reduceOnly", json!(true)),
+            ("sz", json!("0.001")),
+            ("coin", json!("ETH")),
+            ("side", json!("A")),
+            ("cloid", json!("0x1234")),
+            ("triggerPx", json!("12")),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            for pair in [json!([row, changed]), json!([changed, row])] {
+                assert!(matches!(
+                    parse_frontend_open_orders(
+                        pair,
+                        &Default::default(),
+                        None,
+                        &mut Default::default()
+                    ),
+                    Err(VenueError::InvalidSnapshot { .. })
+                ));
+            }
+        }
+        let mut seen = Default::default();
+        parse_frontend_open_orders(json!([row]), &Default::default(), None, &mut seen).unwrap();
+        assert!(
+            parse_frontend_open_orders(json!([row]), &Default::default(), Some("xyz"), &mut seen)
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn open_orders_cover_296_dexes_with_depleted_rest_budget() {
         use nautilus_hyperliquid::http::rate_limits::WeightedLimiter;
 
@@ -2046,7 +2153,7 @@ mod tests {
             if dex == Some("dex48") {
                 std::future::pending::<()>().await;
             }
-            Ok(json!([{"coin": "BTC", "oid": 1, "side": "B", "sz": "1"}]))
+            Ok(json!([{"coin": "BTC", "oid": 1 + dex.unwrap()[3..].parse::<u64>().unwrap(), "side": "B", "sz": "1"}]))
         })
         .await
         .unwrap_err();
@@ -2055,7 +2162,7 @@ mod tests {
 
     #[test]
     fn parse_frontend_open_orders_deduplicates_calculates_fills_and_rejects_malformed_payloads() {
-        let mut seen = HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let by_coin = std::collections::HashMap::new();
         let payload = json!([
             {
@@ -2087,7 +2194,7 @@ mod tests {
             }
         ]);
 
-        let parsed = parse_frontend_open_orders(payload, &by_coin, &mut seen).unwrap();
+        let parsed = parse_frontend_open_orders(payload, &by_coin, None, &mut seen).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].venue_order_id, "123456");
         assert_eq!(parsed[0].side, OrderSide::Buy);
@@ -2110,7 +2217,8 @@ mod tests {
         let err = parse_frontend_open_orders(
             json!({ "error": "simulated frontendOpenOrders outage" }),
             &by_coin,
-            &mut HashSet::new(),
+            None,
+            &mut std::collections::HashMap::new(),
         )
         .expect_err("non-array frontendOpenOrders response must error");
         assert!(matches!(err, VenueError::InvalidSnapshot { .. }));

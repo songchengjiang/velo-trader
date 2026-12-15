@@ -674,9 +674,25 @@ impl HyperliquidRawHttpClient {
         let mut attempt = 0_u32;
 
         loop {
-            self.info_limiter.acquire(base_w).await;
+            let response = if matches!(
+                request.request_type,
+                crate::common::enums::HyperliquidInfoRequestType::FrontendOpenOrders
+            ) {
+                self.info_limiter.acquire_open_orders(base_w).await;
+                // Waiting for shared quota is not part of the per-DEX HTTP
+                // deadline. The caller bounds the entire sweep separately.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    self.http_roundtrip_info(request),
+                )
+                .await
+                .map_err(|_| Error::Timeout)?
+            } else {
+                self.info_limiter.acquire(base_w).await;
+                self.http_roundtrip_info(request).await
+            };
 
-            let (e, retry_after_ms) = match self.http_roundtrip_info(request).await {
+            let (e, retry_after_ms) = match response {
                 Ok(response) if response.status.is_success() => {
                     let val: Value =
                         serde_json::from_slice(&response.body).map_err(Error::Serde)?;
@@ -3001,19 +3017,38 @@ impl HyperliquidHttpClient {
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
-        let response = if let Ok(oid) = id.parse::<u64>() {
-            self.info_order_status(user, oid).await?
-        } else if id.starts_with("0x") {
-            self.info_order_status_by_cloid(user, Cloid::from_hex(id).map_err(Error::bad_request)?)
-                .await?
+        let (response, expected_cloid) = if let Ok(oid) = id.parse::<u64>() {
+            (self.info_order_status(user, oid).await?, None)
         } else {
-            let cid =
-                ClientOrderId::new_checked(id).map_err(|e| Error::bad_request(e.to_string()))?;
-            return self.request_order_status_report_by_cloid(user, &cid).await;
+            let cloid = if id.starts_with("0x") {
+                Cloid::from_hex(id).map_err(Error::bad_request)?
+            } else {
+                let cid = ClientOrderId::new_checked(id)
+                    .map_err(|e| Error::bad_request(e.to_string()))?;
+                self.cached_client_order_id_cloid(&cid)
+                    .unwrap_or_else(|| Cloid::from_client_order_id(cid))
+            };
+            (
+                self.info_order_status_by_cloid(user, cloid).await?,
+                Some(cloid.to_hex()),
+            )
         };
         response
             .into_order()
             .map(|entry| {
+                let matches = match expected_cloid {
+                    Some(cloid) => entry
+                        .order
+                        .cloid
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&cloid)),
+                    None => id.parse::<u64>().ok() == Some(entry.order.oid),
+                };
+                if !matches {
+                    return Err(Error::bad_request(
+                        "Order status returned a different order",
+                    ));
+                }
                 self.order_status_report_from_entry(entry, account_id, self.clock.get_time_ns())
             })
             .transpose()

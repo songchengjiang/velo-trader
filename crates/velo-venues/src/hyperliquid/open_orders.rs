@@ -69,8 +69,17 @@ impl SnapshotFeed {
                     });
                     client.send_text(sub.to_string(), None).await.ok()?;
                 }
+                // An ACK without any data isn't coverage. Leave time for REST
+                // fallback inside the four-second initial reconciliation grace.
+                let first_snapshot = Instant::now() + Duration::from_secs(2);
                 while !pending.is_empty() {
-                    let message = messages.recv().await?;
+                    let message = if pending.len() == batch.len() {
+                        tokio::time::timeout_at(first_snapshot, messages.recv())
+                            .await
+                            .ok()??
+                    } else {
+                        messages.recv().await?
+                    };
                     if !message.is_text() {
                         continue;
                     }

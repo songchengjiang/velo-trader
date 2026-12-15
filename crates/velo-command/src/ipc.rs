@@ -121,6 +121,132 @@ where
     decode_frame(&body).map(Some)
 }
 
+// A large history reply is one immutable JSON document, split on byte
+// boundaries. The NUL prefix cannot start a regular JSON frame. Each frame
+// declares the total and its offset so an interrupted stream cannot look complete.
+// Requests, strategy messages and unrelated replies keep the single-frame limit.
+const REPLY_PREFIX: &[u8] = b"\0VR1";
+const PART_HEADER: usize = 12;
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+
+pub async fn write_reply<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    reply: &crate::protocol::Reply,
+) -> Result<(), FrameError> {
+    use crate::protocol::{ExchangeResult, Reply};
+    if !matches!(reply, Reply::CommandResult { result, .. } if matches!(
+        result.exchange, Some(ExchangeResult::OrderHistory(_) | ExchangeResult::Fills(_))
+    )) {
+        return write_frame(stream, reply).await;
+    }
+    let body = serde_json::to_vec(reply).map_err(FrameError::InvalidMessage)?;
+    write_reply_bytes(stream, &body).await
+}
+
+async fn write_reply_bytes<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    body: &[u8],
+) -> Result<(), FrameError> {
+    if body.len() > MAX_REPLY_BYTES {
+        return Err(FrameError::InvalidLength { length: body.len() });
+    }
+    if body.len() <= MAX_FRAME_BYTES {
+        stream.write_all(&frame_header(body.len())?).await?;
+        stream.write_all(body).await?;
+    } else {
+        let mut offset = 0u32;
+        for bytes in body.chunks(MAX_FRAME_BYTES - PART_HEADER) {
+            stream
+                .write_all(&frame_header(bytes.len() + PART_HEADER)?)
+                .await?;
+            stream.write_all(REPLY_PREFIX).await?;
+            stream.write_all(&(body.len() as u32).to_le_bytes()).await?;
+            stream.write_all(&offset.to_le_bytes()).await?;
+            stream.write_all(bytes).await?;
+            offset += bytes.len() as u32;
+        }
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Read every fragment on the same connection before exposing any rows.
+pub async fn read_reply<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Option<crate::protocol::Reply>, FrameError> {
+    read_reply_bytes(stream)
+        .await?
+        .map(|body| decode_frame(&body))
+        .transpose()
+}
+
+async fn read_reply_bytes<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut header = [0; FRAME_HEADER_BYTES];
+    if stream.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut header[1..]).await?;
+    let mut assembled = Vec::new();
+    let mut expected = None;
+    loop {
+        let mut part = vec![0; frame_length(header)?];
+        stream.read_exact(&mut part).await?;
+        if expected.is_none() && !part.starts_with(REPLY_PREFIX) {
+            return Ok(Some(part));
+        }
+        let invalid = || FrameError::InvalidLength { length: part.len() };
+        if !part.starts_with(REPLY_PREFIX) || part.len() <= PART_HEADER {
+            return Err(invalid());
+        }
+        let total = u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(part[8..12].try_into().unwrap()) as usize;
+        if !(MAX_FRAME_BYTES + 1..=MAX_REPLY_BYTES).contains(&total)
+            || *expected.get_or_insert(total) != total
+            || offset != assembled.len()
+            || part.len() - PART_HEADER
+                != (total - assembled.len()).min(MAX_FRAME_BYTES - PART_HEADER)
+        {
+            return Err(invalid());
+        }
+        assembled.extend_from_slice(&part[PART_HEADER..]);
+        if assembled.len() == total {
+            return Ok(Some(assembled));
+        }
+        stream.read_exact(&mut header).await?;
+    }
+}
+
+#[tokio::test]
+async fn reply_fragments_round_trip_and_reject_truncation_or_reordering() {
+    for size in [
+        MAX_FRAME_BYTES,
+        MAX_FRAME_BYTES + 1,
+        MAX_FRAME_BYTES * 3 + 8,
+    ] {
+        let body = vec![b'x'; size];
+        let mut wire = vec![];
+        write_reply_bytes(&mut wire, &body).await.unwrap();
+        assert_eq!(
+            read_reply_bytes(&mut wire.as_slice())
+                .await
+                .unwrap()
+                .unwrap(),
+            body
+        );
+        assert!(
+            read_reply_bytes(&mut &wire[..wire.len() - 1])
+                .await
+                .is_err()
+        );
+        if size > MAX_FRAME_BYTES {
+            wire[FRAME_HEADER_BYTES + MAX_FRAME_BYTES + FRAME_HEADER_BYTES + 8] ^= 1;
+            assert!(read_reply_bytes(&mut wire.as_slice()).await.is_err());
+        }
+    }
+}
+
 /// Reads one message from a blocking stream. `None` means EOF at a frame boundary.
 pub fn read_frame_sync<R: io::Read, T: DeserializeOwned>(
     stream: &mut R,

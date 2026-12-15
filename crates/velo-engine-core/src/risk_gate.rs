@@ -20,7 +20,7 @@ use std::{
 };
 
 use nautilus_common::cache::Cache;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4};
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, TradingState},
@@ -245,6 +245,10 @@ pub trait OpeningGate: fmt::Debug + Send + Sync {
 
     /// Opens the gate on its current generation.
     fn open(&self);
+
+    fn account_snapshot_current(&self) -> bool {
+        true
+    }
 }
 
 /// Venue-agnostic TWAP history status row consumed by [`RiskAdmissionGate`] reconciliation.
@@ -565,6 +569,7 @@ struct RiskGateState {
     /// authoritative account-wide open-order reconciliation.
     orphan_open_order_count: u32,
     account_orders: AccountOrdersSnapshot,
+    account_gate: Option<Arc<dyn OpeningGate>>,
     /// Independent latch armed whenever external orphan open orders exist or authoritative live
     /// open-order reconciliation has not yet succeeded (NEVER bypassed when exposure limits are
     /// unset or DB is fresh).
@@ -615,6 +620,7 @@ impl Default for RiskGateState {
             twap_reconcile_required: false,
             orphan_open_order_count: 0,
             account_orders: AccountOrdersSnapshot::default(),
+            account_gate: None,
             orphan_reconcile_required: false,
             price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET),
             owner_epoch: 1,
@@ -925,11 +931,27 @@ impl RiskAdmissionGate {
         settings.max_market_exposure.is_some() || settings.max_account_exposure.is_some()
     }
 
+    fn stale_connection(guard: &RiskGateState) -> bool {
+        guard
+            .account_gate
+            .as_ref()
+            .is_some_and(|gate| !gate.account_snapshot_current())
+    }
+
+    /// Match admission and the final writer check, even before the async watcher wakes.
+    pub fn bind_account_gate(&self, gate: Arc<dyn OpeningGate>) {
+        self.state
+            .lock()
+            .expect("risk gate state poisoned")
+            .account_gate = Some(gate);
+    }
+
     fn opening_blocked_locked(guard: &RiskGateState) -> bool {
         guard.config_update_in_progress
             || Self::is_paused_locked(guard)
             || guard.restored_reconcile_required
             || guard.startup_intent_cleanup_blocked
+            || Self::stale_connection(guard)
             || guard.orphan_reconcile_required
             || guard.orphan_open_order_count > 0
             || guard.nuke_in_progress
@@ -965,7 +987,7 @@ impl RiskAdmissionGate {
                 ),
             ));
         }
-        if guard.orphan_reconcile_required {
+        if guard.orphan_reconcile_required || Self::stale_connection(guard) {
             return Err(CommandError::new(
                 "reconciliation_required",
                 "Account open-order reconciliation has not completed; opening orders are blocked until venue open orders reconcile.",
@@ -1066,7 +1088,9 @@ impl RiskAdmissionGate {
     #[must_use]
     pub fn orphan_reconcile_required(&self) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
-        guard.orphan_reconcile_required || guard.orphan_open_order_count > 0
+        Self::stale_connection(&guard)
+            || guard.orphan_reconcile_required
+            || guard.orphan_open_order_count > 0
     }
 
     fn pending_resume_still_latest_locked(guard: &RiskGateState, pending: PendingResume) -> bool {
@@ -1480,6 +1504,24 @@ impl RiskAdmissionGate {
         paused: bool,
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<PreparedPauseTransition, CommandError> {
+        self.prepare_pause_transition(paused, risk_engine, false)
+    }
+
+    /// Only the durable pause bit may be lifted for a parked parent. All
+    /// reconciliation latches still participate in the deferred transition.
+    pub fn prepare_parked_resume(
+        &self,
+        risk_engine: &Rc<RefCell<RiskEngine>>,
+    ) -> Result<PreparedPauseTransition, CommandError> {
+        self.prepare_pause_transition(false, Some(risk_engine), true)
+    }
+
+    fn prepare_pause_transition(
+        &self,
+        paused: bool,
+        risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
+        parked: bool,
+    ) -> Result<PreparedPauseTransition, CommandError> {
         let issue_seq = {
             let mut guard = self.state.lock().expect("risk gate state poisoned");
             if !paused {
@@ -1498,7 +1540,7 @@ impl RiskAdmissionGate {
                         ),
                     ));
                 }
-                if guard.orphan_reconcile_required {
+                if guard.orphan_reconcile_required && !parked {
                     return Err(CommandError::new(
                         "reconciliation_required",
                         "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
@@ -2178,8 +2220,7 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_market_exposure {
-            let (observed, mut active_cids) =
-                observed_market_exposure(cache, instrument_id, &guard);
+            let (observed, mut active_cids) = observed_market_exposure(cache, instrument_id, guard);
             active_cids.insert(client_order_id);
             let reserved =
                 compute_total_reserved_exposure(guard, cache, &active_cids, instrument_id, None)?;
@@ -2198,7 +2239,7 @@ impl RiskAdmissionGate {
         }
 
         if let Some(limit) = settings.max_account_exposure {
-            let (observed, mut active_cids) = observed_account_exposure(cache, &guard)?;
+            let (observed, mut active_cids) = observed_account_exposure(cache, guard)?;
             active_cids.insert(client_order_id);
             let reserved =
                 compute_total_account_reserved_exposure(guard, cache, &active_cids, None)?;
@@ -2925,7 +2966,7 @@ impl RiskAdmissionGate {
     pub fn apply_account_snapshot(
         &self,
         cache: &Cache,
-        started: UnixNanos,
+        cursor: AccountOrderCursor,
         orders: Vec<OrderStatusReport>,
         positions: Option<AccountPositionSync>,
     ) -> bool {
@@ -2962,10 +3003,7 @@ impl RiskAdmissionGate {
                 }
                 guard.twap_reconcile_required = false;
             }
-            guard.account_orders = AccountOrdersSnapshot {
-                started: Some(started),
-                orders,
-            };
+            guard.account_orders = AccountOrdersSnapshot { cursor, orders };
             guard.orphan_open_order_count = 0;
             guard.orphan_reconcile_required = false;
             Self::opening_blocked_locked(&guard)
@@ -3069,7 +3107,8 @@ impl RiskAdmissionGate {
     #[must_use]
     pub fn account_reconcile_blocking(&self) -> bool {
         let guard = self.state.lock().expect("risk gate state poisoned");
-        guard.restored_reconcile_required
+        Self::stale_connection(&guard)
+            || guard.restored_reconcile_required
             || guard.startup_intent_cleanup_blocked
             || guard.orphan_reconcile_required
             || guard.orphan_open_order_count > 0
@@ -3992,17 +4031,39 @@ fn compute_parent_algo_exposure_best_effort(
         .fold(Decimal::ZERO, |acc, v| acc + v)
 }
 
-/// A successful snapshot replaces all older accepted orders, including orders now absent.
-/// Leave submissions without a venue ID and newer execution events in the execution cache.
+/// Local order versions at the start of an account read. The execution engine appends
+/// an event to the order before notifying the strategy (including reservation release).
+/// Exchange timestamps can repeat, arrive out of order, or predate this process.
+#[derive(Debug, Default, Clone)]
+pub struct AccountOrderCursor(HashMap<ClientOrderId, (VenueOrderId, usize)>);
+
+impl AccountOrderCursor {
+    #[must_use]
+    pub fn capture(cache: &Cache) -> Self {
+        Self(
+            cache
+                .orders_open(None, None, None, None, None)
+                .into_iter()
+                .filter_map(|o| Some((o.client_order_id(), (o.venue_order_id()?, o.event_count()))))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct AccountOrdersSnapshot {
-    started: Option<UnixNanos>,
+    cursor: AccountOrderCursor,
     orders: Vec<OrderStatusReport>,
 }
 
 impl AccountOrdersSnapshot {
     fn use_cached(&self, order: &OrderAny) -> bool {
-        order.venue_order_id().is_none() || self.started.is_none_or(|ts| order.ts_last() > ts)
+        self.cursor
+            .0
+            .get(&order.client_order_id())
+            .is_none_or(|&(oid, version)| {
+                order.venue_order_id() != Some(oid) || order.event_count() != version
+            })
     }
 
     fn current<'a>(
@@ -4016,10 +4077,17 @@ impl AccountOrdersSnapshot {
             }
             !cache
                 .client_order_id(&row.venue_order_id)
+                .or(row.client_order_id.as_ref())
                 .and_then(|cid| cache.order(cid))
                 .is_some_and(|order| {
                     order.instrument_id() == row.instrument_id
-                        && order.venue_order_id() == Some(row.venue_order_id)
+                        && order.account_id() == Some(row.account_id)
+                        && (order.venue_order_id() == Some(row.venue_order_id)
+                            || self
+                                .cursor
+                                .0
+                                .get(&order.client_order_id())
+                                .is_some_and(|(oid, _)| *oid == row.venue_order_id))
                         && self.use_cached(&order)
                 })
         })
@@ -5518,13 +5586,13 @@ mod tests {
                 };
                 assert!(!gate.apply_account_snapshot(
                     &cache,
-                    UnixNanos::from(30),
+                    AccountOrderCursor::capture(&cache),
                     vec![],
                     Some(sync(Decimal::ONE))
                 ));
                 assert!(gate.apply_account_snapshot(
                     &cache,
-                    UnixNanos::from(31),
+                    AccountOrderCursor::capture(&cache),
                     vec![],
                     Some(sync(Decimal::TWO))
                 ));
@@ -5568,6 +5636,51 @@ mod tests {
     }
 
     #[test]
+    fn accepted_during_or_after_snapshot_is_counted_once_even_with_old_exchange_time() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        for market in [true, false] {
+            for during in [true, false] {
+                let mut cache = Cache::default();
+                let gate = RiskAdmissionGate::in_memory_with_settings(AccountRiskSettings {
+                    max_market_exposure: market.then_some(Decimal::from(1001)),
+                    max_account_exposure: (!market).then_some(Decimal::from(1001)),
+                    ..Default::default()
+                });
+                let before = AccountOrderCursor::capture(&cache);
+                if !during {
+                    assert!(gate.apply_account_snapshot(&cache, before.clone(), vec![], None));
+                }
+                let cid = cache_test_order(&mut cache, id);
+                if during {
+                    let row = account_order(id, "V-RESTORE", "50000", "0.0200", "0.0100")
+                        .with_client_order_id(cid);
+                    assert!(gate.apply_account_snapshot(&cache, before, vec![row], None));
+                }
+                gate.release(&cid);
+                let rows =
+                    gate.open_order_reports(&cache, AccountId::from("HYPERLIQUID-001"), None);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].filled_qty.as_decimal(), Decimal::ZERO);
+                let order = |cid: &str| ProposedRiskOrder {
+                    client_order_id: ClientOrderId::from(cid),
+                    instrument_id: id,
+                    reduce_only: false,
+                    notional: Some(Decimal::ONE),
+                };
+                gate.admit(&cache, &[order("ONE")]).unwrap();
+                assert_eq!(
+                    gate.admit(&cache, &[order("TWO")]).unwrap_err().code,
+                    if market {
+                        "risk_market_limit"
+                    } else {
+                        "risk_account_limit"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_replaces_cached_copy_in_both_limits_and_clears_on_cancel() {
         let mut cache = Cache::default();
         let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
@@ -5580,7 +5693,12 @@ mod tests {
         let account = AccountId::from("HYPERLIQUID-001");
         let row =
             account_order(id, "V-RESTORE", "50000", "0.0200", "0.0100").with_client_order_id(cid);
-        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(22), vec![row], None));
+        assert!(gate.apply_account_snapshot(
+            &cache,
+            AccountOrderCursor::capture(&cache),
+            vec![row],
+            None
+        ));
         let reports = gate.open_order_reports(&cache, account, None);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].filled_qty, Quantity::from("0.0100"));
@@ -5593,11 +5711,16 @@ mod tests {
         };
         gate.admit(&cache, &[proposed("FIRST", 600)]).unwrap();
         assert!(gate.admit(&cache, &[proposed("SECOND", 1)]).is_err());
-        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(23), vec![], None));
+        assert!(gate.apply_account_snapshot(
+            &cache,
+            AccountOrderCursor::capture(&cache),
+            vec![],
+            None
+        ));
         assert!(gate.open_order_reports(&cache, account, None).is_empty());
         gate.admit(&cache, &[proposed("NEW", 500)]).unwrap();
         // A stream acceptance newer than the snapshot is still visible.
-        assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(20), vec![], None));
+        assert!(gate.apply_account_snapshot(&cache, AccountOrderCursor::default(), vec![], None));
         assert_eq!(gate.open_order_reports(&cache, account, None).len(), 1);
     }
 
@@ -5622,7 +5745,7 @@ mod tests {
             gate.set_orphan_reconcile_required(true);
             assert!(gate.apply_account_snapshot(
                 &cache,
-                UnixNanos::from(22),
+                AccountOrderCursor::capture(&cache),
                 vec![row.clone()],
                 None
             ));
@@ -5641,12 +5764,17 @@ mod tests {
             );
             assert!(gate.apply_account_snapshot(
                 &cache,
-                UnixNanos::from(23),
+                AccountOrderCursor::capture(&cache),
                 vec![row.clone().with_reduce_only(true)],
                 None
             ));
             gate.admit(&cache, &[order]).unwrap();
-            assert!(gate.apply_account_snapshot(&cache, UnixNanos::from(24), vec![], None));
+            assert!(gate.apply_account_snapshot(
+                &cache,
+                AccountOrderCursor::capture(&cache),
+                vec![],
+                None
+            ));
             assert!(
                 gate.open_order_reports(&cache, row.account_id, None)
                     .is_empty()

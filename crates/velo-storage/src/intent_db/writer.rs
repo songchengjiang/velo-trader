@@ -102,8 +102,10 @@ pub(super) enum DbCommand {
         backup_path: String,
         reply: SyncSender<anyhow::Result<()>>,
     },
-    ClearRestoredReconcile {
-        reply: SyncSender<anyhow::Result<()>>,
+    SetRestoredReconcile {
+        required: bool,
+        current: Box<dyn FnOnce() -> bool + Send>,
+        reply: SyncSender<anyhow::Result<bool>>,
     },
     UpsertNukeTask {
         seq: u64,
@@ -852,21 +854,34 @@ fn execute_single_cmd(
             }
             let _ = reply.send(res);
         }
-        DbCommand::ClearRestoredReconcile { reply } => {
-            let res = conn
-                .execute(
-                    "UPDATE db_meta SET restored_requires_reconcile = 0 WHERE id = 1",
-                    [],
-                )
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
+        DbCommand::SetRestoredReconcile {
+            required,
+            current,
+            reply,
+        } => {
+            let res = (|| -> anyhow::Result<bool> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE db_meta SET restored_requires_reconcile = ?1 WHERE id = 1",
+                    [required],
+                )?;
+                if !current() {
+                    // A stale snapshot is not a storage fault. Roll back without
+                    // changing the health cache or advertising a durable clear.
+                    tx.rollback()?;
+                    return Ok(false);
+                }
+                tx.commit()?;
+                Ok(true)
+            })();
             match &res {
-                Ok(()) => {
+                Ok(true) => {
                     health.writable.store(true, Ordering::Release);
                     if let Some(n) = checkpoint_notifier {
                         n.note_commits(1);
                     }
                 }
+                Ok(false) => {}
                 Err(_) => health.writable.store(false, Ordering::Release),
             }
             let _ = reply.send(res);

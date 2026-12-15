@@ -177,9 +177,12 @@ impl LiveNodeHost {
         }
 
         if let Some(gate) = &registration.opening_gate {
-            risk_gate.register_opening_gate(crate::engine_adapters::VenueOpeningGate::into_arc(
-                gate.clone(),
-            ));
+            let adapter = crate::engine_adapters::VenueOpeningGate::into_arc(gate.clone());
+            if let Some(connection) = &registration.connection_gate {
+                gate.bind_account_connection(connection);
+                risk_gate.bind_account_gate(adapter.clone());
+            }
+            risk_gate.register_opening_gate(adapter);
         }
 
         let node_handle = node.handle();

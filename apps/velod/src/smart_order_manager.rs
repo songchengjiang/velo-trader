@@ -23,9 +23,8 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, OrderStatus, PositionSide},
+    enums::{OrderSide, OrderStatus},
     events::OrderEventAny,
     identifiers::{ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
@@ -732,25 +731,16 @@ impl SmartOrderManager {
             Err(_) => ctx.cache.borrow().quote(&inst_id).copied(),
         };
 
-        let (avail_balance, open_pos, ts_now) = {
-            let cache = ctx.cache.borrow();
-            let avail = cache
-                .account_for_venue(&inst_id.venue)
-                .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-                .map(|m| m.as_decimal());
-            let pos = cache
-                .positions_open(None, Some(&inst_id), None, None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    (side, p.quantity.as_decimal().abs())
-                });
-            (avail, pos, get_atomic_clock_realtime().get_time_ns())
-        };
+        use velo_command::dsl::{Action, Unit};
+        let percent = matches!(&command.action, Action::Chase { amount, .. } | Action::Swarm { amount, .. } | Action::Twap { amount, .. } if amount.unit == Unit::Percent);
+        let sizing = ctx
+            .sizing_inputs(
+                &instrument,
+                None,
+                percent && !command.reduce_only,
+                percent && command.reduce_only,
+            )
+            .await?;
 
         let plan_ctx = PlanContext {
             trader_id: ctx.trader_id,
@@ -758,9 +748,9 @@ impl SmartOrderManager {
             instrument: &instrument,
             quote,
             mark_price: None,
-            available_quote_balance: avail_balance,
-            open_position_qty: open_pos,
-            ts_init: ts_now,
+            available_quote_balance: sizing.balance,
+            open_position_qty: sizing.position,
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
         };
 
         let now_ms = self.now_ms();

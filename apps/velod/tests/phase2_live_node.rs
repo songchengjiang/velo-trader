@@ -62,6 +62,8 @@ use velod::{
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
 
+#[path = "phase2_live_node/account_sync.rs"]
+mod account_sync;
 #[path = "phase2_live_node/native_twap.rs"]
 mod native_twap;
 
@@ -81,6 +83,9 @@ struct MockOpenOrder {
 
 #[derive(Default)]
 struct MockVenueState {
+    requests: Mutex<Vec<String>>,
+    cash: AtomicU64,
+    order_event_ms: AtomicU64,
     l2_override: Mutex<Option<Value>>,
     hold_twap_reply: AtomicBool,
     twap_received: Notify,
@@ -98,6 +103,7 @@ struct MockVenueState {
     received_actions: Mutex<Vec<Value>>,
     open_orders: Mutex<Vec<MockOpenOrder>>,
     position_szi: Mutex<String>,
+    malformed_position: AtomicBool,
     leverage: AtomicU64,
     verify_sqlite_on_order: Mutex<Option<std::path::PathBuf>>,
     verify_sqlite_min_intents_on_order: AtomicU64,
@@ -147,6 +153,9 @@ impl MockVenueState {
     fn new() -> Arc<Self> {
         let (tx, _) = tokio::sync::broadcast::channel(32);
         Arc::new(Self {
+            requests: Mutex::new(vec![]),
+            cash: AtomicU64::new(100000),
+            order_event_ms: AtomicU64::new(1_700_000_000_000),
             l2_override: Mutex::new(None),
             hold_twap_reply: AtomicBool::new(false),
             twap_received: Notify::new(),
@@ -164,6 +173,7 @@ impl MockVenueState {
             received_actions: Mutex::new(Vec::new()),
             open_orders: Mutex::new(Vec::new()),
             position_szi: Mutex::new("0.1".to_owned()),
+            malformed_position: AtomicBool::new(false),
             leverage: AtomicU64::new(5),
             verify_sqlite_on_order: Mutex::new(None),
             verify_sqlite_min_intents_on_order: AtomicU64::new(0),
@@ -262,6 +272,11 @@ async fn spawn_mock_http_server(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                state.requests.lock().unwrap().push(format!(
+                    "{}:{}",
+                    req_type,
+                    req_json["dex"].as_str().unwrap_or("default")
+                ));
                 let delay_ms = state.info_delay_ms.load(Ordering::SeqCst);
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -386,6 +401,9 @@ async fn spawn_mock_http_server(
                         }
                         Value::Array(list)
                     }
+                    "clearinghouseState" if state.malformed_position.load(Ordering::SeqCst) => {
+                        json!({"assetPositions":"bad"})
+                    }
                     "clearinghouseState" => {
                         state
                             .clearinghouse_http_count
@@ -430,38 +448,38 @@ async fn spawn_mock_http_server(
                                 "assetPositions": asset_positions,
                                 "crossMaintenanceMarginUsed": "0.0",
                                 "crossMarginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "marginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "time": 1_700_000_000_000u64,
-                                "withdrawable": "100000.0"
+                                "withdrawable": state.cash.load(Ordering::SeqCst).to_string()
                             })
                         } else if req_dex.is_some_and(|d| d.starts_with("hip")) {
                             json!({
                                 "assetPositions": [],
                                 "crossMaintenanceMarginUsed": "0.0",
                                 "crossMarginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "marginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "time": 1_700_000_000_000u64,
-                                "withdrawable": "100000.0"
+                                "withdrawable": state.cash.load(Ordering::SeqCst).to_string()
                             })
                         } else if req_dex == Some("xyz") {
                             let should_fail = state
@@ -501,19 +519,19 @@ async fn spawn_mock_http_server(
                                     "assetPositions": asset_positions,
                                     "crossMaintenanceMarginUsed": "0.0",
                                     "crossMarginSummary": {
-                                        "accountValue": "100000.0",
+                                        "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                         "totalMarginUsed": "0.0",
                                         "totalNtlPos": "0.0",
-                                        "totalRawUsd": "100000.0"
+                                        "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                     },
                                     "marginSummary": {
-                                        "accountValue": "100000.0",
+                                        "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                         "totalMarginUsed": "0.0",
                                         "totalNtlPos": "0.0",
-                                        "totalRawUsd": "100000.0"
+                                        "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                     },
                                     "time": 1_700_000_000_000u64,
-                                    "withdrawable": "100000.0"
+                                    "withdrawable": state.cash.load(Ordering::SeqCst).to_string()
                                 })
                             }
                         } else {
@@ -554,19 +572,19 @@ async fn spawn_mock_http_server(
                                 "assetPositions": asset_positions,
                                 "crossMaintenanceMarginUsed": "0.0",
                                 "crossMarginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "marginSummary": {
-                                    "accountValue": "100000.0",
+                                    "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                     "totalMarginUsed": "0.0",
                                     "totalNtlPos": "0.0",
-                                    "totalRawUsd": "100000.0"
+                                    "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                 },
                                 "time": 1_700_000_000_000u64,
-                                "withdrawable": "100000.0"
+                                "withdrawable": state.cash.load(Ordering::SeqCst).to_string()
                             })
                         }
                     }
@@ -600,6 +618,9 @@ async fn spawn_mock_http_server(
                                 .collect();
                             Value::Array(arr)
                         }
+                    }
+                    "spotClearinghouseState" if state.cash.load(Ordering::SeqCst) == 0 => {
+                        json!({"balances":"invalid"})
                     }
                     "spotClearinghouseState" => json!({
                         "balances": []
@@ -726,7 +747,7 @@ async fn spawn_mock_http_server(
                                 "value": state.leverage.load(Ordering::Relaxed)
                             },
                             "maxTradeSzs": ["10.0", "10.0"],
-                            "availableToTrade": ["100000.0", "100000.0"],
+                            "availableToTrade": [state.cash.load(Ordering::SeqCst).to_string(), state.cash.load(Ordering::SeqCst).to_string()],
                             "markPx": mark_px
                         })
                     }
@@ -841,19 +862,19 @@ async fn spawn_mock_ws_server(
                                         "assetPositions": positions,
                                         "crossMaintenanceMarginUsed": "0.0",
                                         "crossMarginSummary": {
-                                            "accountValue": "100000.0",
+                                            "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                             "totalMarginUsed": "0.0",
                                             "totalNtlPos": "0.0",
-                                            "totalRawUsd": "100000.0"
+                                            "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                         },
                                         "marginSummary": {
-                                            "accountValue": "100000.0",
+                                            "accountValue": state.cash.load(Ordering::SeqCst).to_string(),
                                             "totalMarginUsed": "0.0",
                                             "totalNtlPos": "0.0",
-                                            "totalRawUsd": "100000.0"
+                                            "totalRawUsd": state.cash.load(Ordering::SeqCst).to_string()
                                         },
                                         "time": 1_700_000_000_000u64,
-                                        "withdrawable": "100000.0"
+                                        "withdrawable": state.cash.load(Ordering::SeqCst).to_string()
                                     })
                                 };
 
@@ -1241,7 +1262,7 @@ async fn spawn_mock_ws_server(
                                             "limitPx": limit_px,
                                             "sz": sz,
                                             "oid": oid,
-                                            "timestamp": 1_700_000_000_000u64,
+                                            "timestamp": state.order_event_ms.load(Ordering::SeqCst),
                                             "origSz": sz,
                                         });
                                         if let Some(ref c) = cloid {
@@ -1250,7 +1271,7 @@ async fn spawn_mock_ws_server(
                                         updates.push(json!({
                                             "order": order_obj,
                                             "status": "open",
-                                            "statusTimestamp": 1_700_000_000_000u64
+                                            "statusTimestamp": state.order_event_ms.load(Ordering::SeqCst)
                                         }));
                                     }
                                     if !updates.is_empty() {
@@ -1712,7 +1733,7 @@ fn check_cancel_all_reports_confirmed_rejected_unknown_and_unsent_orders() {
                     now,
                     None,
                 ));
-                let status = parse_command(&format!("query order {}", rejected.venue_order_id)).unwrap();
+                let status = parse_command(&format!("query ledger order {}", rejected.venue_order_id)).unwrap();
                 let result = ctx.execute_manual_command(&status, Some("BTC")).await.unwrap();
                 assert!(matches!(result.exchange, Some(ExchangeResult::OrderStatus(Some(report))) if report.order_status == OrderStatus::Filled));
                 state.open_orders.lock().unwrap().retain(|order| order.oid != state.reject_cancel_oid.load(Ordering::Relaxed));
@@ -1815,7 +1836,7 @@ async fn check_cancel_all_after_terminal_event(
     let cid = placed.client_order_id.unwrap();
     let oid = placed.venue_order_id.as_str().parse().unwrap();
     let strategy_id = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
-    let query = parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+    let query = parse_command(&format!("query ledger order {}", placed.venue_order_id)).unwrap();
     let wait_for_status = async |expected| {
         timeout(Duration::from_secs(3), async {
             loop {
@@ -2023,8 +2044,8 @@ fn check_amend_size_targets_leaves_after_partial_fill() {
                     None,
                 );
                 ctx.exec_engine.borrow_mut().reconcile_fill_report(&fill);
-                let query =
-                    parse_command(&format!("query order {}", placed.venue_order_id)).unwrap();
+                let query = parse_command(&format!("query ledger order {}", placed.venue_order_id))
+                    .unwrap();
                 let result = ctx
                     .execute_manual_command(&query, Some("BTC"))
                     .await
@@ -2361,8 +2382,8 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
             );
             assert_eq!(unresolved.await.unwrap_err().code, "order_outcome_unknown");
 
-            // Reconcile the deliberately unanswered submission before the shutdown checks.
-            let query = parse_command("query history for BTC").unwrap();
+            // Unacknowledged submissions exist only in the local ledger.
+            let query = parse_command("query ledger history for BTC").unwrap();
             let history = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
             let Some(ExchangeResult::OrderHistory(orders)) = history.exchange else {
                 panic!("expected order history");
@@ -2376,7 +2397,7 @@ fn live_node_manual_desk_order_risk_halt_restart_and_disconnect_denial() {
                 OrderCanceled::new(ctx.trader_id, StrategyId::from(MANUAL_DESK_STRATEGY_ID), pending.instrument_id,
                     cid, UUID4::new(), now, now, true, None, Some(pending.account_id), None),
             ))).unwrap();
-            let query = parse_command(&format!("query order {cid}")).unwrap();
+            let query = parse_command(&format!("query ledger order {cid}")).unwrap();
             timeout(Duration::from_secs(3), async {
                 loop {
                     let result = ctx.execute_manual_command(&query, Some("BTC")).await.unwrap();
@@ -3634,6 +3655,11 @@ fn live_manual_close_all_reconciles_a_filled_ioc_marker_with_a_canceled_remainde
             assert!(open.is_empty(), "terminal IOC still open: {open:?}");
 
             let fills = parse_command("query fills for BTC").unwrap();
+            let direct = ctx.execute_manual_command(&fills, None).await.unwrap();
+            assert!(
+                matches!(direct.exchange, Some(ExchangeResult::Fills(rows)) if rows.is_empty())
+            );
+            let fills = parse_command("query ledger fills for BTC").unwrap();
             let result = ctx.execute_manual_command(&fills, None).await.unwrap();
             let Some(ExchangeResult::Fills(fills)) = result.exchange else {
                 panic!("expected fills, got: {result:?}");
@@ -6704,7 +6730,7 @@ fn twap_reconcile_failure_surfaces_waiting_status_blocks_openings_and_self_recov
                 .execute_manual_command(&open_cmd, Some("BTC"))
                 .await
                 .expect_err("opening order must be refused while TWAP reconcile is incomplete");
-            assert_eq!(err.code, "risk_market_limit", "got: {err:?}");
+            assert_eq!(err.code, "reconciliation_required", "got: {err:?}");
 
             let reduce_cmd = parse_command("limit sell 0.01 at 51000 reduce").unwrap();
             ctx.execute_manual_command(&reduce_cmd, Some("BTC"))

@@ -2028,7 +2028,7 @@ fn resolve_offset_price(
     instrument.try_make_price_from_decimal(raw).map_err(invalid)
 }
 
-fn resolve_quantity(
+pub fn resolve_quantity(
     ctx: &PlanContext<'_>,
     expr: &Expr,
     price: Price,

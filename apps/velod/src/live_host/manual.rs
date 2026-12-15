@@ -46,7 +46,82 @@ use super::{
     denial_reason_to_cmd, instrument_to_info, venue_err_to_cmd,
 };
 
+pub(crate) struct SizingInputs {
+    pub balance: Option<Decimal>,
+    pub position: Option<(OrderSide, Decimal)>,
+    pub position_id: Option<nautilus_model::identifiers::PositionId>,
+}
+
 impl LiveNodeContext {
+    /// Read only required venue inputs. A strategy can reduce at most its own
+    /// same-side position, even if other clients hold more on this market.
+    pub(crate) async fn sizing_inputs(
+        &self,
+        instrument: &InstrumentAny,
+        strategy: Option<StrategyId>,
+        refresh_balance: bool,
+        refresh_position: bool,
+    ) -> Result<SizingInputs, CommandError> {
+        let currency = instrument.quote_currency();
+        let balance = if self.live_execution_enabled && refresh_balance {
+            let state = self.query_account().await?;
+            Some(
+                state
+                    .balances
+                    .iter()
+                    .find(|b| b.currency == currency)
+                    .ok_or_else(|| {
+                        CommandError::new("invalid_snapshot", format!("Missing {currency} balance"))
+                    })?
+                    .free
+                    .as_decimal(),
+            )
+        } else {
+            self.cache
+                .borrow()
+                .account(&self.account_id)
+                .and_then(|acc| acc.balance_free(Some(currency)))
+                .map(|m| m.as_decimal())
+        };
+        let local = self
+            .cache
+            .borrow()
+            .positions_open(None, Some(&instrument.id()), strategy.as_ref(), None, None)
+            .into_iter()
+            .find(|p| !p.quantity.is_zero())
+            .map(|p| {
+                let side = if p.side == PositionSide::Short {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                };
+                ((side, p.quantity.as_decimal().abs()), p.id)
+            });
+        let mut position = local.map(|(qty, _)| qty);
+        if self.live_execution_enabled && refresh_position {
+            let actual = self
+                .close_targets(Some(instrument))
+                .await?
+                .into_iter()
+                .next()
+                .map(|(_, side, qty)| (side, qty));
+            position = if strategy.is_some() {
+                position
+                    .zip(actual)
+                    .and_then(|((side, owned), (net_side, net))| {
+                        (side == net_side).then_some((side, owned.min(net)))
+                    })
+            } else {
+                actual
+            };
+        }
+        Ok(SizingInputs {
+            balance,
+            position,
+            position_id: local.map(|(_, id)| id),
+        })
+    }
+
     /// Executes a manual CLI command against `LiveNode` (`VeloManualDesk`, `Cache`, `Portfolio`,
     /// `RiskAdmissionGate`, and `VenueExtension`), never holding any `RefCell` across `.await`.
     pub async fn execute_manual_command(
@@ -108,7 +183,7 @@ impl LiveNodeContext {
                         ),
                     ));
                 }
-                if self.risk_gate.orphan_reconcile_required() {
+                if self.risk_gate.orphan_reconcile_required() && !self.can_defer_parked_resume() {
                     return Err(CommandError::new(
                         "reconciliation_required",
                         "Venue open-order orphan reconciliation has not completed; cannot resume opening orders while reconciliation is pending.",
@@ -211,6 +286,29 @@ impl LiveNodeContext {
                             self.pending_orders_async().await,
                         ));
                     }
+                    "ledger order" | "ledger history" | "ledger fills" => {
+                        let scope = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?
+                            .map(|i| i.id());
+                        result.exchange = Some(match target.as_str() {
+                            "ledger order" => {
+                                let id = order_id.as_deref().ok_or_else(|| {
+                                    CommandError::new("invalid_argument", "Order ID required")
+                                })?;
+                                ExchangeResult::OrderStatus(
+                                    self.query_order_from_cache(id)
+                                        .filter(|r| scope.is_none_or(|id| id == r.instrument_id)),
+                                )
+                            }
+                            "ledger history" => ExchangeResult::OrderHistory(
+                                self.query_order_history_from_cache(scope),
+                            ),
+                            _ => ExchangeResult::Fills(
+                                self.query_fills_from_cache(scope, *start_ms, *end_ms),
+                            ),
+                        });
+                    }
                     "fills" => {
                         let inst = effective_inst
                             .map(|q| self.resolve_instrument(q))
@@ -272,7 +370,11 @@ impl LiveNodeContext {
                         let id_str = order_id.as_deref().ok_or_else(|| {
                             CommandError::new("invalid_argument", "Order ID required")
                         })?;
-                        let report = self.query_order_status(id_str).await?;
+                        let scope = effective_inst
+                            .map(|q| self.resolve_instrument(q))
+                            .transpose()?
+                            .map(|i| i.id());
+                        let report = self.query_order_status(id_str, scope).await?;
                         result.exchange = Some(ExchangeResult::OrderStatus(report));
                     }
                     "leverage" => {
@@ -487,14 +589,46 @@ impl LiveNodeContext {
                 randomize,
             } => {
                 let inst = self.resolve_instrument(instrument_query.unwrap_or("BTC"))?;
-                let lit = amount
-                    .literal()
-                    .ok_or_else(|| CommandError::new("invalid_input", "TWAP amount required"))?;
-                let qty_dec = Decimal::from_str_exact(lit)
-                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
-                let qty = inst
-                    .try_make_qty_from_decimal(qty_dec, Some(true))
-                    .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                let qty = if matches!(amount.unit, Unit::Percent | Unit::QuoteAmount) {
+                    let quote = self.query_quote(&inst).await?;
+                    let percent = amount.unit == Unit::Percent;
+                    let sizing = self
+                        .sizing_inputs(
+                            &inst,
+                            None,
+                            percent && !command.reduce_only,
+                            percent && command.reduce_only,
+                        )
+                        .await?;
+                    let ctx = PlanContext {
+                        trader_id: self.trader_id,
+                        strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        instrument: &inst,
+                        quote: Some(quote),
+                        mark_price: None,
+                        available_quote_balance: sizing.balance,
+                        open_position_qty: sizing.position,
+                        ts_init: get_atomic_clock_realtime().get_time_ns(),
+                    };
+                    crate::order_planner::resolve_quantity(
+                        &ctx,
+                        amount,
+                        if *side == OrderSide::Buy {
+                            quote.ask_price
+                        } else {
+                            quote.bid_price
+                        },
+                        command.reduce_only,
+                    )?
+                } else {
+                    let lit = amount.literal().ok_or_else(|| {
+                        CommandError::new("invalid_input", "TWAP amount required")
+                    })?;
+                    let qty_dec = Decimal::from_str_exact(lit)
+                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))?;
+                    inst.try_make_qty_from_decimal(qty_dec, Some(true))
+                        .map_err(|e| CommandError::new("invalid_input", e.to_string()))?
+                };
                 let placed = self
                     .execute_native_twap(
                         &inst,
@@ -581,6 +715,7 @@ impl LiveNodeContext {
             Action::Market { amount, .. }
             | Action::Limit { amount, .. }
             | Action::Scale { amount, .. }
+            | Action::TrailingStop { amount, .. }
             | Action::Take { amount, .. }
             | Action::Stop {
                 amount: Some(amount),
@@ -594,9 +729,6 @@ impl LiveNodeContext {
                     command.action,
                     Action::Protect { .. } | Action::Stop { amount: None, .. }
                 ) || percent && command.reduce_only);
-        if self.live_execution_enabled && percent && !command.reduce_only {
-            self.query_account().await?;
-        }
         let quote = if live_close {
             let cached_quote = { self.cache.borrow().quote(&inst.id()).copied() };
             match cached_quote {
@@ -611,34 +743,10 @@ impl LiveNodeContext {
             self.query_quote(&inst).await.ok()
         };
 
-        let avail_balance = self
-            .cache
-            .borrow()
-            .account(&self.account_id)
-            .and_then(|acc| acc.balance_free(Some(inst.quote_currency())))
-            .map(|m| m.as_decimal());
-        let open_pos = if needs_position {
-            tokio::select! {
-                biased;
-                () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
-                targets = self.close_targets(Some(&inst)) => targets?
-                    .into_iter()
-                    .next()
-                    .map(|(_, side, qty)| (side, qty)),
-            }
-        } else {
-            self.cache
-                .borrow()
-                .positions_open(None, Some(&inst.id()), None, None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero())
-                .map(|p| {
-                    let side = match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    };
-                    (side, p.quantity.as_decimal().abs())
-                })
+        let sizing = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel), if needs_position => return Err(close_disconnected_error()),
+            inputs = self.sizing_inputs(&inst, None, percent && !command.reduce_only, needs_position) => inputs?,
         };
 
         let plan_ctx = PlanContext {
@@ -647,8 +755,8 @@ impl LiveNodeContext {
             instrument: &inst,
             quote,
             mark_price: None,
-            available_quote_balance: avail_balance,
-            open_position_qty: open_pos,
+            available_quote_balance: sizing.balance,
+            open_position_qty: sizing.position,
             ts_init: get_atomic_clock_realtime().get_time_ns(),
         };
 
@@ -660,7 +768,9 @@ impl LiveNodeContext {
                 risk,
             } => {
                 if live_close
-                    && open_pos.is_some_and(|(_, qty)| order.quantity().as_decimal() > qty)
+                    && sizing
+                        .position
+                        .is_some_and(|(_, qty)| order.quantity().as_decimal() > qty)
                 {
                     return Err(CommandError::new(
                         "invalid_input",

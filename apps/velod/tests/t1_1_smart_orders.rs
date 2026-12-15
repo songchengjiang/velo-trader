@@ -355,7 +355,7 @@ async fn spawn_mock_http_server(
                             "crossMaintenanceMarginUsed": "0.0",
                             "withdrawable": "100000.0",
                             "assetPositions": asset_positions,
-                            "time": 1_700_000_000_000u64
+                            "time": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis()
                         })
                     }
                     "spotClearinghouseState" => json!({ "balances": [] }),
@@ -370,7 +370,7 @@ async fn spawn_mock_http_server(
                                     "limitPx": o.limit_px,
                                     "sz": o.sz,
                                     "oid": o.oid,
-                                    "timestamp": 1_700_000_000_000u64,
+                                    "timestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis(),
                                     "origSz": o.sz,
                                     "reduceOnly": false,
                                     "isTrigger": false,
@@ -617,7 +617,7 @@ async fn spawn_mock_ws_server(
                                             "limitPx": limit_px,
                                             "sz": sz,
                                             "oid": oid,
-                                            "timestamp": 1_700_000_000_000u64,
+                                            "timestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis(),
                                             "origSz": sz,
                                         });
                                         if let Some(ref c) = cloid {
@@ -626,7 +626,7 @@ async fn spawn_mock_ws_server(
                                         updates.push(json!({
                                             "order": order_obj,
                                             "status": "open",
-                                            "statusTimestamp": 1_700_000_000_000u64
+                                            "statusTimestamp": nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis()
                                         }));
                                     }
                                     if !updates.is_empty() {
@@ -5459,7 +5459,7 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             intent_db_path: Some(db_path.clone()),
             preopened_intent_db: None,
             max_order_notional: None,
-            max_market_exposure: Some(Decimal::from(30_000)),
+            max_market_exposure: Some(Decimal::from(1_000)),
             max_account_exposure: None,
             max_adverse_price_bps: None,
             max_spread_bps: None,
@@ -5620,10 +5620,18 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             let reserved_in_gate = ctx
                 .risk_gate
                 .parent_algo_reserved_exposure(&empty_cache, btc_id);
-            assert!(
-                reserved_in_gate >= Decimal::from(500),
-                "RiskAdmissionGate parent reservation must be rebuilt immediately on resume (got {reserved_in_gate})"
-            );
+            // An empty local cache still has the account snapshot. Its active child
+            // must be charged exactly once, across snapshot and parent reservation.
+            let rows = ctx.risk_gate.open_order_reports(&empty_cache, ctx.account_id, Some(btc_id));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].venue_order_id.as_str(), original_oid.to_string());
+            let resting = rows[0].price.unwrap().as_decimal() * (rows[0].quantity.as_decimal() - rows[0].filled_qty.as_decimal());
+            assert_eq!(resting + reserved_in_gate, Decimal::from(500));
+            assert!(ctx.risk_gate.has_parent_algo_reservation(&pid));
+            let over = parse_command("limit buy 0.016 at 49000").unwrap();
+            let denied = ctx.execute_manual_command(&over, Some("BTC")).await.unwrap_err();
+            assert_eq!(denied.code, "risk_market_limit");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 1);
 
             // 3. Push a moved BBO tick and confirm the resumed Chase re-pegs cleanly to 50020!
             state_s2.push_bbo("BTC", "50020.0", "50022.0", 1_700_000_007_000);
@@ -5640,6 +5648,14 @@ fn resume_completing_reconciliation_while_paused_preserves_parked_chase() {
             })
             .await
             .expect("Chase preserved across resume-driven reconciliation did not re-peg to 50020");
+
+            let within = parse_command("limit buy 0.010 at 49000").unwrap();
+            ctx.execute_manual_command(&within, Some("BTC")).await.expect("old child released on cancel");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 2);
+            ctx.reconcile_account_recovery().await.unwrap();
+            let denied = ctx.execute_manual_command(&within, Some("BTC")).await.unwrap_err();
+            assert_eq!(denied.code, "risk_market_limit");
+            assert_eq!(state_s2.open_orders.lock().unwrap().len(), 2);
 
             mgr.shutdown().await;
             Ok(())

@@ -1228,7 +1228,11 @@ async fn serve(
     }
     limit_close_batch_reply_with_journal(&mut reply, persist_outcome.as_journal_status());
 
-    let sent = timeout(FRAME_TIMEOUT, write_frame(&mut write_half, &reply)).await;
+    let sent = timeout(
+        FRAME_TIMEOUT,
+        velo_command::ipc::write_reply(&mut write_half, &reply),
+    )
+    .await;
     if !is_close_batch {
         reports.send(Report::Command(Box::new(reply)));
     }

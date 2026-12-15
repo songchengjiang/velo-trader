@@ -1064,6 +1064,22 @@ fn order_scopes_preserve_trade_parameters_and_wire_compatibility() {
 }
 
 #[test]
+fn local_ledger_queries_keep_the_same_instrument_and_id_as_direct_queries() {
+    for expression in ["order 1234 for BTC", "fills for BTC", "history for BTC"] {
+        let mut local = compile(&format!("query ledger {expression}")).unwrap();
+        let Action::Query { target, .. } = &mut local.action else {
+            panic!("query")
+        };
+        *target = target.strip_prefix("ledger ").unwrap().to_owned();
+        assert_eq!(
+            local.action,
+            compile(&format!("query {expression}")).unwrap().action
+        );
+    }
+    assert!(compile("query ledger balance").is_err());
+}
+
+#[test]
 fn order_scope_requires_one_symbol_and_leaves_query_scope_unchanged() {
     assert_eq!(
         compile("sell 25% for ETH reduce if $mid > 2000").unwrap(),

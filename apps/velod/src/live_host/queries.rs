@@ -1,9 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use nautilus_model::types::Quantity;
+use rust_decimal::Decimal;
 
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
+    enums::{OrderSide, OrderStatus, TimeInForce},
     events::AccountState,
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -226,25 +230,133 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    fn normalize_order(
+    /// A wire CLOID alone never grants ownership. Require the execution engine's
+    /// bidirectional OID binding and the exact account, instrument and side.
+    fn bound_report(
         &self,
-        report: &mut OrderStatusReport,
+        instrument: InstrumentId,
+        oid: VenueOrderId,
+        wire: Option<ClientOrderId>,
+        side: Option<OrderSide>,
+    ) -> Option<OrderStatusReport> {
+        let cache = self.cache.borrow();
+        let cid = *cache.client_order_id(&oid)?;
+        let order = cache.order(&cid)?;
+        if order.account_id() != Some(self.account_id)
+            || order.instrument_id() != instrument
+            || order.venue_order_id() != Some(oid)
+            || side.is_some_and(|side| side != order.order_side())
+            || wire.is_some_and(|id| {
+                id != cid
+                    && !id
+                        .as_str()
+                        .eq_ignore_ascii_case(&velo_storage::deterministic_cloid_hex(cid))
+            })
+        {
+            return None;
+        }
+        self.recovered_order_report(&order)
+    }
+
+    async fn normalize_orders(
+        &self,
+        reports: &mut [OrderStatusReport],
         scope: Option<InstrumentId>,
     ) -> Result<(), CommandError> {
-        self.check_account_row(report.account_id, report.instrument_id, scope)?;
-        let cache = self.cache.borrow();
-        if let Some(o) = cache
-            .client_order_id(&report.venue_order_id)
-            .and_then(|cid| cache.order(cid))
-            && o.account_id() == Some(report.account_id)
-            && o.instrument_id() == report.instrument_id
-            && o.venue_order_id() == Some(report.venue_order_id)
-        {
-            report.client_order_id = Some(o.client_order_id());
+        let mut unresolved = Vec::new();
+        for row in reports {
+            self.check_account_row(row.account_id, row.instrument_id, scope)?;
+            if let Some(local) = self.bound_report(
+                row.instrument_id,
+                row.venue_order_id,
+                row.client_order_id,
+                row.order_side,
+            ) {
+                row.client_order_id = local.client_order_id;
+                // The venue's IOC leg can be clipped to the executable quantity.
+                // The reconciled order has the original amount and booked trades.
+                if local.reduce_only && local.time_in_force == TimeInForce::Ioc {
+                    *row = local;
+                    continue;
+                }
+            }
+            if row.order_status == OrderStatus::Accepted && !row.filled_qty.is_zero() {
+                row.order_status = OrderStatus::PartiallyFilled;
+            }
+            if row.order_status == OrderStatus::Filled
+                || (row.order_status == OrderStatus::Canceled && !row.filled_qty.is_zero())
+            {
+                unresolved.push(row);
+            }
         }
-        use nautilus_model::enums::OrderStatus;
-        if report.order_status == OrderStatus::Accepted && !report.filled_qty.is_zero() {
-            report.order_status = OrderStatus::PartiallyFilled;
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+
+        // A disputed CLOID can veto a terminal claim. It cannot establish an
+        // OID binding, clear the intent or attribute trades to a strategy.
+        let pending = self
+            .try_pending_orders_async()
+            .await
+            .map_err(|e| CommandError::new("invalid_snapshot", e))?;
+        let mut external = Vec::new();
+        for row in unresolved {
+            if row.client_order_id.is_some_and(|id| {
+                pending.orders.iter().any(|intent| {
+                    intent.instrument.as_deref() == Some(row.instrument_id.to_string().as_str())
+                        && (intent.request_id == id.as_str()
+                            || intent
+                                .cloid
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(id.as_str())))
+                })
+            }) {
+                row.order_status = OrderStatus::Submitted;
+                row.filled_qty = Quantity::zero(row.quantity.precision);
+                row.cancel_reason = Some("execution_unverified".into());
+            } else if row.reduce_only && row.time_in_force == TimeInForce::Ioc {
+                external.push(row);
+            }
+        }
+        if external.is_empty() {
+            return Ok(());
+        }
+
+        // A venue-only IOC may arrive before the next recovery pass. A single
+        // fill read covers the entire history query. Never infer the execution
+        // from origSz minus sz, which includes quantities canceled by the venue.
+        let mut traded = HashMap::new();
+        for fill in self.query_fills(scope, None, None).await? {
+            let key = (
+                fill.instrument_id,
+                fill.venue_order_id,
+                Some(fill.order_side),
+            );
+            let sum = traded.entry(key).or_insert(Decimal::ZERO);
+            *sum = sum
+                .checked_add(fill.last_qty.as_decimal())
+                .ok_or_else(|| CommandError::new("invalid_snapshot", "IOC fill total overflow"))?;
+        }
+        for row in external {
+            let key = (row.instrument_id, row.venue_order_id, row.order_side);
+            let actual = traded.get(&key).copied().unwrap_or_default();
+            row.filled_qty = Quantity::from_decimal_dp(actual, row.quantity.precision)
+                .ok()
+                .filter(|q| {
+                    q.as_decimal() == actual
+                        && actual > Decimal::ZERO
+                        && actual <= row.quantity.as_decimal()
+                })
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "invalid_snapshot",
+                        format!("Unverified IOC trades for {}", row.venue_order_id),
+                    )
+                })?;
+            row.order_status = OrderStatus::Canceled;
+            if row.filled_qty == row.quantity {
+                row.cancel_reason = Some(velo_command::protocol::ORIGINAL_QUANTITY_UNKNOWN.into());
+            }
         }
         Ok(())
     }
@@ -252,6 +364,7 @@ impl LiveNodeContext {
     pub(super) async fn query_order_status(
         &self,
         id: &str,
+        scope: Option<InstrumentId>,
     ) -> Result<Option<OrderStatusReport>, CommandError> {
         if !self.live_execution_enabled {
             return Ok(self.query_order_from_cache(id));
@@ -262,7 +375,8 @@ impl LiveNodeContext {
             .map_err(|_| CommandError::new("exchange_query_timeout", "Order query timed out"))?
             .map_err(venue_err_to_cmd)?;
         if let Some(row) = &mut result {
-            self.normalize_order(row, None)?;
+            self.normalize_orders(std::slice::from_mut(row), scope)
+                .await?;
         }
         Ok(result)
     }
@@ -281,9 +395,7 @@ impl LiveNodeContext {
                 CommandError::new("exchange_query_timeout", "Order history query timed out")
             })?
             .map_err(venue_err_to_cmd)?;
-        for row in &mut rows {
-            self.normalize_order(row, scope)?;
-        }
+        self.normalize_orders(&mut rows, scope).await?;
         rows.sort_by_key(|r| r.ts_last);
         Ok(rows)
     }
@@ -302,8 +414,16 @@ impl LiveNodeContext {
             .await
             .map_err(|_| CommandError::new("exchange_query_timeout", "Fill query timed out"))?
             .map_err(venue_err_to_cmd)?;
-        for row in &rows {
+        for row in &mut rows {
             self.check_account_row(row.account_id, row.instrument_id, scope)?;
+            if let Some(local) = self.bound_report(
+                row.instrument_id,
+                row.venue_order_id,
+                row.client_order_id,
+                Some(row.order_side),
+            ) {
+                row.client_order_id = local.client_order_id;
+            }
         }
         let mut seen = HashSet::new();
         rows.retain(|r| {

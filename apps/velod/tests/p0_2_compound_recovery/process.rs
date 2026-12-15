@@ -246,7 +246,11 @@ impl Daemon {
         tokio::time::timeout(WAIT, async {
             let mut conn = connect(&self.endpoint).await.ok()?;
             write_frame(&mut conn, &req).await.ok()?;
-            read_frame(&mut conn).await.ok().flatten()
+            velo_command::ipc::read_reply(&mut conn)
+                .await
+                .inspect_err(|e| eprintln!("read reply failed: {e}"))
+                .ok()
+                .flatten()
         })
         .await
         .expect("deadline for owned daemon IPC")
@@ -302,7 +306,7 @@ impl Daemon {
         mut conn: LocalClient,
         deadline: Duration,
     ) -> Result<Option<ExchangeResult>, CommandError> {
-        let response = tokio::time::timeout(deadline, read_frame(&mut conn))
+        let response = tokio::time::timeout(deadline, velo_command::ipc::read_reply(&mut conn))
             .await
             .expect("command reply deadline")
             .expect("command frame");

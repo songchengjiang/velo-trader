@@ -68,6 +68,7 @@ fn spawn_ready_watcher(
     initial_ready_tx: Option<watch::Sender<bool>>,
 ) -> WatcherGuard {
     WatcherGuard::new(tokio::task::spawn_local(async move {
+        let mut changes = None;
         let manual_sid = StrategyId::from(MANUAL_DESK_STRATEGY_ID);
         let mut claimed: std::collections::HashSet<InstrumentId> = std::collections::HashSet::new();
         loop {
@@ -95,6 +96,10 @@ fn spawn_ready_watcher(
 
                     let state = ready_ctx.node_handle.state();
                     if state == NodeState::Running {
+                        // Keep every connection edge across the first read and the
+                        // asynchronous SQLite restore barrier, including close + reopen.
+                        let recovery_lease = ready_ctx.recovery_gate.as_ref().map(|gate| (gate, gate.state().generation));
+                        changes = ready_ctx.connection_gate.as_ref().map(|gate| gate.subscribe());
                         let instrument_ids: Vec<InstrumentId> = {
                             let cache = ready_ctx.cache.borrow();
                             cache
@@ -182,8 +187,8 @@ fn spawn_ready_watcher(
                         // startup/restore reconcile latch keeps opening exposure blocked via
                         // `RiskAdmissionGate` + `opening_gate` +
                         // `RiskEngine::TradingState::Reducing`.
-                        if let Some(gate) = &ready_ctx.recovery_gate {
-                            gate.open(gate.state().generation);
+                        if let Some((gate, generation)) = recovery_lease {
+                            gate.open(generation);
                         }
                         if let Some(tx) = &initial_ready_tx {
                             let _ = tx.send(true);
@@ -271,7 +276,7 @@ fn spawn_ready_watcher(
             tokio::select! {
                 biased;
                 () = wait_watcher_cancel(&mut cancel_rx) => {},
-                () = monitor_live_account(&ready_ctx) => {},
+                () = monitor_live_account(&ready_ctx, changes) => {},
             }
         }
     }))
@@ -279,11 +284,16 @@ fn spawn_ready_watcher(
 
 // The execution stream handles live events. Repair missed events and orders submitted
 // by other clients with a fresh account snapshot after reconnect and periodically.
-async fn monitor_live_account(ctx: &LiveNodeContext) {
+async fn monitor_live_account(
+    ctx: &LiveNodeContext,
+    changes: Option<watch::Receiver<velo_venues::OrderGateState>>,
+) {
     let Some(gate) = ctx.connection_gate.as_ref() else {
         return;
     };
-    let mut changes = gate.subscribe();
+    let Some(mut changes) = changes else {
+        return;
+    };
     let activity = ctx
         .extensions
         .get(&ctx.primary_venue)
@@ -296,6 +306,9 @@ async fn monitor_live_account(ctx: &LiveNodeContext) {
             biased;
             changed = changes.changed() => {
                 if changed.is_err() { break; }
+                if ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
+                    continue;
+                }
                 ctx.risk_gate.set_orphan_reconcile_required(true);
                 next = Instant::now();
             }

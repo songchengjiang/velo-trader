@@ -749,7 +749,15 @@ impl<'a> Parser<'a> {
     }
 
     fn query(&mut self) -> Result<Action, DslError> {
+        let ledger = self.accept("ledger");
         let target = self.identifier("a query target")?.to_owned();
+        if ledger && !matches!(target.as_str(), "order" | "history" | "fills") {
+            return Err(DslError::new(
+                "invalid_argument",
+                self.offset(),
+                "Expected ledger order, history or fills",
+            ));
+        }
         let order_id = if target == "order" {
             let offset = self.offset();
             let id = self.identifier("a venue order ID or 0x client order ID")?;
@@ -815,7 +823,11 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Action::Query {
-            target,
+            target: if ledger {
+                format!("ledger {target}")
+            } else {
+                target
+            },
             instrument,
             order_id,
             start_ms,
