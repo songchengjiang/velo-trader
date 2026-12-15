@@ -23,7 +23,7 @@ use velo_venues_core::{valid_perp_price, valid_perp_size};
 
 enum Cursor {
     Book(Box<ReplayReader>),
-    Other(Rows),
+    Other(Box<Rows>),
 }
 pub(crate) type Key = (Source, InstrumentId, Option<i64>);
 pub(crate) struct SourceStream {
@@ -110,7 +110,7 @@ impl SourceStream {
                 let cursor = if source == Source::L2Book {
                     Cursor::Book(Box::new(ReplayReader::shard(&s, self.from, self.to)?))
                 } else {
-                    Cursor::Other(Rows::open(&s.path, source)?)
+                    Cursor::Other(Box::new(Rows::open(&s.path, source)?))
                 };
                 self.active = Some((s, cursor));
             }
@@ -203,7 +203,9 @@ impl SourceStream {
                     .sequence
                     .checked_add(1)
                     .ok_or_else(|| invalid("source sequence overflow"))?;
-                Payload::L2(Box::new(self.book.as_ref().unwrap().1.decode_frame(&f)?))
+                Payload::L2(Box::new(
+                    self.book.as_mut().unwrap().1.decode_frame_incremental(&f)?,
+                ))
             } else {
                 let r = row.unwrap();
                 if let Some(ms) = interval {

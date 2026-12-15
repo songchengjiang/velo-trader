@@ -1,4 +1,5 @@
 mod backtest_cli;
+mod opt;
 mod strategy_host;
 
 use std::process::ExitCode;

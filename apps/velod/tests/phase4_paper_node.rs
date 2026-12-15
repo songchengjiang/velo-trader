@@ -227,7 +227,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
 }
 
 async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: InstrumentId) {
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade};
 
     let eth = ctx.resolve_instrument("ETH").unwrap();
     let eth_id = eth.id();
@@ -269,14 +269,43 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
         tif: Some(StrategyTimeInForce::Gtc),
         reduce_only: false,
     });
-    let receipt = ctx
-        .execute_strategy_batch(batch_id, &legs, &eth)
-        .await
+    let batch_trade = StrategyTrade::Batch {
+        instrument_id: eth_id,
+        orders: legs.to_vec(),
+        ttl_ms: None,
+        client_order_id: None,
+    };
+    ctx.dispatch_strategy_trade_fire_and_forget(batch_id, &batch_trade, &eth)
         .unwrap();
-    assert_eq!(receipt.accepted, 2, "{receipt:?}");
+    let (first_id, second_id) = timeout(Duration::from_secs(3), async {
+        loop {
+            let open: Vec<_> = ctx
+                .cache
+                .borrow()
+                .orders_open(None, Some(&eth_id), Some(&batch_id), None, None)
+                .into_iter()
+                .filter(|o| o.status() == OrderStatus::Accepted)
+                .map(|o| (o.price().unwrap(), o.client_order_id()))
+                .collect();
+            if open.len() == 2 {
+                let first = open
+                    .iter()
+                    .find(|(p, _)| *p == Price::from("2900.00"))
+                    .unwrap()
+                    .1;
+                let second = open
+                    .iter()
+                    .find(|(p, _)| *p == Price::from("2800.00"))
+                    .unwrap()
+                    .1;
+                break (first, second);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Paper batch legs were not accepted");
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
-    let first_id = ClientOrderId::from(receipt.orders[0].client_order_id.as_str());
-    let second_id = ClientOrderId::from(receipt.orders[1].client_order_id.as_str());
     let mut empty_batch = velo_command::strategy_wire::StepBatch::default();
     assert!(!market_mb.drain_into_batch(&mut empty_batch));
 
@@ -371,8 +400,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
 fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over_limit() {
     let _guard = PAPER_NODE_LOCK.blocking_lock();
     use rust_decimal::Decimal;
-    use velo_command::protocol::OrderBatchOutcome;
-    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce};
+    use velo_command::strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade};
 
     let (tx, mut rx) = mpsc::channel::<Result<(), String>>(1);
     std::thread::spawn(move || {
@@ -457,42 +485,48 @@ fn paper_live_node_with_max_market_exposure_allows_within_limit_and_rejects_over
                         .create_strategy(bridge, true)
                         .unwrap();
                     let btc = ctx.resolve_instrument("BTC").unwrap();
-                    let batch = ctx
-                        .execute_strategy_batch(
-                            sid,
-                            &[StrategyBatchOrder::Limit {
-                                side: OrderSide::Buy,
-                                amount: "2.50000".into(),
-                                price: "51000.0".into(),
-                                tif: Some(StrategyTimeInForce::Ioc),
-                                reduce_only: false,
-                            }],
-                            &btc,
-                        )
-                        .await
-                        .expect("Paper IOC batch should return OrderBatchResult");
-                    assert_eq!(
-                        batch.filled, 0,
-                        "partial IOC must NOT count as filled: {batch:?}"
-                    );
-                    assert_eq!(
-                        batch.canceled, 1,
-                        "partial IOC remainder cancel must count as canceled: {batch:?}"
-                    );
-                    match &batch.orders[0].outcome {
-                        OrderBatchOutcome::Canceled(rep) => {
-                            assert_eq!(
-                                rep.order_status,
-                                nautilus_model::enums::OrderStatus::Canceled
-                            );
-                            assert!(
-                                rep.filled_qty.as_decimal() > Decimal::ZERO
-                                    && rep.filled_qty.as_decimal() < rep.quantity.as_decimal(),
-                                "expected partial fill < quantity, got: {rep:?}"
-                            );
+                    let ioc_batch = StrategyTrade::Batch {
+                        instrument_id: btc_id,
+                        orders: vec![StrategyBatchOrder::Limit {
+                            side: OrderSide::Buy,
+                            amount: "2.50000".into(),
+                            price: "51000.0".into(),
+                            tif: Some(StrategyTimeInForce::Ioc),
+                            reduce_only: false,
+                        }],
+                        ttl_ms: None,
+                        client_order_id: None,
+                    };
+                    ctx.dispatch_strategy_trade_fire_and_forget(sid, &ioc_batch, &btc)
+                        .expect("Paper IOC batch dispatch should succeed");
+                    let (status, filled_qty, qty) = timeout(Duration::from_secs(3), async {
+                        loop {
+                            let found = ctx
+                                .cache
+                                .borrow()
+                                .orders(None, Some(&btc_id), Some(&sid), None, None)
+                                .into_iter()
+                                .find(|o| o.status() == OrderStatus::Canceled)
+                                .map(|o| {
+                                    (
+                                        o.status(),
+                                        o.filled_qty().as_decimal(),
+                                        o.quantity().as_decimal(),
+                                    )
+                                });
+                            if let Some(info) = found {
+                                break info;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
-                        other => panic!("expected OrderBatchOutcome::Canceled, got: {other:?}"),
-                    }
+                    })
+                    .await
+                    .expect("Paper partial IOC order did not finish in Canceled status");
+                    assert_eq!(status, OrderStatus::Canceled);
+                    assert!(
+                        filled_qty > Decimal::ZERO && filled_qty < qty,
+                        "expected partial fill < quantity, got filled={filled_qty}, qty={qty}"
+                    );
 
                     ctx.controller.borrow().stop_strategy(&sid).unwrap();
                     ctx.controller.borrow().remove_strategy(&sid).unwrap();

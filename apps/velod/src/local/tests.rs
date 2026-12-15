@@ -201,22 +201,34 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             .unwrap();
             dispatch(input_command(&original)).await.unwrap();
             dispatch("replay start".to_owned()).await.unwrap();
-            timeout(FRAME_TIMEOUT, async {
+            let live_positions = || async {
+                match jobs
+                    .execute_command(
+                        &Command::Query {
+                            target: velo_command::command::QueryTarget::Positions { symbol: None },
+                        },
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.exchange)
+                {
+                    Some(velo_command::protocol::ExchangeResult::Positions(ps)) => ps,
+                    _ => Vec::new(),
+                }
+            };
+            let positions = timeout(FRAME_TIMEOUT, async {
                 loop {
-                    if jobs.latest_snapshot().await.positions.len() == 1 {
-                        break;
+                    let ps = live_positions().await;
+                    if ps.len() == 1 {
+                        break ps;
                     }
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
-            assert_eq!(
-                jobs.latest_snapshot().await.positions[0]
-                    .quantity
-                    .as_decimal(),
-                Decimal::new(1, 1)
-            );
+            assert_eq!(positions[0].quantity.as_decimal(), Decimal::new(1, 1));
 
             let endpoint = Endpoint::with_namespace(
                 environment,
@@ -446,10 +458,24 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
             }
             timeout(FRAME_TIMEOUT, async {
                 loop {
-                    if jobs.latest_snapshot().await.positions.len() == 1 {
+                    if matches!(
+                        jobs.execute_command(
+                            &Command::Query {
+                                target: velo_command::command::QueryTarget::Positions {
+                                    symbol: None,
+                                },
+                            },
+                            None,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.exchange),
+                        Some(velo_command::protocol::ExchangeResult::Positions(ref ps))
+                            if ps.len() == 1
+                    ) {
                         break;
                     }
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await

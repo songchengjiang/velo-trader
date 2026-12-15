@@ -52,8 +52,8 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::{
-    protocol::{Environment, ExchangeResult},
-    strategy::{StrategyBatchOrder, StrategyTimeInForce, StrategyTrade},
+    protocol::Environment,
+    strategy::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTimeInForce, StrategyTrade},
 };
 use velo_engine_core::{
     backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
@@ -854,19 +854,6 @@ fn valid_equivalence_trades() -> Vec<StrategyTrade> {
     ]
 }
 
-fn signature_from_report(r: &nautilus_model::reports::OrderStatusReport) -> PlanSignature {
-    PlanSignature {
-        order_type: r.order_type,
-        side: r.order_side.expect("order report side"),
-        quantity: r.quantity.to_string(),
-        price: r.price.map(|p| p.to_string()),
-        trigger_price: r.trigger_price.map(|p| p.to_string()),
-        tif: r.time_in_force,
-        post_only: r.post_only,
-        reduce_only: r.reduce_only,
-    }
-}
-
 fn signature_from_order(o: &nautilus_model::orders::OrderAny) -> PlanSignature {
     PlanSignature {
         order_type: o.order_type(),
@@ -878,6 +865,40 @@ fn signature_from_order(o: &nautilus_model::orders::OrderAny) -> PlanSignature {
         post_only: o.is_post_only(),
         reduce_only: o.is_reduce_only(),
     }
+}
+
+async fn recv_accepted_signatures(
+    ctx: &velod::live_host::LiveNodeContext,
+    exec_rx: &mut mpsc::UnboundedReceiver<StrategyExecutionEvent>,
+    expected: usize,
+) -> Vec<PlanSignature> {
+    let mut sigs = Vec::with_capacity(expected);
+    timeout(Duration::from_secs(5), async {
+        while sigs.len() < expected {
+            match exec_rx.recv().await {
+                Some(StrategyExecutionEvent::OrderAccepted(ev)) => {
+                    let order = ctx
+                        .cache
+                        .borrow()
+                        .order(&ev.client_order_id)
+                        .expect("accepted order missing from cache")
+                        .clone();
+                    sigs.push(signature_from_order(&order));
+                }
+                Some(StrategyExecutionEvent::OrderDenied(ev)) => {
+                    panic!("unexpected OrderDenied: {ev:?}");
+                }
+                Some(StrategyExecutionEvent::OrderRejected(ev)) => {
+                    panic!("unexpected OrderRejected: {ev:?}");
+                }
+                Some(_) => {}
+                None => panic!("exec_rx closed while awaiting {expected} accepted orders"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for OrderAccepted events");
+    sigs
 }
 
 #[test]
@@ -966,7 +987,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 let sid = StrategyId::from("VELO-A2A-LIVE");
                 let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
-                let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
                 ctx.attach_strategy(VeloStrategyBridge::new_live(
                     sid,
                     BridgeSubscriptions {
@@ -988,36 +1009,19 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .unwrap();
 
                 for trade in valid_equivalence_trades() {
-                    let exec = ctx.execute_strategy_trade(sid, &trade, &btc).await.unwrap();
-                    match exec.exchange {
-                        Some(ExchangeResult::Order(r)) => {
-                            live_signatures
-                                .lock()
-                                .unwrap()
-                                .push(signature_from_report(&r));
-                        }
-                        Some(ExchangeResult::OrderBatch(b)) => {
-                            for item in b.orders {
-                                if let velo_command::protocol::OrderBatchOutcome::Accepted(r) =
-                                    item.outcome
-                                {
-                                    live_signatures
-                                        .lock()
-                                        .unwrap()
-                                        .push(signature_from_report(&r));
-                                } else {
-                                    panic!("unexpected batch outcome: {item:?}");
-                                }
-                            }
-                        }
-                        other => panic!("unexpected live exchange result: {other:?}"),
-                    }
+                    let expected = match &trade {
+                        StrategyTrade::Batch { orders, .. } => orders.len(),
+                        _ => 1,
+                    };
+                    ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc)
+                        .unwrap();
+                    let sigs = recv_accepted_signatures(&ctx, &mut exec_rx, expected).await;
+                    live_signatures.lock().unwrap().extend(sigs);
                 }
 
                 for (name, bad_trade, _) in invalid_trade_suite() {
                     let err = ctx
-                        .execute_strategy_trade(sid, &bad_trade, &btc)
-                        .await
+                        .dispatch_strategy_trade_fire_and_forget(sid, &bad_trade, &btc)
                         .expect_err(&format!("live must reject {name}"));
                     live_invalid_codes.lock().unwrap().push((name, err.code));
                 }
@@ -1038,8 +1042,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &big_order, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &big_order, &btc)
                     .unwrap_err();
                 live_risk_codes
                     .lock()
@@ -1062,8 +1065,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &exposure_order, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &exposure_order, &btc)
                     .unwrap_err();
                 live_risk_codes
                     .lock()
@@ -1072,7 +1074,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 // Open a small 0.01 BTC long position in Live mock so `reduce_only` SELL is valid
                 // under Nautilus `TradingState::Reducing`.
-                ctx.execute_strategy_trade(
+                ctx.dispatch_strategy_trade_fire_and_forget(
                     sid,
                     &StrategyTrade::Market {
                         instrument_id: nautilus_model::identifiers::InstrumentId::from(
@@ -1089,7 +1091,6 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     },
                     &btc,
                 )
-                .await
                 .unwrap();
                 timeout(Duration::from_secs(3), async {
                     while ctx
@@ -1103,6 +1104,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 })
                 .await
                 .expect("live mock fill did not open strategy position");
+                while exec_rx.try_recv().is_ok() {}
 
                 // Risk admission: paused blocks opening, allows reduce_only!
                 ctx.risk_gate
@@ -1123,8 +1125,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &open_while_paused, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &open_while_paused, &btc)
                     .unwrap_err();
                 live_risk_codes
                     .lock()
@@ -1145,9 +1146,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     ttl_ms: None,
                     client_order_id: None,
                 };
-                ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(sid, &reduce_while_paused, &btc)
                     .expect("reduce_only must remain allowed while paused");
+                let _ = recv_accepted_signatures(&ctx, &mut exec_rx, 1).await;
                 live_risk_codes
                     .lock()
                     .unwrap()
@@ -1197,7 +1198,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 let sid = StrategyId::from("VELO-A2A-PAPER");
                 let mb = velod::bridge::MarketMailbox::new(vec![btc.id()]);
-                let (exec_tx, _exec_rx) = mpsc::unbounded_channel();
+                let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
                 ctx.attach_strategy(VeloStrategyBridge::new_live(
                     sid,
                     BridgeSubscriptions {
@@ -1219,36 +1220,19 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                 .unwrap();
 
                 for trade in valid_equivalence_trades() {
-                    let exec = ctx.execute_strategy_trade(sid, &trade, &btc).await.unwrap();
-                    match exec.exchange {
-                        Some(ExchangeResult::Order(r)) => {
-                            paper_signatures
-                                .lock()
-                                .unwrap()
-                                .push(signature_from_report(&r));
-                        }
-                        Some(ExchangeResult::OrderBatch(b)) => {
-                            for item in b.orders {
-                                if let velo_command::protocol::OrderBatchOutcome::Accepted(r) =
-                                    item.outcome
-                                {
-                                    paper_signatures
-                                        .lock()
-                                        .unwrap()
-                                        .push(signature_from_report(&r));
-                                } else {
-                                    panic!("unexpected paper batch outcome: {item:?}");
-                                }
-                            }
-                        }
-                        other => panic!("unexpected paper exchange result: {other:?}"),
-                    }
+                    let expected = match &trade {
+                        StrategyTrade::Batch { orders, .. } => orders.len(),
+                        _ => 1,
+                    };
+                    ctx.dispatch_strategy_trade_fire_and_forget(sid, &trade, &btc)
+                        .unwrap();
+                    let sigs = recv_accepted_signatures(&ctx, &mut exec_rx, expected).await;
+                    paper_signatures.lock().unwrap().extend(sigs);
                 }
 
                 for (name, bad_trade, _) in invalid_trade_suite() {
                     let err = ctx
-                        .execute_strategy_trade(sid, &bad_trade, &btc)
-                        .await
+                        .dispatch_strategy_trade_fire_and_forget(sid, &bad_trade, &btc)
                         .expect_err(&format!("paper must reject {name}"));
                     paper_invalid_codes.lock().unwrap().push((name, err.code));
                 }
@@ -1269,8 +1253,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &big_order, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &big_order, &btc)
                     .unwrap_err();
                 paper_risk_codes
                     .lock()
@@ -1292,8 +1275,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &exposure_order, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &exposure_order, &btc)
                     .unwrap_err();
                 paper_risk_codes
                     .lock()
@@ -1302,7 +1284,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
 
                 // Open a small 0.01 BTC long position in Paper so `reduce_only` SELL is valid under
                 // SimulatedExchange and Nautilus `TradingState::Reducing`.
-                ctx.execute_strategy_trade(
+                ctx.dispatch_strategy_trade_fire_and_forget(
                     sid,
                     &StrategyTrade::Market {
                         instrument_id: nautilus_model::identifiers::InstrumentId::from(
@@ -1319,8 +1301,20 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     },
                     &btc,
                 )
-                .await
                 .unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while ctx
+                        .cache
+                        .borrow()
+                        .positions_open(None, Some(&btc.id()), Some(&sid), None, None)
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .expect("paper fill did not open strategy position");
+                while exec_rx.try_recv().is_ok() {}
 
                 ctx.risk_gate
                     .set_paused(true, Some(&ctx.risk_engine))
@@ -1340,8 +1334,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     client_order_id: None,
                 };
                 let err = ctx
-                    .execute_strategy_trade(sid, &open_while_paused, &btc)
-                    .await
+                    .dispatch_strategy_trade_fire_and_forget(sid, &open_while_paused, &btc)
                     .unwrap_err();
                 paper_risk_codes
                     .lock()
@@ -1362,9 +1355,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
                     ttl_ms: None,
                     client_order_id: None,
                 };
-                ctx.execute_strategy_trade(sid, &reduce_while_paused, &btc)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(sid, &reduce_while_paused, &btc)
                     .expect("paper reduce_only must remain allowed while paused");
+                let _ = recv_accepted_signatures(&ctx, &mut exec_rx, 1).await;
                 paper_risk_codes
                     .lock()
                     .unwrap()

@@ -13,7 +13,7 @@ pub use models::{
     VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
 };
 pub use simulation::{
-    InvalidSimulatedLeverage, SimulatedVenueConfig, SimulatedVenueOptions,
+    InvalidSimulatedVenue, SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
     build_hyperliquid_simulated_venue,
 };
 

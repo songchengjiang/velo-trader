@@ -10,42 +10,30 @@ mod strategy;
 #[cfg(test)]
 mod tests;
 
-use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
-use nautilus_common::{
-    cache::Cache,
-    msgbus::{self, typed_handler::TypedHandler},
-};
+use nautilus_common::{cache::Cache, msgbus::{self, typed_handler::TypedHandler}};
 use nautilus_data::engine::DataEngine;
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::node::{LiveNode, LiveNodeHandle};
-use nautilus_model::{
-    events::OrderEventAny,
-    identifiers::{AccountId, TraderId, Venue},
-    orders::OrderAny,
-    types::Quantity,
-};
+use nautilus_model::{events::OrderEventAny, identifiers::{AccountId, TraderId, Venue}};
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
 use nautilus_system::{controller::Controller, trader::Trader};
 use rust_decimal::Decimal;
-use tokio::time::Instant;
-use velo_command::protocol::{
-    CancelResult, CommandError, ExchangeResult, LimitResult, MarketEstimate,
-};
-use velo_venues::{
-    AccountProfile, CredentialsStore, HyperliquidAdapter, HyperliquidLiveOptions, OrderGate,
-    VenueCredentials, VenueEnvironment,
-};
+use tokio::time::{Instant, timeout};
+use velo_command::protocol::{CancelResult, CommandError, ExchangeResult};
+use velo_venues::{HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, VenueCredentials, VenueEnvironment};
 
 use crate::{
     manual_desk::{ManualDeskWaiters, ManualOrderAck},
-    order_planner::OrderPlanner,
-    risk_gate::RiskAdmissionGate,
+    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
 };
 
 pub use lifecycle::HostedLiveNode;
 pub(crate) use reconciliation::compute_effective_reconcile_grace;
+pub use velo_command::protocol::{DEFAULT_ORDER_RATE_LIMIT, validate_order_rate_limit};
+pub use velo_engine_core::backtest_strategy_core::{instrument_to_info, order_to_status_report};
 
 const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,14 +43,9 @@ const ORDER_EVENT_PATTERN: &str = "events.order.*";
 const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
 struct OrderEventSubscription(TypedHandler<OrderEventAny>);
-
 impl Drop for OrderEventSubscription {
-    fn drop(&mut self) {
-        msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0);
-    }
+    fn drop(&mut self) { msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0); }
 }
-
-pub use velo_command::protocol::{DEFAULT_ORDER_RATE_LIMIT, validate_order_rate_limit};
 
 /// Configuration for building a [`LiveNodeHost`].
 #[derive(Clone, Debug)]
@@ -85,7 +68,7 @@ pub struct LiveNodeHostConfig {
     pub max_order_modify_rate: Option<String>,
 }
 
-/// Same-thread handle bundle cloned from [`LiveNode`] BEFORE `run_with_mode(NodeRunMode::Hosted)`.
+/// Same-thread handle bundle cloned from [`LiveNode`] before hosted execution.
 /// All `RefCell` borrows MUST be dropped before any `.await` point.
 #[derive(Clone)]
 pub struct LiveNodeContext {
@@ -120,23 +103,9 @@ pub struct LiveNodeContext {
     close_receipt_wait: Duration,
 }
 
-#[derive(Debug, Default)]
-pub struct StrategyTradeExecution {
-    pub exchange: Option<ExchangeResult>,
-    pub limit: Option<LimitResult>,
-    pub market_estimate: Option<MarketEstimate>,
-}
-
 pub struct LiveNodeHost {
     pub node: LiveNode,
     pub ctx: LiveNodeContext,
-}
-
-fn amendment_total_quantity(
-    order: &OrderAny,
-    remaining: Quantity,
-) -> Result<Quantity, CommandError> {
-    OrderPlanner::amendment_total_quantity(order, remaining)
 }
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
@@ -145,55 +114,44 @@ fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, Command
         | ManualOrderAck::Filled { report: Some(r), .. }
         | ManualOrderAck::Canceled { report: Some(r), .. } => Ok(ExchangeResult::Order(r)),
         ManualOrderAck::Accepted { client_order_id, venue_order_id, report: None }
-        | ManualOrderAck::Filled { client_order_id, venue_order_id, report: None } => {
-            Ok(ExchangeResult::Cancel(CancelResult {
-                order_id: format!("{client_order_id}:{venue_order_id}"),
-            }))
-        }
-        ManualOrderAck::Canceled { client_order_id, venue_order_id, report: None } => {
-            Ok(ExchangeResult::Cancel(CancelResult {
-                order_id: match venue_order_id {
-                    Some(vid) => format!("{client_order_id}:{vid}"),
-                    None => client_order_id.to_string(),
-                },
-            }))
-        }
+        | ManualOrderAck::Filled { client_order_id, venue_order_id, report: None } => Ok(
+            ExchangeResult::Cancel(CancelResult { order_id: format!("{client_order_id}:{venue_order_id}") }),
+        ),
+        ManualOrderAck::Canceled { client_order_id, venue_order_id, report: None } => Ok(
+            ExchangeResult::Cancel(CancelResult {
+                order_id: venue_order_id.map_or_else(|| client_order_id.to_string(), |v| format!("{client_order_id}:{v}")),
+            }),
+        ),
         ManualOrderAck::Denied { reason, .. } => Err(denial_reason_to_cmd(&reason)),
         ManualOrderAck::Rejected { reason, .. } => Err(CommandError::new("order_rejected", reason)),
     }
 }
 
 pub(crate) fn denial_reason_to_cmd(reason: &str) -> CommandError {
-    if reason.contains("disconnected") {
-        CommandError::new("execution_disconnected", reason)
-    } else if reason.contains("reconciliation") {
-        CommandError::new("execution_recovering", reason)
-    } else if reason.contains("paused") || reason.contains("REDUCING") {
-        CommandError::new("risk_paused", reason)
-    } else {
-        CommandError::new("order_denied", reason)
-    }
+    let code = if reason.contains("disconnected") { "execution_disconnected" }
+        else if reason.contains("reconciliation") { "execution_recovering" }
+        else if reason.contains("paused") || reason.contains("REDUCING") { "risk_paused" }
+        else { "order_denied" };
+    CommandError::new(code, reason)
 }
 
 fn venue_err_to_cmd(err: velo_venues::VenueError) -> CommandError {
     CommandError::new(err.code(), err.to_string())
 }
 
-pub use velo_engine_core::backtest_strategy_core::{instrument_to_info, order_to_status_report};
-
-/// Helper loading credentials for a `(venue, environment)` via [`CredentialsStore`].
-pub fn load_venue_credentials(
-    venue: Venue,
-    environment: VenueEnvironment,
-    base_dir: Option<&Path>,
-) -> Result<VenueCredentials, CommandError> {
-    let store = match base_dir {
-        Some(dir) => CredentialsStore::with_base_dir(dir),
-        None => CredentialsStore::new(),
-    };
-    store
-        .load(venue, environment, &AccountProfile::default())
+async fn venue_query<T>(
+    fut: impl Future<Output = Result<T, velo_venues::VenueError>>,
+    timeout_code: &'static str,
+    timeout_msg: &'static str,
+) -> Result<T, CommandError> {
+    timeout(VENUE_QUERY_TIMEOUT, fut)
+        .await
+        .map_err(|_| CommandError::new(timeout_code, timeout_msg))?
         .map_err(venue_err_to_cmd)
+}
+
+fn release_risk_orders(gate: &RiskAdmissionGate, risk: &[ProposedRiskOrder]) {
+    for r in risk { gate.release(&r.client_order_id); }
 }
 
 #[doc(hidden)]

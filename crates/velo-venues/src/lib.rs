@@ -21,9 +21,9 @@ pub use nautilus_hyperliquid::{
     websocket::{OrderDenial, OrderGate, OrderGateState, OrderGuard},
 };
 pub use velo_venues_core::{
-    BookFeedMode, SimulatedVenueConfig, SimulatedVenueOptions, VenueActiveAssetData,
-    VenueFundingPayment, VenueMarginMode, VenueMarginSettings, VenueOpenOrder,
-    VenuePositionDetails, VenuePositionSnapshot,
+    BookFeedMode, SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
+    VenueActiveAssetData, VenueFundingPayment, VenueMarginMode, VenueMarginSettings,
+    VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
 };
 
 /// Default market-order slippage buffer (in bps) matching `HyperliquidExecClientConfig`.

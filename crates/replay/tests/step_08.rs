@@ -116,24 +116,72 @@ fn assert_time_decreased(reader: &mut ReplayReader, expected_sequence: u64) {
 }
 
 #[test]
-fn replay_window_validates_timestamps_outside_the_requested_range() {
+fn replay_window_validates_timestamps_within_matching_row_groups_and_prunes_disjoint() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("l2.parquet");
     write_fixture(&path, &[999, 1_000, 1_000, 1_002, 1_001], |_| "42307.0");
 
+    // Overlapping windows scan the RowGroup and reject the timestamp decrease at row 5.
     for (from, to, expected) in [
         (1_000, 1_002, &[(2, 1_000), (3, 1_000)][..]),
         (1_000, 1_003, &[(2, 1_000), (3, 1_000), (4, 1_002)]),
-        (0, 999, &[]),
-        (1_003, 1_004, &[]),
     ] {
         let mut reader = ReplayReader::open(&path, from, to).unwrap();
+        assert_eq!(reader.pruned_row_groups(), 0);
         for &(sequence, time_ms) in expected {
             let frame = reader.next_frame().unwrap().unwrap();
             assert_eq!((frame.sequence, frame.time_ms), (sequence, time_ms));
         }
         assert_time_decreased(&mut reader, 5);
     }
+
+    // Disjoint windows prune the RowGroup via Parquet min/max statistics without scanning it.
+    for (from, to) in [(0, 999), (1_003, 1_004)] {
+        let mut reader = ReplayReader::open(&path, from, to).unwrap();
+        assert_eq!(reader.pruned_row_groups(), 1);
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn replay_reader_prunes_disjoint_row_groups_and_preserves_sequences() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("multi_rg.parquet");
+    let rg_rows = 3 * BATCH_SIZE;
+    // 4 RowGroups: [1_000..], [10_000..], [20_000..], [30_000..]
+    let mut times = Vec::with_capacity(4 * rg_rows);
+    for (rg, base) in [1_000_i64, 10_000, 20_000, 30_000].into_iter().enumerate() {
+        for i in 0..rg_rows {
+            times.push(base + i as i64 + (rg as i64));
+        }
+    }
+    write_fixture(&path, &times, |_| "42307.0");
+
+    // Window [10_005, 20_005) overlaps RowGroups 1 and 2; RowGroups 0 and 3 must be pruned.
+    let mut reader = ReplayReader::open(&path, 10_005, 20_005).unwrap();
+    assert_eq!(
+        reader.pruned_row_groups(),
+        2,
+        "expected RowGroups 0 and 3 to be pruned by Parquet time statistics"
+    );
+    let first = reader.next_frame().unwrap().unwrap();
+    // RowGroup 1 starts at 1-based sequence `rg_rows + 1` with time `10_001`.
+    // `time == 10_005` is at index 4 inside RowGroup 1 -> sequence `rg_rows + 5`.
+    assert_eq!(first.time_ms, 10_005);
+    assert_eq!(first.sequence, (rg_rows + 5) as u64);
+
+    let mut count = 1usize;
+    let mut last_seq = first.sequence;
+    let mut last_time = first.time_ms;
+    while let Some(frame) = reader.next_frame().unwrap() {
+        assert_eq!(frame.sequence, last_seq + 1);
+        assert!(frame.time_ms >= last_time);
+        last_seq = frame.sequence;
+        last_time = frame.time_ms;
+        count += 1;
+    }
+    assert!(count > rg_rows - 5);
+    assert_eq!(last_time, 20_004);
 }
 
 #[test]

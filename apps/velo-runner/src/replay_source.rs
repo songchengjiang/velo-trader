@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use nautilus_model::{enums::BookType, instruments::InstrumentAny, types::Money};
-use rust_decimal::Decimal;
 use velo_engine_core::backtest_host::{
     BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
     SimulatedVenueSpec, funding::FundingPlan,
@@ -12,7 +11,8 @@ use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
 use velo_venues_core::{
-    SimulatedVenueConfig, SimulatedVenueOptions, build_hyperliquid_simulated_venue,
+    SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
+    build_hyperliquid_simulated_venue,
 };
 
 /// Converts a [`velo_venues_core::SimulatedVenueConfig`] into `velo-engine-core`'s
@@ -29,22 +29,33 @@ pub fn simulated_venue_spec_from_core(cfg: SimulatedVenueConfig) -> SimulatedVen
         default_leverage: cfg.default_leverage,
         maker_fee: cfg.maker_fee,
         taker_fee: cfg.taker_fee,
+        prob_fill_on_limit: cfg.prob_fill_on_limit,
+        prob_slippage: cfg.prob_slippage,
+        random_seed: cfg.random_seed,
+        latency_insert_ms: cfg.latency_insert_ms,
+        latency_update_ms: cfg.latency_update_ms,
+        latency_cancel_ms: cfg.latency_cancel_ms,
+        trade_execution: cfg.trade_execution,
     }
 }
 
-/// Builds the Hyperliquid [`SimulatedVenueSpec`] from [`velo_venues_core`] so headless backtest
-/// uses the exact same venue and fee defaults as replay and paper trading.
-///
-/// # Errors
-///
-/// Returns an error if simulated venue option validation fails.
+/// Builds the Hyperliquid [`SimulatedVenueSpec`] with default execution parameters.
 pub fn hyperliquid_simulated_venue_spec(
     initial_balance: Money,
 ) -> anyhow::Result<SimulatedVenueSpec> {
+    hyperliquid_simulated_venue_spec_with_params(initial_balance, SimExecutionParams::default())
+}
+
+/// Builds the Hyperliquid [`SimulatedVenueSpec`] with explicit [`SimExecutionParams`].
+pub fn hyperliquid_simulated_venue_spec_with_params(
+    initial_balance: Money,
+    execution: SimExecutionParams,
+) -> anyhow::Result<SimulatedVenueSpec> {
     let cfg = build_hyperliquid_simulated_venue(&SimulatedVenueOptions {
         starting_balances: vec![initial_balance],
-        default_leverage: Decimal::ONE,
+        default_leverage: execution.default_leverage,
         book_type: BookType::L2_MBP,
+        execution,
     })?;
     Ok(simulated_venue_spec_from_core(cfg))
 }
@@ -136,7 +147,7 @@ impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSo
         chunk_frames: usize,
     ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
         let reader = ReplayReader::open(parquet_path, from_ms, to_ms)?;
-        let batcher = StreamingDataBatcher::new(reader, self.decoder, chunk_frames);
+        let batcher = StreamingDataBatcher::new_incremental(reader, self.decoder, chunk_frames);
         Ok(Box::new(ReplayBacktestStream { batcher }))
     }
 }
@@ -152,8 +163,9 @@ mod tests {
         let balance = Money::new(12_500.0, Currency::USDC());
         let expected = build_hyperliquid_simulated_venue(&SimulatedVenueOptions {
             starting_balances: vec![balance],
-            default_leverage: Decimal::ONE,
+            default_leverage: rust_decimal::Decimal::ONE,
             book_type: BookType::L2_MBP,
+            ..SimulatedVenueOptions::default()
         })
         .unwrap();
         let spec = hyperliquid_simulated_venue_spec(balance).unwrap();

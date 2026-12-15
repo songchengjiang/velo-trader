@@ -240,16 +240,20 @@ fn fail_closed_required_only() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let v = fixture(root);
-    let check = |v: &Value, s| {
+    let check_with = |v: &Value, s, verify_hash: bool| {
         load(root, v)
-            .and_then(|c| c.open(1, 120000, &[req("BTC", s)]))
+            .and_then(|c| c.open_with_options(1, 120000, &[req("BTC", s)], verify_hash))
+            .and_then(|mut stream| {
+                while stream.next_event()?.is_some() {}
+                Ok(())
+            })
             .is_ok()
     };
+    let check = |v: &Value, s| check_with(v, s, false);
     for (k, val) in [
         ("from", json!(2)),
         ("to", json!(59999)),
         ("to", json!(60001)),
-        ("sha256", json!("0".repeat(64))),
         ("path", json!("missing")),
         ("path", json!("../a")),
         ("time_unit", json!("us")),
@@ -257,6 +261,16 @@ fn fail_closed_required_only() {
         let mut x = v.clone();
         x["instruments"][0]["shards"][4][k] = val;
         assert!(!check(&x, Source::L2Book), "{k}");
+    }
+    // SHA-256 verification is opt-in (default fast path skips disk hashing, --verify-hash enforces it).
+    {
+        let mut x = v.clone();
+        x["instruments"][0]["shards"][4]["sha256"] = json!("0".repeat(64));
+        assert!(check_with(&x, Source::L2Book, false), "default skips sha256");
+        assert!(
+            !check_with(&x, Source::L2Book, true),
+            "--verify-hash rejects bad sha256"
+        );
     }
     let mut x = v.clone();
     x["instruments"][0]["aliases"] = json!(["ETH"]);
@@ -291,7 +305,16 @@ fn fail_closed_required_only() {
     assert!(!check(&x, Source::L2Book));
     let mut r = req("BTC", Source::Trades);
     r.points_ms.push(70000);
-    assert!(load(root, &x).unwrap().open(1, 120000, &[r]).is_err());
+    assert!(
+        load(root, &x)
+            .unwrap()
+            .open(1, 120000, &[r])
+            .and_then(|mut s| {
+                while s.next_event()?.is_some() {}
+                Ok(())
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -338,6 +361,10 @@ fn boundary_uses_new_spec_and_checks_tail_times() {
         load(root, &v)
             .unwrap()
             .open(59999, 60001, &required)
+            .and_then(|mut s| {
+                while s.next_event()?.is_some() {}
+                Ok(())
+            })
             .is_err()
     );
 
@@ -349,6 +376,10 @@ fn boundary_uses_new_spec_and_checks_tail_times() {
             load(root, &v)
                 .unwrap()
                 .open(1, 3, &[req("BTC", Source::Trades)])
+                .and_then(|mut s| {
+                    while s.next_event()?.is_some() {}
+                    Ok(())
+                })
                 .is_err()
         );
     }
@@ -369,11 +400,34 @@ fn bar_requires_every_close_and_is_never_emitted_early() {
             .is_none()
     );
     bars.points_ms.push(60000);
-    assert!(cat.open(1, 60001, &[bars.clone()]).is_err());
-    assert!(cat.open(1, 60002, &[bars.clone()]).is_ok());
+    assert!(
+        cat.open(1, 60001, &[bars.clone()])
+            .and_then(|mut s| {
+                while s.next_event()?.is_some() {}
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(
+        cat.open(1, 60002, &[bars.clone()])
+            .and_then(|mut s| {
+                while s.next_event()?.is_some() {}
+                Ok(())
+            })
+            .is_ok()
+    );
     v["instruments"][0]["shards"][0]["to"] = json!(120001);
     v["instruments"][0]["specs"][0]["to"] = json!(120001);
-    assert!(load(root, &v).unwrap().open(1, 120001, &[bars]).is_err());
+    assert!(
+        load(root, &v)
+            .unwrap()
+            .open(1, 120001, &[bars])
+            .and_then(|mut s| {
+                while s.next_event()?.is_some() {}
+                Ok(())
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -398,6 +452,10 @@ fn direct_and_catalog_l2_apply_the_same_perpetual_rules() {
             load(root, &v)
                 .unwrap()
                 .open(1, 120000, &[req("BTC", Source::L2Book)])
+                .and_then(|mut s| {
+                    while s.next_event()?.is_some() {}
+                    Ok(())
+                })
                 .is_ok(),
             ok
         );

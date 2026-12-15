@@ -25,6 +25,11 @@ pub struct FundingPlan {
 }
 
 impl FundingPlan {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.times.is_empty() && self.periods.is_empty()
+    }
+
     pub fn event_time(&self, venue: Venue, period_ms: u64) -> Option<u64> {
         self.times.get(&(period_ms, venue)).copied()
     }
@@ -154,7 +159,7 @@ impl FundingClock {
     ) -> Result<Self> {
         let plan = match cfg.mode {
             BacktestRunMode::Batch { .. } => source.funding()?,
-            BacktestRunMode::Replay { .. } => None,
+            BacktestRunMode::Replay { .. } => source.funding()?.filter(|p| !p.is_empty()),
         };
         let mut instruments: Vec<_> = source.instruments().iter().map(Instrument::id).collect();
         instruments.sort_unstable_by_key(ToString::to_string);

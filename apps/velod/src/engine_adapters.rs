@@ -55,6 +55,13 @@ pub fn simulated_venue_spec_from_venue_cfg(cfg: SimulatedVenueConfig) -> Simulat
         default_leverage: cfg.default_leverage,
         maker_fee: cfg.maker_fee,
         taker_fee: cfg.taker_fee,
+        prob_fill_on_limit: cfg.prob_fill_on_limit,
+        prob_slippage: cfg.prob_slippage,
+        random_seed: cfg.random_seed,
+        latency_insert_ms: cfg.latency_insert_ms,
+        latency_update_ms: cfg.latency_update_ms,
+        latency_cancel_ms: cfg.latency_cancel_ms,
+        trade_execution: cfg.trade_execution,
     }
 }
 
@@ -66,6 +73,7 @@ pub fn simulated_venue_spec_for_hyperliquid(
         starting_balances: vec![initial_balance],
         default_leverage: Decimal::ONE,
         book_type: BookType::L2_MBP,
+        ..SimulatedVenueOptions::default()
     })?;
     Ok(simulated_venue_spec_from_venue_cfg(cfg))
 }
@@ -126,7 +134,7 @@ impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSo
         chunk_frames: usize,
     ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
         let reader = ReplayReader::open(parquet_path, from_ms, to_ms)?;
-        let batcher = StreamingDataBatcher::new(reader, self.decoder, chunk_frames);
+        let batcher = StreamingDataBatcher::new_incremental(reader, self.decoder, chunk_frames);
         Ok(Box::new(ReplayBacktestStream { batcher }))
     }
 }

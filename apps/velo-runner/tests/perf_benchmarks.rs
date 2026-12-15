@@ -408,3 +408,325 @@ export default {
         assert!(exit.success());
     });
 }
+
+fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, t0_ms: i64) {
+    use arrow_array::{
+        Int64Array, RecordBatch,
+        builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+    };
+    use arrow_schema::{DataType, Field};
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+
+    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+        vec![
+            Field::new("px", DataType::Utf8, false),
+            Field::new("sz", DataType::Utf8, false),
+            Field::new("n", DataType::Int32, false),
+        ],
+        frames * depth * 2,
+    )));
+    let mut times = Vec::with_capacity(frames);
+    let bid_pxs: Vec<String> = (0..depth).map(|l| format!("{:.1}", 50000.0 - l as f64)).collect();
+    let ask_pxs: Vec<String> = (0..depth).map(|l| format!("{:.1}", 50001.0 + l as f64)).collect();
+    for f in 0..frames {
+        times.push(t0_ms + (f as i64) * 10);
+        let top_sz = if f % 2 == 0 { "1.50000" } else { "2.00000" };
+        for (side_idx, pxs) in [&bid_pxs, &ask_pxs].into_iter().enumerate() {
+            let sides = levels.values();
+            for (lvl, px) in pxs.iter().enumerate() {
+                let st = sides.values();
+                st.field_builder::<StringBuilder>(0).unwrap().append_value(px);
+                let sz = if lvl == 0 && side_idx == 0 { top_sz } else { "3.00000" };
+                st.field_builder::<StringBuilder>(1).unwrap().append_value(sz);
+                st.field_builder::<Int32Builder>(2).unwrap().append_value(1);
+                st.append(true);
+            }
+            sides.append(true);
+        }
+        levels.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("time", Arc::new(Int64Array::from(times)) as _),
+        ("levels", Arc::new(levels.finish()) as _),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[test]
+#[ignore]
+fn bench_100k_l2_catalog_backtest_speedup_3x() {
+    use nautilus_model::{
+        identifiers::{InstrumentId, TraderId},
+        types::{Currency, Money},
+    };
+    use velo_engine_core::backtest_host::{BacktestHostHandle, BacktestRunConfig, BacktestRunMode};
+    use velo_replay::{
+        HistoricalDataDecoder, HyperliquidL2ParquetDecoder, ReplayReader, StreamingDataBatcher,
+        run::Dataset,
+    };
+    use velo_runner::replay_source::hyperliquid_simulated_venue_spec;
+
+    const FRAMES: usize = 100_000;
+    const DEPTH: usize = 20;
+    const T0: i64 = 1_704_083_260_000;
+    const T1: i64 = T0 + (FRAMES as i64) * 10;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pq_path = dir.path().join("btc_l2.parquet");
+    write_l2_levels_parquet(&pq_path, FRAMES, DEPTH, T0);
+
+    let sha_hex = "0".repeat(64);
+    let catalog_json = json!({
+        "version": 1,
+        "instruments": [{
+            "instrument_id": "BTC-USD-PERP.HYPERLIQUID",
+            "aliases": ["BTC"],
+            "specs": [{"version": 1, "from": T0, "to": T1, "szDecimals": 5}],
+            "shards": [{
+                "source": "l2_book",
+                "from": T0,
+                "to": T1,
+                "path": "btc_l2.parquet",
+                "sha256": sha_hex,
+                "time_unit": "ms"
+            }]
+        }]
+    });
+    fs::write(
+        dir.path().join("catalog.json"),
+        serde_json::to_vec(&catalog_json).unwrap(),
+    )
+    .unwrap();
+
+    let strat_path = dir.path().join("noop.ts");
+    fs::write(&strat_path, "export default {};\n").unwrap();
+
+    // Baseline: pre-Phase-5 behavior (2x preflight full-clear decode + 1x full-clear BacktestEngine run).
+    let base_t0 = Instant::now();
+    for _preflight in 0..2 {
+        let reader = ReplayReader::open(&pq_path, T0 as u64, T1 as u64).unwrap();
+        let decoder = HyperliquidL2ParquetDecoder::perpetual(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            5,
+        )
+        .unwrap();
+        let mut batcher = StreamingDataBatcher::new(reader, decoder, 2048);
+        while batcher.next_batch().unwrap().is_some() {}
+    }
+    {
+        let reader = ReplayReader::open(&pq_path, T0 as u64, T1 as u64).unwrap();
+        let decoder = HyperliquidL2ParquetDecoder::perpetual(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            5,
+        )
+        .unwrap();
+        let mut batcher = StreamingDataBatcher::new(reader, decoder, 2048);
+        let mut batches = Vec::new();
+        while let Some(b) = batcher.next_batch().unwrap() {
+            batches.push(velo_engine_core::backtest_host::BacktestDataBatch {
+                quote_frames: Vec::new(),
+                data: b.data,
+                first_time_ms: b.first_time_ms,
+                last_time_ms: b.last_time_ms,
+                frames: b.frames,
+            });
+        }
+        let inst = HyperliquidL2ParquetDecoder::perpetual(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            5,
+        )
+        .unwrap()
+        .instrument()
+        .clone();
+        let bal = Money::from_decimal_exact(Decimal::from(10_000), Currency::USDC()).unwrap();
+        let sim = hyperliquid_simulated_venue_spec(bal).unwrap();
+        let cfg = BacktestRunConfig {
+            job_id: 1,
+            trader_id: TraderId::from("TRADER-BASE"),
+            venue: sim.venue,
+            parquet_path: pq_path.clone(),
+            from_ms: T0 as u64,
+            to_ms: T1 as u64,
+            initial_balance: bal,
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch { chunk_frames: 2048 },
+            risk_gate: RiskAdmissionGate::in_memory(),
+            strategies: Vec::new(),
+        };
+        let src = velo_engine_core::backtest_host::InMemoryDataSource {
+            instruments: vec![inst],
+            warmup_batches: std::sync::Arc::new(Vec::new()),
+            batches: std::sync::Arc::new(batches),
+            funding: None,
+            binding_ids: Vec::new(),
+            record_ledger: false,
+            validator: None,
+        };
+        let mut handle = BacktestHostHandle::spawn(sim, src, cfg).unwrap();
+        let st = handle.wait_blocking();
+        assert_eq!(st.frames, FRAMES as u64);
+    }
+    let baseline_ms = base_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Optimized Phase 5 path: single-pass Dataset::load (no preflight, no SHA-256) + incremental L2 diff.
+    let opt_t0 = Instant::now();
+    {
+        let run = velo_command::manifest::RunFile {
+            funding: velo_command::manifest::FundingMode::Disabled,
+            version: 1,
+            data_dir: dir.path().to_path_buf(),
+            strategy: strat_path.clone(),
+            symbols: Some(vec!["BTC".to_owned()]),
+            bind: None,
+            from: Some(T0 as u64),
+            to: Some(T1 as u64),
+            warmup_ms: 0,
+            latency_ms: 0,
+            seed: 0,
+            balance: Some(Decimal::from(10_000)),
+            max_order_notional: None,
+            max_market_exposure: None,
+            indicators: None,
+            params: Vec::new(),
+        };
+        let ds = Dataset::load(dir.path(), Some(&run)).unwrap();
+        let bal = Money::from_decimal_exact(Decimal::from(10_000), Currency::USDC()).unwrap();
+        let sim = hyperliquid_simulated_venue_spec(bal).unwrap();
+        let cfg = BacktestRunConfig {
+            job_id: 2,
+            trader_id: TraderId::from("TRADER-OPT"),
+            venue: sim.venue,
+            parquet_path: dir.path().to_path_buf(),
+            from_ms: ds.from,
+            to_ms: ds.to,
+            initial_balance: bal,
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch { chunk_frames: 2048 },
+            risk_gate: RiskAdmissionGate::in_memory(),
+            strategies: Vec::new(),
+        };
+        let mut handle = BacktestHostHandle::spawn(sim, ds, cfg).unwrap();
+        let st = handle.wait_blocking();
+        assert_eq!(st.frames, FRAMES as u64);
+    }
+    let opt_ms = opt_t0.elapsed().as_secs_f64() * 1000.0;
+    let speedup = baseline_ms / opt_ms;
+    println!(
+        "[SLO 100k L2 Catalog Backtest] baseline={baseline_ms:.1} ms | optimized={opt_ms:.1} ms | speedup={speedup:.2}x"
+    );
+    assert!(
+        speedup >= 3.0,
+        "100k L2 Catalog backtest speedup={speedup:.2}x violated >= 3.0x SLO"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_in_process_opt_20_trials_speedup_10x() {
+    const FRAMES: usize = 30_000;
+    const DEPTH: usize = 20;
+    const T0: i64 = 1_704_083_260_000;
+    const T1: i64 = T0 + (FRAMES as i64) * 10;
+    const TRIALS: usize = 20;
+
+    let funding_catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/replay/tests/fixtures/short-funding");
+    let dir = tempfile::tempdir().unwrap();
+    let pq_path = dir.path().join("opt_30k.parquet");
+    write_l2_levels_parquet(&pq_path, FRAMES, DEPTH, T0);
+    let strat_path = dir.path().join("grid_strat.ts");
+    fs::write(
+        &strat_path,
+        r#"
+import { VeloStrategy } from "@velo/strategy-sdk";
+let entered = false;
+export default VeloStrategy({
+  params: { bias: { type: "integer", default: 1, min: 1, max: 100 } },
+  on_quote(ctx, _q) {
+    if (entered) return;
+    entered = true;
+    void ctx.trade.market({ side: "BUY", amount: ((ctx.params.bias as number) * 0.001).toFixed(5) });
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Baseline: old per-process CLI opt pattern (20 separate `velo-runner run` subprocesses).
+    let base_t0 = Instant::now();
+    for trial in 1..=TRIALS {
+        let out = std::process::Command::new(velo_runner_bin())
+            .args([
+                "run",
+                "--funding-catalog",
+                funding_catalog.to_str().unwrap(),
+                "--parquet",
+                pq_path.to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &T1.to_string(),
+                "--strategy",
+                strat_path.to_str().unwrap(),
+                "--param",
+                &format!("bias={trial}"),
+                "--return-bucket-ms",
+                "1000",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "baseline subprocess trial {trial} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let baseline_ms = base_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Optimized Phase 5 path: single-process shared-memory `velo-runner opt` (decode once, N-thread fan-out).
+    let opt_t0 = Instant::now();
+    let out = std::process::Command::new(velo_runner_bin())
+        .args([
+            "opt",
+            "--funding-catalog",
+            funding_catalog.to_str().unwrap(),
+            "--parquet",
+            pq_path.to_str().unwrap(),
+            "--from",
+            &T0.to_string(),
+            "--to",
+            &T1.to_string(),
+            "--strategy",
+            strat_path.to_str().unwrap(),
+            "--param",
+            &format!("bias=1..{TRIALS}:1"),
+            "--return-bucket-ms",
+            "1000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let opt_ms = opt_t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        out.status.success(),
+        "in-process opt failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["completed_trials"], TRIALS);
+
+    let speedup = baseline_ms / opt_ms;
+    println!(
+        "[SLO velo-runner opt (20 trials)] baseline={baseline_ms:.1} ms | optimized={opt_ms:.1} ms | speedup={speedup:.2}x"
+    );
+    assert!(
+        speedup >= 10.0,
+        "velo-runner opt 20-trial speedup={speedup:.2}x violated >= 10.0x SLO"
+    );
+}

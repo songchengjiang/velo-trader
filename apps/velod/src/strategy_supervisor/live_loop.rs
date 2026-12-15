@@ -1,310 +1,162 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    io,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Duration,
-};
-
+use std::{collections::{BTreeMap, VecDeque}, io, path::PathBuf, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
 use nautilus_core::time::get_atomic_clock_realtime;
-use nautilus_model::{
-    data::BarType,
-    identifiers::{InstrumentId, StrategyId},
-    instruments::{Instrument, InstrumentAny},
-};
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    time::Instant,
-};
+use nautilus_model::{data::BarType, identifiers::{InstrumentId, StrategyId}, instruments::{Instrument, InstrumentAny}};
+use tokio::{sync::{mpsc, oneshot, watch}, time::Instant};
 use velo_command::{
-    strategy::{
-        BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState,
-        StrategyStatus,
-    },
+    strategy::{BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState, StrategyStatus},
     strategy_wire::{Session, StepBatch, WireRequest, WireTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_strategy_core::{bounded_message, publish_strategy_status, synthetic_order_denied},
-    bridge::{
-        BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MarketMailbox,
-        VeloStrategyBridge,
-    },
+    bridge::{BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MarketMailbox, VeloStrategyBridge},
     strategy_staging::StagedStrategy,
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type};
-
 use super::{
-    FIXTURE_INTERVAL,
-    async_host::AsyncHost,
-    process::{WireHostHandshake, spawn_and_handshake},
-    registry::{
-        Control, ControlAction, ControlReply, RunCounters, SupervisorBackend, apply_bridge_drops,
-        apply_run_counters, check_run_epoch, error, stop_outcome,
-    },
+    FIXTURE_INTERVAL, async_host::AsyncHost, process::{WireHostHandshake, spawn_and_handshake},
+    registry::{Control, ControlAction, ControlReply, RunCounters, SupervisorBackend, apply_bridge_drops, apply_run_counters, check_run_epoch, error, stop_outcome},
 };
 
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn supervise_async(
-    executable: PathBuf,
-    staged: StagedStrategy,
-    instruments: Vec<InstrumentAny>,
-    roles: Vec<(String, InstrumentId)>,
-    bar_type: Option<BarType>,
-    backend: SupervisorBackend,
-    run_id: String,
-    run_epoch: u64,
-    epoch_gate: Arc<AtomicU64>,
-    telemetry: BridgeTelemetry,
-    counters: Arc<RunCounters>,
-    pre_handshake: Option<WireHostHandshake>,
-    status: &watch::Sender<StrategyStatus>,
-    mut commands: mpsc::Receiver<Control>,
+    executable: PathBuf, staged: StagedStrategy, instruments: Vec<InstrumentAny>,
+    roles: Vec<(String, InstrumentId)>, bar_type: Option<BarType>, backend: SupervisorBackend,
+    run_id: String, run_epoch: u64, epoch_gate: Arc<AtomicU64>, telemetry: BridgeTelemetry,
+    counters: Arc<RunCounters>, pre_handshake: Option<WireHostHandshake>,
+    status: &watch::Sender<StrategyStatus>, mut commands: mpsc::Receiver<Control>,
     mut stopping: oneshot::Receiver<()>,
 ) -> io::Result<Option<ControlReply>> {
     let primary_id = instruments[0].id();
-    let extra_instruments: Vec<InstrumentId> =
-        instruments.iter().skip(1).map(Instrument::id).collect();
-    let all_instrument_ids: Vec<InstrumentId> = instruments.iter().map(Instrument::id).collect();
+    let extra_instruments: Vec<_> = instruments.iter().skip(1).map(Instrument::id).collect();
+    let all_instrument_ids: Vec<_> = instruments.iter().map(Instrument::id).collect();
     let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
-    let frozen_flag = Arc::new(AtomicBool::new(false));
+    let mut attached = false;
 
-    let mut attached_live_strategy = false;
     let startup = {
         let start = async {
             let handshake = match pre_handshake {
                 Some(h) => h,
-                None => {
-                    spawn_and_handshake(
-                        &executable,
-                        backend.environment(),
-                        staged.source.path(),
-                        staged.indicators.as_ref().map(|dir| dir.path()),
-                        backend.pending_trade_limit(),
-                        None,
-                    )
-                    .await?
-                }
+                None => spawn_and_handshake(
+                    &executable, backend.environment(), staged.source.path(),
+                    staged.indicators.as_ref().map(|d| d.path()), backend.pending_trade_limit(), None,
+                ).await?,
             };
-            let callbacks = handshake.callbacks;
-            let indicators = handshake.indicators.clone();
-            let param_schema = handshake.param_schema.clone();
-            let initial_params = handshake.initial_params.clone();
-            let mut host = AsyncHost::from_handshake(
-                handshake,
-                strategy_id,
-                instruments.clone(),
-                backend.clone(),
-                run_epoch,
-                Arc::clone(&epoch_gate),
+            let (callbacks, indicators, param_schema, initial_params) = (
+                handshake.callbacks, handshake.indicators.clone(),
+                handshake.param_schema.clone(), handshake.initial_params.clone(),
             );
-            status.send_modify(|current| {
-                current.param_version = 1;
-                current.params = initial_params.clone();
-                current.param_schema = param_schema;
-                current.run_epoch = run_epoch;
+            let mut host = AsyncHost::from_handshake(
+                handshake, strategy_id, instruments.clone(), backend.clone(), run_epoch, Arc::clone(&epoch_gate),
+            );
+            status.send_modify(|c| {
+                c.param_version = 1; c.params = initial_params.clone();
+                c.param_schema = param_schema; c.run_epoch = run_epoch;
             });
-            let execution_callbacks = host.execution_callbacks;
-            if indicators.inputs.bar && bar_type.is_none() {
-                let _ = host.terminate().await;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Strategy bar indicator has no timeframe; pass `candle <interval>`",
-                ));
-            }
-            let mut indicator_bars = BTreeMap::new();
-            for timeframe in indicators.timeframes {
-                let bt = match parse_candle_bar_type(primary_id, &timeframe) {
-                    Ok(bt) => bt,
-                    Err(e) => {
-                        let _ = host.terminate().await;
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, e.message));
-                    }
+            let init = async {
+                if indicators.inputs.bar && bar_type.is_none() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Strategy bar indicator has no timeframe; pass `candle <interval>`"));
+                }
+                let mut indicator_bars = BTreeMap::new();
+                for tf in indicators.timeframes {
+                    let bt = parse_candle_bar_type(primary_id, &tf).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+                    indicator_bars.insert(tf, bt);
+                }
+                let subscribed = StrategyMarketCallbacks {
+                    quote: callbacks.quote || indicators.inputs.quote,
+                    trade: callbacks.trade || indicators.inputs.trade,
+                    book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                    bar: bar_type.is_some() && (callbacks.bar || indicators.inputs.bar),
+                    mark_funding: callbacks.mark_funding, timer_ms: callbacks.timer_ms,
                 };
-                indicator_bars.insert(timeframe, bt);
-            }
-            let subscribed = StrategyMarketCallbacks {
-                quote: callbacks.quote || indicators.inputs.quote,
-                trade: callbacks.trade || indicators.inputs.trade,
-                book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-                bar: bar_type.is_some() && (callbacks.bar || indicators.inputs.bar),
-                mark_funding: callbacks.mark_funding,
-                timer_ms: callbacks.timer_ms,
-            };
-            if !subscribed.bar {
-                status.send_modify(|current| current.candle_interval = None);
-            }
-
-            let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
-            let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
-            let all_bars = bar_type_table.clone();
-
-            let session_sub = StrategyMarketCallbacks {
-                bar: !bar_type_table.is_empty(),
-                ..subscribed
-            };
-            let session = if roles.is_empty() && all_instrument_ids.len() == 1 {
-                Session::single(primary_id, session_sub)
-            } else {
-                let subs = vec![session_sub; roles.len()];
-                Session::multi(roles.clone(), subs)
-            };
-
-            let (startup_trades, startup_logs) = match host
-                .callback(WireRequest::Start {
-                    session,
-                    bar_type: bound_bar_type,
-                    indicator_bars,
-                    bar_type_table,
-                    initial_params,
-                })
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let _ = host.terminate().await;
-                    return Err(err);
-                }
-            };
-
-            let (stream, exec_stream) = match &backend {
-                SupervisorBackend::Live { .. } => {
-                    let slot = match backend.live_slot() {
-                        Ok(slot) => slot,
-                        Err(e) => {
-                            let _ = host.terminate().await;
-                            return Err(io::Error::other(e.message));
-                        }
-                    };
-                    let ctx = slot.ctx;
-                    let mailbox = MarketMailbox::new(all_instrument_ids.clone());
-                    let (exec_tx, exec_rx) = mpsc::unbounded_channel();
-                    let subs = BridgeSubscriptions {
-                        instrument_id: primary_id,
-                        extra_instruments,
-                        quotes: subscribed.quote || subscribed.timer_ms.is_some(),
-                        trades: subscribed.trade,
-                        book_deltas: subscribed.book_deltas,
-                        bar_types: all_bars,
-                        mark_funding: subscribed.mark_funding,
-                        timer_ms: subscribed.timer_ms,
-                    };
-                    let bridge = VeloStrategyBridge::new_live(
-                        strategy_id,
-                        subs,
-                        Arc::clone(&mailbox),
-                        exec_tx,
-                        BridgeLiveWaiters::new(),
-                        ctx.risk_gate(),
-                        telemetry.clone(),
-                    );
-                    if check_run_epoch(run_epoch, &epoch_gate).is_err() {
-                        let _ = host.terminate().await;
-                        return Ok(StartupOutcome::Stop(None));
+                if !subscribed.bar { status.send_modify(|c| c.candle_interval = None); }
+                let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
+                let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
+                let all_bars = bar_type_table.clone();
+                let session_sub = StrategyMarketCallbacks { bar: !bar_type_table.is_empty(), ..subscribed };
+                let session = if roles.is_empty() && all_instrument_ids.len() == 1 {
+                    Session::single(primary_id, session_sub)
+                } else {
+                    Session::multi(roles.clone(), vec![session_sub; roles.len()])
+                };
+                let (startup_trades, startup_logs) = host.callback(WireRequest::Start {
+                    session, bar_type: bound_bar_type, indicator_bars, bar_type_table, initial_params,
+                }).await?;
+                let (stream, exec_stream) = match &backend {
+                    SupervisorBackend::Live { .. } => {
+                        let slot = backend.live_slot().map_err(|e| io::Error::other(e.message))?;
+                        let mailbox = MarketMailbox::new(all_instrument_ids.clone());
+                        let (exec_tx, exec_rx) = mpsc::unbounded_channel();
+                        let subs = BridgeSubscriptions {
+                            instrument_id: primary_id, extra_instruments,
+                            quotes: subscribed.quote || subscribed.timer_ms.is_some(),
+                            trades: subscribed.trade, book_deltas: subscribed.book_deltas,
+                            bar_types: all_bars, mark_funding: subscribed.mark_funding, timer_ms: subscribed.timer_ms,
+                        };
+                        let bridge = VeloStrategyBridge::new_live(
+                            strategy_id, subs, Arc::clone(&mailbox), exec_tx,
+                            BridgeLiveWaiters::new(), slot.ctx.risk_gate(), telemetry.clone(),
+                        );
+                        if check_run_epoch(run_epoch, &epoch_gate).is_err() { return Ok(None); }
+                        slot.ctx.attach_strategy(bridge).map_err(|e| io::Error::other(e.message))?;
+                        attached = true;
+                        (MarketFeedStream::Mailbox { mailbox }, host.execution_callbacks.then_some(exec_rx))
                     }
-                    if let Err(e) = ctx.attach_strategy(bridge) {
-                        let _ = host.terminate().await;
-                        return Err(io::Error::other(e.message));
-                    }
-                    attached_live_strategy = true;
-                    (
-                        MarketFeedStream::Mailbox { mailbox },
-                        execution_callbacks.then_some(exec_rx),
-                    )
-                }
-                SupervisorBackend::OfflinePaperFixture => {
-                    let ticks = offline_paper_fixture_ticks(primary_id, &all_bars);
-                    let filtered: VecDeque<BridgeMarketEvent> = ticks
-                        .into_iter()
-                        .filter(|ev| match ev {
+                    SupervisorBackend::OfflinePaperFixture => {
+                        let events: VecDeque<_> = offline_paper_fixture_ticks(primary_id, &all_bars).into_iter().filter(|ev| match ev {
                             BridgeMarketEvent::Quote(_) => subscribed.quote,
                             BridgeMarketEvent::Trade(_) => subscribed.trade,
                             BridgeMarketEvent::BookDeltas(_) => subscribed.book_deltas,
                             BridgeMarketEvent::Bar(_) => !all_bars.is_empty(),
-                        })
-                        .collect();
-                    let group_size = (subscribed.quote as usize)
-                        + (subscribed.trade as usize)
-                        + (subscribed.book_deltas as usize)
-                        + all_bars.len();
-                    (
-                        MarketFeedStream::Fixture {
-                            events: filtered,
-                            group_size: group_size.max(1),
-                            in_group: 0,
-                            next_due: Instant::now(),
-                        },
-                        None,
-                    )
+                        }).collect();
+                        let group_size = (subscribed.quote as usize) + (subscribed.trade as usize) + (subscribed.book_deltas as usize) + all_bars.len();
+                        (MarketFeedStream::Fixture { events, group_size: group_size.max(1), in_group: 0, next_due: Instant::now() }, None)
+                    }
+                    _ => return Err(io::Error::other("Invalid backend for async supervisor")),
+                };
+                Ok::<_, io::Error>(Some((stream, exec_stream, startup_trades, startup_logs, subscribed.timer_ms)))
+            }.await;
+            match init {
+                Ok(Some((stream, exec_stream, trades, logs, timer_ms))) => {
+                    Ok(StartupOutcome::Ready(Box::new(host), stream, exec_stream, trades, logs, timer_ms))
                 }
-                _ => {
-                    let _ = host.terminate().await;
-                    return Err(io::Error::other("Invalid backend for async supervisor"));
-                }
-            };
-
-            Ok::<_, io::Error>(StartupOutcome::Ready(
-                Box::new(host),
-                stream,
-                exec_stream,
-                startup_trades,
-                startup_logs,
-                subscribed.timer_ms,
-            ))
+                Ok(None) => { let _ = host.terminate().await; Ok(StartupOutcome::Stop(None)) }
+                Err(e) => { let _ = host.terminate().await; Err(e) }
+            }
         };
         tokio::pin!(start);
         loop {
             tokio::select! {
                 biased;
                 _ = &mut stopping => break StartupOutcome::Stop(None),
-                control = commands.recv() => {
-                    let Some(control) = control else { break StartupOutcome::Stop(None) };
-                    match control {
-                        Control::Lifecycle { action: ControlAction::Stop, reply } => {
-                            if !reply.is_closed() {
-                                break StartupOutcome::Stop(Some(reply));
-                            }
-                        }
-                        Control::Lifecycle { reply, .. }
-                        | Control::UpdateParams { reply, .. } => {
-                            let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
-                        }
+                control = commands.recv() => match control {
+                    None => break StartupOutcome::Stop(None),
+                    Some(Control::Lifecycle { action: ControlAction::Stop, reply }) if !reply.is_closed() => break StartupOutcome::Stop(Some(reply)),
+                    Some(Control::Lifecycle { action: ControlAction::Stop, .. }) => {}
+                    Some(Control::Lifecycle { reply, .. } | Control::UpdateParams { reply, .. }) => {
+                        let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
                     }
-                }
+                },
                 result = &mut start => break result?,
             }
         }
     };
 
-    let (mut host, mut feed, mut exec_rx, startup_trades, startup_logs, timer_ms) = match startup {
-        StartupOutcome::Ready(host, feed, exec_rx, trades, logs, timer_ms) => {
-            (*host, feed, exec_rx, trades, logs, timer_ms)
-        }
-        StartupOutcome::Stop(reply) => {
-            frozen_flag.store(true, Ordering::Release);
-            detach_live(&backend, attached_live_strategy, strategy_id);
-            return stop_outcome(reply, Ok(()));
-        }
+    let (host, feed, exec_rx, startup_trades, startup_logs, timer_ms) = match startup {
+        StartupOutcome::Ready(h, f, e, t, l, ms) => (*h, f, e, t, l, ms),
+        StartupOutcome::Stop(reply) => { detach_live(&backend, attached, strategy_id); return stop_outcome(reply, Ok(())); }
     };
-
+    let mut lp = LiveLoop {
+        host, strategy_id, feed, exec_rx, frozen: false, telemetry, counters,
+        status, logs: VecDeque::new(), pending_denials: VecDeque::new(),
+    };
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
-        frozen_flag.store(true, Ordering::Release);
-        detach_live(&backend, attached_live_strategy, strategy_id);
-        let _ = host.terminate().await;
+        detach_live(&backend, attached, strategy_id);
+        let _ = lp.host.terminate().await;
         return stop_outcome(None, Ok(()));
     }
 
-    let mut logs = VecDeque::new();
-    publish_strategy_status(status, &mut logs, startup_logs, |current| {
-        current.state = StrategyState::Running;
-    });
-
-    // Dispatch any trades emitted during `on_start` asynchronously (Fire-and-Forget).
-    let mut pending_denials: VecDeque<StrategyExecutionEvent> = VecDeque::new();
-    dispatch_and_collect_denials(&host, strategy_id, &startup_trades, &mut pending_denials);
-
+    publish_strategy_status(lp.status, &mut lp.logs, startup_logs, |c| c.state = StrategyState::Running);
+    lp.dispatch_trades(&startup_trades);
     let mut timer = timer_ms.map(|ms| {
         let mut iv = tokio::time::interval(Duration::from_millis(ms.max(1)));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -313,361 +165,170 @@ pub(super) async fn supervise_async(
 
     let loop_result: io::Result<Option<ControlReply>> = async {
         loop {
-            let running = status.borrow().state == StrategyState::Running;
-            let has_denials = running && host.execution_callbacks && !pending_denials.is_empty();
-
+            let running = lp.status.borrow().state == StrategyState::Running;
+            let has_denials = running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
             tokio::select! {
                 biased;
                 _ = &mut stopping => return Ok(None),
                 control = commands.recv() => {
                     let Some(control) = control else { return Ok(None) };
-                    let state = status.borrow().state;
-                    match control {
-                        Control::Lifecycle { action, reply } => {
-                            if reply.is_closed() { continue; }
-                            let next = match action {
-                                ControlAction::Pause if state == StrategyState::Running => {
-                                    frozen_flag.store(true, Ordering::Release);
-                                    StrategyState::Paused
-                                }
-                                ControlAction::Resume if state == StrategyState::Paused => {
-                                    frozen_flag.store(false, Ordering::Release);
-                                    feed.on_resume();
-                                    StrategyState::Running
-                                }
-                                ControlAction::Stop => {
-                                    frozen_flag.store(true, Ordering::Release);
-                                    return Ok(Some(reply));
-                                }
-                                _ => {
-                                    let _ = reply.send(Err(error(
-                                        "invalid_strategy_state",
-                                        "This control does not apply to the current strategy state",
-                                    )));
-                                    continue;
-                                }
-                            };
-                            status.send_modify(|current| {
-                                current.state = next;
-                                apply_bridge_drops(current, &telemetry);
-                                apply_run_counters(current, &counters);
-                            });
-                            let _ = reply.send(Ok(status.borrow().clone()));
-                        }
-                        Control::UpdateParams {
-                            updates,
-                            expected_version,
-                            reply,
-                        } => {
-                            if reply.is_closed() { continue; }
-                            if !matches!(state, StrategyState::Running | StrategyState::Paused) {
-                                let _ = reply.send(Err(error(
-                                    "invalid_strategy_state",
-                                    "Parameters can only be updated while running or paused",
-                                )));
-                                continue;
-                            }
-                            match host.update_params(updates, expected_version).await {
-                                Ok(Ok((version, params, param_logs))) => {
-                                    publish_strategy_status(status, &mut logs, param_logs, |current| {
-                                        current.param_version = version;
-                                        current.params = params;
-                                        apply_bridge_drops(current, &telemetry);
-                                        apply_run_counters(current, &counters);
-                                    });
-                                    let _ = reply.send(Ok(status.borrow().clone()));
-                                }
-                                Ok(Err(cmd_err)) => {
-                                    let _ = reply.send(Err(cmd_err));
-                                }
-                                Err(io_err) => {
-                                    let _ = reply.send(Err(error(
-                                        "strategy_control_failed",
-                                        bounded_message(&io_err.to_string()),
-                                    )));
-                                    return Err(io_err);
-                                }
-                            }
-                        }
-                    }
+                    if let Some(stop_reply) = lp.handle_control(control).await? { return Ok(Some(stop_reply)); }
                 }
-                exit = host.child.wait() => {
-                    return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?)));
+                exit = lp.host.child.wait() => return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?))),
+                _ = std::future::ready(()), if has_denials => lp.flush_batch(StepBatch::default(), None, true).await?,
+                exec_ev = recv_exec(&mut lp.exec_rx), if lp.exec_rx.is_some() => {
+                    let Some(ev) = exec_ev else { lp.exec_rx = None; continue; };
+                    if running && can_deliver_exec(&lp.host, lp.frozen, &ev) { lp.flush_batch(StepBatch::default(), Some(ev), true).await?; }
                 }
-                _ = std::future::ready(()), if has_denials => {
-                    let mut batch = StepBatch::default();
-                    while let Some(ev) = pending_denials.pop_front() {
-                        batch.execution_events.push(ev);
-                    }
-                    drain_exec_rx(&mut exec_rx, &host, &frozen_flag, &mut batch.execution_events);
-                    feed.drain_if_mailbox(&mut batch);
-                    execute_step_batch(
-                        &mut host,
-                        strategy_id,
-                        batch,
-                        &counters,
-                        status,
-                        &mut logs,
-                        &mut pending_denials,
-                    )
-                    .await?;
-                }
-                exec_ev = async { exec_rx.as_mut().unwrap().recv().await }, if exec_rx.is_some() => {
-                    let Some(ev) = exec_ev else {
-                        exec_rx = None;
-                        continue;
-                    };
-                    if running
-                        && !frozen_flag.load(Ordering::Acquire)
-                        && check_run_epoch(host.run_epoch, &host.epoch_gate).is_ok()
-                        && host.should_deliver_exec_event(&ev)
-                    {
-                        let mut batch = StepBatch::default();
-                        while let Some(denial) = pending_denials.pop_front() {
-                            batch.execution_events.push(denial);
-                        }
-                        batch.execution_events.push(ev);
-                        drain_exec_rx(&mut exec_rx, &host, &frozen_flag, &mut batch.execution_events);
-                        feed.drain_if_mailbox(&mut batch);
-                        execute_step_batch(
-                            &mut host,
-                            strategy_id,
-                            batch,
-                            &counters,
-                            status,
-                            &mut logs,
-                            &mut pending_denials,
-                        )
-                        .await?;
-                    }
-                }
-                _ = async { timer.as_mut().unwrap().tick().await }, if running && timer.is_some() => {
-                    let mut batch = StepBatch::default();
+                _ = tick_timer(&mut timer), if running && timer.is_some() => {
                     let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-                    batch.timer_now_ms = Some(now_ms);
-                    while let Some(denial) = pending_denials.pop_front() {
-                        batch.execution_events.push(denial);
-                    }
-                    drain_exec_rx(&mut exec_rx, &host, &frozen_flag, &mut batch.execution_events);
-                    feed.drain_if_mailbox(&mut batch);
-                    execute_step_batch(
-                        &mut host,
-                        strategy_id,
-                        batch,
-                        &counters,
-                        status,
-                        &mut logs,
-                        &mut pending_denials,
-                    )
-                    .await?;
+                    lp.flush_batch(StepBatch { timer_now_ms: Some(now_ms), ..StepBatch::default() }, None, true).await?;
                 }
-                ready = feed.wait_and_drain(), if running => {
-                    let Some(mut batch) = ready else {
-                        return Ok(None);
-                    };
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    while let Some(denial) = pending_denials.pop_front() {
-                        batch.execution_events.push(denial);
-                    }
-                    drain_exec_rx(&mut exec_rx, &host, &frozen_flag, &mut batch.execution_events);
-                    execute_step_batch(
-                        &mut host,
-                        strategy_id,
-                        batch,
-                        &counters,
-                        status,
-                        &mut logs,
-                        &mut pending_denials,
-                    )
-                    .await?;
+                ready = lp.feed.wait_and_drain(), if running => {
+                    let Some(batch) = ready else { return Ok(None); };
+                    if !batch.is_empty() { lp.flush_batch(batch, None, false).await?; }
                 }
             }
         }
-    }
-    .await;
+    }.await;
 
-    frozen_flag.store(true, Ordering::Release);
-
+    lp.frozen = true;
     let reply = match loop_result {
         Ok(r) => r,
-        Err(e) => {
-            detach_live(&backend, attached_live_strategy, strategy_id);
-            let _ = host.terminate().await;
-            return Err(e);
-        }
+        Err(e) => { detach_live(&backend, attached, strategy_id); let _ = lp.host.terminate().await; return Err(e); }
     };
-
-    let (stop_logs, stopped) = host.stop().await;
-    detach_live(&backend, attached_live_strategy, strategy_id);
-    publish_strategy_status(status, &mut logs, stop_logs, |current| {
-        apply_bridge_drops(current, &telemetry);
-        apply_run_counters(current, &counters);
-    });
+    let (stop_logs, stopped) = lp.host.stop().await;
+    detach_live(&backend, attached, strategy_id);
+    publish_strategy_status(lp.status, &mut lp.logs, stop_logs, |c| { apply_bridge_drops(c, &lp.telemetry); apply_run_counters(c, &lp.counters); });
     stop_outcome(reply, stopped)
 }
 
-fn drain_exec_rx(
-    exec_rx: &mut Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
-    host: &AsyncHost,
-    frozen_flag: &AtomicBool,
-    out: &mut Vec<StrategyExecutionEvent>,
-) {
-    let Some(rx) = exec_rx.as_mut() else {
-        return;
-    };
-    while let Ok(ev) = rx.try_recv() {
-        if !frozen_flag.load(Ordering::Acquire)
-            && check_run_epoch(host.run_epoch, &host.epoch_gate).is_ok()
-            && host.should_deliver_exec_event(&ev)
-        {
-            out.push(ev);
+struct LiveLoop<'a> {
+    host: AsyncHost, strategy_id: StrategyId, feed: MarketFeedStream,
+    exec_rx: Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>, frozen: bool,
+    telemetry: BridgeTelemetry, counters: Arc<RunCounters>, status: &'a watch::Sender<StrategyStatus>,
+    logs: VecDeque<String>, pending_denials: VecDeque<StrategyExecutionEvent>,
+}
+
+impl LiveLoop<'_> {
+    async fn handle_control(&mut self, control: Control) -> io::Result<Option<ControlReply>> {
+        let state = self.status.borrow().state;
+        match control {
+            Control::Lifecycle { action, reply } => {
+                if reply.is_closed() { return Ok(None); }
+                let next = match action {
+                    ControlAction::Pause if state == StrategyState::Running => { self.frozen = true; StrategyState::Paused }
+                    ControlAction::Resume if state == StrategyState::Paused => { self.frozen = false; self.feed.on_resume(); StrategyState::Running }
+                    ControlAction::Stop => { self.frozen = true; return Ok(Some(reply)); }
+                    _ => { let _ = reply.send(Err(error("invalid_strategy_state", "This control does not apply to the current strategy state"))); return Ok(None); }
+                };
+                self.status.send_modify(|c| { c.state = next; apply_bridge_drops(c, &self.telemetry); apply_run_counters(c, &self.counters); });
+                let _ = reply.send(Ok(self.status.borrow().clone()));
+            }
+            Control::UpdateParams { updates, expected_version, reply } => {
+                if reply.is_closed() { return Ok(None); }
+                if !matches!(state, StrategyState::Running | StrategyState::Paused) {
+                    let _ = reply.send(Err(error("invalid_strategy_state", "Parameters can only be updated while running or paused")));
+                    return Ok(None);
+                }
+                match self.host.update_params(updates, expected_version).await {
+                    Ok(Ok((version, params, param_logs))) => {
+                        publish_strategy_status(self.status, &mut self.logs, param_logs, |c| {
+                            c.param_version = version; c.params = params;
+                            apply_bridge_drops(c, &self.telemetry); apply_run_counters(c, &self.counters);
+                        });
+                        let _ = reply.send(Ok(self.status.borrow().clone()));
+                    }
+                    Ok(Err(cmd_err)) => { let _ = reply.send(Err(cmd_err)); }
+                    Err(io_err) => {
+                        let _ = reply.send(Err(error("strategy_control_failed", bounded_message(&io_err.to_string()))));
+                        return Err(io_err);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn dispatch_trades(&mut self, actions: &[WireTradeAction]) {
+        if actions.is_empty() { return; }
+        let denials = self.host.dispatch_trades(actions);
+        if self.host.execution_callbacks && !denials.is_empty() {
+            let ts_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+            for (cloid, inst_id, err) in denials {
+                self.pending_denials.push_back(synthetic_order_denied(self.strategy_id, inst_id, &cloid, &err, ts_ns));
+            }
         }
     }
-}
 
-fn dispatch_and_collect_denials(
-    host: &AsyncHost,
-    strategy_id: StrategyId,
-    actions: &[WireTradeAction],
-    pending_denials: &mut VecDeque<StrategyExecutionEvent>,
-) {
-    if actions.is_empty() {
-        return;
-    }
-    let denials = host.dispatch_trades(actions);
-    if host.execution_callbacks && !denials.is_empty() {
-        let ts_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
-        for (cloid, inst_id, err) in denials {
-            pending_denials.push_back(synthetic_order_denied(
-                strategy_id,
-                inst_id,
-                &cloid,
-                &err,
-                ts_ns,
-            ));
+    async fn flush_batch(&mut self, mut batch: StepBatch, first_exec: Option<StrategyExecutionEvent>, drain_mailbox: bool) -> io::Result<()> {
+        batch.execution_events.extend(self.pending_denials.drain(..));
+        if let Some(ev) = first_exec { batch.execution_events.push(ev); }
+        if let Some(rx) = self.exec_rx.as_mut() {
+            while let Ok(ev) = rx.try_recv() {
+                if can_deliver_exec(&self.host, self.frozen, &ev) { batch.execution_events.push(ev); }
+            }
         }
+        if drain_mailbox { self.feed.drain_if_mailbox(&mut batch); }
+        let (q_cnt, t_cnt, b_cnt, bar_cnt) = (
+            batch.quotes.len() as u64, batch.trades.len() as u64,
+            batch.book_deltas.len() as u64, batch.bars.len() as u64,
+        );
+        for q in &batch.quotes { self.host.last_quotes.insert(q.instrument_id, *q); }
+        let (trades, step_logs) = self.host.callback(WireRequest::StepBatch(Box::new(batch))).await?;
+        if q_cnt > 0 { self.counters.quotes_processed.fetch_add(q_cnt, Ordering::Relaxed); }
+        if t_cnt > 0 { self.counters.trades_processed.fetch_add(t_cnt, Ordering::Relaxed); }
+        if b_cnt > 0 { self.counters.book_updates_processed.fetch_add(b_cnt, Ordering::Relaxed); }
+        if bar_cnt > 0 { self.counters.bars_processed.fetch_add(bar_cnt, Ordering::Relaxed); }
+        if !step_logs.is_empty() {
+            publish_strategy_status(self.status, &mut self.logs, step_logs, |c| c.last_error = None);
+        }
+        self.dispatch_trades(&trades);
+        Ok(())
     }
 }
 
-async fn execute_step_batch(
-    host: &mut AsyncHost,
-    strategy_id: StrategyId,
-    batch: StepBatch,
-    counters: &RunCounters,
-    status: &watch::Sender<StrategyStatus>,
-    logs: &mut VecDeque<String>,
-    pending_denials: &mut VecDeque<StrategyExecutionEvent>,
-) -> io::Result<()> {
-    let q_cnt = batch.quotes.len() as u64;
-    let t_cnt = batch.trades.len() as u64;
-    let b_cnt = batch.book_deltas.len() as u64;
-    let bar_cnt = batch.bars.len() as u64;
-    for q in &batch.quotes {
-        host.last_quotes.insert(q.instrument_id, *q);
-    }
-
-    let (trades, step_logs) = host.callback(WireRequest::StepBatch(Box::new(batch))).await?;
-
-    // Lock-free atomic counter updates — never lock `watch::Sender` on silent ticks!
-    if q_cnt > 0 {
-        counters.quotes_processed.fetch_add(q_cnt, Ordering::Relaxed);
-    }
-    if t_cnt > 0 {
-        counters.trades_processed.fetch_add(t_cnt, Ordering::Relaxed);
-    }
-    if b_cnt > 0 {
-        counters
-            .book_updates_processed
-            .fetch_add(b_cnt, Ordering::Relaxed);
-    }
-    if bar_cnt > 0 {
-        counters.bars_processed.fetch_add(bar_cnt, Ordering::Relaxed);
-    }
-    if !step_logs.is_empty() {
-        publish_strategy_status(status, logs, step_logs, |current| {
-            current.last_error = None;
-        });
-    }
-
-    dispatch_and_collect_denials(host, strategy_id, &trades, pending_denials);
-    Ok(())
+fn can_deliver_exec(host: &AsyncHost, frozen: bool, ev: &StrategyExecutionEvent) -> bool {
+    !frozen && check_run_epoch(host.run_epoch, &host.epoch_gate).is_ok() && host.should_deliver_exec_event(ev)
 }
-
-pub(super) fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
-    if attached && let Ok(slot) = backend.live_slot() {
-        let _ = slot.ctx.remove_strategy(&strategy_id);
-    }
+async fn recv_exec(rx: &mut Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>) -> Option<StrategyExecutionEvent> { rx.as_mut().unwrap().recv().await }
+async fn tick_timer(timer: &mut Option<tokio::time::Interval>) { timer.as_mut().unwrap().tick().await; }
+fn detach_live(backend: &SupervisorBackend, attached: bool, strategy_id: StrategyId) {
+    if attached && let Ok(slot) = backend.live_slot() { let _ = slot.ctx.remove_strategy(&strategy_id); }
 }
 
 enum StartupOutcome {
-    Ready(
-        Box<AsyncHost>,
-        MarketFeedStream,
-        Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
-        Vec<WireTradeAction>,
-        Vec<String>,
-        Option<u64>,
-    ),
+    Ready(Box<AsyncHost>, MarketFeedStream, Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>, Vec<WireTradeAction>, Vec<String>, Option<u64>),
     Stop(Option<ControlReply>),
 }
 
-pub(super) enum MarketFeedStream {
-    Mailbox {
-        mailbox: Arc<MarketMailbox>,
-    },
-    Fixture {
-        events: VecDeque<BridgeMarketEvent>,
-        group_size: usize,
-        in_group: usize,
-        next_due: Instant,
-    },
+enum MarketFeedStream {
+    Mailbox { mailbox: Arc<MarketMailbox> },
+    Fixture { events: VecDeque<BridgeMarketEvent>, group_size: usize, in_group: usize, next_due: Instant },
 }
 
 impl MarketFeedStream {
     fn on_resume(&mut self) {
-        match self {
-            Self::Mailbox { mailbox } => mailbox.clear(),
-            Self::Fixture { next_due, .. } => *next_due = Instant::now(),
-        }
+        match self { Self::Mailbox { mailbox } => mailbox.clear(), Self::Fixture { next_due, .. } => *next_due = Instant::now() }
     }
-
     fn drain_if_mailbox(&self, batch: &mut StepBatch) {
-        if let Self::Mailbox { mailbox } = self {
-            let _ = mailbox.drain_into_batch(batch);
-        }
+        if let Self::Mailbox { mailbox } = self { let _ = mailbox.drain_into_batch(batch); }
     }
-
     async fn wait_and_drain(&mut self) -> Option<StepBatch> {
         match self {
             Self::Mailbox { mailbox } => {
                 let mut batch = StepBatch::default();
-                if mailbox.drain_into_batch(&mut batch) {
-                    return Some(batch);
-                }
+                if mailbox.drain_into_batch(&mut batch) { return Some(batch); }
                 mailbox.notified().await;
                 let _ = mailbox.drain_into_batch(&mut batch);
                 Some(batch)
             }
-            Self::Fixture {
-                events,
-                group_size,
-                in_group,
-                next_due,
-            } => {
-                if events.is_empty() {
-                    std::future::pending::<()>().await;
-                }
-                if *in_group == 0 {
-                    tokio::time::sleep_until(*next_due).await;
-                }
+            Self::Fixture { events, group_size, in_group, next_due } => {
+                if events.is_empty() { std::future::pending::<()>().await; }
+                if *in_group == 0 { tokio::time::sleep_until(*next_due).await; }
                 let ev = events.pop_front()?;
                 *in_group += 1;
-                if *in_group >= *group_size {
-                    *in_group = 0;
-                    *next_due = Instant::now() + FIXTURE_INTERVAL;
-                }
+                if *in_group >= *group_size { *in_group = 0; *next_due = Instant::now() + FIXTURE_INTERVAL; }
                 let mut batch = StepBatch::default();
                 match ev {
                     BridgeMarketEvent::Quote(q) => {

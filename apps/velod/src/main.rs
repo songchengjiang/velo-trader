@@ -7,17 +7,10 @@ mod strategy_supervisor;
 use std::{io, process::ExitCode, sync::Arc, time::Duration};
 
 use clap::Parser;
-use nautilus_model::{
-    identifiers::{AccountId, TraderId},
-    types::Money,
-};
+use nautilus_model::{identifiers::{AccountId, TraderId}, types::Money};
 use rust_decimal::Decimal;
 use thiserror::Error;
-use tokio::{
-    runtime::Builder,
-    sync::{mpsc, oneshot},
-    task::LocalSet,
-};
+use tokio::{runtime::Builder, sync::{mpsc, oneshot}, task::LocalSet};
 use velo_command::{
     ipc::{Endpoint, LocalListener},
     protocol::{
@@ -51,129 +44,80 @@ struct Args {
     /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     environment: Environment,
-
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
     #[arg(long, conflicts_with = "offline")]
     live: bool,
-
     /// Disable public market data and exchange execution.
     #[arg(long)]
     offline: bool,
-
     /// In-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT).
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
-
     /// Maximum order submission rate counted per order leg as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_submit_rate: Option<String>,
-
     /// Maximum Nautilus RiskEngine order modification rate as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_MODIFY_RATE).
     #[arg(long, value_parser = validate_order_rate_limit)]
     max_order_modify_rate: Option<String>,
-
     /// Order book L2 feed mode (`l2Book` snapshots or compact `l2`).
     #[arg(long, default_value = "l2Book")]
     book_feed: BookFeedMode,
-
     /// Opening order notional limit in the market's quote currency.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_order_notional: Option<Decimal>,
-
     /// Gross opening exposure limit per market.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_market_exposure: Option<Decimal>,
-
     /// Gross opening exposure limit across the entire account.
     #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
     max_account_exposure: Option<Decimal>,
-
     /// Cap adverse opening prices in basis points (default 500, range 1..=9999).
-    #[arg(long, conflicts_with = "offline", value_parser = adverse_price_bps)]
+    #[arg(long, conflicts_with = "offline", value_parser = parse_adverse_price_bps)]
     max_adverse_price_bps: Option<u32>,
-
     /// Override abnormal wide-spread guard in basis points (default 200, range 1..=10000).
-    #[arg(long, conflicts_with = "offline", value_parser = spread_bps)]
+    #[arg(long, conflicts_with = "offline", value_parser = parse_spread_bps)]
     max_spread_bps: Option<u32>,
-
     /// Clear the stored notional and exposure limits for the configured account at startup.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     clear_risk_limits: bool,
-
     /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, minimum 15; pass 0 to disable).
     #[arg(long, conflicts_with = "offline", value_parser = dms_timeout_secs_parser)]
     dms_timeout_secs: Option<u64>,
-
     /// Stop when standard input closes, for use by a process supervisor.
     #[arg(long)]
     shutdown_on_stdin_eof: bool,
 }
 
 fn has_removed_execute_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--execute" || arg.starts_with("--execute=") {
-            return true;
-        }
-    }
-    false
+    args.into_iter().take_while(|a| *a != "--").any(|a| a == "--execute" || a.starts_with("--execute="))
 }
 
 fn infer_environment_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<Environment> {
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if let Some(value) = arg.strip_prefix("--environment=") {
-            if let Ok(env) = value.parse::<Environment>() {
-                return Some(env);
-            }
-        } else if arg == "--environment"
-            && let Some(value) = iter.next()
-            && let Ok(env) = value.parse::<Environment>()
-        {
-            return Some(env);
-        }
+        if arg == "--" { break; }
+        let val = arg.strip_prefix("--environment=").or_else(|| (arg == "--environment").then(|| iter.next()).flatten());
+        if let Some(env) = val.and_then(|v| v.parse::<Environment>().ok()) { return Some(env); }
     }
     None
 }
 
 fn removed_execute_message(environment: Option<Environment>) -> String {
     let live_hint = match environment {
-        Some(env @ (Environment::Testnet | Environment::Mainnet)) => {
-            format!("`velo start --environment {env} --live`")
-        }
+        Some(env @ (Environment::Testnet | Environment::Mainnet)) => format!("`velo start --environment {env} --live`"),
         _ => "`velo start --environment <testnet|mainnet> --live`".to_owned(),
     };
-    format!(
-        "`--execute` has been removed. `testnet` and `mainnet` start read-only by default; enable live trading with {live_hint}."
-    )
+    format!("`--execute` has been removed. `testnet` and `mainnet` start read-only by default; enable live trading with {live_hint}.")
 }
 
 fn positive_decimal(input: &str) -> Result<Decimal, &'static str> {
     parse_risk_decimal(input).ok_or("Enter a positive decimal amount")
 }
 
-fn adverse_price_bps(input: &str) -> Result<u32, String> {
-    parse_adverse_price_bps(input)
-}
-
-fn spread_bps(input: &str) -> Result<u32, String> {
-    parse_spread_bps(input)
-}
-
 fn dms_timeout_secs_parser(input: &str) -> Result<u64, String> {
-    let secs = input
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| "Enter 0 (disable) or an integer >= 15 seconds".to_owned())?;
+    let secs = input.trim().parse::<u64>().map_err(|_| "Enter 0 (disable) or an integer >= 15 seconds".to_owned())?;
     if secs != 0 && secs < MIN_DMS_TIMEOUT_SECS {
-        return Err(format!(
-            "DMS timeout must be 0 (disable) or at least {MIN_DMS_TIMEOUT_SECS} seconds"
-        ));
+        return Err(format!("DMS timeout must be 0 (disable) or at least {MIN_DMS_TIMEOUT_SECS} seconds"));
     }
     Ok(secs)
 }
@@ -191,10 +135,7 @@ enum RunError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("could not start {0} execution: {1}")]
-    Execution(
-        Environment,
-        #[source] Box<dyn std::error::Error + Send + Sync>,
-    ),
+    Execution(Environment, #[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error("could not register shutdown listeners: {0}")]
@@ -211,10 +152,7 @@ impl RunError {
     const fn code(&self) -> &'static str {
         match self {
             Self::Historical(_) => "replay_failed",
-            Self::LiveEnvironment
-            | Self::ReplayClearRiskLimits
-            | Self::WsActionEnvironment
-            | Self::InvalidConfig(_) => "invalid_execution_environment",
+            Self::LiveEnvironment | Self::ReplayClearRiskLimits | Self::WsActionEnvironment | Self::InvalidConfig(_) => "invalid_execution_environment",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
             Self::Execution(Environment::Mainnet, _) => "mainnet_execution_init_failed",
             Self::Execution(_, _) => "execution_init_failed",
@@ -235,211 +173,101 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     }
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 fn resolve_ws_action_inflight(cli_value: Option<u16>) -> Result<usize, RunError> {
-    if let Some(value) = cli_value {
-        return Ok(usize::from(value));
-    }
-    let Some(raw) = std::env::var("VELO_WS_ACTION_INFLIGHT")
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-    else {
-        return Ok(DEFAULT_WS_ACTION_LIMIT);
-    };
-    let parsed = raw.parse::<usize>().map_err(|_| {
-        RunError::InvalidConfig(format!(
-            "VELO_WS_ACTION_INFLIGHT must be an integer in 1..={MAX_WS_ACTION_LIMIT}, got {raw:?}"
-        ))
-    })?;
+    if let Some(value) = cli_value { return Ok(usize::from(value)); }
+    let Some(raw) = non_empty_env("VELO_WS_ACTION_INFLIGHT") else { return Ok(DEFAULT_WS_ACTION_LIMIT); };
+    let parsed = raw.parse::<usize>().map_err(|_| RunError::InvalidConfig(format!("VELO_WS_ACTION_INFLIGHT must be an integer in 1..={MAX_WS_ACTION_LIMIT}, got {raw:?}")))?;
     if !(1..=MAX_WS_ACTION_LIMIT).contains(&parsed) {
-        return Err(RunError::InvalidConfig(format!(
-            "VELO_WS_ACTION_INFLIGHT must be in 1..={MAX_WS_ACTION_LIMIT}, got {parsed}"
-        )));
+        return Err(RunError::InvalidConfig(format!("VELO_WS_ACTION_INFLIGHT must be in 1..={MAX_WS_ACTION_LIMIT}, got {parsed}")));
     }
     Ok(parsed)
 }
 
 fn resolve_rate_limit(cli_value: Option<String>, env_var: &str) -> Result<String, RunError> {
-    if let Some(value) = cli_value {
-        return validate_order_rate_limit(&value).map_err(RunError::InvalidConfig);
-    }
-    if let Ok(raw) = std::env::var(env_var)
-        && !raw.trim().is_empty()
-    {
-        return validate_order_rate_limit(&raw)
-            .map_err(|e| RunError::InvalidConfig(format!("{env_var}: {e}")));
+    if let Some(value) = cli_value { return validate_order_rate_limit(&value).map_err(RunError::InvalidConfig); }
+    if let Some(raw) = non_empty_env(env_var) {
+        return validate_order_rate_limit(&raw).map_err(|e| RunError::InvalidConfig(format!("{env_var}: {e}")));
     }
     Ok(DEFAULT_ORDER_RATE_LIMIT.to_owned())
 }
 
-fn validate_testnet_override_url(
-    env_var: &str,
-    raw: &str,
-    expected_scheme: &str,
-) -> Result<String, RunError> {
+fn validate_testnet_override_url(env_var: &str, raw: &str, expected_scheme: &str) -> Result<String, RunError> {
+    let err = |msg: &str| RunError::InvalidConfig(format!("{env_var} {msg}"));
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
-    {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} must be a valid {expected_scheme}:// loopback URL with an explicit port"
-        )));
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return Err(RunError::InvalidConfig(format!("{env_var} must be a valid {expected_scheme}:// loopback URL with an explicit port")));
     }
-    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} must use the {expected_scheme}:// scheme"
-        )));
-    };
+    let (scheme, after_scheme) = trimmed.split_once("://")
+        .ok_or_else(|| RunError::InvalidConfig(format!("{env_var} must use the {expected_scheme}:// scheme")))?;
     if !scheme.eq_ignore_ascii_case(expected_scheme) {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} must use the {expected_scheme}:// scheme (got {scheme}://)"
-        )));
+        return Err(RunError::InvalidConfig(format!("{env_var} must use the {expected_scheme}:// scheme (got {scheme}://)")));
     }
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let suffix = &after_scheme[authority_end..];
-    if !suffix.is_empty() && !suffix.starts_with('/') {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} path must start with '/' when present"
-        )));
-    }
-    if authority.is_empty() || authority.contains('@') {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} must not contain userinfo and must specify a loopback host and port"
-        )));
-    }
+    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let (authority, suffix) = after_scheme.split_at(authority_end);
+    if !suffix.is_empty() && !suffix.starts_with('/') { return Err(err("path must start with '/' when present")); }
+    if authority.is_empty() || authority.contains('@') { return Err(err("must not contain userinfo and must specify a loopback host and port")); }
     let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((ipv6_host, after_bracket)) = rest.split_once(']') else {
-            return Err(RunError::InvalidConfig(format!(
-                "{env_var} has an invalid IPv6 host literal"
-            )));
-        };
-        let Some(port_part) = after_bracket.strip_prefix(':') else {
-            return Err(RunError::InvalidConfig(format!(
-                "{env_var} must include an explicit numeric port"
-            )));
-        };
-        (format!("[{ipv6_host}]"), port_part)
+        let (ipv6, after) = rest.split_once(']').ok_or_else(|| err("has an invalid IPv6 host literal"))?;
+        let port = after.strip_prefix(':').ok_or_else(|| err("must include an explicit numeric port"))?;
+        (format!("[{ipv6}]"), port)
     } else {
-        let Some((host_part, port_part)) = authority.split_once(':') else {
-            return Err(RunError::InvalidConfig(format!(
-                "{env_var} must include an explicit numeric port"
-            )));
-        };
-        if port_part.contains(':') {
-            return Err(RunError::InvalidConfig(format!(
-                "{env_var} has an invalid host:port authority"
-            )));
-        }
-        (host_part.to_ascii_lowercase(), port_part)
+        let (h, p) = authority.split_once(':').ok_or_else(|| err("must include an explicit numeric port"))?;
+        if p.contains(':') { return Err(err("has an invalid host:port authority")); }
+        (h.to_ascii_lowercase(), p)
     };
     if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} host must be a local loopback address (127.0.0.1, localhost, or [::1])"
-        )));
+        return Err(err("host must be a local loopback address (127.0.0.1, localhost, or [::1])"));
     }
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} must include an explicit numeric port in 1..=65535"
-        )));
+        return Err(err("must include an explicit numeric port in 1..=65535"));
     }
-    let port: u16 = port_str.parse().map_err(|_| {
-        RunError::InvalidConfig(format!(
-            "{env_var} port must be a valid integer in 1..=65535"
-        ))
-    })?;
-    if port == 0 {
-        return Err(RunError::InvalidConfig(format!(
-            "{env_var} port must be in 1..=65535"
-        )));
-    }
+    let port: u16 = port_str.parse().map_err(|_| err("port must be a valid integer in 1..=65535"))?;
+    if port == 0 { return Err(err("port must be in 1..=65535")); }
     Ok(format!("{expected_scheme}://{host}:{port}{suffix}"))
 }
 
-fn resolve_testnet_override_url(
-    env_var: &str,
-    expected_scheme: &str,
-) -> Result<Option<String>, RunError> {
-    let Some(raw) = std::env::var(env_var)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-    else {
-        return Ok(None);
-    };
-    validate_testnet_override_url(env_var, &raw, expected_scheme).map(Some)
-}
-
-fn book_feed_label(mode: BookFeedMode) -> &'static str {
-    match mode {
-        BookFeedMode::Snapshot => "l2Book",
-        BookFeedMode::Compact => "l2",
-    }
+fn resolve_testnet_override_url(env_var: &str, expected_scheme: &str) -> Result<Option<String>, RunError> {
+    non_empty_env(env_var).map(|raw| validate_testnet_override_url(env_var, &raw, expected_scheme)).transpose()
 }
 
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(err) => {
-            if matches!(
-                err.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                err.exit();
-            }
-            let raw_args: Vec<String> = std::env::args_os()
-                .skip(1)
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            if has_removed_execute_flag(raw_args.iter().map(String::as_str)) {
-                let env = infer_environment_from_args(raw_args.iter().map(String::as_str));
-                eprintln!("velod [removed_flag]: {}", removed_execute_message(env));
-                return ExitCode::from(2);
+            if !matches!(err.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
+                let raw: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+                if has_removed_execute_flag(raw.iter().map(String::as_str)) {
+                    let env = infer_environment_from_args(raw.iter().map(String::as_str));
+                    eprintln!("velod [removed_flag]: {}", removed_execute_message(env));
+                    return ExitCode::from(2);
+                }
             }
             err.exit();
         }
     };
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("velod [{}]: {error}", error.code());
-            ExitCode::FAILURE
-        }
+        Err(error) => { eprintln!("velod [{}]: {error}", error.code()); ExitCode::FAILURE }
     }
 }
 
 fn run(args: Args) -> Result<(), RunError> {
     let primary_venue = HyperliquidAdapter::venue_id();
-
     let live_env = venue_env(args.environment);
-    if args.live && live_env.is_none() {
-        return Err(RunError::LiveEnvironment);
-    }
-    if matches!(args.environment, Environment::Replay | Environment::Paper)
-        && args.clear_risk_limits
-    {
+    if args.live && live_env.is_none() { return Err(RunError::LiveEnvironment); }
+    if matches!(args.environment, Environment::Replay | Environment::Paper) && args.clear_risk_limits {
         return Err(RunError::ReplayClearRiskLimits);
     }
-    if args.ws_action_inflight.is_some() && live_env.is_none() {
-        return Err(RunError::WsActionEnvironment);
-    }
+    if args.ws_action_inflight.is_some() && live_env.is_none() { return Err(RunError::WsActionEnvironment); }
 
-    let ws_action_limit = if live_env.is_some() && !args.offline {
-        resolve_ws_action_inflight(args.ws_action_inflight)?
-    } else {
-        DEFAULT_WS_ACTION_LIMIT
-    };
-    let max_order_submit_rate =
-        resolve_rate_limit(args.max_order_submit_rate, "VELO_MAX_ORDER_SUBMIT_RATE")?;
-    let max_order_modify_rate =
-        resolve_rate_limit(args.max_order_modify_rate, "VELO_MAX_ORDER_MODIFY_RATE")?;
-
-    let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ws_action_limit = if live_env.is_some() && !args.offline { resolve_ws_action_inflight(args.ws_action_inflight)? } else { DEFAULT_WS_ACTION_LIMIT };
+    let max_order_submit_rate = resolve_rate_limit(args.max_order_submit_rate, "VELO_MAX_ORDER_SUBMIT_RATE")?;
+    let max_order_modify_rate = resolve_rate_limit(args.max_order_modify_rate, "VELO_MAX_ORDER_MODIFY_RATE")?;
+    let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let uses_live_node = match args.environment {
         Environment::Replay => false,
         Environment::Paper => !args.offline || paper_fixture_sim,
@@ -448,241 +276,98 @@ fn run(args: Args) -> Result<(), RunError> {
     let live_exec = live_env.is_some() && !args.offline && args.live;
 
     let daemon_info = DaemonInfo {
-        pid: std::process::id(),
-        environment: args.environment,
-        execute_enabled: live_exec,
-        offline: args.offline,
-        book_feed: book_feed_label(args.book_feed).to_owned(),
-        log_path: std::env::var_os("VELO_DAEMON_LOG_PATH")
-            .as_deref()
-            .and_then(lossy_log_path),
-        max_order_notional: args.max_order_notional,
-        max_market_exposure: args.max_market_exposure,
-        max_account_exposure: args.max_account_exposure,
-        max_adverse_price_bps: args.max_adverse_price_bps,
+        pid: std::process::id(), environment: args.environment, execute_enabled: live_exec, offline: args.offline,
+        book_feed: match args.book_feed { BookFeedMode::Snapshot => "l2Book", BookFeedMode::Compact => "l2" }.to_owned(),
+        log_path: std::env::var_os("VELO_DAEMON_LOG_PATH").as_deref().and_then(lossy_log_path),
+        max_order_notional: args.max_order_notional, max_market_exposure: args.max_market_exposure,
+        max_account_exposure: args.max_account_exposure, max_adverse_price_bps: args.max_adverse_price_bps,
         max_spread_bps: args.max_spread_bps,
         max_order_submit_rate: uses_live_node.then(|| max_order_submit_rate.clone()),
         max_order_modify_rate: uses_live_node.then(|| max_order_modify_rate.clone()),
         ws_action_inflight: (live_env.is_some() && !args.offline).then_some(ws_action_limit),
     };
 
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(RunError::ShutdownSetup)?;
-
+    let runtime = Builder::new_current_thread().enable_all().build().map_err(RunError::ShutdownSetup)?;
     let mut listener = {
         let _guard = runtime.enter();
-        let endpoint = Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?;
-        LocalListener::bind(&endpoint).map_err(RunError::IpcSetup)?
+        LocalListener::bind(&Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?).map_err(RunError::IpcSetup)?
     };
-
     let service = Service::start(args.environment)?;
-    let stdin_eof = args
-        .shutdown_on_stdin_eof
-        .then(watch_stdin_eof)
-        .transpose()
-        .map_err(RunError::ShutdownSetup)?;
+    let stdin_eof = args.shutdown_on_stdin_eof.then(watch_stdin_eof).transpose().map_err(RunError::ShutdownSetup)?;
     let reporter = Reporter::start().map_err(RunError::Status)?;
     let reports = reporter.sender();
 
     let local_set = LocalSet::new();
     let result = runtime.block_on(local_set.run_until(async {
-        let signals = Signals::register().map_err(RunError::ShutdownSetup)?;
-        let shutdown = wait_for_shutdown(signals, stdin_eof);
-
-        match args.environment {
-            Environment::Replay => {
-                let jobs = Arc::new(
-                    ReplayJobManager::new(
-                        reports.clone(),
-                        args.max_order_notional,
-                        args.max_market_exposure,
-                    )
+        let shutdown = wait_for_shutdown(Signals::register().map_err(RunError::ShutdownSetup)?, stdin_eof);
+        let simple_backend = match args.environment {
+            Environment::Replay => Some(LocalBackend::Historical(Arc::new(
+                ReplayJobManager::new(reports.clone(), args.max_order_notional, args.max_market_exposure)
                     .map_err(|e| RunError::Historical(e.into()))?,
-                );
-                report(service.status()).map_err(RunError::Status)?;
-                local::run(
-                    &mut listener,
-                    args.environment,
-                    shutdown,
-                    LocalBackend::Historical(jobs),
-                    reports,
-                    daemon_info,
-                )
-                .await
-                .map_err(RunError::Ipc)
-            }
-            Environment::Paper => {
-                if args.offline && !paper_fixture_sim {
-                    report(service.status()).map_err(RunError::Status)?;
-                    return local::run(
-                        &mut listener,
-                        args.environment,
-                        shutdown,
-                        LocalBackend::OfflinePaperFixture,
-                        reports,
-                        daemon_info,
-                    )
-                    .await
-                    .map_err(RunError::Ipc);
-                }
-
-                let live_opts = (!args.offline).then(|| HyperliquidLiveOptions {
-                    environment: VenueEnvironment::Paper,
-                    connect_execution: false,
-                    book_feed: args.book_feed,
-                    ..HyperliquidLiveOptions::default()
-                });
-                let host = LiveNodeHost::build_paper_with_rates(
-                    TraderId::from("TRADER-PAPER"),
-                    primary_venue,
-                    Money::from("100000 USDC"),
-                    args.offline,
-                    live_opts,
-                    args.max_order_notional,
-                    args.max_market_exposure,
-                    Some(&max_order_submit_rate),
-                    Some(&max_order_modify_rate),
-                )
-                .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-                if args.max_account_exposure.is_some()
-                    || args.max_adverse_price_bps.is_some()
-                    || args.max_spread_bps.is_some()
-                {
-                    host.ctx
-                        .risk_gate
-                        .configure(
-                            RiskLimitUpdate {
-                                max_account_exposure: args.max_account_exposure,
-                                max_adverse_price_bps: args.max_adverse_price_bps,
-                                max_spread_bps: args.max_spread_bps,
-                                ..RiskLimitUpdate::default()
-                            },
-                            None,
-                        )
-                        .map_err(|e| RunError::InvalidConfig(e.message))?;
-                }
-
-                run_hosted_node(
-                    host,
-                    &mut listener,
-                    args.environment,
-                    false,
-                    None,
-                    shutdown,
-                    &service,
-                    reports,
-                    daemon_info,
-                )
-                .await
-            }
-            Environment::Testnet | Environment::Mainnet => {
-                if args.offline {
-                    report(service.status()).map_err(RunError::Status)?;
-                    return local::run(
-                        &mut listener,
-                        args.environment,
-                        shutdown,
-                        LocalBackend::OfflineUnavailable,
-                        reports,
-                        daemon_info,
-                    )
-                    .await
-                    .map_err(RunError::Ipc);
-                }
-
-                let env = live_env.expect("testnet or mainnet maps to VenueEnvironment");
-                let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet
-                {
-                    (
-                        resolve_testnet_override_url("VELO_TESTNET_HTTP_URL", "http")?,
-                        resolve_testnet_override_url("VELO_TESTNET_WS_URL", "ws")?,
-                    )
-                } else {
-                    (None, None)
-                };
-                let credentials = if args.live {
-                    Some(
-                        CredentialsStore::new()
-                            .load(primary_venue, env, &AccountProfile::default())
-                            .map_err(|e| RunError::Execution(args.environment, e.into()))?,
-                    )
-                } else {
-                    None
-                };
-                let risk_config_store = args
-                    .live
-                    .then(|| RiskConfigStore::for_environment(args.environment))
-                    .transpose()
-                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-                let audit_log = args
-                    .live
-                    .then(|| AuditLog::for_environment(args.environment))
-                    .transpose()
-                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-                let scheduled_cancel_timeout_secs = if args.live {
-                    match args.dms_timeout_secs {
-                        Some(0) => None,
-                        Some(secs) => Some(secs),
-                        None => Some(DEFAULT_DMS_TIMEOUT_SECS),
-                    }
-                } else {
-                    None
-                };
-                let trader_id = TraderId::from(match args.environment {
-                    Environment::Mainnet => "TRADER-MAINNET",
-                    _ => "TRADER-TESTNET",
-                });
-                let account_id = AccountId::from(format!("{primary_venue}-001").as_str());
-                let cfg = LiveNodeHostConfig {
-                    trader_id,
-                    venue: primary_venue,
-                    venue_env: env,
-                    account_id,
-                    credentials,
-                    live_options: HyperliquidLiveOptions {
-                        environment: env,
-                        account_id: Some(account_id),
-                        connect_execution: args.live,
-                        ws_action_limit,
-                        book_feed: args.book_feed,
-                        base_url_http: testnet_http_url,
-                        base_url_ws: testnet_ws_url,
-                        scheduled_cancel_timeout_secs,
-                        ..HyperliquidLiveOptions::default()
-                    },
-                    risk_config_store,
-                    audit_log,
-                    max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
-                    max_market_exposure: args.live.then_some(args.max_market_exposure).flatten(),
-                    max_account_exposure: args.live.then_some(args.max_account_exposure).flatten(),
-                    max_adverse_price_bps: args
-                        .live
-                        .then_some(args.max_adverse_price_bps)
-                        .flatten(),
-                    max_spread_bps: args.live.then_some(args.max_spread_bps).flatten(),
-                    clear_risk_limits: args.live && args.clear_risk_limits,
-                    max_order_submit_rate: Some(max_order_submit_rate),
-                    max_order_modify_rate: Some(max_order_modify_rate),
-                };
-                let host = LiveNodeHost::build(cfg)
-                    .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-
-                run_hosted_node(
-                    host,
-                    &mut listener,
-                    args.environment,
-                    args.live,
-                    Some(ws_action_limit),
-                    shutdown,
-                    &service,
-                    reports,
-                    daemon_info,
-                )
-                .await
-            }
+            ))),
+            Environment::Paper if args.offline && !paper_fixture_sim => Some(LocalBackend::OfflinePaperFixture),
+            Environment::Testnet | Environment::Mainnet if args.offline => Some(LocalBackend::OfflineUnavailable),
+            _ => None,
+        };
+        if let Some(backend) = simple_backend {
+            report(service.status()).map_err(RunError::Status)?;
+            return local::run(&mut listener, args.environment, shutdown, backend, reports, daemon_info).await.map_err(RunError::Ipc);
         }
+
+        let (host, exec_enabled, ws_inflight) = if args.environment == Environment::Paper {
+            let live_opts = (!args.offline).then(|| HyperliquidLiveOptions {
+                environment: VenueEnvironment::Paper, connect_execution: false, book_feed: args.book_feed, ..Default::default()
+            });
+            let host = LiveNodeHost::build_paper_with_rates(
+                TraderId::from("TRADER-PAPER"), primary_venue, Money::from("100000 USDC"), args.offline, live_opts,
+                args.max_order_notional, args.max_market_exposure, Some(&max_order_submit_rate), Some(&max_order_modify_rate),
+            ).map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            let extra = RiskLimitUpdate {
+                max_account_exposure: args.max_account_exposure, max_adverse_price_bps: args.max_adverse_price_bps,
+                max_spread_bps: args.max_spread_bps, ..Default::default()
+            };
+            if !extra.is_empty() { host.ctx.risk_gate.configure(extra, None).map_err(|e| RunError::InvalidConfig(e.message))?; }
+            (host, false, None)
+        } else {
+            let env = live_env.expect("testnet or mainnet maps to VenueEnvironment");
+            let (testnet_http_url, testnet_ws_url) = if args.environment == Environment::Testnet {
+                (resolve_testnet_override_url("VELO_TESTNET_HTTP_URL", "http")?, resolve_testnet_override_url("VELO_TESTNET_WS_URL", "ws")?)
+            } else { (None, None) };
+            let credentials = args.live
+                .then(|| CredentialsStore::new().load(primary_venue, env, &AccountProfile::default()))
+                .transpose().map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            let risk_config_store = args.live
+                .then(|| RiskConfigStore::for_environment(args.environment))
+                .transpose().map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            let audit_log = args.live
+                .then(|| AuditLog::for_environment(args.environment))
+                .transpose().map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            // DMS defaults ON for live execution unless explicitly disabled with `--dms-timeout-secs 0`.
+            let scheduled_cancel_timeout_secs = if args.live {
+                match args.dms_timeout_secs { Some(0) => None, Some(s) => Some(s), None => Some(DEFAULT_DMS_TIMEOUT_SECS) }
+            } else { None };
+            let trader_id = TraderId::from(if args.environment == Environment::Mainnet { "TRADER-MAINNET" } else { "TRADER-TESTNET" });
+            let account_id = AccountId::from(format!("{primary_venue}-001").as_str());
+            let host = LiveNodeHost::build(LiveNodeHostConfig {
+                trader_id, venue: primary_venue, venue_env: env, account_id, credentials,
+                live_options: HyperliquidLiveOptions {
+                    environment: env, account_id: Some(account_id), connect_execution: args.live, ws_action_limit,
+                    book_feed: args.book_feed, base_url_http: testnet_http_url, base_url_ws: testnet_ws_url,
+                    scheduled_cancel_timeout_secs, ..Default::default()
+                },
+                risk_config_store, audit_log,
+                max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
+                max_market_exposure: args.live.then_some(args.max_market_exposure).flatten(),
+                max_account_exposure: args.live.then_some(args.max_account_exposure).flatten(),
+                max_adverse_price_bps: args.live.then_some(args.max_adverse_price_bps).flatten(),
+                max_spread_bps: args.live.then_some(args.max_spread_bps).flatten(),
+                clear_risk_limits: args.live && args.clear_risk_limits,
+                max_order_submit_rate: Some(max_order_submit_rate), max_order_modify_rate: Some(max_order_modify_rate),
+            }).map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            (host, args.live, Some(ws_action_limit))
+        };
+
+        run_hosted_node(host, &mut listener, args.environment, exec_enabled, ws_inflight, shutdown, &service, reports, daemon_info).await
     }));
 
     drop(local_set);
@@ -692,9 +377,7 @@ fn run(args: Args) -> Result<(), RunError> {
     result.and(output)
 }
 
-/// Runs a fixed `LiveNodeHost` (Paper, Read-Only Live, or Live Execution) alongside
-/// `LocalListener` on the current `LocalSet`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_hosted_node(
     host: LiveNodeHost,
     listener: &mut LocalListener,
@@ -708,14 +391,9 @@ async fn run_hosted_node(
 ) -> Result<(), RunError> {
     let (unexpected_exit_tx, unexpected_exit_rx) = mpsc::unbounded_channel();
     let (ctx, mut hosted) = host.spawn_hosted(Some(unexpected_exit_tx));
-
     tokio::pin!(shutdown);
     let ready_res = tokio::select! {
-        res = &mut shutdown => {
-            drop(ctx);
-            let _ = hosted.stop_and_dispose().await;
-            return res.map_err(RunError::ShutdownSetup);
-        }
+        res = &mut shutdown => { drop(ctx); let _ = hosted.stop_and_dispose().await; return res.map_err(RunError::ShutdownSetup); }
         res = hosted.wait_until_ready(&ctx, NODE_STARTUP_TIMEOUT) => res,
     };
     if let Err(err) = ready_res {
@@ -723,102 +401,54 @@ async fn run_hosted_node(
         let _ = hosted.stop_and_dispose().await;
         return Err(RunError::Execution(environment, err.into()));
     }
-
     report(service.status()).map_err(RunError::Status)?;
     if execute_enabled {
-        let event = match environment {
-            Environment::Mainnet => "mainnet_execution_ready",
-            _ => "testnet_execution_ready",
-        };
+        let event = if environment == Environment::Mainnet { "mainnet_execution_ready" } else { "testnet_execution_ready" };
         reports.send(Report::Event(serde_json::json!({ "event": event })));
     }
-
     let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
     hosted.arm_unexpected_exit();
-
     let ipc_res = local::run_with_node_exit(
-        listener,
-        environment,
-        shutdown,
-        LocalBackend::Live { state },
-        reports,
-        daemon_info,
-        Some(unexpected_exit_rx),
-    )
-    .await
-    .map_err(RunError::Ipc);
-
-    let host_res = hosted
-        .stop_and_dispose()
-        .await
-        .map_err(|err| RunError::Execution(environment, err.into()));
-
+        listener, environment, shutdown, LocalBackend::Live { state }, reports, daemon_info, Some(unexpected_exit_rx),
+    ).await.map_err(RunError::Ipc);
+    let host_res = hosted.stop_and_dispose().await.map_err(|err| RunError::Execution(environment, err.into()));
     ipc_res.and(host_res)
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {
     let (send, receive) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("velod-stdin-eof".into())
-        .spawn(move || {
-            let result = io::copy(&mut io::stdin().lock(), &mut io::sink()).map(|_| ());
-            let _ = send.send(result);
-        })?;
+    std::thread::Builder::new().name("velod-stdin-eof".into()).spawn(move || {
+        let _ = send.send(io::copy(&mut io::stdin().lock(), &mut io::sink()).map(|_| ()));
+    })?;
     Ok(receive)
 }
 
-async fn wait_for_shutdown(
-    signals: Signals,
-    stdin_eof: Option<oneshot::Receiver<io::Result<()>>>,
-) -> io::Result<()> {
-    if let Some(stdin_eof) = stdin_eof {
-        tokio::select! {
-            result = signals.wait() => result,
-            result = stdin_eof => result.map_err(io::Error::other)?,
-        }
-    } else {
-        signals.wait().await
+async fn wait_for_shutdown(signals: Signals, stdin_eof: Option<oneshot::Receiver<io::Result<()>>>) -> io::Result<()> {
+    match stdin_eof {
+        Some(eof) => tokio::select! { r = signals.wait() => r, r = eof => r.map_err(io::Error::other)? },
+        None => signals.wait().await,
     }
 }
 
 #[cfg(unix)]
-struct Signals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-}
-
+struct Signals { interrupt: tokio::signal::unix::Signal, terminate: tokio::signal::unix::Signal }
 #[cfg(unix)]
 impl Signals {
     fn register() -> io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
-
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        })
+        Ok(Self { interrupt: signal(SignalKind::interrupt())?, terminate: signal(SignalKind::terminate())? })
     }
-
     async fn wait(mut self) -> io::Result<()> {
-        let event = tokio::select! {
-            event = self.interrupt.recv() => event,
-            event = self.terminate.recv() => event,
-        };
-        received_signal(event)
+        received_signal(tokio::select! { e = self.interrupt.recv() => e, e = self.terminate.recv() => e })
     }
 }
 
 #[cfg(windows)]
 struct Signals(tokio::signal::windows::CtrlC);
-
 #[cfg(windows)]
 impl Signals {
-    fn register() -> io::Result<Self> {
-        tokio::signal::windows::ctrl_c().map(Self)
-    }
-
-    async fn wait(mut self) -> io::Result<()> {
-        received_signal(self.0.recv().await)
-    }
+    fn register() -> io::Result<Self> { tokio::signal::windows::ctrl_c().map(Self) }
+    async fn wait(mut self) -> io::Result<()> { received_signal(self.0.recv().await) }
 }
 
 fn received_signal(event: Option<()>) -> io::Result<()> {

@@ -383,13 +383,57 @@ fn paused_single_cancel_releases_once_and_never_dispatches() {
     });
 }
 
+async fn live_order_status(host: &BacktestHostHandle, cid: ClientOrderId) -> OrderStatus {
+    let res = host
+        .query_live_cache(
+            velo_command::command::QueryTarget::Order {
+                order_id: cid.to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let Some(ExchangeResult::OrderStatus(Some(order))) = res.exchange else {
+        panic!("expected live order status for {cid}");
+    };
+    order.order_status
+}
+
+async fn live_open_orders(host: &BacktestHostHandle) -> Vec<OrderStatusReport> {
+    let res = host
+        .query_live_cache(
+            velo_command::command::QueryTarget::Orders { symbol: None },
+            None,
+        )
+        .await
+        .unwrap();
+    let Some(ExchangeResult::Orders(orders)) = res.exchange else {
+        panic!("expected live open orders");
+    };
+    orders
+}
+
+async fn live_fills(host: &BacktestHostHandle) -> Vec<FillReport> {
+    let res = host
+        .query_live_cache(
+            velo_command::command::QueryTarget::Fills { symbol: None },
+            None,
+        )
+        .await
+        .unwrap();
+    let Some(ExchangeResult::Fills(fills)) = res.exchange else {
+        panic!("expected live fills");
+    };
+    fills
+}
+
 #[test]
 fn paused_single_resting_cancel_can_lose_to_a_fill_before_the_deadline() {
     run_test(async {
         let (mut host, cid) = queue_resting_cancel(90).await;
         host.resume().await.unwrap();
         pause_after(&host, 6).await; // 226 ms, before the cancel is eligible at 251 ms.
-        assert_eq!(host.snapshot().orders[0].order_status, OrderStatus::Filled);
+        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Filled);
         assert_eq!(
             command(&host, &format!("cancel {cid}"))
                 .await
@@ -412,16 +456,10 @@ fn paused_single_resting_cancel_waits_for_an_eligible_book() {
         let (mut host, cid) = queue_resting_cancel(70).await;
         host.resume().await.unwrap();
         pause_after(&host, 6).await; // 226 ms, still inside the 100 ms latency window.
-        assert_eq!(
-            host.snapshot().orders[0].order_status,
-            OrderStatus::Accepted
-        );
+        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Accepted);
         host.resume().await.unwrap();
         pause_after(&host, 8).await; // 301 ms, first book after the 251 ms deadline.
-        assert_eq!(
-            host.snapshot().orders[0].order_status,
-            OrderStatus::Canceled
-        );
+        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Canceled);
         let ExchangeResult::Cancel(confirmed) =
             command(&host, &format!("cancel {cid}")).await.unwrap()
         else {
@@ -442,13 +480,12 @@ async fn queue_resting_cancel(limit: u64) -> (BacktestHostHandle, ClientOrderId)
     let cid = submit(&host, &format!("limit buy 0.0100 {limit}"), BTC).await;
     host.resume().await.unwrap();
     pause_after(&host, 4).await; // 151 ms
-    let resting = host.snapshot();
-    assert_eq!(resting.orders[0].client_order_id, Some(cid));
-    assert_eq!(resting.orders[0].order_status, OrderStatus::Accepted);
+    let resting = live_open_orders(&host).await;
+    assert_eq!(resting[0].client_order_id, Some(cid));
+    assert_eq!(resting[0].order_status, OrderStatus::Accepted);
     cancel_batch(&host, &format!("cancel {cid}"), &[], &[cid]).await;
-    let queued = host.snapshot();
-    assert_eq!(queued.orders[0].order_status, OrderStatus::Accepted);
-    assert!(queued.fills.is_empty());
+    assert_eq!(live_order_status(&host, cid).await, OrderStatus::Accepted);
+    assert!(live_fills(&host).await.is_empty());
     (host, cid)
 }
 
@@ -486,11 +523,17 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
                 .unwrap()
                 .order_status
         };
-        let paused = host.snapshot();
-        assert_eq!(paused.orders.len(), 2);
-        assert_eq!(status(&paused, crossing), OrderStatus::Accepted);
-        assert_eq!(status(&paused, resting), OrderStatus::Accepted);
-        assert!(paused.fills.is_empty());
+        let open = live_open_orders(&host).await;
+        assert_eq!(open.len(), 2);
+        assert_eq!(
+            live_order_status(&host, crossing).await,
+            OrderStatus::Accepted
+        );
+        assert_eq!(
+            live_order_status(&host, resting).await,
+            OrderStatus::Accepted
+        );
+        assert!(live_fills(&host).await.is_empty());
         reserve_dummy(&gate, a, BTC);
         assert_eq!(
             command(&host, &format!("cancel {a}"))
@@ -502,9 +545,14 @@ fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
         // The 226 ms book crosses 90 before the cancel is eligible at 251 ms.
         host.resume().await.unwrap();
         pause_after(&host, 6).await;
-        let crossed = host.snapshot();
-        assert_eq!(status(&crossed, crossing), OrderStatus::Filled);
-        assert_eq!(status(&crossed, resting), OrderStatus::Accepted);
+        assert_eq!(
+            live_order_status(&host, crossing).await,
+            OrderStatus::Filled
+        );
+        assert_eq!(
+            live_order_status(&host, resting).await,
+            OrderStatus::Accepted
+        );
 
         // Only the 70 limit remains for the cancel at the 301 ms book.
         host.resume().await.unwrap();

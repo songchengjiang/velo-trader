@@ -26,6 +26,7 @@ pub struct StreamingDataBatcher<D: HistoricalDataDecoder> {
     reader: ReplayReader,
     decoder: D,
     chunk_frames: usize,
+    incremental: bool,
 }
 
 impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
@@ -35,6 +36,17 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
             reader,
             decoder,
             chunk_frames: chunk_frames.max(1),
+            incremental: false,
+        }
+    }
+
+    #[must_use]
+    pub fn new_incremental(reader: ReplayReader, decoder: D, chunk_frames: usize) -> Self {
+        Self {
+            reader,
+            decoder,
+            chunk_frames: chunk_frames.max(1),
+            incremental: true,
         }
     }
 
@@ -48,7 +60,11 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
         let Some(frame) = self.reader.next_frame()? else {
             return Ok(None);
         };
-        self.decoder.decode_frame(&frame).map(Some)
+        if self.incremental {
+            self.decoder.decode_frame_incremental(&frame).map(Some)
+        } else {
+            self.decoder.decode_frame(&frame).map(Some)
+        }
     }
 
     /// Decodes up to `chunk_frames` frames into a Nautilus `DataBatch` where every frame
@@ -65,7 +81,11 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
             let Some(frame) = self.reader.next_frame()? else {
                 break;
             };
-            let decoded = self.decoder.decode_frame(&frame)?;
+            let decoded = if self.incremental {
+                self.decoder.decode_frame_incremental(&frame)?
+            } else {
+                self.decoder.decode_frame(&frame)?
+            };
             if frames == 0 {
                 first_time_ms = decoded.time_ms;
             }

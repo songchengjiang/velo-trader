@@ -286,32 +286,34 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 amount: None,
                 ttl_ms: None,
             };
-            let batch_legs = vec![StrategyBatchOrder::Limit {
-                side: OrderSide::Buy,
-                amount: "0.01".to_owned(),
-                price: "50000".to_owned(),
-                tif: None,
-                reduce_only: false,
-            }];
+            let batch_trade = StrategyTrade::Batch {
+                instrument_id: inst.id(),
+                orders: vec![StrategyBatchOrder::Limit {
+                    side: OrderSide::Buy,
+                    amount: "0.01".to_owned(),
+                    price: "50000".to_owned(),
+                    tif: None,
+                    reduce_only: false,
+                }],
+                ttl_ms: None,
+                client_order_id: None,
+            };
 
             // Case 1: Cache has no quote -> immediate quote_unavailable.
             assert_eq!(
-                ctx.execute_strategy_trade(strategy_id, &limit_trade, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &limit_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_unavailable"
             );
             assert_eq!(
-                ctx.execute_strategy_trade(strategy_id, &amend_trade, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &amend_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_unavailable"
             );
             assert_eq!(
-                ctx.execute_strategy_batch(strategy_id, &batch_legs, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &batch_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_unavailable"
@@ -336,22 +338,19 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
                 .unwrap();
 
             assert_eq!(
-                ctx.execute_strategy_trade(strategy_id, &limit_trade, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &limit_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_stale"
             );
             assert_eq!(
-                ctx.execute_strategy_trade(strategy_id, &amend_trade, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &amend_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_stale"
             );
             assert_eq!(
-                ctx.execute_strategy_batch(strategy_id, &batch_legs, &inst)
-                    .await
+                ctx.dispatch_strategy_trade_fire_and_forget(strategy_id, &batch_trade, &inst)
                     .unwrap_err()
                     .code,
                 "quote_stale"
