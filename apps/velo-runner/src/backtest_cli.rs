@@ -77,10 +77,9 @@ pub struct SimArgs {
     #[arg(
         long = "submit-latency-ms",
         alias = "latency-insert-ms",
-        default_value_t = 0,
         value_name = "MS"
     )]
-    pub submit_latency_ms: u64,
+    pub submit_latency_ms: Option<u64>,
     #[arg(long = "latency-update-ms", value_name = "MS")]
     pub latency_update_ms: Option<u64>,
     #[arg(
@@ -104,21 +103,23 @@ pub struct SimArgs {
 }
 
 impl SimArgs {
-    pub fn to_sim_params(&self, seed: u64) -> SimExecutionParams {
+    pub fn to_sim_params(&self, seed: u64, legacy_ms: u64) -> SimExecutionParams {
         let d = SimExecutionParams::default();
-        let cancel_latency_ms = self.cancel_latency_ms.unwrap_or(self.submit_latency_ms);
         SimExecutionParams {
             prob_fill_on_limit: self.prob_fill_on_limit,
             prob_slippage: self.prob_slippage,
             random_seed: (seed != 0).then_some(seed),
-            latency_insert_ms: self.submit_latency_ms,
-            latency_update_ms: self.latency_update_ms.unwrap_or(cancel_latency_ms),
-            latency_cancel_ms: cancel_latency_ms,
             maker_fee: self.maker_fee.unwrap_or(d.maker_fee),
             taker_fee: self.taker_fee.unwrap_or(d.taker_fee),
             default_leverage: self.default_leverage.unwrap_or(d.default_leverage),
             trade_execution: self.trade_execution && !self.no_trade_execution,
+            ..d
         }
+        .with_latencies(
+            self.submit_latency_ms.unwrap_or(legacy_ms),
+            self.latency_update_ms,
+            self.cancel_latency_ms,
+        )
     }
 }
 
@@ -333,7 +334,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         .map_err(|e| format!("Invalid --balance: {e}"))?;
     let sim_venue = hyperliquid_simulated_venue_spec_with_params(
         initial_balance,
-        args.sim.to_sim_params(args.seed),
+        args.sim.to_sim_params(args.seed, args.latency_ms),
     )
     .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
     let venue = sim_venue.venue;
@@ -488,11 +489,6 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         });
     }
 
-    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 {
-        0
-    } else {
-        args.latency_ms
-    };
     let run_cfg = BacktestRunConfig {
         job_id: 1,
         trader_id: TraderId::from("TRADER-BT"),
@@ -501,7 +497,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         from_ms: from,
         to_ms: to,
         initial_balance,
-        latency_ms: bridge_latency_ms,
+        latency_ms: 0, // Action delays are already resolved in the simulation parameters.
         mode: BacktestRunMode::Batch {
             chunk_frames: args.chunk_frames,
         },
@@ -745,6 +741,51 @@ mod tests {
     use super::*;
     use serde_json::json;
     use velo_command::strategy::{StrategyParamSpec, StrategyParamType, coerce_cli_params};
+
+    #[test]
+    fn legacy_latency_and_explicit_zero_use_the_same_venue_model() {
+        #[derive(Parser)]
+        struct Args {
+            #[command(flatten)]
+            sim: SimArgs,
+        }
+        let legacy = Args::try_parse_from(["run"])
+            .unwrap()
+            .sim
+            .to_sim_params(17, 11);
+        assert_eq!(
+            [
+                legacy.latency_insert_ms,
+                legacy.latency_update_ms,
+                legacy.latency_cancel_ms
+            ],
+            [11, 11, 11]
+        );
+        let split = Args::try_parse_from([
+            "opt",
+            "--latency-insert-ms",
+            "0",
+            "--cancel-latency-ms",
+            "3",
+            "--latency-update-ms",
+            "1",
+            "--maker-fee",
+            "-0.00002",
+        ])
+        .unwrap()
+        .sim
+        .to_sim_params(17, 11);
+        assert_eq!(
+            [
+                split.latency_insert_ms,
+                split.latency_update_ms,
+                split.latency_cancel_ms
+            ],
+            [0, 1, 3]
+        );
+        assert_eq!(split.random_seed, Some(17));
+        assert_eq!(split.maker_fee, Decimal::new(-2, 5));
+    }
 
     #[test]
     fn parse_raw_params_validates_syntax_and_duplicates() {

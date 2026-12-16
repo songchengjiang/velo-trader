@@ -237,16 +237,13 @@ impl ReplayJobManager {
                     CommandError::new("invalid_input", "prob_slippage must be in [0, 1]")
                 })?;
         }
-        if let Some(v) = cancel_latency_ms {
-            sim.latency_cancel_ms = v;
-        }
         let is_parquet = path.is_file()
             && path
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
         let _guard;
-        let (loaded_ds, input, run_balance) = if is_parquet {
+        let (loaded_ds, mut input, run_balance) = if is_parquet {
             let (from_ms, to_ms, speed_val) = (
                 from.unwrap_or(0),
                 to.unwrap_or(u64::MAX),
@@ -315,6 +312,9 @@ impl ReplayJobManager {
             let _ = &mut ds;
             (Some(ds), input, run_bal)
         };
+        input.sim = input
+            .sim
+            .with_latencies(input.latency_ms, None, cancel_latency_ms);
         let mut st = self.state.lock().await;
         if st.active_running().is_some() {
             return Err(CommandError::new(
@@ -593,7 +593,7 @@ impl ReplayJobManager {
             mode: BacktestRunMode::Replay { speed: input.speed },
             risk_gate: (*self.risk_gate).clone(),
             strategies,
-            latency_ms: input.latency_ms,
+            latency_ms: 0, // Action delays are already resolved in the simulation parameters.
         };
         let sim_params = input.sim.clone();
         let handle = Arc::new(

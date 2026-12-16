@@ -28,6 +28,17 @@ pub struct SimExecutionParams {
     pub trade_execution: bool,
 }
 
+impl SimExecutionParams {
+    /// Resolve legacy and per-action delays once, before constructing the venue.
+    /// An explicit zero overrides an inherited delay.
+    pub fn with_latencies(mut self, insert: u64, update: Option<u64>, cancel: Option<u64>) -> Self {
+        self.latency_insert_ms = insert;
+        self.latency_cancel_ms = cancel.unwrap_or(insert);
+        self.latency_update_ms = update.unwrap_or(self.latency_cancel_ms);
+        self
+    }
+}
+
 impl Default for SimExecutionParams {
     fn default() -> Self {
         Self {
@@ -139,6 +150,26 @@ pub fn build_hyperliquid_simulated_venue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_inheritance_preserves_explicit_zero() {
+        for (update, cancel, expected) in [
+            (None, None, [12, 12, 12]),
+            (None, Some(3), [12, 3, 3]),
+            (Some(0), None, [12, 0, 12]),
+            (Some(9), Some(0), [12, 9, 0]),
+        ] {
+            let s = SimExecutionParams::default().with_latencies(12, update, cancel);
+            assert_eq!(
+                [
+                    s.latency_insert_ms,
+                    s.latency_update_ms,
+                    s.latency_cancel_ms
+                ],
+                expected
+            );
+        }
+    }
 
     #[test]
     fn hyperliquid_simulation_preserves_venue_parameters_and_validates_execution() {

@@ -36,6 +36,7 @@ use velo_engine_core::{
     role_gate::RoleGate,
     strategy_staging::StagedStrategy,
 };
+use velo_ts_runtime::runtime::PreparedStrategy;
 use velo_ts_runtime::{
     MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, StrategyRuntime,
     read_source,
@@ -79,6 +80,7 @@ impl StrategyHostChannel for InProcessChannel {
 
 pub struct InProcessBacktestStepHandlerFactory {
     staged: Arc<StagedStrategy>,
+    prepared: Option<PreparedStrategy>,
     strategy_id: StrategyId,
     instruments: Vec<InstrumentAny>,
     roles: Vec<(String, InstrumentId)>,
@@ -104,6 +106,7 @@ impl InProcessBacktestStepHandlerFactory {
     ) -> Self {
         Self {
             staged: staged.into(),
+            prepared: None,
             strategy_id,
             instruments: vec![instrument],
             roles: Vec::new(),
@@ -135,6 +138,7 @@ impl InProcessBacktestStepHandlerFactory {
         }
         Self {
             staged: staged.into(),
+            prepared: None,
             strategy_id,
             instruments,
             roles,
@@ -149,6 +153,11 @@ impl InProcessBacktestStepHandlerFactory {
         }
     }
 
+    #[must_use]
+    pub fn with_prepared(mut self, prepared: PreparedStrategy) -> Self {
+        self.prepared = Some(prepared);
+        self
+    }
     #[must_use]
     pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
         self.initial_raw_params = raw_params;
@@ -205,10 +214,12 @@ impl InProcessBacktestStepHandlerFactory {
             .map(|d| d.path().to_path_buf());
         let (runtime, callbacks, indicators) = tokio_rt
             .block_on(async {
-                let source = read_source(&source_path)?;
-                StrategyRuntime::new_with_guard(
-                    &source_path,
-                    &source,
+                let prepared = match self.prepared {
+                    Some(module) => module,
+                    None => PreparedStrategy::compile(&source_path, &read_source(&source_path)?)?,
+                };
+                StrategyRuntime::from_prepared(
+                    &prepared,
                     Some(shared_channel),
                     indicators_dir,
                     Some(self.guard_config),

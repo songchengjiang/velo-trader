@@ -1,6 +1,6 @@
 # Velo 技术方案与精简 HFT 架构总览
 
-Velo 采用面向 Hyperliquid 中高频交易（HFT）与量化回测的**极简三二进制解耦架构**，基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），生产代码总量控制在 **≤ 28,000 LOC**。
+Velo 采用面向 Hyperliquid 中高频交易（HFT）与量化回测的**极简三二进制解耦架构**，基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），生产代码规模目标为 **≤ 28,000 LOC**。本轮测量超过目标，详见[验收记录](../implementation/lean-hft-validation.md)。
 
 详细重构规格见：[精简与中高频化重构执行规格书（Phase 0–5）](lean-hft-refactor-spec.md)。
 
@@ -9,10 +9,10 @@ Velo 采用面向 Hyperliquid 中高频交易（HFT）与量化回测的**极简
 ```mermaid
 flowchart LR
     CLI["apps/cli (velo · 零 V8)\nclap 类型化命令 · REPL · 自动托管 velod"] <-->|"CLI IPC v8.0\n(持久连接 · NamedPipe/UDS)"| VELOD["apps/velod (零 V8)\nLive / Paper / Replay 守护进程"]
-    RUNNER_H["apps/velo-runner (strategy-host · 唯一 V8)\nvelo-ts-runtime (V8 + Oxc + Indicators)"] <-->|"strategy_wire v3\n全二进制零分配专线"| SUP["velod::strategy_supervisor"]
+    RUNNER_H["apps/velo-runner (strategy-host · 唯一 V8)\nvelo-ts-runtime (V8 + Oxc + Indicators)"] <-->|"strategy_wire v3\n二进制行情、执行与查询"| SUP["velod::strategy_supervisor"]
 
     subgraph LivePath["Live / Paper (velod LocalSet · LiveNode)"]
-        VELOD --> GATE["velo-engine-core\nOrderPlanner + O(1) RiskAdmissionGate + VeloManualDesk"]
+        VELOD --> GATE["velo-engine-core\nOrderPlanner + RiskAdmissionGate + VeloManualDesk"]
         SUP <-->|"ConflatedMailbox + Fire-and-Forget"| BRIDGE["VeloStrategyBridge (Live)"]
         GATE --> NLIVE["Nautilus LiveNode\nDataEngine / RiskEngine / ExecEngine / Cache"]
         BRIDGE <--> NLIVE
@@ -40,7 +40,7 @@ flowchart LR
 | `apps/velo-runner` | 全仓唯一链接 V8 的二进制：隔离 `strategy-host` 子进程 + 无头 `run`（真实撮合/延迟/负 Maker 返佣/CSV 导出）+ 共享内存进程内并行 `opt` | 零 `nautilus-live` / `nautilus-hyperliquid` |
 | `crates/velo-command` | 类型化 `clap` `Command` 语法、CLI IPC v8.0 协议、`strategy_wire` v3 全二进制热路径协议、`data_dir` 与工作区策略发现 | 零引擎 / 交易所依赖 |
 | `crates/velo-storage` | 极简无 SQLite 持久化：`risk-<env>.json`（原子覆盖）+ 异步有界（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点轮转） | 零 `rusqlite`、热路径零磁盘 I/O |
-| `crates/velo-engine-core` | 100% 四模式同构引擎核心：O(1) `RiskAdmissionGate`（≤ 800 LOC）、`OrderPlanner`、`VeloManualDesk`、`VeloStrategyBridge`（`MarketMailbox` 合并槽）、`BacktestHost`（真实 Sim 模型 + `FundingClock` + 零逐帧快照） | 零交易所 SDK 依赖 |
+| `crates/velo-engine-core` | 四模式共享引擎核心，包含 `RiskAdmissionGate`、`OrderPlanner`、`VeloManualDesk`、`VeloStrategyBridge`（`MarketMailbox` 合并槽）、`BacktestHost`（真实 Sim 模型 + `FundingClock` + 零逐帧快照） | 零交易所 SDK 依赖 |
 | `crates/velo-venues-core` & `crates/velo-venues` | 扁平 `HyperliquidAdapter`（≤ 900 LOC）、静态 `perpDexs`/`userAbstraction` 缓存、`SimExecutionParams` 与 L2 增量 Diff 解码器 | 单所极简适配，直接对接 `vendor/nautilus-hyperliquid` |
 | `crates/velo-ts-runtime` | `deno_core` (V8) + Oxc TS 运行时：纯数值 V8 视图、`#[op2(fast)]` 二进制 `op_strategy_trade_bin`、同步 `ctx.book()`、64 MiB OOM 与代际 Watchdog | 仅被 `apps/velo-runner` 链接 |
 | `crates/replay` | 单遍 Parquet `RowGroup` 统计裁剪、预缓存列索引、可选 `--verify-hash` 校验、多源归并与 `Dataset::decode_all_batches` | 零 `nautilus-live` / `nautilus-hyperliquid` |

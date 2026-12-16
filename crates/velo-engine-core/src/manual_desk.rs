@@ -228,7 +228,7 @@ enum Deferred {
 #[derive(Default)]
 struct ReplayQueue {
     control_time: Rc<Cell<UnixNanos>>,
-    latency_ns: u64,
+    delays: crate::bridge::DispatchDelays,
     pending: HashMap<InstrumentId, VecDeque<(u64, Deferred)>>,
 }
 
@@ -270,12 +270,12 @@ impl VeloManualDesk {
     pub(crate) fn with_replay(
         mut self,
         ids: impl Iterator<Item = InstrumentId>,
-        latency_ms: u64,
+        delays: crate::bridge::DispatchDelays,
         control_time: Rc<Cell<UnixNanos>>,
     ) -> Self {
         self.replay = Some(ReplayQueue {
             control_time,
-            latency_ns: latency_ms.saturating_mul(1_000_000),
+            delays,
             pending: ids.map(|id| (id, VecDeque::new())).collect(),
         });
         self
@@ -283,12 +283,16 @@ impl VeloManualDesk {
 
     fn enqueue(&mut self, id: InstrumentId, cmd: Deferred) -> anyhow::Result<()> {
         let queue = self.replay.as_mut().unwrap();
-        let due = crate::bridge::eligible_at(queue.control_time.get().as_u64(), queue.latency_ns);
-        queue
+        let due = queue.delays.eligible(
+            queue.control_time.get().as_u64(),
+            matches!(cmd, Deferred::Submit(..)),
+        );
+        let pending = queue
             .pending
             .get_mut(&id)
-            .ok_or_else(|| anyhow::anyhow!("unknown replay target"))?
-            .push_back((due, cmd));
+            .ok_or_else(|| anyhow::anyhow!("unknown replay target"))?;
+        let index = pending.partition_point(|(ts, _)| *ts <= due);
+        pending.insert(index, (due, cmd));
         Ok(())
     }
 

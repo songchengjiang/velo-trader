@@ -29,7 +29,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 use velo_command::{
     indicator_registry::{read_module, valid_name},
@@ -60,6 +60,16 @@ fn transpiled_sdk() -> Result<String, String> {
     let built = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE, false)?;
     let _ = TRANSPILED_SDK.set(built.clone());
     Ok(built)
+}
+
+/// Immutable output for one staged entry module. Imports still resolve in each isolate.
+#[derive(Clone)]
+pub struct PreparedStrategy(Arc<str>);
+
+impl PreparedStrategy {
+    pub fn compile(path: &Path, source: &str) -> Result<Self, String> {
+        transpile(path, source, true).map(|s| Self(s.into()))
+    }
 }
 
 #[derive(Default)]
@@ -618,7 +628,24 @@ impl StrategyRuntime {
         ),
         String,
     > {
-        let source = transpile(path, source, true)?;
+        let prepared = PreparedStrategy::compile(path, source)?;
+        Self::from_prepared(&prepared, channel, indicators, guard_config).await
+    }
+
+    pub async fn from_prepared(
+        prepared: &PreparedStrategy,
+        channel: Option<SharedChannel>,
+        indicators: Option<PathBuf>,
+        guard_config: Option<RuntimeGuardConfig>,
+    ) -> Result<
+        (
+            Self,
+            StrategyMarketCallbacks,
+            StrategyIndicatorSubscriptions,
+        ),
+        String,
+    > {
+        let source = prepared.0.clone();
         let sdk = transpiled_sdk()?;
         let heap_limit_bytes = guard_config
             .as_ref()

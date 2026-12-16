@@ -256,13 +256,13 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                 ws_action_inflight: None,
             });
             let command_permits = Semaphore::new(MAX_CONNECTIONS);
-            let (stop_client, stop_server) = tokio::join!(connect(&endpoint), listener.accept());
-            let mut stop_client = stop_client.unwrap();
+            let (mut stop_client, stop_server) =
+                tokio::try_join!(connect(&endpoint), listener.accept()).unwrap();
             write_frame(&mut stop_client, &replay_request("replay stop"))
                 .await
                 .unwrap();
             let stop = serve(
-                stop_server.unwrap(),
+                stop_server,
                 environment,
                 &backend,
                 &reports,
@@ -294,10 +294,10 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
             .await
             .unwrap();
 
-            let (input_client, input_server) = tokio::join!(connect(&endpoint), listener.accept());
-            let mut input_client = input_client.unwrap();
+            let (mut input_client, input_server) =
+                tokio::try_join!(connect(&endpoint), listener.accept()).unwrap();
             let input = serve(
-                input_server.unwrap(),
+                input_server,
                 environment,
                 &backend,
                 &reports,

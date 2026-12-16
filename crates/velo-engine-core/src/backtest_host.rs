@@ -913,13 +913,22 @@ fn run_engine_thread(
         sim_cfg.prob_slippage,
         sim_cfg.random_seed,
     )?);
-    let latency_model = (sim_cfg.latency_insert_ms > 0
-        || sim_cfg.latency_update_ms > 0
-        || sim_cfg.latency_cancel_ms > 0)
-        .then(|| {
+    // Retain new orders up to their simulated send time: a fault or manual withdrawal
+    // must still release the reservation. Nautilus cannot recall a delayed submit.
+    // Amendments/cancels of resting orders use only the exchange latency model.
+    let explicit = sim_cfg.latency_insert_ms != 0
+        || sim_cfg.latency_update_ms != 0
+        || sim_cfg.latency_cancel_ms != 0;
+    let delays = if explicit {
+        crate::bridge::DispatchDelays::new(sim_cfg.latency_insert_ms, 0)
+    } else {
+        crate::bridge::DispatchDelays::new(cfg.latency_ms, cfg.latency_ms)
+    };
+    let latency_model =
+        (sim_cfg.latency_update_ms > 0 || sim_cfg.latency_cancel_ms > 0).then(|| {
             LatencyModelHandle::new(StaticLatencyModel::new(
                 DurationNanos::ZERO,
-                DurationNanos::new(sim_cfg.latency_insert_ms.saturating_mul(1_000_000)),
+                DurationNanos::ZERO,
                 DurationNanos::new(sim_cfg.latency_update_ms.saturating_mul(1_000_000)),
                 DurationNanos::new(sim_cfg.latency_cancel_ms.saturating_mul(1_000_000)),
             ))
@@ -977,7 +986,7 @@ fn run_engine_thread(
     engine.add_strategy(
         VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone()).with_replay(
             instruments.iter().map(Instrument::id),
-            cfg.latency_ms,
+            delays,
             Rc::clone(&control_time),
         ),
     )?;
@@ -997,11 +1006,11 @@ fn run_engine_thread(
             });
         let mount_res: anyhow::Result<()> = match built {
             Ok((handler, subs)) => {
-                let bridge = VeloStrategyBridge::new_backtest(
+                let bridge = VeloStrategyBridge::new_backtest_with_delays(
                     strat.strategy_id,
                     subs,
                     handler,
-                    cfg.latency_ms,
+                    delays,
                     cfg.risk_gate.clone(),
                     strat.telemetry.clone(),
                 );
@@ -1280,11 +1289,11 @@ fn run_engine_thread(
                                     CommandError::new("strategy_attach_failed", e.to_string())
                                 })
                                 .and_then(|(h, subs)| {
-                                    let mut bridge = VeloStrategyBridge::new_backtest(
+                                    let mut bridge = VeloStrategyBridge::new_backtest_with_delays(
                                         id,
                                         subs,
                                         h,
-                                        cfg.latency_ms,
+                                        delays,
                                         cfg.risk_gate.clone(),
                                         telemetry.clone(),
                                     );

@@ -5,8 +5,8 @@ Velo 是一个面向 Hyperliquid 的极简、低延迟中高频（HFT）终端�
 ## 架构概览
 
 - **`velo`（`apps/cli`，零 V8）**：唯一终端入口，自动托管单环境单例 `velod`，内置 `clap` 类型化交易命令、交互 REPL、`--watch` 监看与离线回测/寻优透传（`velo bt run` / `velo bt opt`）。
-- **`velod`（`apps/velod`，零 V8）**：实盘（`testnet`/`mainnet`）、纸面（`paper`）与实盘同构交互回放（`replay`）守护进程。基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），内置 O(1) 增量风控闸门（`RiskAdmissionGate`）、优先级双队列执行底座（`ActionWriter`）、断线重连自动退避恢复、账户级 Dead-Man's Switch（`scheduleCancel`）与无状态一键熔断清仓（`nuke`）。
-- **`velo-runner`（`apps/velo-runner`，全仓唯一含 V8）**：基于 `deno_core`（V8）+ Oxc 的隔离 TypeScript 策略执行宿主（`strategy_wire` v3 纯二进制零分配传输），以及无头多核回测与共享内存进程内参数寻优引擎（`velo-runner run` / `velo-runner opt`）。
+- **`velod`（`apps/velod`，零 V8）**：实盘（`testnet`/`mainnet`）、纸面（`paper`）与实盘同构交互回放（`replay`）守护进程。基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），内置增量风控闸门（`RiskAdmissionGate`）、优先级双队列执行底座（`ActionWriter`）、断线重连自动退避恢复、账户级 Dead-Man's Switch（`scheduleCancel`）与无状态一键熔断清仓（`nuke`）。
+- **`velo-runner`（`apps/velo-runner`，全仓唯一含 V8）**：基于 `deno_core`（V8）+ Oxc 的隔离 TypeScript 策略执行宿主（`strategy_wire` v3 二进制事件与查询传输），以及无头多核回测与共享内存进程内参数寻优引擎（`velo-runner run` / `velo-runner opt`）。
 - **轻量持久化（`crates/velo-storage`）**：无 SQLite、零热路径写盘；仅落盘 `risk-<env>.json` 与有界异步（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点自动轮转）。
 
 ## 快速上手（离线 Paper）
@@ -33,7 +33,7 @@ exit
 
 ## 运行 TypeScript 策略
 
-策略使用 `@velo/strategy-sdk`（`defineStrategy`），支持单/多品种角色绑定（`--bind`）、确定性 `on_timer`、零延迟本地盘口快照 `ctx.book()`、实时 `mark_price`/`funding_rate` 回调、原生 `normalTpsl`（`sl`/`tp`）以及 Fire-and-Forget 异步下单/改单（`amend`、`batchModify`、`ttl_ms`）。
+策略使用 `@velo/strategy-sdk`（`defineStrategy`），支持单/多品种角色绑定（`--bind`）、确定性 `on_timer`、本地盘口快照 `ctx.book()`、实时 `mark_price`/`funding_rate` 回调、原生 `normalTpsl`（`sl`/`tp`）以及 Fire-and-Forget 异步下单/改单（`amend`、`batchModify`、`ttl_ms`）。
 
 示例策略位于 `examples/strategies/`（含多品种做市示例 `multi_mm.ts`、`order_preview.ts`、`sma_crossover.ts`、`observe_btc.ts`）。
 
@@ -110,6 +110,10 @@ replay stop
 支持手工止盈止损挂单（`limit` / `market` 加 `--sl` / `--tp` 或独立 `stop` / `take`）、日内亏损/峰值回撤水位线重置（`risk reset-drawdown`），以及紧急 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --force`（撤单后市价只减仓平仓并回报残留仓位）。Paper 模式加 `--mainnet-data` 可直连主网只读公共盘口。
 
 ## 性能基准与验证
+
+[本轮验收记录](doc/implementation/lean-hft-validation.md)列出了本地通过的用例、待验证的跨进程行为和未达标的指标。策略线协议更新后须同时更新守护进程和策略宿主。旧布局在握手阶段被拒绝。
+
+回测和寻优使用 `--latency-ms` 作为默认发单延迟，`--submit-latency-ms` 可覆盖它。未指定撤单延迟时继承发单延迟，未指定改单延迟时继承撤单延迟。显式传入 `0` 表示该动作无附加延迟。Replay 和批量回测在发单前保留可撤回的订单，由模拟交易所处理已挂订单的改撤延迟。每种动作只计一次。
 
 ```sh
 cargo clippy --locked --workspace --all-targets -- -D warnings

@@ -677,6 +677,13 @@ export default VeloStrategy({
     )
     .unwrap();
 
+    // Export exactly the workload timed below for paired runs of two runner builds.
+    if let Some(dir) = std::env::var_os("VELO_BENCH_FIXTURES") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(&pq_path, dir.join("opt_30k.parquet")).unwrap();
+        fs::copy(&strat_path, dir.join("grid_strat.ts")).unwrap();
+    }
     // Baseline: old per-process CLI opt pattern (20 separate `velo-runner run` subprocesses).
     let base_t0 = Instant::now();
     for trial in 1..=TRIALS {

@@ -646,7 +646,8 @@ pub enum BridgeMode {
     Backtest {
         handler: Box<dyn BacktestStepHandler>,
         startup_decision: Option<UnixNanos>,
-        latency_ns: u64,
+        startup_orders: Box<HashMap<InstrumentId, (u64, Vec<BufferedStrategyCommand>)>>,
+        delays: DispatchDelays,
         next_timer_ns: Option<u64>,
         next_frame_buffer: VecDeque<ScheduledCommand>,
         pending_deltas: Box<HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>>,
@@ -724,6 +725,24 @@ impl VeloStrategyBridge {
         risk_gate: RiskAdmissionGate,
         telemetry: BridgeTelemetry,
     ) -> Self {
+        Self::new_backtest_with_delays(
+            strategy_id,
+            subscriptions,
+            handler,
+            DispatchDelays::new(latency_ms, latency_ms),
+            risk_gate,
+            telemetry,
+        )
+    }
+
+    pub(crate) fn new_backtest_with_delays(
+        strategy_id: StrategyId,
+        subscriptions: BridgeSubscriptions,
+        handler: Box<dyn BacktestStepHandler>,
+        delays: DispatchDelays,
+        risk_gate: RiskAdmissionGate,
+        telemetry: BridgeTelemetry,
+    ) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(strategy_id),
             order_id_tag: None,
@@ -738,7 +757,8 @@ impl VeloStrategyBridge {
             mode: BridgeMode::Backtest {
                 handler,
                 startup_decision: Some(UnixNanos::default()),
-                latency_ns: latency_ms.saturating_mul(1_000_000),
+                startup_orders: Box::default(),
+                delays,
                 next_timer_ns: None,
                 next_frame_buffer: VecDeque::new(),
                 pending_deltas: Box::default(),
@@ -849,7 +869,7 @@ impl VeloStrategyBridge {
                 frames
                     .iter()
                     .copied()
-                    .filter(|(id, _)| self.subscriptions.contains_instrument(*id)),
+                    .filter(|(id, _)| self.subscriptions.wants_book_deltas(*id)),
             );
         }
     }
@@ -1220,23 +1240,87 @@ impl VeloStrategyBridge {
             }
             _ => return,
         };
-        if !commands.is_empty() {
+        // A warmed or dynamically attached strategy can already have a visible
+        // quote. Only cold starts wait for the first book of the target symbol.
+        if commands.is_empty() {
+            return;
+        }
+        let cache_rc = self.core.cache_rc();
+        let mut ready = Vec::new();
+        let BridgeMode::Backtest { startup_orders, .. } = &mut self.mode else {
+            return;
+        };
+        for cmd in commands {
+            let inner = match &cmd {
+                BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
+                other => other,
+            };
+            let id = match inner {
+                BufferedStrategyCommand::SubmitOrder { order, .. } => order.instrument_id(),
+                BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders
+                    .first()
+                    .map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                BufferedStrategyCommand::ModifyOrder { instrument_id, .. }
+                | BufferedStrategyCommand::BatchModify { instrument_id, .. }
+                | BufferedStrategyCommand::CancelOrder { instrument_id, .. }
+                | BufferedStrategyCommand::CancelAllOrders { instrument_id } => *instrument_id,
+                _ => self.subscriptions.instrument_id,
+            };
+            if cache_rc.borrow().quote(&id).is_some() {
+                ready.push(cmd);
+                continue;
+            }
+            startup_orders
+                .entry(id)
+                .or_insert_with(|| (decision.as_u64(), Vec::new()))
+                .1
+                .push(cmd);
+        }
+        if !ready.is_empty() {
             self.enqueue_backtest_output(
                 decision.as_u64(),
                 BacktestStepOutput {
-                    commands,
+                    commands: ready,
                     faulted: None,
                 },
             );
         }
     }
 
+    fn admit_startup_orders(&mut self, deltas: &OrderBookDeltas) {
+        let id = deltas.instrument_id;
+        let BridgeMode::Backtest {
+            startup_orders,
+            faulted: false,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        if startup_orders.is_empty() {
+            return;
+        }
+        let Some((decision, commands)) = startup_orders.remove(&id) else {
+            return;
+        };
+        self.enqueue_backtest_at(
+            decision,
+            BacktestStepOutput {
+                commands,
+                faulted: None,
+            },
+            Some(deltas),
+        );
+    }
+
     /// Phase A (`BridgeMode::Backtest`): flushes eligible commands from `next_frame_buffer`.
-    fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
+    fn flush_backtest_next_frame_buffer(&mut self, deltas: &OrderBookDeltas) {
+        let current_ts_ns = deltas.ts_init.as_u64();
         self.drain_committed_startup_commands();
         if self.is_backtest_paused() {
             return;
         }
+        self.admit_startup_orders(deltas);
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
@@ -1432,6 +1516,15 @@ impl VeloStrategyBridge {
 
     /// Phase B (`BridgeMode::Backtest`): reserves risk immediately and buffers commands for next frame.
     fn enqueue_backtest_output(&mut self, frame_ts_ns: u64, output: BacktestStepOutput) {
+        self.enqueue_backtest_at(frame_ts_ns, output, None);
+    }
+
+    fn enqueue_backtest_at(
+        &mut self,
+        frame_ts_ns: u64,
+        output: BacktestStepOutput,
+        startup_visible: Option<&OrderBookDeltas>,
+    ) {
         if let Some(err) = output.faulted {
             *self.telemetry.fault.lock().unwrap() = Some(err);
             if let BridgeMode::Backtest {
@@ -1454,19 +1547,27 @@ impl VeloStrategyBridge {
             return;
         }
         let BridgeMode::Backtest {
-            latency_ns,
+            delays,
             faulted: false,
             ..
         } = &self.mode
         else {
             return;
         };
-        let eligible_ts_ns = eligible_at(frame_ts_ns, *latency_ns);
+        let delays = *delays;
         for cmd in output.commands {
             let inner = match &cmd {
                 BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
                 other => other,
             };
+            let eligible_ts_ns = delays.eligible(
+                frame_ts_ns,
+                matches!(
+                    inner,
+                    BufferedStrategyCommand::SubmitOrder { .. }
+                        | BufferedStrategyCommand::SubmitOrderList { .. }
+                ),
+            );
             let admit =
                 |orders: &[OrderAny], params: Option<&Params>, risk: &[ProposedRiskOrder]| {
                     let cache_rc = DataActorNative::cache_rc(self);
@@ -1478,9 +1579,15 @@ impl VeloStrategyBridge {
                     let inst = cache.instrument(&id).ok_or_else(|| {
                         CommandError::new("instrument_required", "Unregistered instrument")
                     })?;
-                    let quote = cache.quote(&id).copied();
+                    let quote = match startup_visible {
+                        Some(frame) => startup_quote(&cache, frame),
+                        None => cache.quote(&id).copied(),
+                    };
                     let checks = extract_opening_price_checks(orders, params, inst, quote);
-                    let book = OrderBookFreshness::healthy(quote, frame_ts_ns);
+                    let book = OrderBookFreshness::healthy(
+                        quote,
+                        startup_visible.map_or(frame_ts_ns, |d| d.ts_init.as_u64()),
+                    );
                     self.risk_gate
                         .admit_with_price_guard(risk, &checks, Some(&book), orders.len())
                 };
@@ -1576,10 +1683,15 @@ impl VeloStrategyBridge {
                 next_frame_buffer, ..
             } = &mut self.mode
             {
-                next_frame_buffer.push_back(ScheduledCommand {
-                    eligible_ts_ns,
-                    command: cmd,
-                });
+                let index =
+                    next_frame_buffer.partition_point(|c| c.eligible_ts_ns <= eligible_ts_ns);
+                next_frame_buffer.insert(
+                    index,
+                    ScheduledCommand {
+                        eligible_ts_ns,
+                        command: cmd,
+                    },
+                );
                 self.telemetry
                     .pending_unsubmitted_commands
                     .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
@@ -1589,9 +1701,12 @@ impl VeloStrategyBridge {
 
     fn release_buffered_backtest_reservations(&mut self) {
         if let BridgeMode::Backtest {
-            next_frame_buffer, ..
+            next_frame_buffer,
+            startup_orders,
+            ..
         } = &mut self.mode
         {
+            startup_orders.clear();
             for scheduled in next_frame_buffer.drain(..) {
                 let inner = match scheduled.command {
                     BufferedStrategyCommand::Leased { command, .. } => *command,
@@ -1809,6 +1924,58 @@ impl VeloStrategyBridge {
     }
 }
 
+/// The first L2 frame can precede its paired quote. Rebuild only a complete
+/// snapshot, never infer top of book from a partial update or a later tick.
+fn startup_quote(cache: &Cache, frame: &OrderBookDeltas) -> Option<QuoteTick> {
+    let id = frame.instrument_id;
+    let mut initial;
+    let book = if frame.deltas.first()?.action == nautilus_model::enums::BookAction::Clear {
+        initial = nautilus_model::orderbook::OrderBook::new(id, BookType::L2_MBP);
+        initial.apply_deltas(frame).ok()?;
+        &initial
+    } else {
+        let cached = cache.order_book(&id)?;
+        if cached.ts_last != frame.ts_event || cached.sequence != frame.sequence {
+            return None;
+        }
+        cached
+    };
+    QuoteTick::new_checked(
+        id,
+        book.best_bid_price()?,
+        book.best_ask_price()?,
+        book.best_bid_size()?,
+        book.best_ask_size()?,
+        frame.ts_event,
+        frame.ts_init,
+    )
+    .ok()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DispatchDelays {
+    submit_ns: u64,
+    other_ns: u64,
+}
+impl DispatchDelays {
+    pub(crate) fn new(submit_ms: u64, other_ms: u64) -> Self {
+        Self {
+            submit_ns: submit_ms.saturating_mul(1_000_000),
+            other_ns: other_ms.saturating_mul(1_000_000),
+        }
+    }
+    pub(crate) fn eligible(self, now: u64, submit: bool) -> u64 {
+        eligible_at(
+            now,
+            if submit {
+                self.submit_ns
+            } else {
+                self.other_ns
+            },
+        )
+    }
+}
+
 /// Strictly later than decision time even at zero latency.
 pub(crate) fn eligible_at(decision_ns: u64, latency_ns: u64) -> u64 {
     decision_ns.saturating_add(latency_ns.max(1))
@@ -1964,7 +2131,7 @@ impl DataActor for VeloStrategyBridge {
             return Ok(());
         }
         // Phase A: flush prior-frame commands against frame k's newly applied book.
-        self.flush_backtest_next_frame_buffer(deltas.ts_event.as_u64());
+        self.flush_backtest_next_frame_buffer(deltas);
         if self.subscriptions.wants_book_deltas(deltas.instrument_id)
             && let BridgeMode::Backtest {
                 pending_deltas,

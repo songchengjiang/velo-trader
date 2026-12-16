@@ -699,6 +699,7 @@ struct OptContext {
     strategy_path: PathBuf,
     strategy_name: String,
     staged: Arc<StagedStrategy>,
+    prepared: velo_ts_runtime::runtime::PreparedStrategy,
     strategy_hash: String,
     input_path: PathBuf,
     data_dir: Option<PathBuf>,
@@ -964,6 +965,7 @@ fn run_in_memory_window(
                 status_tx,
             ),
         }
+        .with_prepared(ctx.prepared.clone())
         .with_raw_params(params.clone())
         .with_catalog_start(decoded.dataset.as_ref().map(|ds| ds.from))
         .with_catalog_bars(bars)
@@ -975,11 +977,6 @@ fn run_in_memory_window(
         });
     }
 
-    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 {
-        0
-    } else {
-        ctx.latency_ms
-    };
     let run_cfg = BacktestRunConfig {
         job_id: trial_id as u64,
         trader_id: TraderId::from("TRADER-OPT"),
@@ -988,7 +985,7 @@ fn run_in_memory_window(
         from_ms: decoded.window.from_ms,
         to_ms: decoded.window.to_ms,
         initial_balance: ctx.initial_balance,
-        latency_ms: bridge_latency_ms,
+        latency_ms: 0, // Action delays are already resolved in the simulation parameters.
         mode: BacktestRunMode::Batch {
             chunk_frames: ctx.chunk_frames,
         },
@@ -1300,6 +1297,10 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
     let ctx = OptContext {
         strategy_path: strategy_path.clone(),
         strategy_name,
+        prepared: velo_ts_runtime::runtime::PreparedStrategy::compile(
+            staged.source.path(),
+            &velo_ts_runtime::read_source(staged.source.path())?,
+        )?,
         staged: Arc::new(staged),
         strategy_hash,
         input_path: input_path.clone(),
@@ -1321,7 +1322,7 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         max_order_notional: args.max_order_notional,
         max_market_exposure: args.max_market_exposure,
         return_bucket_ms: args.return_bucket_ms,
-        sim_params: args.sim.to_sim_params(args.seed),
+        sim_params: args.sim.to_sim_params(args.seed, args.latency_ms),
         verify_hash: args.sim.verify_hash,
         stop_flag: Arc::clone(&stop_flag),
     };
