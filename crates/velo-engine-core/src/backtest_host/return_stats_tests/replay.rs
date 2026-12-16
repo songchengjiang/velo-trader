@@ -18,6 +18,7 @@ const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
 
 struct Books {
+    panic_on_batch: bool,
     funding: FundingPlan,
     instruments: Vec<InstrumentAny>,
     frames: VecDeque<BacktestDecodedFrame>,
@@ -75,6 +76,7 @@ impl Books {
             }
         }
         Self {
+            panic_on_batch: false,
             funding: FundingPlan::default(),
             instruments,
             frames,
@@ -127,6 +129,9 @@ impl BacktestDataStream for Books {
     }
 
     fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
+        if self.panic_on_batch {
+            panic!("simulated stream panic");
+        }
         // Deliberately split equal timestamps, even when a catalog would align them.
         let Some(first) = self.frames.front() else {
             return Ok(None);
@@ -1062,4 +1067,135 @@ fn emergency_cancels_bypass_exhausted_budget_and_wait_for_simulated_time() {
                 .all(|o| o.order_status == OrderStatus::Canceled)
         );
     });
+}
+
+#[test]
+fn auto_halt_blocks_delayed_strategy_open() {
+    struct BuyTwice(StrategyId, InstrumentAny, RiskAdmissionGate);
+    impl BacktestStepHandler for BuyTwice {
+        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+            unreachable!()
+        }
+
+        fn on_step_with_cache(
+            &mut self,
+            step: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            if step.ts_event_ns == 275_000_000 {
+                assert!(self.2.is_paused());
+            }
+
+            if !matches!(step.ts_event_ns, 1_000_000 | 101_000_000) || step.quote.is_none() {
+                return BacktestStepOutput::default();
+            }
+            let trade = StrategyTrade::Market {
+                instrument_id: self.1.id(),
+                side: OrderSide::Buy,
+                amount: "1.0000".into(),
+                slippage_bps: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
+            };
+            BacktestStepOutput {
+                commands: vec![
+                    plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns)
+                        .unwrap(),
+                ],
+                faulted: None,
+            }
+        }
+    }
+
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
+    cfg.latency_ms = 200;
+    cfg.risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        max_daily_loss: Some(1.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let gate = cfg.risk_gate.clone();
+    let id = StrategyId::from("HALT-101");
+    let books = Books::timed(
+        &[BTC],
+        [
+            (1, [100.; 2]),
+            (101, [100.; 2]),
+            (201, [100.; 2]),
+            (251, [97.; 2]),
+            (275, [97.; 2]),
+            (301, [97.; 2]),
+            (401, [97.; 2]),
+        ],
+    );
+    cfg.strategies.push(MountedBacktestStrategy {
+        strategy_id: id,
+        handler: MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions::single(
+                InstrumentId::from(BTC),
+                true,
+                false,
+                false,
+                vec![],
+            ),
+            handler: Box::new(BuyTwice(id, books.instrument().clone(), gate.clone())),
+        },
+        telemetry: BridgeTelemetry::default(),
+    });
+    let mut host = BacktestHostHandle::spawn_with_options(
+        test_simulated_venue_spec(venue, balance),
+        books,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Some(50),
+    )
+    .unwrap();
+    let status = host.wait_blocking();
+    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    let snap = host.snapshot();
+    assert!(
+        gate.is_paused(),
+        "equity={:?}, fills={:?}",
+        gate.status().current_equity,
+        snap.fills
+    );
+    assert_eq!(
+        snap.fills.len(),
+        1,
+        "fill times (ms) = {:?}",
+        snap.fills
+            .iter()
+            .map(|f| f.ts_event.as_u64() / 1_000_000)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn panicked_stream_has_failed_terminal_state() {
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
+    let mut source = Books::new(&[BTC], &[[100.; 2], [101.; 2]]);
+    source.panic_on_batch = true;
+    let mut host = BacktestHostHandle::spawn_with_options(
+        test_simulated_venue_spec(venue, balance),
+        source,
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        Some(50),
+    )
+    .unwrap();
+    let status = host.wait_blocking();
+    assert_eq!(
+        status.state,
+        ReplayState::Failed,
+        "status after worker panic: {status:?}"
+    );
 }

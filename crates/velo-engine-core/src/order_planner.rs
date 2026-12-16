@@ -106,6 +106,13 @@ pub enum PlannedStrategyTrade {
 /// Stateless venue-agnostic planner converting typed commands into Nautilus orders.
 pub struct OrderPlanner;
 
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedAmendment {
+    pub price: Option<Price>,
+    pub total: Quantity,
+    pub remaining: Quantity,
+}
+
 impl OrderPlanner {
     pub fn plan_command(
         command: &Command,
@@ -408,6 +415,21 @@ impl OrderPlanner {
                 })
             }
         }
+    }
+
+    /// Resolve once against the same cached version used for admission. Passing
+    /// the total explicitly also preserves partial fills between planning and send.
+    pub fn resolve_amendment(
+        order: &OrderAny,
+        price: Option<Price>,
+        remaining: Option<Quantity>,
+    ) -> Result<ResolvedAmendment, CommandError> {
+        let remaining = remaining.unwrap_or_else(|| order.leaves_qty());
+        Ok(ResolvedAmendment {
+            price: price.or_else(|| order.price()),
+            total: Self::amendment_total_quantity(order, remaining)?,
+            remaining,
+        })
     }
 
     pub fn amendment_total_quantity(
@@ -1565,6 +1587,14 @@ mod tests {
         else {
             panic!("expected single limit");
         };
+        let price_only =
+            OrderPlanner::resolve_amendment(&order, Some(Price::from("49100.00")), None).unwrap();
+        assert_eq!(price_only.total, order.quantity());
+        assert_eq!(price_only.remaining, order.leaves_qty());
+        let qty_only =
+            OrderPlanner::resolve_amendment(&order, None, Some(Quantity::from("0.002"))).unwrap();
+        assert_eq!(qty_only.price, order.price());
+        assert_eq!(qty_only.total, Quantity::from("0.002"));
         assert!(order.is_post_only());
         assert_eq!(
             params

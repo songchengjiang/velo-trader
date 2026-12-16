@@ -1039,6 +1039,9 @@ impl LiveNodeContext {
             .instrument(&order.instrument_id())
             .cloned()
             .ok_or_else(|| CommandError::new("unknown_instrument", "Instrument not in cache"))?;
+        let quote = self.query_quote(&instrument).await.ok();
+        // A fill or earlier amendment can arrive while the quote is fetched.
+        let order = self.find_cached_order(id, Some(instrument.id()))?;
         let new_price = price
             .map(|d| {
                 instrument
@@ -1068,20 +1071,22 @@ impl LiveNodeContext {
                 )),
             })
             .transpose()?;
-        let new_qty = new_rem
+        let remaining = new_rem
             .map(|d| {
                 instrument
                     .try_make_qty_from_decimal(d, Some(true))
                     .map_err(|e| CommandError::new("invalid_input", e.to_string()))
-                    .and_then(|rem| OrderPlanner::amendment_total_quantity(&order, rem))
             })
             .transpose()?;
-
+        let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
         let amend_cid = order.client_order_id();
-        let book =
-            self.order_book_freshness(instrument.id(), self.query_quote(&instrument).await.ok());
-        self.risk_gate
-            .admit_amend(&amend_cid, new_price, new_rem, Some(&book))?;
+        let book = self.order_book_freshness(instrument.id(), quote);
+        self.risk_gate.admit_amend(
+            &amend_cid,
+            plan.price,
+            Some(plan.remaining.as_decimal()),
+            Some(&book),
+        )?;
         let (command_id, now) = (UUID4::new(), get_atomic_clock_realtime().get_time_ns());
         let (tx, rx) = oneshot::channel();
         self.risk_gate.bind_amend(&amend_cid, command_id);
@@ -1121,8 +1126,8 @@ impl LiveNodeContext {
                 order.instrument_id(),
                 amend_cid,
                 order.venue_order_id(),
-                new_qty,
-                new_price,
+                Some(plan.total),
+                plan.price,
                 None,
                 command_id,
                 now,
@@ -1152,7 +1157,7 @@ impl LiveNodeContext {
                     order_id: venue_id.map_or_else(|| amend_cid.to_string(), |v| v.to_string()),
                     cloid: amend_cid.to_string(),
                     limit_price: eff_px,
-                    quantity: new_qty,
+                    quantity: remaining.map(|_| plan.total),
                 })
             }
             ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),

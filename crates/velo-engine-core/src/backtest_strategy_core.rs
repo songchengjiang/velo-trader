@@ -13,7 +13,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Money, Quantity},
+    types::{Money, Price, Quantity},
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -400,7 +400,7 @@ pub fn plan_backtest_trades(
     let make_modify =
         |cid: ClientOrderId, price, rem_qty| -> Result<BufferedStrategyCommand, CommandError> {
             check_owned(&cid)?;
-            let quantity = resolve_amend_total_qty(cache, cid, rem_qty)?;
+            let (quantity, price) = resolve_amendment(cache, cid, price, rem_qty)?;
             Ok(BufferedStrategyCommand::ModifyOrder {
                 receipt: Default::default(),
                 instrument_id: inst_id,
@@ -436,8 +436,9 @@ pub fn plan_backtest_trades(
             let mut updates = Vec::with_capacity(legs.len());
             for l in legs {
                 check_owned(&l.client_order_id)?;
-                let qty = resolve_amend_total_qty(cache, l.client_order_id, l.remaining_quantity)?;
-                updates.push((l.client_order_id, qty, l.price, None));
+                let (qty, price) =
+                    resolve_amendment(cache, l.client_order_id, l.price, l.remaining_quantity)?;
+                updates.push((l.client_order_id, qty, price, None));
             }
             Ok(vec![BufferedStrategyCommand::BatchModify {
                 instrument_id: inst_id,
@@ -473,28 +474,20 @@ pub fn plan_backtest_trades(
     }
 }
 
-fn resolve_amend_total_qty(
+fn resolve_amendment(
     cache: Option<&Cache>,
-    client_order_id: ClientOrderId,
-    remaining_quantity: Option<Quantity>,
-) -> Result<Option<Quantity>, CommandError> {
-    let Some(remaining) = remaining_quantity else {
-        return Ok(None);
+    cid: ClientOrderId,
+    price: Option<Price>,
+    remaining: Option<Quantity>,
+) -> Result<(Option<Quantity>, Option<Price>), CommandError> {
+    let Some(cache) = cache else {
+        return Ok((remaining, price));
     };
-    match cache {
-        Some(c) => {
-            let order = c.order(&client_order_id).ok_or_else(|| {
-                CommandError::new(
-                    "order_not_found",
-                    format!("Order {client_order_id} not found"),
-                )
-            })?;
-            Ok(Some(OrderPlanner::amendment_total_quantity(
-                &order, remaining,
-            )?))
-        }
-        None => Ok(Some(remaining)),
-    }
+    let order = cache
+        .order(&cid)
+        .ok_or_else(|| CommandError::new("order_not_found", format!("Order {cid} not found")))?;
+    let plan = OrderPlanner::resolve_amendment(&order, price, remaining)?;
+    Ok((Some(plan.total), plan.price))
 }
 
 pub fn plan_backtest_trade(

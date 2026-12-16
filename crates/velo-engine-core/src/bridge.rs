@@ -634,6 +634,7 @@ pub type BridgeLiveWaiters = ManualDeskWaiters;
 
 pub struct ScheduledCommand {
     pub eligible_ts_ns: u64,
+    pub halt_epoch: u64,
     pub command: BufferedStrategyCommand,
 }
 
@@ -1330,20 +1331,35 @@ impl VeloStrategyBridge {
                 .front()
                 .is_some_and(|f| f.eligible_ts_ns <= current_ts_ns)
             {
-                due.push(next_frame_buffer.pop_front().unwrap().command);
+                due.push(next_frame_buffer.pop_front().unwrap());
             }
             self.telemetry
                 .pending_unsubmitted_commands
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
-        for cmd in due {
-            let (lease, cmd) = match cmd {
+        for scheduled in due {
+            let epoch = scheduled.halt_epoch;
+            let (lease, cmd) = match scheduled.command {
                 BufferedStrategyCommand::Leased { lease, command } => (Some(lease), *command),
                 other => (None, other),
             };
-            if let Some(lease) = lease
-                && !lease.valid(current_ts_ns)
-            {
+            let blocked = match &cmd {
+                BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                    !order.is_reduce_only()
+                        && !self.risk_gate.can_dispatch(&order.client_order_id(), epoch)
+                }
+                BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders.iter().any(|o| {
+                    !o.is_reduce_only() && !self.risk_gate.can_dispatch(&o.client_order_id(), epoch)
+                }),
+                BufferedStrategyCommand::ModifyOrder {
+                    client_order_id, ..
+                } => !self.risk_gate.can_dispatch(client_order_id, epoch),
+                BufferedStrategyCommand::BatchModify { updates, .. } => updates
+                    .iter()
+                    .any(|u| !self.risk_gate.can_dispatch(&u.0, epoch)),
+                _ => false,
+            };
+            if blocked || lease.is_some_and(|l| !l.valid(current_ts_ns)) {
                 let (inst, cids) = match &cmd {
                     BufferedStrategyCommand::SubmitOrder { order, .. } => {
                         (order.instrument_id(), vec![order.client_order_id()])
@@ -1357,12 +1373,12 @@ impl VeloStrategyBridge {
                     BufferedStrategyCommand::ModifyOrder {
                         client_order_id, ..
                     } => {
-                        self.risk_gate.withdraw_amend(client_order_id);
+                        self.risk_gate.withdraw_queued_amend(client_order_id);
                         continue;
                     }
                     BufferedStrategyCommand::BatchModify { updates, .. } => {
                         for u in updates {
-                            self.risk_gate.withdraw_amend(&u.0);
+                            self.risk_gate.withdraw_queued_amend(&u.0);
                         }
                         continue;
                     }
@@ -1375,10 +1391,14 @@ impl VeloStrategyBridge {
                     self.push_backtest_rejection(
                         inst,
                         cids,
-                        CommandError::new(
-                            "stale_dependency",
-                            "Input lease expired before dispatch",
-                        ),
+                        if blocked {
+                            CommandError::new("order_denied", "Order no longer allowed at dispatch")
+                        } else {
+                            CommandError::new(
+                                "stale_dependency",
+                                "Input lease expired before dispatch",
+                            )
+                        },
                     );
                 }
                 continue;
@@ -1468,7 +1488,7 @@ impl VeloStrategyBridge {
                         self.modify_strategy_orders_ff(instrument_id, updates, None, None)
                     {
                         for cid in &ids {
-                            self.risk_gate.withdraw_amend(cid);
+                            self.risk_gate.withdraw_queued_amend(cid);
                         }
                         self.push_backtest_rejection(
                             instrument_id,
@@ -1507,7 +1527,7 @@ impl VeloStrategyBridge {
                         })
                         .is_err()
                     {
-                        self.risk_gate.withdraw_amend(&client_order_id);
+                        self.risk_gate.withdraw_queued_amend(&client_order_id);
                     }
                 }
             }
@@ -1689,6 +1709,7 @@ impl VeloStrategyBridge {
                     index,
                     ScheduledCommand {
                         eligible_ts_ns,
+                        halt_epoch: self.risk_gate.dispatch_epoch(),
                         command: cmd,
                     },
                 );
@@ -1723,10 +1744,10 @@ impl VeloStrategyBridge {
                     }
                     BufferedStrategyCommand::ModifyOrder {
                         client_order_id, ..
-                    } => self.risk_gate.withdraw_amend(&client_order_id),
+                    } => self.risk_gate.withdraw_queued_amend(&client_order_id),
                     BufferedStrategyCommand::BatchModify { updates, .. } => {
                         for u in updates {
-                            self.risk_gate.withdraw_amend(&u.0);
+                            self.risk_gate.withdraw_queued_amend(&u.0);
                         }
                     }
                     _ => {}

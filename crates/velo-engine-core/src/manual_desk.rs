@@ -229,7 +229,7 @@ enum Deferred {
 struct ReplayQueue {
     control_time: Rc<Cell<UnixNanos>>,
     delays: crate::bridge::DispatchDelays,
-    pending: HashMap<InstrumentId, VecDeque<(u64, Deferred)>>,
+    pending: HashMap<InstrumentId, VecDeque<(u64, u64, Deferred)>>,
 }
 
 /// Permanent Nautilus [`Strategy`] handling manual CLI trading commands.
@@ -291,8 +291,8 @@ impl VeloManualDesk {
             .pending
             .get_mut(&id)
             .ok_or_else(|| anyhow::anyhow!("unknown replay target"))?;
-        let index = pending.partition_point(|(ts, _)| *ts <= due);
-        pending.insert(index, (due, cmd));
+        let index = pending.partition_point(|(ts, ..)| *ts <= due);
+        pending.insert(index, (due, self.risk_gate.dispatch_epoch(), cmd));
         Ok(())
     }
 
@@ -318,7 +318,7 @@ impl VeloManualDesk {
         let Some(pending) = self.replay.as_mut().and_then(|q| q.pending.get_mut(&id)) else {
             return withdrawn;
         };
-        pending.retain_mut(|(_, command)| {
+        pending.retain_mut(|(_, _, command)| {
             let Deferred::Submit(orders, ..) = command else {
                 return true;
             };
@@ -503,23 +503,21 @@ impl DataActor for VeloManualDesk {
         let mut due = Vec::new();
         while pending
             .front()
-            .is_some_and(|(ts, _)| *ts <= book.ts_event.as_u64())
+            .is_some_and(|(ts, ..)| *ts <= book.ts_event.as_u64())
         {
-            due.push(pending.pop_front().unwrap().1);
+            due.push(pending.pop_front().unwrap());
         }
-        if self.risk_gate.is_paused() {
-            let (held, allowed): (Vec<_>, Vec<_>) = due.into_iter().partition(|cmd| {
-                matches!(cmd, Deferred::Submit(orders, ..) if orders.iter().any(|o| !o.is_reduce_only()))
-            });
-            due = allowed;
-            for cmd in held.into_iter().rev() {
-                pending.push_front((book.ts_event.as_u64(), cmd));
-            }
-        }
-        for cmd in due {
+        for (_, epoch, cmd) in due {
             match cmd {
                 Deferred::Submit(mut orders, pos, params, list) => {
                     let ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
+                    if orders.iter().any(|o| {
+                        !o.is_reduce_only()
+                            && !self.risk_gate.can_dispatch(&o.client_order_id(), epoch)
+                    }) {
+                        self.fail_submitted(&ids, "Order no longer allowed at dispatch");
+                        continue;
+                    }
                     let result = if list {
                         Strategy::submit_order_list(self, orders, pos, None, params)
                     } else {
@@ -539,9 +537,18 @@ impl DataActor for VeloManualDesk {
                     Strategy::cancel_all_orders(self, id, None, None, false, None)?
                 }
                 Deferred::Modify(cid, qty, price, trigger_price) => {
+                    if !self.risk_gate.can_dispatch(&cid, epoch) {
+                        self.risk_gate.withdraw_queued_amend(&cid);
+                        self.waiters.resolve_modify(
+                            &cid,
+                            ManualActionAck::Rejected("Order no longer allowed at dispatch".into()),
+                        );
+                        continue;
+                    }
                     if let Err(e) =
                         Strategy::modify_order(self, cid, qty, price, trigger_price, None, None)
                     {
+                        self.risk_gate.withdraw_queued_amend(&cid);
                         self.waiters
                             .resolve_modify(&cid, ManualActionAck::Rejected(e.to_string()));
                     }
@@ -555,8 +562,10 @@ impl DataActor for VeloManualDesk {
         if let Some(q) = self.replay.take() {
             for (id, commands) in q.pending {
                 self.unsubscribe_book_deltas(id, None, None);
-                for (_, cmd) in commands {
-                    if let Deferred::Submit(orders, ..) = cmd {
+                for (_, _, cmd) in commands {
+                    if let Deferred::Modify(cid, ..) = cmd {
+                        self.risk_gate.withdraw_queued_amend(&cid);
+                    } else if let Deferred::Submit(orders, ..) = cmd {
                         for order in orders {
                             self.risk_gate.release(&order.client_order_id());
                         }

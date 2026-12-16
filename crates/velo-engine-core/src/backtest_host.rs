@@ -607,6 +607,8 @@ impl BacktestHostHandle {
         for inst in source.instruments() {
             validate_spawn_config(&venue_cfg, &inst, &cfg)?;
         }
+        cfg.risk_gate
+            .begin_simulation(cfg.initial_balance.as_decimal(), cfg.from_ms);
         let (status_tx, status_rx) = watch::channel(BacktestRunStatus {
             state: ReplayState::Running,
             job_id: Some(cfg.job_id),
@@ -634,17 +636,27 @@ impl BacktestHostHandle {
         let join = std::thread::Builder::new()
             .name(format!("velo-backtest-{job_id}"))
             .spawn(move || {
-                if let Err(err) = run_engine_thread(
-                    venue_cfg,
-                    boxed_source,
-                    cfg,
-                    &status_tx,
-                    &prog_c,
-                    &snap_c,
-                    control_rx,
-                    &stop_c,
-                    return_bucket_ms,
-                ) {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_engine_thread(
+                        venue_cfg,
+                        boxed_source,
+                        cfg,
+                        &status_tx,
+                        &prog_c,
+                        &snap_c,
+                        control_rx,
+                        &stop_c,
+                        return_bucket_ms,
+                    )
+                }));
+                if let Err(err) = outcome.unwrap_or_else(|panic| {
+                    let detail = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("unknown panic");
+                    Err(anyhow::anyhow!("Backtest worker panicked: {detail}"))
+                }) {
                     status_tx.send_modify(|s| {
                         s.state = ReplayState::Failed;
                         s.error = Some(err.to_string());
@@ -952,10 +964,8 @@ fn run_engine_thread(
         return_bucket_ms,
         cfg.from_ms,
         funding,
-        cfg.risk_gate.clone(),
+        &cfg,
     ));
-    cfg.risk_gate
-        .on_equity_at(cfg.initial_balance.as_decimal(), cfg.from_ms);
     engine.add_venue(
         NautilusSimulatedVenueConfig::builder()
             .venue(sim_cfg.venue)
@@ -979,7 +989,6 @@ fn run_engine_thread(
     for inst in &instruments {
         engine.add_instrument(inst)?;
     }
-    cfg.risk_gate.sync_from_snapshot(&[], &[]);
 
     let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
     let control_time = Rc::new(Cell::new(window_open));
@@ -1572,6 +1581,7 @@ struct PortfolioSampler {
     max_drawdown: Cell<Decimal>,
     returns: RefCell<Option<ReturnBucketAccumulator>>,
     risk_gate: RiskAdmissionGate,
+    mark_exposure: bool,
 }
 
 impl PortfolioSampler {
@@ -1582,8 +1592,11 @@ impl PortfolioSampler {
         return_bucket_ms: Option<u64>,
         from_ms: u64,
         funding: FundingClock,
-        risk_gate: RiskAdmissionGate,
+        cfg: &BacktestRunConfig,
     ) -> Self {
+        // Batch configurations are fixed. Interactive Replay can enable limits mid-run.
+        let mark_exposure = matches!(cfg.mode, BacktestRunMode::Replay { .. })
+            || cfg.risk_gate.has_exposure_limits();
         let (cache, portfolio, currency) = (
             engine.kernel().cache.clone(),
             engine.kernel().portfolio.clone(),
@@ -1613,7 +1626,8 @@ impl PortfolioSampler {
             returns: RefCell::new(
                 return_bucket_ms.map(|ms| ReturnBucketAccumulator::new(ms, initial_equity)),
             ),
-            risk_gate,
+            risk_gate: cfg.risk_gate.clone(),
+            mark_exposure,
         }
     }
 
@@ -1637,6 +1651,7 @@ impl PortfolioSampler {
                 self.record(prev, eq);
             }
         }
+        self.risk_gate.advance_simulation(next.as_u64());
         self.pending_ts.set(Some(next));
     }
 }
@@ -1649,6 +1664,17 @@ impl SimulationModule for PortfolioSampler {
         }
         self.funding.advance(self, next.as_millis())?;
         self.begin_timestamp(next);
+        if !self.mark_exposure {
+            return Ok(());
+        }
+        match data {
+            Data::Quote(q) => self.risk_gate.on_quote(q),
+            Data::MarkPrice(m) => {
+                self.risk_gate
+                    .on_mark(m.instrument_id, m.value.as_decimal(), m.ts_event.as_u64())
+            }
+            _ => {}
+        }
         Ok(())
     }
     fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
@@ -2208,13 +2234,13 @@ fn execute_backtest_manual_command(
                     )),
                 })
                 .transpose()?;
-            let new_qty = new_rem
+            let remaining = new_rem
                 .map(|v| {
                     Quantity::from_decimal_dp(v, ord_inst.size_precision())
                         .map_err(|e| CommandError::new("invalid_amount", e.to_string()))
-                        .and_then(|rem| OrderPlanner::amendment_total_quantity(&order, rem))
                 })
                 .transpose()?;
+            let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
             let quote = engine
                 .kernel()
                 .cache
@@ -2222,11 +2248,16 @@ fn execute_backtest_manual_command(
                 .quote(&ord_inst.id())
                 .copied();
             let book = Some(OrderBookFreshness::healthy(quote, decision.as_u64()));
-            risk_gate.admit_amend(&order.client_order_id(), new_price, new_rem, book.as_ref())?;
+            risk_gate.admit_amend(
+                &order.client_order_id(),
+                plan.price,
+                Some(plan.remaining.as_decimal()),
+                book.as_ref(),
+            )?;
             drop(
                 get_desk()
                     .and_then(|mut desk| {
-                        desk.modify_manual_order(&order, new_qty, new_price, None, None)
+                        desk.modify_manual_order(&order, Some(plan.total), plan.price, None, None)
                             .map_err(|e| CommandError::new("amend_failed", e.to_string()))
                     })
                     .inspect_err(|_| risk_gate.withdraw_amend(&order.client_order_id()))?,
@@ -2237,7 +2268,7 @@ fn execute_backtest_manual_command(
                 limit_price: new_price
                     .or_else(|| order.price())
                     .unwrap_or_else(|| Price::zero(ord_inst.price_precision())),
-                quantity: new_qty,
+                quantity: remaining.map(|_| plan.total),
             }));
             return Ok(result);
         }
@@ -2291,6 +2322,9 @@ fn execute_backtest_manual_command(
                     "nuke_not_latched",
                     "Halt before emergency cancellation",
                 ));
+            }
+            if emergency {
+                risk_gate.sync_to_risk_engine(&engine.kernel().risk_engine);
             }
             let scope_ids: Vec<InstrumentId> = match selected {
                 Some(inst) => vec![inst.id()],

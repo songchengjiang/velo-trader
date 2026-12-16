@@ -187,6 +187,17 @@ fn wire_v3_compact_sizes_and_large_payload_within_4mib_cap() {
 #[test]
 #[ignore]
 fn bench_risk_gate_admit_p99_under_2us() {
+    bench_admission::<false>();
+}
+
+#[test]
+#[ignore]
+fn bench_admit_with_price_guard_and_position_p99_under_2us() {
+    bench_admission::<true>();
+}
+
+fn bench_admission<const MARKED: bool>() {
+    use velo_engine_core::risk_gate::{OpeningPriceCheck, OrderBookFreshness};
     let gate = RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
         max_order_notional: Some(Decimal::from(100_000)),
         max_market_exposure: Some(Decimal::from(1_000_000)),
@@ -198,6 +209,52 @@ fn bench_risk_gate_admit_p99_under_2us() {
     let inst = btc_instrument_id();
     let sid = StrategyId::from("VELO-BENCH-RISK");
 
+    let check = OpeningPriceCheck {
+        instrument_id: inst,
+        side: OrderSide::Buy,
+        quantity: Decimal::new(1, 2),
+        worst_exec_price: Decimal::from(50_000),
+        reduce_only: false,
+    };
+    if MARKED {
+        let seed = ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("SEED"),
+            instrument_id: inst,
+            strategy_id: Some(sid),
+            side: check.side,
+            price: Price::from("50000.0"),
+            quantity: check.quantity,
+            reduce_only: false,
+            notional: Some(Decimal::from(500)),
+            is_resting_limit: true,
+        };
+        gate.admit(std::slice::from_ref(&seed)).unwrap();
+        gate.on_order_filled(
+            &seed.client_order_id,
+            inst,
+            seed.side,
+            seed.quantity,
+            check.worst_exec_price,
+            true,
+        );
+    }
+    let admit = |order: &ProposedRiskOrder, seq: usize| {
+        let quote = MARKED.then(|| sample_quote(inst, seq as u64));
+        let t0 = Instant::now();
+        if let Some(q) = quote {
+            let book = OrderBookFreshness::healthy(Some(q), q.ts_event.as_u64());
+            gate.admit_with_price_guard(
+                std::slice::from_ref(order),
+                std::slice::from_ref(&check),
+                Some(&book),
+                1,
+            )
+            .unwrap();
+        } else {
+            gate.admit(std::slice::from_ref(order)).unwrap();
+        }
+        t0.elapsed().as_nanos() as u64
+    };
     const WARMUP: usize = 2_000;
     const SAMPLES: usize = 50_000;
 
@@ -214,7 +271,7 @@ fn bench_risk_gate_admit_p99_under_2us() {
             notional: Some(Decimal::from(500)),
             is_resting_limit: true,
         };
-        gate.admit(std::slice::from_ref(&order)).unwrap();
+        admit(&order, i);
         gate.release(&cid);
     }
 
@@ -232,9 +289,7 @@ fn bench_risk_gate_admit_p99_under_2us() {
             notional: Some(Decimal::from(500)),
             is_resting_limit: true,
         };
-        let t0 = Instant::now();
-        gate.admit(std::slice::from_ref(&order)).unwrap();
-        let dt = t0.elapsed().as_nanos() as u64;
+        let dt = admit(&order, i + WARMUP);
         gate.release(&cid);
         samples_ns.push(dt);
     }
@@ -242,7 +297,12 @@ fn bench_risk_gate_admit_p99_under_2us() {
     samples_ns.sort_unstable();
     let p50 = percentile_us(&samples_ns, 50.0);
     let p99 = percentile_us(&samples_ns, 99.0);
-    println!("[SLO RiskGate::admit()] samples={SAMPLES} p50={p50:.3} us | p99={p99:.3} us");
+    let method = if MARKED {
+        "admit_with_price_guard"
+    } else {
+        "admit"
+    };
+    println!("[SLO RiskGate::{method}()] samples={SAMPLES} p50={p50:.3} us | p99={p99:.3} us");
     assert!(
         p99 < 2.0,
         "RiskGate::admit() p99={p99:.3} us violated < 2.0 us SLO"

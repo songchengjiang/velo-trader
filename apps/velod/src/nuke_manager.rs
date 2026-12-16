@@ -112,6 +112,98 @@ impl NukeManagerState {
             r.latched = latched;
         }
     }
+    // A send can finish after the bounded sweep. Match only the affected ID,
+    // never cancel an unrelated reduce-only order submitted after the stop.
+    pub(crate) fn cancel_late_ack(
+        &self,
+        ctx: &LiveNodeContext,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        cid: ClientOrderId,
+        vid: VenueOrderId,
+    ) {
+        {
+            let mut report = self.latest_report.borrow_mut();
+            let Some(report) = report
+                .as_mut()
+                .filter(|r| r.latched && r.verified_at_ms.is_none())
+            else {
+                return;
+            };
+            let Some(item) = report.canceled_orders.iter_mut().find(|item| {
+                item.client_order_id.as_deref() == Some(cid.as_str())
+                    && (item.status == "awaiting_ack"
+                        || (item.status == "cancel_sent"
+                            && item.venue_order_id.as_deref() != Some(vid.as_str())))
+            }) else {
+                return;
+            };
+            item.venue_order_id = Some(vid.to_string());
+            item.status = "cancel_sent".into();
+            report.updated_at_ms = now_ms();
+        }
+        msgbus::send_trading_command(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TradingCommand::CancelOrder(CancelOrder::new(
+                ctx.trader_id,
+                None,
+                strategy_id,
+                instrument_id,
+                cid,
+                Some(vid),
+                UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+                None,
+            )),
+        );
+    }
+
+    pub(crate) fn confirm_late_terminal(&self, ctx: &LiveNodeContext, cid: ClientOrderId) {
+        let mut latest = self.latest_report.borrow_mut();
+        let Some(report) = latest
+            .as_mut()
+            .filter(|r| r.latched && r.state == NukeTaskState::Canceling)
+        else {
+            return;
+        };
+        let cache = ctx.cache.borrow();
+        let Some(order) = cache.order(&cid).filter(|o| o.is_closed()) else {
+            return;
+        };
+        let mut matched = false;
+        for item in &mut report.canceled_orders {
+            if item.client_order_id.as_deref() == Some(cid.as_str())
+                && matches!(item.status.as_str(), "awaiting_ack" | "cancel_sent")
+            {
+                item.status = format!("{:?}", order.status()).to_ascii_lowercase();
+                item.filled_qty = order.filled_qty().as_decimal();
+                matched = true;
+            }
+        }
+        if !matched {
+            return;
+        }
+        report.updated_at_ms = now_ms();
+        let scope = report.instrument_scope.as_deref().map(InstrumentId::from);
+        if !report.force_close_all
+            && report.failure_reasons.is_empty()
+            && !report
+                .canceled_orders
+                .iter()
+                .any(|o| matches!(o.status.as_str(), "cancel_sent" | "awaiting_ack"))
+            && cache
+                .orders_open(None, scope.as_ref(), None, None, None)
+                .is_empty()
+            && cache
+                .orders_inflight(None, scope.as_ref(), None, None, None)
+                .is_empty()
+        {
+            report.state = NukeTaskState::CompletedLatched;
+            report.verified_at_ms = Some(report.updated_at_ms);
+        }
+    }
+
     fn live_participants(&self) -> Vec<Rc<dyn EmergencyStopParticipant>> {
         let mut live = Vec::new();
         self.participants
@@ -151,10 +243,94 @@ pub async fn execute_kill_switch(
     force_close: bool,
 ) -> Result<NukeReport, CommandError> {
     let _guard = ctx.nuke_state.run_lock.lock().await;
+    struct Reset<'a>(&'a Cell<bool>);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
     ctx.nuke_state.in_progress.set(true);
-    let result = run_kill_switch_inner(ctx, scope, force_close).await;
-    ctx.nuke_state.in_progress.set(false);
-    result
+    let _reset = Reset(&ctx.nuke_state.in_progress);
+    run_kill_switch_inner(ctx, scope, force_close).await
+}
+
+#[derive(Default)]
+struct CancelSweep {
+    seen_venue_ids: HashSet<(InstrumentId, VenueOrderId)>,
+    sent_without_venue_id: HashSet<ClientOrderId>,
+    orders: Vec<NukeOrderSummary>,
+}
+impl CancelSweep {
+    fn dispatch(&mut self, ctx: &LiveNodeContext, scope: Option<InstrumentId>) -> bool {
+        let Self {
+            seen_venue_ids,
+            sent_without_venue_id,
+            orders: canceled_orders,
+        } = self;
+        let mut by_inst = HashMap::<InstrumentId, Vec<CancelOrder>>::new();
+        let ts_now = get_atomic_clock_realtime().get_time_ns();
+        let cache = ctx.cache.borrow();
+        let open = cache.orders_open(None, scope.as_ref(), None, None, None);
+        let unresolved = !open.is_empty()
+            || !cache
+                .orders_inflight(None, scope.as_ref(), None, None, None)
+                .is_empty();
+        for o in open {
+            let fresh = match o.venue_order_id() {
+                Some(vid) => seen_venue_ids.insert((o.instrument_id(), vid)),
+                None => sent_without_venue_id.insert(o.client_order_id()),
+            };
+            if !fresh {
+                continue;
+            }
+            by_inst
+                .entry(o.instrument_id())
+                .or_default()
+                .push(CancelOrder::new(
+                    ctx.trader_id,
+                    None,
+                    o.strategy_id(),
+                    o.instrument_id(),
+                    o.client_order_id(),
+                    o.venue_order_id(),
+                    UUID4::new(),
+                    ts_now,
+                    None,
+                    None,
+                ));
+            canceled_orders.push(NukeOrderSummary {
+                instrument: o.instrument_id().to_string(),
+                client_order_id: Some(o.client_order_id().to_string()),
+                venue_order_id: o.venue_order_id().map(|v| v.to_string()),
+                cloid: None,
+                side: format!("{:?}", o.order_side()).to_lowercase(),
+                quantity: o.quantity().as_decimal(),
+                filled_qty: o.filled_qty().as_decimal(),
+                status: "cancel_sent".to_owned(),
+                message: None,
+            });
+        }
+        drop(cache);
+        for (inst_id, cancels) in &by_inst {
+            for chunk in cancels.chunks(MAX_BATCH_CANCEL) {
+                msgbus::send_trading_command(
+                    MessagingSwitchboard::exec_engine_queue_execute(),
+                    TradingCommand::CancelOrders(BatchCancelOrders::new(
+                        ctx.trader_id,
+                        None,
+                        StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                        *inst_id,
+                        chunk.to_vec(),
+                        UUID4::new(),
+                        ts_now,
+                        None,
+                        None,
+                    )),
+                );
+            }
+        }
+        unresolved
+    }
 }
 
 async fn run_kill_switch_inner(
@@ -167,8 +343,6 @@ async fn run_kill_switch_inner(
 
     ctx.risk_gate
         .set_paused_in_memory(true, Some(&ctx.risk_engine));
-    let gate = ctx.risk_gate.clone();
-    let persist = tokio::task::spawn_blocking(move || gate.set_paused(true, None));
 
     let participants = ctx.nuke_state.live_participants();
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
@@ -177,67 +351,8 @@ async fn run_kill_switch_inner(
             .map(|p| async { NukeParticipantSummary::from(p.freeze_and_cancel_pending().await) }),
     )
     .await;
-    let (mut canceled_orders, mut seen_venue_ids, mut by_inst) = (
-        Vec::new(),
-        HashSet::new(),
-        HashMap::<InstrumentId, Vec<CancelOrder>>::new(),
-    );
-    let ts_now = get_atomic_clock_realtime().get_time_ns();
-    for o in ctx
-        .cache
-        .borrow()
-        .orders_open(None, scope.as_ref(), None, None, None)
-    {
-        if let Some(vid) = o.venue_order_id()
-            && !seen_venue_ids.insert((o.instrument_id(), vid))
-        {
-            continue;
-        }
-        by_inst
-            .entry(o.instrument_id())
-            .or_default()
-            .push(CancelOrder::new(
-                ctx.trader_id,
-                None,
-                o.strategy_id(),
-                o.instrument_id(),
-                o.client_order_id(),
-                o.venue_order_id(),
-                UUID4::new(),
-                ts_now,
-                None,
-                None,
-            ));
-        canceled_orders.push(NukeOrderSummary {
-            instrument: o.instrument_id().to_string(),
-            client_order_id: Some(o.client_order_id().to_string()),
-            venue_order_id: o.venue_order_id().map(|v| v.to_string()),
-            cloid: None,
-            side: format!("{:?}", o.order_side()).to_lowercase(),
-            quantity: o.quantity().as_decimal(),
-            filled_qty: o.filled_qty().as_decimal(),
-            status: "cancel_sent".to_owned(),
-            message: None,
-        });
-    }
-    for (inst_id, cancels) in &by_inst {
-        for chunk in cancels.chunks(MAX_BATCH_CANCEL) {
-            msgbus::send_trading_command(
-                MessagingSwitchboard::exec_engine_queue_execute(),
-                TradingCommand::CancelOrders(BatchCancelOrders::new(
-                    ctx.trader_id,
-                    None,
-                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                    *inst_id,
-                    chunk.to_vec(),
-                    UUID4::new(),
-                    ts_now,
-                    None,
-                    None,
-                )),
-            );
-        }
-    }
+    let mut sweep = CancelSweep::default();
+    sweep.dispatch(ctx, scope);
     if ctx.live_execution_enabled
         && let Some(adapter) = &ctx.adapter
     {
@@ -266,7 +381,7 @@ async fn run_kill_switch_inner(
                     .into_iter()
                     .filter(|o| {
                         scope.is_none_or(|id| o.instrument_id == id)
-                            && seen_venue_ids.insert((
+                            && sweep.seen_venue_ids.insert((
                                 o.instrument_id,
                                 VenueOrderId::from(o.venue_order_id.as_str()),
                             ))
@@ -297,7 +412,7 @@ async fn run_kill_switch_inner(
                     if let Some(m) = &msg {
                         failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id));
                     }
-                    canceled_orders.push(NukeOrderSummary {
+                    sweep.orders.push(NukeOrderSummary {
                         instrument: o.instrument_id.to_string(),
                         client_order_id: None,
                         venue_order_id: Some(o.venue_order_id),
@@ -316,32 +431,27 @@ async fn run_kill_switch_inner(
     }
 
     let (mut close_attempts, mut residual_positions) = (Vec::new(), Vec::new());
-    if !canceled_orders.is_empty() {
-        let deadline = Instant::now()
-            + if force_close {
-                CANCEL_CONFIRM_WAIT
-            } else {
-                Duration::from_millis(100)
-            };
-        while Instant::now() < deadline
-            && !ctx
-                .cache
-                .borrow()
-                .orders_open(None, scope.as_ref(), None, None, None)
-                .is_empty()
-        {
-            sleep(Duration::from_millis(25)).await;
+    let deadline = Instant::now()
+        + if force_close {
+            CANCEL_CONFIRM_WAIT
+        } else {
+            Duration::from_millis(100)
+        };
+    // A Submitted order is not in orders_open yet. Re-scan after every yield;
+    // a replacement with a new venue ID must receive a new cancel too.
+    let unresolved = loop {
+        if !sweep.dispatch(ctx, scope) {
+            break false;
         }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        sleep(Duration::from_millis(10)).await;
+    };
+    if unresolved && force_close {
+        failure_reasons.push("cancel confirmation timed out".into());
     }
-    if force_close {
-        if !ctx
-            .cache
-            .borrow()
-            .orders_open(None, scope.as_ref(), None, None, None)
-            .is_empty()
-        {
-            failure_reasons.push("cancel confirmation timed out".into());
-        }
+    if force_close && failure_reasons.is_empty() {
         let mut submitted_closes = Vec::new();
         for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons)
             .await
@@ -439,11 +549,6 @@ async fn run_kill_switch_inner(
         }
     }
 
-    match persist.await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => failure_reasons.push(format!("risk_pause_persist_failed: {}", err.message)),
-        Err(err) => failure_reasons.push(format!("risk_pause_persist_failed: {err}")),
-    }
     if force_close && failure_reasons.is_empty() {
         for (inst, side, quantity) in collect_close_targets(ctx, scope, &mut failure_reasons).await
         {
@@ -456,7 +561,25 @@ async fn run_kill_switch_inner(
             });
         }
     }
+    sweep.dispatch(ctx, scope);
+    let mut canceled_orders = sweep.orders;
     let cache = ctx.cache.borrow();
+    let inflight = cache.orders_inflight(None, scope.as_ref(), None, None, None);
+    for order in &inflight {
+        if order.status() == nautilus_model::enums::OrderStatus::Submitted {
+            canceled_orders.push(NukeOrderSummary {
+                instrument: order.instrument_id().to_string(),
+                client_order_id: Some(order.client_order_id().to_string()),
+                venue_order_id: None,
+                cloid: None,
+                side: format!("{:?}", order.order_side()).to_ascii_lowercase(),
+                quantity: order.quantity().as_decimal(),
+                filled_qty: order.filled_qty().as_decimal(),
+                status: "awaiting_ack".into(),
+                message: None,
+            });
+        }
+    }
     for item in &mut canceled_orders {
         if item.status == "cancel_sent"
             && let Some(cid) = item.client_order_id.as_deref()
@@ -467,9 +590,10 @@ async fn run_kill_switch_inner(
             item.filled_qty = order.filled_qty().as_decimal();
         }
     }
-    let pending = canceled_orders
-        .iter()
-        .any(|item| item.status == "cancel_sent")
+    let pending = !inflight.is_empty()
+        || canceled_orders
+            .iter()
+            .any(|item| item.status == "cancel_sent")
         || !cache
             .orders_open(None, scope.as_ref(), None, None, None)
             .is_empty();
@@ -480,7 +604,10 @@ async fn run_kill_switch_inner(
         .record(AuditRecord::now(AuditEvent::KillSwitch {
             scope: scope.map(|id| id.to_string()),
             force_close,
-            canceled: canceled_orders.len(),
+            canceled: canceled_orders
+                .iter()
+                .filter(|o| o.status == "canceled")
+                .count(),
             closed: close_attempts
                 .iter()
                 .filter(|a| a.filled_qty > Decimal::ZERO || a.status == "filled")

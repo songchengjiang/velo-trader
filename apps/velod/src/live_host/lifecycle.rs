@@ -10,6 +10,7 @@ use std::{
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
 use nautilus_model::{
+    data::{MarkPriceUpdate, QuoteTick},
     enums::OrderStatus,
     events::{AccountState, OrderEventAny},
     identifiers::{InstrumentId, StrategyId},
@@ -38,9 +39,17 @@ impl Drop for AccountEventSubscription {
     }
 }
 
-struct RiskSyncGuard(RiskAdmissionGate);
+const QUOTES: &str = "data.quotes.*";
+const MARKS: &str = "data.mark_prices.*";
+struct RiskSyncGuard(
+    RiskAdmissionGate,
+    TypedHandler<QuoteTick>,
+    TypedHandler<MarkPriceUpdate>,
+);
 impl Drop for RiskSyncGuard {
     fn drop(&mut self) {
+        msgbus::unsubscribe_quotes(QUOTES.into(), &self.1);
+        msgbus::unsubscribe_mark_prices(MARKS.into(), &self.2);
         self.0.set_global_event_sync(false);
     }
 }
@@ -59,7 +68,19 @@ fn subscribe_order_audit_and_equity(
         ctx.account_id,
     );
     risk.set_global_event_sync(true);
-    let risk_guard = RiskSyncGuard(risk.clone());
+    let q = risk.clone();
+    let m = risk.clone();
+    let quote_fn = TypedHandler::from(move |tick: &QuoteTick| q.on_quote(tick));
+    let mark_fn = TypedHandler::from(move |tick: &MarkPriceUpdate| {
+        m.on_mark(
+            tick.instrument_id,
+            tick.value.as_decimal(),
+            tick.ts_event.as_u64(),
+        )
+    });
+    msgbus::subscribe_quotes(QUOTES.into(), quote_fn.clone(), Some(1));
+    msgbus::subscribe_mark_prices(MARKS.into(), mark_fn.clone(), Some(1));
+    let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn);
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
     let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
         ctx_fill
@@ -87,6 +108,13 @@ fn subscribe_order_audit_and_equity(
                 }));
             }
             OrderEventAny::Accepted(e) => {
+                ctx_fill.nuke_state.cancel_late_ack(
+                    &ctx_fill,
+                    e.strategy_id,
+                    e.instrument_id,
+                    e.client_order_id,
+                    e.venue_order_id,
+                );
                 audit.record(AuditRecord::now(AuditEvent::OrderAccepted {
                     client_order_id: e.client_order_id.to_string(),
                     venue_order_id: e.venue_order_id.to_string(),
@@ -164,6 +192,15 @@ fn subscribe_order_audit_and_equity(
             }
             OrderEventAny::ModifyDenied(e) => risk.reject_amend(&e.client_order_id, e.causation_id),
             OrderEventAny::Updated(e) => {
+                if let Some(vid) = e.venue_order_id {
+                    ctx_fill.nuke_state.cancel_late_ack(
+                        &ctx_fill,
+                        e.strategy_id,
+                        e.instrument_id,
+                        e.client_order_id,
+                        vid,
+                    );
+                }
                 let rem = cache
                     .borrow()
                     .order(&e.client_order_id)
@@ -171,6 +208,18 @@ fn subscribe_order_audit_and_equity(
                 risk.on_order_updated(&e.client_order_id, e.causation_id, e.price, rem);
             }
             _ => {}
+        }
+        if matches!(
+            event,
+            OrderEventAny::Canceled(_)
+                | OrderEventAny::Denied(_)
+                | OrderEventAny::Filled(_)
+                | OrderEventAny::Rejected(_)
+                | OrderEventAny::Expired(_)
+        ) {
+            ctx_fill
+                .nuke_state
+                .confirm_late_terminal(&ctx_fill, event.client_order_id());
         }
     });
     let account_handler = TypedHandler::from(move |state: &AccountState| {

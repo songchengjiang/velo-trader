@@ -433,3 +433,168 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
         "expected kill_switch audit entry, got: {audit_contents}"
     );
 }
+
+#[test]
+fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let local = LocalSet::new();
+    rt.block_on(local.run_until(async {
+        let venue = HyperliquidAdapter::venue_id();
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-KILL-SWITCH"),
+            venue,
+            Money::from("10000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let audit_log = AuditLog::open(&audit_path).unwrap();
+        host.run_hosted(move |mut ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            ctx.audit_log = audit_log;
+            use nautilus_model::events::{OrderEventAny, OrderSubmitted};
+            let inst = velo_replay::default_decoder_for_venue(venue)
+                .unwrap()
+                .instrument()
+                .clone();
+            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            let strategy_id = StrategyId::from("STRAT-NO-HTTP");
+            let cid = ClientOrderId::from("O-NO-HTTP-1");
+            let existing = OrderAny::Limit(LimitOrder::new(
+                ctx.trader_id,
+                strategy_id,
+                inst.id(),
+                cid,
+                OrderSide::Buy,
+                Quantity::from("0.01"),
+                Price::from("50000.0"),
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                nautilus_core::UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+            ));
+            ctx.cache
+                .borrow_mut()
+                .add_order(existing, None, None, false)
+                .unwrap();
+
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
+                ctx.trader_id,
+                strategy_id,
+                inst.id(),
+                cid,
+                ctx.account_id,
+                nautilus_core::UUID4::new(),
+                now,
+                now,
+            ));
+            ctx.cache.borrow_mut().update_order(&submitted).unwrap();
+            assert_eq!(
+                ctx.cache
+                    .borrow()
+                    .orders_inflight(None, None, None, None, None)
+                    .len(),
+                1
+            );
+            assert!(
+                ctx.cache
+                    .borrow()
+                    .orders_open(None, None, None, None, None)
+                    .is_empty()
+            );
+            let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                ctx.cache
+                    .borrow()
+                    .orders_inflight(None, None, None, None, None)
+                    .len(),
+                1
+            );
+            assert!(
+                report.verified_at_ms.is_none(),
+                "state={:?}, verified={:?}, canceled={}",
+                report.state,
+                report.verified_at_ms,
+                report.canceled_orders.len()
+            );
+            assert_eq!(report.state, NukeTaskState::Canceling);
+            assert_eq!(report.canceled_orders[0].status, "awaiting_ack");
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let ack = nautilus_model::events::OrderAccepted::new(
+                ctx.trader_id,
+                strategy_id,
+                inst.id(),
+                cid,
+                nautilus_model::identifiers::VenueOrderId::from("707"),
+                ctx.account_id,
+                nautilus_core::UUID4::new(),
+                now,
+                now,
+                false,
+            );
+            ctx.cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Accepted(ack))
+                .unwrap();
+            ctx.nuke_state
+                .cancel_late_ack(&ctx, strategy_id, inst.id(), cid, ack.venue_order_id);
+            let latest = ctx.latest_nuke_report().unwrap();
+            assert_eq!(latest.canceled_orders[0].status, "cancel_sent");
+            assert_eq!(
+                latest.canceled_orders[0].venue_order_id.as_deref(),
+                Some("707")
+            );
+            assert!(latest.verified_at_ms.is_none());
+            let canceled = nautilus_model::events::OrderCanceled::new(
+                ctx.trader_id,
+                strategy_id,
+                inst.id(),
+                cid,
+                nautilus_core::UUID4::new(),
+                now,
+                now,
+                false,
+                Some(ack.venue_order_id),
+                Some(ctx.account_id),
+                None,
+            );
+            ctx.cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Canceled(canceled))
+                .unwrap();
+            ctx.nuke_state.confirm_late_terminal(&ctx, cid);
+            let done = ctx.latest_nuke_report().unwrap();
+            assert_eq!(done.state, NukeTaskState::CompletedLatched);
+            assert!(done.verified_at_ms.is_some());
+            assert_eq!(done.canceled_orders[0].status, "canceled");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}

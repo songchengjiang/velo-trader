@@ -156,19 +156,16 @@ impl LiveNodeContext {
                     ),
                 ));
             }
-            let total_qty = leg
-                .remaining_quantity
-                .map(|rem| OrderPlanner::amendment_total_quantity(&order, rem))
-                .transpose()?;
+            let plan = OrderPlanner::resolve_amendment(&order, leg.price, leg.remaining_quantity)?;
             risk_legs.push((
                 leg.client_order_id,
-                leg.price,
-                leg.remaining_quantity.map(|q| q.as_decimal()),
+                plan.price,
+                Some(plan.remaining.as_decimal()),
             ));
             prepared.push(PreparedAmendLeg {
                 client_order_id: leg.client_order_id,
-                total_qty,
-                price: leg.price,
+                total_qty: Some(plan.total),
+                price: plan.price,
             });
         }
         drop(cache);

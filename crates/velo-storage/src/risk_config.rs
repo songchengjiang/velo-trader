@@ -57,12 +57,6 @@ pub struct PersistedRiskConfig {
     pub max_order_submit_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cancel_rate: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub day_start_equity: Option<Decimal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub day_utc_index: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_equity: Option<Decimal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_strategy: BTreeMap<String, StrategyRiskLimit>,
 }

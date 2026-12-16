@@ -1008,14 +1008,9 @@ impl ReplayJobManager {
         let scope_inst = symbol.map(|s| self.resolve_instrument(s)).transpose()?;
         let scope_str = scope_inst.as_ref().map(|i| i.id().to_string());
         self.risk_gate.set_paused_in_memory(true, None);
-        let gate = self.risk_gate.clone();
-        let persist = tokio::task::spawn_blocking(move || gate.set_paused(true, None));
         let (mut canceled_orders, mut close_attempts, mut residual_positions, mut failure_reasons) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let Some(handle) = self.state.lock().await.active_running() {
-            if let Err(err) = handle.execute_manual_command(Command::Halt, None).await {
-                failure_reasons.push(err.message);
-            }
             match handle
                 .execute_manual_command(
                     Command::Nuke {
@@ -1110,11 +1105,6 @@ impl ReplayJobManager {
             }
         } else {
             failure_reasons.push("Replay cache unavailable for verification".into());
-        }
-        match persist.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => failure_reasons.push(err.message),
-            Err(err) => failure_reasons.push(err.to_string()),
         }
         let cancel_pending = canceled_orders.iter().any(|item| item.status != "canceled");
         let close_pending = close_attempts
