@@ -666,6 +666,11 @@ nautilus_strategy!(VeloManualDesk, {
         );
     }
     fn on_order_pending_update(&mut self, e: OrderPendingUpdate) {
+        if !self.risk_gate.has_global_event_sync()
+            && let Some(id) = e.causation_id
+        {
+            self.risk_gate.bind_amend(&e.client_order_id, id);
+        }
         if let Some(id) = e.causation_id {
             self.waiters.bind_modify_command_id(&e.client_order_id, id);
         }
@@ -677,11 +682,15 @@ nautilus_strategy!(VeloManualDesk, {
                 .order(&e.client_order_id)
                 .map(|o| o.leaves_qty().as_decimal());
             self.risk_gate
-                .on_order_updated(&e.client_order_id, e.price, rem);
+                .on_order_updated(&e.client_order_id, e.causation_id, e.price, rem);
         }
         self.waiters.resolve_modify_for_update(&e);
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate
+                .reject_amend(&e.client_order_id, e.causation_id);
+        }
         self.waiters.resolve_modify_for_reject(
             &e.client_order_id,
             e.causation_id,
@@ -689,6 +698,10 @@ nautilus_strategy!(VeloManualDesk, {
         );
     }
     fn on_order_modify_denied(&mut self, e: OrderModifyDenied) {
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate
+                .reject_amend(&e.client_order_id, e.causation_id);
+        }
         self.waiters.resolve_modify_for_reject(
             &e.client_order_id,
             e.causation_id,

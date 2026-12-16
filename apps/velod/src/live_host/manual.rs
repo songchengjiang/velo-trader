@@ -1084,13 +1084,16 @@ impl LiveNodeContext {
             .admit_amend(&amend_cid, new_price, new_rem, Some(&book))?;
         let (command_id, now) = (UUID4::new(), get_atomic_clock_realtime().get_time_ns());
         let (tx, rx) = oneshot::channel();
+        self.risk_gate.bind_amend(&amend_cid, command_id);
         let tx = RefCell::new(Some(tx));
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
             if event.client_order_id() != amend_cid {
                 return;
             }
             let ack = match event {
-                OrderEventAny::Updated(_) => ManualActionAck::Confirmed,
+                OrderEventAny::Updated(e) if e.causation_id.is_none_or(|id| id == command_id) => {
+                    ManualActionAck::Confirmed
+                }
                 OrderEventAny::ModifyRejected(e)
                     if e.causation_id.is_none_or(|c| c == command_id) =>
                 {

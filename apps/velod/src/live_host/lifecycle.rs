@@ -154,12 +154,21 @@ fn subscribe_order_audit_and_equity(
                     reason: Some("expired".to_owned()),
                 }));
             }
+            OrderEventAny::PendingUpdate(e) => {
+                if let Some(id) = e.causation_id {
+                    risk.bind_amend(&e.client_order_id, id);
+                }
+            }
+            OrderEventAny::ModifyRejected(e) => {
+                risk.reject_amend(&e.client_order_id, e.causation_id)
+            }
+            OrderEventAny::ModifyDenied(e) => risk.reject_amend(&e.client_order_id, e.causation_id),
             OrderEventAny::Updated(e) => {
                 let rem = cache
                     .borrow()
                     .order(&e.client_order_id)
                     .map(|o| o.leaves_qty().as_decimal());
-                risk.on_order_updated(&e.client_order_id, e.price, rem);
+                risk.on_order_updated(&e.client_order_id, e.causation_id, e.price, rem);
             }
             _ => {}
         }

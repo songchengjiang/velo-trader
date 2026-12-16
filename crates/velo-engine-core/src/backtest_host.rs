@@ -2212,12 +2212,15 @@ fn execute_backtest_manual_command(
                 .borrow()
                 .quote(&ord_inst.id())
                 .copied();
-            let book = quote.map(|_| OrderBookFreshness::healthy(quote, decision.as_u64()));
+            let book = Some(OrderBookFreshness::healthy(quote, decision.as_u64()));
             risk_gate.admit_amend(&order.client_order_id(), new_price, new_rem, book.as_ref())?;
             drop(
-                get_desk()?
-                    .modify_manual_order(&order, new_qty, new_price, None, None)
-                    .map_err(|e| CommandError::new("amend_failed", e.to_string()))?,
+                get_desk()
+                    .and_then(|mut desk| {
+                        desk.modify_manual_order(&order, new_qty, new_price, None, None)
+                            .map_err(|e| CommandError::new("amend_failed", e.to_string()))
+                    })
+                    .inspect_err(|_| risk_gate.withdraw_amend(&order.client_order_id()))?,
             );
             result.exchange = Some(ExchangeResult::Amend(AmendResult {
                 order_id: order_id.clone(),
@@ -2456,7 +2459,7 @@ fn execute_backtest_manual_command(
             ts_init: decision,
         },
     )?;
-    let book = quote.map(|_| OrderBookFreshness::healthy(quote, decision.as_u64()));
+    let book = Some(OrderBookFreshness::healthy(quote, decision.as_u64()));
     match planned {
         PlannedSubmission::Single {
             order,

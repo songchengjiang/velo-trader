@@ -380,18 +380,28 @@ impl LiveNodeContext {
                         params,
                     )
                     .map_err(|e| CommandError::new("modify_failed", e.to_string()))
+                })
+                .inspect_err(|_| {
+                    for leg in &prepared {
+                        self.risk_gate.withdraw_amend(&leg.client_order_id);
+                    }
                 })?;
             }
             PlannedStrategyTrade::BatchModify { legs, ttl_ms } => {
                 let prepared = self.prepare_batch_modify(strategy_id, instrument, &legs)?;
                 let updates = prepared
-                    .into_iter()
+                    .iter()
                     .map(|l| (l.client_order_id, l.total_qty, l.price, None))
                     .collect();
                 let params = ttl_params(ttl_ms);
                 self.with_strategy_bridge(strategy_id, &[], |b| {
                     b.modify_strategy_orders_ff(instrument.id(), updates, None, params)
                         .map_err(|e| CommandError::new("modify_failed", e.to_string()))
+                })
+                .inspect_err(|_| {
+                    for leg in &prepared {
+                        self.risk_gate.withdraw_amend(&leg.client_order_id);
+                    }
                 })?;
             }
         }

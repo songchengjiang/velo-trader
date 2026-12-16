@@ -432,10 +432,18 @@ pub fn plan_backtest_trades(
             price,
             remaining_quantity,
         )?]),
-        PlannedStrategyTrade::BatchModify { legs, .. } => legs
-            .into_iter()
-            .map(|l| make_modify(l.client_order_id, l.price, l.remaining_quantity))
-            .collect(),
+        PlannedStrategyTrade::BatchModify { legs, .. } => {
+            let mut updates = Vec::with_capacity(legs.len());
+            for l in legs {
+                check_owned(&l.client_order_id)?;
+                let qty = resolve_amend_total_qty(cache, l.client_order_id, l.remaining_quantity)?;
+                updates.push((l.client_order_id, qty, l.price, None));
+            }
+            Ok(vec![BufferedStrategyCommand::BatchModify {
+                instrument_id: inst_id,
+                updates,
+            }])
+        }
         PlannedStrategyTrade::Submit(sub) => match *sub {
             PlannedSubmission::Single {
                 order,

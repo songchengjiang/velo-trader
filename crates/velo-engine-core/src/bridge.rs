@@ -49,7 +49,9 @@ use velo_command::{
 use crate::{
     backtest_strategy_core::order_to_status_report,
     manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck},
-    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    risk_gate::{
+        OrderBookFreshness, ProposedRiskOrder, RiskAdmissionGate, extract_opening_price_checks,
+    },
     role_gate::{DispatchLease, RoleGate},
 };
 
@@ -478,6 +480,10 @@ pub enum BufferedStrategyCommand {
     Leased {
         lease: DispatchLease,
         command: Box<BufferedStrategyCommand>,
+    },
+    BatchModify {
+        instrument_id: InstrumentId,
+        updates: Vec<BatchModifyOrder>,
     },
     ModifyOrder {
         receipt: BacktestActionReceipt,
@@ -1235,6 +1241,18 @@ impl VeloStrategyBridge {
                             .map_or(self.subscriptions.instrument_id, Order::instrument_id),
                         orders.iter().map(Order::client_order_id).collect(),
                     ),
+                    BufferedStrategyCommand::ModifyOrder {
+                        client_order_id, ..
+                    } => {
+                        self.risk_gate.withdraw_amend(client_order_id);
+                        continue;
+                    }
+                    BufferedStrategyCommand::BatchModify { updates, .. } => {
+                        for u in updates {
+                            self.risk_gate.withdraw_amend(&u.0);
+                        }
+                        continue;
+                    }
                     _ => (self.subscriptions.instrument_id, Vec::new()),
                 };
                 for cid in &cids {
@@ -1328,6 +1346,24 @@ impl VeloStrategyBridge {
                         eprintln!("velod bridge: backtest cancel_all_owned_orders failed: {err}");
                     }
                 }
+                BufferedStrategyCommand::BatchModify {
+                    instrument_id,
+                    updates,
+                } => {
+                    let ids: Vec<_> = updates.iter().map(|u| u.0).collect();
+                    if let Err(err) =
+                        self.modify_strategy_orders_ff(instrument_id, updates, None, None)
+                    {
+                        for cid in &ids {
+                            self.risk_gate.withdraw_amend(cid);
+                        }
+                        self.push_backtest_rejection(
+                            instrument_id,
+                            ids,
+                            CommandError::new("amend_failed", err.to_string()),
+                        );
+                    }
+                }
                 BufferedStrategyCommand::ModifyOrder {
                     instrument_id,
                     client_order_id,
@@ -1336,25 +1372,30 @@ impl VeloStrategyBridge {
                     price,
                     trigger_price,
                 } => {
-                    receipt.get_or_init(|| {
-                        self.dispatch_backtest_action(
-                            instrument_id,
-                            client_order_id,
-                            |e| matches!(e, OrderEventAny::PendingUpdate(_)),
-                            |b| {
-                                Strategy::modify_order(
-                                    b,
-                                    client_order_id,
-                                    quantity,
-                                    price,
-                                    trigger_price,
-                                    None,
-                                    None,
-                                )
-                                .map_err(|e| CommandError::new("amend_failed", e.to_string()))
-                            },
-                        )
-                    });
+                    if receipt
+                        .get_or_init(|| {
+                            self.dispatch_backtest_action(
+                                instrument_id,
+                                client_order_id,
+                                |e| matches!(e, OrderEventAny::PendingUpdate(_)),
+                                |b| {
+                                    Strategy::modify_order(
+                                        b,
+                                        client_order_id,
+                                        quantity,
+                                        price,
+                                        trigger_price,
+                                        None,
+                                        None,
+                                    )
+                                    .map_err(|e| CommandError::new("amend_failed", e.to_string()))
+                                },
+                            )
+                        })
+                        .is_err()
+                    {
+                        self.risk_gate.withdraw_amend(&client_order_id);
+                    }
                 }
             }
         }
@@ -1397,14 +1438,57 @@ impl VeloStrategyBridge {
                 BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
                 other => other,
             };
+            let admit =
+                |orders: &[OrderAny], params: Option<&Params>, risk: &[ProposedRiskOrder]| {
+                    let cache_rc = DataActorNative::cache_rc(self);
+                    let cache = cache_rc.borrow();
+                    let id = orders
+                        .first()
+                        .ok_or_else(|| CommandError::new("invalid_argument", "Empty order batch"))?
+                        .instrument_id();
+                    let inst = cache.instrument(&id).ok_or_else(|| {
+                        CommandError::new("instrument_required", "Unregistered instrument")
+                    })?;
+                    let quote = cache.quote(&id).copied();
+                    let checks = extract_opening_price_checks(orders, params, inst, quote);
+                    let book = OrderBookFreshness::healthy(quote, frame_ts_ns);
+                    self.risk_gate
+                        .admit_with_price_guard(risk, &checks, Some(&book), orders.len())
+                };
+            let amend = |id: InstrumentId, updates: &[BatchModifyOrder]| {
+                let cache_rc = DataActorNative::cache_rc(self);
+                let cache = cache_rc.borrow();
+                let book = OrderBookFreshness::healthy(cache.quote(&id).copied(), frame_ts_ns);
+                let legs: Vec<_> = updates
+                    .iter()
+                    .map(|&(cid, qty, px, _)| {
+                        let filled = cache
+                            .order(&cid)
+                            .map(|o| o.filled_qty().as_decimal())
+                            .unwrap_or_default();
+                        (cid, px, qty.map(|q| q.as_decimal() - filled))
+                    })
+                    .collect();
+                self.risk_gate.admit_batch_amend(&legs, Some(&book))
+            };
             let (risk_check, cmd_inst, cmd_cids) = match inner {
-                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => (
-                    self.risk_gate.admit(risk),
+                BufferedStrategyCommand::SubmitOrder {
+                    order,
+                    params,
+                    risk,
+                    ..
+                } => (
+                    admit(std::slice::from_ref(order), params.as_ref(), risk),
                     order.instrument_id(),
                     vec![order.client_order_id()],
                 ),
-                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => (
-                    self.risk_gate.admit(risk),
+                BufferedStrategyCommand::SubmitOrderList {
+                    orders,
+                    params,
+                    risk,
+                    ..
+                } => (
+                    admit(orders, params.as_ref(), risk),
                     orders
                         .first()
                         .map_or(self.subscriptions.instrument_id, Order::instrument_id),
@@ -1417,14 +1501,20 @@ impl VeloStrategyBridge {
                     quantity,
                     ..
                 } => (
-                    self.risk_gate.admit_amend(
-                        client_order_id,
-                        *price,
-                        quantity.map(|q| q.as_decimal()),
-                        None,
+                    amend(
+                        *instrument_id,
+                        &[(*client_order_id, *quantity, *price, None)],
                     ),
                     *instrument_id,
                     vec![*client_order_id],
+                ),
+                BufferedStrategyCommand::BatchModify {
+                    instrument_id,
+                    updates,
+                } => (
+                    amend(*instrument_id, updates),
+                    *instrument_id,
+                    updates.iter().map(|u| u.0).collect(),
                 ),
                 BufferedStrategyCommand::CancelOrder {
                     instrument_id,
@@ -1485,6 +1575,14 @@ impl VeloStrategyBridge {
                     BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
                         for o in orders {
                             self.risk_gate.release(&o.client_order_id());
+                        }
+                    }
+                    BufferedStrategyCommand::ModifyOrder {
+                        client_order_id, ..
+                    } => self.risk_gate.withdraw_amend(&client_order_id),
+                    BufferedStrategyCommand::BatchModify { updates, .. } => {
+                        for u in updates {
+                            self.risk_gate.withdraw_amend(&u.0);
                         }
                     }
                     _ => {}
@@ -2115,6 +2213,11 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderCancelDenied(e));
     }
     fn on_order_pending_update(&mut self, e: OrderPendingUpdate) {
+        if !self.risk_gate.has_global_event_sync()
+            && let Some(id) = e.causation_id
+        {
+            self.risk_gate.bind_amend(&e.client_order_id, id);
+        }
         if let Some(id) = e.causation_id
             && let BridgeMode::Live { waiters, .. } = &self.mode
         {
@@ -2128,7 +2231,7 @@ nautilus_strategy!(VeloStrategyBridge, {
                 .order(&e.client_order_id)
                 .map(|o| o.leaves_qty().as_decimal());
             self.risk_gate
-                .on_order_updated(&e.client_order_id, e.price, rem);
+                .on_order_updated(&e.client_order_id, e.causation_id, e.price, rem);
         }
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify_for_update(&e);
@@ -2136,6 +2239,10 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderUpdated(e));
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate
+                .reject_amend(&e.client_order_id, e.causation_id);
+        }
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify_for_reject(
                 &e.client_order_id,
@@ -2146,6 +2253,10 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderModifyRejected(e));
     }
     fn on_order_modify_denied(&mut self, e: OrderModifyDenied) {
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate
+                .reject_amend(&e.client_order_id, e.causation_id);
+        }
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify_for_reject(
                 &e.client_order_id,
