@@ -40,8 +40,8 @@ use velo_command::{
     command::{Command, QueryTarget},
     protocol::{
         AmendResult, BacktestSummary, BookLevel, BookSnapshotResult, CancelBatchItem,
-        CancelBatchResult, CancelBatchStatus, CancelResult, CommandError, CommandResult,
-        ExchangeResult, ReplayState, ReplayStatus,
+        CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchItem, CloseBatchOutcome,
+        CloseBatchResult, CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
     },
 };
 
@@ -53,7 +53,7 @@ use crate::{
     bridge::{BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
-    risk_gate::RiskAdmissionGate,
+    risk_gate::{OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks},
 };
 
 /// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
@@ -530,7 +530,8 @@ fn run_engine_thread(
     let funding = FundingClock::new(&engine, &cfg, source.as_ref())?;
     let ledger = Rc::clone(&funding.journal);
     let bindings: BTreeMap<_, _> = cfg.strategies.iter().map(|s| s.strategy_id).zip(source.binding_ids()).collect();
-    let equity = Rc::new(PortfolioSampler::new(&engine, venue, cfg.initial_balance.as_decimal(), return_bucket_ms, cfg.from_ms, funding));
+    let equity = Rc::new(PortfolioSampler::new(&engine, venue, cfg.initial_balance.as_decimal(), return_bucket_ms, cfg.from_ms, funding, cfg.risk_gate.clone()));
+    cfg.risk_gate.on_equity_update(cfg.initial_balance.as_decimal());
     engine.add_venue(
         NautilusSimulatedVenueConfig::builder()
             .venue(sim_cfg.venue).oms_type(sim_cfg.oms_type).account_type(sim_cfg.account_type).book_type(sim_cfg.book_type)
@@ -772,15 +773,26 @@ fn run_engine_thread(
                             let _ = reply.send(query_engine_cache(&engine, venue, &instrument, &target, filter_id));
                         }
                         BacktestControl::ManualCommand { command, instrument: inst_q, reply } => {
-                            let selected = command.explicit_symbol().or(inst_q.as_deref())
-                                .and_then(|q| instruments.iter().find(|i| validate_historical_instrument(i, q).is_ok()));
-                            if selected.is_none() && !matches!(command, Command::Halt | Command::Resume) {
+                            let is_global = matches!(
+                                command,
+                                Command::Halt | Command::Resume
+                                    | Command::CancelAll { symbol: None }
+                                    | Command::Close { all: true, symbol: None, .. }
+                                    | Command::Nuke { symbol: None, .. }
+                            );
+                            let selected = if is_global {
+                                None
+                            } else {
+                                command.explicit_symbol().or(inst_q.as_deref())
+                                    .and_then(|q| instruments.iter().find(|i| validate_historical_instrument(i, q).is_ok()))
+                            };
+                            if selected.is_none() && !is_global {
                                 let _ = reply.send(Err(CommandError::new("instrument_required", "Select a valid replay instrument")));
                                 continue;
                             }
                             let _ = reply.send(execute_backtest_manual_command(
-                                &mut engine, venue, selected.unwrap_or(&instrument), &cfg.risk_gate,
-                                control_time.get(), &command, inst_q.as_deref(),
+                                &mut engine, venue, &instruments, selected, &instrument, &cfg.risk_gate,
+                                control_time.get(), &command, if is_global { None } else { inst_q.as_deref() },
                             ));
                         }
                     }
@@ -881,12 +893,13 @@ struct PortfolioSampler {
     funding: FundingClock, from_ms: u64, pending_ts: Cell<Option<UnixNanos>>,
     current_equity: Box<dyn Fn() -> Option<Decimal>>, peak_equity: Cell<Decimal>,
     max_drawdown: Cell<Decimal>, returns: RefCell<Option<ReturnBucketAccumulator>>,
+    risk_gate: RiskAdmissionGate,
 }
 
 impl PortfolioSampler {
     fn new(
         engine: &BacktestEngine, venue: Venue, initial_equity: Decimal,
-        return_bucket_ms: Option<u64>, from_ms: u64, funding: FundingClock,
+        return_bucket_ms: Option<u64>, from_ms: u64, funding: FundingClock, risk_gate: RiskAdmissionGate,
     ) -> Self {
         let (cache, portfolio, currency) = (engine.kernel().cache.clone(), engine.kernel().portfolio.clone(), Currency::USDC());
         let current_equity = move || {
@@ -902,6 +915,7 @@ impl PortfolioSampler {
             funding, from_ms, pending_ts: Cell::new(None), current_equity: Box::new(current_equity),
             peak_equity: Cell::new(initial_equity), max_drawdown: Cell::new(Decimal::ZERO),
             returns: RefCell::new(return_bucket_ms.map(|ms| ReturnBucketAccumulator::new(ms, initial_equity))),
+            risk_gate,
         }
     }
 
@@ -909,6 +923,7 @@ impl PortfolioSampler {
         let peak = self.peak_equity.get().max(equity);
         self.peak_equity.set(peak);
         self.max_drawdown.set(self.max_drawdown.get().max(peak - equity));
+        self.risk_gate.on_equity_update(equity);
         if let Some(t) = self.returns.borrow_mut().as_mut() { t.record_equity(ts.as_u64() / 1_000_000, equity); }
     }
 
@@ -1045,10 +1060,13 @@ fn query_engine_cache(
 
     match target {
         QueryTarget::Quote { .. } => { result.quote = Some(cache.quote(&target_id).copied().ok_or_else(no_quote)?); }
-        QueryTarget::Book { .. } => {
+        QueryTarget::Book { depth, .. } => {
+            let max_depth = (*depth).clamp(1, 50);
             if let Some(book) = cache.order_book(&target_id) {
-                let bids: Vec<_> = book.bids(Some(20)).map(|l| BookLevel { price: l.price.value, size: Quantity::from(format!("{:.5}", l.size()).as_str()) }).collect();
-                let asks: Vec<_> = book.asks(Some(20)).map(|l| BookLevel { price: l.price.value, size: Quantity::from(format!("{:.5}", l.size()).as_str()) }).collect();
+                let prec = cache.instrument(&target_id).map_or(default_instrument.size_precision(), Instrument::size_precision);
+                let to_lvl = |price, sz| BookLevel { price, size: Quantity::from_decimal_dp(sz, prec).unwrap_or_else(|_| Quantity::zero(prec)) };
+                let bids: Vec<_> = book.bids(Some(max_depth)).map(|l| to_lvl(l.price.value, l.size_decimal())).collect();
+                let asks: Vec<_> = book.asks(Some(max_depth)).map(|l| to_lvl(l.price.value, l.size_decimal())).collect();
                 if !bids.is_empty() || !asks.is_empty() {
                     result.exchange = Some(ExchangeResult::Book(BookSnapshotResult { instrument: target_id, bids, asks, ts_event: book.ts_last.as_u64() }));
                     return Ok(result);
@@ -1140,10 +1158,13 @@ fn queued_replay_cancels(order_ids: impl IntoIterator<Item = String>) -> CancelB
     CancelBatchResult { canceled: 0, rejected: 0, unknown: items.len(), not_sent: 0, omitted: 0, items }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn execute_backtest_manual_command(
-    engine: &mut BacktestEngine, venue: Venue, instrument: &InstrumentAny, risk_gate: &RiskAdmissionGate,
+    engine: &mut BacktestEngine, venue: Venue, instruments: &[InstrumentAny], selected: Option<&InstrumentAny>,
+    default_instrument: &InstrumentAny, risk_gate: &RiskAdmissionGate,
     decision: UnixNanos, command: &Command, instrument_query: Option<&str>,
 ) -> Result<CommandResult, CommandError> {
+    let instrument = selected.unwrap_or(default_instrument);
     if let Some(query) = command.explicit_symbol().or(instrument_query) {
         validate_historical_instrument(instrument, query)?;
     }
@@ -1161,6 +1182,7 @@ fn execute_backtest_manual_command(
             })
             .map(|o| (*o).clone())
     };
+    let account = AccountId::from(format!("{venue}-001").as_str());
 
     match command {
         Command::Halt => {
@@ -1172,30 +1194,42 @@ fn execute_backtest_manual_command(
             return Ok(result);
         }
         Command::Amend { order_id, price, amount, .. } => {
+            if price.is_none() && amount.is_none() {
+                return Err(CommandError::new("invalid_input", "Amend requires --price and/or --amount"));
+            }
             let order = find_order(engine, order_id).ok_or_else(|| CommandError::new("order_not_found", format!("Order {order_id} not found")))?;
-            if order.instrument_id() != instrument.id() { return Err(CommandError::new("instrument_mismatch", "Different order instrument")); }
+            if selected.is_some() && order.instrument_id() != instrument.id() { return Err(CommandError::new("instrument_mismatch", "Different order instrument")); }
             if order.is_closed() { return Err(CommandError::new("amend_failed", format!("Order {order_id} is already {}", order.status()))); }
-            let new_price = price.map(|p| Price::from_decimal_dp(p, instrument.price_precision()).map_err(|e| CommandError::new("invalid_price", e.to_string()))).transpose()?;
-            let new_qty = amount.map(|a| {
-                let velo_command::command::Amount::Base(v) = a else {
-                    return Err(CommandError::new("invalid_amount", "Amend amount must be a base quantity"));
-                };
-                let rem = Quantity::from_decimal_dp(v, instrument.size_precision()).map_err(|e| CommandError::new("invalid_amount", e.to_string()))?;
-                OrderPlanner::amendment_total_quantity(&order, rem)
+            let ord_inst = instruments.iter().find(|i| i.id() == order.instrument_id()).unwrap_or(instrument);
+            let new_price = price.map(|p| Price::from_decimal_dp(p, ord_inst.price_precision()).map_err(|e| CommandError::new("invalid_price", e.to_string()))).transpose()?;
+            let ref_px = new_price.or_else(|| order.price()).or_else(|| order.trigger_price()).map(|p| p.as_decimal());
+            let new_rem = amount.map(|a| match a {
+                velo_command::command::Amount::Base(v) => Ok(v),
+                velo_command::command::Amount::QuoteUsd(usd) => ref_px.filter(|p| *p > Decimal::ZERO).map(|px| usd / px)
+                    .ok_or_else(|| CommandError::new("invalid_amount", "Cannot convert USD amount without a positive order price")),
+                velo_command::command::Amount::Percent(_) => Err(CommandError::new("invalid_amount", "Percentage amounts are not supported for amend; specify base or USD")),
             }).transpose()?;
+            let new_qty = new_rem.map(|v| {
+                Quantity::from_decimal_dp(v, ord_inst.size_precision()).map_err(|e| CommandError::new("invalid_amount", e.to_string()))
+                    .and_then(|rem| OrderPlanner::amendment_total_quantity(&order, rem))
+            }).transpose()?;
+            let quote = engine.kernel().cache.borrow().quote(&ord_inst.id()).copied();
+            let book = quote.map(|_| OrderBookFreshness::healthy(quote, decision.as_u64()));
+            risk_gate.admit_amend(&order.client_order_id(), new_price, new_rem, book.as_ref())?;
             drop(get_desk()?.modify_manual_order(&order, new_qty, new_price, None, None).map_err(|e| CommandError::new("amend_failed", e.to_string()))?);
             result.exchange = Some(ExchangeResult::Amend(AmendResult {
                 order_id: order_id.clone(), cloid: order.client_order_id().to_string(),
-                limit_price: new_price.or_else(|| order.price()).unwrap_or_else(|| Price::zero(instrument.price_precision())),
+                limit_price: new_price.or_else(|| order.price()).unwrap_or_else(|| Price::zero(ord_inst.price_precision())),
                 quantity: new_qty,
             }));
             return Ok(result);
         }
         Command::Cancel { order_id, .. } => {
+            risk_gate.admit_cancel(1)?;
             let order = find_order(engine, order_id);
             let mut desk = get_desk()?;
             if let Some(order) = order {
-                if order.instrument_id() != instrument.id() { return Err(CommandError::new("instrument_mismatch", "Different order instrument")); }
+                if selected.is_some() && order.instrument_id() != instrument.id() { return Err(CommandError::new("instrument_mismatch", "Different order instrument")); }
                 if !order.is_closed() {
                     drop(desk.cancel_manual_order(&order, None).map_err(|e| CommandError::new("cancel_failed", e.to_string()))?);
                     result.exchange = Some(ExchangeResult::CancelBatch(queued_replay_cancels([order_id.to_string()])));
@@ -1211,22 +1245,78 @@ fn execute_backtest_manual_command(
             return Ok(result);
         }
         Command::CancelAll { .. } => {
-            let mut batch = {
-                let cache = engine.kernel().cache.borrow();
-                queued_replay_cancels(
-                    cache.orders_open(None, Some(&instrument.id()), None, None, None).into_iter().map(|o| o.client_order_id().to_string()),
-                )
+            let scope_ids: Vec<InstrumentId> = match selected {
+                Some(inst) => vec![inst.id()],
+                None => instruments.iter().map(Instrument::id).collect(),
             };
-            let mut desk = get_desk()?;
-            let withdrawn = desk.withdraw_replay_manual_orders(instrument.id(), |_| true);
-            if batch.unknown > 0 {
-                desk.cancel_all_manual_orders(instrument.id(), None).map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            let mut open_by_inst: Vec<(InstrumentId, Vec<String>)> = Vec::new();
+            let mut total_open = 0usize;
+            {
+                let cache = engine.kernel().cache.borrow();
+                for &id in &scope_ids {
+                    let ids: Vec<String> = cache.orders_open(None, Some(&id), None, None, None)
+                        .into_iter().map(|o| o.client_order_id().to_string()).collect();
+                    total_open += ids.len();
+                    if !ids.is_empty() { open_by_inst.push((id, ids)); }
+                }
             }
-            batch.canceled = withdrawn.len();
-            batch.items.extend(withdrawn.into_iter().map(|cid| CancelBatchItem {
+            if total_open > 0 { risk_gate.admit_cancel(total_open)?; }
+            let mut batch = queued_replay_cancels(open_by_inst.iter().flat_map(|(_, ids)| ids.iter().cloned()));
+            let mut desk = get_desk()?;
+            let mut withdrawn_all = Vec::new();
+            for &id in &scope_ids {
+                withdrawn_all.extend(desk.withdraw_replay_manual_orders(id, |_| true));
+            }
+            for (id, _) in &open_by_inst {
+                desk.cancel_all_manual_orders(*id, None).map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
+            }
+            batch.canceled = withdrawn_all.len();
+            batch.items.extend(withdrawn_all.into_iter().map(|cid| CancelBatchItem {
                 order_id: cid.to_string(), status: CancelBatchStatus::Canceled, message: None,
             }));
             result.exchange = Some(ExchangeResult::CancelBatch(batch));
+            return Ok(result);
+        }
+        Command::Close { all: true, ttl_ms, .. } => {
+            let targets: Vec<(InstrumentAny, OrderSide, Decimal)> = {
+                let cache = engine.kernel().cache.borrow();
+                let filter_id = selected.map(Instrument::id);
+                cache.positions_open(None, filter_id.as_ref(), None, None, None).into_iter()
+                    .filter(|p| !p.quantity.is_zero())
+                    .filter_map(|p| {
+                        let inst = instruments.iter().find(|i| i.id() == p.instrument_id)?.clone();
+                        let side = match p.side { PositionSide::Short => OrderSide::Sell, _ => OrderSide::Buy };
+                        Some((inst, side, p.quantity.as_decimal().abs()))
+                    }).collect()
+            };
+            let mut items = Vec::with_capacity(targets.len());
+            for (inst, pos_side, qty) in targets {
+                let inst_id = inst.id();
+                let quote = engine.kernel().cache.borrow().quote(&inst_id).copied();
+                let close_cmd = Command::Close { amount: None, symbol: Some(inst_id.to_string()), all: false, ttl_ms: *ttl_ms };
+                let outcome = match OrderPlanner::plan_command(&close_cmd, &PlanContext {
+                    trader_id: engine.trader_id(), strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    instrument: &inst, quote, mark_price: None, available_quote_balance: None,
+                    open_position_qty: Some((pos_side, qty)), ts_init: decision,
+                }) {
+                    Ok(PlannedSubmission::Single { order, params, risk }) => {
+                        match risk_gate.admit(&risk) {
+                            Ok(()) => {
+                                let report = order_to_status_report(&order, account);
+                                match get_desk().and_then(|mut d| d.submit_manual_order(order, None, None, params).map_err(|e| CommandError::new("order_submit_failed", e.to_string()))) {
+                                    Ok(_rx) => report.map_or_else(|| CloseBatchOutcome::Unknown(CommandError::new("order_outcome_unknown", "Missing close report")), CloseBatchOutcome::Submitted),
+                                    Err(err) => { for r in &risk { risk_gate.release(&r.client_order_id); } CloseBatchOutcome::Failed(err) }
+                                }
+                            }
+                            Err(err) => CloseBatchOutcome::Failed(err),
+                        }
+                    }
+                    Ok(PlannedSubmission::List { .. }) => CloseBatchOutcome::Failed(CommandError::new("close_failed", "Unexpected list plan for close")),
+                    Err(err) => CloseBatchOutcome::Failed(err),
+                };
+                items.push(CloseBatchItem { instrument: inst_id, outcome });
+            }
+            result.exchange = Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(items)));
             return Ok(result);
         }
         _ => {}
@@ -1245,16 +1335,18 @@ fn execute_backtest_manual_command(
         trader_id: engine.trader_id(), strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
         instrument, quote, mark_price: None, available_quote_balance: avail_balance, open_position_qty: open_pos, ts_init: decision,
     })?;
-    let account = AccountId::from(format!("{venue}-001").as_str());
+    let book = quote.map(|_| OrderBookFreshness::healthy(quote, decision.as_u64()));
     match planned {
         PlannedSubmission::Single { order, params, risk } => {
-            risk_gate.admit(&risk)?;
+            let checks = extract_opening_price_checks(std::slice::from_ref(&order), params.as_ref(), instrument, quote);
+            risk_gate.admit_with_price_guard(&risk, &checks, book.as_ref(), 1)?;
             let report = order_to_status_report(&order, account);
             drop(get_desk()?.submit_manual_order(order, None, None, params).map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?);
             result.exchange = report.map(ExchangeResult::Order);
         }
         PlannedSubmission::List { orders, params, risk } => {
-            risk_gate.admit(&risk)?;
+            let checks = extract_opening_price_checks(&orders, params.as_ref(), instrument, quote);
+            risk_gate.admit_with_price_guard(&risk, &checks, book.as_ref(), orders.len())?;
             let reports = orders.iter().filter_map(|o| order_to_status_report(o, account)).collect();
             let _ = get_desk()?.submit_manual_order_list(orders, None, None, params).map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
             result.exchange = Some(ExchangeResult::Orders(reports));

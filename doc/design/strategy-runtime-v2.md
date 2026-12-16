@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+
 # Velo 策略运行时、回测解耦与单入口托管架构设计及开发操作文档
 
 > **文档状态**：已全面落地（Final v2.1 · PR 1–5 全部落地；PR #7 / #9 / #8 / #10 已合入 `origin/main` @ `ec8ec968`，PR 5 完成 `--release` 全链路基准压测、§7 风险 #4 局部直构 V8 微优化与全仓文档同步）  

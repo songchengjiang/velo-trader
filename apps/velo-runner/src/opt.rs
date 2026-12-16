@@ -474,10 +474,11 @@ fn run_in_memory_window(ctx: &OptContext, decoded: &DecodedWindow, params: &BTre
         mounted.push(MountedBacktestStrategy { strategy_id, handler: MountedHandler::Factory(Box::new(factory)), telemetry: BridgeTelemetry::default() });
     }
 
+    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 { 0 } else { ctx.latency_ms };
     let run_cfg = BacktestRunConfig {
         job_id: trial_id as u64, trader_id: TraderId::from("TRADER-OPT"), venue: sim_venue.venue,
         parquet_path: ctx.input_path.clone(), from_ms: decoded.window.from_ms, to_ms: decoded.window.to_ms,
-        initial_balance: ctx.initial_balance, latency_ms: ctx.latency_ms,
+        initial_balance: ctx.initial_balance, latency_ms: bridge_latency_ms,
         mode: BacktestRunMode::Batch { chunk_frames: ctx.chunk_frames }, risk_gate, strategies: mounted,
     };
     let mut handle = BacktestHostHandle::spawn_with_options(sim_venue, decoded.source.clone(), run_cfg, Arc::clone(&ctx.stop_flag), Some(ctx.return_bucket_ms))

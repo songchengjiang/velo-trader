@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use nautilus_common::{messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand}, msgbus::{self, switchboard::MessagingSwitchboard}};
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
-use nautilus_model::{enums::{OrderSide, PositionSide}, identifiers::{InstrumentId, StrategyId, VenueOrderId}, instruments::{Instrument, InstrumentAny}, orders::Order};
+use nautilus_model::{enums::{OrderSide, PositionSide}, identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId}, instruments::{Instrument, InstrumentAny}, orders::Order};
 use rust_decimal::Decimal;
 use tokio::time::{Instant, sleep, timeout};
 use velo_command::{command::Command, protocol::{CommandError, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary, NukeReport, NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState}};
@@ -95,64 +95,44 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
         participants.iter().map(|p| async { NukeParticipantSummary::from(p.freeze_and_cancel_pending().await) }),
     ).await;
-
-    let mut canceled_orders = Vec::new();
-    let mut seen_venue_ids: HashSet<(InstrumentId, VenueOrderId)> = HashSet::new();
-    let mut by_inst: HashMap<InstrumentId, Vec<CancelOrder>> = HashMap::new();
+    let (mut canceled_orders, mut seen_venue_ids, mut by_inst) = (Vec::new(), HashSet::new(), HashMap::<InstrumentId, Vec<CancelOrder>>::new());
     let ts_now = get_atomic_clock_realtime().get_time_ns();
-    {
-        let cache = ctx.cache.borrow();
-        for o in cache.orders_open(None, scope.as_ref(), None, None, None) {
-            if let Some(vid) = o.venue_order_id() { seen_venue_ids.insert((o.instrument_id(), vid)); }
-            by_inst.entry(o.instrument_id()).or_default().push(CancelOrder::new(
-                ctx.trader_id, None, o.strategy_id(), o.instrument_id(), o.client_order_id(),
-                o.venue_order_id(), UUID4::new(), ts_now, None, None,
-            ));
-            canceled_orders.push(NukeOrderSummary {
-                instrument: o.instrument_id().to_string(), client_order_id: Some(o.client_order_id().to_string()),
-                venue_order_id: o.venue_order_id().map(|v| v.to_string()), cloid: None,
-                side: format!("{:?}", o.order_side()).to_lowercase(), quantity: o.quantity().as_decimal(),
-                filled_qty: o.filled_qty().as_decimal(), status: "cancel_sent".to_owned(), message: None,
-            });
-        }
+    for o in ctx.cache.borrow().orders_open(None, scope.as_ref(), None, None, None) {
+        if let Some(vid) = o.venue_order_id() { seen_venue_ids.insert((o.instrument_id(), vid)); }
+        by_inst.entry(o.instrument_id()).or_default().push(CancelOrder::new(
+            ctx.trader_id, None, o.strategy_id(), o.instrument_id(), o.client_order_id(), o.venue_order_id(), UUID4::new(), ts_now, None, None,
+        ));
+        canceled_orders.push(NukeOrderSummary {
+            instrument: o.instrument_id().to_string(), client_order_id: Some(o.client_order_id().to_string()),
+            venue_order_id: o.venue_order_id().map(|v| v.to_string()), cloid: None,
+            side: format!("{:?}", o.order_side()).to_lowercase(), quantity: o.quantity().as_decimal(),
+            filled_qty: o.filled_qty().as_decimal(), status: "cancel_sent".to_owned(), message: None,
+        });
     }
     for (inst_id, cancels) in &by_inst {
         for chunk in cancels.chunks(MAX_BATCH_CANCEL) {
-            let batch = BatchCancelOrders::new(
-                ctx.trader_id, None, StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                *inst_id, chunk.to_vec(), UUID4::new(), ts_now, None, None,
-            );
-            msgbus::send_trading_command(MessagingSwitchboard::exec_engine_queue_execute(), TradingCommand::CancelOrders(batch));
+            msgbus::send_trading_command(MessagingSwitchboard::exec_engine_queue_execute(), TradingCommand::CancelOrders(BatchCancelOrders::new(
+                ctx.trader_id, None, StrategyId::from(MANUAL_DESK_STRATEGY_ID), *inst_id, chunk.to_vec(), UUID4::new(), ts_now, None, None,
+            )));
         }
     }
-
     if ctx.live_execution_enabled && let Some(adapter) = &ctx.adapter {
         let instruments: Vec<InstrumentAny> = {
-            let cache = ctx.cache.borrow();
-            match scope {
-                Some(id) => cache.instrument(&id).cloned().into_iter().collect(),
-                None => cache.instruments(&ctx.primary_venue, None).into_iter().cloned().collect(),
-            }
+            let c = ctx.cache.borrow();
+            match scope { Some(id) => c.instrument(&id).cloned().into_iter().collect(), None => c.instruments(&ctx.primary_venue, None).into_iter().cloned().collect() }
         };
         match timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)).await {
             Ok(Ok(venue_orders)) => {
                 let inst_map: HashMap<_, _> = instruments.into_iter().map(|i| (i.id(), i)).collect();
                 let futs: Vec<_> = venue_orders.into_iter()
-                    .filter(|o| scope.is_none_or(|id| o.instrument_id == id))
-                    .filter(|o| !seen_venue_ids.contains(&(o.instrument_id, VenueOrderId::from(o.venue_order_id.as_str()))))
+                    .filter(|o| scope.is_none_or(|id| o.instrument_id == id) && !seen_venue_ids.contains(&(o.instrument_id, VenueOrderId::from(o.venue_order_id.as_str()))))
                     .filter_map(|o| inst_map.get(&o.instrument_id).cloned().map(|inst| (o, inst, Arc::clone(adapter))))
-                    .map(|(o, inst, ad)| async move { (o.clone(), timeout(VENUE_QUERY_TIMEOUT, ad.cancel_venue_order(&inst, &o.venue_order_id)).await) })
-                    .collect();
+                    .map(|(o, inst, ad)| async move { (o.clone(), timeout(VENUE_QUERY_TIMEOUT, ad.cancel_venue_order(&inst, &o.venue_order_id)).await) }).collect();
                 for (o, res) in join_all(futs).await {
-                    let (status, msg) = match res {
-                        Ok(Ok(())) => ("canceled".to_owned(), None),
-                        Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())),
-                        Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())),
-                    };
+                    let (status, msg) = match res { Ok(Ok(())) => ("canceled".to_owned(), None), Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())), Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())) };
                     if let Some(m) = &msg { failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id)); }
                     canceled_orders.push(NukeOrderSummary {
-                        instrument: o.instrument_id.to_string(), client_order_id: None,
-                        venue_order_id: Some(o.venue_order_id), cloid: o.cloid,
+                        instrument: o.instrument_id.to_string(), client_order_id: None, venue_order_id: Some(o.venue_order_id), cloid: o.cloid,
                         side: format!("{:?}", o.side).to_lowercase(), quantity: o.quantity, filled_qty: o.filled_qty, status, message: msg,
                     });
                 }
@@ -170,14 +150,17 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
                 sleep(Duration::from_millis(25)).await;
             }
         }
+        let mut submitted_closes = Vec::new();
         for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons).await.into_iter().enumerate() {
-            let inst_id = inst.id();
-            let side_s = format!("{side:?}").to_lowercase();
+            let (inst_id, side_s) = (inst.id(), format!("{side:?}").to_lowercase());
             match submit_reduce_only_close(ctx, &inst, side, qty) {
-                Ok(cid) => close_attempts.push(NukeCloseAttempt {
-                    instrument: inst_id.to_string(), action_id: format!("close-{idx}-{cid}"), side: side_s,
-                    requested_qty: qty.normalize(), filled_qty: Decimal::ZERO, status: "submitted".to_owned(), venue_order_id: None, message: None,
-                }),
+                Ok(cid) => {
+                    submitted_closes.push((close_attempts.len(), cid, inst_id, side_s.clone(), qty.normalize()));
+                    close_attempts.push(NukeCloseAttempt {
+                        instrument: inst_id.to_string(), action_id: format!("close-{idx}-{cid}"), side: side_s,
+                        requested_qty: qty.normalize(), filled_qty: Decimal::ZERO, status: "submitted".to_owned(), venue_order_id: None, message: None,
+                    });
+                }
                 Err(err) => {
                     failure_reasons.push(format!("close {inst_id} failed: {}", err.message));
                     close_attempts.push(NukeCloseAttempt {
@@ -188,11 +171,38 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
                 }
             }
         }
+        if !submitted_closes.is_empty() {
+            let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
+            while Instant::now() < deadline && submitted_closes.iter().any(|(_, cid, ..)| ctx.cache.borrow().order(cid).is_none_or(|o| !o.is_closed())) {
+                sleep(Duration::from_millis(25)).await;
+            }
+            let cache = ctx.cache.borrow();
+            for (pos, cid, inst_id, side_s, req_qty) in submitted_closes {
+                let attempt = &mut close_attempts[pos];
+                if let Some(ord) = cache.order(&cid) {
+                    attempt.filled_qty = ord.filled_qty().as_decimal().normalize();
+                    attempt.venue_order_id = ord.venue_order_id().map(|v| v.to_string());
+                    attempt.status = format!("{:?}", ord.status()).to_ascii_lowercase();
+                    let rem = (req_qty - attempt.filled_qty).max(Decimal::ZERO);
+                    if !ord.is_closed() || rem > Decimal::ZERO {
+                        let msg = if !ord.is_closed() { "close confirmation timed out".to_owned() } else { format!("residual {rem} after {}", attempt.status) };
+                        failure_reasons.push(format!("close {inst_id} {msg}"));
+                        attempt.message = Some(msg);
+                        if rem > Decimal::ZERO { residual_positions.push(NukeResidualPosition { instrument: inst_id.to_string(), side: side_s, quantity: rem, unattributed: false }); }
+                    }
+                } else {
+                    attempt.status = "unknown".to_owned();
+                    attempt.message = Some("close order missing from cache".to_owned());
+                    failure_reasons.push(format!("close {inst_id} outcome unknown"));
+                    residual_positions.push(NukeResidualPosition { instrument: inst_id.to_string(), side: side_s, quantity: req_qty, unattributed: false });
+                }
+            }
+        }
     }
 
     ctx.audit_log.record(AuditRecord::now(AuditEvent::KillSwitch {
         scope: scope.map(|id| id.to_string()), force_close,
-        canceled: canceled_orders.len(), closed: close_attempts.iter().filter(|a| a.status == "submitted").count(),
+        canceled: canceled_orders.len(), closed: close_attempts.iter().filter(|a| a.filled_qty > Decimal::ZERO || a.status == "filled").count(),
     }));
 
     let finished_ms = now_ms();
@@ -239,9 +249,9 @@ async fn collect_close_targets(ctx: &LiveNodeContext, scope: Option<InstrumentId
     }).collect()
 }
 
-fn submit_reduce_only_close(ctx: &LiveNodeContext, inst: &InstrumentAny, pos_side: OrderSide, qty: Decimal) -> Result<String, CommandError> {
+fn submit_reduce_only_close(ctx: &LiveNodeContext, inst: &InstrumentAny, pos_side: OrderSide, qty: Decimal) -> Result<ClientOrderId, CommandError> {
     let quote = ctx.cache.borrow().quote(&inst.id()).copied();
-    let cmd = Command::Close { amount: None, symbol: Some(inst.id().to_string()), all: false };
+    let cmd = Command::Close { amount: None, symbol: Some(inst.id().to_string()), all: false, ttl_ms: None };
     let planned = OrderPlanner::plan_command(&cmd, &PlanContext {
         trader_id: ctx.trader_id, strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID), instrument: inst,
         quote, mark_price: None, available_quote_balance: None, open_position_qty: Some((pos_side, qty)),
@@ -253,7 +263,7 @@ fn submit_reduce_only_close(ctx: &LiveNodeContext, inst: &InstrumentAny, pos_sid
             orders.into_iter().next().ok_or_else(|| CommandError::new("close_failed", "empty close plan"))?, params,
         ),
     };
-    let cid = order.client_order_id().to_string();
+    let cid = order.client_order_id();
     ctx.submit_emergency_close_order(order, params)?;
     Ok(cid)
 }

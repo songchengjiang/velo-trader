@@ -364,6 +364,7 @@ pub struct RiskStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub current_equity: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub peak_equity: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub day_start_equity: Option<Decimal>,
+    #[serde(default)] pub audit_dropped: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub per_strategy: BTreeMap<String, StrategyRiskStatus>,
 }
 
@@ -623,6 +624,7 @@ mod tests {
             current_equity: Some(Decimal::from(99_500)),
             peak_equity: Some(Decimal::from(100_000)),
             day_start_equity: Some(Decimal::from(100_000)),
+            audit_dropped: 0,
             per_strategy: BTreeMap::from([(
                 "mm-btc".into(),
                 StrategyRiskStatus {

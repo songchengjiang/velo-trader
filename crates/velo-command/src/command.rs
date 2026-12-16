@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use nautilus_model::enums::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -248,6 +248,24 @@ pub enum RiskCmd {
     },
     /// Clear configured notional/exposure limits (or one strategy's override).
     Clear { #[arg(long)] strategy: Option<String> },
+    /// Reset daily-loss and peak-drawdown watermarks to current equity.
+    ResetDrawdown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
+pub struct ReplayLoadArgs {
+    pub path: PathBuf,
+    #[arg(long)] pub from: Option<u64>,
+    #[arg(long)] pub to: Option<u64>,
+    #[arg(long, value_parser = parse_positive_decimal)] pub speed: Option<Decimal>,
+    #[arg(long)] pub latency_ms: Option<u64>,
+    #[arg(long)] pub cancel_latency_ms: Option<u64>,
+    #[arg(long, value_parser = parse_positive_decimal)] pub balance: Option<Decimal>,
+    #[arg(long, value_parser = parse_positive_decimal)] pub leverage: Option<Decimal>,
+    #[arg(long)] pub maker_fee: Option<Decimal>,
+    #[arg(long)] pub taker_fee: Option<Decimal>,
+    #[arg(long)] pub prob_fill_on_limit: Option<Decimal>,
+    #[arg(long)] pub prob_slippage: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
@@ -255,14 +273,7 @@ pub enum RiskCmd {
 pub enum ReplayCmd {
     /// Load a historical Parquet file or catalog directory for replay.
     #[command(alias = "input")]
-    Load {
-        path: PathBuf,
-        #[arg(long)] from: Option<u64>,
-        #[arg(long)] to: Option<u64>,
-        #[arg(long, value_parser = parse_positive_decimal)] speed: Option<Decimal>,
-        #[arg(long)] latency_ms: Option<u64>,
-        #[arg(long, value_parser = parse_positive_decimal)] balance: Option<Decimal>,
-    },
+    Load(Box<ReplayLoadArgs>),
     /// Start replaying loaded market data.
     Start,
     /// Pause the active replay.
@@ -293,6 +304,8 @@ pub enum Command {
         #[arg(long, short = 't')] tif: Option<Tif>,
         #[arg(long)] post_only: bool,
         #[arg(long)] reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
         #[arg(long, short = 's')] symbol: Option<String>,
         #[arg(long)] ttl_ms: Option<u64>,
     },
@@ -302,6 +315,8 @@ pub enum Command {
         amount: Amount,
         #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
         #[arg(long)] reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
         #[arg(long, short = 's')] symbol: Option<String>,
         #[arg(long)] ttl_ms: Option<u64>,
     },
@@ -310,6 +325,8 @@ pub enum Command {
         amount: Amount,
         #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
         #[arg(long)] reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
         #[arg(long, short = 's')] symbol: Option<String>,
         #[arg(long)] ttl_ms: Option<u64>,
     },
@@ -318,6 +335,8 @@ pub enum Command {
         amount: Amount,
         #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
         #[arg(long)] reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
         #[arg(long, short = 's')] symbol: Option<String>,
         #[arg(long)] ttl_ms: Option<u64>,
     },
@@ -329,6 +348,17 @@ pub enum Command {
         #[arg(long, value_parser = parse_positive_decimal)] limit: Option<Decimal>,
         #[arg(long)] reduce_only: bool,
         #[arg(long, short = 's')] symbol: Option<String>,
+        #[arg(long)] ttl_ms: Option<u64>,
+    },
+    /// Place a take-profit market or limit trigger order.
+    Take {
+        side: Side,
+        #[arg(value_parser = parse_positive_decimal)] trigger: Decimal,
+        #[arg(long, short = 'a')] amount: Option<Amount>,
+        #[arg(long, value_parser = parse_positive_decimal)] limit: Option<Decimal>,
+        #[arg(long)] reduce_only: bool,
+        #[arg(long, short = 's')] symbol: Option<String>,
+        #[arg(long)] ttl_ms: Option<u64>,
     },
     /// Cancel one open order by venue ID or client order ID.
     Cancel { order_id: String, #[arg(long, short = 's')] symbol: Option<String> },
@@ -342,7 +372,7 @@ pub enum Command {
         #[arg(long, short = 's')] symbol: Option<String>,
     },
     /// Close an open position (or `--all` open positions).
-    Close { amount: Option<Amount>, #[arg(long, short = 's')] symbol: Option<String>, #[arg(long)] all: bool },
+    Close { amount: Option<Amount>, #[arg(long, short = 's')] symbol: Option<String>, #[arg(long)] all: bool, #[arg(long)] ttl_ms: Option<u64> },
     /// Update leverage and/or margin mode.
     Leverage {
         #[arg(value_parser = parse_positive_u32)] leverage: u32,
@@ -374,10 +404,10 @@ impl Command {
     #[must_use]
     pub fn canonicalize(self) -> Self {
         match self {
-            Self::Buy { amount, slippage_bps, reduce_only, symbol, ttl_ms } =>
-                Self::Market { side: Side::Buy, amount, slippage_bps, reduce_only, symbol, ttl_ms },
-            Self::Sell { amount, slippage_bps, reduce_only, symbol, ttl_ms } =>
-                Self::Market { side: Side::Sell, amount, slippage_bps, reduce_only, symbol, ttl_ms },
+            Self::Buy { amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms } =>
+                Self::Market { side: Side::Buy, amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms },
+            Self::Sell { amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms } =>
+                Self::Market { side: Side::Sell, amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms },
             other => other,
         }
     }
@@ -411,7 +441,7 @@ impl Command {
     /// Returns `true` if this command submits one or more new orders.
     #[must_use]
     pub const fn creates_order(&self) -> bool {
-        matches!(self, Self::Limit { .. } | Self::Market { .. } | Self::Buy { .. } | Self::Sell { .. } | Self::Stop { .. } | Self::Close { .. })
+        matches!(self, Self::Limit { .. } | Self::Market { .. } | Self::Buy { .. } | Self::Sell { .. } | Self::Stop { .. } | Self::Take { .. } | Self::Close { .. })
     }
 
     /// Returns the explicit symbol attached to this command, if any.
@@ -419,7 +449,7 @@ impl Command {
     pub fn explicit_symbol(&self) -> Option<&str> {
         match self {
             Self::Use { symbol, .. } | Self::Limit { symbol, .. } | Self::Market { symbol, .. }
-            | Self::Buy { symbol, .. } | Self::Sell { symbol, .. } | Self::Stop { symbol, .. }
+            | Self::Buy { symbol, .. } | Self::Sell { symbol, .. } | Self::Stop { symbol, .. } | Self::Take { symbol, .. }
             | Self::Cancel { symbol, .. } | Self::CancelAll { symbol } | Self::Amend { symbol, .. }
             | Self::Close { symbol, .. } | Self::Leverage { symbol, .. } | Self::Nuke { symbol, .. }
             | Self::Strat { cmd: StratCmd::Start { symbol, .. } } => symbol.as_deref(),
@@ -433,7 +463,7 @@ impl Command {
     pub fn requires_symbol(&self) -> bool {
         match self {
             Self::Limit { .. } | Self::Market { .. } | Self::Buy { .. } | Self::Sell { .. }
-            | Self::Stop { .. } | Self::Cancel { .. } | Self::Amend { .. } | Self::Leverage { .. } => true,
+            | Self::Stop { .. } | Self::Take { .. } | Self::Cancel { .. } | Self::Amend { .. } | Self::Leverage { .. } => true,
             Self::Close { all, .. } => !*all,
             Self::Query { target } => matches!(target, QueryTarget::Instrument { .. } | QueryTarget::Quote { .. } | QueryTarget::Book { .. }),
             _ => false,

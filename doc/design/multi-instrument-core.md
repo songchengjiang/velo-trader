@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+
 # Historical catalog v1 and strategy wire v2
 
 ## Catalog

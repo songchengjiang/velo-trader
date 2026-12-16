@@ -910,6 +910,20 @@ impl VeloStrategyBridge {
                     orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id),
                     orders.iter().map(Order::client_order_id).collect(),
                 ),
+                BufferedStrategyCommand::ModifyOrder { instrument_id, client_order_id, price, quantity, .. } => (
+                    self.risk_gate.admit_amend(client_order_id, *price, quantity.map(|q| q.as_decimal()), None),
+                    *instrument_id,
+                    vec![*client_order_id],
+                ),
+                BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, .. } => {
+                    (self.risk_gate.admit_cancel(1), *instrument_id, vec![*client_order_id])
+                }
+                BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
+                    (self.risk_gate.admit_cancel(1), *instrument_id, Vec::new())
+                }
+                BufferedStrategyCommand::CancelAllOwnedOrders => {
+                    (self.risk_gate.admit_cancel(1), self.subscriptions.instrument_id, Vec::new())
+                }
                 _ => (Ok(()), self.subscriptions.instrument_id, Vec::new()),
             };
             if let Err(err) = risk_check {
@@ -1222,7 +1236,10 @@ impl DataActor for VeloStrategyBridge {
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             if self.subscriptions.wants_trades(tick.instrument_id) && mailbox.push_trade(*tick) { self.record_market_event_drop("trade"); }
         } else if self.subscriptions.wants_trades(tick.instrument_id) {
-            self.dispatch_backtest_step(tick.ts_init.as_u64(), |_, i| i.trade = Some(*tick));
+            self.dispatch_backtest_step(tick.ts_init.as_u64(), |cache, i| {
+                i.book_snapshot = capture_book_snapshot(cache, tick.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, cache.quote(&tick.instrument_id));
+                i.trade = Some(*tick);
+            });
         }
         Ok(())
     }
@@ -1233,7 +1250,11 @@ impl DataActor for VeloStrategyBridge {
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             if mailbox.push_bar(*bar) { self.record_bar_drop(); }
         } else if bar.ts_init >= bar.ts_event {
-            self.dispatch_backtest_step(bar.ts_init.as_u64(), |_, i| i.bar = Some(*bar));
+            let inst_id = bar.bar_type.instrument_id();
+            self.dispatch_backtest_step(bar.ts_init.as_u64(), |cache, i| {
+                i.book_snapshot = capture_book_snapshot(cache, inst_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, cache.quote(&inst_id));
+                i.bar = Some(*bar);
+            });
         }
         Ok(())
     }
@@ -1300,16 +1321,19 @@ nautilus_strategy!(VeloStrategyBridge, {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_order(&e.client_order_id, ManualOrderAck::Canceled { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
         }
+        self.push_execution_event(StrategyExecutionEvent::OrderExpired(e));
     }
     fn on_order_cancel_rejected(&mut self, e: OrderCancelRejected) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_cancel(&e.client_order_id, ManualActionAck::Rejected(e.reason.to_string()));
         }
+        self.push_execution_event(StrategyExecutionEvent::OrderCancelRejected(e));
     }
     fn on_order_cancel_denied(&mut self, e: OrderCancelDenied) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_cancel(&e.client_order_id, ManualActionAck::Rejected(e.reason.to_string()));
         }
+        self.push_execution_event(StrategyExecutionEvent::OrderCancelDenied(e));
     }
     fn on_order_pending_update(&mut self, e: OrderPendingUpdate) {
         if let Some(id) = e.causation_id && let BridgeMode::Live { waiters, .. } = &self.mode {
@@ -1322,16 +1346,19 @@ nautilus_strategy!(VeloStrategyBridge, {
             self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
         }
         if let BridgeMode::Live { waiters, .. } = &self.mode { waiters.resolve_modify_for_update(&e); }
+        self.push_execution_event(StrategyExecutionEvent::OrderUpdated(e));
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify_for_reject(&e.client_order_id, e.causation_id, ManualActionAck::Rejected(e.reason.to_string()));
         }
+        self.push_execution_event(StrategyExecutionEvent::OrderModifyRejected(e));
     }
     fn on_order_modify_denied(&mut self, e: OrderModifyDenied) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify_for_reject(&e.client_order_id, e.causation_id, ManualActionAck::Rejected(e.reason.to_string()));
         }
+        self.push_execution_event(StrategyExecutionEvent::OrderModifyDenied(e));
     }
     fn on_position_opened(&mut self, e: PositionOpened) {
         if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }

@@ -113,7 +113,7 @@ pub(super) async fn supervise_async(
                         let session = Session::single(primary_id, session_sub);
                         let subs = BridgeSubscriptions {
                             instrument_id: primary_id, extra_instruments,
-                            quotes: subscribed.quote || subscribed.timer_ms.is_some(),
+                            quotes: subscribed.quote || subscribed.trade || subscribed.bar || subscribed.timer_ms.is_some(),
                             trades: subscribed.trade, book_deltas: subscribed.book_deltas,
                             bar_types: bar_type_table.clone(), mark_funding: subscribed.mark_funding,
                             timer_ms: subscribed.timer_ms, role_gate: None,

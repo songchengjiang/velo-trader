@@ -19,7 +19,7 @@ use velo_command::{
         decode_token_hex,
     },
 };
-use velo_ts_runtime::{MarketEvent, SharedChannel, StrategyHostChannel, StrategyRuntime, read_source};
+use velo_ts_runtime::{MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, StrategyRuntime, read_source};
 
 const MAX_ERROR_CHARS: usize = 2048;
 
@@ -98,7 +98,7 @@ async fn run_loop(connection: Rc<RefCell<WireChannel>>, path: PathBuf, indicator
     let channel: SharedChannel = connection.clone();
     let initialized = async {
         let source = read_source(&path)?;
-        StrategyRuntime::new(&path, &source, Some(channel), indicator_dir).await
+        StrategyRuntime::new_with_guard(&path, &source, Some(channel), indicator_dir, Some(RuntimeGuardConfig::default())).await
     };
     let (mut runtime, callbacks, indicators) = match initialized.await {
         Ok(p) => p,

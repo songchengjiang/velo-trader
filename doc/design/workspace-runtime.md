@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+
 # 命令、桌面与运行环境
 
 首期由单入口 `velo`（`apps/cli`）托管本地单例 `velod`（`apps/velod`，零 V8），管理 Hyperliquid 实时与预演环境（`paper`、`testnet`、`mainnet`、`replay`）；离线全速并行回测由无头 `velo backtest run` / `velo bt run` 透传至唯一含 V8 的 `velo-runner`（`apps/velo-runner`）独立执行。`velod` 与 `velo-runner` 共享核心引擎库 `crates/velo-engine`，直接集成锁定版本 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode` 与 `BacktestEngine`（原 `crates/engine-dylib` 与 `crates/ts-strategy-host` 已退役），通过 `crates/velo-venues` 隔离交易所插件。01～10 从 CLI 完成交易、研究与策略接口的无头验收，11～14 的桌面（M8，规划中）沿用同一协议。阶段 16（M10，规划中）在云服务器运行同一套 `velod` 服务，并验证 CLI、桌面和独立策略宿主的远程接入。各环境拥有独立的 IPC 端点、凭据文件与 `<velo_data_dir>` 状态/日志路径。[模块总览](README.md) · [运行时升级设计](strategy-runtime-v2.md) · [总体架构与 VeloUI 规范](../velo_v2_0.md)

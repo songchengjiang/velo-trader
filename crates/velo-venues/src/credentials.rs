@@ -75,14 +75,15 @@ impl CredentialsStore {
 
     fn load_hyperliquid(&self, environment: VenueEnvironment) -> VenueResult<VenueCredentials> {
         let cred_err = |msg: String| VenueError::Credentials { venue: *HYPERLIQUID_VENUE, message: msg };
-        let (file_name, key_name, account_name) = match environment {
-            VenueEnvironment::Mainnet => (".env.mainnet", "HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS"),
-            VenueEnvironment::Testnet => (".env", "HYPERLIQUID_TESTNET_PK", "HYPERLIQUID_ACCOUNT_ADDRESS"),
+        let (file_name, key_name, account_name, vault_name) = match environment {
+            VenueEnvironment::Mainnet => (".env.mainnet", "HYPERLIQUID_PK", "HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS", "HYPERLIQUID_VAULT"),
+            VenueEnvironment::Testnet => (".env", "HYPERLIQUID_TESTNET_PK", "HYPERLIQUID_ACCOUNT_ADDRESS", "HYPERLIQUID_TESTNET_VAULT"),
             VenueEnvironment::Paper => return Err(cred_err("Paper environment does not use live exchange credentials".to_owned())),
         };
         let pk_env = environment_value(key_name).map_err(|e| cred_err(e.to_string()))?;
         let acct_env = environment_value(account_name).map_err(|e| cred_err(e.to_string()))?;
-        let file = if pk_env.is_none() || acct_env.is_none() {
+        let vault_env = environment_value(vault_name).map_err(|e| cred_err(e.to_string()))?;
+        let file = if pk_env.is_none() || acct_env.is_none() || vault_env.is_none() {
             let path = self.base_dir.as_ref().map_or_else(|| Path::new(file_name).to_path_buf(), |d| d.join(file_name));
             match fs::read_to_string(&path) {
                 Ok(content) => content,
@@ -94,8 +95,18 @@ impl CredentialsStore {
         validate_evm_private_key(key_name, &api_secret).map_err(cred_err)?;
         let account_address = required_value(account_name, acct_env, file_name, &file).map_err(|e| cred_err(e.to_string()))?;
         validate_evm_address(account_name, &account_address).map_err(cred_err)?;
-        Ok(VenueCredentials { api_secret, account_address: Some(account_address), vault_address: None, api_key: None })
+        let vault_address = optional_value(vault_name, vault_env, &file);
+        if let Some(ref vault) = vault_address {
+            validate_evm_address(vault_name, vault).map_err(cred_err)?;
+        }
+        Ok(VenueCredentials { api_secret, account_address: Some(account_address), vault_address, api_key: None })
     }
+}
+
+fn optional_value(name: &str, inherited: Option<String>, file: &str) -> Option<String> {
+    inherited.as_deref()
+        .or_else(|| file.trim_start_matches('\u{feff}').lines().rev().filter_map(|l| l.split_once('=')).find_map(|(k, v)| (k.trim() == name).then_some(v)))
+        .map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
 }
 
 fn validate_evm_private_key(name: &str, value: &str) -> Result<(), String> {

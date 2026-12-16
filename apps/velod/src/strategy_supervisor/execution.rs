@@ -131,6 +131,40 @@ pub(super) async fn execute_strategy_query(
     };
     validate_query_range(start_ms, end_ms)?;
 
+    let ser_err =
+        |e: serde_json::Error| error("strategy_query_serialization_failed", e.to_string());
+
+    // Fast cache-first / range-preserving Live & Paper strategy queries:
+    // avoids REST HTTP on hot path, unifies flat PositionStatusReport shape across all 4 modes,
+    // and honors `from_ms`/`to_ms` on fills & funding.
+    if let SupervisorBackend::Live { environment, .. } = backend {
+        let slot = backend.live_slot()?;
+        let direct: Option<Value> = match &query {
+            StrategyQuery::Balance { .. } => {
+                if let Ok(state) = slot.ctx.query_account_from_cache() {
+                    Some(serde_json::to_value(state).map_err(ser_err)?)
+                } else { None }
+            }
+            StrategyQuery::Positions { instrument } => {
+                let id = instrument.as_deref().map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id())).transpose()?;
+                Some(serde_json::to_value(slot.ctx.query_positions_from_cache(id)).map_err(ser_err)?)
+            }
+            StrategyQuery::Fills { instrument, .. } => {
+                let id = instrument.as_deref().map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id())).transpose()?;
+                Some(serde_json::to_value(slot.ctx.query_fills(id, start_ms, end_ms).await?).map_err(ser_err)?)
+            }
+            StrategyQuery::Funding { instrument_id, .. } if *environment != Environment::Paper => {
+                let inst = slot.ctx.resolve_instrument(&instrument_id.to_string())?;
+                Some(serde_json::to_value(slot.ctx.query_funding_history(Some(&inst), start_ms, end_ms).await?).map_err(ser_err)?)
+            }
+            _ => None,
+        };
+        if let Some(mut data) = direct {
+            normalize_strategy_data(&mut data, None);
+            return Ok(data);
+        }
+    }
+
     let (target, instrument, is_live_only) = match query {
         StrategyQuery::Quote { instrument_id } => (
             QueryTarget::Quote {
@@ -229,8 +263,6 @@ pub(super) async fn execute_strategy_query(
         }
     };
 
-    let ser_err =
-        |e: serde_json::Error| error("strategy_query_serialization_failed", e.to_string());
     let mut data = if let Some(exchange) = result.exchange {
         serde_json::to_value(exchange)
             .map_err(ser_err)?

@@ -299,6 +299,16 @@ pub fn answer_backtest_query_with_resolver(
     cache: Option<&Cache>,
     resolver: Option<&MarketResolverFn>,
 ) -> Result<Value, CommandError> {
+    answer_backtest_query_with_risk(instruments, query, cache, resolver, None)
+}
+
+pub fn answer_backtest_query_with_risk(
+    instruments: &[InstrumentAny],
+    query: StrategyQuery,
+    cache: Option<&Cache>,
+    resolver: Option<&MarketResolverFn>,
+    risk_status: Option<&RiskStatus>,
+) -> Result<Value, CommandError> {
     if let StrategyQuery::ResolveMarket { instrument } = query {
         let resolved = resolver.and_then(|f| f(&instrument))
             .filter(|id| instruments.iter().any(|i| i.id() == *id))
@@ -420,11 +430,11 @@ pub fn answer_backtest_query_with_resolver(
             orphan_open_order_count: 0, account_configured: true, execution_connected: true,
             last_error: None, nuke_task: None,
         }),
-        StrategyQuery::Risk => serde_json::to_value(RiskStatus {
+        StrategyQuery::Risk => serde_json::to_value(risk_status.cloned().unwrap_or_else(|| RiskStatus {
             max_adverse_price_bps: Some(DEFAULT_MAX_ADVERSE_PRICE_BPS),
             max_spread_bps: Some(DEFAULT_MAX_SPREAD_BPS),
             ..RiskStatus::default()
-        }),
+        })),
         _ => return Err(CommandError::new("unsupported_query", "Query is unavailable during historical backtest/replay")),
     }
     .map_err(|e| CommandError::new("strategy_query_serialization_failed", e.to_string()))?;
@@ -454,10 +464,19 @@ pub fn order_to_status_report(order: &OrderAny, default_account: AccountId) -> O
 
 #[must_use]
 pub fn instrument_to_info(inst: &InstrumentAny) -> InstrumentInfo {
+    let raw_sym = inst.raw_symbol();
+    let raw = raw_sym.as_str();
+    let product = if raw.starts_with('#') {
+        MarketProduct::Outcome
+    } else if matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+        if raw.contains(':') { MarketProduct::Hip3 } else { MarketProduct::Perpetual }
+    } else {
+        MarketProduct::Spot
+    };
     InstrumentInfo {
-        symbol: inst.raw_symbol().as_str().to_owned(),
+        symbol: raw.to_owned(),
         instrument: inst.id(),
-        product: match inst { InstrumentAny::CryptoPerpetual(_) => MarketProduct::Perpetual, _ => MarketProduct::Spot },
+        product,
         price_increment: inst.price_increment(),
         size_increment: inst.size_increment(),
     }

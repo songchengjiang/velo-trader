@@ -75,11 +75,12 @@ pub(super) struct QueuedAction {
 impl ActionWriter {
     pub(super) fn new(limit: usize, connection: OrderGate) -> Self {
         let limit = limit.max(1);
-        let normal_limit = if limit > PRIORITY_RESERVED_WS_ACTION_SLOTS {
-            limit - PRIORITY_RESERVED_WS_ACTION_SLOTS
+        let reserved = if limit > PRIORITY_RESERVED_WS_ACTION_SLOTS {
+            PRIORITY_RESERVED_WS_ACTION_SLOTS
         } else {
-            limit
+            limit / 4
         };
+        let normal_limit = limit - reserved;
         Self {
             connection,
             queues: ArcSwapOption::empty(),

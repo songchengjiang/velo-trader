@@ -229,7 +229,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     match daemon::parse_control_command(options.environment, options.instrument.is_some() || options.workdir.is_some(), &options.command) {
         Ok(Some(daemon::ControlCommand::Start(args))) => return run_start(*args, options.json).await,
         Ok(Some(daemon::ControlCommand::Stop(args))) => return daemon::run_stop(args).await,
-        Ok(Some(daemon::ControlCommand::Status(args))) => return daemon::run_status(args).await,
+        Ok(Some(daemon::ControlCommand::Status(args))) => return daemon::run_status(args, options.json).await,
         Ok(None) => {}
         Err(daemon::ControlParseOutcome::DisplayedHelp) => return Ok(ExitCode::SUCCESS),
         Err(daemon::ControlParseOutcome::Error(err)) => return Err(err.into()),
@@ -244,7 +244,8 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, daemon::removed_flag_message(flag, options.environment)).into());
     }
     let joined = if options.command.len() == 1 { options.command[0].clone() } else { join_argv_expression(&options.command) };
-    if handle_local_command(&joined, workdir.as_deref())? { return Ok(ExitCode::SUCCESS); }
+    let expanded_local = aliases::expand(&joined)?.unwrap_or_else(|| joined.clone());
+    if handle_local_command(&expanded_local, workdir.as_deref(), options.json)? { return Ok(ExitCode::SUCCESS); }
     let cmd = parse_user_tokens(&options.command)?;
     let _info = daemon::ensure_daemon_running(environment).await?;
     let mut client = SessionClient::for_environment(environment)?;
@@ -296,8 +297,13 @@ async fn run_session(environment: Environment, initial_instrument: Option<String
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
         if matches!(trimmed, "exit" | "quit") { break; }
-        if handle_local_command(trimmed, workdir.as_deref())? { continue; }
-        let parsed = match parse_user_line(trimmed) {
+        let expanded_local = match aliases::expand(trimmed) {
+            Ok(Some(e)) => e,
+            Ok(None) => trimmed.to_owned(),
+            Err(err) => { eprintln!("velo: {err}"); had_error = true; continue; }
+        };
+        if handle_local_command(&expanded_local, workdir.as_deref(), json)? { continue; }
+        let parsed = match Command::parse_repl(&expanded_local).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message)) {
             Ok(cmd) => cmd,
             Err(err) => { eprintln!("velo: {err}"); had_error = true; continue; }
         };
@@ -318,7 +324,11 @@ async fn execute_one_command(client: &mut SessionClient, environment: Environmen
     if let Command::Use { clear: true, .. } = cmd {
         *selected = None;
         let mut out = io::stdout().lock();
-        writeln!(out, "velo: ok | instrument cleared")?;
+        if json {
+            writeln!(out, "{}", serde_json::json!({ "command": cmd, "cleared": true }))?;
+        } else {
+            writeln!(out, "velo: ok | instrument cleared")?;
+        }
         out.flush()?;
         return Ok(());
     }
@@ -353,7 +363,7 @@ async fn execute_one_command(client: &mut SessionClient, environment: Environmen
     }
 }
 
-fn handle_local_command(line: &str, workdir: Option<&Path>) -> io::Result<bool> {
+fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::Result<bool> {
     let mut out = io::stdout().lock();
     if aliases::execute_local(line, &mut out)? || indicators::execute_local(line, workdir, &mut out)? { return Ok(true); }
     let tokens = split_repl_args(line).unwrap_or_default();
@@ -371,7 +381,14 @@ fn handle_local_command(line: &str, workdir: Option<&Path>) -> io::Result<bool> 
     }
     if matches!(tokens.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["strat", "list"]) {
         let names = strategy_names(workdir)?;
-        if names.is_empty() { writeln!(out, "No strategies found.")?; } else { for (n, _) in names { writeln!(out, "{n}")?; } }
+        if json {
+            let list: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+            writeln!(out, "{}", serde_json::to_string(&list).map_err(io::Error::other)?)?;
+        } else if names.is_empty() {
+            writeln!(out, "No strategies found.")?;
+        } else {
+            for (n, _) in names { writeln!(out, "{n}")?; }
+        }
         out.flush()?;
         return Ok(true);
     }

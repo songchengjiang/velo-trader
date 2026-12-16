@@ -75,37 +75,60 @@ fn op_strategy_trade_bin(state: &OpState, #[buffer] buf: &[u8]) -> Result<(), Js
     channel.borrow_mut().submit(session, action).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
+struct BookV8Keys {
+    names: [v8::Global<v8::String>; 4],
+    inst_strs: HashMap<InstrumentId, v8::Global<v8::String>>,
+}
+
 #[op2]
 fn op_strategy_book<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    state: &OpState,
+    state: &mut OpState,
     inst_idx: u32,
     depth: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let Some(session) = state.try_borrow::<Session>() else { return Ok(v8::null(scope).into()); };
-    let Some(&inst_id) = session.instrument_table.get(inst_idx as usize) else { return Ok(v8::null(scope).into()); };
-    let books = state.borrow::<LocalBookCache>();
-    let Some(snap) = books.by_instrument.get(&inst_id) else { return Ok(v8::null(scope).into()); };
-    let limit = (depth as usize).max(1);
+    let Some(inst_id) = state.try_borrow::<Session>().and_then(|s| s.instrument_table.get(inst_idx as usize).copied()) else {
+        return Ok(v8::null(scope).into());
+    };
+    let snap = {
+        let books = state.borrow::<LocalBookCache>();
+        let Some(snap) = books.by_instrument.get(&inst_id) else { return Ok(v8::null(scope).into()); };
+        let limit = (depth as usize).max(1);
+        (
+            snap.bids.iter().take(limit).copied().collect::<Vec<_>>(),
+            snap.asks.iter().take(limit).copied().collect::<Vec<_>>(),
+            snap.ts_ms,
+        )
+    };
     let build_levels = |scope: &mut v8::PinScope<'s, '_>, levels: &[(f64, f64)]| {
-        let mut elems: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(levels.len().min(limit));
-        for &(px, sz) in levels.iter().take(limit) {
+        let mut elems: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(levels.len());
+        for &(px, sz) in levels {
             let pair = [v8::Number::new(scope, px).into(), v8::Number::new(scope, sz).into()];
             elems.push(v8::Array::new_with_elements(scope, &pair).into());
         }
         v8::Array::new_with_elements(scope, &elems)
     };
-    let bids = build_levels(scope, &snap.bids);
-    let asks = build_levels(scope, &snap.asks);
-    let inst_v8 = v8::String::new(scope, &inst_id.to_string())
-        .ok_or_else(|| JsErrorBox::generic("Could not allocate instrument string"))?;
-    let ts_v8 = v8::Number::new(scope, snap.ts_ms as f64);
-    let names: [v8::Local<'s, v8::Name>; 4] = [
-        v8::String::new(scope, "instrument_id").unwrap().into(),
-        v8::String::new(scope, "bids").unwrap().into(),
-        v8::String::new(scope, "asks").unwrap().into(),
-        v8::String::new(scope, "ts_ms").unwrap().into(),
-    ];
+    let bids = build_levels(scope, &snap.0);
+    let asks = build_levels(scope, &snap.1);
+    let ts_v8 = v8::Number::new(scope, snap.2 as f64);
+    let (names, inst_v8): ([v8::Local<'s, v8::Name>; 4], v8::Local<'s, v8::String>) = {
+        let keys = state.borrow_mut::<BookV8Keys>();
+        let names = [
+            v8_name(scope, &keys.names[0]),
+            v8_name(scope, &keys.names[1]),
+            v8_name(scope, &keys.names[2]),
+            v8_name(scope, &keys.names[3]),
+        ];
+        let inst_v8 = if let Some(g) = keys.inst_strs.get(&inst_id) {
+            v8::Local::new(scope, g)
+        } else {
+            let s = v8::String::new_from_utf8(scope, inst_id.to_string().as_bytes(), v8::NewStringType::Internalized)
+                .ok_or_else(|| JsErrorBox::generic("Could not allocate instrument string"))?;
+            keys.inst_strs.insert(inst_id, v8::Global::new(scope, s));
+            s
+        };
+        (names, inst_v8)
+    };
     let values: [v8::Local<'s, v8::Value>; 4] = [inst_v8.into(), bids.into(), asks.into(), ts_v8.into()];
     Ok(build_null_record(scope, &names, &values).into())
 }
@@ -444,6 +467,21 @@ impl StrategyRuntime {
             state.put(NativeIndicators::default());
             state.put(LocalBookCache::default());
         }
+        {
+            let book_keys = {
+                deno_core::scope!(scope, runtime.js());
+                BookV8Keys {
+                    names: [
+                        v8_interned(scope, "instrument_id")?,
+                        v8_interned(scope, "bids")?,
+                        v8_interned(scope, "asks")?,
+                        v8_interned(scope, "ts_ms")?,
+                    ],
+                    inst_strs: HashMap::new(),
+                }
+            };
+            runtime.js().op_state().borrow_mut().put(book_keys);
+        }
 
         runtime.check_preconditions()?;
         let guard_token = runtime.enter_guard(true);
@@ -726,7 +764,10 @@ impl StrategyRuntime {
             let mut state = state.borrow_mut();
             let books = state.borrow_mut::<LocalBookCache>();
             for q in &batch.quotes {
-                books.by_instrument.entry(q.instrument_id).or_insert_with(|| BookSnapshot {
+                if batch.book_snapshots.iter().any(|s| s.instrument_id == q.instrument_id) {
+                    continue;
+                }
+                books.by_instrument.insert(q.instrument_id, BookSnapshot {
                     instrument_id: q.instrument_id,
                     bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
                     asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
@@ -1302,5 +1343,71 @@ export default defineStrategy({
             Err(e) => e,
         };
         assert!(err.contains("Duplicate"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn single_instrument_cancel_all_and_ff_order_lifecycle_events() {
+        use nautilus_model::{
+            events::{OrderCancelRejected, OrderExpired, OrderModifyRejected, OrderUpdated},
+            identifiers::{AccountId, ClientOrderId, StrategyId, TraderId, VenueOrderId},
+        };
+
+        let source = r#"
+import { defineStrategy } from "@velo/strategy-sdk";
+export default defineStrategy({
+  on_start(ctx) {
+    ctx.trade.cancelAll();
+  },
+  on_order_event(ctx, ev) {
+    ctx.log(`ev:${ev.type}:${ev.client_order_id}`);
+  },
+});
+"#;
+        struct RecChan(Vec<WireTradeAction>);
+        impl StrategyHostChannel for RecChan {
+            fn query(&mut self, _: StrategyQuery) -> io::Result<StrategyQueryResult> {
+                Ok(StrategyQueryResult::Ok { data: serde_json::json!(null) })
+            }
+            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> { self.0.push(action); Ok(()) }
+        }
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let chan = Rc::new(RefCell::new(RecChan(Vec::new())));
+        let (mut rt, _, _) = StrategyRuntime::new(Path::new("ff_ev.ts"), source, Some(chan.clone()), None).await.unwrap();
+        rt.start_session(
+            Session::single(btc, StrategyMarketCallbacks::default()),
+            None, BTreeMap::new(), vec![], BTreeMap::new(),
+        ).await.unwrap();
+        assert!(matches!(chan.borrow().0.as_slice(), [a] if matches!(a.trade, StrategyTrade::CancelAll { .. })));
+
+        let (tid, sid, cid, vid, acc) = (
+            TraderId::from("TRADER-1"), StrategyId::from("STRAT-1"),
+            ClientOrderId::from("O-1"), VenueOrderId::from("V-1"), AccountId::from("HYPERLIQUID-001"),
+        );
+        let events = vec![
+            StrategyExecutionEvent::OrderUpdated(OrderUpdated::new(
+                tid, sid, btc, cid, Quantity::from("0.01"), Default::default(), 1u64.into(), 1u64.into(),
+                false, Some(vid), Some(acc), Some(Price::from("50100")), None, None, false,
+            )),
+            StrategyExecutionEvent::OrderModifyRejected(OrderModifyRejected::new(
+                tid, sid, btc, cid, "post_only".into(), Default::default(), 2u64.into(), 2u64.into(),
+                false, Some(vid), Some(acc),
+            )),
+            StrategyExecutionEvent::OrderCancelRejected(OrderCancelRejected::new(
+                tid, sid, btc, cid, "unknown".into(), Default::default(), 3u64.into(), 3u64.into(),
+                false, Some(vid), Some(acc),
+            )),
+            StrategyExecutionEvent::OrderExpired(OrderExpired::new(
+                tid, sid, btc, cid, Default::default(), 4u64.into(), 4u64.into(),
+                false, Some(vid), Some(acc),
+            )),
+        ];
+        let mut logs = Vec::new();
+        for ev in &events { logs.extend(rt.invoke_execution(ev).await.unwrap()); }
+        assert_eq!(logs, vec![
+            "ev:OrderUpdated:O-1",
+            "ev:OrderModifyRejected:O-1",
+            "ev:OrderCancelRejected:O-1",
+            "ev:OrderExpired:O-1",
+        ]);
     }
 }

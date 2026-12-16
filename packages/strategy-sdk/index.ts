@@ -109,13 +109,62 @@ export interface OrderFilled extends OrderEventFields {
   readonly info: Readonly<Record<string, string>> | null;
 }
 
+export interface OrderExpired extends OrderEventFields {
+  readonly type: "OrderExpired";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+}
+
+export interface OrderUpdated extends OrderEventFields {
+  readonly type: "OrderUpdated";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+  readonly quantity: DecimalString;
+  readonly price: DecimalString | null;
+  readonly trigger_price: DecimalString | null;
+}
+
+export interface OrderModifyRejected extends OrderEventFields {
+  readonly type: "OrderModifyRejected";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+  readonly reason: string;
+}
+
+export interface OrderModifyDenied extends ExecutionEvent {
+  readonly type: "OrderModifyDenied";
+  readonly client_order_id: string;
+  readonly reason: string;
+  readonly causation_id?: string;
+}
+
+export interface OrderCancelRejected extends OrderEventFields {
+  readonly type: "OrderCancelRejected";
+  readonly venue_order_id: string | null;
+  readonly account_id: string | null;
+  readonly reason: string;
+}
+
+export interface OrderCancelDenied extends ExecutionEvent {
+  readonly type: "OrderCancelDenied";
+  readonly client_order_id: string;
+  readonly reason: string;
+  readonly causation_id?: string;
+}
+
 export type OrderEvent =
   | OrderAccepted
   | OrderCanceled
+  | OrderCancelDenied
+  | OrderCancelRejected
   | OrderDenied
+  | OrderExpired
+  | OrderFilled
+  | OrderModifyDenied
+  | OrderModifyRejected
   | OrderRejected
   | OrderTriggered
-  | OrderFilled;
+  | OrderUpdated;
 
 interface PositionEventFields extends ExecutionEvent {
   readonly position_id: string;
@@ -367,7 +416,10 @@ export interface CloseTradeOptions {
  * Fire-and-Forget trading surface.
  *
  * Every method synchronously allocates and returns a deterministic `client_order_id`
- * (`S<run>-<seq>`). Venue acceptance, fills, cancels, and rejections arrive via `on_order_event`.
+ * (`S<run>-<seq>`). Multi-leg orders derive deterministic child IDs from the returned base ID:
+ * - `batch`: `${cloid}-0`, `${cloid}-1`, ...
+ * - `market`/`limit` with `sl`/`tp`: entry uses `${cloid}`, children use `${cloid}-sl` and `${cloid}-tp`.
+ * Venue acceptance, fills, updates, expirations, cancels, and rejections arrive via `on_order_event`.
  */
 export interface StrategyTradeApi {
   market(options: MarketTradeOptions): string;

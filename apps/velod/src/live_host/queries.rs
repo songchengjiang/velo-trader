@@ -105,7 +105,7 @@ impl LiveNodeContext {
         Ok(state)
     }
 
-    pub(super) fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
+    pub fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
         let cache = self.cache.borrow();
         let account = cache.account(&self.account_id)
             .ok_or_else(|| CommandError::new("account_not_configured", format!("Account {} not yet registered in cache", self.account_id)))?;
@@ -136,7 +136,7 @@ impl LiveNodeContext {
         }).collect()
     }
 
-    pub(super) fn query_positions_from_cache(&self, instrument_id: Option<InstrumentId>) -> Vec<PositionStatusReport> {
+    pub fn query_positions_from_cache(&self, instrument_id: Option<InstrumentId>) -> Vec<PositionStatusReport> {
         let ts = get_atomic_clock_realtime().get_time_ns();
         self.cache.borrow().positions_open(None, instrument_id.as_ref(), None, None, None).into_iter()
             .map(|p| PositionStatusReport::new(p.account_id, p.instrument_id, p.side, p.quantity, ts, ts, None, Some(p.id), Some(p.avg_px_open)))
@@ -162,7 +162,19 @@ impl LiveNodeContext {
         Ok(Some(status))
     }
 
-    pub(super) async fn query_fills(&self, scope: Option<InstrumentId>, start: Option<u64>, end: Option<u64>) -> Result<Vec<FillReport>, CommandError> {
+    pub async fn query_funding_history(
+        &self, instrument: Option<&InstrumentAny>, start: Option<u64>, end: Option<u64>,
+    ) -> Result<Vec<velo_command::protocol::FundingPayment>, CommandError> {
+        let rows = venue_query(
+            self.require_adapter()?.query_funding_history(instrument, start, end),
+            "exchange_query_timeout", "Funding query timed out",
+        ).await?;
+        Ok(rows.into_iter().map(|r| velo_command::protocol::FundingPayment {
+            ts_ms: r.ts_ms, amount: r.amount, position_size: r.position_size, funding_rate: r.funding_rate,
+        }).collect())
+    }
+
+    pub async fn query_fills(&self, scope: Option<InstrumentId>, start: Option<u64>, end: Option<u64>) -> Result<Vec<FillReport>, CommandError> {
         if !self.live_execution_enabled { return Ok(self.query_fills_from_cache(scope, start, end)); }
         let mut rows = venue_query(self.require_adapter()?.query_fills(scope, start, end), "exchange_query_timeout", "Fill query timed out").await?;
         for fill in &rows { self.check_account_row(fill.account_id, fill.instrument_id, scope)?; }

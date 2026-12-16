@@ -1268,23 +1268,40 @@ impl HyperliquidExecutionClient {
 
     async fn start_scheduled_cancel(&self) -> anyhow::Result<()> {
         let Some(timeout_secs) = self.config.scheduled_cancel_timeout_secs else {
+            self.velo_gates.dms_armed.store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         };
 
         let timeout = Duration::from_secs(timeout_secs);
         let refresh_interval = timeout / 3;
-        refresh_scheduled_cancel(&self.http_client, self.clock, timeout, refresh_interval)
-            .await
-            .context("failed to arm Hyperliquid scheduled cancellation")?;
+        if let Err(err) =
+            refresh_scheduled_cancel(&self.http_client, self.clock, timeout, refresh_interval).await
+        {
+            if is_dms_volume_threshold_error(&err) {
+                self.velo_gates.dms_armed.store(false, std::sync::atomic::Ordering::Release);
+                log::warn!(
+                    "Hyperliquid rejected scheduledCancel (DMS) due to account volume threshold; \
+                     continuing without DMS: {err:#}"
+                );
+                return Ok(());
+            }
+            return Err(err).context("failed to arm Hyperliquid scheduled cancellation");
+        }
+        self.velo_gates.dms_armed.store(true, std::sync::atomic::Ordering::Release);
 
         let http_client = self.http_client.clone();
         let ws_client = self.ws_client.clone();
         let clock = self.clock;
         let cancellation = self.session_tasks.cancellation_token();
+        let rearm = self.velo_gates.dms_rearm.clone();
         self.session_tasks.spawn(async move {
-            run_scheduled_cancel_refresh(refresh_interval, &cancellation, &ws_client, || {
-                refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval)
-            })
+            run_scheduled_cancel_refresh(
+                refresh_interval,
+                &cancellation,
+                &ws_client,
+                &rearm,
+                || refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval),
+            )
             .await;
         })?;
 
@@ -2076,8 +2093,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
 
+        let children_are_native_triggers = hyperliquid_orders.len() > 1
+            && hyperliquid_orders[1..]
+                .iter()
+                .all(|req| matches!(req.kind, HyperliquidExchangeOrderKind::Trigger { .. }));
         let (submission_grouping, staged_children) =
-            if grouping == HyperliquidExchangeGrouping::NormalTpsl {
+            if grouping == HyperliquidExchangeGrouping::NormalTpsl && !children_are_native_triggers {
+                // Only stage non-trigger children (e.g. plain Limit TP) that Hyperliquid
+                // `normalTpsl` rejects; native trigger TP/SL brackets are submitted atomically.
                 let parent = valid_orders.remove(0);
                 let parent_request = hyperliquid_orders.remove(0);
                 let children = valid_orders
@@ -3156,7 +3179,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         log::info!("Disconnecting Hyperliquid execution client");
 
-        let disarm_dms = self.config.scheduled_cancel_timeout_secs.is_some() && self.core.is_connected();
+        let disarm_dms = self.velo_gates.dms_armed.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && self.core.is_connected();
         self.velo_gates.mark_disconnected();
         self.begin_session_shutdown();
         if disarm_dms {
@@ -4397,6 +4421,7 @@ impl HyperliquidExecutionClient {
 
                             let recovery_generation = velo_gates.recovery.state().generation;
                             let connection = velo_gates.connection.state();
+                            velo_gates.dms_rearm.notify_one();
                             spawn_reconnect_recovery(
                                 &ws_client,
                                 &http_client,
@@ -4457,10 +4482,21 @@ fn emit_account_state(
     Ok(())
 }
 
+fn is_dms_volume_threshold_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("enough volume")
+        || (msg.contains("volume")
+            && (msg.contains("scheduled cancel")
+                || msg.contains("schedulecancel")
+                || msg.contains("1000000")
+                || msg.contains("1,000,000")))
+}
+
 async fn run_scheduled_cancel_refresh<F>(
     refresh_interval: Duration,
     cancellation: &CancellationToken,
     ws_client: &HyperliquidWebSocketClient,
+    rearm: &tokio::sync::Notify,
     mut refresh: impl FnMut() -> F,
 ) where
     F: Future<Output = anyhow::Result<()>>,
@@ -4475,6 +4511,7 @@ async fn run_scheduled_cancel_refresh<F>(
         tokio::select! {
             biased;
             () = cancellation.cancelled() => break,
+            () = rearm.notified() => {}
             _ = interval.tick() => {}
         }
 
@@ -6835,7 +6872,8 @@ mod tests {
 
         tokio::time::pause();
 
-        let refresh = run_scheduled_cancel_refresh(interval, &cancellation, &ws_client, || async {
+        let rearm = tokio::sync::Notify::new();
+        let refresh = run_scheduled_cancel_refresh(interval, &cancellation, &ws_client, &rearm, || async {
             let current = attempt.get() + 1;
             attempt.set(current);
             attempts.send(current).unwrap();

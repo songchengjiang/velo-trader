@@ -263,9 +263,10 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         mounted.push(MountedBacktestStrategy { strategy_id, handler: MountedHandler::Factory(Box::new(factory)), telemetry: BridgeTelemetry::default() });
     }
 
+    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 { 0 } else { args.latency_ms };
     let run_cfg = BacktestRunConfig {
         job_id: 1, trader_id: TraderId::from("TRADER-BT"), venue, parquet_path: path, from_ms: from, to_ms: to,
-        initial_balance, latency_ms: args.latency_ms, mode: BacktestRunMode::Batch { chunk_frames: args.chunk_frames }, risk_gate, strategies: mounted,
+        initial_balance, latency_ms: bridge_latency_ms, mode: BacktestRunMode::Batch { chunk_frames: args.chunk_frames }, risk_gate, strategies: mounted,
     };
     let mut handle = match dataset.clone() {
         Some(ds) => BacktestHostHandle::spawn_with_options(sim_venue, ds, run_cfg, Arc::clone(&stop_flag), args.return_bucket_ms),

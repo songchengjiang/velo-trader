@@ -11,7 +11,8 @@ use velo_command::{
     strategy_wire::{AsyncWireReader, AsyncWireWriter, Session, StepBatch, WireError, WireReply, WireRequest, WireTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
-    backtest_strategy_core::{BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver, bounded_message, rejections_to_order_denied},
+    backtest_strategy_core::{BacktestStrategyCore, MarketResolver, answer_backtest_query_with_risk, bounded_message, rejections_to_order_denied},
+    risk_gate::RiskAdmissionGate,
     role_gate::RoleGate,
     strategy_staging::StagedStrategy,
 };
@@ -28,9 +29,11 @@ fn shutting_down_err() -> io::Error { io::Error::new(io::ErrorKind::Interrupted,
 
 async fn write_query_reply(
     writer: &mut AsyncWireWriter<WriteHalf<LocalConnection>>,
-    id: u32, instruments: &[InstrumentAny], resolver: Option<&MarketResolver>, query: StrategyQuery, cache: Option<&Cache>,
+    id: u32, instruments: &[InstrumentAny], resolver: Option<&MarketResolver>,
+    risk_gate: Option<&RiskAdmissionGate>, query: StrategyQuery, cache: Option<&Cache>,
 ) -> io::Result<()> {
-    let result = match answer_backtest_query_with_resolver(instruments, query, cache, resolver.map(AsRef::as_ref)) {
+    let risk_status = risk_gate.map(RiskAdmissionGate::status);
+    let result = match answer_backtest_query_with_risk(instruments, query, cache, resolver.map(AsRef::as_ref), risk_status.as_ref()) {
         Ok(data) => StrategyQueryResult::Ok { data },
         Err(error) => StrategyQueryResult::Error { error },
     };
@@ -51,9 +54,17 @@ struct SubprocessWireHost {
     instruments: Vec<InstrumentAny>,
     role_gate: Option<RoleGate>,
     market_resolver: Option<MarketResolver>,
+    risk_gate: Option<Arc<RiskAdmissionGate>>,
 }
 
-type WireParts<'a> = (&'a tokio::runtime::Runtime, &'a mut SubprocessWireConn, &'a [InstrumentAny], Option<&'a RoleGate>, Option<&'a MarketResolver>);
+type WireParts<'a> = (
+    &'a tokio::runtime::Runtime,
+    &'a mut SubprocessWireConn,
+    &'a [InstrumentAny],
+    Option<&'a RoleGate>,
+    Option<&'a MarketResolver>,
+    Option<&'a RiskAdmissionGate>,
+);
 
 enum WireSend<'a> {
     Request(&'a WireRequest),
@@ -64,7 +75,7 @@ impl SubprocessWireHost {
     fn wire_parts(&mut self) -> io::Result<WireParts<'_>> {
         let rt = self.runtime.as_ref().ok_or_else(|| io::Error::other("Strategy wire runtime is closed"))?;
         let conn = self.inner.as_mut().ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
-        Ok((rt, conn, &self.instruments, self.role_gate.as_ref(), self.market_resolver.as_ref()))
+        Ok((rt, conn, &self.instruments, self.role_gate.as_ref(), self.market_resolver.as_ref(), self.risk_gate.as_deref()))
     }
 
     fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>, cancel: Option<&StartupCancel>) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
@@ -80,9 +91,9 @@ impl SubprocessWireHost {
             self.abort_and_reap_child();
             return Err(shutting_down_err());
         }
-        type ExchangeOutcome = Result<io::Result<(Vec<WireTradeAction>, Vec<String>)>, ()>;
+        type ExchangeOutcome = Result<io::Result<(Vec<WireTradeAction>, Vec<String>)>, bool>;
         let outcome: ExchangeOutcome = {
-            let (rt, conn, instruments, role_gate, resolver) = self.wire_parts()?;
+            let (rt, conn, instruments, role_gate, resolver, risk_gate) = self.wire_parts()?;
             let is_start = matches!(payload, WireSend::Request(WireRequest::Start { .. }));
             rt.block_on(async move {
                 let exchange = async {
@@ -100,48 +111,66 @@ impl SubprocessWireHost {
                             WireReply::Warmed(aliases) => {
                                 if let Some(gate) = role_gate { gate.warmed(aliases); }
                             }
-                            WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, query, cache).await?,
+                            WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, risk_gate, query, cache).await?,
                             WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
                                 return Err(io::Error::other("Unexpected control reply during callback"));
                             }
                         }
                     }
                 };
+                let timed = timeout(CALLBACK_TIMEOUT, exchange);
                 match cancel {
-                    Some(cancel) => tokio::select! { biased; _ = cancel.cancelled() => Err(()), res = exchange => Ok(res) },
-                    None => Ok(exchange.await),
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(false),
+                        res = timed => res.map_err(|_| true),
+                    },
+                    None => timed.await.map_err(|_| true),
                 }
             })
         };
         match outcome {
             Ok(res) => res,
-            Err(()) => { self.abort_and_reap_child(); Err(shutting_down_err()) }
+            Err(false) => { self.abort_and_reap_child(); Err(shutting_down_err()) }
+            Err(true) => {
+                self.abort_and_reap_child();
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out"))
+            }
         }
     }
 
     fn exchange_update_params(&mut self, updates: BTreeMap<String, Value>, expected_version: Option<u64>, cache: Option<&Cache>) -> io::Result<Result<ParamUpdateResult, CommandError>> {
-        let (rt, conn, instruments, role_gate, resolver) = self.wire_parts()?;
-        rt.block_on(async move {
-            conn.writer.write_request(&WireRequest::UpdateParams { updates, expected_version }).await.map_err(io::Error::other)?;
-            loop {
-                let reply = conn.reader.read_reply().await.map_err(io::Error::other)?
-                    .ok_or_else(|| io::Error::other("Strategy host exited during param update"))?;
-                match reply {
-                    WireReply::ParamsUpdated { version, params, logs } => return Ok(Ok((version, params, logs))),
-                    WireReply::Failed { message } => {
-                        if is_fatal_guard_fault(&message) || matches!(conn.child.try_wait(), Ok(Some(_))) {
-                            return Err(io::Error::other(message));
+        let timed = {
+            let (rt, conn, instruments, role_gate, resolver, risk_gate) = self.wire_parts()?;
+            rt.block_on(timeout(CALLBACK_TIMEOUT, async move {
+                conn.writer.write_request(&WireRequest::UpdateParams { updates, expected_version }).await.map_err(io::Error::other)?;
+                loop {
+                    let reply = conn.reader.read_reply().await.map_err(io::Error::other)?
+                        .ok_or_else(|| io::Error::other("Strategy host exited during param update"))?;
+                    match reply {
+                        WireReply::ParamsUpdated { version, params, logs } => return Ok(Ok((version, params, logs))),
+                        WireReply::Failed { message } => {
+                            if is_fatal_guard_fault(&message) || matches!(conn.child.try_wait(), Ok(Some(_))) {
+                                return Err(io::Error::other(message));
+                            }
+                            return Ok(Err(classify_param_error(message)));
                         }
-                        return Ok(Err(classify_param_error(message)));
+                        WireReply::Warmed(aliases) => {
+                            if let Some(gate) = role_gate { gate.warmed(aliases); }
+                        }
+                        WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, risk_gate, query, cache).await?,
+                        _ => return Err(io::Error::other("Unexpected reply during replay param update")),
                     }
-                    WireReply::Warmed(aliases) => {
-                        if let Some(gate) = role_gate { gate.warmed(aliases); }
-                    }
-                    WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, query, cache).await?,
-                    _ => return Err(io::Error::other("Unexpected reply during replay param update")),
                 }
+            }))
+        };
+        match timed {
+            Ok(res) => res,
+            Err(_) => {
+                self.abort_and_reap_child();
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Strategy parameter update timed out"))
             }
-        })
+        }
     }
 
     fn abort_and_reap_child(&mut self) {
@@ -199,7 +228,7 @@ impl SubprocessBacktestStepHandler {
     pub(super) fn spawn_and_start_with_controls(
         executable: &Path, environment: Environment, staged: StagedStrategy, strategy_id: StrategyId,
         instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>,
-        market_resolver: Option<MarketResolver>, pending_limit: usize,
+        market_resolver: Option<MarketResolver>, risk_gate: Option<Arc<RiskAdmissionGate>>, pending_limit: usize,
         pre_spawned: Option<(tokio::runtime::Runtime, WireHostHandshake)>,
         status_tx: watch::Sender<StrategyStatus>, paused: Arc<AtomicBool>,
         cancel: Option<Arc<StartupCancel>>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
@@ -228,7 +257,7 @@ impl SubprocessBacktestStepHandler {
             runtime.block_on(kill_child(&mut handshake.child));
             return Err(shutting_down_err());
         }
-        Self::finish_start_inner(staged, runtime, handshake, strategy_id, instruments, roles, market_resolver, status_tx, paused, cancel.as_deref(), control_rx)
+        Self::finish_start_inner(staged, runtime, handshake, strategy_id, instruments, roles, market_resolver, risk_gate, status_tx, paused, cancel.as_deref(), control_rx)
     }
 
     #[cfg(test)]
@@ -238,15 +267,16 @@ impl SubprocessBacktestStepHandler {
         strategy_id: StrategyId, instrument: InstrumentAny, status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>, cancel: Option<&StartupCancel>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
-        Self::finish_start_inner(staged, runtime, handshake, strategy_id, vec![instrument], Vec::new(), None, status_tx, paused, cancel, None)
+        Self::finish_start_inner(staged, runtime, handshake, strategy_id, vec![instrument], Vec::new(), None, None, status_tx, paused, cancel, None)
     }
 
     #[expect(clippy::too_many_arguments)]
     fn finish_start_inner(
         staged: StagedStrategy, runtime: tokio::runtime::Runtime, handshake: WireHostHandshake,
         strategy_id: StrategyId, instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>,
-        market_resolver: Option<MarketResolver>, status_tx: watch::Sender<StrategyStatus>,
-        paused: Arc<AtomicBool>, cancel: Option<&StartupCancel>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
+        market_resolver: Option<MarketResolver>, risk_gate: Option<Arc<RiskAdmissionGate>>,
+        status_tx: watch::Sender<StrategyStatus>, paused: Arc<AtomicBool>,
+        cancel: Option<&StartupCancel>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
         let primary_id = instruments[0].id();
         let extra_instruments: Vec<InstrumentId> = instruments.iter().skip(1).map(Instrument::id).collect();
@@ -319,6 +349,7 @@ impl SubprocessBacktestStepHandler {
             instruments: ordered_instruments.clone(),
             role_gate: role_gate.clone(),
             market_resolver: market_resolver.clone(),
+            risk_gate,
         };
         let core = BacktestStrategyCore::new_multi(strategy_id, ordered_instruments)
             .with_role_gate(role_gate)
@@ -337,8 +368,9 @@ impl SubprocessBacktestStepHandler {
             handler.host.abort_and_reap_child();
             return Err(shutting_down_err());
         }
+        let keeps_candle = !subs.bar_types.is_empty();
         handler.core.set_startup_commands(start_cmds);
-        handler.core.publish_status(&handler.status_tx, start_logs, |s| s.candle_interval = None);
+        handler.core.publish_status(&handler.status_tx, start_logs, |s| if !keeps_candle { s.candle_interval = None; });
 
         Ok((handler, subs))
     }

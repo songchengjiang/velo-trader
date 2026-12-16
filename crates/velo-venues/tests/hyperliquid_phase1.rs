@@ -1155,3 +1155,108 @@ async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expi
     h.client.disconnect().await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
+    use nautilus_model::{
+        enums::{ContingencyType, TriggerType},
+        identifiers::OrderListId,
+        orders::{MarketIfTouchedOrder, OrderList, StopMarketOrder},
+    };
+
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let (seen_tx, mut seen_rx) = mpsc::channel::<Value>(2);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+
+        let payload = next_ws_post(&mut socket).await;
+        seen_tx.send(payload.clone()).await.unwrap();
+        send_post_ok(
+            &mut socket,
+            &payload["id"],
+            json!({
+                "type": "order",
+                "data": {"statuses": [
+                    {"resting": {"oid": 801}},
+                    {"resting": {"oid": 802}},
+                    {"resting": {"oid": 803}},
+                ]}
+            }),
+        )
+        .await;
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 16, 10, true, None).await;
+    let btc = btc_perp_instrument();
+
+    let (tid, sid, ol_id) = (
+        TraderId::from("TRADER-001"),
+        StrategyId::from("VELO-MANUAL-001"),
+        OrderListId::from("OL-TPSL-1"),
+    );
+    let (cid_entry, cid_tp, cid_sl) = (
+        ClientOrderId::from("TPSL-ENTRY"),
+        ClientOrderId::from("TPSL-TP"),
+        ClientOrderId::from("TPSL-SL"),
+    );
+    let entry = OrderAny::Limit(LimitOrder::new(
+        tid, sid, btc.id(), cid_entry, OrderSide::Buy, Quantity::from("0.01"), Price::from("49000"),
+        TimeInForce::Gtc, None, false, false, false, None, None, None,
+        Some(ContingencyType::Oto), Some(ol_id), Some(vec![cid_tp, cid_sl]), None,
+        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+    ));
+    let tp = OrderAny::MarketIfTouched(MarketIfTouchedOrder::new(
+        tid, sid, btc.id(), cid_tp, OrderSide::Sell, Quantity::from("0.01"), Price::from("55000"),
+        TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None,
+        Some(ContingencyType::Oco), Some(ol_id), Some(vec![cid_sl]), Some(cid_entry),
+        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+    ));
+    let sl = OrderAny::StopMarket(StopMarketOrder::new(
+        tid, sid, btc.id(), cid_sl, OrderSide::Sell, Quantity::from("0.01"), Price::from("45000"),
+        TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None, None,
+        Some(ContingencyType::Oco), Some(ol_id), Some(vec![cid_tp]), Some(cid_entry),
+        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+    ));
+    let list = OrderList::new(
+        ol_id, btc.id(), sid,
+        vec![cid_entry, cid_tp, cid_sl],
+        UnixNanos::from(1),
+    );
+    {
+        let mut cache = h.cache.borrow_mut();
+        for o in [&entry, &tp, &sl] {
+            cache.add_order(o.clone(), None, None, false).unwrap();
+        }
+        cache.add_order_list(list.clone()).unwrap();
+    }
+    h.client
+        .submit_order_list(SubmitOrderList::new(
+            tid, None, sid, list,
+            vec![entry.init_event().clone(), tp.init_event().clone(), sl.init_event().clone()],
+            None, None, None, UUID4::new(), UnixNanos::from(1), None,
+        ))
+        .unwrap();
+
+    let posted = timeout(Duration::from_secs(3), seen_rx.recv())
+        .await
+        .expect("timed out waiting for native normalTpsl WS post")
+        .unwrap();
+    let action = &posted["request"]["payload"]["action"];
+    assert_eq!(action["type"], "order", "{posted}");
+    assert_eq!(action["grouping"], "normalTpsl", "must submit native normalTpsl atomically: {action}");
+    let orders = action["orders"].as_array().unwrap();
+    assert_eq!(orders.len(), 3, "entry + tp + sl must all be in one atomic normalTpsl batch: {action}");
+    assert_eq!(orders[0]["r"], false, "entry must be non-reduce-only: {orders:?}");
+    assert_eq!(orders[1]["r"], true, "TP child must be reduce-only: {orders:?}");
+    assert_eq!(orders[1]["t"]["trigger"]["tpsl"], "tp", "{orders:?}");
+    assert_eq!(orders[2]["r"], true, "SL child must be reduce-only: {orders:?}");
+    assert_eq!(orders[2]["t"]["trigger"]["tpsl"], "sl", "{orders:?}");
+
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
+}

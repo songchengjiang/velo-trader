@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+
 # 行情、策略与回测详细设计
 
 Velo 在命令行完整覆盖 Hyperliquid 市场目录查询、四类行情订阅、基于 `crates/velo-ts-runtime` 与 `apps/velo-runner` 的 TypeScript 策略与指标运行时，以及基于共享 `crates/velo-engine` 与 Nautilus `BacktestEngine` 的无头多核并行回测（`velo backtest run` / `velo-runner run`）与 `velod` 托管的倍速交互回放（`replay`）。[模块总览](README.md) · [运行时升级设计](strategy-runtime-v2.md) · [原架构与范围](../velo_v2_0.md)

@@ -127,6 +127,7 @@ enum Deferred {
     Submit(Vec<OrderAny>, Option<PositionId>, Option<Params>, bool),
     Cancel(ClientOrderId),
     CancelAll,
+    Modify(ClientOrderId, Option<Quantity>, Option<Price>, Option<Price>),
 }
 
 #[derive(Default)]
@@ -280,6 +281,10 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.try_register_modify(cid)?;
+        if self.replay.is_some() {
+            self.enqueue(order.instrument_id(), Deferred::Modify(cid, quantity, price, trigger_price))?;
+            return Ok(rx);
+        }
         if let Err(err) = Strategy::modify_order(self, cid, quantity, price, trigger_price, client_id, None) {
             self.waiters.cancel_modify(&cid);
             return Err(err);
@@ -344,6 +349,11 @@ impl DataActor for VeloManualDesk {
                     }
                 }
                 Deferred::CancelAll => Strategy::cancel_all_orders(self, id, None, None, false, None)?,
+                Deferred::Modify(cid, qty, price, trigger_price) => {
+                    if let Err(e) = Strategy::modify_order(self, cid, qty, price, trigger_price, None, None) {
+                        self.waiters.resolve_modify(&cid, ManualActionAck::Rejected(e.to_string()));
+                    }
+                }
             }
         }
         Ok(())

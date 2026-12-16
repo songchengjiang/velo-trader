@@ -91,17 +91,25 @@ impl Dataset {
     #[must_use]
     pub fn catalog(&self) -> &Arc<Catalog> { &self.catalog }
 
-    pub fn seek(&mut self, from_ms: u64) -> Result<()> {
-        ensure!(from_ms < self.to, "seek timestamp must be before dataset end ({})", self.to);
-        let data_from = from_ms.checked_sub(self.warmup_ms).ok_or_else(|| anyhow::anyhow!("invalid warmup"))?;
-        self.catalog.validate_coverage(data_from.try_into()?, self.to.try_into()?, &self.required, self.verify_hash)?;
-        self.from = from_ms;
+    pub fn set_window(&mut self, from_ms: Option<u64>, to_ms: Option<u64>) -> Result<()> {
+        let next_from = from_ms.unwrap_or(self.from);
+        let next_to = to_ms.unwrap_or(self.to);
+        ensure!(next_from < next_to, "empty trading window: from ({next_from}) must be before to ({next_to})");
+        let data_from = next_from.checked_sub(self.warmup_ms).ok_or_else(|| anyhow::anyhow!("invalid warmup"))?;
+        self.catalog.validate_coverage(data_from.try_into()?, next_to.try_into()?, &self.required, self.verify_hash)?;
+        self.from = next_from;
+        self.to = next_to;
         self.data_from = data_from;
         Ok(())
     }
 
+    pub fn seek(&mut self, from_ms: u64) -> Result<()> {
+        self.set_window(Some(from_ms), None)
+    }
+
     pub fn decode_all_batches(&self, chunk_frames: usize) -> Result<(Vec<BacktestDataBatch>, Vec<BacktestDataBatch>)> {
-        let merge = self.catalog.open_with_options(self.data_from.try_into()?, self.to.try_into()?, &self.required, self.verify_hash)?;
+        // Shards were already verified in `Dataset::load_with_options` when `verify_hash == true`.
+        let merge = self.catalog.open_with_options(self.data_from.try_into()?, self.to.try_into()?, &self.required, false)?;
         let mut stream = Stream { merge, from: self.from, chunk: chunk_frames.max(1), pending: VecDeque::new(), lookahead: None };
         let (mut warmup, mut active) = (Vec::new(), Vec::new());
         while let Some(b) = stream.next_warmup_batch()? { warmup.push(b); }

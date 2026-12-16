@@ -87,21 +87,29 @@ impl OrderPlanner {
     pub fn plan_command(command: &Command, ctx: &PlanContext<'_>) -> Result<PlannedSubmission, CommandError> {
         let canonical = command.clone().canonicalize();
         match &canonical {
-            Command::Market { side, amount, slippage_bps, reduce_only, ttl_ms, .. } => {
-                Self::plan_market(ctx, side_to_nautilus(*side), *amount, *slippage_bps, *reduce_only, EntryOpts::ttl(*ttl_ms))
+            Command::Market { side, amount, slippage_bps, reduce_only, sl, tp, ttl_ms, .. } => {
+                let (sl_s, tp_s) = (sl.map(|d| d.to_string()), tp.map(|d| d.to_string()));
+                let opts = EntryOpts { ttl_ms: *ttl_ms, explicit_cid: None, sl: sl_s.as_deref(), tp: tp_s.as_deref() };
+                Self::plan_market(ctx, side_to_nautilus(*side), *amount, *slippage_bps, *reduce_only, opts)
             }
-            Command::Limit { side, amount, price, tif, post_only, reduce_only, ttl_ms, .. } => {
+            Command::Limit { side, amount, price, tif, post_only, reduce_only, sl, tp, ttl_ms, .. } => {
                 let (order_tif, po) = match (tif, *post_only) {
-                    (Some(Tif::Ioc), _) => (TimeInForce::Ioc, false),
+                    (Some(Tif::Ioc), true) => return Err(invalid("--post-only cannot be combined with --tif ioc")),
+                    (Some(Tif::Ioc), false) => (TimeInForce::Ioc, false),
                     (Some(Tif::Alo), _) => (TimeInForce::Gtc, true),
                     (Some(Tif::Gtc) | None, po) => (TimeInForce::Gtc, po),
                 };
-                Self::plan_limit(ctx, side_to_nautilus(*side), *amount, *price, (order_tif, po, *reduce_only), EntryOpts::ttl(*ttl_ms))
+                let (sl_s, tp_s) = (sl.map(|d| d.to_string()), tp.map(|d| d.to_string()));
+                let opts = EntryOpts { ttl_ms: *ttl_ms, explicit_cid: None, sl: sl_s.as_deref(), tp: tp_s.as_deref() };
+                Self::plan_limit(ctx, side_to_nautilus(*side), *amount, *price, (order_tif, po, *reduce_only), opts)
             }
-            Command::Stop { side, amount, trigger, limit, reduce_only, .. } => {
-                Self::plan_trigger(ctx, side_to_nautilus(*side), *amount, (*trigger, *limit, true), *reduce_only, None, None)
+            Command::Stop { side, amount, trigger, limit, reduce_only, ttl_ms, .. } => {
+                Self::plan_trigger(ctx, side_to_nautilus(*side), *amount, (*trigger, *limit, true), *reduce_only, *ttl_ms, None)
             }
-            Command::Close { amount, .. } => Self::plan_close(ctx, *amount, None, None),
+            Command::Take { side, amount, trigger, limit, reduce_only, ttl_ms, .. } => {
+                Self::plan_trigger(ctx, side_to_nautilus(*side), *amount, (*trigger, *limit, false), *reduce_only, *ttl_ms, None)
+            }
+            Command::Close { amount, ttl_ms, .. } => Self::plan_close(ctx, *amount, *ttl_ms, None),
             _ => Err(CommandError::new("unsupported_command", "Command is not a standard order submission")),
         }
     }
@@ -360,9 +368,6 @@ struct EntryOpts<'a> {
     explicit_cid: Option<&'a str>,
     sl: Option<&'a str>,
     tp: Option<&'a str>,
-}
-impl EntryOpts<'_> {
-    const fn ttl(ttl_ms: Option<u64>) -> Self { Self { ttl_ms, explicit_cid: None, sl: None, tp: None } }
 }
 
 struct PlannedTpsl {

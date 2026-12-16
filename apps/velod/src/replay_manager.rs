@@ -3,16 +3,21 @@
 use std::{path::{Path, PathBuf}, sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}}};
 
 use nautilus_model::{identifiers::{InstrumentId, StrategyId, TraderId, Venue}, instruments::{Instrument, InstrumentAny}, types::{Currency, Money}};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use tokio::sync::Mutex;
 use velo_command::{
-    command::{Command, QueryTarget, ReplayCmd, RiskCmd},
-    protocol::{BookLevel, BookSnapshotResult, CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, RecoveryState, RecoveryStatus, ReplayState, ReplayStatus},
+    command::{Command, QueryTarget, ReplayCmd, ReplayLoadArgs, RiskCmd},
+    protocol::{
+        BookLevel, BookSnapshotResult, CloseBatchOutcome, CommandError, CommandResult, Environment,
+        ExchangeResult, InstrumentPage, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary,
+        NukeReport, NukeResidualPosition, NukeScope, NukeTaskState, RecoveryState, RecoveryStatus,
+        ReplayState, ReplayStatus,
+    },
 };
 use velo_replay::{Catalog, ReplayReader, run::Dataset};
 use velo_storage::PersistedRiskConfig;
 use velo_venues::HyperliquidAdapter;
-use velo_venues_core::default_decoder_for_venue;
+use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 use velod::{
     backtest_host::{BacktestHostHandle, BacktestRunConfig, BacktestRunMode, BacktestRunStatus, BacktestSnapshot, MountedBacktestStrategy, MountedHandler, validate_historical_instrument},
     live_host::instrument_to_info,
@@ -23,7 +28,7 @@ use crate::reporting::{Report, Reports};
 const DEFAULT_INITIAL_BALANCE_USDC: &str = "10000 USDC";
 
 #[derive(Clone, Debug)]
-struct ConfiguredInput { path: PathBuf, from_ms: u64, to_ms: u64, speed: Decimal, latency_ms: u64 }
+struct ConfiguredInput { path: PathBuf, from_ms: u64, to_ms: u64, speed: Decimal, latency_ms: u64, sim: SimExecutionParams }
 
 struct InnerState {
     input: Option<ConfiguredInput>,
@@ -51,11 +56,15 @@ pub struct ReplayJobManager {
 }
 
 impl ReplayJobManager {
+    #[cfg(test)]
     pub fn new(reports: Reports, max_order_notional: Option<Decimal>, max_market_exposure: Option<Decimal>) -> anyhow::Result<Self> {
+        Self::new_with_config(reports, PersistedRiskConfig { max_order_notional, max_market_exposure, ..Default::default() })
+    }
+
+    pub fn new_with_config(reports: Reports, risk_config: PersistedRiskConfig) -> anyhow::Result<Self> {
         let venue = HyperliquidAdapter::venue_id();
         let default_instrument = default_decoder_for_venue(venue)?.instrument().clone();
-        let cfg = PersistedRiskConfig { max_order_notional, max_market_exposure, ..Default::default() };
-        let risk_gate = Arc::new(RiskAdmissionGate::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?);
+        let risk_gate = Arc::new(RiskAdmissionGate::in_memory_with_config(risk_config).map_err(anyhow::Error::msg)?);
         Ok(Self {
             venue, reports, risk_gate, default_instrument,
             dataset: RwLock::default(), transition: Mutex::new(()), next_job_id: AtomicU64::new(1),
@@ -88,6 +97,7 @@ impl ReplayJobManager {
     }
 
     pub fn has_catalog(&self) -> bool { self.dataset.read().unwrap().is_some() }
+    pub fn risk_gate(&self) -> Arc<RiskAdmissionGate> { Arc::clone(&self.risk_gate) }
 
     pub fn market_resolver(&self) -> Option<velo_engine_core::backtest_strategy_core::MarketResolver> {
         self.dataset.read().unwrap().as_ref().map(|ds| {
@@ -105,10 +115,23 @@ impl ReplayJobManager {
         Ok(())
     }
 
-    async fn load_input(
-        &self, path: &Path, from: Option<u64>, to: Option<u64>,
-        speed: Option<Decimal>, latency_ms: Option<u64>, balance: Option<Decimal>,
-    ) -> Result<ReplayStatus, CommandError> {
+    async fn load_input(&self, args: &ReplayLoadArgs) -> Result<ReplayStatus, CommandError> {
+        let (path, from, to, speed, latency_ms, cancel_latency_ms, balance) = (
+            args.path.as_path(), args.from, args.to, args.speed, args.latency_ms, args.cancel_latency_ms, args.balance,
+        );
+        let mut sim = SimExecutionParams::default();
+        if let Some(v) = args.leverage { sim.default_leverage = v; }
+        if let Some(v) = args.maker_fee { sim.maker_fee = v; }
+        if let Some(v) = args.taker_fee { sim.taker_fee = v; }
+        if let Some(v) = args.prob_fill_on_limit {
+            sim.prob_fill_on_limit = v.to_f64().filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                .ok_or_else(|| CommandError::new("invalid_input", "prob_fill_on_limit must be in [0, 1]"))?;
+        }
+        if let Some(v) = args.prob_slippage {
+            sim.prob_slippage = v.to_f64().filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                .ok_or_else(|| CommandError::new("invalid_input", "prob_slippage must be in [0, 1]"))?;
+        }
+        if let Some(v) = cancel_latency_ms { sim.latency_cancel_ms = v; }
         let is_parquet = path.is_file() && path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
         let _guard;
         let (loaded_ds, input, run_balance) = if is_parquet {
@@ -116,23 +139,26 @@ impl ReplayJobManager {
             if speed_val <= Decimal::ZERO { return Err(CommandError::new("invalid_replay_speed", "Replay speed must be positive")); }
             _guard = self.transition.lock().await;
             self.validate_input(path, from_ms, to_ms).await?;
-            (None, ConfiguredInput { path: path.to_path_buf(), from_ms, to_ms, speed: speed_val, latency_ms: latency_ms.unwrap_or(0) }, None)
+            (None, ConfiguredInput { path: path.to_path_buf(), from_ms, to_ms, speed: speed_val, latency_ms: latency_ms.unwrap_or(0), sim }, None)
         } else {
             _guard = self.transition.lock().await;
             let path_owned = path.to_owned();
             let (mut ds, mut input, run_bal) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let run = (!path_owned.is_dir()).then(|| velo_command::manifest::RunFile::load(&path_owned).map_err(anyhow::Error::msg)).transpose()?;
                 let dir = run.as_ref().map_or(path_owned, |r| r.data_dir.clone());
-                let ds = Dataset::load(&dir, run.as_ref())?;
+                let mut ds = Dataset::load(&dir, run.as_ref())?;
+                if from.is_some() || to.is_some() { ds.set_window(from, to)?; }
                 let bal = run.as_ref().and_then(|r| r.balance).map(|d| Money::from_decimal_exact(d, Currency::USDC())).transpose()?;
-                let input = ConfiguredInput { path: dir, from_ms: ds.from, to_ms: ds.to, speed: Decimal::ONE, latency_ms: run.as_ref().map_or(0, |r| r.latency_ms) };
+                let input = ConfiguredInput {
+                    path: dir, from_ms: ds.from, to_ms: ds.to, speed: Decimal::ONE,
+                    latency_ms: run.as_ref().map_or(0, |r| r.latency_ms), sim,
+                };
                 Ok((ds, input, bal))
             }).await.map_err(|e| CommandError::new("replay_load_failed", e.to_string()))?
                 .map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
-            if let Some(f) = from { input.from_ms = f; ds.from = f; }
-            if let Some(t) = to { input.to_ms = t; ds.to = t; }
             if let Some(s) = speed { input.speed = s; }
             if let Some(l) = latency_ms { input.latency_ms = l; }
+            let _ = &mut ds;
             (Some(ds), input, run_bal)
         };
         let mut st = self.state.lock().await;
@@ -229,7 +255,7 @@ impl ReplayJobManager {
     pub async fn handle_replay(&self, command: &ReplayCmd) -> Result<ReplayStatus, CommandError> {
         match command {
             ReplayCmd::Status => Ok(self.current_replay_status().await),
-            ReplayCmd::Load { path, from, to, speed, latency_ms, balance } => self.load_input(path, *from, *to, *speed, *latency_ms, *balance).await,
+            ReplayCmd::Load(args) => self.load_input(args).await,
             ReplayCmd::Start => Ok(to_replay_status(&self.start_job().await?)),
             ReplayCmd::Pause => self.active_handle().await?.pause().await,
             ReplayCmd::Resume => self.active_handle().await?.resume().await,
@@ -243,10 +269,16 @@ impl ReplayJobManager {
                 Ok(self.current_replay_status().await)
             }
             ReplayCmd::Seek { ts_ms } => {
+                let active_paused = {
+                    let st = self.state.lock().await;
+                    match st.active_running() {
+                        Some(h) if h.backtest_status().state == ReplayState::Paused => Some(h),
+                        Some(_) => return Err(CommandError::new("replay_already_running", "Pause or stop the running replay before seeking")),
+                        None => None,
+                    }
+                };
+                if let Some(h) = active_paused { let _ = h.stop().await?; }
                 let mut st = self.state.lock().await;
-                if st.active_running().is_some() {
-                    return Err(CommandError::new("replay_already_running", "Stop the running replay before seeking"));
-                }
                 let input = st.input.as_mut().ok_or_else(|| CommandError::new("replay_input_required", "Load a dataset first with `replay load`"))?;
                 if *ts_ms >= input.to_ms {
                     return Err(CommandError::new("invalid_time_range", format!("Seek timestamp {ts_ms} must be before end timestamp {}", input.to_ms)));
@@ -255,6 +287,8 @@ impl ReplayJobManager {
                     ds.seek(*ts_ms).map_err(|e| CommandError::new("invalid_time_range", e.to_string()))?;
                 }
                 input.from_ms = *ts_ms;
+                st.active = None;
+                st.last_status = None;
                 drop(st);
                 Ok(self.current_replay_status().await)
             }
@@ -289,11 +323,12 @@ impl ReplayJobManager {
             mode: BacktestRunMode::Replay { speed: input.speed }, risk_gate: (*self.risk_gate).clone(),
             strategies, latency_ms: input.latency_ms,
         };
+        let sim_params = input.sim.clone();
         let handle = Arc::new(
             if let Some(ds) = self.dataset.read().unwrap().clone() {
-                velod::engine_adapters::simulated_venue_spec_for_hyperliquid(initial_balance)
+                velod::engine_adapters::simulated_venue_spec_for_hyperliquid_with_params(initial_balance, sim_params)
                     .and_then(|sim| BacktestHostHandle::spawn(sim, ds, run_cfg))
-            } else { velod::engine_adapters::spawn_backtest_host(decoder, run_cfg) }
+            } else { velod::engine_adapters::spawn_backtest_host_with_params(decoder, run_cfg, sim_params) }
             .map_err(|e| CommandError::new("replay_start_failed", e.to_string()))?,
         );
         let (initial_status, mut status_rx) = (handle.backtest_status(), handle.subscribe_status());
@@ -410,23 +445,19 @@ impl ReplayJobManager {
                         Some(sid) => self.risk_gate.clear_strategy_limits(sid)?,
                         None => self.risk_gate.clear_limits(None)?,
                     },
+                    RiskCmd::ResetDrawdown => self.risk_gate.reset_drawdown_watermarks()?,
                 };
                 result.exchange = Some(ExchangeResult::RiskStatus(status));
                 return Ok(result);
             }
-            Command::Nuke { symbol, .. } => {
-                let _ = self.risk_gate.set_paused(true, None)?;
-                if let Some(handle) = self.state.lock().await.active_running() {
-                    let inst = self.resolve_selection(symbol.as_deref(), instrument_query)?.map(|i| i.id().to_string());
-                    let _ = handle.execute_manual_command(Command::CancelAll { symbol: inst.clone() }, inst).await;
-                }
-                result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()));
+            Command::Nuke { force, symbol } => {
+                result.exchange = Some(ExchangeResult::Nuke(self.execute_nuke(*force, symbol.as_deref(), Vec::new()).await?));
                 return Ok(result);
             }
             Command::Query { target } => {
                 let _transition = self.transition.lock().await;
                 let selected = match target {
-                    QueryTarget::Instruments { .. } | QueryTarget::Status | QueryTarget::Risk => None,
+                    QueryTarget::Instruments { .. } | QueryTarget::Status | QueryTarget::Risk | QueryTarget::Order { .. } => None,
                     _ => self.resolve_selection(target.symbol(), instrument_query)?,
                 };
                 if selected.is_none() && matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. }) && self.has_catalog() {
@@ -503,11 +534,90 @@ impl ReplayJobManager {
         }
 
         let _guard = self.transition.lock().await;
-        let id = self.resolve_selection(canonical.explicit_symbol(), instrument_query)?
-            .ok_or_else(|| CommandError::new("instrument_required", "Select a replay instrument with `use <symbol>` or `--symbol`"))?.id();
+        let id = match &canonical {
+            Command::Close { all: true, symbol: None, .. } => None,
+            Command::CancelAll { symbol } => self
+                .resolve_selection(symbol.as_deref(), instrument_query)?
+                .map(|inst| inst.id().to_string()),
+            _ => Some(
+                self.resolve_selection(canonical.explicit_symbol(), instrument_query)?
+                    .ok_or_else(|| CommandError::new("instrument_required", "Select a replay instrument with `use <symbol>` or `--symbol`"))?
+                    .id()
+                    .to_string(),
+            ),
+        };
         let handle = self.active_handle().await?;
         drop(_guard);
-        handle.execute_manual_command(canonical, Some(id.to_string())).await
+        handle.execute_manual_command(canonical, id).await
+    }
+
+    pub async fn execute_nuke(
+        &self, force: bool, symbol: Option<&str>, frozen_participants: Vec<NukeParticipantSummary>,
+    ) -> Result<NukeReport, CommandError> {
+        let started_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let scope_inst = symbol.map(|s| self.resolve_instrument(s)).transpose()?;
+        let scope_str = scope_inst.as_ref().map(|i| i.id().to_string());
+        let _ = self.risk_gate.set_paused(true, None)?;
+        let (mut canceled_orders, mut close_attempts, mut residual_positions, mut failure_reasons) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        if let Some(handle) = self.state.lock().await.active_running() {
+            let _ = handle.execute_manual_command(Command::Halt, None).await;
+            match handle.execute_manual_command(Command::CancelAll { symbol: scope_str.clone() }, scope_str.clone()).await {
+                Ok(res) => {
+                    if let Some(ExchangeResult::CancelBatch(b)) = res.exchange {
+                        for item in b.items {
+                            canceled_orders.push(NukeOrderSummary {
+                                instrument: scope_str.clone().unwrap_or_else(|| "ALL".to_owned()),
+                                client_order_id: Some(item.order_id), venue_order_id: None, cloid: None,
+                                side: "unknown".to_owned(), quantity: Decimal::ZERO, filled_qty: Decimal::ZERO,
+                                status: format!("{:?}", item.status).to_ascii_lowercase(), message: item.message,
+                            });
+                        }
+                    }
+                }
+                Err(err) => failure_reasons.push(format!("cancel_all failed: {}", err.message)),
+            }
+            if force {
+                match handle.execute_manual_command(Command::Close { all: true, symbol: scope_str.clone(), amount: None, ttl_ms: None }, scope_str.clone()).await {
+                    Ok(res) => {
+                        if let Some(ExchangeResult::CloseBatch(b)) = res.exchange {
+                            for (idx, item) in b.items.into_iter().enumerate() {
+                                let inst_s = item.instrument.to_string();
+                                match item.outcome {
+                                    CloseBatchOutcome::Submitted(ord) => close_attempts.push(NukeCloseAttempt {
+                                        instrument: inst_s, action_id: format!("replay-close-{idx}"),
+                                        side: format!("{:?}", ord.order_side).to_ascii_lowercase(),
+                                        requested_qty: ord.quantity.as_decimal(), filled_qty: ord.filled_qty.as_decimal(),
+                                        status: format!("{:?}", ord.order_status).to_ascii_lowercase(),
+                                        venue_order_id: Some(ord.venue_order_id.to_string()), message: None,
+                                    }),
+                                    CloseBatchOutcome::Flat => {}
+                                    CloseBatchOutcome::Unknown(err) | CloseBatchOutcome::Failed(err) => {
+                                        failure_reasons.push(format!("close {inst_s} failed: {}", err.message));
+                                        close_attempts.push(NukeCloseAttempt {
+                                            instrument: inst_s.clone(), action_id: format!("replay-close-{idx}"),
+                                            side: "unknown".to_owned(), requested_qty: Decimal::ZERO, filled_qty: Decimal::ZERO,
+                                            status: "failed".to_owned(), venue_order_id: None, message: Some(err.message),
+                                        });
+                                        residual_positions.push(NukeResidualPosition { instrument: inst_s, side: "unknown".to_owned(), quantity: Decimal::ZERO, unattributed: false });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => failure_reasons.push(format!("close_all failed: {}", err.message)),
+                }
+            }
+        }
+        let finished_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        Ok(NukeReport {
+            task_id: format!("replay-nuke-{started_ms}"), account_id: format!("{}-001", self.venue),
+            state: if failure_reasons.is_empty() { NukeTaskState::CompletedLatched } else { NukeTaskState::HaltedForManualReview },
+            force_close_all: force, latched: true, created_at_ms: started_ms, updated_at_ms: finished_ms,
+            verified_at_ms: failure_reasons.is_empty().then_some(finished_ms),
+            scope: match &scope_str { Some(s) => NukeScope::Instrument { instrument: s.clone() }, None => NukeScope::All },
+            instrument_scope: scope_str,
+            frozen_participants, canceled_orders, close_attempts, residual_positions, failure_reasons,
+        })
     }
 
     pub fn shutdown_nonblocking(&self) {
@@ -631,7 +741,7 @@ mod tests {
                         "time_unit":"ms","path":"book.parquet","sha256":hash}]
                 }]});
                 std::fs::write(dir.path().join("catalog.json"), doc.to_string()).unwrap();
-                mgr.load_input(dir.path(), None, None, None, None, None)
+                mgr.load_input(&ReplayLoadArgs { path: dir.path().to_path_buf(), ..Default::default() })
                     .await
                     .unwrap();
                 mgr.handle_replay(&ReplayCmd::Start).await.unwrap();

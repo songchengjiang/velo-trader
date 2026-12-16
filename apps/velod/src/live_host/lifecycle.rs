@@ -66,8 +66,18 @@ fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscri
                 client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
             }));
         }
-        OrderEventAny::Denied(e) => risk.on_order_denied(&e.client_order_id),
-        OrderEventAny::Expired(e) => risk.on_order_expired(&e.client_order_id),
+        OrderEventAny::Denied(e) => {
+            risk.on_order_denied(&e.client_order_id);
+            audit.record(AuditRecord::now(AuditEvent::OrderRejected {
+                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
+            }));
+        }
+        OrderEventAny::Expired(e) => {
+            risk.on_order_expired(&e.client_order_id);
+            audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
+                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: Some("expired".to_owned()),
+            }));
+        }
         OrderEventAny::Updated(e) => {
             let rem = cache.borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
             risk.on_order_updated(&e.client_order_id, e.price, rem);
@@ -164,7 +174,11 @@ fn spawn_ready_watcher(
                             match res { Some(true) => break, None => None, Some(false) => Some(fut) }
                         }
                     } else { None };
-                    if let Some((gate, generation)) = recovery_lease { gate.open(generation); }
+                    if !ready_ctx.risk_gate.reconcile_blocking()
+                        && let Some((gate, generation)) = recovery_lease
+                    {
+                        gate.open(generation);
+                    }
                     if let Some(tx) = &initial_ready_tx { let _ = tx.send(true); }
                     if let Some(fut) = pending_reconcile.take() {
                         let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, _ = fut => false };
@@ -178,6 +192,11 @@ fn spawn_ready_watcher(
                             if cancelled || is_stopping(ready_ctx.node_handle.state()) { break; }
                             let attempt = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => None, res = ready_ctx.reconcile_account_recovery_if_needed() => Some(res) };
                             match attempt { None | Some(Ok(())) => break, Some(Err(_)) => backoff = (backoff * 2).min(Duration::from_secs(2)) }
+                        }
+                        if !ready_ctx.risk_gate.reconcile_blocking()
+                            && let Some((gate, generation)) = recovery_lease
+                        {
+                            gate.open(generation);
                         }
                     }
                     break;

@@ -7,7 +7,7 @@ Velo 是一个面向 Hyperliquid 的极简、低延迟中高频（HFT）终端�
 - **`velo`（`apps/cli`，零 V8）**：唯一终端入口，自动托管单环境单例 `velod`，内置 `clap` 类型化交易命令、交互 REPL、`--watch` 监看与离线回测/寻优透传（`velo bt run` / `velo bt opt`）。
 - **`velod`（`apps/velod`，零 V8）**：实盘（`testnet`/`mainnet`）、纸面（`paper`）与实盘同构交互回放（`replay`）守护进程。基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），内置 O(1) 增量风控闸门（`RiskAdmissionGate`）、优先级双队列执行底座（`ActionWriter`）、断线重连自动退避恢复、账户级 Dead-Man's Switch（`scheduleCancel`）与无状态一键熔断清仓（`nuke`）。
 - **`velo-runner`（`apps/velo-runner`，全仓唯一含 V8）**：基于 `deno_core`（V8）+ Oxc 的隔离 TypeScript 策略执行宿主（`strategy_wire` v3 纯二进制零分配传输），以及无头多核回测与共享内存进程内参数寻优引擎（`velo-runner run` / `velo-runner opt`）。
-- **轻量持久化（`crates/velo-storage`）**：无 SQLite、零热路径写盘；仅落盘 `risk_config.toml` 与异步追加 `audit.jsonl`。
+- **轻量持久化（`crates/velo-storage`）**：无 SQLite、零热路径写盘；仅落盘 `risk-<env>.json` 与有界异步（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点自动轮转）。
 
 ## 快速上手（离线 Paper）
 
@@ -33,7 +33,9 @@ exit
 
 ## 运行 TypeScript 策略
 
-策略使用 `@velo/strategy-sdk`，支持单/多品种角色绑定（`--bind`）、确定性 `on_timer`、零延迟本地盘口快照 `ctx.book()`、实时 `mark_price`/`funding_rate` 回调，以及 Fire-and-Forget 异步下单/改单（`amend`、`batch_modify`、`ttl_ms`）。
+策略使用 `@velo/strategy-sdk`（`defineStrategy`），支持单/多品种角色绑定（`--bind`）、确定性 `on_timer`、零延迟本地盘口快照 `ctx.book()`、实时 `mark_price`/`funding_rate` 回调、原生 `normalTpsl`（`sl`/`tp`）以及 Fire-and-Forget 异步下单/改单（`amend`、`batchModify`、`ttl_ms`）。
+
+示例策略位于 `examples/strategies/`（含多品种做市示例 `multi_mm.ts`、`order_preview.ts`、`sma_crossover.ts`、`observe_btc.ts`）。
 
 ```sh
 ./target/debug/velo start --environment paper --workdir examples --instrument BTC
@@ -57,12 +59,12 @@ strat stop <run-id>
   --parquet apps/cli/tests/fixtures/opt_l2.parquet \
   --from 1704083260000 --to 1704083290000 \
   --funding disabled \
-  --strategy examples/strategies/observe_btc.ts \
-  --prob-fill-on-limit 0.9 --latency-insert-ms 5 --maker-fee -0.0002 \
+  --strategy examples/strategies/order_preview.ts \
+  --prob-fill-on-limit 0.9 --submit-latency-ms 5 --maker-fee -0.0002 \
   --export-trades trades.csv --json
 ```
 
-正式跨小时回测请使用 `--data-dir <dir>`（或 `--manifest run.json`），默认单遍增量 Parquet 解码并跳过磁盘哈希（需要校验时加 `--verify-hash`）。
+正式多品种或含 K 线（`on_bar`）的跨小时回测请使用 `--data-dir <dir>`（或 `--manifest run.json`），默认单遍增量 Parquet 解码并跳过磁盘哈希（需要校验时加 `--verify-hash`）。
 
 ### 共享内存进程内寻优（`velo bt opt` / `velo-runner opt`）
 
@@ -99,13 +101,13 @@ replay stop
 
 ## Hyperliquid 测试网 / 主网实盘
 
-配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`）。默认以只读启动，显式 `connect` 或 `--connect` 后启用交易连接，并默认开启 30 秒账户级 Dead-Man's Switch（`--dms-secs 30`；`--dms-secs 0` 可关闭）：
+配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_TESTNET_VAULT`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_VAULT`）。默认以只读启动，加 `--live` 启用实盘交易连接，并默认开启 30 秒账户级 Dead-Man's Switch（`--dms-timeout-secs 30`；`--dms-timeout-secs 0` 可关闭；账户未达 Hyperliquid 14 日 \$1M 成交量门槛时自动告警降级不阻断启动）：
 
 ```sh
-./target/debug/velo start --environment testnet --connect --dms-secs 30
+./target/debug/velo start --environment testnet --live --dms-timeout-secs 30
 ```
 
-紧急情况执行 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --close`（撤单后市价只减仓平仓）。
+支持手工止盈止损挂单（`limit` / `market` 加 `--sl` / `--tp` 或独立 `stop` / `take`）、日内亏损/峰值回撤水位线重置（`risk reset-drawdown`），以及紧急 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --force`（撤单后市价只减仓平仓并回报残留仓位）。Paper 模式加 `--mainnet-data` 可直连主网只读公共盘口。
 
 ## 性能基准与验证
 

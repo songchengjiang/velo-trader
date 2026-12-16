@@ -140,10 +140,10 @@ impl AuditLog {
             .context("invalid VELO_IPC_NAMESPACE")?
             .unwrap_or_default();
         let date = utc_yyyymmdd(SystemTime::now());
-        let path = data_dir
-            .join("logs")
-            .join(format!("audit-{environment}{suffix}-{date}.jsonl"));
-        Self::open(path)
+        let logs_dir = data_dir.join("logs");
+        let prefix = format!("audit-{environment}{suffix}");
+        let path = logs_dir.join(format!("{prefix}-{date}.jsonl"));
+        Self::open_internal(path, DEFAULT_CHANNEL_CAPACITY, Some(RotationSpec { logs_dir, prefix, current_date: date }))
     }
 
     /// Opens an audit log at an explicit file path using the default `8,192`-slot capacity.
@@ -153,7 +153,10 @@ impl AuditLog {
 
     /// Opens an audit log with a custom bounded channel capacity (primarily for tests).
     pub fn open_with_capacity(path: impl Into<PathBuf>, capacity: usize) -> Result<Self> {
-        let path = path.into();
+        Self::open_internal(path.into(), capacity, None)
+    }
+
+    fn open_internal(path: PathBuf, capacity: usize, rotation: Option<RotationSpec>) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent).with_context(|| {
                 format!("failed to create audit log directory {}", parent.display())
@@ -169,7 +172,7 @@ impl AuditLog {
         let dropped = Arc::new(AtomicU64::new(0));
         let worker = thread::Builder::new()
             .name("velo-audit-log".to_owned())
-            .spawn(move || run_writer(file, rx))
+            .spawn(move || run_writer(file, rx, rotation))
             .context("failed to spawn audit log writer thread")?;
 
         Ok(Self {
@@ -218,7 +221,13 @@ impl AuditLog {
     }
 }
 
-fn run_writer(file: std::fs::File, rx: mpsc::Receiver<AuditRecord>) {
+struct RotationSpec {
+    logs_dir: PathBuf,
+    prefix: String,
+    current_date: String,
+}
+
+fn run_writer(file: std::fs::File, rx: mpsc::Receiver<AuditRecord>, mut rotation: Option<RotationSpec>) {
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut pending = 0usize;
     let mut last_flush = Instant::now();
@@ -231,6 +240,18 @@ fn run_writer(file: std::fs::File, rx: mpsc::Receiver<AuditRecord>) {
         };
         match rx.recv_timeout(wait) {
             Ok(rec) => {
+                if let Some(rot) = rotation.as_mut() {
+                    let today = utc_yyyymmdd(SystemTime::now());
+                    if today != rot.current_date {
+                        let _ = writer.flush();
+                        pending = 0;
+                        let next_path = rot.logs_dir.join(format!("{}-{today}.jsonl", rot.prefix));
+                        if let Ok(next_file) = OpenOptions::new().create(true).append(true).open(&next_path) {
+                            writer = BufWriter::with_capacity(64 * 1024, next_file);
+                            rot.current_date = today;
+                        }
+                    }
+                }
                 if serde_json::to_writer(&mut writer, &rec).is_ok() {
                     let _ = writer.write_all(b"\n");
                     pending += 1;

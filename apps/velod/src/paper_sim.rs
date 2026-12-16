@@ -61,6 +61,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
                 cache, virtual_clock, exchange, inner,
                 registered: Rc::new(RefCell::new(HashSet::new())), last_quotes: Rc::new(RefCell::new(HashMap::new())),
                 live_mark_instruments: Rc::new(RefCell::new(HashSet::new())),
+                live_book_instruments: Rc::new(RefCell::new(HashSet::new())),
             },
             connected: AtomicBool::new(false), quote_subscription_active: false,
         }))
@@ -78,6 +79,7 @@ struct PaperSimState {
     registered: Rc<RefCell<HashSet<InstrumentId>>>,
     last_quotes: Rc<RefCell<HashMap<InstrumentId, QuoteTick>>>,
     live_mark_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
+    live_book_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
 }
 
 impl PaperSimState {
@@ -224,7 +226,9 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                     {
                         let mut ex = sim.exchange.borrow_mut();
                         if let Some(inst) = inst_opt { sim.register_inst(&mut ex, inst); }
-                        let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
+                        if !sim.live_book_instruments.borrow().contains(&q.instrument_id) {
+                            let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
+                        }
                         if !sim.live_mark_instruments.borrow().contains(&q.instrument_id) {
                             Self::push_mid_mark_price(&mut ex, q);
                         }
@@ -234,6 +238,27 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                 });
             });
             msgbus::subscribe_quotes(pattern, handler, None);
+
+            let sim_deltas = self.sim.clone();
+            let deltas_pattern = MStr::<Pattern>::from(format!("data.book.deltas.{}.*", self.venue));
+            let deltas_handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
+                let (d, sim) = (deltas.clone(), sim_deltas.clone());
+                tokio::task::spawn_local(async move {
+                    sim.live_book_instruments.borrow_mut().insert(d.instrument_id);
+                    let inst_opt = (!sim.registered.borrow().contains(&d.instrument_id))
+                        .then(|| sim.cache.borrow().instrument(&d.instrument_id).cloned()).flatten();
+                    let ts = sim.advance_clock(d.ts_init.max(get_atomic_clock_realtime().get_time_ns()));
+                    sim.inner.drain_queued_events();
+                    {
+                        let mut ex = sim.exchange.borrow_mut();
+                        if let Some(inst) = inst_opt { sim.register_inst(&mut ex, inst); }
+                        let _ = ex.process_order_book_deltas(&d);
+                        ex.process(ts);
+                    }
+                    sim.inner.drain_queued_events();
+                });
+            });
+            msgbus::subscribe_book_deltas(deltas_pattern, deltas_handler, None);
 
             let sim_mp = self.sim.clone();
             let mp_pattern = MStr::<Pattern>::from(format!("data.mark_prices.{}.*", self.venue));

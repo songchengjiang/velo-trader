@@ -101,21 +101,18 @@ pub fn extract_opening_price_checks(
             OrderAny::Limit(o) => o.price.as_decimal(),
             OrderAny::StopLimit(o) => o.price.as_decimal(),
             OrderAny::LimitIfTouched(o) => o.price.as_decimal(),
-            OrderAny::Market(_) => {
-                let explicit = params.and_then(|p| p.get(PARAMS_ORDER_LIMIT_PRICE_CAP)).and_then(|v| {
-                    v.as_str().or_else(|| v.as_object()?.get(&cid_str)?.as_str())
-                        .and_then(|s| Decimal::from_str_exact(s).ok())
-                });
-                if let Some(cap) = explicit {
-                    cap
-                } else if let Some(q) = quote {
-                    let ref_px = if is_buy { q.ask_price.as_decimal() } else { q.bid_price.as_decimal() };
-                    let bps = params.and_then(|p| p.get(PARAMS_ORDER_SLIPPAGE_BPS)).and_then(|v| {
-                        v.as_u64().or_else(|| v.as_object()?.get(&cid_str)?.as_u64()).and_then(|n| u32::try_from(n).ok())
-                    }).unwrap_or(DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
-                    derive_market_order_limit_price(ref_px, is_buy, dec, bps)
-                } else { Decimal::ZERO }
-            }
+            OrderAny::Market(_) => params.and_then(|p| p.get(PARAMS_ORDER_LIMIT_PRICE_CAP)).and_then(|v| {
+                v.as_str().or_else(|| v.as_object()?.get(&cid_str)?.as_str()).and_then(|s| Decimal::from_str_exact(s).ok())
+            }).or_else(|| quote.map(|q| {
+                let ref_px = if is_buy { q.ask_price.as_decimal() } else { q.bid_price.as_decimal() };
+                let bps = params.and_then(|p| {
+                    p.get(PARAMS_ORDER_SLIPPAGE_BPS)
+                        .and_then(|v| v.as_u64().or_else(|| v.as_object()?.get(&cid_str)?.as_u64()))
+                        .or_else(|| p.get("market_order_slippage_bps")?.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                }).unwrap_or(DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
+                derive_market_order_limit_price(ref_px, is_buy, dec, bps)
+            })).unwrap_or(Decimal::ZERO),
             OrderAny::StopMarket(o) => derive_market_order_limit_price(o.trigger_price.as_decimal(), is_buy, dec, DEFAULT_MARKET_ORDER_SLIPPAGE_BPS),
             OrderAny::MarketIfTouched(o) => derive_market_order_limit_price(o.trigger_price.as_decimal(), is_buy, dec, DEFAULT_MARKET_ORDER_SLIPPAGE_BPS),
             _ => order.price().or_else(|| order.trigger_price()).map_or(Decimal::ZERO, |p| p.as_decimal()),
@@ -138,6 +135,9 @@ struct OpenOrderEntry {
 pub struct ExposureLedger {
     net_position_qty: HashMap<InstrumentId, Decimal>, position_mark_px: HashMap<InstrumentId, Decimal>,
     position_notional: HashMap<InstrumentId, Decimal>, total_position_notional: Decimal,
+    strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
+    strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
+    strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
     open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>, market_open_notional: HashMap<InstrumentId, Decimal>,
     strategy_open_notional: HashMap<StrategyId, Decimal>, strategy_open_orders: HashMap<StrategyId, usize>,
     total_open_notional: Decimal, open_orders_count: usize,
@@ -146,24 +146,21 @@ pub struct ExposureLedger {
 }
 
 fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Decimal) {
-    if let Some(v) = map.get_mut(key) {
-        *v = (*v - delta).max(Decimal::ZERO);
-        if v.is_zero() { map.remove(key); }
-    }
+    if let Some(v) = map.get_mut(key) { *v = (*v - delta).max(Decimal::ZERO); if v.is_zero() { map.remove(key); } }
 }
 
 impl ExposureLedger {
     fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
         self.remove_open_order(&cid);
-        if !entry.reduce_only && entry.notional > Decimal::ZERO {
-            *self.market_open_notional.entry(entry.instrument_id).or_insert(Decimal::ZERO) += entry.notional;
-            self.total_open_notional += entry.notional;
-            if let Some(sid) = entry.strategy_id {
-                *self.strategy_open_notional.entry(sid).or_insert(Decimal::ZERO) += entry.notional;
+        if !entry.reduce_only {
+            if entry.notional > Decimal::ZERO {
+                *self.market_open_notional.entry(entry.instrument_id).or_insert(Decimal::ZERO) += entry.notional;
+                self.total_open_notional += entry.notional;
+                if let Some(sid) = entry.strategy_id { *self.strategy_open_notional.entry(sid).or_insert(Decimal::ZERO) += entry.notional; }
             }
+            self.open_orders_count += 1;
+            if let Some(sid) = entry.strategy_id { *self.strategy_open_orders.entry(sid).or_insert(0) += 1; }
         }
-        self.open_orders_count += 1;
-        if let Some(sid) = entry.strategy_id { *self.strategy_open_orders.entry(sid).or_insert(0) += 1; }
         if entry.is_resting_limit && entry.price.raw() > 0 {
             let book = match entry.side { OrderSide::Buy => &mut self.resting_bids, _ => &mut self.resting_asks };
             *book.entry(entry.instrument_id).or_default().entry(entry.price).or_insert(0) += 1;
@@ -173,23 +170,21 @@ impl ExposureLedger {
 
     fn remove_open_order(&mut self, cid: &ClientOrderId) -> Option<OpenOrderEntry> {
         let entry = self.open_order_notional.remove(cid)?;
-        if !entry.reduce_only && entry.notional > Decimal::ZERO {
-            sub_decimal(&mut self.market_open_notional, &entry.instrument_id, entry.notional);
-            self.total_open_notional = (self.total_open_notional - entry.notional).max(Decimal::ZERO);
-            if let Some(sid) = entry.strategy_id { sub_decimal(&mut self.strategy_open_notional, &sid, entry.notional); }
-        }
-        self.open_orders_count = self.open_orders_count.saturating_sub(1);
-        if let Some(sid) = entry.strategy_id && let Some(cnt) = self.strategy_open_orders.get_mut(&sid) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 { self.strategy_open_orders.remove(&sid); }
+        if !entry.reduce_only {
+            if entry.notional > Decimal::ZERO {
+                sub_decimal(&mut self.market_open_notional, &entry.instrument_id, entry.notional);
+                self.total_open_notional = (self.total_open_notional - entry.notional).max(Decimal::ZERO);
+                if let Some(sid) = entry.strategy_id { sub_decimal(&mut self.strategy_open_notional, &sid, entry.notional); }
+            }
+            self.open_orders_count = self.open_orders_count.saturating_sub(1);
+            if let Some(sid) = entry.strategy_id && let Some(cnt) = self.strategy_open_orders.get_mut(&sid) {
+                *cnt = cnt.saturating_sub(1); if *cnt == 0 { self.strategy_open_orders.remove(&sid); }
+            }
         }
         if entry.is_resting_limit && entry.price.raw() > 0 {
             let book = match entry.side { OrderSide::Buy => &mut self.resting_bids, _ => &mut self.resting_asks };
             if let Some(levels) = book.get_mut(&entry.instrument_id) {
-                if let Some(cnt) = levels.get_mut(&entry.price) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 { levels.remove(&entry.price); }
-                }
+                if let Some(cnt) = levels.get_mut(&entry.price) { *cnt = cnt.saturating_sub(1); if *cnt == 0 { levels.remove(&entry.price); } }
                 if levels.is_empty() { book.remove(&entry.instrument_id); }
             }
         }
@@ -201,17 +196,28 @@ impl ExposureLedger {
         self.total_position_notional = (self.total_position_notional - prev).max(Decimal::ZERO);
         if new_signed_qty.is_zero() { self.net_position_qty.remove(&id); return; }
         self.net_position_qty.insert(id, new_signed_qty);
-        let px = if ref_px > Decimal::ZERO {
-            self.position_mark_px.insert(id, ref_px);
-            ref_px
-        } else {
-            self.position_mark_px.get(&id).copied().unwrap_or(Decimal::ZERO)
-        };
+        let px = if ref_px > Decimal::ZERO { self.position_mark_px.insert(id, ref_px); ref_px }
+            else { self.position_mark_px.get(&id).copied().unwrap_or(Decimal::ZERO) };
         let ntl = new_signed_qty.abs() * px;
+        if ntl > Decimal::ZERO { self.position_notional.insert(id, ntl); self.total_position_notional += ntl; }
+    }
+
+    fn update_strategy_position_qty(&mut self, sid: StrategyId, id: InstrumentId, new_signed: Decimal, ref_px: Decimal) {
+        let key = (sid, id);
+        if let Some(prev) = self.strategy_pos_notional.remove(&key) { sub_decimal(&mut self.strategy_total_pos_notional, &sid, prev); }
+        if new_signed.is_zero() { self.strategy_pos_qty.remove(&key); return; }
+        self.strategy_pos_qty.insert(key, new_signed);
+        let px = if ref_px > Decimal::ZERO { ref_px } else { self.position_mark_px.get(&id).copied().unwrap_or(Decimal::ZERO) };
+        let ntl = new_signed.abs() * px;
         if ntl > Decimal::ZERO {
-            self.position_notional.insert(id, ntl);
-            self.total_position_notional += ntl;
+            self.strategy_pos_notional.insert(key, ntl);
+            *self.strategy_total_pos_notional.entry(sid).or_insert(Decimal::ZERO) += ntl;
         }
+    }
+
+    fn strategy_exposure(&self, sid: StrategyId) -> Decimal {
+        self.strategy_total_pos_notional.get(&sid).copied().unwrap_or(Decimal::ZERO)
+            + self.strategy_open_notional.get(&sid).copied().unwrap_or(Decimal::ZERO)
     }
 
     fn best_resting_buy(&self, id: InstrumentId) -> Option<Price> { self.resting_bids.get(&id)?.keys().next_back().copied() }
@@ -278,8 +284,12 @@ impl GateInner {
     fn from_config(config: PersistedRiskConfig) -> Result<Self, String> {
         config.validate()?;
         let (submit_limiter, cancel_limiter) = parse_rate_limiters(&config)?;
+        let ledger = ExposureLedger {
+            day_start_equity: config.day_start_equity, day_utc_index: config.day_utc_index,
+            peak_equity: config.peak_equity, ..ExposureLedger::default()
+        };
         Ok(Self {
-            config, ledger: ExposureLedger::default(), submit_limiter, cancel_limiter,
+            config, ledger, submit_limiter, cancel_limiter,
             opening_gates: Vec::new(), price_freshness_budget: Some(DEFAULT_QUOTE_FRESHNESS_BUDGET), reconcile_blocking: false,
         })
     }
@@ -346,10 +356,39 @@ impl RiskAdmissionGate {
             inner.config = candidate;
             if let Some((sub, can)) = limiters { inner.submit_limiter = sub; inner.cancel_limiter = can; }
             if sync_gates { inner.sync_gates(); }
-            build_status(&inner)
+            build_status(&inner, self.audit.as_deref())
         };
         if let Some(re) = risk_engine { self.sync_to_risk_engine(re); }
         Ok(status)
+    }
+
+    fn persist_auto_halt_bg(&self, snapshot: PersistedRiskConfig) {
+        let Some(store) = self.store.clone() else { return };
+        let lock = Arc::clone(&self.persist_lock);
+        let _ = std::thread::Builder::new().name("velo-risk-halt-save".into()).spawn(move || {
+            let _guard = lock.lock().unwrap();
+            let _ = store.save(&snapshot);
+        });
+    }
+
+    fn audit_breach(&self, err: &CommandError, sid: Option<StrategyId>) {
+        if let Some(audit) = &self.audit {
+            audit.record(AuditRecord::now(AuditEvent::RiskBreach {
+                rule: err.code.clone(), detail: err.message.clone(), strategy_id: sid.map(|s| s.to_string()),
+            }));
+        }
+    }
+
+    fn maybe_drawdown_halt(&self, inner: &mut GateInner) -> Result<(), CommandError> {
+        let Some((_, detail)) = check_drawdown_breach(&inner.config, &mut inner.ledger) else { return Ok(()) };
+        let was_paused = inner.config.paused;
+        inner.config.paused = true;
+        inner.config.day_start_equity = inner.ledger.day_start_equity;
+        inner.config.day_utc_index = inner.ledger.day_utc_index;
+        inner.config.peak_equity = inner.ledger.peak_equity;
+        inner.close_opening_gates();
+        if !was_paused { self.persist_auto_halt_bg(inner.config.clone()); }
+        Err(rerr("risk_breach_halted", detail))
     }
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
@@ -358,20 +397,17 @@ impl RiskAdmissionGate {
         inner.opening_gates.push(gate);
     }
     pub fn set_reconcile_blocking(&self, blocking: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.reconcile_blocking = blocking;
-        inner.sync_gates();
+        let mut i = self.inner.lock().unwrap(); i.reconcile_blocking = blocking; i.sync_gates();
     }
     #[must_use] pub fn reconcile_blocking(&self) -> bool { self.inner.lock().unwrap().reconcile_blocking }
     pub fn set_price_freshness_budget(&self, budget: Option<Duration>) { self.inner.lock().unwrap().price_freshness_budget = budget; }
     #[must_use] pub fn price_freshness_budget(&self) -> Option<Duration> { self.inner.lock().unwrap().price_freshness_budget }
     #[must_use] pub fn config(&self) -> PersistedRiskConfig { self.inner.lock().unwrap().config.clone() }
     #[must_use] pub fn is_paused(&self) -> bool { self.inner.lock().unwrap().config.paused }
-    #[must_use] pub fn status(&self) -> RiskStatus { build_status(&self.inner.lock().unwrap()) }
+    #[must_use] pub fn status(&self) -> RiskStatus { build_status(&self.inner.lock().unwrap(), self.audit.as_deref()) }
 
     pub fn sync_to_risk_engine(&self, risk_engine: &Rc<RefCell<RiskEngine>>) {
-        let state = if self.is_paused() { TradingState::Reducing } else { TradingState::Active };
-        risk_engine.borrow_mut().set_trading_state(state);
+        risk_engine.borrow_mut().set_trading_state(if self.is_paused() { TradingState::Reducing } else { TradingState::Active });
     }
     pub fn set_paused_in_memory(&self, paused: bool, risk_engine: Option<&Rc<RefCell<RiskEngine>>>) {
         { let mut i = self.inner.lock().unwrap(); i.config.paused = paused; i.sync_gates(); }
@@ -381,15 +417,16 @@ impl RiskAdmissionGate {
         self.mutate_config(risk_engine, false, true, |c| { c.paused = paused; Ok(()) })
     }
     pub fn set_strategy_paused(&self, strategy_id: &str, paused: bool) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(None, false, false, |c| {
-            c.per_strategy.entry(strategy_id.to_owned()).or_default().paused = paused;
-            Ok(())
-        })
+        self.mutate_config(None, false, false, |c| { c.per_strategy.entry(strategy_id.to_owned()).or_default().paused = paused; Ok(()) })
     }
     pub fn configure(&self, u: RiskLimitUpdate, risk_engine: Option<&Rc<RefCell<RiskEngine>>>) -> Result<RiskStatus, CommandError> {
         if u.is_empty() { return Err(rerr("invalid_argument", "Specify at least one risk limit to set")); }
         self.mutate_config(risk_engine, true, false, |c| {
             if let Some(sid) = u.strategy {
+                if u.max_account_exposure.is_some() || u.max_adverse_price_bps.is_some() || u.max_spread_bps.is_some()
+                    || u.max_daily_loss.is_some() || u.max_drawdown_pct.is_some()
+                    || u.max_order_submit_rate.is_some() || u.max_cancel_rate.is_some()
+                { return Err(rerr("invalid_argument", "--strategy only supports --max-order-notional, --max-market-exposure, --max-open-orders, and --strategy-paused")); }
                 let e = c.per_strategy.entry(sid).or_default();
                 e.max_order_notional = u.max_order_notional.or(e.max_order_notional);
                 e.max_market_exposure = u.max_market_exposure.or(e.max_market_exposure);
@@ -409,24 +446,35 @@ impl RiskAdmissionGate {
             Ok(())
         })
     }
+    pub fn reset_drawdown_watermarks(&self) -> Result<RiskStatus, CommandError> {
+        let (cur, today) = {
+            let mut i = self.inner.lock().unwrap();
+            let (cur, today) = (i.ledger.current_equity, i.ledger.current_equity.map(|_| utc_day_index()));
+            (i.ledger.day_start_equity, i.ledger.peak_equity, i.ledger.day_utc_index) = (cur, cur, today);
+            (cur, today)
+        };
+        self.mutate_config(None, false, false, |c| { (c.day_start_equity, c.peak_equity, c.day_utc_index) = (cur, cur, today); Ok(()) })
+    }
     pub fn clear_limits(&self, risk_engine: Option<&Rc<RefCell<RiskEngine>>>) -> Result<RiskStatus, CommandError> {
-        self.mutate_config(risk_engine, true, false, |c| {
-            *c = PersistedRiskConfig { paused: c.paused, ..PersistedRiskConfig::default() };
-            Ok(())
-        })
+        self.mutate_config(risk_engine, true, false, |c| { *c = PersistedRiskConfig { paused: c.paused, ..Default::default() }; Ok(()) })
     }
     pub fn clear_strategy_limits(&self, strategy_id: &str) -> Result<RiskStatus, CommandError> {
         self.mutate_config(None, false, false, |c| { c.per_strategy.remove(strategy_id); Ok(()) })
     }
-
     pub fn admit(&self, proposed: &[ProposedRiskOrder]) -> Result<(), CommandError> {
         self.admit_with_price_guard(proposed, &[], None, proposed.len().max(1))
     }
-
     /// Full 8-step O(1) admission check and atomic ledger reservation.
     pub fn admit_with_price_guard(
-        &self, proposed: &[ProposedRiskOrder], price_checks: &[OpeningPriceCheck],
-        book: Option<&OrderBookFreshness>, leg_count: usize,
+        &self, proposed: &[ProposedRiskOrder], price_checks: &[OpeningPriceCheck], book: Option<&OrderBookFreshness>, leg_count: usize,
+    ) -> Result<(), CommandError> {
+        let first_sid = proposed.first().and_then(|p| p.strategy_id);
+        let res = self.admit_inner(proposed, price_checks, book, leg_count);
+        if let Err(ref err) = res { self.audit_breach(err, first_sid); }
+        res
+    }
+    fn admit_inner(
+        &self, proposed: &[ProposedRiskOrder], price_checks: &[OpeningPriceCheck], book: Option<&OrderBookFreshness>, leg_count: usize,
     ) -> Result<(), CommandError> {
         let mut inner = self.inner.lock().unwrap();
         if proposed.iter().any(|p| !p.reduce_only) {
@@ -437,25 +485,22 @@ impl RiskAdmissionGate {
                     return Err(rerr("strategy_halted", format!("Strategy {sid} is halted by risk policy")));
                 }
             }
-            if let Some((rule, detail)) = check_drawdown_breach(&inner.config, &inner.ledger) {
-                inner.config.paused = true;
-                inner.close_opening_gates();
-                if let Some(audit) = &self.audit {
-                    let strategy_id = proposed.first().and_then(|p| p.strategy_id.map(|s| s.to_string()));
-                    audit.record(AuditRecord::now(AuditEvent::RiskBreach { rule: rule.to_owned(), detail: detail.clone(), strategy_id }));
-                }
-                return Err(rerr("risk_breach_halted", detail));
-            }
+            self.maybe_drawdown_halt(&mut inner)?;
             if let Some(f) = book { check_opening_price_and_spread(&inner.config, inner.price_freshness_budget, price_checks, f)?; }
         }
         for (idx, order) in proposed.iter().enumerate() {
-            if order.reduce_only || order.price.raw() <= 0 { continue; }
-            check_stp_ledger(&inner.ledger, order.instrument_id, order.side, order.price)?;
+            if order.reduce_only { continue; }
+            let stp_px = if !order.is_resting_limit {
+                price_checks.get(idx).map(|c| c.worst_exec_price).filter(|p| *p > Decimal::ZERO).unwrap_or_else(|| order.price.as_decimal())
+            } else { order.price.as_decimal() };
+            if stp_px <= Decimal::ZERO { continue; }
+            check_stp_decimal(&inner.ledger, order.instrument_id, order.side, stp_px)?;
             for prev in &proposed[..idx] {
                 if prev.reduce_only || !prev.is_resting_limit || prev.instrument_id != order.instrument_id || prev.price.raw() <= 0 { continue; }
-                let crosses = (order.side == OrderSide::Buy && prev.side == OrderSide::Sell && order.price >= prev.price)
-                    || (order.side == OrderSide::Sell && prev.side == OrderSide::Buy && order.price <= prev.price);
-                if crosses { return Err(rerr("self_trade_prevented", format!("Batch legs self-cross on {}", order.instrument_id))); }
+                let p = prev.price.as_decimal();
+                if (order.side == OrderSide::Buy && prev.side == OrderSide::Sell && stp_px >= p)
+                    || (order.side == OrderSide::Sell && prev.side == OrderSide::Buy && stp_px <= p)
+                { return Err(rerr("self_trade_prevented", format!("Batch legs self-cross on {}", order.instrument_id))); }
             }
         }
         let opening_count = proposed.iter().filter(|o| !o.reduce_only).count();
@@ -474,17 +519,12 @@ impl RiskAdmissionGate {
             }
         } else {
             let (mut per_market, mut per_strat) = (HashMap::<InstrumentId, Decimal>::new(), HashMap::<StrategyId, (usize, Decimal)>::new());
-            for o in proposed {
-                if o.reduce_only { continue; }
+            for o in proposed.iter().filter(|o| !o.reduce_only) {
                 let ntl = effective_notional(o);
                 check_single_notional(&inner.config, o, ntl)?;
                 *per_market.entry(o.instrument_id).or_insert(Decimal::ZERO) += ntl;
                 added_account_notional += ntl;
-                if let Some(sid) = o.strategy_id {
-                    let e = per_strat.entry(sid).or_insert((0, Decimal::ZERO));
-                    e.0 += 1;
-                    e.1 += ntl;
-                }
+                if let Some(sid) = o.strategy_id { let e = per_strat.entry(sid).or_insert((0, Decimal::ZERO)); e.0 += 1; e.1 += ntl; }
             }
             for (inst, add) in per_market { check_market_exposure(&inner.config, &inner.ledger, inst, add)?; }
             for (sid, (cnt, ntl)) in per_strat { check_strategy_limits(&inner.config, &inner.ledger, sid, cnt, Some(ntl))?; }
@@ -499,220 +539,206 @@ impl RiskAdmissionGate {
         for o in proposed {
             inner.ledger.insert_open_order(o.client_order_id, OpenOrderEntry {
                 instrument_id: o.instrument_id, strategy_id: o.strategy_id, side: o.side, price: o.price,
-                remaining_qty: o.quantity, notional: effective_notional(o),
-                reduce_only: o.reduce_only, is_resting_limit: o.is_resting_limit,
+                remaining_qty: o.quantity, notional: effective_notional(o), reduce_only: o.reduce_only, is_resting_limit: o.is_resting_limit,
             });
         }
         Ok(())
     }
-
     pub fn admit_cancel(&self, count: usize) -> Result<(), CommandError> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(lim) = inner.cancel_limiter.as_mut() && !lim.try_consume(count.max(1)) {
-            return Err(rerr("cancel_rate_limited", "Cancel rate limit exceeded"));
+            let err = rerr("cancel_rate_limited", "Cancel rate limit exceeded");
+            drop(inner); self.audit_breach(&err, None); return Err(err);
         }
         Ok(())
     }
-
-    pub fn admit_amend(
-        &self, client_order_id: &ClientOrderId, new_price: Option<Price>,
-        new_remaining_qty: Option<Decimal>, book: Option<&OrderBookFreshness>,
-    ) -> Result<(), CommandError> {
-        let inner = self.inner.lock().unwrap();
-        let Some(ex) = inner.ledger.open_order_notional.get(client_order_id) else { return Ok(()) };
-        if ex.reduce_only { return Ok(()); }
-        let target_px = new_price.unwrap_or(ex.price);
-        let target_qty = new_remaining_qty.unwrap_or(ex.remaining_qty);
-        let target_ntl = target_qty * target_px.as_decimal();
-        let delta_ntl = (target_ntl - ex.notional).max(Decimal::ZERO);
-
-        if inner.config.paused && delta_ntl > Decimal::ZERO {
-            return Err(rerr("trading_halted", "Trading is halted; notional-increasing amends are blocked"));
-        }
-        if let Some(freshness) = book {
-            let check = OpeningPriceCheck {
-                instrument_id: ex.instrument_id, side: ex.side, quantity: target_qty,
-                worst_exec_price: target_px.as_decimal(), reduce_only: false,
-            };
-            check_opening_price_and_spread(&inner.config, inner.price_freshness_budget, &[check], freshness)?;
-        }
-        if target_px.raw() > 0 { check_stp_ledger(&inner.ledger, ex.instrument_id, ex.side, target_px)?; }
-        if let Some(limit) = inner.config.max_order_notional && target_ntl > limit {
-            return Err(rerr("risk_limit_exceeded", format!("Amended order notional {target_ntl} exceeds limit {limit}")));
-        }
-        if delta_ntl > Decimal::ZERO {
-            if let Some(l) = inner.config.max_market_exposure && inner.ledger.market_exposure(ex.instrument_id) + delta_ntl > l {
-                return Err(rerr("risk_limit_exceeded", format!("Amended market exposure {} exceeds limit {l}", inner.ledger.market_exposure(ex.instrument_id) + delta_ntl)));
-            }
-            if let Some(l) = inner.config.max_account_exposure && inner.ledger.account_exposure() + delta_ntl > l {
-                return Err(rerr("risk_limit_exceeded", format!("Amended account exposure {} exceeds limit {l}", inner.ledger.account_exposure() + delta_ntl)));
-            }
-        }
-        Ok(())
+    pub fn admit_amend(&self, cid: &ClientOrderId, new_px: Option<Price>, new_qty: Option<Decimal>, book: Option<&OrderBookFreshness>) -> Result<(), CommandError> {
+        self.admit_batch_amend(&[(*cid, new_px, new_qty)], book)
     }
-
-    pub fn on_order_filled(
-        &self, client_order_id: &ClientOrderId, instrument_id: InstrumentId,
-        side: OrderSide, fill_qty: Decimal, fill_px: Decimal, order_closed: bool,
-    ) {
+    pub fn admit_batch_amend(&self, legs: &[(ClientOrderId, Option<Price>, Option<Decimal>)], book: Option<&OrderBookFreshness>) -> Result<(), CommandError> {
         let mut inner = self.inner.lock().unwrap();
+        let active: Vec<_> = legs.iter().filter_map(|&(cid, new_px, new_qty)| {
+            let ex = inner.ledger.open_order_notional.get(&cid).filter(|e| !e.reduce_only)?;
+            let (px, qty) = (new_px.unwrap_or(ex.price), new_qty.unwrap_or(ex.remaining_qty));
+            Some((cid, ex.clone(), px, qty, qty * px.as_decimal()))
+        }).collect();
+        if active.is_empty() { return Ok(()); }
+        if inner.reconcile_blocking { return Err(rerr("recovery_in_progress", "Account reconciliation is in progress; amends are temporarily blocked")); }
+        self.maybe_drawdown_halt(&mut inner)?;
+        let (mut mkt_d, mut strat_d, mut acct_d, mut checks) = (HashMap::new(), HashMap::new(), Decimal::ZERO, Vec::with_capacity(active.len()));
+        for (_, ex, px, qty, ntl) in &active {
+            let d = *ntl - ex.notional;
+            if inner.config.paused && d > Decimal::ZERO { return Err(rerr("trading_halted", "Trading is halted; notional-increasing amends are blocked")); }
+            if let Some(sid) = ex.strategy_id && inner.config.per_strategy.get(sid.as_str()).is_some_and(|s| s.paused) && d > Decimal::ZERO {
+                return Err(rerr("strategy_halted", format!("Strategy {sid} is halted by risk policy")));
+            }
+            if let Some(l) = inner.config.max_order_notional && *ntl > l { return Err(rerr("risk_limit_exceeded", format!("Amended order notional {ntl} exceeds limit {l}"))); }
+            if let Some(sid) = ex.strategy_id && let Some(l) = inner.config.per_strategy.get(sid.as_str()).and_then(|s| s.max_order_notional) && *ntl > l {
+                return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} amended order notional {ntl} exceeds limit {l}")));
+            }
+            *mkt_d.entry(ex.instrument_id).or_insert(Decimal::ZERO) += d;
+            if let Some(sid) = ex.strategy_id { *strat_d.entry(sid).or_insert(Decimal::ZERO) += d; }
+            acct_d += d;
+            checks.push(OpeningPriceCheck { instrument_id: ex.instrument_id, side: ex.side, quantity: *qty, worst_exec_price: px.as_decimal(), reduce_only: false });
+        }
+        if let Some(f) = book { check_opening_price_and_spread(&inner.config, inner.price_freshness_budget, &checks, f)?; }
+        for (inst, d) in mkt_d { if d > Decimal::ZERO { check_market_exposure(&inner.config, &inner.ledger, inst, d)?; } }
+        for (sid, d) in strat_d {
+            if d > Decimal::ZERO && let Some(l) = inner.config.per_strategy.get(sid.as_str()).and_then(|s| s.max_market_exposure) {
+                let p = inner.ledger.strategy_exposure(sid) + d;
+                if p > l { return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} amended exposure {p} exceeds limit {l}"))); }
+            }
+        }
+        if acct_d > Decimal::ZERO && let Some(l) = inner.config.max_account_exposure && inner.ledger.account_exposure() + acct_d > l {
+            return Err(rerr("risk_limit_exceeded", format!("Amended account exposure {} exceeds limit {l}", inner.ledger.account_exposure() + acct_d)));
+        }
+        let removed: Vec<_> = active.iter().filter_map(|(cid, ..)| inner.ledger.remove_open_order(cid).map(|o| (*cid, o))).collect();
+        let mut stp_res = Ok(());
+        for (i, (_, ex, px, ..)) in active.iter().enumerate() {
+            if px.raw() <= 0 { continue; }
+            if let Err(e) = check_stp_decimal(&inner.ledger, ex.instrument_id, ex.side, px.as_decimal()) { stp_res = Err(e); break; }
+            if active[..i].iter().any(|(_, pe, ppx, ..)| pe.instrument_id == ex.instrument_id && ppx.raw() > 0 && ((ex.side == OrderSide::Buy && pe.side == OrderSide::Sell && px >= ppx) || (ex.side == OrderSide::Sell && pe.side == OrderSide::Buy && px <= ppx))) {
+                stp_res = Err(rerr("self_trade_prevented", format!("Batch amend legs self-cross on {}", ex.instrument_id))); break;
+            }
+        }
+        for (cid, old) in removed { inner.ledger.insert_open_order(cid, old); }
+        stp_res
+    }
+
+    pub fn on_order_filled(&self, cid: &ClientOrderId, id: InstrumentId, side: OrderSide, fill_qty: Decimal, fill_px: Decimal, closed: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let order_sid = inner.ledger.open_order_notional.get(cid).and_then(|e| e.strategy_id);
         let signed = match side { OrderSide::Buy => fill_qty.abs(), OrderSide::Sell => -fill_qty.abs() };
         if !signed.is_zero() {
-            let prev = inner.ledger.net_position_qty.get(&instrument_id).copied().unwrap_or(Decimal::ZERO);
-            inner.ledger.update_position_qty(instrument_id, prev + signed, fill_px);
-        }
-        if order_closed {
-            inner.ledger.remove_open_order(client_order_id);
-        } else if let Some(mut entry) = inner.ledger.remove_open_order(client_order_id) {
-            entry.remaining_qty = (entry.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
-            if entry.remaining_qty > Decimal::ZERO {
-                entry.notional = entry.remaining_qty * entry.price.as_decimal();
-                inner.ledger.insert_open_order(*client_order_id, entry);
+            let prev = inner.ledger.net_position_qty.get(&id).copied().unwrap_or(Decimal::ZERO);
+            inner.ledger.update_position_qty(id, prev + signed, fill_px);
+            if let Some(sid) = order_sid {
+                let sp = inner.ledger.strategy_pos_qty.get(&(sid, id)).copied().unwrap_or(Decimal::ZERO);
+                inner.ledger.update_strategy_position_qty(sid, id, sp + signed, fill_px);
             }
         }
+        if closed { inner.ledger.remove_open_order(cid); }
+        else if let Some(mut e) = inner.ledger.remove_open_order(cid) {
+            e.remaining_qty = (e.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
+            if e.remaining_qty > Decimal::ZERO { e.notional = e.remaining_qty * e.price.as_decimal(); inner.ledger.insert_open_order(*cid, e); }
+        }
     }
-
     pub fn on_order_canceled(&self, cid: &ClientOrderId) { self.release(cid); }
     pub fn on_order_rejected(&self, cid: &ClientOrderId) { self.release(cid); }
     pub fn on_order_denied(&self, cid: &ClientOrderId) { self.release(cid); }
     pub fn on_order_expired(&self, cid: &ClientOrderId) { self.release(cid); }
     pub fn release(&self, cid: &ClientOrderId) { self.inner.lock().unwrap().ledger.remove_open_order(cid); }
-
-    pub fn on_order_updated(&self, cid: &ClientOrderId, new_price: Option<Price>, new_remaining_qty: Option<Decimal>) {
+    pub fn on_order_updated(&self, cid: &ClientOrderId, new_px: Option<Price>, new_qty: Option<Decimal>) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(mut entry) = inner.ledger.remove_open_order(cid) {
-            if let Some(px) = new_price { entry.price = px; }
-            if let Some(qty) = new_remaining_qty { entry.remaining_qty = qty.max(Decimal::ZERO); }
-            entry.notional = entry.remaining_qty * entry.price.as_decimal();
-            inner.ledger.insert_open_order(*cid, entry);
+        if let Some(mut e) = inner.ledger.remove_open_order(cid) {
+            if let Some(px) = new_px { e.price = px; }
+            if let Some(qty) = new_qty { e.remaining_qty = qty.max(Decimal::ZERO); }
+            e.notional = e.remaining_qty * e.price.as_decimal();
+            inner.ledger.insert_open_order(*cid, e);
         }
     }
-
     pub fn on_equity_update(&self, equity: Decimal) {
         let mut inner = self.inner.lock().unwrap();
-        let today = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / SECS_PER_DAY);
+        let today = utc_day_index();
         if inner.ledger.day_utc_index != Some(today) || inner.ledger.day_start_equity.is_none() {
-            inner.ledger.day_utc_index = Some(today);
-            inner.ledger.day_start_equity = Some(equity);
+            (inner.ledger.day_utc_index, inner.ledger.day_start_equity) = (Some(today), Some(equity));
         }
         inner.ledger.current_equity = Some(equity);
         inner.ledger.peak_equity = Some(inner.ledger.peak_equity.map_or(equity, |prev| prev.max(equity)));
     }
-
     pub fn sync_from_snapshot(&self, positions: &[(InstrumentId, Decimal, Decimal)], open_orders: &[OpenOrderSnapshot]) {
         let mut inner = self.inner.lock().unwrap();
         inner.ledger.clear_orders_and_positions();
         for &(id, qty, px) in positions { inner.ledger.update_position_qty(id, qty, px); }
         for o in open_orders {
-            let remaining_qty = o.remaining_qty.abs();
+            let rem = o.remaining_qty.abs();
             inner.ledger.insert_open_order(o.client_order_id, OpenOrderEntry {
                 instrument_id: o.instrument_id, strategy_id: o.strategy_id, side: o.side, price: o.price,
-                remaining_qty, notional: remaining_qty * o.price.as_decimal(),
-                reduce_only: o.reduce_only, is_resting_limit: o.is_resting_limit,
+                remaining_qty: rem, notional: rem * o.price.as_decimal(), reduce_only: o.reduce_only, is_resting_limit: o.is_resting_limit,
             });
         }
     }
-
     pub fn sync_from_cache(&self, cache: &Cache) {
+        let mut strat_positions = Vec::new();
         let positions: Vec<_> = cache.positions_open(None, None, None, None, None).into_iter().filter_map(|p| {
-            let signed = match p.side {
-                PositionSide::Long => p.quantity.as_decimal().abs(),
-                PositionSide::Short => -p.quantity.as_decimal().abs(),
-                _ => return None,
-            };
+            let signed = match p.side { PositionSide::Long => p.quantity.as_decimal().abs(), PositionSide::Short => -p.quantity.as_decimal().abs(), _ => return None };
             if signed.is_zero() { return None; }
-            let px = cache.quote(&p.instrument_id)
-                .map_or(p.avg_px_open, |q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
+            let px = cache.quote(&p.instrument_id).map_or(p.avg_px_open, |q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO);
+            strat_positions.push((p.strategy_id, p.instrument_id, signed, px));
             Some((p.instrument_id, signed, px))
         }).collect();
         let open_orders: Vec<_> = cache.orders_open(None, None, None, None, None).into_iter().filter_map(|o| {
             let remaining_qty = o.leaves_qty().as_decimal().abs();
             if remaining_qty.is_zero() { return None; }
             let price = o.price().or_else(|| o.trigger_price()).unwrap_or_else(|| Price::from("0"));
-            let is_resting_limit = o.price().is_some() && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok);
             Some(OpenOrderSnapshot {
-                client_order_id: o.client_order_id(), instrument_id: o.instrument_id(),
-                strategy_id: Some(o.strategy_id()), side: o.order_side(), price, remaining_qty,
-                reduce_only: o.is_reduce_only(), is_resting_limit,
+                client_order_id: o.client_order_id(), instrument_id: o.instrument_id(), strategy_id: Some(o.strategy_id()),
+                side: o.order_side(), price, remaining_qty, reduce_only: o.is_reduce_only(),
+                is_resting_limit: o.price().is_some() && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
             })
         }).collect();
         self.sync_from_snapshot(&positions, &open_orders);
+        let mut inner = self.inner.lock().unwrap();
+        for (sid, id, signed, px) in strat_positions { inner.ledger.update_strategy_position_qty(sid, id, signed, px); }
     }
 }
 
-fn effective_notional(o: &ProposedRiskOrder) -> Decimal {
-    o.notional.unwrap_or_else(|| o.quantity.abs() * o.price.as_decimal())
-}
-fn check_stp_ledger(ledger: &ExposureLedger, inst: InstrumentId, side: OrderSide, price: Price) -> Result<(), CommandError> {
+fn utc_day_index() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / SECS_PER_DAY) }
+fn effective_notional(o: &ProposedRiskOrder) -> Decimal { o.notional.unwrap_or_else(|| o.quantity.abs() * o.price.as_decimal()) }
+fn check_stp_decimal(ledger: &ExposureLedger, inst: InstrumentId, side: OrderSide, price: Decimal) -> Result<(), CommandError> {
     let conflict = match side {
-        OrderSide::Buy => ledger.best_resting_sell(inst).filter(|&ask| price >= ask).map(|ask| ("Buy", "ask", ask)),
-        OrderSide::Sell => ledger.best_resting_buy(inst).filter(|&bid| price <= bid).map(|bid| ("Sell", "bid", bid)),
+        OrderSide::Buy => ledger.best_resting_sell(inst).filter(|&ask| price >= ask.as_decimal()).map(|ask| ("Buy", "ask", ask)),
+        OrderSide::Sell => ledger.best_resting_buy(inst).filter(|&bid| price <= bid.as_decimal()).map(|bid| ("Sell", "bid", bid)),
     };
-    if let Some((s, opp, px)) = conflict {
-        return Err(rerr("self_trade_prevented", format!("{s} price {price} crosses resting {opp} {px} on {inst}")));
-    }
+    if let Some((s, opp, px)) = conflict { return Err(rerr("self_trade_prevented", format!("{s} price {price} crosses resting {opp} {px} on {inst}"))); }
     Ok(())
 }
 fn check_market_exposure(cfg: &PersistedRiskConfig, ledger: &ExposureLedger, inst: InstrumentId, add: Decimal) -> Result<(), CommandError> {
-    if let Some(limit) = cfg.max_market_exposure && ledger.market_exposure(inst) + add > limit {
-        return Err(rerr("risk_market_limit", format!("Market exposure {} exceeds limit {limit} on {inst}", ledger.market_exposure(inst) + add)));
+    if let Some(l) = cfg.max_market_exposure && ledger.market_exposure(inst) + add > l {
+        return Err(rerr("risk_market_limit", format!("Market exposure {} exceeds limit {l} on {inst}", ledger.market_exposure(inst) + add)));
     }
     Ok(())
 }
-fn check_strategy_limits(
-    cfg: &PersistedRiskConfig, ledger: &ExposureLedger, sid: StrategyId, add_cnt: usize, add_ntl: Option<Decimal>,
-) -> Result<(), CommandError> {
+fn check_strategy_limits(cfg: &PersistedRiskConfig, ledger: &ExposureLedger, sid: StrategyId, add_cnt: usize, add_ntl: Option<Decimal>) -> Result<(), CommandError> {
     let Some(s) = cfg.per_strategy.get(sid.as_str()) else { return Ok(()) };
-    if let Some(max_open) = s.max_open_orders && ledger.strategy_open_orders.get(&sid).copied().unwrap_or(0) + add_cnt > max_open {
-        return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} open orders exceed limit {max_open}")));
+    if let Some(m) = s.max_open_orders && ledger.strategy_open_orders.get(&sid).copied().unwrap_or(0) + add_cnt > m {
+        return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} open orders exceed limit {m}")));
     }
-    if let Some(ntl) = add_ntl && let Some(limit) = s.max_market_exposure {
-        let p = ledger.strategy_open_notional.get(&sid).copied().unwrap_or(Decimal::ZERO) + ntl;
-        if p > limit { return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} exposure {p} exceeds limit {limit}"))); }
+    if let Some(ntl) = add_ntl && let Some(l) = s.max_market_exposure && ledger.strategy_exposure(sid) + ntl > l {
+        return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} exposure {} exceeds limit {l}", ledger.strategy_exposure(sid) + ntl)));
     }
     Ok(())
 }
 fn check_single_notional(cfg: &PersistedRiskConfig, o: &ProposedRiskOrder, ntl: Decimal) -> Result<(), CommandError> {
-    if let Some(limit) = cfg.max_order_notional && ntl > limit {
-        return Err(rerr("risk_order_limit", format!("Order notional {ntl} exceeds max_order_notional {limit}")));
-    }
-    if let Some(sid) = o.strategy_id && let Some(limit) = cfg.per_strategy.get(sid.as_str()).and_then(|s| s.max_order_notional) && ntl > limit {
-        return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} order notional {ntl} exceeds limit {limit}")));
+    if let Some(l) = cfg.max_order_notional && ntl > l { return Err(rerr("risk_order_limit", format!("Order notional {ntl} exceeds max_order_notional {l}"))); }
+    if let Some(sid) = o.strategy_id && let Some(l) = cfg.per_strategy.get(sid.as_str()).and_then(|s| s.max_order_notional) && ntl > l {
+        return Err(rerr("risk_limit_exceeded", format!("Strategy {sid} order notional {ntl} exceeds limit {l}")));
     }
     Ok(())
 }
-fn check_drawdown_breach(cfg: &PersistedRiskConfig, ledger: &ExposureLedger) -> Option<(&'static str, String)> {
-    let cur = ledger.current_equity?;
-    if let (Some(max_loss), Some(day_start)) = (cfg.max_daily_loss, ledger.day_start_equity) && day_start - cur >= max_loss {
-        return Some(("max_daily_loss", format!("Daily loss {} breached max_daily_loss {max_loss}; trading auto-halted", day_start - cur)));
+fn check_drawdown_breach(cfg: &PersistedRiskConfig, ledger: &mut ExposureLedger) -> Option<(&'static str, String)> {
+    let (cur, today) = (ledger.current_equity?, utc_day_index());
+    if ledger.day_utc_index != Some(today) { (ledger.day_utc_index, ledger.day_start_equity) = (Some(today), Some(cur)); }
+    if let (Some(m), Some(ds)) = (cfg.max_daily_loss, ledger.day_start_equity) && ds - cur >= m {
+        return Some(("max_daily_loss", format!("Daily loss {} breached max_daily_loss {m}; trading auto-halted", ds - cur)));
     }
-    if let (Some(max_dd), Some(peak)) = (cfg.max_drawdown_pct, ledger.peak_equity) && peak > Decimal::ZERO {
-        let dd_pct = (peak - cur) * Decimal::from(100) / peak;
-        if dd_pct >= max_dd { return Some(("max_drawdown_pct", format!("Drawdown {dd_pct:.2}% breached max_drawdown_pct {max_dd}%; trading auto-halted"))); }
+    if let (Some(m), Some(peak)) = (cfg.max_drawdown_pct, ledger.peak_equity) && peak > Decimal::ZERO {
+        let dd = (peak - cur) * Decimal::from(100) / peak;
+        if dd >= m { return Some(("max_drawdown_pct", format!("Drawdown {dd:.2}% breached max_drawdown_pct {m}%; trading auto-halted"))); }
     }
     None
 }
-
-fn check_opening_price_and_spread(
-    cfg: &PersistedRiskConfig, freshness_budget: Option<Duration>, checks: &[OpeningPriceCheck], book: &OrderBookFreshness,
-) -> Result<(), CommandError> {
+fn check_opening_price_and_spread(cfg: &PersistedRiskConfig, freshness_budget: Option<Duration>, checks: &[OpeningPriceCheck], book: &OrderBookFreshness) -> Result<(), CommandError> {
     if checks.iter().all(|c| c.reduce_only) { return Ok(()); }
-    if !book.feed_connected || !book.sequence_recovered {
-        return Err(rerr("market_data_unavailable", "Market data feed is not connected or recovered for opening order"));
-    }
+    if !book.feed_connected || !book.sequence_recovered { return Err(rerr("market_data_unavailable", "Market data feed is not connected or recovered for opening order")); }
     let quote = book.quote.ok_or_else(|| rerr("quote_unavailable", "No live quote available for opening price protection"))?;
     let (bid, ask) = (quote.bid_price.as_decimal(), quote.ask_price.as_decimal());
     if bid <= Decimal::ZERO || ask <= Decimal::ZERO || bid > ask { return Err(rerr("quote_invalid", "Quote book is single-sided or crossed")); }
-    if let Some(b) = freshness_budget && u128::from(book.now_ns.saturating_sub(quote.ts_event.as_u64())) > b.as_nanos() {
-        return Err(rerr("quote_stale", "Cached quote exceeds freshness budget"));
-    }
-    let max_spread_bps = cfg.max_spread_bps.unwrap_or(DEFAULT_MAX_SPREAD_BPS);
+    if let Some(b) = freshness_budget && u128::from(book.now_ns.saturating_sub(quote.ts_event.as_u64())) > b.as_nanos() { return Err(rerr("quote_stale", "Cached quote exceeds freshness budget")); }
+    let max_spread = cfg.max_spread_bps.unwrap_or(DEFAULT_MAX_SPREAD_BPS);
     let spread_bps = (ask - bid) * Decimal::from(BPS_DENOMINATOR) / ((bid + ask) / Decimal::TWO);
-    if spread_bps > Decimal::from(max_spread_bps) {
-        return Err(rerr("spread_too_wide", format!("Quote spread {spread_bps:.1} bps exceeds max_spread_bps ({max_spread_bps})")));
-    }
+    if spread_bps > Decimal::from(max_spread) { return Err(rerr("spread_too_wide", format!("Quote spread {spread_bps:.1} bps exceeds max_spread_bps ({max_spread})"))); }
     let max_dev_bps = cfg.max_adverse_price_bps.unwrap_or(DEFAULT_MAX_ADVERSE_PRICE_BPS);
-    let max_dev = Decimal::from(max_dev_bps);
     for c in checks.iter().filter(|c| !c.reduce_only && c.worst_exec_price > Decimal::ZERO) {
         let px = c.worst_exec_price;
         let adv = match c.side {
@@ -720,14 +746,12 @@ fn check_opening_price_and_spread(
             OrderSide::Sell if px < bid => (bid - px) * Decimal::from(BPS_DENOMINATOR) / bid,
             _ => Decimal::ZERO,
         };
-        if adv > max_dev {
-            return Err(rerr("adverse_price_deviation", format!("Order price {px} deviates {adv:.1} bps adversely beyond max_adverse_price_bps ({max_dev_bps})")));
-        }
+        if adv > Decimal::from(max_dev_bps) { return Err(rerr("adverse_price_deviation", format!("Order price {px} deviates {adv:.1} bps adversely beyond max_adverse_price_bps ({max_dev_bps})"))); }
     }
     Ok(())
 }
 
-fn build_status(inner: &GateInner) -> RiskStatus {
+fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
     let per_strategy: BTreeMap<_, _> = inner.config.per_strategy.iter().map(|(sid, limit)| {
         let open_notional = StrategyId::new_checked(sid.as_str()).ok()
             .and_then(|id| inner.ledger.strategy_open_notional.get(&id)).copied().unwrap_or(Decimal::ZERO);
@@ -746,7 +770,7 @@ fn build_status(inner: &GateInner) -> RiskStatus {
         max_order_submit_rate: c.max_order_submit_rate.clone(), max_cancel_rate: c.max_cancel_rate.clone(),
         open_orders_count: inner.ledger.open_orders_count, total_open_notional: inner.ledger.total_open_notional,
         current_equity: inner.ledger.current_equity, peak_equity: inner.ledger.peak_equity,
-        day_start_equity: inner.ledger.day_start_equity, per_strategy,
+        day_start_equity: inner.ledger.day_start_equity, audit_dropped: audit.map_or(0, AuditLog::dropped_count), per_strategy,
     }
 }
 
@@ -905,5 +929,74 @@ mod tests {
         // reduce_only close/SL must always pass even when open order cap & submit rate are exhausted.
         gate.admit(&[prop("EXIT1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Sell, "50000", "0.01", true)]).unwrap();
         gate.admit(&[prop("EXIT2", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Sell, "49500", "0.01", true)]).unwrap();
+        // reduce_only orders must NOT consume open_orders_count quota.
+        assert_eq!(gate.status().open_orders_count, 1);
+    }
+
+    #[test]
+    fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
+        let mut cfg = PersistedRiskConfig {
+            max_daily_loss: Some(Decimal::from(100)),
+            ..PersistedRiskConfig::default()
+        };
+        cfg.per_strategy.insert("STRAT-MM".to_owned(), StrategyRiskLimit {
+            paused: false,
+            max_order_notional: None,
+            max_market_exposure: Some(Decimal::from(600)),
+            max_open_orders: None,
+        });
+        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+        // Reject account-only flags with --strategy
+        assert_eq!(
+            gate.configure(RiskLimitUpdate {
+                strategy: Some("STRAT-MM".into()),
+                max_daily_loss: Some(Decimal::from(50)),
+                ..Default::default()
+            }, None).unwrap_err().code,
+            "invalid_argument",
+        );
+
+        // Filled strategy position counts toward StrategyRiskLimit.max_market_exposure
+        gate.admit(&[prop("F1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-MM"), OrderSide::Buy, "50000", "0.01", false)]).unwrap();
+        gate.on_order_filled(&ClientOrderId::from("F1"), btc, OrderSide::Buy, Decimal::new(1, 2), Decimal::from(50_000), true);
+        // Existing filled position = $500; another $200 opening order exceeds $600 strategy exposure cap.
+        assert_eq!(
+            gate.admit(&[prop("F2", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-MM"), OrderSide::Buy, "50000", "0.004", false)]).unwrap_err().code,
+            "risk_limit_exceeded",
+        );
+
+        // Simultaneous bid+ask upward shift via admit_batch_amend must NOT false-trip STP against old ask!
+        let gate2 = RiskAdmissionGate::in_memory();
+        gate2.admit(&[
+            prop("BID1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-MM"), OrderSide::Buy, "50000", "0.01", false),
+            prop("ASK1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-MM"), OrderSide::Sell, "50100", "0.01", false),
+        ]).unwrap();
+        // Shift bid to 50150 (above OLD ask 50100) and ask to 50250 simultaneously -> valid non-crossing post-batch book!
+        gate2.admit_batch_amend(&[
+            (ClientOrderId::from("BID1"), Some(Price::from("50150")), None),
+            (ClientOrderId::from("ASK1"), Some(Price::from("50250")), None),
+        ], None).unwrap();
+        // Genuinely crossing post-batch legs (bid 50300 >= ask 50250) -> rejected!
+        assert_eq!(
+            gate2.admit_batch_amend(&[
+                (ClientOrderId::from("BID1"), Some(Price::from("50300")), None),
+                (ClientOrderId::from("ASK1"), Some(Price::from("50250")), None),
+            ], None).unwrap_err().code,
+            "self_trade_prevented",
+        );
+
+        // Drawdown auto-halt -> reset_drawdown_watermarks -> resume allows new orders cleanly
+        gate.on_equity_update(Decimal::from(1_000));
+        gate.on_equity_update(Decimal::from(850));
+        assert_eq!(
+            gate.admit(&[prop("D1", "BTC-USD-PERP.HYPERLIQUID", None, OrderSide::Buy, "50000", "0.001", false)]).unwrap_err().code,
+            "risk_breach_halted",
+        );
+        assert!(gate.is_paused());
+        gate.reset_drawdown_watermarks().unwrap();
+        gate.set_paused(false, None).unwrap();
+        gate.admit(&[prop("D2", "BTC-USD-PERP.HYPERLIQUID", None, OrderSide::Buy, "50000", "0.001", false)]).unwrap();
     }
 }

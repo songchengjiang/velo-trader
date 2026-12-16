@@ -179,7 +179,6 @@ impl VeloStrategySupervisor {
             if s.state == StrategyState::Starting {
                 s.state = StrategyState::Running;
             }
-            s.candle_interval = None;
         });
 
         let (commands, mut cmd_rx) = mpsc::channel::<Control>(8);

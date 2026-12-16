@@ -253,6 +253,30 @@ pub struct StartArgs {
     /// Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, min 15; 0 disables).
     #[arg(long, conflicts_with = "offline")]
     pub dms_timeout_secs: Option<u64>,
+
+    /// Maximum daily loss auto-halt threshold in USDC.
+    #[arg(long, conflicts_with = "offline")]
+    pub max_daily_loss: Option<String>,
+
+    /// Maximum peak-to-trough drawdown percentage auto-halt threshold (0..100].
+    #[arg(long, conflicts_with = "offline")]
+    pub max_drawdown_pct: Option<String>,
+
+    /// Maximum open non-reduce-only orders across the account.
+    #[arg(long, conflicts_with = "offline")]
+    pub max_open_orders: Option<usize>,
+
+    /// Maximum order cancellation rate as `<limit>/<HH:MM:SS>`.
+    #[arg(long, conflicts_with = "offline")]
+    pub max_cancel_rate: Option<String>,
+
+    /// Default order TTL in milliseconds translated to Hyperliquid `expiresAfter`.
+    #[arg(long, conflicts_with = "offline")]
+    pub default_order_ttl_ms: Option<u64>,
+
+    /// Use Hyperliquid Mainnet read-only public WebSocket market data for Paper mode.
+    #[arg(long, conflicts_with = "offline")]
+    pub mainnet_data: bool,
 }
 
 pub fn has_removed_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
@@ -543,6 +567,29 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
         args.push("--dms-timeout-secs".to_owned());
         args.push(secs.to_string());
     }
+    if let Some(v) = &spec.max_daily_loss {
+        args.push("--max-daily-loss".to_owned());
+        args.push(v.clone());
+    }
+    if let Some(v) = &spec.max_drawdown_pct {
+        args.push("--max-drawdown-pct".to_owned());
+        args.push(v.clone());
+    }
+    if let Some(v) = spec.max_open_orders {
+        args.push("--max-open-orders".to_owned());
+        args.push(v.to_string());
+    }
+    if let Some(v) = &spec.max_cancel_rate {
+        args.push("--max-cancel-rate".to_owned());
+        args.push(v.clone());
+    }
+    if let Some(v) = spec.default_order_ttl_ms {
+        args.push("--default-order-ttl-ms".to_owned());
+        args.push(v.to_string());
+    }
+    if spec.mainnet_data {
+        args.push("--mainnet-data".to_owned());
+    }
     args
 }
 
@@ -565,6 +612,12 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
         max_spread_bps: None,
         clear_risk_limits: false,
         dms_timeout_secs: None,
+        max_daily_loss: None,
+        max_drawdown_pct: None,
+        max_open_orders: None,
+        max_cancel_rate: None,
+        default_order_ttl_ms: None,
+        mainnet_data: false,
     }
 }
 
@@ -747,11 +800,13 @@ pub async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub async fn run_status(args: StatusArgs) -> Result<ExitCode, Box<dyn Error>> {
+pub async fn run_status(args: StatusArgs, json: bool) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
     let mut stdout = io::stdout().lock();
     match query_daemon_info(&endpoint, CONTROL_TIMEOUT).await? {
+        Some(info) if json => writeln!(stdout, "{}", serde_json::to_string(&info)?)?,
         Some(info) => output::write_daemon_status(&mut stdout, &info)?,
+        None if json => writeln!(stdout, "{}", serde_json::json!({ "running": false, "environment": args.environment }))?,
         None => writeln!(stdout, "velo: velod ({}) is not running", args.environment)?,
     }
     stdout.flush()?;

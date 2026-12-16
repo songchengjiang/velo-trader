@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use futures_util::future::join_all;
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
-    messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand},
+    messages::execution::{BatchCancelOrders, CancelOrder, ModifyOrder, TradingCommand},
     msgbus::{self, switchboard::MessagingSwitchboard, typed_handler::TypedHandler},
 };
 use nautilus_core::{Params, UUID4, time::get_atomic_clock_realtime};
@@ -136,28 +136,44 @@ impl LiveNodeContext {
         self.require_running()?;
 
         match command {
-            Command::Cancel { order_id, .. } => {
+            Command::Cancel { order_id, symbol } => {
                 self.risk_gate.admit_cancel(1)?;
-                match self.cancel_order_by_id(order_id.as_str()).await? {
+                let expected = self.resolve_opt_instrument(symbol.as_deref())?.map(|i| i.id());
+                match self.cancel_order_by_id(order_id.as_str(), expected).await? {
                     ManualActionAck::Confirmed => result.exchange = Some(ExchangeResult::Cancel(CancelResult { order_id: order_id.clone() })),
                     ManualActionAck::Rejected(reason) => return Err(CommandError::new("cancel_rejected", reason)),
                 }
                 return Ok(result);
             }
             Command::CancelAll { symbol } => {
-                let inst_id = self.resolve_opt_instrument(symbol.as_deref().or(instrument_query))?.map(|i| i.id());
+                let inst_id = self.resolve_opt_instrument(symbol.as_deref())?.map(|i| i.id());
                 let open_count = self.cache.borrow().orders_open(None, inst_id.as_ref(), None, Some(&self.account_id), None).len();
                 if open_count > 0 { self.risk_gate.admit_cancel(open_count)?; }
                 result.exchange = Some(ExchangeResult::CancelBatch(self.cancel_all(inst_id).await));
                 return Ok(result);
             }
-            Command::Amend { order_id, price, amount, .. } => { result.exchange = Some(ExchangeResult::Amend(self.amend_order_by_id(order_id, *price, *amount).await?)); return Ok(result); }
+            Command::Amend { order_id, price, amount, symbol } => {
+                let expected = self.resolve_opt_instrument(symbol.as_deref())?.map(|i| i.id());
+                result.exchange = Some(ExchangeResult::Amend(self.amend_order_by_id(order_id, *price, *amount, expected).await?));
+                return Ok(result);
+            }
             Command::Leverage { leverage, mode, symbol } => {
                 let inst = self.resolve_instrument(symbol.as_deref().or(instrument_query).unwrap_or("BTC"))?;
                 let lev = std::num::NonZeroU32::new(*leverage).ok_or_else(|| CommandError::new("invalid_leverage", "Leverage must be positive"))?;
-                self.require_adapter()?.set_leverage(&inst, lev, !matches!(mode, Some(MarginMode::Isolated))).await.map_err(venue_err_to_cmd)?;
+                let adapter = self.require_adapter()?;
+                let resolved_mode = match mode {
+                    Some(m) => *m,
+                    None => match venue_query(adapter.query_active_asset_data(&inst), "exchange_query_timeout", "Leverage query timed out").await {
+                        Ok(data) => match data.mode {
+                            velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
+                            velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
+                        },
+                        Err(_) => MarginMode::Cross,
+                    },
+                };
+                adapter.set_leverage(&inst, lev, resolved_mode == MarginMode::Cross).await.map_err(venue_err_to_cmd)?;
                 result.exchange = Some(ExchangeResult::MarginSettingsChange(MarginSettingsChange {
-                    requested: MarginSettings { leverage: *leverage, mode: mode.unwrap_or(MarginMode::Cross) }, observed: None,
+                    requested: MarginSettings { leverage: *leverage, mode: resolved_mode }, observed: None,
                 }));
                 return Ok(result);
             }
@@ -177,12 +193,12 @@ impl LiveNodeContext {
 
         let (percent, reduce_only) = match &canonical {
             Command::Market { amount, reduce_only, .. } | Command::Limit { amount, reduce_only, .. } => (matches!(amount, Amount::Percent(_)), *reduce_only),
-            Command::Stop { amount, reduce_only, .. } => (matches!(amount, Some(Amount::Percent(_))), *reduce_only || amount.is_none()),
+            Command::Stop { amount, reduce_only, .. } | Command::Take { amount, reduce_only, .. } => (matches!(amount, Some(Amount::Percent(_))), *reduce_only || amount.is_none()),
             Command::Close { amount, .. } => (matches!(amount, Some(Amount::Percent(_))), true),
             _ => (false, false),
         };
         let needs_position = live_close
-            || (self.live_execution_enabled && (matches!(canonical, Command::Stop { amount: None, .. }) || (percent && reduce_only)));
+            || (self.live_execution_enabled && (matches!(canonical, Command::Stop { amount: None, .. } | Command::Take { amount: None, .. }) || (percent && reduce_only)));
 
         let quote = if live_close {
             let cached = self.cache.borrow().quote(&inst.id()).copied();
@@ -283,6 +299,10 @@ impl LiveNodeContext {
                     None => gate.clear_limits(None),
                 }).await.map_err(|e| CommandError::new("risk_unavailable", format!("risk clear task failed: {e}")))??
             }
+            RiskCmd::ResetDrawdown => {
+                tokio::task::spawn_blocking(move || gate.reset_drawdown_watermarks())
+                    .await.map_err(|e| CommandError::new("risk_unavailable", format!("risk reset task failed: {e}")))??
+            }
         };
         self.risk_gate.sync_to_risk_engine(&self.risk_engine);
         Ok(status)
@@ -331,8 +351,7 @@ impl LiveNodeContext {
                 result.exchange = Some(ExchangeResult::Orders(self.query_open_orders_from_cache(id)));
             }
             QueryTarget::Order { order_id } => {
-                let scope = self.resolve_opt_instrument(effective)?.map(|i| i.id());
-                result.exchange = Some(ExchangeResult::OrderStatus(self.query_order_status(order_id, scope).await?));
+                result.exchange = Some(ExchangeResult::OrderStatus(self.query_order_status(order_id, None).await?));
             }
             QueryTarget::Fills { .. } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
@@ -375,19 +394,46 @@ impl LiveNodeContext {
         with_manual_desk(|desk| desk.submit_manual_order_list(orders, pos_id, None, params).map_err(|e| CommandError::new("order_submit_failed", e.to_string())))
     }
 
-    fn find_cached_order(&self, id: &str) -> Result<OrderAny, CommandError> {
+    fn find_cached_order(&self, id: &str, expected_instrument: Option<InstrumentId>) -> Result<OrderAny, CommandError> {
         let cache = self.cache.borrow();
-        cache.order(&ClientOrderId::from(id)).map(|o| (*o).clone())
+        let order = cache.order(&ClientOrderId::from(id)).map(|o| (*o).clone())
             .or_else(|| {
                 let vid = VenueOrderId::from(id);
                 cache.orders_open(None, None, None, None, None).into_iter().find(|o| o.venue_order_id() == Some(vid)).map(|o| (*o).clone())
             })
-            .ok_or_else(|| CommandError::new("order_not_found", format!("Order {id} not found")))
+            .ok_or_else(|| CommandError::new("order_not_found", format!("Order {id} not found")))?;
+        if let Some(exp) = expected_instrument && order.instrument_id() != exp {
+            return Err(CommandError::new("instrument_mismatch", format!("Order {id} belongs to {}, not {exp}", order.instrument_id())));
+        }
+        Ok(order)
     }
 
-    async fn cancel_order_by_id(&self, id: &str) -> Result<ManualActionAck, CommandError> {
-        let order = self.find_cached_order(id)?;
-        let rx = with_manual_desk(|desk| desk.cancel_manual_order(&order, None).map_err(|e| CommandError::new("cancel_failed", e.to_string())))?;
+    async fn cancel_order_by_id(&self, id: &str, expected_instrument: Option<InstrumentId>) -> Result<ManualActionAck, CommandError> {
+        let order = self.find_cached_order(id, expected_instrument)?;
+        let (cid, command_id, now) = (order.client_order_id(), UUID4::new(), get_atomic_clock_realtime().get_time_ns());
+        let (tx, rx) = oneshot::channel();
+        let (tx, cache) = (RefCell::new(Some(tx)), Rc::clone(&self.cache));
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if event.client_order_id() != cid { return; }
+            let ack = match event {
+                OrderEventAny::Canceled(_) => ManualActionAck::Confirmed,
+                OrderEventAny::CancelRejected(e) if e.causation_id.is_none_or(|c| c == command_id) => ManualActionAck::Rejected(e.reason.to_string()),
+                OrderEventAny::CancelDenied(e) if e.causation_id.is_none_or(|c| c == command_id) => ManualActionAck::Rejected(e.reason.to_string()),
+                OrderEventAny::Expired(_) | OrderEventAny::Filled(_) | OrderEventAny::Rejected(_) | OrderEventAny::Denied(_)
+                    if cache.borrow().order(&cid).is_some_and(|o| o.is_closed()) =>
+                    ManualActionAck::Rejected("Order closed before cancel confirmation".to_string()),
+                _ => return,
+            };
+            if let Some(tx) = tx.borrow_mut().take() { let _ = tx.send(ack); }
+        });
+        msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+        let _sub = OrderEventSubscription(handler);
+        msgbus::send_trading_command(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TradingCommand::CancelOrder(CancelOrder::new(
+                self.trader_id, None, order.strategy_id(), order.instrument_id(), cid, order.venue_order_id(), command_id, now, None, None,
+            )),
+        );
         timeout(ORDER_ACK_TIMEOUT, rx).await
             .map_err(|_| CommandError::new("cancel_timeout", "Cancel request timed out"))?
             .map_err(|_| CommandError::new("cancel_timeout", "Cancel channel closed"))
@@ -463,11 +509,13 @@ impl LiveNodeContext {
         res
     }
 
-    async fn amend_order_by_id(&self, id: &str, price: Option<Decimal>, amount: Option<Amount>) -> Result<AmendResult, CommandError> {
+    async fn amend_order_by_id(
+        &self, id: &str, price: Option<Decimal>, amount: Option<Amount>, expected_instrument: Option<InstrumentId>,
+    ) -> Result<AmendResult, CommandError> {
         if price.is_none() && amount.is_none() {
             return Err(CommandError::new("invalid_input", "Amend requires --price and/or --amount"));
         }
-        let order = self.find_cached_order(id)?;
+        let order = self.find_cached_order(id, expected_instrument)?;
         let instrument = self.cache.borrow().instrument(&order.instrument_id()).cloned()
             .ok_or_else(|| CommandError::new("unknown_instrument", "Instrument not in cache"))?;
         let new_price = price.map(|d| instrument.try_make_price_from_decimal(d).map_err(|e| CommandError::new("invalid_input", e.to_string()))).transpose()?;
@@ -487,17 +535,45 @@ impl LiveNodeContext {
         let amend_cid = order.client_order_id();
         let book = self.order_book_freshness(instrument.id(), self.query_quote(&instrument).await.ok());
         self.risk_gate.admit_amend(&amend_cid, new_price, new_rem, Some(&book))?;
-        let rx = with_manual_desk(|desk| desk.modify_manual_order(&order, new_qty, new_price, None, None).map_err(|e| CommandError::new("amend_failed", e.to_string())))?;
+        let (command_id, now) = (UUID4::new(), get_atomic_clock_realtime().get_time_ns());
+        let (tx, rx) = oneshot::channel();
+        let tx = RefCell::new(Some(tx));
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if event.client_order_id() != amend_cid { return; }
+            let ack = match event {
+                OrderEventAny::Updated(_) => ManualActionAck::Confirmed,
+                OrderEventAny::ModifyRejected(e) if e.causation_id.is_none_or(|c| c == command_id) => ManualActionAck::Rejected(e.reason.to_string()),
+                OrderEventAny::ModifyDenied(e) if e.causation_id.is_none_or(|c| c == command_id) => ManualActionAck::Rejected(e.reason.to_string()),
+                _ => return,
+            };
+            if let Some(tx) = tx.borrow_mut().take() { let _ = tx.send(ack); }
+        });
+        msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+        let _sub = OrderEventSubscription(handler);
+        msgbus::send_trading_command(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TradingCommand::ModifyOrder(ModifyOrder::new(
+                self.trader_id, None, order.strategy_id(), order.instrument_id(), amend_cid, order.venue_order_id(),
+                new_qty, new_price, None, command_id, now, None, None,
+            )),
+        );
         match timeout(ORDER_ACK_TIMEOUT, rx).await
             .map_err(|_| CommandError::new("amend_timeout", "Amend timed out"))?
             .map_err(|_| CommandError::new("amend_timeout", "Amend channel closed"))?
         {
-            ManualActionAck::Confirmed => Ok(AmendResult {
-                order_id: order.venue_order_id().map_or_else(|| amend_cid.to_string(), |v| v.to_string()),
-                cloid: amend_cid.to_string(),
-                limit_price: new_price.or_else(|| order.price()).or_else(|| order.trigger_price()).unwrap_or_else(|| Price::zero(instrument.price_precision())),
-                quantity: new_qty,
-            }),
+            ManualActionAck::Confirmed => {
+                let updated = self.cache.borrow().order(&amend_cid).map(|o| (*o).clone());
+                let venue_id = updated.as_ref().and_then(Order::venue_order_id).or_else(|| order.venue_order_id());
+                let eff_px = updated.as_ref().and_then(|o| o.price().or_else(|| o.trigger_price()))
+                    .or(new_price).or_else(|| order.price()).or_else(|| order.trigger_price())
+                    .unwrap_or_else(|| Price::zero(instrument.price_precision()));
+                Ok(AmendResult {
+                    order_id: venue_id.map_or_else(|| amend_cid.to_string(), |v| v.to_string()),
+                    cloid: amend_cid.to_string(),
+                    limit_price: eff_px,
+                    quantity: new_qty,
+                })
+            }
             ManualActionAck::Rejected(reason) => Err(CommandError::new("amend_rejected", reason)),
         }
     }
@@ -590,7 +666,7 @@ impl LiveNodeContext {
                 }
             };
             if let Some(reason) = close_stop_reason(&cancel, deadline) { mark_unsubmitted(&mut items, Some(inst.id()), targets, reason); break; }
-            let close_cmd = Command::Close { amount: None, symbol: Some(inst.id().to_string()), all: false };
+            let close_cmd = Command::Close { amount: None, symbol: Some(inst.id().to_string()), all: false, ttl_ms: None };
             let plan_ctx = PlanContext {
                 trader_id: self.trader_id, strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
                 instrument: &inst, quote, mark_price: None, available_quote_balance: None,

@@ -57,6 +57,12 @@ pub struct PersistedRiskConfig {
     pub max_order_submit_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cancel_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_start_equity: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_utc_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_equity: Option<Decimal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_strategy: BTreeMap<String, StrategyRiskLimit>,
 }
@@ -99,7 +105,21 @@ impl PersistedRiskConfig {
                 velo_command::protocol::MAX_SPREAD_BPS_LIMIT
             ));
         }
+        if self.max_open_orders == Some(0) {
+            return Err("invalid max_open_orders (0): must be greater than zero".to_owned());
+        }
+        if let Some(rate) = &self.max_order_submit_rate {
+            velo_command::protocol::validate_order_rate_limit(rate)
+                .map_err(|e| format!("invalid max_order_submit_rate: {e}"))?;
+        }
+        if let Some(rate) = &self.max_cancel_rate {
+            velo_command::protocol::validate_order_rate_limit(rate)
+                .map_err(|e| format!("invalid max_cancel_rate: {e}"))?;
+        }
         for (sid, limit) in &self.per_strategy {
+            if limit.max_open_orders == Some(0) {
+                return Err(format!("invalid per_strategy[{sid}].max_open_orders (0): must be greater than zero"));
+            }
             if let Some(v) = limit.max_order_notional
                 && v <= Decimal::ZERO
             {

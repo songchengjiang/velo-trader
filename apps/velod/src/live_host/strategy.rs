@@ -96,6 +96,7 @@ impl LiveNodeContext {
         let book = self.order_book_freshness(instrument.id(), amend_quote);
         let cache = self.cache.borrow();
         let mut prepared = Vec::with_capacity(legs.len());
+        let mut risk_legs = Vec::with_capacity(legs.len());
         for leg in legs {
             let order = cache
                 .order(&leg.client_order_id)
@@ -107,9 +108,11 @@ impl LiveNodeContext {
                 return Err(CommandError::new("instrument_mismatch", format!("Order {} belongs to {}, not {}", leg.client_order_id, order.instrument_id(), instrument.id())));
             }
             let total_qty = leg.remaining_quantity.map(|rem| OrderPlanner::amendment_total_quantity(&order, rem)).transpose()?;
-            self.risk_gate.admit_amend(&leg.client_order_id, leg.price, leg.remaining_quantity.map(|q| q.as_decimal()), Some(&book))?;
+            risk_legs.push((leg.client_order_id, leg.price, leg.remaining_quantity.map(|q| q.as_decimal())));
             prepared.push(PreparedAmendLeg { client_order_id: leg.client_order_id, total_qty, price: leg.price });
         }
+        drop(cache);
+        self.risk_gate.admit_batch_amend(&risk_legs, Some(&book))?;
         Ok(prepared)
     }
 

@@ -346,13 +346,14 @@ impl VeloStrategySupervisor {
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let (pending_limit, environment) = (self.backend.pending_trade_limit(), self.backend.environment());
                 let market_resolver = jobs.market_resolver();
+                let risk_gate = Some(jobs.risk_gate());
                 let (replay_ctrl_tx, replay_ctrl_rx) = mpsc::unbounded_channel();
                 self.start_replay_run_with_controls(
                     jobs, started, initial, candle_interval, resolved_workdir, strategy_id, Some(replay_ctrl_tx),
                     move |status_tx, paused, cancel| {
                         let (handler, subs) = SubprocessBacktestStepHandler::spawn_and_start_with_controls(
                             &host_bin, environment, staged, strategy_id, instruments, roles,
-                            market_resolver, pending_limit, pre_backtest, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
+                            market_resolver, risk_gate, pending_limit, pre_backtest, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
                         )?;
                         Ok((Box::new(handler), subs))
                     },

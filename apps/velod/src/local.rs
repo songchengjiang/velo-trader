@@ -362,9 +362,15 @@ async fn dispatch_request(
 
     match backend {
         LocalBackend::Historical(jobs) => {
-            let res = jobs
-                .execute_command(&command, request.instrument.as_deref())
-                .await?;
+            let res = if let Command::Nuke { force, symbol } = &command {
+                let frozen = velod::nuke_manager::EmergencyStopParticipant::freeze_and_cancel_pending(supervisor.as_ref()).await;
+                let report = jobs.execute_nuke(*force, symbol.as_deref(), vec![frozen.into()]).await?;
+                let mut r = result;
+                r.exchange = Some(ExchangeResult::Nuke(report));
+                r
+            } else {
+                jobs.execute_command(&command, request.instrument.as_deref()).await?
+            };
             let simulated = command.creates_order()
                 || matches!(
                     command,

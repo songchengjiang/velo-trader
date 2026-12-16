@@ -229,6 +229,7 @@ fn write_risk_status(out: &mut impl Write, r: &RiskStatus) -> io::Result<()> {
     opt_ln!(out, "current_equity", r.current_equity);
     opt_ln!(out, "peak_equity", r.peak_equity);
     opt_ln!(out, "day_start_equity", r.day_start_equity);
+    if r.audit_dropped > 0 { writeln!(out, "  audit_dropped: {}", r.audit_dropped)?; }
     if !r.total_open_notional.is_zero() { writeln!(out, "  total_open_notional: {}", r.total_open_notional)?; }
     for (sid, s) in &r.per_strategy {
         writeln!(out, "  strategy {sid} | paused={} | open_notional={} | max_order={:?} | max_exposure={:?} | max_open={:?}", s.paused, s.open_notional, s.max_order_notional, s.max_market_exposure, s.max_open_orders)?;

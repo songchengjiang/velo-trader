@@ -18,7 +18,7 @@ use velo_command::{
         parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
-use velo_storage::{AuditLog, RiskConfigStore};
+use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
     DEFAULT_WS_ACTION_LIMIT, HyperliquidAdapter, HyperliquidLiveOptions, MAX_WS_ACTION_LIMIT,
@@ -83,9 +83,39 @@ struct Args {
     /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, minimum 15; pass 0 to disable).
     #[arg(long, conflicts_with = "offline", value_parser = dms_timeout_secs_parser)]
     dms_timeout_secs: Option<u64>,
+    /// Maximum daily loss auto-halt threshold in USDC.
+    #[arg(long, conflicts_with = "offline", value_parser = positive_decimal)]
+    max_daily_loss: Option<Decimal>,
+    /// Maximum peak-to-trough drawdown percentage auto-halt threshold (0..100].
+    #[arg(long, conflicts_with = "offline", value_parser = positive_drawdown_pct)]
+    max_drawdown_pct: Option<Decimal>,
+    /// Maximum open non-reduce-only orders across the account.
+    #[arg(long, conflicts_with = "offline", value_parser = positive_usize)]
+    max_open_orders: Option<usize>,
+    /// Maximum order cancellation rate as `<limit>/<HH:MM:SS>`.
+    #[arg(long, conflicts_with = "offline", value_parser = validate_order_rate_limit)]
+    max_cancel_rate: Option<String>,
+    /// Default order TTL in milliseconds translated to Hyperliquid `expiresAfter`.
+    #[arg(long, conflicts_with = "offline")]
+    default_order_ttl_ms: Option<u64>,
+    /// Use Hyperliquid Mainnet read-only public WebSocket market data for Paper mode.
+    #[arg(long, conflicts_with = "offline")]
+    mainnet_data: bool,
     /// Stop when standard input closes, for use by a process supervisor.
     #[arg(long)]
     shutdown_on_stdin_eof: bool,
+}
+
+fn positive_drawdown_pct(input: &str) -> Result<Decimal, String> {
+    let v = parse_risk_decimal(input).ok_or_else(|| "expected a percentage within (0, 100]".to_owned())?;
+    if v > Decimal::from(100) { return Err("expected a percentage within (0, 100]".to_owned()); }
+    Ok(v)
+}
+
+fn positive_usize(input: &str) -> Result<usize, String> {
+    let v: usize = input.trim().parse().map_err(|_| format!("expected a positive integer, got {input:?}"))?;
+    if v == 0 { return Err("value must be greater than zero".to_owned()); }
+    Ok(v)
 }
 
 fn has_removed_execute_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
@@ -301,10 +331,25 @@ fn run(args: Args) -> Result<(), RunError> {
     let result = runtime.block_on(local_set.run_until(async {
         let shutdown = wait_for_shutdown(Signals::register().map_err(RunError::ShutdownSetup)?, stdin_eof);
         let simple_backend = match args.environment {
-            Environment::Replay => Some(LocalBackend::Historical(Arc::new(
-                ReplayJobManager::new(reports.clone(), args.max_order_notional, args.max_market_exposure)
-                    .map_err(|e| RunError::Historical(e.into()))?,
-            ))),
+            Environment::Replay => {
+                let replay_risk = PersistedRiskConfig {
+                    max_order_notional: args.max_order_notional,
+                    max_market_exposure: args.max_market_exposure,
+                    max_account_exposure: args.max_account_exposure,
+                    max_adverse_price_bps: args.max_adverse_price_bps,
+                    max_spread_bps: args.max_spread_bps,
+                    max_daily_loss: args.max_daily_loss,
+                    max_drawdown_pct: args.max_drawdown_pct,
+                    max_open_orders: args.max_open_orders,
+                    max_order_submit_rate: Some(max_order_submit_rate.clone()),
+                    max_cancel_rate: args.max_cancel_rate.clone(),
+                    ..Default::default()
+                };
+                Some(LocalBackend::Historical(Arc::new(
+                    ReplayJobManager::new_with_config(reports.clone(), replay_risk)
+                        .map_err(|e| RunError::Historical(e.into()))?,
+                )))
+            }
             Environment::Paper if args.offline && !paper_fixture_sim => Some(LocalBackend::OfflinePaperFixture),
             Environment::Testnet | Environment::Mainnet if args.offline => Some(LocalBackend::OfflineUnavailable),
             _ => None,
@@ -316,7 +361,8 @@ fn run(args: Args) -> Result<(), RunError> {
 
         let (host, exec_enabled, ws_inflight) = if args.environment == Environment::Paper {
             let live_opts = (!args.offline).then(|| HyperliquidLiveOptions {
-                environment: VenueEnvironment::Paper, connect_execution: false, book_feed: args.book_feed, ..Default::default()
+                environment: if args.mainnet_data { VenueEnvironment::Mainnet } else { VenueEnvironment::Paper },
+                connect_execution: false, book_feed: args.book_feed, ..Default::default()
             });
             let host = LiveNodeHost::build_paper_with_rates(
                 TraderId::from("TRADER-PAPER"), primary_venue, Money::from("100000 USDC"), args.offline, live_opts,
@@ -324,7 +370,9 @@ fn run(args: Args) -> Result<(), RunError> {
             ).map_err(|e| RunError::Execution(args.environment, e.into()))?;
             let extra = RiskLimitUpdate {
                 max_account_exposure: args.max_account_exposure, max_adverse_price_bps: args.max_adverse_price_bps,
-                max_spread_bps: args.max_spread_bps, ..Default::default()
+                max_spread_bps: args.max_spread_bps, max_daily_loss: args.max_daily_loss,
+                max_drawdown_pct: args.max_drawdown_pct, max_open_orders: args.max_open_orders,
+                max_cancel_rate: args.max_cancel_rate.clone(), ..Default::default()
             };
             if !extra.is_empty() { host.ctx.risk_gate.configure(extra, None).map_err(|e| RunError::InvalidConfig(e.message))?; }
             (host, false, None)
@@ -353,7 +401,8 @@ fn run(args: Args) -> Result<(), RunError> {
                 live_options: HyperliquidLiveOptions {
                     environment: env, account_id: Some(account_id), connect_execution: args.live, ws_action_limit,
                     book_feed: args.book_feed, base_url_http: testnet_http_url, base_url_ws: testnet_ws_url,
-                    scheduled_cancel_timeout_secs, ..Default::default()
+                    scheduled_cancel_timeout_secs, default_order_ttl_ms: args.default_order_ttl_ms.filter(|&v| v > 0),
+                    ..Default::default()
                 },
                 risk_config_store, audit_log,
                 max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
@@ -364,6 +413,14 @@ fn run(args: Args) -> Result<(), RunError> {
                 clear_risk_limits: args.live && args.clear_risk_limits,
                 max_order_submit_rate: Some(max_order_submit_rate), max_order_modify_rate: Some(max_order_modify_rate),
             }).map_err(|e| RunError::Execution(args.environment, e.into()))?;
+            if args.live {
+                let extra = RiskLimitUpdate {
+                    max_daily_loss: args.max_daily_loss, max_drawdown_pct: args.max_drawdown_pct,
+                    max_open_orders: args.max_open_orders, max_cancel_rate: args.max_cancel_rate.clone(),
+                    ..Default::default()
+                };
+                if !extra.is_empty() { host.ctx.risk_gate.configure(extra, None).map_err(|e| RunError::InvalidConfig(e.message))?; }
+            }
             (host, args.live, Some(ws_action_limit))
         };
 

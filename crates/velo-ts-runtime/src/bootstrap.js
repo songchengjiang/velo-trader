@@ -188,10 +188,16 @@
     __proto__: null,
     OrderAccepted: "on_order_event",
     OrderCanceled: "on_order_event",
+    OrderCancelDenied: "on_order_event",
+    OrderCancelRejected: "on_order_event",
     OrderDenied: "on_order_event",
+    OrderExpired: "on_order_event",
     OrderFilled: "on_order_event",
+    OrderModifyDenied: "on_order_event",
+    OrderModifyRejected: "on_order_event",
     OrderRejected: "on_order_event",
     OrderTriggered: "on_order_event",
+    OrderUpdated: "on_order_event",
     PositionOpened: "on_position_event",
     PositionChanged: "on_position_event",
     PositionClosed: "on_position_event",
@@ -871,7 +877,7 @@
         encU16(0);
         encAsciiStr(cloid);
       } else {
-        const idx = resolveTargetIdx(options, true, true);
+        const idx = resolveTargetIdx(options, true);
         encU8(9); // TRADE_TAG_CANCEL_ALL
         encU16(idx);
         encAsciiStr(cloid);

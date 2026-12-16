@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+
 # 交易执行、账户账本与对账
 
 Velo 直接基于 NautilusTrader `0.69.0`（`high-precision`）的 `LiveNode`、`BacktestEngine`、`RiskEngine`、`ExecutionEngine`、`Cache` 与 `Portfolio` 构建统一执行链路，使实盘（Hyperliquid 测试网/主网）、在线 `paper`（真实公开行情 + `SimulatedExchange`）与历史 `backtest`/`replay` 共用同一套 `OrderPlanner`、`RiskAdmissionGate`、`VeloManualDesk` 与 `VeloStrategyBridge`。部署位置和其他模块见[模块总览](README.md)，风控和授权原则见[总体设计](../velo_v2_0.md)。

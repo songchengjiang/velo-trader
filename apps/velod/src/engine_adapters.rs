@@ -3,7 +3,6 @@
 use std::{path::Path, sync::Arc};
 
 use nautilus_model::{enums::BookType, instruments::InstrumentAny, types::Money};
-use rust_decimal::Decimal;
 use velo_engine_core::{
     backtest_host::{
         BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
@@ -15,7 +14,7 @@ use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
 use velo_venues::{HyperliquidAdapter, OrderGate};
-use velo_venues_core::{SimulatedVenueConfig, SimulatedVenueOptions};
+use velo_venues_core::{SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions};
 
 /// Adapts a [`velo_venues::OrderGate`] into `velo-engine-core`'s [`OpeningGate`] trait.
 #[derive(Clone, Debug)]
@@ -69,11 +68,20 @@ pub fn simulated_venue_spec_from_venue_cfg(cfg: SimulatedVenueConfig) -> Simulat
 pub fn simulated_venue_spec_for_hyperliquid(
     initial_balance: Money,
 ) -> anyhow::Result<SimulatedVenueSpec> {
+    simulated_venue_spec_for_hyperliquid_with_params(initial_balance, SimExecutionParams::default())
+}
+
+/// Builds a Hyperliquid [`SimulatedVenueSpec`] with explicit microstructure simulation parameters.
+pub fn simulated_venue_spec_for_hyperliquid_with_params(
+    initial_balance: Money,
+    execution: SimExecutionParams,
+) -> anyhow::Result<SimulatedVenueSpec> {
+    let default_leverage = execution.default_leverage;
     let cfg = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
         starting_balances: vec![initial_balance],
-        default_leverage: Decimal::ONE,
+        default_leverage,
         book_type: BookType::L2_MBP,
-        ..SimulatedVenueOptions::default()
+        execution,
     })?;
     Ok(simulated_venue_spec_from_venue_cfg(cfg))
 }
@@ -144,6 +152,15 @@ pub fn spawn_backtest_host<D: HistoricalDataDecoder + 'static>(
     decoder: D,
     cfg: BacktestRunConfig,
 ) -> anyhow::Result<BacktestHostHandle> {
-    let venue_cfg = simulated_venue_spec_for_hyperliquid(cfg.initial_balance)?;
+    spawn_backtest_host_with_params(decoder, cfg, SimExecutionParams::default())
+}
+
+/// Spawns a [`BacktestHostHandle`] with explicit simulation execution parameters.
+pub fn spawn_backtest_host_with_params<D: HistoricalDataDecoder + 'static>(
+    decoder: D,
+    cfg: BacktestRunConfig,
+    execution: SimExecutionParams,
+) -> anyhow::Result<BacktestHostHandle> {
+    let venue_cfg = simulated_venue_spec_for_hyperliquid_with_params(cfg.initial_balance, execution)?;
     BacktestHostHandle::spawn(venue_cfg, ReplayBacktestSource::new(decoder), cfg)
 }

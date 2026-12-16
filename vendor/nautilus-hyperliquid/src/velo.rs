@@ -105,6 +105,10 @@ pub struct HyperliquidExecutionGates {
     pub account_activity: Arc<tokio::sync::Notify>,
     /// Latest true account equity in USDC (`accountValue` or unified spot USDC + perp uPnL).
     pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
+    /// Tracks whether Hyperliquid `scheduleCancel` (DMS) was successfully armed in this session.
+    pub dms_armed: Arc<AtomicBool>,
+    /// Wakes the DMS refresh loop immediately after a WebSocket reconnect.
+    pub dms_rearm: Arc<tokio::sync::Notify>,
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -125,7 +129,15 @@ impl HyperliquidExecutionGates {
             opening,
             account_activity: Arc::default(),
             latest_equity_usdc: Arc::new(RwLock::new(None)),
+            dms_armed: Arc::new(AtomicBool::new(false)),
+            dms_rearm: Arc::default(),
         }
+    }
+
+    /// Returns whether Hyperliquid `scheduleCancel` (DMS) is currently armed.
+    #[must_use]
+    pub fn is_dms_armed(&self) -> bool {
+        self.dms_armed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Updates the latest true account equity snapshot in USDC.
