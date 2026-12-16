@@ -233,7 +233,11 @@ impl LiveNodeContext {
 
     pub(super) fn update_risk_equity(&self, state: Option<&AccountState>) {
         if let Some(eq) = self.sample_equity_usdc(state) {
-            self.risk_gate.on_equity_update(eq);
+            let ts = state.map_or_else(
+                || get_atomic_clock_realtime().get_time_ms(),
+                |s| s.ts_event.as_u64() / 1_000_000,
+            );
+            self.risk_gate.on_equity_at(eq, ts);
         }
     }
 

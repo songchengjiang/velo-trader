@@ -946,7 +946,7 @@ fn run_engine_thread(
         cfg.risk_gate.clone(),
     ));
     cfg.risk_gate
-        .on_equity_update(cfg.initial_balance.as_decimal());
+        .on_equity_at(cfg.initial_balance.as_decimal(), cfg.from_ms);
     engine.add_venue(
         NautilusSimulatedVenueConfig::builder()
             .venue(sim_cfg.venue)
@@ -1613,7 +1613,7 @@ impl PortfolioSampler {
         self.peak_equity.set(peak);
         self.max_drawdown
             .set(self.max_drawdown.get().max(peak - equity));
-        self.risk_gate.on_equity_update(equity);
+        self.risk_gate.on_equity_at(equity, ts.as_u64() / 1_000_000);
         if let Some(t) = self.returns.borrow_mut().as_mut() {
             t.record_equity(ts.as_u64() / 1_000_000, equity);
         }
@@ -2272,7 +2272,14 @@ fn execute_backtest_manual_command(
             }));
             return Ok(result);
         }
-        Command::CancelAll { .. } => {
+        Command::CancelAll { .. } | Command::Nuke { .. } => {
+            let emergency = matches!(command, Command::Nuke { .. });
+            if emergency && !risk_gate.is_paused() {
+                return Err(CommandError::new(
+                    "nuke_not_latched",
+                    "Halt before emergency cancellation",
+                ));
+            }
             let scope_ids: Vec<InstrumentId> = match selected {
                 Some(inst) => vec![inst.id()],
                 None => instruments.iter().map(Instrument::id).collect(),
@@ -2293,7 +2300,7 @@ fn execute_backtest_manual_command(
                     }
                 }
             }
-            if total_open > 0 {
+            if total_open > 0 && !emergency {
                 risk_gate.admit_cancel(total_open)?;
             }
             let mut batch =

@@ -522,6 +522,8 @@ fn parse_rate_limiters(cfg: &PersistedRiskConfig) -> Result<RateLimiters, String
 }
 
 struct GateInner {
+    halt_epoch: u64,
+    breach: Option<CommandError>,
     config: PersistedRiskConfig,
     ledger: ExposureLedger,
     submit_limiter: Option<TokenBucketLimiter>,
@@ -542,6 +544,8 @@ impl GateInner {
             ..ExposureLedger::default()
         };
         Ok(Self {
+            halt_epoch: 0,
+            breach: None,
             config,
             ledger,
             submit_limiter,
@@ -635,7 +639,7 @@ impl RiskAdmissionGate {
         f: impl FnOnce(&mut PersistedRiskConfig) -> Result<(), CommandError>,
     ) -> Result<RiskStatus, CommandError> {
         let _persist_guard = self.persist_lock.lock().unwrap();
-        let (mut candidate, limiters) = {
+        let (mut candidate, limiters, epoch) = {
             let inner = self.inner.lock().unwrap();
             let mut candidate = inner.config.clone();
             f(&mut candidate)?;
@@ -647,7 +651,7 @@ impl RiskAdmissionGate {
             } else {
                 None
             };
-            (candidate, limiters)
+            (candidate, limiters, inner.halt_epoch)
         };
         if let Some(store) = &self.store {
             store
@@ -656,8 +660,17 @@ impl RiskAdmissionGate {
         }
         let status = {
             let mut inner = self.inner.lock().unwrap();
-            if !sync_gates {
+            let superseded = inner.halt_epoch != epoch;
+            if !sync_gates || superseded {
                 candidate.paused = inner.config.paused;
+            }
+            if superseded {
+                candidate.day_start_equity = inner.config.day_start_equity;
+                candidate.day_utc_index = inner.config.day_utc_index;
+                candidate.peak_equity = inner.config.peak_equity;
+            }
+            if !candidate.paused {
+                inner.breach = None;
             }
             inner.config = candidate;
             if let Some((sub, can)) = limiters {
@@ -675,16 +688,22 @@ impl RiskAdmissionGate {
         Ok(status)
     }
 
-    fn persist_auto_halt_bg(&self, snapshot: PersistedRiskConfig) {
+    fn persist_auto_halt_bg(&self) {
         let Some(store) = self.store.clone() else {
             return;
         };
         let lock = Arc::clone(&self.persist_lock);
+        let inner = Arc::clone(&self.inner);
         let _ = std::thread::Builder::new()
             .name("velo-risk-halt-save".into())
             .spawn(move || {
                 let _guard = lock.lock().unwrap();
-                let _ = store.save(&snapshot);
+                // Resolve the current revision *after* serialization. A delayed writer
+                // must never restore a snapshot older than a resume or limit change.
+                let snapshot = inner.lock().unwrap().config.clone();
+                if let Err(err) = store.save(&snapshot) {
+                    eprintln!("risk halt persistence failed: {err}");
+                }
             });
     }
 
@@ -708,10 +727,14 @@ impl RiskAdmissionGate {
         inner.config.day_utc_index = inner.ledger.day_utc_index;
         inner.config.peak_equity = inner.ledger.peak_equity;
         inner.close_opening_gates();
+        let err = rerr("risk_breach_halted", detail);
         if !was_paused {
-            self.persist_auto_halt_bg(inner.config.clone());
+            inner.halt_epoch += 1;
+            inner.breach = Some(err.clone());
+            self.audit_breach(&err, None);
+            self.persist_auto_halt_bg();
         }
-        Err(rerr("risk_breach_halted", detail))
+        Err(err)
     }
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
@@ -768,6 +791,10 @@ impl RiskAdmissionGate {
     ) {
         {
             let mut i = self.inner.lock().unwrap();
+            i.halt_epoch += 1;
+            if !paused {
+                i.breach = None;
+            }
             i.config.paused = paused;
             i.sync_gates();
         }
@@ -837,10 +864,7 @@ impl RiskAdmissionGate {
     pub fn reset_drawdown_watermarks(&self) -> Result<RiskStatus, CommandError> {
         let (cur, today) = {
             let mut i = self.inner.lock().unwrap();
-            let (cur, today) = (
-                i.ledger.current_equity,
-                i.ledger.current_equity.map(|_| utc_day_index()),
-            );
+            let (cur, today) = (i.ledger.current_equity, i.ledger.day_utc_index);
             (
                 i.ledger.day_start_equity,
                 i.ledger.peak_equity,
@@ -884,7 +908,9 @@ impl RiskAdmissionGate {
     ) -> Result<(), CommandError> {
         let first_sid = proposed.first().and_then(|p| p.strategy_id);
         let res = self.admit_inner(proposed, price_checks, book, leg_count);
-        if let Err(ref err) = res {
+        if let Err(ref err) = res
+            && err.code != "risk_breach_halted"
+        {
             self.audit_breach(err, first_sid);
         }
         res
@@ -899,6 +925,9 @@ impl RiskAdmissionGate {
         let mut inner = self.inner.lock().unwrap();
         if proposed.iter().any(|p| !p.reduce_only) {
             if inner.config.paused {
+                if let Some(breach) = &inner.breach {
+                    return Err(breach.clone());
+                }
                 return Err(rerr(
                     "trading_halted",
                     "Trading is halted; only reduce_only orders and cancellations are permitted",
@@ -1324,8 +1353,18 @@ impl RiskAdmissionGate {
         }
     }
     pub fn on_equity_update(&self, equity: Decimal) {
+        self.update_equity_day(equity, utc_day_index());
+    }
+    pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
+        self.update_equity_day(equity, event_ms / 1000 / SECS_PER_DAY);
+    }
+    fn update_equity_day(&self, equity: Decimal, today: u64) {
         let mut inner = self.inner.lock().unwrap();
-        let today = utc_day_index();
+        if inner.ledger.current_equity.is_some()
+            && inner.ledger.day_utc_index.is_some_and(|day| day > today)
+        {
+            return;
+        }
         if inner.ledger.day_utc_index != Some(today) || inner.ledger.day_start_equity.is_none() {
             (inner.ledger.day_utc_index, inner.ledger.day_start_equity) =
                 (Some(today), Some(equity));
@@ -1337,6 +1376,9 @@ impl RiskAdmissionGate {
                 .peak_equity
                 .map_or(equity, |prev| prev.max(equity)),
         );
+        if !inner.config.paused {
+            let _ = self.maybe_drawdown_halt(&mut inner);
+        }
     }
     pub fn sync_from_snapshot(
         &self,
@@ -1536,10 +1578,7 @@ fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
     ledger: &mut ExposureLedger,
 ) -> Option<(&'static str, String)> {
-    let (cur, today) = (ledger.current_equity?, utc_day_index());
-    if ledger.day_utc_index != Some(today) {
-        (ledger.day_utc_index, ledger.day_start_equity) = (Some(today), Some(cur));
-    }
+    let cur = ledger.current_equity?;
     if let (Some(m), Some(ds)) = (cfg.max_daily_loss, ledger.day_start_equity)
         && ds - cur >= m
     {
@@ -1751,6 +1790,8 @@ mod tests {
 
         // Daily loss of 600 >= 500 triggers auto-halt + closes opening gate.
         gate.on_equity_update(Decimal::from(9_400));
+        assert!(gate.is_paused());
+        assert!(!og.open.load(Ordering::SeqCst));
         let err = gate
             .admit(&[prop(
                 "O2",
@@ -2170,4 +2211,22 @@ mod tests {
         )])
         .unwrap();
     }
+}
+
+#[test]
+fn equity_crosses_midnight_on_simulated_clock_and_halts_without_next_order() {
+    let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
+        max_daily_loss: Some(Decimal::TEN),
+        ..Default::default()
+    })
+    .unwrap();
+    gate.on_equity_at(120.into(), 86_399_999);
+    gate.on_equity_at(100.into(), 86_400_000);
+    assert!(!gate.is_paused());
+    gate.on_equity_at(85.into(), 86_400_001);
+    assert!(gate.is_paused());
+    assert_eq!(gate.config().day_utc_index, Some(1));
+    assert_eq!(gate.config().day_start_equity, Some(100.into()));
+    gate.on_equity_at(84.into(), 86_400_002);
+    assert_eq!(gate.inner.lock().unwrap().halt_epoch, 1);
 }

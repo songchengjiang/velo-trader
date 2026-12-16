@@ -1027,3 +1027,39 @@ fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
         ]
     );
 }
+
+#[test]
+fn emergency_cancels_bypass_exhausted_budget_and_wait_for_simulated_time() {
+    run_test(async {
+        let (mut host, gate) = paused_replay().await;
+        let a = submit(&host, "limit buy 0.0100 65", BTC).await;
+        let b = submit(&host, "limit buy 0.0100 70", BTC).await;
+        host.resume().await.unwrap();
+        pause_after(&host, 4).await;
+        gate.configure(
+            crate::risk_gate::RiskLimitUpdate {
+                max_cancel_rate: Some("1/00:00:10".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        gate.admit_cancel(1).unwrap();
+        assert_eq!(
+            command(&host, "cancel-all").await.unwrap_err().code,
+            "cancel_rate_limited"
+        );
+        command(&host, "halt").await.unwrap();
+        cancel_batch(&host, "nuke", &[], &[a, b]).await;
+        assert!(gate.admit_cancel(1).is_err());
+        assert_eq!(live_open_orders(&host).await.len(), 2);
+        host.resume().await.unwrap();
+        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+        assert!(
+            host.snapshot()
+                .orders
+                .iter()
+                .all(|o| o.order_status == OrderStatus::Canceled)
+        );
+    });
+}

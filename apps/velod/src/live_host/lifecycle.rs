@@ -109,8 +109,11 @@ fn subscribe_order_audit_and_equity(
                 liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
             }));
             let c = ctx_fill.clone();
+            let ts = e.ts_event.as_u64() / 1_000_000;
             tokio::task::spawn_local(async move {
-                c.update_risk_equity(None);
+                if let Some(eq) = c.sample_equity_usdc(None) {
+                    c.risk_gate.on_equity_at(eq, ts);
+                }
             });
         }
         OrderEventAny::Canceled(e) => {

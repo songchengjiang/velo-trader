@@ -1007,14 +1007,19 @@ impl ReplayJobManager {
             .map_or(0, |d| d.as_millis() as u64);
         let scope_inst = symbol.map(|s| self.resolve_instrument(s)).transpose()?;
         let scope_str = scope_inst.as_ref().map(|i| i.id().to_string());
-        let _ = self.risk_gate.set_paused(true, None)?;
+        self.risk_gate.set_paused_in_memory(true, None);
+        let gate = self.risk_gate.clone();
+        let persist = tokio::task::spawn_blocking(move || gate.set_paused(true, None));
         let (mut canceled_orders, mut close_attempts, mut residual_positions, mut failure_reasons) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let Some(handle) = self.state.lock().await.active_running() {
-            let _ = handle.execute_manual_command(Command::Halt, None).await;
+            if let Err(err) = handle.execute_manual_command(Command::Halt, None).await {
+                failure_reasons.push(err.message);
+            }
             match handle
                 .execute_manual_command(
-                    Command::CancelAll {
+                    Command::Nuke {
+                        force: false,
                         symbol: scope_str.clone(),
                     },
                     scope_str.clone(),
@@ -1103,14 +1108,29 @@ impl ReplayJobManager {
                     Err(err) => failure_reasons.push(format!("close_all failed: {}", err.message)),
                 }
             }
+        } else {
+            failure_reasons.push("Replay cache unavailable for verification".into());
         }
+        match persist.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => failure_reasons.push(err.message),
+            Err(err) => failure_reasons.push(err.to_string()),
+        }
+        let cancel_pending = canceled_orders.iter().any(|item| item.status != "canceled");
+        let close_pending = close_attempts
+            .iter()
+            .any(|a| a.filled_qty < a.requested_qty);
         let finished_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         Ok(NukeReport {
             task_id: format!("replay-nuke-{started_ms}"),
             account_id: format!("{}-001", self.venue),
-            state: if failure_reasons.is_empty() {
+            state: if failure_reasons.is_empty() && cancel_pending {
+                NukeTaskState::Canceling
+            } else if failure_reasons.is_empty() && close_pending {
+                NukeTaskState::Reducing
+            } else if failure_reasons.is_empty() {
                 NukeTaskState::CompletedLatched
             } else {
                 NukeTaskState::HaltedForManualReview
@@ -1119,7 +1139,8 @@ impl ReplayJobManager {
             latched: true,
             created_at_ms: started_ms,
             updated_at_ms: finished_ms,
-            verified_at_ms: failure_reasons.is_empty().then_some(finished_ms),
+            verified_at_ms: (!cancel_pending && !close_pending && failure_reasons.is_empty())
+                .then_some(finished_ms),
             scope: match &scope_str {
                 Some(s) => NukeScope::Instrument {
                     instrument: s.clone(),

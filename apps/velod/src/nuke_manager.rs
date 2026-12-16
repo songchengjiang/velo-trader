@@ -167,9 +167,8 @@ async fn run_kill_switch_inner(
 
     ctx.risk_gate
         .set_paused_in_memory(true, Some(&ctx.risk_engine));
-    if let Err(err) = ctx.set_risk_paused_async(true).await {
-        failure_reasons.push(format!("risk_pause_persist_failed: {}", err.message));
-    }
+    let gate = ctx.risk_gate.clone();
+    let persist = tokio::task::spawn_blocking(move || gate.set_paused(true, None));
 
     let participants = ctx.nuke_state.live_participants();
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
@@ -189,8 +188,10 @@ async fn run_kill_switch_inner(
         .borrow()
         .orders_open(None, scope.as_ref(), None, None, None)
     {
-        if let Some(vid) = o.venue_order_id() {
-            seen_venue_ids.insert((o.instrument_id(), vid));
+        if let Some(vid) = o.venue_order_id()
+            && !seen_venue_ids.insert((o.instrument_id(), vid))
+        {
+            continue;
         }
         by_inst
             .entry(o.instrument_id())
@@ -255,11 +256,17 @@ async fn run_kill_switch_inner(
             Ok(Ok(venue_orders)) => {
                 let inst_map: HashMap<_, _> =
                     instruments.into_iter().map(|i| (i.id(), i)).collect();
+                if venue_orders.iter().any(|o| {
+                    scope.is_none_or(|id| o.instrument_id == id)
+                        && !inst_map.contains_key(&o.instrument_id)
+                }) {
+                    failure_reasons.push("unresolved instrument in open orders".into());
+                }
                 let futs: Vec<_> = venue_orders
                     .into_iter()
                     .filter(|o| {
                         scope.is_none_or(|id| o.instrument_id == id)
-                            && !seen_venue_ids.contains(&(
+                            && seen_venue_ids.insert((
                                 o.instrument_id,
                                 VenueOrderId::from(o.venue_order_id.as_str()),
                             ))
@@ -321,6 +328,14 @@ async fn run_kill_switch_inner(
             {
                 sleep(Duration::from_millis(25)).await;
             }
+        }
+        if !ctx
+            .cache
+            .borrow()
+            .orders_open(None, scope.as_ref(), None, None, None)
+            .is_empty()
+        {
+            failure_reasons.push("cancel confirmation timed out".into());
         }
         let mut submitted_closes = Vec::new();
         for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons)
@@ -419,6 +434,43 @@ async fn run_kill_switch_inner(
         }
     }
 
+    match persist.await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => failure_reasons.push(format!("risk_pause_persist_failed: {}", err.message)),
+        Err(err) => failure_reasons.push(format!("risk_pause_persist_failed: {err}")),
+    }
+    if force_close && failure_reasons.is_empty() {
+        for (inst, side, quantity) in collect_close_targets(ctx, scope, &mut failure_reasons).await
+        {
+            failure_reasons.push(format!("residual position on {}", inst.id()));
+            residual_positions.push(NukeResidualPosition {
+                instrument: inst.id().to_string(),
+                side: format!("{side:?}").to_lowercase(),
+                quantity,
+                unattributed: false,
+            });
+        }
+    }
+    let cache = ctx.cache.borrow();
+    for item in &mut canceled_orders {
+        if item.status == "cancel_sent"
+            && let Some(cid) = item.client_order_id.as_deref()
+            && let Some(order) = cache.order(&ClientOrderId::from(cid))
+            && order.is_closed()
+        {
+            item.status = format!("{:?}", order.status()).to_ascii_lowercase();
+            item.filled_qty = order.filled_qty().as_decimal();
+        }
+    }
+    let pending = canceled_orders
+        .iter()
+        .any(|item| item.status == "cancel_sent")
+        || !cache
+            .orders_open(None, scope.as_ref(), None, None, None)
+            .is_empty();
+    if pending && force_close && failure_reasons.is_empty() {
+        failure_reasons.push("cancel confirmation missing".into());
+    }
     ctx.audit_log
         .record(AuditRecord::now(AuditEvent::KillSwitch {
             scope: scope.map(|id| id.to_string()),
@@ -434,7 +486,9 @@ async fn run_kill_switch_inner(
     let report = NukeReport {
         task_id: format!("nuke-{started_ms}"),
         account_id: ctx.account_id.to_string(),
-        state: if failure_reasons.is_empty() {
+        state: if pending && failure_reasons.is_empty() {
+            NukeTaskState::Canceling
+        } else if failure_reasons.is_empty() {
             NukeTaskState::CompletedLatched
         } else {
             NukeTaskState::HaltedForManualReview
@@ -443,7 +497,7 @@ async fn run_kill_switch_inner(
         latched: true,
         created_at_ms: started_ms,
         updated_at_ms: finished_ms,
-        verified_at_ms: failure_reasons.is_empty().then_some(finished_ms),
+        verified_at_ms: (!pending && failure_reasons.is_empty()).then_some(finished_ms),
         scope: match scope {
             Some(id) => NukeScope::Instrument {
                 instrument: id.to_string(),
