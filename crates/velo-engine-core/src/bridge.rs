@@ -246,18 +246,47 @@ impl MarketMailbox {
         conflated
     }
 
-    pub fn push_book_deltas(&self, deltas: OrderBookDeltas) -> bool {
+    pub fn push_book_deltas(&self, mut deltas: OrderBookDeltas) -> anyhow::Result<bool> {
         let Some(idx) = self.index(deltas.instrument_id) else {
-            return false;
+            return Ok(false);
         };
-        let conflated = self.inner.lock().unwrap().latest_books[idx]
-            .replace(Box::new(deltas))
-            .is_some();
+        let mut inner = self.inner.lock().unwrap();
+        let slot = &mut inner.latest_books[idx];
+        // Only a full reset supersedes earlier changes. Bound the accumulated
+        // raw updates and surface overload rather than publish a broken chain.
+        let reset = deltas
+            .deltas
+            .iter()
+            .rposition(|d| d.action == nautilus_model::enums::BookAction::Clear);
+        let count = if let Some(i) = reset {
+            deltas.deltas.drain(..i);
+            deltas.deltas.len()
+        } else {
+            deltas.deltas.len() + slot.as_ref().map_or(0, |p| p.deltas.len())
+        };
+        anyhow::ensure!(
+            count <= 8192,
+            "book delta backlog exceeded for {}",
+            deltas.instrument_id
+        );
+        let conflated = slot.is_some();
+        if reset.is_none()
+            && let Some(prev) = slot.as_mut()
+        {
+            prev.deltas.append(&mut deltas.deltas);
+            prev.ts_event = deltas.ts_event;
+            prev.ts_init = deltas.ts_init;
+            prev.flags = deltas.flags;
+            prev.sequence = deltas.sequence;
+        } else {
+            *slot = Some(Box::new(deltas));
+        }
+        drop(inner);
         if conflated {
             self.conflated_books.fetch_add(1, Ordering::Relaxed);
         }
         self.notify.notify_one();
-        conflated
+        Ok(conflated)
     }
 
     pub fn push_book_snapshot(&self, snapshot: BookSnapshot) {
@@ -1927,7 +1956,7 @@ impl DataActor for VeloStrategyBridge {
                 mailbox.push_book_snapshot(s);
             }
             if self.subscriptions.wants_book_deltas(deltas.instrument_id) {
-                mailbox.push_book_deltas(deltas.clone());
+                mailbox.push_book_deltas(deltas.clone())?;
             }
             return Ok(());
         }
@@ -2357,6 +2386,44 @@ mod tests {
             ts.into(),
             ts.into(),
         )
+    }
+
+    #[test]
+    fn book_differentials_survive_quote_conflation_per_instrument() {
+        use nautilus_model::{
+            data::{BookOrder, OrderBookDelta},
+            enums::{BookAction, OrderSide},
+        };
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mailbox = MarketMailbox::new(vec![btc, eth]);
+        for (seq, id) in [(1_u64, btc), (2, eth), (3, btc)] {
+            let order = BookOrder {
+                side: Some(OrderSide::Buy),
+                price: Price::from("100"),
+                size: Quantity::from("1"),
+                order_id: seq,
+            };
+            let d =
+                OrderBookDelta::new(id, BookAction::Add, order, 128, seq, seq.into(), seq.into());
+            mailbox
+                .push_book_deltas(OrderBookDeltas::new(id, vec![d]))
+                .unwrap();
+            mailbox.push_quote(sample_quote(id, seq));
+        }
+        let mut batch = StepBatch::default();
+        assert!(mailbox.drain_into_batch(&mut batch));
+        assert_eq!(batch.quotes.len(), 2);
+        assert_eq!(batch.book_deltas.len(), 2);
+        assert_eq!(
+            batch.book_deltas[0]
+                .deltas
+                .iter()
+                .map(|d| d.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(batch.book_deltas[1].sequence, 2);
     }
 
     #[test]

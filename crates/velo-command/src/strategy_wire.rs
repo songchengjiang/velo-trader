@@ -25,7 +25,9 @@ const _: () = assert!(
 
 pub const WIRE_MAGIC: u8 = 0x57;
 pub const WIRE_VERSION: u8 = 3;
-pub const PREFACE: [u8; 2] = [WIRE_MAGIC, WIRE_VERSION];
+// Layout marker differs from the previous MessagePack event body. Both
+// peers reject mixed layouts before accepting any strategy commands.
+pub const PREFACE: [u8; 2] = [0x58, WIRE_VERSION];
 pub const WIRE_HEADER_BYTES: usize = 8;
 pub const MAX_WIRE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const WIRE_TOKEN_BYTES: usize = 32;
@@ -711,9 +713,11 @@ impl<'a> BinReader<'a> {
     }
     #[inline]
     fn read_str(&mut self) -> Result<String, WireError> {
+        self.read_text().map(str::to_owned)
+    }
+    fn read_text(&mut self) -> Result<&'a str, WireError> {
         let len = usize::from(self.read_u16()?);
         std::str::from_utf8(self.read_bytes(len)?)
-            .map(str::to_owned)
             .map_err(|_| WireError::InvalidPayload("invalid UTF-8 string".into()))
     }
     #[inline]
@@ -1580,19 +1584,8 @@ fn dec_gap(
     Ok((instrument_id, source))
 }
 
-fn enc_exec(buf: &mut Vec<u8>, ev: &StrategyExecutionEvent) -> Result<(), WireError> {
-    let raw = rmp_serde::to_vec_named(ev)?;
-    put_u32(
-        buf,
-        u32::try_from(raw.len())
-            .map_err(|_| WireError::InvalidPayload("exec event exceeds u32::MAX".into()))?,
-    );
-    buf.extend_from_slice(&raw);
-    Ok(())
-}
-fn dec_exec(r: &mut BinReader<'_>) -> Result<StrategyExecutionEvent, WireError> {
-    Ok(rmp_serde::from_slice(r.read_u32_bytes()?)?)
-}
+mod compact;
+use compact::{dec_exec, dec_query, dec_result, enc_exec, enc_query, enc_result};
 
 // Cold-path control payloads
 
@@ -1608,12 +1601,6 @@ struct WireStartPayload {
     bar_type_table: Vec<BarType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     initial_params: BTreeMap<String, serde_json::Value>,
-}
-#[derive(Serialize, Deserialize)]
-struct WireQueryResultPayload {
-    stamp: [u8; 8],
-    id: u32,
-    result: StrategyQueryResult,
 }
 #[derive(Serialize, Deserialize)]
 struct WireUpdateParamsPayload {
@@ -1641,11 +1628,6 @@ struct WireParamsUpdatedPayload {
     params: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     logs: Vec<String>,
-}
-#[derive(Serialize, Deserialize)]
-struct WireQueryPayload {
-    id: u32,
-    query: StrategyQuery,
 }
 
 // Frame encode / decode
@@ -1712,15 +1694,10 @@ pub fn encode_request_frame(
         }
         WireRequest::QueryResult { id, result } => {
             context.session()?;
-            rmp_serde::encode::write_named(
-                buf,
-                &WireQueryResultPayload {
-                    stamp: context.stamp,
-                    id: *id,
-                    result: result.clone(),
-                },
-            )?;
-            (OP_QUERY_REPLY, FLAG_MSGPACK)
+            buf.extend_from_slice(&context.stamp);
+            put_u32(buf, *id);
+            enc_result(buf, result)?;
+            (OP_QUERY_REPLY, FLAG_COMPACT)
         }
         WireRequest::Quote(q) => {
             enc_quote(buf, context.session()?, q)?;
@@ -1842,14 +1819,9 @@ pub fn encode_reply_frame(
             (OP_WARMED, FLAG_COMPACT)
         }
         WireReply::Query { id, query } => {
-            rmp_serde::encode::write_named(
-                buf,
-                &WireQueryPayload {
-                    id: *id,
-                    query: query.clone(),
-                },
-            )?;
-            (OP_QUERY, FLAG_MSGPACK)
+            put_u32(buf, *id);
+            enc_query(buf, query)?;
+            (OP_QUERY, FLAG_COMPACT)
         }
         WireReply::Ready {
             callbacks,
@@ -2004,18 +1976,16 @@ pub fn decode_request_payload(
                 gaps: r.read_u16_vec(|r| dec_gap(context, r))?,
             })))
         }),
-        OP_QUERY_REPLY => {
-            expect_flags(msg_type, flags, FLAG_MSGPACK)?;
+        OP_QUERY_REPLY => decode_compact(msg_type, flags, payload, |r| {
             context.session()?;
-            let d: WireQueryResultPayload = decode_msgpack_frame(msg_type, flags, payload)?;
-            if d.stamp != context.stamp {
+            if r.read_bytes(8)? != context.stamp {
                 return Err(WireError::StaleResult);
             }
             Ok(WireRequest::QueryResult {
-                id: d.id,
-                result: d.result,
+                id: r.read_u32()?,
+                result: dec_result(r)?,
             })
-        }
+        }),
         OP_QUOTE => decode_compact(msg_type, flags, payload, |r| dec_quote(context, r))
             .map(WireRequest::Quote),
         OP_TRADE_TICK => decode_compact(msg_type, flags, payload, |r| dec_trade(context, r))
@@ -2117,13 +2087,12 @@ pub fn decode_reply_payload(
             r.read_u16_vec(BinReader::read_str)
         })
         .map(WireReply::Warmed),
-        OP_QUERY => {
-            let d: WireQueryPayload = decode_msgpack_frame(msg_type, flags, payload)?;
+        OP_QUERY => decode_compact(msg_type, flags, payload, |r| {
             Ok(WireReply::Query {
-                id: d.id,
-                query: d.query,
+                id: r.read_u32()?,
+                query: dec_query(r)?,
             })
-        }
+        }),
         OP_READY => {
             let d: WireReadyPayload = decode_msgpack_frame(msg_type, flags, payload)?;
             Ok(WireReply::Ready {

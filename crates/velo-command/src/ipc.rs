@@ -388,7 +388,8 @@ mod tests {
                 .unwrap();
         });
 
-        let mut conn = listener.accept().await.unwrap();
+        let mut conn = tokio::time::timeout(std::time::Duration::from_secs(5),listener.accept())
+            .await.expect("strategy client did not connect within 5 s").unwrap();
         drop(listener);
         let mut received = [0u8; WIRE_TOKEN_BYTES];
         conn.read_exact(&mut received).await.unwrap();

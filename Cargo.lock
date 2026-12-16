@@ -6988,7 +6988,9 @@ name = "velo-command"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "indexmap 2.14.2",
  "libc",
+ "nautilus-core",
  "nautilus-model",
  "rmp-serde",
  "rust_decimal",
@@ -6997,6 +6999,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "ustr",
  "windows-sys 0.61.2",
 ]
 
