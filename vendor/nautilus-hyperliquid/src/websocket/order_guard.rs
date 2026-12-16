@@ -68,6 +68,8 @@ pub struct OrderGate {
     // Shared by every clone, including guards acquired by the WS writer. Only
     // the opening gate is bound; cancellation and reduction remain available.
     snapshot: Arc<std::sync::OnceLock<AccountSnapshotGate>>,
+    // MAX denotes explicitly disabled, zero means awaiting the first acknowledgement.
+    dms_until: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl OrderGate {
@@ -80,6 +82,7 @@ impl OrderGate {
             }),
             denial,
             snapshot: Arc::default(),
+            dms_until: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
         }
     }
 
@@ -106,9 +109,19 @@ impl OrderGate {
         })
     }
 
+    pub(crate) fn set_dms_deadline(&self, deadline: u64) {
+        self.dms_until.store(deadline, Ordering::Release);
+    }
+
+    /// Whether new exposure is protected or scheduled cancellation is disabled.
+    pub fn dms_ready(&self) -> bool {
+        let until = self.dms_until.load(Ordering::Acquire);
+        until == u64::MAX || until > nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
+    }
+
     pub fn state(&self) -> OrderGateState {
         let mut state = *self.state.borrow();
-        state.ready &= self.account_snapshot_current();
+        state.ready &= self.account_snapshot_current() && self.dms_ready();
         state
     }
 
@@ -298,4 +311,21 @@ impl GuardedPost {
     pub(super) fn deny(self, denial: OrderDenial) {
         let _ = self.denied.send(denial);
     }
+}
+
+#[test]
+fn dms_expiry_invalidates_queued_openings_only() {
+    let gates = crate::velo::HyperliquidExecutionGates::new();
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    let queued = gates.acquire_order_guard(true).unwrap();
+    for deadline in [0, 1] {
+        gates.opening.set_dms_deadline(deadline);
+        assert!(queued.check().is_err());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+        assert!(gates.acquire_cancel_guard().is_ok());
+    }
+    gates.opening.set_dms_deadline(u64::MAX - 1);
+    assert!(gates.acquire_order_guard(true).is_ok());
 }

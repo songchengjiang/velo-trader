@@ -15,66 +15,107 @@ use crate::protocol::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-pub enum Side { Buy, Sell }
+pub enum Side {
+    Buy,
+    Sell,
+}
 
 impl From<Side> for OrderSide {
-    fn from(side: Side) -> Self { match side { Side::Buy => Self::Buy, Side::Sell => Self::Sell } }
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Buy => Self::Buy,
+            Side::Sell => Self::Sell,
+        }
+    }
 }
 
 impl fmt::Display for Side {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self { Self::Buy => "buy", Self::Sell => "sell" })
+        f.write_str(match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-pub enum Tif { Gtc, Ioc, Alo }
+pub enum Tif {
+    Gtc,
+    Ioc,
+    Alo,
+}
 
 impl fmt::Display for Tif {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self { Self::Gtc => "gtc", Self::Ioc => "ioc", Self::Alo => "alo" })
+        f.write_str(match self {
+            Self::Gtc => "gtc",
+            Self::Ioc => "ioc",
+            Self::Alo => "alo",
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-pub enum MarginMode { Cross, Isolated }
+pub enum MarginMode {
+    Cross,
+    Isolated,
+}
 
 impl fmt::Display for MarginMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self { Self::Cross => "cross", Self::Isolated => "isolated" })
+        f.write_str(match self {
+            Self::Cross => "cross",
+            Self::Isolated => "isolated",
+        })
     }
 }
 
 /// Order size amount: base quantity (`0.01`), quote notional (`500$`), or percentage (`25%`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum Amount { Base(Decimal), QuoteUsd(Decimal), Percent(Decimal) }
+pub enum Amount {
+    Base(Decimal),
+    QuoteUsd(Decimal),
+    Percent(Decimal),
+}
 
 impl FromStr for Amount {
     type Err = String;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let s = input.trim();
-        if s.is_empty() { return Err("Amount cannot be empty".to_owned()); }
+        if s.is_empty() {
+            return Err("Amount cannot be empty".to_owned());
+        }
         if let Some(raw) = s.strip_suffix('$') {
-            return parse_positive_decimal(raw).map(Self::QuoteUsd)
+            return parse_positive_decimal(raw)
+                .map(Self::QuoteUsd)
                 .map_err(|e| format!("Invalid quote USD amount {input:?}: {e}"));
         }
         if let Some(raw) = s.strip_suffix('%') {
-            let val = parse_positive_decimal(raw).map_err(|e| format!("Invalid percentage amount {input:?}: {e}"))?;
+            let val = parse_positive_decimal(raw)
+                .map_err(|e| format!("Invalid percentage amount {input:?}: {e}"))?;
             if val > Decimal::from(100) {
-                return Err(format!("Percentage amount {input:?} must be within (0, 100]"));
+                return Err(format!(
+                    "Percentage amount {input:?} must be within (0, 100]"
+                ));
             }
             return Ok(Self::Percent(val));
         }
-        parse_positive_decimal(s).map(Self::Base).map_err(|e| format!("Invalid quantity {input:?}: {e}"))
+        parse_positive_decimal(s)
+            .map(Self::Base)
+            .map_err(|e| format!("Invalid quantity {input:?}: {e}"))
     }
 }
 
 impl fmt::Display for Amount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self { Self::Base(v) => write!(f, "{v}"), Self::QuoteUsd(v) => write!(f, "{v}$"), Self::Percent(v) => write!(f, "{v}%") }
+        match self {
+            Self::Base(v) => write!(f, "{v}"),
+            Self::QuoteUsd(v) => write!(f, "{v}$"),
+            Self::Percent(v) => write!(f, "{v}%"),
+        }
     }
 }
 
@@ -84,57 +125,98 @@ fn parse_positive_decimal(input: &str) -> Result<Decimal, String> {
 
 fn parse_drawdown_pct(input: &str) -> Result<Decimal, String> {
     let val = parse_positive_decimal(input)?;
-    if val > Decimal::from(100) { return Err("expected a percentage within (0, 100]".to_owned()); }
+    if val > Decimal::from(100) {
+        return Err("expected a percentage within (0, 100]".to_owned());
+    }
     Ok(val)
 }
 
 fn parse_pos_uint<T: FromStr + Default + PartialEq>(input: &str) -> Result<T, String> {
-    let v = input.trim().parse::<T>().map_err(|_| format!("expected a positive integer, got {input:?}"))?;
-    if v == T::default() { return Err("value must be greater than zero".to_owned()); }
+    let v = input
+        .trim()
+        .parse::<T>()
+        .map_err(|_| format!("expected a positive integer, got {input:?}"))?;
+    if v == T::default() {
+        return Err("value must be greater than zero".to_owned());
+    }
     Ok(v)
 }
 
-fn parse_positive_u32(input: &str) -> Result<u32, String> { parse_pos_uint(input) }
-fn parse_positive_usize(input: &str) -> Result<usize, String> { parse_pos_uint(input) }
+fn parse_positive_u32(input: &str) -> Result<u32, String> {
+    parse_pos_uint(input)
+}
+fn parse_positive_usize(input: &str) -> Result<usize, String> {
+    parse_pos_uint(input)
+}
 
 fn parse_slippage_bps(input: &str) -> Result<u32, String> {
-    let v = input.trim().parse::<u32>().map_err(|_| format!("expected an integer in 0..=10000, got {input:?}"))?;
-    if v > 10_000 { return Err(format!("slippage_bps {v} exceeds 10000")); }
+    let v = input
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("expected an integer in 0..=10000, got {input:?}"))?;
+    if v > 10_000 {
+        return Err(format!("slippage_bps {v} exceeds 10000"));
+    }
     Ok(v)
 }
 
 /// Strategy parameter `KEY=VALUE` assignment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParamAssignment { pub key: String, pub value: String }
+pub struct ParamAssignment {
+    pub key: String,
+    pub value: String,
+}
 
 impl FromStr for ParamAssignment {
     type Err = String;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         let Some((key, value)) = input.split_once('=') else {
-            return Err(format!("Expected KEY=VALUE parameter assignment, got {input:?}"));
+            return Err(format!(
+                "Expected KEY=VALUE parameter assignment, got {input:?}"
+            ));
         };
         let key = key.trim();
-        if key.is_empty() { return Err("Parameter key cannot be empty".to_owned()); }
-        Ok(Self { key: key.to_owned(), value: value.trim().to_owned() })
+        if key.is_empty() {
+            return Err("Parameter key cannot be empty".to_owned());
+        }
+        Ok(Self {
+            key: key.to_owned(),
+            value: value.trim().to_owned(),
+        })
     }
 }
 
 /// Converts CLI `KEY=VALUE` string assignments into typed JSON values (bool/number/string).
 pub fn params_to_json_map(params: &[ParamAssignment]) -> BTreeMap<String, Value> {
-    params.iter().map(|item| {
-        let val = if item.value == "true" { Value::Bool(true) }
-        else if item.value == "false" { Value::Bool(false) }
-        else if let Ok(n) = item.value.parse::<i64>() { Value::from(n) }
-        else if let Ok(n) = item.value.parse::<f64>() && n.is_finite() {
-            serde_json::Number::from_f64(n).map(Value::Number).unwrap_or_else(|| Value::String(item.value.clone()))
-        } else { Value::String(item.value.clone()) };
-        (item.key.clone(), val)
-    }).collect()
+    params
+        .iter()
+        .map(|item| {
+            let val = if item.value == "true" {
+                Value::Bool(true)
+            } else if item.value == "false" {
+                Value::Bool(false)
+            } else if let Ok(n) = item.value.parse::<i64>() {
+                Value::from(n)
+            } else if let Ok(n) = item.value.parse::<f64>()
+                && n.is_finite()
+            {
+                serde_json::Number::from_f64(n)
+                    .map(Value::Number)
+                    .unwrap_or_else(|| Value::String(item.value.clone()))
+            } else {
+                Value::String(item.value.clone())
+            };
+            (item.key.clone(), val)
+        })
+        .collect()
 }
 
 /// Multi-instrument binding `ROLE=SYMBOL` for `strat start --bind`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BindSpec { pub role: String, pub symbol: String }
+pub struct BindSpec {
+    pub role: String,
+    pub symbol: String,
+}
 
 impl FromStr for BindSpec {
     type Err = String;
@@ -144,9 +226,14 @@ impl FromStr for BindSpec {
         };
         let (role, symbol) = (role.trim(), symbol.trim());
         if role.is_empty() || symbol.is_empty() {
-            return Err(format!("Invalid binding {input:?}: role and symbol must be non-empty"));
+            return Err(format!(
+                "Invalid binding {input:?}: role and symbol must be non-empty"
+            ));
         }
-        Ok(Self { role: role.to_owned(), symbol: symbol.to_owned() })
+        Ok(Self {
+            role: role.to_owned(),
+            symbol: symbol.to_owned(),
+        })
     }
 }
 
@@ -154,32 +241,63 @@ impl FromStr for BindSpec {
 #[serde(tag = "target", rename_all = "snake_case")]
 pub enum QueryTarget {
     /// List available instruments (paginated).
-    Instruments { #[arg(long, default_value_t = 1, value_parser = parse_positive_u32)] page: u32 },
+    Instruments {
+        #[arg(long, default_value_t = 1, value_parser = parse_positive_u32)]
+        page: u32,
+    },
     /// Show metadata for one instrument.
-    Instrument { #[arg(long, short = 's')] symbol: Option<String>, #[arg(value_name = "SYMBOL")] positional: Option<String> },
+    Instrument {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
+    },
     /// Show latest top-of-book quote.
-    Quote { #[arg(long, short = 's')] symbol: Option<String>, #[arg(value_name = "SYMBOL")] positional: Option<String> },
+    Quote {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
+    },
     /// Show top-N L2 order book snapshot.
     Book {
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long, short = 'd', default_value_t = 10, value_parser = parse_positive_usize)] depth: usize,
-        #[arg(value_name = "SYMBOL")] positional: Option<String>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long, short = 'd', default_value_t = 10, value_parser = parse_positive_usize)]
+        depth: usize,
+        #[arg(value_name = "SYMBOL")]
+        positional: Option<String>,
     },
     /// Show account balances and margin.
     #[command(alias = "balances")]
     Balance,
     /// Show open positions.
-    Positions { #[arg(long, short = 's')] symbol: Option<String> },
+    Positions {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Show open orders.
-    Orders { #[arg(long, short = 's')] symbol: Option<String> },
+    Orders {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Look up one order by venue ID or client order ID.
     Order { order_id: String },
     /// Show recent fills.
-    Fills { #[arg(long, short = 's')] symbol: Option<String> },
+    Fills {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Show funding payment history.
-    Funding { #[arg(long, short = 's')] symbol: Option<String> },
+    Funding {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Show margin mode and leverage for an instrument.
-    Leverage { #[arg(long, short = 's')] symbol: Option<String> },
+    Leverage {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Show risk limits and ledger status.
     Risk,
     /// Show service recovery and connection status.
@@ -190,11 +308,21 @@ pub enum QueryTarget {
 impl QueryTarget {
     pub fn symbol(&self) -> Option<&str> {
         match self {
-            Self::Instrument { symbol, positional } | Self::Quote { symbol, positional }
-            | Self::Book { symbol, positional, .. } => symbol.as_deref().or(positional.as_deref()),
-            Self::Positions { symbol } | Self::Orders { symbol } | Self::Fills { symbol }
-            | Self::Funding { symbol } | Self::Leverage { symbol } => symbol.as_deref(),
-            Self::Instruments { .. } | Self::Balance | Self::Order { .. } | Self::Risk | Self::Status => None,
+            Self::Instrument { symbol, positional }
+            | Self::Quote { symbol, positional }
+            | Self::Book {
+                symbol, positional, ..
+            } => symbol.as_deref().or(positional.as_deref()),
+            Self::Positions { symbol }
+            | Self::Orders { symbol }
+            | Self::Fills { symbol }
+            | Self::Funding { symbol }
+            | Self::Leverage { symbol } => symbol.as_deref(),
+            Self::Instruments { .. }
+            | Self::Balance
+            | Self::Order { .. }
+            | Self::Risk
+            | Self::Status => None,
         }
     }
 }
@@ -207,10 +335,14 @@ pub enum StratCmd {
     /// Start a TypeScript strategy.
     Start {
         name: String,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long, value_delimiter = ',')] bind: Vec<BindSpec>,
-        #[arg(long)] candle: Option<String>,
-        #[arg(short = 'p', long = "param")] params: Vec<ParamAssignment>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        bind: Vec<BindSpec>,
+        #[arg(long)]
+        candle: Option<String>,
+        #[arg(short = 'p', long = "param")]
+        params: Vec<ParamAssignment>,
     },
     /// Pause a running strategy (`*` for all).
     Pause { target: String },
@@ -219,9 +351,17 @@ pub enum StratCmd {
     /// Stop a strategy (`*` for all).
     Stop { target: String },
     /// Hot-update strategy parameters.
-    Set { target: String, #[arg(short = 'p', long = "param", required = true)] params: Vec<ParamAssignment> },
+    Set {
+        target: String,
+        #[arg(short = 'p', long = "param", required = true)]
+        params: Vec<ParamAssignment>,
+    },
     /// Show strategy status.
-    Status { target: Option<String>, #[arg(long)] watch: bool },
+    Status {
+        target: Option<String>,
+        #[arg(long)]
+        watch: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
@@ -231,23 +371,38 @@ pub enum RiskCmd {
     Status,
     /// Update account-level or per-strategy risk limits.
     Set {
-        #[arg(long, value_parser = parse_positive_decimal)] max_order_notional: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] max_market_exposure: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] max_account_exposure: Option<Decimal>,
-        #[arg(long, value_parser = parse_adverse_price_bps)] max_adverse_price_bps: Option<u32>,
-        #[arg(long, value_parser = parse_spread_bps)] max_spread_bps: Option<u32>,
-        #[arg(long, value_parser = parse_positive_decimal)] max_daily_loss: Option<Decimal>,
-        #[arg(long, value_parser = parse_drawdown_pct)] max_drawdown_pct: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_usize)] max_open_orders: Option<usize>,
-        #[arg(long, value_parser = validate_order_rate_limit)] max_order_submit_rate: Option<String>,
-        #[arg(long, value_parser = validate_order_rate_limit)] max_cancel_rate: Option<String>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_order_notional: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_market_exposure: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_account_exposure: Option<Decimal>,
+        #[arg(long, value_parser = parse_adverse_price_bps)]
+        max_adverse_price_bps: Option<u32>,
+        #[arg(long, value_parser = parse_spread_bps)]
+        max_spread_bps: Option<u32>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        max_daily_loss: Option<Decimal>,
+        #[arg(long, value_parser = parse_drawdown_pct)]
+        max_drawdown_pct: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_usize)]
+        max_open_orders: Option<usize>,
+        #[arg(long, value_parser = validate_order_rate_limit)]
+        max_order_submit_rate: Option<String>,
+        #[arg(long, value_parser = validate_order_rate_limit)]
+        max_cancel_rate: Option<String>,
         /// Target a specific strategy ID for per-strategy limits or pause.
-        #[arg(long)] strategy: Option<String>,
+        #[arg(long)]
+        strategy: Option<String>,
         /// Pause or unpause a specific strategy (requires `--strategy`).
-        #[arg(long)] strategy_paused: Option<bool>,
+        #[arg(long)]
+        strategy_paused: Option<bool>,
     },
     /// Clear configured notional/exposure limits (or one strategy's override).
-    Clear { #[arg(long)] strategy: Option<String> },
+    Clear {
+        #[arg(long)]
+        strategy: Option<String>,
+    },
     /// Reset daily-loss and peak-drawdown watermarks to current equity.
     ResetDrawdown,
 }
@@ -255,17 +410,28 @@ pub enum RiskCmd {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
 pub struct ReplayLoadArgs {
     pub path: PathBuf,
-    #[arg(long)] pub from: Option<u64>,
-    #[arg(long)] pub to: Option<u64>,
-    #[arg(long, value_parser = parse_positive_decimal)] pub speed: Option<Decimal>,
-    #[arg(long)] pub latency_ms: Option<u64>,
-    #[arg(long)] pub cancel_latency_ms: Option<u64>,
-    #[arg(long, value_parser = parse_positive_decimal)] pub balance: Option<Decimal>,
-    #[arg(long, value_parser = parse_positive_decimal)] pub leverage: Option<Decimal>,
-    #[arg(long)] pub maker_fee: Option<Decimal>,
-    #[arg(long)] pub taker_fee: Option<Decimal>,
-    #[arg(long)] pub prob_fill_on_limit: Option<Decimal>,
-    #[arg(long)] pub prob_slippage: Option<Decimal>,
+    #[arg(long)]
+    pub from: Option<u64>,
+    #[arg(long)]
+    pub to: Option<u64>,
+    #[arg(long, value_parser = parse_positive_decimal)]
+    pub speed: Option<Decimal>,
+    #[arg(long)]
+    pub latency_ms: Option<u64>,
+    #[arg(long)]
+    pub cancel_latency_ms: Option<u64>,
+    #[arg(long, value_parser = parse_positive_decimal)]
+    pub balance: Option<Decimal>,
+    #[arg(long, value_parser = parse_positive_decimal)]
+    pub leverage: Option<Decimal>,
+    #[arg(long)]
+    pub maker_fee: Option<Decimal>,
+    #[arg(long)]
+    pub taker_fee: Option<Decimal>,
+    #[arg(long)]
+    pub prob_fill_on_limit: Option<Decimal>,
+    #[arg(long)]
+    pub prob_slippage: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
@@ -281,7 +447,10 @@ pub enum ReplayCmd {
     /// Resume a paused replay.
     Resume,
     /// Adjust replay playback speed multiplier.
-    Speed { #[arg(value_parser = parse_positive_decimal)] speed: Decimal },
+    Speed {
+        #[arg(value_parser = parse_positive_decimal)]
+        speed: Decimal,
+    },
     /// Seek replay to a timestamp in Unix milliseconds.
     Seek { ts_ms: u64 },
     /// Stop the active replay job.
@@ -295,127 +464,245 @@ pub enum ReplayCmd {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
     /// Select the active session instrument (or `--clear` to deselect).
-    Use { symbol: Option<String>, #[arg(long)] clear: bool },
+    Use {
+        symbol: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Place a limit order.
     Limit {
         side: Side,
         amount: Amount,
-        #[arg(value_parser = parse_positive_decimal)] price: Decimal,
-        #[arg(long, short = 't')] tif: Option<Tif>,
-        #[arg(long)] post_only: bool,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(value_parser = parse_positive_decimal)]
+        price: Decimal,
+        #[arg(long, short = 't')]
+        tif: Option<Tif>,
+        #[arg(long)]
+        post_only: bool,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        tp: Option<Decimal>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Place a market order (slippage-protected IOC).
     Market {
         side: Side,
         amount: Amount,
-        #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        tp: Option<Decimal>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Shorthand for `market buy <AMOUNT>`.
     Buy {
         amount: Amount,
-        #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        tp: Option<Decimal>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Shorthand for `market sell <AMOUNT>`.
     Sell {
         amount: Amount,
-        #[arg(long, value_parser = parse_slippage_bps)] slippage_bps: Option<u32>,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, value_parser = parse_positive_decimal)] sl: Option<Decimal>,
-        #[arg(long, value_parser = parse_positive_decimal)] tp: Option<Decimal>,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(long, value_parser = parse_slippage_bps)]
+        slippage_bps: Option<u32>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        sl: Option<Decimal>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        tp: Option<Decimal>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Place a stop-market or stop-limit trigger order.
     Stop {
         side: Side,
-        #[arg(value_parser = parse_positive_decimal)] trigger: Decimal,
-        #[arg(long, short = 'a')] amount: Option<Amount>,
-        #[arg(long, value_parser = parse_positive_decimal)] limit: Option<Decimal>,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(value_parser = parse_positive_decimal)]
+        trigger: Decimal,
+        #[arg(long, short = 'a')]
+        amount: Option<Amount>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        limit: Option<Decimal>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Place a take-profit market or limit trigger order.
     Take {
         side: Side,
-        #[arg(value_parser = parse_positive_decimal)] trigger: Decimal,
-        #[arg(long, short = 'a')] amount: Option<Amount>,
-        #[arg(long, value_parser = parse_positive_decimal)] limit: Option<Decimal>,
-        #[arg(long)] reduce_only: bool,
-        #[arg(long, short = 's')] symbol: Option<String>,
-        #[arg(long)] ttl_ms: Option<u64>,
+        #[arg(value_parser = parse_positive_decimal)]
+        trigger: Decimal,
+        #[arg(long, short = 'a')]
+        amount: Option<Amount>,
+        #[arg(long, value_parser = parse_positive_decimal)]
+        limit: Option<Decimal>,
+        #[arg(long)]
+        reduce_only: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
     },
     /// Cancel one open order by venue ID or client order ID.
-    Cancel { order_id: String, #[arg(long, short = 's')] symbol: Option<String> },
+    Cancel {
+        order_id: String,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Cancel all open orders (for one symbol or all markets).
-    CancelAll { #[arg(long, short = 's')] symbol: Option<String> },
+    CancelAll {
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Amend an open limit order's price and/or quantity.
     Amend {
         order_id: String,
-        #[arg(long, short = 'p', value_parser = parse_positive_decimal)] price: Option<Decimal>,
-        #[arg(long, short = 'a')] amount: Option<Amount>,
-        #[arg(long, short = 's')] symbol: Option<String>,
+        #[arg(long, short = 'p', value_parser = parse_positive_decimal)]
+        price: Option<Decimal>,
+        #[arg(long, short = 'a')]
+        amount: Option<Amount>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
     },
     /// Close an open position (or `--all` open positions).
-    Close { amount: Option<Amount>, #[arg(long, short = 's')] symbol: Option<String>, #[arg(long)] all: bool, #[arg(long)] ttl_ms: Option<u64> },
+    Close {
+        amount: Option<Amount>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
     /// Update leverage and/or margin mode.
     Leverage {
-        #[arg(value_parser = parse_positive_u32)] leverage: u32,
-        #[arg(long)] mode: Option<MarginMode>,
-        #[arg(long, short = 's')] symbol: Option<String>,
+        #[arg(value_parser = parse_positive_u32)]
+        leverage: u32,
+        #[arg(long)]
+        mode: Option<MarginMode>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
     },
     /// Query market data, account state, orders, positions, fills, or risk.
-    Query { #[command(subcommand)] target: QueryTarget },
+    Query {
+        #[command(subcommand)]
+        target: QueryTarget,
+    },
     /// Manage TypeScript strategies.
-    Strat { #[command(subcommand)] cmd: StratCmd },
+    Strat {
+        #[command(subcommand)]
+        cmd: StratCmd,
+    },
     /// Inspect or configure risk limits.
-    Risk { #[command(subcommand)] cmd: RiskCmd },
+    Risk {
+        #[command(subcommand)]
+        cmd: RiskCmd,
+    },
     /// Control historical market replay.
-    Replay { #[command(subcommand)] cmd: ReplayCmd },
+    Replay {
+        #[command(subcommand)]
+        cmd: ReplayCmd,
+    },
     /// Halt all new opening orders (allows reduce-only exits and cancels).
     Halt,
     /// Resume opening orders after a halt.
     Resume,
     /// Emergency kill-switch: halt, freeze strategies, cancel all orders, optionally force-close positions.
-    Nuke { #[arg(long)] force: bool, #[arg(long, short = 's')] symbol: Option<String> },
+    Nuke {
+        #[arg(long)]
+        force: bool,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
 }
 
 #[derive(Parser)]
 #[command(name = "velo", about = "Velo HFT command grammar")]
-struct CommandCli { #[command(subcommand)] command: Command }
+struct CommandCli {
+    #[command(subcommand)]
+    command: Command,
+}
 
 impl Command {
     /// Canonicalizes shorthand variants (`Buy`/`Sell`) into `Market`.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         match self {
-            Self::Buy { amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms } =>
-                Self::Market { side: Side::Buy, amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms },
-            Self::Sell { amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms } =>
-                Self::Market { side: Side::Sell, amount, slippage_bps, reduce_only, sl, tp, symbol, ttl_ms },
+            Self::Buy {
+                amount,
+                slippage_bps,
+                reduce_only,
+                sl,
+                tp,
+                symbol,
+                ttl_ms,
+            } => Self::Market {
+                side: Side::Buy,
+                amount,
+                slippage_bps,
+                reduce_only,
+                sl,
+                tp,
+                symbol,
+                ttl_ms,
+            },
+            Self::Sell {
+                amount,
+                slippage_bps,
+                reduce_only,
+                sl,
+                tp,
+                symbol,
+                ttl_ms,
+            } => Self::Market {
+                side: Side::Sell,
+                amount,
+                slippage_bps,
+                reduce_only,
+                sl,
+                tp,
+                symbol,
+                ttl_ms,
+            },
             other => other,
         }
     }
 
     /// Parses a single REPL line via [`split_repl_args`] and `clap`.
     pub fn parse_repl(line: &str) -> Result<Self, CommandError> {
-        let tokens = split_repl_args(line).map_err(|msg| CommandError::new("invalid_command", msg))?;
-        if tokens.is_empty() { return Err(CommandError::new("invalid_command", "Empty command")); }
+        let tokens =
+            split_repl_args(line).map_err(|msg| CommandError::new("invalid_command", msg))?;
+        if tokens.is_empty() {
+            return Err(CommandError::new("invalid_command", "Empty command"));
+        }
         Self::parse_tokens(&tokens)
     }
 
@@ -431,9 +718,15 @@ impl Command {
     pub fn render_help(topic: Option<&str>) -> Result<String, CommandError> {
         let mut cmd = CommandCli::command();
         match topic {
-            Some(topic) => cmd.find_subcommand_mut(topic)
+            Some(topic) => cmd
+                .find_subcommand_mut(topic)
                 .map(|sub| sub.render_help().to_string())
-                .ok_or_else(|| CommandError::new("unknown_command", format!("Unknown command {topic:?}. Type `help` to list commands."))),
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "unknown_command",
+                        format!("Unknown command {topic:?}. Type `help` to list commands."),
+                    )
+                }),
             None => Ok(cmd.render_help().to_string()),
         }
     }
@@ -441,20 +734,44 @@ impl Command {
     /// Returns `true` if this command submits one or more new orders.
     #[must_use]
     pub const fn creates_order(&self) -> bool {
-        matches!(self, Self::Limit { .. } | Self::Market { .. } | Self::Buy { .. } | Self::Sell { .. } | Self::Stop { .. } | Self::Take { .. } | Self::Close { .. })
+        matches!(
+            self,
+            Self::Limit { .. }
+                | Self::Market { .. }
+                | Self::Buy { .. }
+                | Self::Sell { .. }
+                | Self::Stop { .. }
+                | Self::Take { .. }
+                | Self::Close { .. }
+        )
     }
 
     /// Returns the explicit symbol attached to this command, if any.
     #[must_use]
     pub fn explicit_symbol(&self) -> Option<&str> {
         match self {
-            Self::Use { symbol, .. } | Self::Limit { symbol, .. } | Self::Market { symbol, .. }
-            | Self::Buy { symbol, .. } | Self::Sell { symbol, .. } | Self::Stop { symbol, .. } | Self::Take { symbol, .. }
-            | Self::Cancel { symbol, .. } | Self::CancelAll { symbol } | Self::Amend { symbol, .. }
-            | Self::Close { symbol, .. } | Self::Leverage { symbol, .. } | Self::Nuke { symbol, .. }
-            | Self::Strat { cmd: StratCmd::Start { symbol, .. } } => symbol.as_deref(),
+            Self::Use { symbol, .. }
+            | Self::Limit { symbol, .. }
+            | Self::Market { symbol, .. }
+            | Self::Buy { symbol, .. }
+            | Self::Sell { symbol, .. }
+            | Self::Stop { symbol, .. }
+            | Self::Take { symbol, .. }
+            | Self::Cancel { symbol, .. }
+            | Self::CancelAll { symbol }
+            | Self::Amend { symbol, .. }
+            | Self::Close { symbol, .. }
+            | Self::Leverage { symbol, .. }
+            | Self::Nuke { symbol, .. }
+            | Self::Strat {
+                cmd: StratCmd::Start { symbol, .. },
+            } => symbol.as_deref(),
             Self::Query { target } => target.symbol(),
-            Self::Strat { .. } | Self::Risk { .. } | Self::Replay { .. } | Self::Halt | Self::Resume => None,
+            Self::Strat { .. }
+            | Self::Risk { .. }
+            | Self::Replay { .. }
+            | Self::Halt
+            | Self::Resume => None,
         }
     }
 
@@ -462,10 +779,22 @@ impl Command {
     #[must_use]
     pub fn requires_symbol(&self) -> bool {
         match self {
-            Self::Limit { .. } | Self::Market { .. } | Self::Buy { .. } | Self::Sell { .. }
-            | Self::Stop { .. } | Self::Take { .. } | Self::Cancel { .. } | Self::Amend { .. } | Self::Leverage { .. } => true,
+            Self::Limit { .. }
+            | Self::Market { .. }
+            | Self::Buy { .. }
+            | Self::Sell { .. }
+            | Self::Stop { .. }
+            | Self::Take { .. }
+            | Self::Cancel { .. }
+            | Self::Amend { .. }
+            | Self::Leverage { .. } => true,
             Self::Close { all, .. } => !*all,
-            Self::Query { target } => matches!(target, QueryTarget::Instrument { .. } | QueryTarget::Quote { .. } | QueryTarget::Book { .. }),
+            Self::Query { target } => matches!(
+                target,
+                QueryTarget::Instrument { .. }
+                    | QueryTarget::Quote { .. }
+                    | QueryTarget::Book { .. }
+            ),
             _ => false,
         }
     }
@@ -473,29 +802,50 @@ impl Command {
 
 /// Splits a REPL line into argv tokens supporting single/double quotes and backslash escapes.
 pub fn split_repl_args(line: &str) -> Result<Vec<String>, String> {
-    let (mut tokens, mut current, mut in_token, mut quote) = (Vec::new(), String::new(), false, None);
+    let (mut tokens, mut current, mut in_token, mut quote) =
+        (Vec::new(), String::new(), false, None);
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         match quote {
             Some(q) => {
                 if ch == '\\' && q == '"' {
-                    if let Some(&next) = chars.peek() && matches!(next, '"' | '\\') {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\')
+                    {
                         current.push(chars.next().unwrap());
-                    } else { current.push(ch); }
-                } else if ch == q { quote = None; }
-                else { current.push(ch); }
+                    } else {
+                        current.push(ch);
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
             }
             None => match ch {
-                '\'' | '"' => { quote = Some(ch); in_token = true; }
-                c if c.is_ascii_whitespace() => {
-                    if in_token { tokens.push(std::mem::take(&mut current)); in_token = false; }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
                 }
-                _ => { current.push(ch); in_token = true; }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
             },
         }
     }
-    if let Some(q) = quote { return Err(format!("Unterminated {q} quote in command line")); }
-    if in_token { tokens.push(current); }
+    if let Some(q) = quote {
+        return Err(format!("Unterminated {q} quote in command line"));
+    }
+    if in_token {
+        tokens.push(current);
+    }
     Ok(tokens)
 }
 

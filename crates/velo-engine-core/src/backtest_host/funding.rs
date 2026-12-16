@@ -209,10 +209,18 @@ impl FundingClock {
         }
         self.emitted_mf_ms.set(Some(max_ms));
         for (id, event_ms, oracle_px, hourly_rate) in to_emit {
-            let Ok(ms_i64) = i64::try_from(event_ms) else { continue };
-            let Some(ts) = UnixNanos::from_millis_checked(ms_i64) else { continue };
+            let Ok(ms_i64) = i64::try_from(event_ms) else {
+                continue;
+            };
+            let Some(ts) = UnixNanos::from_millis_checked(ms_i64) else {
+                continue;
+            };
             if let Some(px) = oracle_px {
-                let dp = self.cache.borrow().instrument(&id).map(Instrument::price_precision);
+                let dp = self
+                    .cache
+                    .borrow()
+                    .instrument(&id)
+                    .map(Instrument::price_precision);
                 if let Some(dp) = dp
                     && let Ok(price) = Price::from_decimal_dp(px, dp)
                 {

@@ -151,11 +151,16 @@ impl IndicatorRegistry {
         declarations: &std::collections::BTreeMap<String, Value>,
     ) -> Result<(), String> {
         if declarations.len() > MAX_INDICATORS {
-            return Err(format!("Strategy cannot register more than {MAX_INDICATORS} native indicators"));
+            return Err(format!(
+                "Strategy cannot register more than {MAX_INDICATORS} native indicators"
+            ));
         }
         for (alias, declaration) in declarations {
             let mut config = declaration.clone();
-            config.as_object_mut().ok_or("invalid indicator")?.remove("instrument");
+            config
+                .as_object_mut()
+                .ok_or("invalid indicator")?
+                .remove("instrument");
             Self::construct(config, InstrumentId::from("PREFLIGHT.SIM"))
                 .map_err(|e| format!("Indicator '{alias}': {e}"))?;
         }
@@ -220,7 +225,9 @@ impl IndicatorRegistry {
     }
 
     pub(crate) fn is_warmed(&self, id: u32) -> bool {
-        self.slots.get(id as usize).is_some_and(|s| s.indicator.snapshot().ok().flatten().is_some())
+        self.slots
+            .get(id as usize)
+            .is_some_and(|s| s.indicator.snapshot().ok().flatten().is_some())
     }
 
     pub(crate) fn get(&self, id: u32) -> Result<Option<Value>, String> {

@@ -27,7 +27,12 @@ impl LiveNodeContext {
         let gate = self.risk_gate.clone();
         let status = tokio::task::spawn_blocking(move || gate.set_paused(paused, None))
             .await
-            .map_err(|e| CommandError::new("risk_unavailable", format!("risk persistence task failed: {e}")))??;
+            .map_err(|e| {
+                CommandError::new(
+                    "risk_unavailable",
+                    format!("risk persistence task failed: {e}"),
+                )
+            })??;
         self.risk_gate.sync_to_risk_engine(&self.risk_engine);
         if !paused {
             self.nuke_state.sync_latched_flag(false);
@@ -139,13 +144,18 @@ impl LiveNodeContext {
 
     #[must_use]
     pub fn recovery_status(&self) -> RecoveryStatus {
+        let dms_blocked = self.opening_gate.as_ref().is_some_and(|g| !g.dms_ready());
         let state = match self.node_handle.state() {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
                 let rec_ready = self.recovery_gate.as_ref().is_none_or(|g| g.state().ready);
                 let retry_pending = self.last_reconcile_error.borrow().is_some()
                     && self.reconcile_lock.try_lock().is_err();
-                if rec_ready && !retry_pending && !self.risk_gate.reconcile_blocking() {
+                if !dms_blocked
+                    && rec_ready
+                    && !retry_pending
+                    && !self.risk_gate.reconcile_blocking()
+                {
                     RecoveryState::Ready
                 } else {
                     RecoveryState::WaitingForReconciliation
@@ -153,7 +163,10 @@ impl LiveNodeContext {
             }
             _ => RecoveryState::Disabled,
         };
-        let execution_connected = self.connection_gate.as_ref().is_some_and(|g| g.state().ready);
+        let execution_connected = self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| g.state().ready);
         let nuke_task = self.nuke_state.status_summary(self.risk_gate.is_paused());
         RecoveryStatus {
             state,
@@ -162,7 +175,9 @@ impl LiveNodeContext {
             orphan_open_order_count: 0,
             account_configured: self.connection_gate.is_some(),
             execution_connected,
-            last_error: self.last_reconcile_error.borrow().clone(),
+            last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
+                dms_blocked.then(|| "DMS unconfirmed or expired, opening orders blocked".into())
+            }),
             nuke_task,
         }
     }
@@ -193,13 +208,23 @@ impl LiveNodeContext {
             return Some(eq);
         }
         let base = state
-            .and_then(|s| s.balances.iter().find(|b| b.currency == Currency::USDC()).map(|b| b.total.as_decimal()))
+            .and_then(|s| {
+                s.balances
+                    .iter()
+                    .find(|b| b.currency == Currency::USDC())
+                    .map(|b| b.total.as_decimal())
+            })
             .or_else(|| {
-                self.cache.borrow().account_for_venue(&self.primary_venue)
+                self.cache
+                    .borrow()
+                    .account_for_venue(&self.primary_venue)
                     .and_then(|a| a.balance(Some(Currency::USDC())).copied())
                     .map(|b| b.total.as_decimal())
             })?;
-        let unreal = self.portfolio.try_borrow_mut().ok()
+        let unreal = self
+            .portfolio
+            .try_borrow_mut()
+            .ok()
             .and_then(|mut p| p.unrealized_pnls(&self.primary_venue, None, None))
             .and_then(|m| m.get(&Currency::USDC()).copied())
             .map_or(Decimal::ZERO, |m| m.as_decimal());
@@ -216,7 +241,10 @@ impl LiveNodeContext {
         self.adapter.clone().ok_or_else(|| {
             CommandError::new(
                 "unsupported_venue",
-                format!("No Hyperliquid adapter configured for {}", self.primary_venue),
+                format!(
+                    "No Hyperliquid adapter configured for {}",
+                    self.primary_venue
+                ),
             )
         })
     }

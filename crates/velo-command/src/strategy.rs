@@ -85,8 +85,10 @@ pub struct StrategyMarketCallbacks {
     pub trade: bool,
     pub book_deltas: bool,
     pub bar: bool,
-    #[serde(default)] pub mark_funding: bool,
-    #[serde(default)] pub timer_ms: Option<u64>,
+    #[serde(default)]
+    pub mark_funding: bool,
+    #[serde(default)]
+    pub timer_ms: Option<u64>,
 }
 
 /// Additional market data required by declared indicators.
@@ -111,10 +113,37 @@ pub const STRATEGY_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyBatchOrder {
-    Market { side: OrderSide, amount: String, slippage_bps: Option<u32>, #[serde(default)] reduce_only: bool },
-    Limit { side: OrderSide, amount: String, price: String, tif: Option<StrategyTimeInForce>, #[serde(default)] reduce_only: bool },
-    Stop { side: OrderSide, amount: String, trigger: String, limit_price: Option<String>, #[serde(default)] reduce_only: bool },
-    Take { side: OrderSide, amount: String, trigger: String, limit_price: Option<String>, #[serde(default)] reduce_only: bool },
+    Market {
+        side: OrderSide,
+        amount: String,
+        slippage_bps: Option<u32>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Limit {
+        side: OrderSide,
+        amount: String,
+        price: String,
+        tif: Option<StrategyTimeInForce>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Stop {
+        side: OrderSide,
+        amount: String,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
+    Take {
+        side: OrderSide,
+        amount: String,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+    },
 }
 
 /// One leg inside [`StrategyTrade::BatchModify`].
@@ -122,8 +151,10 @@ pub enum StrategyBatchOrder {
 #[serde(deny_unknown_fields)]
 pub struct StrategyBatchModifyLeg {
     pub order_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub price: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub amount: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
 }
 
 /// The daemon binds every operation to the run's account and instrument.
@@ -131,55 +162,117 @@ pub struct StrategyBatchModifyLeg {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyTrade {
     Market {
-        instrument_id: InstrumentId, side: OrderSide, amount: String, slippage_bps: Option<u32>,
-        sl: Option<String>, tp: Option<String>, #[serde(default)] reduce_only: bool,
-        #[serde(default)] ttl_ms: Option<u64>, #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        amount: String,
+        slippage_bps: Option<u32>,
+        sl: Option<String>,
+        tp: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Limit {
-        instrument_id: InstrumentId, side: OrderSide, amount: String, price: String,
-        tif: Option<StrategyTimeInForce>, sl: Option<String>, tp: Option<String>,
-        #[serde(default)] reduce_only: bool, #[serde(default)] ttl_ms: Option<u64>,
-        #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        amount: String,
+        price: String,
+        tif: Option<StrategyTimeInForce>,
+        sl: Option<String>,
+        tp: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Stop {
-        instrument_id: InstrumentId, side: OrderSide, amount: Option<String>, trigger: String,
-        limit_price: Option<String>, #[serde(default)] reduce_only: bool,
-        #[serde(default)] ttl_ms: Option<u64>, #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        amount: Option<String>,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Take {
-        instrument_id: InstrumentId, side: OrderSide, amount: String, trigger: String,
-        limit_price: Option<String>, #[serde(default)] reduce_only: bool,
-        #[serde(default)] ttl_ms: Option<u64>, #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        amount: String,
+        trigger: String,
+        limit_price: Option<String>,
+        #[serde(default)]
+        reduce_only: bool,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
-    Cancel { instrument_id: InstrumentId, order_id: String },
-    BatchCancel { instrument_id: InstrumentId, order_ids: Vec<String> },
+    Cancel {
+        instrument_id: InstrumentId,
+        order_id: String,
+    },
+    BatchCancel {
+        instrument_id: InstrumentId,
+        order_ids: Vec<String>,
+    },
     Amend {
-        instrument_id: InstrumentId, order_id: String, price: Option<String>,
-        amount: Option<String>, #[serde(default)] ttl_ms: Option<u64>,
+        instrument_id: InstrumentId,
+        order_id: String,
+        price: Option<String>,
+        amount: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
     },
     BatchModify {
-        instrument_id: InstrumentId, modifies: Vec<StrategyBatchModifyLeg>, #[serde(default)] ttl_ms: Option<u64>,
+        instrument_id: InstrumentId,
+        modifies: Vec<StrategyBatchModifyLeg>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
     },
-    CancelAll { instrument_id: InstrumentId },
+    CancelAll {
+        instrument_id: InstrumentId,
+    },
     CancelAllOwned {},
     Close {
-        instrument_id: InstrumentId, amount: Option<String>,
-        #[serde(default)] ttl_ms: Option<u64>, #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        amount: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
     Batch {
-        instrument_id: InstrumentId, orders: Vec<StrategyBatchOrder>,
-        #[serde(default)] ttl_ms: Option<u64>, #[serde(default)] client_order_id: Option<String>,
+        instrument_id: InstrumentId,
+        orders: Vec<StrategyBatchOrder>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        client_order_id: Option<String>,
     },
 }
 
 impl StrategyTrade {
     pub fn target(&self) -> Option<InstrumentId> {
         match self {
-            Self::Market { instrument_id, .. } | Self::Limit { instrument_id, .. }
-            | Self::Stop { instrument_id, .. } | Self::Take { instrument_id, .. }
-            | Self::Cancel { instrument_id, .. } | Self::BatchCancel { instrument_id, .. }
-            | Self::Amend { instrument_id, .. } | Self::BatchModify { instrument_id, .. }
-            | Self::CancelAll { instrument_id, .. } | Self::Close { instrument_id, .. }
+            Self::Market { instrument_id, .. }
+            | Self::Limit { instrument_id, .. }
+            | Self::Stop { instrument_id, .. }
+            | Self::Take { instrument_id, .. }
+            | Self::Cancel { instrument_id, .. }
+            | Self::BatchCancel { instrument_id, .. }
+            | Self::Amend { instrument_id, .. }
+            | Self::BatchModify { instrument_id, .. }
+            | Self::CancelAll { instrument_id, .. }
+            | Self::Close { instrument_id, .. }
             | Self::Batch { instrument_id, .. } => Some(*instrument_id),
             Self::CancelAllOwned {} => None,
         }
@@ -187,37 +280,68 @@ impl StrategyTrade {
 
     pub fn client_order_id(&self) -> Option<&str> {
         match self {
-            Self::Market { client_order_id, .. } | Self::Limit { client_order_id, .. }
-            | Self::Stop { client_order_id, .. } | Self::Take { client_order_id, .. }
-            | Self::Close { client_order_id, .. } | Self::Batch { client_order_id, .. } => client_order_id.as_deref(),
+            Self::Market {
+                client_order_id, ..
+            }
+            | Self::Limit {
+                client_order_id, ..
+            }
+            | Self::Stop {
+                client_order_id, ..
+            }
+            | Self::Take {
+                client_order_id, ..
+            }
+            | Self::Close {
+                client_order_id, ..
+            }
+            | Self::Batch {
+                client_order_id, ..
+            } => client_order_id.as_deref(),
             _ => None,
         }
     }
 
     pub fn ttl_ms(&self) -> Option<u64> {
         match self {
-            Self::Market { ttl_ms, .. } | Self::Limit { ttl_ms, .. } | Self::Stop { ttl_ms, .. }
-            | Self::Take { ttl_ms, .. } | Self::Amend { ttl_ms, .. } | Self::BatchModify { ttl_ms, .. }
-            | Self::Close { ttl_ms, .. } | Self::Batch { ttl_ms, .. } => *ttl_ms,
+            Self::Market { ttl_ms, .. }
+            | Self::Limit { ttl_ms, .. }
+            | Self::Stop { ttl_ms, .. }
+            | Self::Take { ttl_ms, .. }
+            | Self::Amend { ttl_ms, .. }
+            | Self::BatchModify { ttl_ms, .. }
+            | Self::Close { ttl_ms, .. }
+            | Self::Batch { ttl_ms, .. } => *ttl_ms,
             _ => None,
         }
     }
 
     pub fn check_target(&self, id: InstrumentId) -> Result<(), CommandError> {
         if self.target().is_some_and(|target| target != id) {
-            return Err(CommandError::new("unauthorized_instrument", "Target outside the trading binding"));
+            return Err(CommandError::new(
+                "unauthorized_instrument",
+                "Target outside the trading binding",
+            ));
         }
         Ok(())
     }
 
     pub fn creates_order(&self) -> bool {
-        !matches!(self, Self::Cancel { .. } | Self::BatchCancel { .. } | Self::CancelAll { .. } | Self::CancelAllOwned {})
+        !matches!(
+            self,
+            Self::Cancel { .. }
+                | Self::BatchCancel { .. }
+                | Self::CancelAll { .. }
+                | Self::CancelAllOwned {}
+        )
     }
 
     pub fn is_opening(&self) -> bool {
         match self {
-            Self::Market { reduce_only, .. } | Self::Limit { reduce_only, .. }
-            | Self::Stop { reduce_only, .. } | Self::Take { reduce_only, .. } => !*reduce_only,
+            Self::Market { reduce_only, .. }
+            | Self::Limit { reduce_only, .. }
+            | Self::Stop { reduce_only, .. }
+            | Self::Take { reduce_only, .. } => !*reduce_only,
             Self::Batch { orders, .. } => orders.iter().any(|o| match o {
                 StrategyBatchOrder::Market { reduce_only, .. }
                 | StrategyBatchOrder::Limit { reduce_only, .. }
@@ -231,11 +355,19 @@ impl StrategyTrade {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum StrategyTimeInForce { Gtc, Ioc, Alo }
+pub enum StrategyTimeInForce {
+    Gtc,
+    Ioc,
+    Alo,
+}
 
 impl StrategyTimeInForce {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Gtc => "gtc", Self::Ioc => "ioc", Self::Alo => "alo" }
+        match self {
+            Self::Gtc => "gtc",
+            Self::Ioc => "ioc",
+            Self::Alo => "alo",
+        }
     }
 }
 
@@ -244,18 +376,49 @@ impl StrategyTimeInForce {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyQuery {
     /// Resolve a selector against the fixed binding and any active catalog.
-    ResolveMarket { instrument: String },
-    Quote { instrument_id: InstrumentId },
-    Book { instrument_id: InstrumentId, #[serde(default)] depth: Option<u16> },
-    Instrument { instrument_id: InstrumentId },
-    Instruments { page: Option<u32> },
-    Balance { instrument: Option<String> },
-    Positions { instrument: Option<String> },
-    Orders { instrument: Option<String> },
-    Order { id: String, instrument: Option<String> },
-    Fills { instrument: Option<String>, from_ms: Option<u64>, to_ms: Option<u64> },
-    Funding { instrument_id: InstrumentId, from_ms: Option<u64>, to_ms: Option<u64> },
-    Leverage { instrument_id: InstrumentId },
+    ResolveMarket {
+        instrument: String,
+    },
+    Quote {
+        instrument_id: InstrumentId,
+    },
+    Book {
+        instrument_id: InstrumentId,
+        #[serde(default)]
+        depth: Option<u16>,
+    },
+    Instrument {
+        instrument_id: InstrumentId,
+    },
+    Instruments {
+        page: Option<u32>,
+    },
+    Balance {
+        instrument: Option<String>,
+    },
+    Positions {
+        instrument: Option<String>,
+    },
+    Orders {
+        instrument: Option<String>,
+    },
+    Order {
+        id: String,
+        instrument: Option<String>,
+    },
+    Fills {
+        instrument: Option<String>,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    },
+    Funding {
+        instrument_id: InstrumentId,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    },
+    Leverage {
+        instrument_id: InstrumentId,
+    },
     Status,
     Risk,
 }
@@ -263,16 +426,24 @@ pub enum StrategyQuery {
 impl StrategyQuery {
     pub fn instrument_id(&self) -> Option<InstrumentId> {
         match self {
-            Self::Quote { instrument_id } | Self::Book { instrument_id, .. }
-            | Self::Instrument { instrument_id } | Self::Funding { instrument_id, .. }
+            Self::Quote { instrument_id }
+            | Self::Book { instrument_id, .. }
+            | Self::Instrument { instrument_id }
+            | Self::Funding { instrument_id, .. }
             | Self::Leverage { instrument_id } => Some(*instrument_id),
             _ => None,
         }
     }
 
     pub fn check_target(&self, id: InstrumentId) -> Result<(), CommandError> {
-        if self.instrument_id().is_some_and(|requested| requested != id) {
-            return Err(CommandError::new("unknown_instrument", "Instrument outside the data binding"));
+        if self
+            .instrument_id()
+            .is_some_and(|requested| requested != id)
+        {
+            return Err(CommandError::new(
+                "unknown_instrument",
+                "Instrument outside the data binding",
+            ));
         }
         Ok(())
     }
@@ -287,13 +458,22 @@ pub enum StrategyQueryResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum StrategyState { Starting, Running, Paused, Faulted, Stopped }
+pub enum StrategyState {
+    Starting,
+    Running,
+    Paused,
+    Faulted,
+    Stopped,
+}
 
 impl StrategyState {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Starting => "starting", Self::Running => "running",
-            Self::Paused => "paused", Self::Faulted => "faulted", Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Faulted => "faulted",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -303,57 +483,98 @@ const MAX_JS_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum StrategyParamType { Number, Integer, Decimal, Boolean, String }
+pub enum StrategyParamType {
+    Number,
+    Integer,
+    Decimal,
+    Boolean,
+    String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyParamSpec {
-    #[serde(rename = "type")] pub param_type: StrategyParamType,
+    #[serde(rename = "type")]
+    pub param_type: StrategyParamType,
     pub default: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub min: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub max: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub unit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "enum")] pub allowed: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "enum")]
+    pub allowed: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Validates a strategy parameter identifier.
 pub fn validate_param_name(name: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_STRATEGY_PARAM_NAME_LEN {
-        return Err(format!("Invalid strategy parameter name {name:?}: length must be 1..={MAX_STRATEGY_PARAM_NAME_LEN}"));
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: length must be 1..={MAX_STRATEGY_PARAM_NAME_LEN}"
+        ));
     }
     if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-        return Err(format!("Invalid strategy parameter name {name:?}: must start with an ASCII letter or '_'"));
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: must start with an ASCII letter or '_'"
+        ));
     }
-    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
-        return Err(format!("Invalid strategy parameter name {name:?}: only ASCII letters, digits, '_', and '-' are allowed"));
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "Invalid strategy parameter name {name:?}: only ASCII letters, digits, '_', and '-' are allowed"
+        ));
     }
     Ok(())
 }
 
 fn parse_strict_decimal(text: &str) -> Result<Decimal, String> {
-    if text.is_empty() { return Err("Decimal value cannot be empty".to_owned()); }
+    if text.is_empty() {
+        return Err("Decimal value cannot be empty".to_owned());
+    }
     let body = text.strip_prefix('-').unwrap_or(text);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let valid = match body.split_once('.') {
         Some((int_part, frac_part)) => digits(int_part) && digits(frac_part),
         None => digits(body),
     };
-    if !valid { return Err(format!("Invalid decimal string {text:?}")); }
-    let parsed = Decimal::from_str_exact(text).map_err(|e| format!("Invalid decimal string {text:?}: {e}"))?;
-    Ok(if parsed.is_zero() { Decimal::ZERO } else { parsed.normalize() })
+    if !valid {
+        return Err(format!("Invalid decimal string {text:?}"));
+    }
+    let parsed = Decimal::from_str_exact(text)
+        .map_err(|e| format!("Invalid decimal string {text:?}: {e}"))?;
+    Ok(if parsed.is_zero() {
+        Decimal::ZERO
+    } else {
+        parsed.normalize()
+    })
 }
 
-fn canonicalize_typed_value(label: &str, param_type: StrategyParamType, raw: &Value) -> Result<Value, String> {
+fn canonicalize_typed_value(
+    label: &str,
+    param_type: StrategyParamType,
+    raw: &Value,
+) -> Result<Value, String> {
     match param_type {
         StrategyParamType::Number => {
-            let n = raw.as_f64().filter(|v| v.is_finite()).ok_or_else(|| format!("{label} must be a finite number"))?;
+            let n = raw
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("{label} must be a finite number"))?;
             let n = if n == 0.0 { 0.0 } else { n };
-            serde_json::Number::from_f64(n).map(Value::Number).ok_or_else(|| format!("{label} must be a finite number"))
+            serde_json::Number::from_f64(n)
+                .map(Value::Number)
+                .ok_or_else(|| format!("{label} must be a finite number"))
         }
         StrategyParamType::Integer => {
-            let i = raw.as_i64().or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
+            let i = raw
+                .as_i64()
+                .or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
                 .ok_or_else(|| format!("{label} must be an integer"))?;
             if !(-MAX_JS_SAFE_INTEGER..=MAX_JS_SAFE_INTEGER).contains(&i) {
                 return Err(format!("{label} must be a safe integer"));
@@ -361,53 +582,111 @@ fn canonicalize_typed_value(label: &str, param_type: StrategyParamType, raw: &Va
             Ok(Value::Number(i.into()))
         }
         StrategyParamType::Decimal => {
-            let text = raw.as_str().ok_or_else(|| format!("{label} must be a decimal string"))?;
-            Ok(Value::String(parse_strict_decimal(text).map_err(|e| format!("{label}: {e}"))?.to_string()))
+            let text = raw
+                .as_str()
+                .ok_or_else(|| format!("{label} must be a decimal string"))?;
+            Ok(Value::String(
+                parse_strict_decimal(text)
+                    .map_err(|e| format!("{label}: {e}"))?
+                    .to_string(),
+            ))
         }
-        StrategyParamType::Boolean => raw.as_bool().map(Value::Bool).ok_or_else(|| format!("{label} must be a boolean")),
-        StrategyParamType::String => raw.as_str().map(|s| Value::String(s.to_owned())).ok_or_else(|| format!("{label} must be a string")),
+        StrategyParamType::Boolean => raw
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| format!("{label} must be a boolean")),
+        StrategyParamType::String => raw
+            .as_str()
+            .map(|s| Value::String(s.to_owned()))
+            .ok_or_else(|| format!("{label} must be a string")),
     }
 }
 
 fn check_ord_bounds<T: PartialOrd + fmt::Display>(
-    label: &str, val: T, min: Option<T>, max: Option<T>, allowed: Option<&[Value]>,
+    label: &str,
+    val: T,
+    min: Option<T>,
+    max: Option<T>,
+    allowed: Option<&[Value]>,
     extract: impl Fn(&Value) -> Option<T>,
 ) -> Result<(), String> {
-    if let Some(min) = min && val < min { return Err(format!("{label} value {val} is below min {min}")); }
-    if let Some(max) = max && val > max { return Err(format!("{label} value {val} exceeds max {max}")); }
-    if let Some(items) = allowed && !items.iter().any(|v| extract(v).is_some_and(|a| a == val)) {
+    if let Some(min) = min
+        && val < min
+    {
+        return Err(format!("{label} value {val} is below min {min}"));
+    }
+    if let Some(max) = max
+        && val > max
+    {
+        return Err(format!("{label} value {val} exceeds max {max}"));
+    }
+    if let Some(items) = allowed
+        && !items.iter().any(|v| extract(v).is_some_and(|a| a == val))
+    {
         return Err(format!("{label} value {val} is not in allowed enum values"));
     }
     Ok(())
 }
 
-fn check_bounds_and_enum(label: &str, spec: &StrategyParamSpec, canonical: &Value) -> Result<(), String> {
+fn check_bounds_and_enum(
+    label: &str,
+    spec: &StrategyParamSpec,
+    canonical: &Value,
+) -> Result<(), String> {
     match spec.param_type {
         StrategyParamType::Number => check_ord_bounds(
-            label, canonical.as_f64().expect("canonical number"),
-            spec.min.as_ref().and_then(Value::as_f64), spec.max.as_ref().and_then(Value::as_f64),
-            spec.allowed.as_deref(), Value::as_f64,
+            label,
+            canonical.as_f64().expect("canonical number"),
+            spec.min.as_ref().and_then(Value::as_f64),
+            spec.max.as_ref().and_then(Value::as_f64),
+            spec.allowed.as_deref(),
+            Value::as_f64,
         ),
         StrategyParamType::Integer => check_ord_bounds(
-            label, canonical.as_i64().expect("canonical integer"),
-            spec.min.as_ref().and_then(Value::as_i64), spec.max.as_ref().and_then(Value::as_i64),
-            spec.allowed.as_deref(), Value::as_i64,
+            label,
+            canonical.as_i64().expect("canonical integer"),
+            spec.min.as_ref().and_then(Value::as_i64),
+            spec.max.as_ref().and_then(Value::as_i64),
+            spec.allowed.as_deref(),
+            Value::as_i64,
         ),
         StrategyParamType::Decimal => {
             let val = parse_strict_decimal(canonical.as_str().expect("canonical decimal"))?;
-            let min = spec.min.as_ref().and_then(Value::as_str).map(parse_strict_decimal).transpose()?;
-            let max = spec.max.as_ref().and_then(Value::as_str).map(parse_strict_decimal).transpose()?;
-            check_ord_bounds(label, val, min, max, spec.allowed.as_deref(), |v| v.as_str().and_then(|s| parse_strict_decimal(s).ok()))
+            let min = spec
+                .min
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(parse_strict_decimal)
+                .transpose()?;
+            let max = spec
+                .max
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(parse_strict_decimal)
+                .transpose()?;
+            check_ord_bounds(label, val, min, max, spec.allowed.as_deref(), |v| {
+                v.as_str().and_then(|s| parse_strict_decimal(s).ok())
+            })
         }
         StrategyParamType::Boolean => {
-            if spec.allowed.as_ref().is_some_and(|a| !a.contains(canonical)) {
+            if spec
+                .allowed
+                .as_ref()
+                .is_some_and(|a| !a.contains(canonical))
+            {
                 return Err(format!("{label} value is not in allowed enum values"));
             }
             Ok(())
         }
         StrategyParamType::String => {
-            if spec.allowed.as_ref().is_some_and(|a| !a.contains(canonical)) {
-                return Err(format!("{label} value {canonical} is not in allowed enum values"));
+            if spec
+                .allowed
+                .as_ref()
+                .is_some_and(|a| !a.contains(canonical))
+            {
+                return Err(format!(
+                    "{label} value {canonical} is not in allowed enum values"
+                ));
             }
             Ok(())
         }
@@ -417,43 +696,75 @@ fn check_bounds_and_enum(label: &str, spec: &StrategyParamSpec, canonical: &Valu
 type ValidatedParamSchema = (BTreeMap<String, StrategyParamSpec>, BTreeMap<String, Value>);
 
 /// Validates and canonicalizes a strategy parameter schema and its default values.
-pub fn validate_param_schema(raw: BTreeMap<String, StrategyParamSpec>) -> Result<ValidatedParamSchema, String> {
+pub fn validate_param_schema(
+    raw: BTreeMap<String, StrategyParamSpec>,
+) -> Result<ValidatedParamSchema, String> {
     let mut validated_schema = BTreeMap::new();
     let mut defaults = BTreeMap::new();
     for (name, mut spec) in raw {
         validate_param_name(&name)?;
         let label = format!("Parameter '{name}'");
-        if matches!(spec.param_type, StrategyParamType::Boolean | StrategyParamType::String)
-            && (spec.min.is_some() || spec.max.is_some())
+        if matches!(
+            spec.param_type,
+            StrategyParamType::Boolean | StrategyParamType::String
+        ) && (spec.min.is_some() || spec.max.is_some())
         {
-            return Err(format!("{label} of type {:?} cannot specify min or max", spec.param_type));
+            return Err(format!(
+                "{label} of type {:?} cannot specify min or max",
+                spec.param_type
+            ));
         }
         if let Some(min_val) = &spec.min {
-            spec.min = Some(canonicalize_typed_value(&format!("{label} min"), spec.param_type, min_val)?);
+            spec.min = Some(canonicalize_typed_value(
+                &format!("{label} min"),
+                spec.param_type,
+                min_val,
+            )?);
         }
         if let Some(max_val) = &spec.max {
-            spec.max = Some(canonicalize_typed_value(&format!("{label} max"), spec.param_type, max_val)?);
+            spec.max = Some(canonicalize_typed_value(
+                &format!("{label} max"),
+                spec.param_type,
+                max_val,
+            )?);
         }
         if let (Some(min_v), Some(max_v)) = (&spec.min, &spec.max) {
             let min_gt_max = match spec.param_type {
-                StrategyParamType::Number => min_v.as_f64().expect("min") > max_v.as_f64().expect("max"),
-                StrategyParamType::Integer => min_v.as_i64().expect("min") > max_v.as_i64().expect("max"),
+                StrategyParamType::Number => {
+                    min_v.as_f64().expect("min") > max_v.as_f64().expect("max")
+                }
+                StrategyParamType::Integer => {
+                    min_v.as_i64().expect("min") > max_v.as_i64().expect("max")
+                }
                 StrategyParamType::Decimal => {
-                    parse_strict_decimal(min_v.as_str().expect("min"))? > parse_strict_decimal(max_v.as_str().expect("max"))?
+                    parse_strict_decimal(min_v.as_str().expect("min"))?
+                        > parse_strict_decimal(max_v.as_str().expect("max"))?
                 }
                 StrategyParamType::Boolean | StrategyParamType::String => false,
             };
-            if min_gt_max { return Err(format!("{label} min cannot be greater than max")); }
+            if min_gt_max {
+                return Err(format!("{label} min cannot be greater than max"));
+            }
         }
         if let Some(allowed) = &spec.allowed {
-            if allowed.is_empty() { return Err(format!("{label} enum must contain at least one value")); }
+            if allowed.is_empty() {
+                return Err(format!("{label} enum must contain at least one value"));
+            }
             spec.allowed = Some(
-                allowed.iter()
-                    .map(|item| canonicalize_typed_value(&format!("{label} enum entry"), spec.param_type, item))
+                allowed
+                    .iter()
+                    .map(|item| {
+                        canonicalize_typed_value(
+                            &format!("{label} enum entry"),
+                            spec.param_type,
+                            item,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?,
             );
         }
-        let canonical_default = canonicalize_typed_value(&format!("{label} default"), spec.param_type, &spec.default)?;
+        let canonical_default =
+            canonicalize_typed_value(&format!("{label} default"), spec.param_type, &spec.default)?;
         check_bounds_and_enum(&format!("{label} default"), &spec, &canonical_default)?;
         spec.default = canonical_default.clone();
         defaults.insert(name.clone(), canonical_default);
@@ -469,28 +780,58 @@ pub fn coerce_cli_params(
 ) -> Result<BTreeMap<String, Value>, String> {
     let mut coerced = BTreeMap::new();
     for (key, raw) in raw_params {
-        let spec = schema.get(key).ok_or_else(|| format!("Unknown strategy parameter '{key}'"))?;
+        let spec = schema
+            .get(key)
+            .ok_or_else(|| format!("Unknown strategy parameter '{key}'"))?;
         let value = match spec.param_type {
             StrategyParamType::Number => {
-                if raw.trim() != raw || raw.is_empty() { return Err(format!("Parameter '{key}' must be a finite number, got {raw:?}")); }
-                let parsed = raw.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
+                if raw.trim() != raw || raw.is_empty() {
+                    return Err(format!(
+                        "Parameter '{key}' must be a finite number, got {raw:?}"
+                    ));
+                }
+                let parsed = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        format!("Parameter '{key}' must be a finite number, got {raw:?}")
+                    })?;
                 let num = serde_json::Number::from_f64(if parsed == 0.0 { 0.0 } else { parsed })
-                    .ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
+                    .ok_or_else(|| {
+                        format!("Parameter '{key}' must be a finite number, got {raw:?}")
+                    })?;
                 Value::Number(num)
             }
             StrategyParamType::Integer => {
-                if raw.trim() != raw || raw.is_empty() { return Err(format!("Parameter '{key}' must be an integer, got {raw:?}")); }
-                Value::Number(raw.parse::<i64>().map_err(|_| format!("Parameter '{key}' must be an integer, got {raw:?}"))?.into())
+                if raw.trim() != raw || raw.is_empty() {
+                    return Err(format!("Parameter '{key}' must be an integer, got {raw:?}"));
+                }
+                Value::Number(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("Parameter '{key}' must be an integer, got {raw:?}"))?
+                        .into(),
+                )
             }
             StrategyParamType::Decimal => {
-                if raw.trim() != raw || raw.is_empty() || raw.starts_with('+') { return Err(format!("Parameter '{key}' must be a valid decimal string, got {raw:?}")); }
-                Decimal::from_str_exact(raw).map_err(|err| format!("Parameter '{key}' must be a valid decimal string, got {raw:?}: {err}"))?;
+                if raw.trim() != raw || raw.is_empty() || raw.starts_with('+') {
+                    return Err(format!(
+                        "Parameter '{key}' must be a valid decimal string, got {raw:?}"
+                    ));
+                }
+                Decimal::from_str_exact(raw).map_err(|err| {
+                    format!("Parameter '{key}' must be a valid decimal string, got {raw:?}: {err}")
+                })?;
                 Value::String(raw.clone())
             }
             StrategyParamType::Boolean => match raw.as_str() {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
-                _ => return Err(format!("Parameter '{key}' must be 'true' or 'false', got {raw:?}")),
+                _ => {
+                    return Err(format!(
+                        "Parameter '{key}' must be 'true' or 'false', got {raw:?}"
+                    ));
+                }
             },
             StrategyParamType::String => Value::String(raw.clone()),
         };
@@ -500,7 +841,11 @@ pub fn coerce_cli_params(
 }
 
 /// Validates and canonicalizes a single parameter value against its declared spec.
-pub fn validate_param_value(name: &str, spec: &StrategyParamSpec, raw: &Value) -> Result<Value, String> {
+pub fn validate_param_value(
+    name: &str,
+    spec: &StrategyParamSpec,
+    raw: &Value,
+) -> Result<Value, String> {
     let label = format!("Parameter '{name}'");
     let canonical = canonicalize_typed_value(&label, spec.param_type, raw)?;
     check_bounds_and_enum(&label, spec, &canonical)?;
@@ -513,10 +858,14 @@ pub fn validate_param_updates(
     current: &BTreeMap<String, Value>,
     updates: &BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>, String> {
-    if updates.is_empty() { return Err("At least one parameter update is required".to_owned()); }
+    if updates.is_empty() {
+        return Err("At least one parameter update is required".to_owned());
+    }
     let mut next = current.clone();
     for (name, raw) in updates {
-        let spec = schema.get(name).ok_or_else(|| format!("Unknown strategy parameter '{name}'"))?;
+        let spec = schema
+            .get(name)
+            .ok_or_else(|| format!("Unknown strategy parameter '{name}'"))?;
         next.insert(name.clone(), validate_param_value(name, spec, raw)?);
     }
     Ok(next)
@@ -525,24 +874,36 @@ pub fn validate_param_updates(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyStatus {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub instrument_id: Option<InstrumentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<InstrumentId>,
     pub run_id: String,
     pub version: String,
     pub state: StrategyState,
     pub quotes_processed: u64,
-    #[serde(default)] pub trades_processed: u64,
-    #[serde(default)] pub book_updates_processed: u64,
-    #[serde(default)] pub bars_processed: u64,
-    #[serde(default)] pub market_events_dropped: u64,
-    #[serde(default)] pub bars_dropped: u64,
-    #[serde(default)] pub conflated_quotes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub candle_interval: Option<String>,
+    #[serde(default)]
+    pub trades_processed: u64,
+    #[serde(default)]
+    pub book_updates_processed: u64,
+    #[serde(default)]
+    pub bars_processed: u64,
+    #[serde(default)]
+    pub market_events_dropped: u64,
+    #[serde(default)]
+    pub bars_dropped: u64,
+    #[serde(default)]
+    pub conflated_quotes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candle_interval: Option<String>,
     pub recent_logs: Vec<String>,
     pub last_error: Option<String>,
-    #[serde(default)] pub param_version: u64,
-    #[serde(default)] pub params: BTreeMap<String, Value>,
-    #[serde(default)] pub param_schema: BTreeMap<String, StrategyParamSpec>,
-    #[serde(default)] pub run_epoch: u64,
+    #[serde(default)]
+    pub param_version: u64,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub param_schema: BTreeMap<String, StrategyParamSpec>,
+    #[serde(default)]
+    pub run_epoch: u64,
 }
 
 #[cfg(test)]

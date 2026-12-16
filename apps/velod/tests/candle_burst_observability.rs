@@ -584,10 +584,7 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     assert_eq!(perf["count"], expected_bars);
     assert_eq!(perf["gaps"], 0);
     assert_eq!(perf["firstTs"], base_ms + MINUTE_MS);
-    assert_eq!(
-        perf["lastTs"],
-        base_ms + (expected_bars as u64) * MINUTE_MS
-    );
+    assert_eq!(perf["lastTs"], base_ms + (expected_bars as u64) * MINUTE_MS);
 
     daemon.shutdown().await;
 }

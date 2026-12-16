@@ -470,8 +470,14 @@ export default {
         }
         other => panic!("expected Limit, got {other:?}"),
     }
-    assert!(logs.contains(&"timer:1700000000100:50000".to_owned()), "logs={logs:?}");
-    assert!(logs.contains(&"mark:50000.5:0.0001".to_owned()), "logs={logs:?}");
+    assert!(
+        logs.contains(&"timer:1700000000100:50000".to_owned()),
+        "logs={logs:?}"
+    );
+    assert!(
+        logs.contains(&"mark:50000.5:0.0001".to_owned()),
+        "logs={logs:?}"
+    );
     assert!(logs.contains(&"orders_ok:0".to_owned()), "logs={logs:?}");
 
     writer.write_request(&WireRequest::Stop).await.unwrap();

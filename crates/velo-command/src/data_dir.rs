@@ -1,42 +1,80 @@
 //! Cross-platform persistent data directory helpers for Velo state and daemon logs.
 
-use std::{env, ffi::OsStr, fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}};
-use crate::{ipc::{namespace_hash, validate_namespace}, protocol::Environment};
+use crate::{
+    ipc::{namespace_hash, validate_namespace},
+    protocol::Environment,
+};
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
 /// Default maximum daemon log size before startup rotation (10 MiB).
 pub const DEFAULT_LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 
-fn io_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error { io::Error::new(kind, msg) }
+fn io_err(
+    kind: io::ErrorKind,
+    msg: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
+    io::Error::new(kind, msg)
+}
 
 /// Resolves `<velo_data_dir>` from `VELO_DATA_DIR`, falling back to `~/.velo` or `%LOCALAPPDATA%\velo`.
 pub fn velo_data_dir() -> io::Result<PathBuf> {
     let override_dir = env::var_os("VELO_DATA_DIR");
     #[cfg(windows)]
-    let fallback = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).or_else(|| {
-        env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join("AppData").join("Local").into_os_string())
-    });
+    let fallback = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Local")
+                        .into_os_string()
+                })
+        });
     #[cfg(not(windows))]
     let fallback = env::var_os("HOME").filter(|v| !v.is_empty());
     velo_data_dir_from(override_dir.as_deref(), fallback.as_deref())
 }
 
 /// Pure helper for resolving `<velo_data_dir>` from explicit override / platform base values.
-pub fn velo_data_dir_from(override_dir: Option<&OsStr>, fallback_root: Option<&OsStr>) -> io::Result<PathBuf> {
-    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) { return Ok(PathBuf::from(dir)); }
+pub fn velo_data_dir_from(
+    override_dir: Option<&OsStr>,
+    fallback_root: Option<&OsStr>,
+) -> io::Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let root = fallback_root.filter(|v| !v.is_empty()).ok_or_else(|| {
-        io_err(io::ErrorKind::NotFound, "Could not determine Velo data directory. Set VELO_DATA_DIR to a writable directory.")
+        io_err(
+            io::ErrorKind::NotFound,
+            "Could not determine Velo data directory. Set VELO_DATA_DIR to a writable directory.",
+        )
     })?;
     #[cfg(windows)]
-    { Ok(PathBuf::from(root).join("velo")) }
+    {
+        Ok(PathBuf::from(root).join("velo"))
+    }
     #[cfg(not(windows))]
-    { Ok(PathBuf::from(root).join(".velo")) }
+    {
+        Ok(PathBuf::from(root).join(".velo"))
+    }
 }
 
 /// Returns the validated `VELO_IPC_NAMESPACE` if set and non-empty.
 pub fn current_ipc_namespace() -> io::Result<Option<String>> {
     match env::var("VELO_IPC_NAMESPACE") {
         Ok(ns) if ns.is_empty() => Ok(None),
-        Ok(ns) => { validate_namespace(&ns)?; Ok(Some(ns)) }
+        Ok(ns) => {
+            validate_namespace(&ns)?;
+            Ok(Some(ns))
+        }
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(io_err(
             io::ErrorKind::InvalidInput,
@@ -50,32 +88,68 @@ fn with_env_ctx<T>(f: impl FnOnce(&Path, Option<&str>) -> io::Result<T>) -> io::
     f(&dir, ns.as_deref())
 }
 fn ns_suffix(ns: Option<&str>) -> io::Result<String> {
-    match ns.filter(|s| !s.is_empty()) { Some(s) => Ok(format!(".{}", namespace_hash(s)?)), None => Ok(String::new()) }
+    match ns.filter(|s| !s.is_empty()) {
+        Some(s) => Ok(format!(".{}", namespace_hash(s)?)),
+        None => Ok(String::new()),
+    }
 }
 
-pub fn daemon_log_path(environment: Environment) -> io::Result<PathBuf> { with_env_ctx(|d, ns| daemon_log_path_in(d, environment, ns)) }
-pub fn daemon_log_path_in(data_dir: &Path, environment: Environment, namespace: Option<&str>) -> io::Result<PathBuf> {
-    Ok(data_dir.join("logs").join(format!("velod-{environment}{}.log", ns_suffix(namespace)?)))
+pub fn daemon_log_path(environment: Environment) -> io::Result<PathBuf> {
+    with_env_ctx(|d, ns| daemon_log_path_in(d, environment, ns))
 }
-pub fn daemon_lock_path(environment: Environment) -> io::Result<PathBuf> { with_env_ctx(|d, ns| daemon_lock_path_in(d, environment, ns)) }
-pub fn daemon_lock_path_in(data_dir: &Path, environment: Environment, namespace: Option<&str>) -> io::Result<PathBuf> {
-    Ok(data_dir.join("logs").join(format!(".velod-{environment}{}.lock", ns_suffix(namespace)?)))
+pub fn daemon_log_path_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<PathBuf> {
+    Ok(data_dir
+        .join("logs")
+        .join(format!("velod-{environment}{}.log", ns_suffix(namespace)?)))
+}
+pub fn daemon_lock_path(environment: Environment) -> io::Result<PathBuf> {
+    with_env_ctx(|d, ns| daemon_lock_path_in(d, environment, ns))
+}
+pub fn daemon_lock_path_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<PathBuf> {
+    Ok(data_dir.join("logs").join(format!(
+        ".velod-{environment}{}.lock",
+        ns_suffix(namespace)?
+    )))
 }
 
-fn open_launch_lock_file(data_dir: &Path, environment: Environment, namespace: Option<&str>) -> io::Result<File> {
+fn open_launch_lock_file(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<File> {
     let lock_path = daemon_lock_path_in(data_dir, environment, namespace)?;
     ensure_private_dir(data_dir)?;
-    if let Some(logs_dir) = lock_path.parent() { ensure_private_dir(logs_dir)?; }
+    if let Some(logs_dir) = lock_path.parent() {
+        ensure_private_dir(logs_dir)?;
+    }
     open_verified_private_file(&lock_path, false)
 }
 
-pub fn acquire_daemon_launch_lock(environment: Environment) -> io::Result<File> { with_env_ctx(|d, ns| acquire_daemon_launch_lock_in(d, environment, ns)) }
-pub fn acquire_daemon_launch_lock_in(data_dir: &Path, environment: Environment, namespace: Option<&str>) -> io::Result<File> {
+pub fn acquire_daemon_launch_lock(environment: Environment) -> io::Result<File> {
+    with_env_ctx(|d, ns| acquire_daemon_launch_lock_in(d, environment, ns))
+}
+pub fn acquire_daemon_launch_lock_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<File> {
     let file = open_launch_lock_file(data_dir, environment, namespace)?;
     file.lock()?;
     Ok(file)
 }
-pub fn try_acquire_daemon_launch_lock_in(data_dir: &Path, environment: Environment, namespace: Option<&str>) -> io::Result<Option<File>> {
+pub fn try_acquire_daemon_launch_lock_in(
+    data_dir: &Path,
+    environment: Environment,
+    namespace: Option<&str>,
+) -> io::Result<Option<File>> {
     let file = open_launch_lock_file(data_dir, environment, namespace)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -92,29 +166,60 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 match fs::symlink_metadata(parent) {
                     Ok(m) if m.is_dir() => {}
-                    Ok(_) => return Err(io_err(io::ErrorKind::AlreadyExists, format!("parent path {} is not a directory", parent.display()))),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(parent)?,
+                    Ok(_) => {
+                        return Err(io_err(
+                            io::ErrorKind::AlreadyExists,
+                            format!("parent path {} is not a directory", parent.display()),
+                        ));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir_all(parent)?
+                    }
                     Err(err) => return Err(err),
                 }
             }
             #[cfg(unix)]
-            let res = { use std::os::unix::fs::DirBuilderExt; fs::DirBuilder::new().mode(0o700).create(path) };
+            let res = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(path)
+            };
             #[cfg(not(unix))]
             let res = fs::create_dir(path);
-            if let Err(err) = res && err.kind() != io::ErrorKind::AlreadyExists { return Err(err); }
+            if let Err(err) = res
+                && err.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(err);
+            }
             fs::symlink_metadata(path)?
         }
         Err(e) => return Err(e),
     };
     if meta.file_type().is_symlink() {
-        return Err(io_err(io::ErrorKind::PermissionDenied, format!("refusing to use symlink {} as a Velo private directory", path.display())));
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use symlink {} as a Velo private directory",
+                path.display()
+            ),
+        ));
     }
-    if !meta.is_dir() { return Err(io_err(io::ErrorKind::InvalidInput, format!("expected {} to be a directory", path.display()))); }
+    if !meta.is_dir() {
+        return Err(io_err(
+            io::ErrorKind::InvalidInput,
+            format!("expected {} to be a directory", path.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.uid() != current_uid() {
-            return Err(io_err(io::ErrorKind::PermissionDenied, format!("Velo directory {} must be owned by the current OS user", path.display())));
+            return Err(io_err(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Velo directory {} must be owned by the current OS user",
+                    path.display()
+                ),
+            ));
         }
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
@@ -122,21 +227,44 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 }
 
 fn ensure_parent_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) { ensure_private_dir(parent)?; }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir(parent)?;
+    }
     Ok(())
 }
 fn check_regular_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if meta.file_type().is_symlink() { return Err(io_err(io::ErrorKind::PermissionDenied, format!("refusing to use symlink {}", path.display()))); }
-    if !meta.is_file() { return Err(io_err(io::ErrorKind::InvalidInput, format!("expected {} to be a regular file", path.display()))); }
+    if meta.file_type().is_symlink() {
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use symlink {}", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io_err(
+            io::ErrorKind::InvalidInput,
+            format!("expected {} to be a regular file", path.display()),
+        ));
+    }
     Ok(())
 }
 
-pub fn open_private_append(path: &Path) -> io::Result<File> { ensure_parent_dir(path)?; open_verified_private_file(path, true) }
-pub fn open_private_read_write(path: &Path) -> io::Result<File> { ensure_parent_dir(path)?; open_verified_private_file(path, false) }
-pub fn ensure_private_file(path: &Path) -> io::Result<()> { open_private_read_write(path).map(|_| ()) }
+pub fn open_private_append(path: &Path) -> io::Result<File> {
+    ensure_parent_dir(path)?;
+    open_verified_private_file(path, true)
+}
+pub fn open_private_read_write(path: &Path) -> io::Result<File> {
+    ensure_parent_dir(path)?;
+    open_verified_private_file(path, false)
+}
+pub fn ensure_private_file(path: &Path) -> io::Result<()> {
+    open_private_read_write(path).map(|_| ())
+}
 pub fn ensure_private_file_if_exists(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => { check_regular_file(path, &meta)?; open_verified_private_file(path, false).map(|_| ()) }
+        Ok(meta) => {
+            check_regular_file(path, &meta)?;
+            open_verified_private_file(path, false).map(|_| ())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -150,17 +278,35 @@ fn open_verified_private_file(path: &Path, append: bool) -> io::Result<File> {
     }
     let mut opts = OpenOptions::new();
     opts.create(true);
-    if append { opts.append(true); } else { opts.read(true).write(true); }
+    if append {
+        opts.append(true);
+    } else {
+        opts.read(true).write(true);
+    }
     #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600).custom_flags(libc::O_NOFOLLOW); }
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() { return Err(io_err(io::ErrorKind::InvalidInput, format!("refusing to use non-regular file {}", path.display()))); }
+    if !meta.is_file() {
+        return Err(io_err(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to use non-regular file {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.uid() != current_uid() {
-            return Err(io_err(io::ErrorKind::PermissionDenied, format!("Velo file {} must be owned by the current OS user", path.display())));
+            return Err(io_err(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Velo file {} must be owned by the current OS user",
+                    path.display()
+                ),
+            ));
         }
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
@@ -169,7 +315,9 @@ fn open_verified_private_file(path: &Path, append: bool) -> io::Result<File> {
 
 #[cfg(unix)]
 // SAFETY: geteuid takes no arguments and returns the effective UID of this process.
-fn current_uid() -> u32 { unsafe { libc::geteuid() } }
+fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
 
 /// Rotates `log_path` to `<log_path>.1` when its size strictly exceeds `max_bytes`.
 pub fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) -> io::Result<bool> {
@@ -179,12 +327,25 @@ pub fn rotate_log_if_needed(log_path: &Path, max_bytes: u64) -> io::Result<bool>
         Err(e) => return Err(e),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io_err(io::ErrorKind::PermissionDenied, format!("refusing to rotate non-regular log {}", log_path.display())));
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to rotate non-regular log {}", log_path.display()),
+        ));
     }
-    if meta.len() <= max_bytes { return Ok(false); }
+    if meta.len() <= max_bytes {
+        return Ok(false);
+    }
     let backup = rotated_log_path(log_path);
-    if let Ok(m) = fs::symlink_metadata(&backup) && (m.file_type().is_symlink() || !m.is_file()) {
-        return Err(io_err(io::ErrorKind::PermissionDenied, format!("refusing to overwrite non-regular backup log {}", backup.display())));
+    if let Ok(m) = fs::symlink_metadata(&backup)
+        && (m.file_type().is_symlink() || !m.is_file())
+    {
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite non-regular backup log {}",
+                backup.display()
+            ),
+        ));
     }
     fs::rename(log_path, &backup)?;
     Ok(true)

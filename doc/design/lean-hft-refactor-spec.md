@@ -278,7 +278,7 @@
   - `apps/velod` 单测：验证策略下单在缓存报价缺失/过期时 0 次 HTTP 调用并立即 fail-fast。
 - **验收命令**：
   ```bash
-  cargo test --locked -p nautilus-hyperliquid --lib
+  cargo test --locked --manifest-path vendor/nautilus-hyperliquid/Cargo.toml --features high-precision --lib
   cargo test --locked -p velod --lib
   cargo build --locked --workspace --bins
   ```
@@ -381,7 +381,7 @@
   - 多品种做市示例策略（使用 `batchModify` + `on_timer` + `ctx.book()` + Fire-and-Forget）在 Paper 模式端到端跑通。
 - **验收命令**：
   ```bash
-  cargo test --locked -p nautilus-hyperliquid --lib
+  cargo test --locked --manifest-path vendor/nautilus-hyperliquid/Cargo.toml --features high-precision --lib
   cargo test --locked -p velo-ts-runtime -p velo-command -p velo-runner
   cargo test --locked -p velod --test phase4_paper_node
   ```

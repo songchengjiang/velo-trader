@@ -104,8 +104,13 @@ fn cli_help_and_subcommand_help_work_offline() {
     let help = run(&["help"]);
     assert!(help.status.success(), "{help:?}");
     let text = String::from_utf8(help.stdout).unwrap();
-    for expected in ["limit", "market", "cancel", "amend", "query", "risk", "strat", "nuke"] {
-        assert!(text.contains(expected), "{expected} missing from help:\n{text}");
+    for expected in [
+        "limit", "market", "cancel", "amend", "query", "risk", "strat", "nuke",
+    ] {
+        assert!(
+            text.contains(expected),
+            "{expected} missing from help:\n{text}"
+        );
     }
 
     let sub = run(&["help", "limit"]);
@@ -148,7 +153,10 @@ async fn malformed_ipc_v8_frames_do_not_interrupt_subsequent_commands() {
             invalid.write_all(&header).await.unwrap();
             let reply = read_frame::<_, Reply>(&mut invalid).await;
             assert!(
-                matches!(reply, Ok(Some(Reply::CommandError { .. })) | Ok(None) | Err(FrameError::Io(_))),
+                matches!(
+                    reply,
+                    Ok(Some(Reply::CommandError { .. })) | Ok(None) | Err(FrameError::Io(_))
+                ),
                 "unexpected reply for invalid header: {reply:?}"
             );
         }
@@ -163,7 +171,12 @@ async fn malformed_ipc_v8_frames_do_not_interrupt_subsequent_commands() {
 
         // Healthy persistent connection handles multiple typed commands back-to-back!
         let mut healthy = ipc::connect(&endpoint).await.unwrap();
-        for line in ["use BTC", "query book --symbol BTC", "limit buy 0.01 49000 --symbol BTC", "cancel-all --symbol BTC"] {
+        for line in [
+            "use BTC",
+            "query book --symbol BTC",
+            "limit buy 0.01 49000 --symbol BTC",
+            "cancel-all --symbol BTC",
+        ] {
             let req = IpcRequest::Command(Request {
                 command: Command::parse_repl(line).unwrap(),
                 instrument: Some("BTC".into()),
@@ -263,7 +276,10 @@ async fn cli_stdin_session_tracks_use_and_clear_over_single_daemon() {
         .args(["--environment", "paper", "--stdin"])
         .env("VELO_IPC_NAMESPACE", &ns)
         .env("VELO_DATA_DIR", daemon._data_dir.path())
-        .env("VELO_ALIASES_FILE", daemon._data_dir.path().join("aliases.json"))
+        .env(
+            "VELO_ALIASES_FILE",
+            daemon._data_dir.path().join("aliases.json"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

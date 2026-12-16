@@ -39,9 +39,9 @@ fn resolve_query_instrument(
                 "Target outside the strategy binding",
             )
         }),
-        None => instruments.first().ok_or_else(|| {
-            error("internal", "Strategy has no bound instruments")
-        }),
+        None => instruments
+            .first()
+            .ok_or_else(|| error("internal", "Strategy has no bound instruments")),
     }
 }
 
@@ -62,19 +62,32 @@ pub(super) async fn execute_strategy_query(
 
     if let StrategyQuery::ResolveMarket { instrument } = query {
         let resolved = match backend {
-            SupervisorBackend::Live { .. } => backend.live_slot()?.ctx.resolve_instrument(&instrument).ok().map(|i| i.id()),
-            SupervisorBackend::Backtest { jobs, .. } => jobs.resolve_instrument(&instrument).ok().map(|i| i.id()),
-            SupervisorBackend::OfflinePaperFixture => instruments.iter().find(|i| {
-                let trimmed = instrument.trim();
-                i.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
-                    || i.id().to_string().eq_ignore_ascii_case(trimmed)
-                    || i.id().symbol.as_str().eq_ignore_ascii_case(trimmed)
-            }).map(Instrument::id),
+            SupervisorBackend::Live { .. } => backend
+                .live_slot()?
+                .ctx
+                .resolve_instrument(&instrument)
+                .ok()
+                .map(|i| i.id()),
+            SupervisorBackend::Backtest { jobs, .. } => {
+                jobs.resolve_instrument(&instrument).ok().map(|i| i.id())
+            }
+            SupervisorBackend::OfflinePaperFixture => instruments
+                .iter()
+                .find(|i| {
+                    let trimmed = instrument.trim();
+                    i.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
+                        || i.id().to_string().eq_ignore_ascii_case(trimmed)
+                        || i.id().symbol.as_str().eq_ignore_ascii_case(trimmed)
+                })
+                .map(Instrument::id),
             SupervisorBackend::OfflineUnavailable(_) => None,
         };
         return match resolved.filter(|id| instruments.iter().any(|i| i.id() == *id)) {
             Some(id) => Ok(Value::String(id.to_string())),
-            None => Err(error("unknown_instrument", format!("Unknown or unbound instrument '{instrument}'"))),
+            None => Err(error(
+                "unknown_instrument",
+                format!("Unknown or unbound instrument '{instrument}'"),
+            )),
         };
     }
 
@@ -143,19 +156,40 @@ pub(super) async fn execute_strategy_query(
             StrategyQuery::Balance { .. } => {
                 if let Ok(state) = slot.ctx.query_account_from_cache() {
                     Some(serde_json::to_value(state).map_err(ser_err)?)
-                } else { None }
+                } else {
+                    None
+                }
             }
             StrategyQuery::Positions { instrument } => {
-                let id = instrument.as_deref().map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id())).transpose()?;
-                Some(serde_json::to_value(slot.ctx.query_positions_from_cache(id)).map_err(ser_err)?)
+                let id = instrument
+                    .as_deref()
+                    .map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id()))
+                    .transpose()?;
+                Some(
+                    serde_json::to_value(slot.ctx.query_positions_from_cache(id))
+                        .map_err(ser_err)?,
+                )
             }
             StrategyQuery::Fills { instrument, .. } => {
-                let id = instrument.as_deref().map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id())).transpose()?;
-                Some(serde_json::to_value(slot.ctx.query_fills(id, start_ms, end_ms).await?).map_err(ser_err)?)
+                let id = instrument
+                    .as_deref()
+                    .map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id()))
+                    .transpose()?;
+                Some(
+                    serde_json::to_value(slot.ctx.query_fills(id, start_ms, end_ms).await?)
+                        .map_err(ser_err)?,
+                )
             }
             StrategyQuery::Funding { instrument_id, .. } if *environment != Environment::Paper => {
                 let inst = slot.ctx.resolve_instrument(&instrument_id.to_string())?;
-                Some(serde_json::to_value(slot.ctx.query_funding_history(Some(&inst), start_ms, end_ms).await?).map_err(ser_err)?)
+                Some(
+                    serde_json::to_value(
+                        slot.ctx
+                            .query_funding_history(Some(&inst), start_ms, end_ms)
+                            .await?,
+                    )
+                    .map_err(ser_err)?,
+                )
             }
             _ => None,
         };

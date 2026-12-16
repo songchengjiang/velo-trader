@@ -53,7 +53,12 @@ fn valid(s: &str) -> bool {
 /// The catalog v1 ID namespace is reserved even for markets outside this run.
 pub fn is_canonical_instrument_id(name: &str) -> bool {
     name.strip_suffix("-USD-PERP.HYPERLIQUID")
-        .is_some_and(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_')))
+        .is_some_and(|base| {
+            !base.is_empty()
+                && base
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
+        })
 }
 
 pub fn valid_role_name(name: &str) -> bool {

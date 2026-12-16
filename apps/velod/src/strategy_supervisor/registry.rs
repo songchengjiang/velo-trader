@@ -1,21 +1,46 @@
-use std::{collections::{BTreeMap, VecDeque}, io, path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
+use super::{CONTROL_TIMEOUT, MAX_FINISHED_RUNS};
+use crate::{
+    local::{LiveBackendSlot, SharedLiveState},
+    replay_manager::ReplayJobManager,
+};
 use nautilus_model::identifiers::InstrumentId;
 use serde_json::Value;
-use tokio::{sync::{mpsc, oneshot, watch}, task::JoinHandle, time::timeout};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
 use velo_command::{
     protocol::{CommandError, Environment},
-    strategy::{LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_STOP_TIMEOUT, StrategyQueryResult, StrategyState, StrategyStatus},
+    strategy::{
+        LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_STOP_TIMEOUT, StrategyQueryResult,
+        StrategyState, StrategyStatus,
+    },
 };
 use velo_engine_core::backtest_strategy_core::bounded_message;
 use velod::bridge::BridgeTelemetry;
-use crate::{local::{LiveBackendSlot, SharedLiveState}, replay_manager::ReplayJobManager};
-use super::{CONTROL_TIMEOUT, MAX_FINISHED_RUNS};
 
 /// Backend binding a [`VeloStrategySupervisor`] to the active trading engine.
 #[derive(Clone)]
 pub enum SupervisorBackend {
-    Live { environment: Environment, state: SharedLiveState },
-    Backtest { environment: Environment, jobs: Arc<ReplayJobManager> },
+    Live {
+        environment: Environment,
+        state: SharedLiveState,
+    },
+    Backtest {
+        environment: Environment,
+        jobs: Arc<ReplayJobManager>,
+    },
     OfflinePaperFixture,
     OfflineUnavailable(Environment),
 }
@@ -43,31 +68,62 @@ impl SupervisorBackend {
 }
 
 #[derive(Default)]
-pub(super) struct StartupCancel { cancelled: AtomicBool, notify: tokio::sync::Notify }
+pub(super) struct StartupCancel {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
 impl StartupCancel {
-    pub(super) fn cancel(&self) { self.cancelled.store(true, Ordering::Release); self.notify.notify_waiters(); }
-    pub(super) fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
     pub(super) async fn cancelled(&self) {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.is_cancelled() { notified.await; }
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 }
 
-pub(super) struct PendingReplayStart { pub(super) cancel: Arc<StartupCancel>, pub(super) done: oneshot::Receiver<()> }
+pub(super) struct PendingReplayStart {
+    pub(super) cancel: Arc<StartupCancel>,
+    pub(super) done: oneshot::Receiver<()>,
+}
 pub(super) struct NotifyOnDrop(pub(super) Option<oneshot::Sender<()>>);
 impl Drop for NotifyOnDrop {
-    fn drop(&mut self) { if let Some(tx) = self.0.take() { let _ = tx.send(()); } }
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
-pub(super) struct CancelOnDrop { cancel: Arc<StartupCancel>, armed: bool }
+pub(super) struct CancelOnDrop {
+    cancel: Arc<StartupCancel>,
+    armed: bool,
+}
 impl CancelOnDrop {
-    pub(super) fn new(cancel: Arc<StartupCancel>) -> Self { Self { cancel, armed: true } }
-    pub(super) fn disarm(&mut self) { self.armed = false; }
+    pub(super) fn new(cancel: Arc<StartupCancel>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 impl Drop for CancelOnDrop {
-    fn drop(&mut self) { if self.armed { self.cancel.cancel(); } }
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -82,19 +138,35 @@ pub(super) struct RunRegistry {
 }
 
 impl RunRegistry {
-    pub(super) fn current_epoch(&self, instrument_id: InstrumentId) -> u64 { *self.instrument_epochs.get(&instrument_id).unwrap_or(&1) }
-    pub(super) fn record_stop(&mut self, started: u128, status: &StrategyStatus, keep_status: bool) {
-        let Some(idx) = self.entries.iter().position(|r| r.started == started) else { return };
+    pub(super) fn current_epoch(&self, instrument_id: InstrumentId) -> u64 {
+        *self.instrument_epochs.get(&instrument_id).unwrap_or(&1)
+    }
+    pub(super) fn record_stop(
+        &mut self,
+        started: u128,
+        status: &StrategyStatus,
+        keep_status: bool,
+    ) {
+        let Some(idx) = self.entries.iter().position(|r| r.started == started) else {
+            return;
+        };
         let run = self.entries.remove(idx).expect("found stopped run");
         self.stopped.push_back(StoppedRun {
-            started, run_id: status.run_id.clone(), name: status.name.clone(), instrument_id: status.instrument_id,
-            candle_interval: run.candle_interval, workdir: run.workdir, historical_status: keep_status.then(|| status.clone()),
+            started,
+            run_id: status.run_id.clone(),
+            name: status.name.clone(),
+            instrument_id: status.instrument_id,
+            candle_interval: run.candle_interval,
+            workdir: run.workdir,
+            historical_status: keep_status.then(|| status.clone()),
         });
         self.record_finish(started);
     }
     pub(super) fn record_finish(&mut self, started: u128) {
         self.finished.push_back(started);
-        if self.finished.len() > MAX_FINISHED_RUNS && let Some(oldest) = self.finished.pop_front() {
+        if self.finished.len() > MAX_FINISHED_RUNS
+            && let Some(oldest) = self.finished.pop_front()
+        {
             self.entries.retain(|r| r.started != oldest);
             self.stopped.retain(|r| r.started != oldest);
         }
@@ -102,29 +174,44 @@ impl RunRegistry {
 }
 
 pub(super) struct StoppedRun {
-    pub(super) started: u128, pub(super) run_id: String, pub(super) name: String,
-    pub(super) instrument_id: Option<InstrumentId>, pub(super) candle_interval: Option<String>,
-    pub(super) workdir: Option<PathBuf>, pub(super) historical_status: Option<StrategyStatus>,
+    pub(super) started: u128,
+    pub(super) run_id: String,
+    pub(super) name: String,
+    pub(super) instrument_id: Option<InstrumentId>,
+    pub(super) candle_interval: Option<String>,
+    pub(super) workdir: Option<PathBuf>,
+    pub(super) historical_status: Option<StrategyStatus>,
 }
 
 #[derive(Default)]
 pub(super) struct RunCounters {
-    pub(super) quotes_processed: AtomicU64, pub(super) trades_processed: AtomicU64,
-    pub(super) book_updates_processed: AtomicU64, pub(super) bars_processed: AtomicU64,
+    pub(super) quotes_processed: AtomicU64,
+    pub(super) trades_processed: AtomicU64,
+    pub(super) book_updates_processed: AtomicU64,
+    pub(super) bars_processed: AtomicU64,
 }
 
 pub(super) struct ManagedRun {
-    pub(super) started: u128, pub(super) candle_interval: Option<String>, pub(super) workdir: Option<PathBuf>,
-    pub(super) status: watch::Receiver<StrategyStatus>, pub(super) telemetry: Option<BridgeTelemetry>,
-    pub(super) counters: Option<Arc<RunCounters>>, pub(super) commands: mpsc::Sender<Control>,
-    pub(super) shutdown: Option<oneshot::Sender<()>>, pub(super) supervisor: Option<JoinHandle<()>>,
+    pub(super) started: u128,
+    pub(super) candle_interval: Option<String>,
+    pub(super) workdir: Option<PathBuf>,
+    pub(super) status: watch::Receiver<StrategyStatus>,
+    pub(super) telemetry: Option<BridgeTelemetry>,
+    pub(super) counters: Option<Arc<RunCounters>>,
+    pub(super) commands: mpsc::Sender<Control>,
+    pub(super) shutdown: Option<oneshot::Sender<()>>,
+    pub(super) supervisor: Option<JoinHandle<()>>,
 }
 
 impl ManagedRun {
     pub(super) fn status_snapshot(&self) -> StrategyStatus {
         let mut s = self.status.borrow().clone();
-        if let Some(t) = &self.telemetry { apply_bridge_drops(&mut s, t); }
-        if let Some(c) = &self.counters { apply_run_counters(&mut s, c); }
+        if let Some(t) = &self.telemetry {
+            apply_bridge_drops(&mut s, t);
+        }
+        if let Some(c) = &self.counters {
+            apply_run_counters(&mut s, c);
+        }
         s
     }
 }
@@ -143,77 +230,159 @@ pub(super) fn apply_run_counters(s: &mut StrategyStatus, c: &RunCounters) {
 }
 
 pub(super) enum Control {
-    Lifecycle { action: ControlAction, reply: ControlReply },
-    UpdateParams { updates: BTreeMap<String, Value>, expected_version: Option<u64>, reply: ControlReply },
+    Lifecycle {
+        action: ControlAction,
+        reply: ControlReply,
+    },
+    UpdateParams {
+        updates: BTreeMap<String, Value>,
+        expected_version: Option<u64>,
+        reply: ControlReply,
+    },
 }
 
 pub(super) type ControlReply = oneshot::Sender<Result<StrategyStatus, CommandError>>;
-pub(super) type SharedReply<T> = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<T, CommandError>>>>>;
+pub(super) type SharedReply<T> =
+    Arc<std::sync::Mutex<Option<oneshot::Sender<Result<T, CommandError>>>>>;
 pub(super) fn send_shared_reply<T>(slot: &SharedReply<T>, value: Result<T, CommandError>) {
-    if let Ok(mut guard) = slot.lock() && let Some(tx) = guard.take() { let _ = tx.send(value); }
+    if let Ok(mut guard) = slot.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(value);
+    }
 }
 
 pub(super) enum ReplayHostControl {
-    UpdateParams { updates: BTreeMap<String, Value>, expected_version: Option<u64>, reply: SharedReply<StrategyStatus> },
+    UpdateParams {
+        updates: BTreeMap<String, Value>,
+        expected_version: Option<u64>,
+        reply: SharedReply<StrategyStatus>,
+    },
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ControlAction { Pause, Resume, Stop }
+pub(super) enum ControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
 impl ControlAction {
     pub(super) fn applies_to(self, state: StrategyState) -> bool {
-        match self { Self::Pause => state == StrategyState::Running, Self::Resume => state == StrategyState::Paused, Self::Stop => is_active(state) }
+        match self {
+            Self::Pause => state == StrategyState::Running,
+            Self::Resume => state == StrategyState::Paused,
+            Self::Stop => is_active(state),
+        }
     }
 }
 
-pub(super) fn select_run<'a>(entries: &'a VecDeque<ManagedRun>, target: &str) -> Result<&'a ManagedRun, CommandError> {
-    if let Some(run) = entries.iter().find(|r| r.status.borrow().run_id == target) { return Ok(run); }
+pub(super) fn select_run<'a>(
+    entries: &'a VecDeque<ManagedRun>,
+    target: &str,
+) -> Result<&'a ManagedRun, CommandError> {
+    if let Some(run) = entries.iter().find(|r| r.status.borrow().run_id == target) {
+        return Ok(run);
+    }
     let name = target.strip_suffix(".ts").unwrap_or(target);
-    let mut matches = entries.iter().filter(|r| { let s = r.status.borrow(); s.name == name && is_active(s.state) });
+    let mut matches = entries.iter().filter(|r| {
+        let s = r.status.borrow();
+        s.name == name && is_active(s.state)
+    });
     let selected = matches.next();
     if matches.next().is_some() {
-        return Err(error("strategy_target_ambiguous", format!("More than one active run matches {name}. Run 'strat status {name}' and specify a Run ID.")));
+        return Err(error(
+            "strategy_target_ambiguous",
+            format!(
+                "More than one active run matches {name}. Run 'strat status {name}' and specify a Run ID."
+            ),
+        ));
     }
     selected
         .or_else(|| entries.iter().find(|r| r.status.borrow().name == name))
-        .ok_or_else(|| error("strategy_not_found", format!("No strategy run matches {target}")))
+        .ok_or_else(|| {
+            error(
+                "strategy_not_found",
+                format!("No strategy run matches {target}"),
+            )
+        })
 }
 
 pub(super) async fn send_control_request(
-    commands: mpsc::Sender<Control>, msg: Control, completion: oneshot::Receiver<Result<StrategyStatus, CommandError>>,
-    wait: Duration, timeout_msg: &'static str, closed_msg: &'static str,
+    commands: mpsc::Sender<Control>,
+    msg: Control,
+    completion: oneshot::Receiver<Result<StrategyStatus, CommandError>>,
+    wait: Duration,
+    timeout_msg: &'static str,
+    closed_msg: &'static str,
 ) -> Result<StrategyStatus, CommandError> {
-    commands.try_send(msg).map_err(|_| error("strategy_control_unavailable", "The strategy is stopped or processing too many controls. Run 'strat status'."))?;
-    timeout(wait, completion).await
+    commands.try_send(msg).map_err(|_| {
+        error(
+            "strategy_control_unavailable",
+            "The strategy is stopped or processing too many controls. Run 'strat status'.",
+        )
+    })?;
+    timeout(wait, completion)
+        .await
         .map_err(|_| error("strategy_control_timeout", timeout_msg))?
         .map_err(|_| error("strategy_control_unavailable", closed_msg))?
 }
 
-pub(super) async fn send_control(commands: mpsc::Sender<Control>, action: ControlAction) -> Result<StrategyStatus, CommandError> {
+pub(super) async fn send_control(
+    commands: mpsc::Sender<Control>,
+    action: ControlAction,
+) -> Result<StrategyStatus, CommandError> {
     let (reply, completion) = oneshot::channel();
-    let wait = if matches!(action, ControlAction::Stop) { STRATEGY_STOP_TIMEOUT } else { CONTROL_TIMEOUT };
+    let wait = if matches!(action, ControlAction::Stop) {
+        STRATEGY_STOP_TIMEOUT
+    } else {
+        CONTROL_TIMEOUT
+    };
     send_control_request(
-        commands, Control::Lifecycle { action, reply }, completion, wait,
+        commands,
+        Control::Lifecycle { action, reply },
+        completion,
+        wait,
         "The strategy did not confirm the control. Run 'strat status'.",
         "The strategy stopped before confirming the control. Run 'strat status'.",
-    ).await
+    )
+    .await
 }
 
 pub(super) fn matches_target(status: &StrategyStatus, target: &str) -> bool {
-    target == "*" || status.run_id == target || target.strip_suffix(".ts").unwrap_or(target) == status.name
+    target == "*"
+        || status.run_id == target
+        || target.strip_suffix(".ts").unwrap_or(target) == status.name
 }
 pub(super) fn looks_like_run_id(target: &str) -> bool {
-    target.split_once('-').is_some_and(|(p, n)| p.parse::<u32>().is_ok() && n.len() >= 19 && n.parse::<u128>().is_ok())
+    target.split_once('-').is_some_and(|(p, n)| {
+        p.parse::<u32>().is_ok() && n.len() >= 19 && n.parse::<u128>().is_ok()
+    })
 }
 pub(super) fn is_active(state: StrategyState) -> bool {
-    matches!(state, StrategyState::Starting | StrategyState::Running | StrategyState::Paused)
+    matches!(
+        state,
+        StrategyState::Starting | StrategyState::Running | StrategyState::Paused
+    )
 }
 pub(super) fn summarize_runs(mut runs: Vec<StrategyStatus>) -> Vec<StrategyStatus> {
-    if runs.len() > 1 { for run in &mut runs { run.recent_logs.clear(); } }
+    if runs.len() > 1 {
+        for run in &mut runs {
+            run.recent_logs.clear();
+        }
+    }
     runs
 }
-pub(super) fn stop_outcome(reply: Option<ControlReply>, result: io::Result<()>) -> io::Result<Option<ControlReply>> {
+pub(super) fn stop_outcome(
+    reply: Option<ControlReply>,
+    result: io::Result<()>,
+) -> io::Result<Option<ControlReply>> {
     if let Err(failure) = result {
-        if let Some(reply) = reply { let _ = reply.send(Err(error("strategy_stop_failed", bounded_message(&failure.to_string())))); }
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(error(
+                "strategy_stop_failed",
+                bounded_message(&failure.to_string()),
+            )));
+        }
         return Err(failure);
     }
     Ok(reply)
@@ -222,26 +391,47 @@ pub(super) fn callback_timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "Strategy callback timed out")
 }
 pub(super) fn query_timed_out() -> StrategyQueryResult {
-    StrategyQueryResult::Error { error: error("strategy_query_timeout", "Strategy query timed out") }
+    StrategyQueryResult::Error {
+        error: error("strategy_query_timeout", "Strategy query timed out"),
+    }
 }
 pub(super) fn instrument_required() -> CommandError {
-    error("instrument_required", "Specify an explicit binding with for <SYMBOL> or --bind <SYMBOL>")
+    error(
+        "instrument_required",
+        "Specify an explicit binding with for <SYMBOL> or --bind <SYMBOL>",
+    )
 }
-pub(super) fn error(code: &'static str, message: impl Into<String>) -> CommandError { CommandError::new(code, message) }
-pub(super) fn check_run_epoch(intent_epoch: u64, epoch_gate: &AtomicU64) -> Result<(), CommandError> {
+pub(super) fn error(code: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError::new(code, message)
+}
+pub(super) fn check_run_epoch(
+    intent_epoch: u64,
+    epoch_gate: &AtomicU64,
+) -> Result<(), CommandError> {
     let current = epoch_gate.load(Ordering::Acquire);
     if intent_epoch != current {
-        return Err(error("stale_run_epoch", format!("Rejected trade intent from stale run_epoch {intent_epoch} (current epoch is {current})")));
+        return Err(error(
+            "stale_run_epoch",
+            format!(
+                "Rejected trade intent from stale run_epoch {intent_epoch} (current epoch is {current})"
+            ),
+        ));
     }
     Ok(())
 }
 pub(super) fn is_fatal_guard_fault(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("exceeded v8 heap limit") || lower.contains("exceeded execution time limit") || lower.contains("strategy execution cancelled")
+    lower.contains("exceeded v8 heap limit")
+        || lower.contains("exceeded execution time limit")
+        || lower.contains("strategy execution cancelled")
 }
 pub(super) fn classify_param_error(message: String) -> CommandError {
-    let code = if message.contains("Parameter version mismatch") { "param_version_mismatch" }
-        else if message.contains("Unknown strategy parameter") { "unknown_strategy_param" }
-        else { "invalid_strategy_param" };
+    let code = if message.contains("Parameter version mismatch") {
+        "param_version_mismatch"
+    } else if message.contains("Unknown strategy parameter") {
+        "unknown_strategy_param"
+    } else {
+        "invalid_strategy_param"
+    };
     CommandError::new(code, message)
 }

@@ -6,7 +6,10 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -34,14 +37,20 @@ use velo_engine_core::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
-use velo_runner::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params};
+use velo_runner::replay_source::{
+    ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params,
+};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
 use crate::in_process_ts::InProcessBacktestStepHandlerFactory;
 
 #[derive(Parser, Debug)]
-#[command(name = "velo-runner", version, about = "Velo TypeScript strategy runtime and headless parallel backtest runner")]
+#[command(
+    name = "velo-runner",
+    version,
+    about = "Velo TypeScript strategy runtime and headless parallel backtest runner"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -57,17 +66,41 @@ enum Commands {
 
 #[derive(Clone, Debug, Args)]
 pub struct SimArgs {
-    #[arg(long = "prob-fill-on-limit", default_value_t = 1.0, value_name = "PROB")] pub prob_fill_on_limit: f64,
-    #[arg(long = "prob-slippage", default_value_t = 0.0, value_name = "PROB")] pub prob_slippage: f64,
-    #[arg(long = "submit-latency-ms", alias = "latency-insert-ms", default_value_t = 0, value_name = "MS")] pub submit_latency_ms: u64,
-    #[arg(long = "latency-update-ms", value_name = "MS")] pub latency_update_ms: Option<u64>,
-    #[arg(long = "cancel-latency-ms", alias = "latency-cancel-ms", value_name = "MS")] pub cancel_latency_ms: Option<u64>,
-    #[arg(long = "maker-fee", allow_hyphen_values = true, value_parser = any_decimal, value_name = "DEC")] pub maker_fee: Option<Decimal>,
-    #[arg(long = "taker-fee", value_parser = non_negative_decimal, value_name = "DEC")] pub taker_fee: Option<Decimal>,
-    #[arg(long = "leverage", alias = "default-leverage", value_parser = positive_decimal, value_name = "DEC")] pub default_leverage: Option<Decimal>,
-    #[arg(long = "trade-execution", default_value_t = true, action = clap::ArgAction::Set)] pub trade_execution: bool,
-    #[arg(long = "no-trade-execution", default_value_t = false)] pub no_trade_execution: bool,
-    #[arg(long = "verify-hash", default_value_t = false)] pub verify_hash: bool,
+    #[arg(
+        long = "prob-fill-on-limit",
+        default_value_t = 1.0,
+        value_name = "PROB"
+    )]
+    pub prob_fill_on_limit: f64,
+    #[arg(long = "prob-slippage", default_value_t = 0.0, value_name = "PROB")]
+    pub prob_slippage: f64,
+    #[arg(
+        long = "submit-latency-ms",
+        alias = "latency-insert-ms",
+        default_value_t = 0,
+        value_name = "MS"
+    )]
+    pub submit_latency_ms: u64,
+    #[arg(long = "latency-update-ms", value_name = "MS")]
+    pub latency_update_ms: Option<u64>,
+    #[arg(
+        long = "cancel-latency-ms",
+        alias = "latency-cancel-ms",
+        value_name = "MS"
+    )]
+    pub cancel_latency_ms: Option<u64>,
+    #[arg(long = "maker-fee", allow_hyphen_values = true, value_parser = any_decimal, value_name = "DEC")]
+    pub maker_fee: Option<Decimal>,
+    #[arg(long = "taker-fee", value_parser = non_negative_decimal, value_name = "DEC")]
+    pub taker_fee: Option<Decimal>,
+    #[arg(long = "leverage", alias = "default-leverage", value_parser = positive_decimal, value_name = "DEC")]
+    pub default_leverage: Option<Decimal>,
+    #[arg(long = "trade-execution", default_value_t = true, action = clap::ArgAction::Set)]
+    pub trade_execution: bool,
+    #[arg(long = "no-trade-execution", default_value_t = false)]
+    pub no_trade_execution: bool,
+    #[arg(long = "verify-hash", default_value_t = false)]
+    pub verify_hash: bool,
 }
 
 impl SimArgs {
@@ -91,96 +124,188 @@ impl SimArgs {
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
-    #[arg(long, conflicts_with = "manifest", default_value = "required")] funding: FundingMode,
-    #[arg(long, value_name = "PATH")] parquet: Option<PathBuf>,
-    #[arg(long, value_name = "DIR", requires = "parquet", conflicts_with_all = ["data_dir", "manifest"])] funding_catalog: Option<PathBuf>,
-    #[arg(long, conflicts_with_all = ["parquet", "symbol"])] data_dir: Option<PathBuf>,
-    #[arg(long, requires = "data_dir", conflicts_with = "bind")] symbols: Option<String>,
-    #[arg(long, requires = "data_dir")] bind: Option<String>,
-    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","params","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])] manifest: Option<PathBuf>,
-    #[arg(long, requires = "data_dir", default_value_t = 0)] warmup_ms: u64,
-    #[arg(long, requires = "data_dir", default_value_t = 0)] seed: u64,
-    #[arg(long, default_value_t = DEFAULT_CHUNK_FRAMES)] chunk_frames: usize,
-    #[arg(long, value_name = "MS")] from: Option<u64>,
-    #[arg(long, value_name = "MS")] to: Option<u64>,
-    #[arg(long = "strategy", required_unless_present = "manifest", value_name = "FILE")] strategies: Vec<PathBuf>,
-    #[arg(long, default_value = "10000", value_parser = positive_decimal, value_name = "USDC")] balance: Decimal,
-    #[arg(long = "latency-ms", default_value_t = 0, value_name = "MS")] latency_ms: u64,
-    #[arg(long, value_name = "SYM")] symbol: Option<String>,
-    #[arg(long, value_name = "DIR")] indicators: Option<PathBuf>,
-    #[arg(long = "max-order-notional", value_parser = positive_decimal, value_name = "DECIMAL")] max_order_notional: Option<Decimal>,
-    #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")] max_market_exposure: Option<Decimal>,
-    #[arg(long = "param", value_name = "KEY=VALUE")] params: Vec<String>,
-    #[arg(long = "return-bucket-ms", value_parser = positive_u64, value_name = "MS")] return_bucket_ms: Option<u64>,
-    #[arg(long = "export-trades", value_name = "PATH")] export_trades: Option<PathBuf>,
-    #[command(flatten)] sim: SimArgs,
-    #[arg(long)] json: bool,
+    #[arg(long, conflicts_with = "manifest", default_value = "required")]
+    funding: FundingMode,
+    #[arg(long, value_name = "PATH")]
+    parquet: Option<PathBuf>,
+    #[arg(long, value_name = "DIR", requires = "parquet", conflicts_with_all = ["data_dir", "manifest"])]
+    funding_catalog: Option<PathBuf>,
+    #[arg(long, conflicts_with_all = ["parquet", "symbol"])]
+    data_dir: Option<PathBuf>,
+    #[arg(long, requires = "data_dir", conflicts_with = "bind")]
+    symbols: Option<String>,
+    #[arg(long, requires = "data_dir")]
+    bind: Option<String>,
+    #[arg(long, conflicts_with_all = ["parquet","symbol","data_dir","symbols","bind","from","to","strategies","balance","latency_ms","params","indicators","max_order_notional","max_market_exposure","seed","warmup_ms"])]
+    manifest: Option<PathBuf>,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    warmup_ms: u64,
+    #[arg(long, requires = "data_dir", default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value_t = DEFAULT_CHUNK_FRAMES)]
+    chunk_frames: usize,
+    #[arg(long, value_name = "MS")]
+    from: Option<u64>,
+    #[arg(long, value_name = "MS")]
+    to: Option<u64>,
+    #[arg(
+        long = "strategy",
+        required_unless_present = "manifest",
+        value_name = "FILE"
+    )]
+    strategies: Vec<PathBuf>,
+    #[arg(long, default_value = "10000", value_parser = positive_decimal, value_name = "USDC")]
+    balance: Decimal,
+    #[arg(long = "latency-ms", default_value_t = 0, value_name = "MS")]
+    latency_ms: u64,
+    #[arg(long, value_name = "SYM")]
+    symbol: Option<String>,
+    #[arg(long, value_name = "DIR")]
+    indicators: Option<PathBuf>,
+    #[arg(long = "max-order-notional", value_parser = positive_decimal, value_name = "DECIMAL")]
+    max_order_notional: Option<Decimal>,
+    #[arg(long = "max-market-exposure", value_parser = positive_decimal, value_name = "DECIMAL")]
+    max_market_exposure: Option<Decimal>,
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    params: Vec<String>,
+    #[arg(long = "return-bucket-ms", value_parser = positive_u64, value_name = "MS")]
+    return_bucket_ms: Option<u64>,
+    #[arg(long = "export-trades", value_name = "PATH")]
+    export_trades: Option<PathBuf>,
+    #[command(flatten)]
+    sim: SimArgs,
+    #[arg(long)]
+    json: bool,
 }
 
 pub(crate) fn positive_decimal(s: &str) -> Result<Decimal, &'static str> {
-    Decimal::from_str_exact(s).ok().filter(|a| *a > Decimal::ZERO).ok_or("Enter a positive decimal amount")
+    Decimal::from_str_exact(s)
+        .ok()
+        .filter(|a| *a > Decimal::ZERO)
+        .ok_or("Enter a positive decimal amount")
 }
 fn non_negative_decimal(s: &str) -> Result<Decimal, &'static str> {
-    Decimal::from_str_exact(s).ok().filter(|a| *a >= Decimal::ZERO).ok_or("Enter a non-negative decimal amount")
+    Decimal::from_str_exact(s)
+        .ok()
+        .filter(|a| *a >= Decimal::ZERO)
+        .ok_or("Enter a non-negative decimal amount")
 }
-fn any_decimal(s: &str) -> Result<Decimal, &'static str> { Decimal::from_str_exact(s).map_err(|_| "Enter a valid decimal number") }
-fn positive_u64(s: &str) -> Result<u64, &'static str> { s.parse::<u64>().ok().filter(|&v| v > 0).ok_or("Enter a positive integer") }
+fn any_decimal(s: &str) -> Result<Decimal, &'static str> {
+    Decimal::from_str_exact(s).map_err(|_| "Enter a valid decimal number")
+}
+fn positive_u64(s: &str) -> Result<u64, &'static str> {
+    s.parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or("Enter a positive integer")
+}
 
 fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut parsed = BTreeMap::new();
     for entry in entries {
-        let Some((key, value)) = entry.split_once('=') else { return Err(format!("Invalid --param {entry:?}: expected KEY=VALUE")); };
-        if key.is_empty() { return Err(format!("Invalid --param {entry:?}: parameter key cannot be empty")); }
-        if parsed.contains_key(key) { return Err(format!("Duplicate --param key '{key}'")); }
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("Invalid --param {entry:?}: expected KEY=VALUE"));
+        };
+        if key.is_empty() {
+            return Err(format!(
+                "Invalid --param {entry:?}: parameter key cannot be empty"
+            ));
+        }
+        if parsed.contains_key(key) {
+            return Err(format!("Duplicate --param key '{key}'"));
+        }
         parsed.insert(key.to_owned(), value.to_owned());
     }
     Ok(parsed)
 }
 
 #[derive(Debug, Serialize)]
-struct AccountingOutput { manifest: serde_json::Value, ledger: Vec<serde_json::Value>, attribution: velo_engine_core::backtest_host::funding::Attribution }
+struct AccountingOutput {
+    manifest: serde_json::Value,
+    ledger: Vec<serde_json::Value>,
+    attribution: velo_engine_core::backtest_host::funding::Attribution,
+}
 
 #[derive(Debug, Serialize)]
-struct JsonSummary { #[serde(flatten)] metrics: BacktestSummary, #[serde(skip_serializing_if = "Option::is_none")] funding_catalog: Option<AccountingOutput> }
+struct JsonSummary {
+    #[serde(flatten)]
+    metrics: BacktestSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    funding_catalog: Option<AccountingOutput>,
+}
 
 #[derive(Debug, Serialize)]
 struct BacktestJsonOutput {
-    #[serde(flatten)] accounting: Option<AccountingOutput>,
+    #[serde(flatten)]
+    accounting: Option<AccountingOutput>,
     status: &'static str,
     summary: JsonSummary,
     strategies: Vec<StrategyStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] return_stats: Option<BacktestReturnStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_stats: Option<BacktestReturnStats>,
 }
 
 pub fn run_cli() -> ExitCode {
     match Cli::parse().command {
         Commands::Run(args) => match execute_run(args) {
             Ok(code) => code,
-            Err(error) => { eprintln!("velo-runner: {error}"); ExitCode::FAILURE }
+            Err(error) => {
+                eprintln!("velo-runner: {error}");
+                ExitCode::FAILURE
+            }
         },
         Commands::Opt(args) => crate::opt::execute_opt(args),
     }
 }
 
 fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
-    if args.chunk_frames == 0 { return Err("chunk-frames must be positive".into()); }
+    if args.chunk_frames == 0 {
+        return Err("chunk-frames must be positive".into());
+    }
     let run = if let Some(path) = &args.manifest {
         let f = RunFile::load(path)?;
-        args.funding = f.funding; args.strategies = vec![f.strategy.clone()]; args.balance = f.balance.unwrap_or(Decimal::from(10_000));
-        args.latency_ms = f.latency_ms; args.params = f.params.clone(); args.max_order_notional = f.max_order_notional;
-        args.max_market_exposure = f.max_market_exposure; args.indicators = f.indicators.clone(); args.seed = f.seed;
+        args.funding = f.funding;
+        args.strategies = vec![f.strategy.clone()];
+        args.balance = f.balance.unwrap_or(Decimal::from(10_000));
+        args.latency_ms = f.latency_ms;
+        args.params = f.params.clone();
+        args.max_order_notional = f.max_order_notional;
+        args.max_market_exposure = f.max_market_exposure;
+        args.indicators = f.indicators.clone();
+        args.seed = f.seed;
         Some(f)
     } else if let Some(dir) = args.data_dir {
-        if args.strategies.len() != 1 { return Err("catalog runs require exactly one --strategy".into()); }
+        if args.strategies.len() != 1 {
+            return Err("catalog runs require exactly one --strategy".into());
+        }
         Some(RunFile {
-            funding: args.funding, version: 1, data_dir: dir, strategy: args.strategies[0].clone(),
-            symbols: args.symbols.map(|v| v.split(',').map(str::to_owned).collect()), bind: args.bind,
-            from: args.from, to: args.to, warmup_ms: args.warmup_ms, latency_ms: args.latency_ms, seed: args.seed,
-            balance: Some(args.balance), max_order_notional: args.max_order_notional, max_market_exposure: args.max_market_exposure,
-            indicators: args.indicators.clone(), params: args.params.clone(),
+            funding: args.funding,
+            version: 1,
+            data_dir: dir,
+            strategy: args.strategies[0].clone(),
+            symbols: args
+                .symbols
+                .map(|v| v.split(',').map(str::to_owned).collect()),
+            bind: args.bind,
+            from: args.from,
+            to: args.to,
+            warmup_ms: args.warmup_ms,
+            latency_ms: args.latency_ms,
+            seed: args.seed,
+            balance: Some(args.balance),
+            max_order_notional: args.max_order_notional,
+            max_market_exposure: args.max_market_exposure,
+            indicators: args.indicators.clone(),
+            params: args.params.clone(),
         })
-    } else { None };
-    let dataset = run.as_ref().map(|r| Dataset::load_with_options(&r.data_dir, Some(r), args.sim.verify_hash)).transpose().map_err(|e| e.to_string())?;
+    } else {
+        None
+    };
+    let dataset = run
+        .as_ref()
+        .map(|r| Dataset::load_with_options(&r.data_dir, Some(r), args.sim.verify_hash))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let raw_params = parse_raw_params(&args.params)?;
     if !raw_params.is_empty() && args.strategies.len() > 1 {
         return Err("--param overrides are only supported for single-strategy runs; specify a single --strategy".to_owned());
@@ -188,97 +313,231 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let (path, from, to) = if let (Some(ds), Some(r)) = (&dataset, &run) {
         (r.data_dir.clone(), ds.from, ds.to)
     } else {
-        let path = args.parquet.ok_or("expected --manifest, --data-dir or --parquet")?;
-        if !path.is_file() { return Err(format!("Input Parquet file not found: {}", path.display())); }
-        let (from, to) = (args.from.ok_or("missing --from")?, args.to.ok_or("missing --to")?);
-        if to < from { return Err("End timestamp --to must be at or after --from".into()); }
+        let path = args
+            .parquet
+            .ok_or("expected --manifest, --data-dir or --parquet")?;
+        if !path.is_file() {
+            return Err(format!("Input Parquet file not found: {}", path.display()));
+        }
+        let (from, to) = (
+            args.from.ok_or("missing --from")?,
+            args.to.ok_or("missing --to")?,
+        );
+        if to < from {
+            return Err("End timestamp --to must be at or after --from".into());
+        }
         ReplayReader::open(&path, from, to).map_err(|e| format!("{}: {e}", path.display()))?;
         (path, from, to)
     };
-    let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC()).map_err(|e| format!("Invalid --balance: {e}"))?;
-    let sim_venue = hyperliquid_simulated_venue_spec_with_params(initial_balance, args.sim.to_sim_params(args.seed))
-        .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
+    let initial_balance = Money::from_decimal_exact(args.balance, Currency::USDC())
+        .map_err(|e| format!("Invalid --balance: {e}"))?;
+    let sim_venue = hyperliquid_simulated_venue_spec_with_params(
+        initial_balance,
+        args.sim.to_sim_params(args.seed),
+    )
+    .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
     let venue = sim_venue.venue;
-    let decoder = default_decoder_for_venue(venue).map_err(|e| format!("Failed to initialize historical decoder: {e}"))?;
+    let decoder = default_decoder_for_venue(venue)
+        .map_err(|e| format!("Failed to initialize historical decoder: {e}"))?;
     let instrument = decoder.instrument().clone();
-    if let Some(symbol) = args.symbol.as_deref() { validate_historical_instrument(&instrument, symbol).map_err(|e| e.to_string())?; }
-
-    let mut single_file = ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required);
-    let mut funding_manifest = None;
-    if let Some(dir) = &args.funding_catalog && args.funding == FundingMode::Required {
-        let catalog = Catalog::load(&dir.join("catalog.json")).map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
-        let (plan, hash) = catalog.funding_for_instrument(&instrument, from, to).map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
-        single_file = single_file.with_settlements(plan);
-        funding_manifest = Some(serde_json::json!({"version":1, "funding":args.funding, "funding_catalog_sha256":hash, "instrument":instrument.id(), "from":from, "to":to}));
+    if let Some(symbol) = args.symbol.as_deref() {
+        validate_historical_instrument(&instrument, symbol).map_err(|e| e.to_string())?;
     }
 
-    let risk_gate = RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
-        max_order_notional: args.max_order_notional, max_market_exposure: args.max_market_exposure, ..Default::default()
-    }).map_err(|e| format!("Invalid risk limit: {e}"))?;
+    let mut single_file =
+        ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required);
+    let mut funding_manifest = None;
+    if let Some(dir) = &args.funding_catalog
+        && args.funding == FundingMode::Required
+    {
+        let catalog = Catalog::load(&dir.join("catalog.json"))
+            .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
+        let (plan, hash) = catalog
+            .funding_for_instrument(&instrument, from, to)
+            .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
+        single_file = single_file.with_settlements(plan);
+        funding_manifest = Some(
+            serde_json::json!({"version":1, "funding":args.funding, "funding_catalog_sha256":hash, "instrument":instrument.id(), "from":from, "to":to}),
+        );
+    }
+
+    let risk_gate =
+        RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
+            max_order_notional: args.max_order_notional,
+            max_market_exposure: args.max_market_exposure,
+            ..Default::default()
+        })
+        .map_err(|e| format!("Invalid risk limit: {e}"))?;
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    type StrategyInstance<'a> = (&'a PathBuf, InstrumentAny, Option<Vec<(String, InstrumentAny)>>);
+    type StrategyInstance<'a> = (
+        &'a PathBuf,
+        InstrumentAny,
+        Option<Vec<(String, InstrumentAny)>>,
+    );
     let instances: Vec<StrategyInstance<'_>> = if let Some(ds) = &dataset {
-        ds.bindings.iter().map(|(_, targets)| match targets {
-            velo_command::binding::Targets::Single(id) => {
-                let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
-                Ok((&args.strategies[0], primary, None))
-            }
-            velo_command::binding::Targets::Roles(role_map) => {
-                let pairs: Vec<(String, InstrumentAny)> = role_map.iter()
-                    .map(|(r, rid)| ds.instrument_by_id(*rid).map(|i| (r.clone(), i.clone())).map_err(|e| e.to_string()))
-                    .collect::<Result<_, _>>()?;
-                let primary = pairs.first().map(|(_, i)| i.clone()).ok_or_else(|| "empty role binding".to_owned())?;
-                Ok((&args.strategies[0], primary, Some(pairs)))
-            }
-        }).collect::<Result<Vec<_>, String>>()?
+        ds.bindings
+            .iter()
+            .map(|(_, targets)| match targets {
+                velo_command::binding::Targets::Single(id) => {
+                    let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
+                    Ok((&args.strategies[0], primary, None))
+                }
+                velo_command::binding::Targets::Roles(role_map) => {
+                    let pairs: Vec<(String, InstrumentAny)> = role_map
+                        .iter()
+                        .map(|(r, rid)| {
+                            ds.instrument_by_id(*rid)
+                                .map(|i| (r.clone(), i.clone()))
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let primary = pairs
+                        .first()
+                        .map(|(_, i)| i.clone())
+                        .ok_or_else(|| "empty role binding".to_owned())?;
+                    Ok((&args.strategies[0], primary, Some(pairs)))
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?
     } else {
-        args.strategies.iter().map(|p| (p, instrument.clone(), None)).collect()
+        args.strategies
+            .iter()
+            .map(|p| (p, instrument.clone(), None))
+            .collect()
     };
-    let catalog_resolver: Option<velo_engine_core::backtest_strategy_core::MarketResolver> = dataset.as_ref().map(|ds| {
-        let cat = Arc::clone(ds.catalog());
-        Arc::new(move |s: &str| cat.lookup(s)) as _
-    });
+    let catalog_resolver: Option<velo_engine_core::backtest_strategy_core::MarketResolver> =
+        dataset.as_ref().map(|ds| {
+            let cat = Arc::clone(ds.catalog());
+            Arc::new(move |s: &str| cat.lookup(s)) as _
+        });
 
-    let (mut mounted, mut status_receivers) = (Vec::with_capacity(instances.len()), Vec::with_capacity(instances.len()));
+    let (mut mounted, mut status_receivers) = (
+        Vec::with_capacity(instances.len()),
+        Vec::with_capacity(instances.len()),
+    );
     for (index, (strategy_path, inst, role_bindings)) in instances.into_iter().enumerate() {
-        let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref()).map_err(|e| format!("Could not load {}: {e}", strategy_path.display()))?;
-        let name = strategy_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("strategy").to_owned();
+        let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref())
+            .map_err(|e| format!("Could not load {}: {e}", strategy_path.display()))?;
+        let name = strategy_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("strategy")
+            .to_owned();
         let ordinal = index + 1;
         let strategy_id = StrategyId::from(format!("VELO-BT-{ordinal}").as_str());
         let (status_tx, status_rx) = watch::channel(StrategyStatus {
-            name, instrument_id: Some(inst.id()), run_id: format!("bt-{ordinal}"), version: hash,
-            state: StrategyState::Starting, quotes_processed: 0, trades_processed: 0, book_updates_processed: 0,
-            bars_processed: 0, market_events_dropped: 0, conflated_quotes: 0, bars_dropped: 0, candle_interval: None,
-            recent_logs: Vec::new(), last_error: None, param_version: 1, params: BTreeMap::new(), param_schema: BTreeMap::new(), run_epoch: 1,
+            name,
+            instrument_id: Some(inst.id()),
+            run_id: format!("bt-{ordinal}"),
+            version: hash,
+            state: StrategyState::Starting,
+            quotes_processed: 0,
+            trades_processed: 0,
+            book_updates_processed: 0,
+            bars_processed: 0,
+            market_events_dropped: 0,
+            conflated_quotes: 0,
+            bars_dropped: 0,
+            candle_interval: None,
+            recent_logs: Vec::new(),
+            last_error: None,
+            param_version: 1,
+            params: BTreeMap::new(),
+            param_schema: BTreeMap::new(),
+            run_epoch: 1,
         });
         status_receivers.push(status_rx);
         let mut guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
         guard_config.historical_seed = Some(args.seed);
-        let bars = dataset.as_ref().map(|ds| ds.bars(inst.id())).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let bars = dataset
+            .as_ref()
+            .map(|ds| ds.bars(inst.id()))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
         let factory = match role_bindings {
-            Some(roles) => InProcessBacktestStepHandlerFactory::new_multi(staged, strategy_id, roles, None, BTreeMap::new(), guard_config, status_tx),
-            None => InProcessBacktestStepHandlerFactory::new(staged, strategy_id, inst, None, BTreeMap::new(), guard_config, status_tx),
-        }.with_raw_params(raw_params.clone()).with_catalog_start(dataset.as_ref().map(|ds| ds.from)).with_catalog_bars(bars).with_market_resolver(catalog_resolver.clone());
-        mounted.push(MountedBacktestStrategy { strategy_id, handler: MountedHandler::Factory(Box::new(factory)), telemetry: BridgeTelemetry::default() });
+            Some(roles) => InProcessBacktestStepHandlerFactory::new_multi(
+                staged,
+                strategy_id,
+                roles,
+                None,
+                BTreeMap::new(),
+                guard_config,
+                status_tx,
+            ),
+            None => InProcessBacktestStepHandlerFactory::new(
+                staged,
+                strategy_id,
+                inst,
+                None,
+                BTreeMap::new(),
+                guard_config,
+                status_tx,
+            ),
+        }
+        .with_raw_params(raw_params.clone())
+        .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
+        .with_catalog_bars(bars)
+        .with_market_resolver(catalog_resolver.clone());
+        mounted.push(MountedBacktestStrategy {
+            strategy_id,
+            handler: MountedHandler::Factory(Box::new(factory)),
+            telemetry: BridgeTelemetry::default(),
+        });
     }
 
-    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 { 0 } else { args.latency_ms };
+    let bridge_latency_ms = if sim_venue.latency_insert_ms > 0 {
+        0
+    } else {
+        args.latency_ms
+    };
     let run_cfg = BacktestRunConfig {
-        job_id: 1, trader_id: TraderId::from("TRADER-BT"), venue, parquet_path: path, from_ms: from, to_ms: to,
-        initial_balance, latency_ms: bridge_latency_ms, mode: BacktestRunMode::Batch { chunk_frames: args.chunk_frames }, risk_gate, strategies: mounted,
+        job_id: 1,
+        trader_id: TraderId::from("TRADER-BT"),
+        venue,
+        parquet_path: path,
+        from_ms: from,
+        to_ms: to,
+        initial_balance,
+        latency_ms: bridge_latency_ms,
+        mode: BacktestRunMode::Batch {
+            chunk_frames: args.chunk_frames,
+        },
+        risk_gate,
+        strategies: mounted,
     };
     let mut handle = match dataset.clone() {
-        Some(ds) => BacktestHostHandle::spawn_with_options(sim_venue, ds, run_cfg, Arc::clone(&stop_flag), args.return_bucket_ms),
-        None => BacktestHostHandle::spawn_with_options(sim_venue, single_file, run_cfg, Arc::clone(&stop_flag), args.return_bucket_ms),
-    }.map_err(|e| format!("Failed to start backtest engine: {e}"))?;
+        Some(ds) => BacktestHostHandle::spawn_with_options(
+            sim_venue,
+            ds,
+            run_cfg,
+            Arc::clone(&stop_flag),
+            args.return_bucket_ms,
+        ),
+        None => BacktestHostHandle::spawn_with_options(
+            sim_venue,
+            single_file,
+            run_cfg,
+            Arc::clone(&stop_flag),
+            args.return_bucket_ms,
+        ),
+    }
+    .map_err(|e| format!("Failed to start backtest engine: {e}"))?;
 
     let mut status_rx = handle.subscribe_status();
-    let wait_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("Failed to build signal runtime: {e}"))?;
+    let wait_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to build signal runtime: {e}"))?;
     wait_rt.block_on(async {
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
-        while !matches!(status_rx.borrow().state, ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed) {
+        while !matches!(
+            status_rx.borrow().state,
+            ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed
+        ) {
             tokio::select! {
                 _ = &mut ctrl_c => { stop_flag.store(true, Ordering::SeqCst); break; }
                 changed = status_rx.changed() => { if changed.is_err() { break; } }
@@ -290,15 +549,22 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     let snapshot = handle.snapshot();
     let summary = final_status.summary.unwrap_or(snapshot.summary);
     let return_stats = args.return_bucket_ms.and(snapshot.return_stats);
-    let strategies: Vec<StrategyStatus> = status_receivers.into_iter().map(|rx| rx.borrow().clone()).collect();
-    let succeeded = final_status.state == ReplayState::Completed && !strategies.iter().any(|s| s.state == StrategyState::Faulted);
+    let strategies: Vec<StrategyStatus> = status_receivers
+        .into_iter()
+        .map(|rx| rx.borrow().clone())
+        .collect();
+    let succeeded = final_status.state == ReplayState::Completed
+        && !strategies.iter().any(|s| s.state == StrategyState::Faulted);
     let status_label = if succeeded { "completed" } else { "failed" };
 
     if let Some(csv_path) = &args.export_trades {
-        export_fills_csv(csv_path, &snapshot.fills).map_err(|e| format!("Failed to export trades to {}: {e}", csv_path.display()))?;
+        export_fills_csv(csv_path, &snapshot.fills)
+            .map_err(|e| format!("Failed to export trades to {}: {e}", csv_path.display()))?;
     }
     if args.json {
-        if let Some(err) = final_status.error.as_deref() { eprintln!("velo-runner: {err}"); }
+        if let Some(err) = final_status.error.as_deref() {
+            eprintln!("velo-runner: {err}");
+        }
         let manifest = dataset.as_ref().map(|ds| {
             let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, targets), s)| {
                 let inst_val = match targets {
@@ -309,47 +575,141 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             }).collect();
             serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
         });
-        let mk_acc = |m| AccountingOutput { manifest: m, ledger: snapshot.ledger, attribution: snapshot.attribution };
-        let (accounting, funding_catalog) = match manifest { Some(m) => (Some(mk_acc(m)), None), None => (None, funding_manifest.map(mk_acc)) };
-        let payload = BacktestJsonOutput { accounting, status: status_label, summary: JsonSummary { metrics: summary, funding_catalog }, strategies, return_stats };
+        let mk_acc = |m| AccountingOutput {
+            manifest: m,
+            ledger: snapshot.ledger,
+            attribution: snapshot.attribution,
+        };
+        let (accounting, funding_catalog) = match manifest {
+            Some(m) => (Some(mk_acc(m)), None),
+            None => (None, funding_manifest.map(mk_acc)),
+        };
+        let payload = BacktestJsonOutput {
+            accounting,
+            status: status_label,
+            summary: JsonSummary {
+                metrics: summary,
+                funding_catalog,
+            },
+            strategies,
+            return_stats,
+        };
         let mut out = io::stdout().lock();
-        writeln!(out, "{}", serde_json::to_string_pretty(&payload).map_err(|e| format!("Failed to serialize backtest JSON: {e}"))?).map_err(|e| e.to_string())?;
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("Failed to serialize backtest JSON: {e}"))?
+        )
+        .map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {
-        write_human_summary(status_label, final_status.error.as_deref(), &summary, return_stats.as_ref(), &strategies).map_err(|e| e.to_string())?;
+        write_human_summary(
+            status_label,
+            final_status.error.as_deref(),
+            &summary,
+            return_stats.as_ref(),
+            &strategies,
+        )
+        .map_err(|e| e.to_string())?;
     }
-    Ok(if succeeded { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
-fn write_human_summary(status: &str, engine_error: Option<&str>, s: &BacktestSummary, stats: Option<&BacktestReturnStats>, strategies: &[StrategyStatus]) -> io::Result<()> {
+fn write_human_summary(
+    status: &str,
+    engine_error: Option<&str>,
+    s: &BacktestSummary,
+    stats: Option<&BacktestReturnStats>,
+    strategies: &[StrategyStatus],
+) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let opt_u = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
     let opt_m = |v: Option<Money>| v.map_or_else(|| "-".to_owned(), |m| m.to_string());
     writeln!(out, "Backtest Summary ({status})")?;
     writeln!(out, "  {:<28} {}", "Frames", s.frames)?;
-    writeln!(out, "  {:<28} {} .. {}", "Window (ms)", opt_u(s.start_time_ms), opt_u(s.end_time_ms))?;
-    writeln!(out, "  {:<28} {}", "Initial Balance", opt_m(s.initial_balance))?;
+    writeln!(
+        out,
+        "  {:<28} {} .. {}",
+        "Window (ms)",
+        opt_u(s.start_time_ms),
+        opt_u(s.end_time_ms)
+    )?;
+    writeln!(
+        out,
+        "  {:<28} {}",
+        "Initial Balance",
+        opt_m(s.initial_balance)
+    )?;
     writeln!(out, "  {:<28} {}", "Final Balance", opt_m(s.final_balance))?;
     writeln!(out, "  {:<28} {}", "Final Equity", opt_m(s.final_equity))?;
     writeln!(out, "  {:<28} {}", "Realized PnL", s.realized_pnl)?;
     writeln!(out, "  {:<28} {}", "Unrealized PnL", s.unrealized_pnl)?;
     writeln!(out, "  {:<28} {}", "Total Fees", s.total_fees)?;
-    if s.funding_disabled { writeln!(out, "  Funding disabled (unranked experiment)")?; } else { writeln!(out, "  {:<28} {}", "Funding cashflow", s.funding_cashflow)?; }
-    writeln!(out, "  {:<28} {} (maker={}, taker={}, maker_vol_ratio={})", "Fills", s.fill_count, s.maker_fills, s.taker_fills, s.maker_volume_ratio)?;
-    writeln!(out, "  {:<28} {} (cancels={}, otr={})", "Orders", s.order_count, s.cancel_count, s.order_to_trade_ratio)?;
+    if s.funding_disabled {
+        writeln!(out, "  Funding disabled (unranked experiment)")?;
+    } else {
+        writeln!(out, "  {:<28} {}", "Funding cashflow", s.funding_cashflow)?;
+    }
+    writeln!(
+        out,
+        "  {:<28} {} (maker={}, taker={}, maker_vol_ratio={})",
+        "Fills", s.fill_count, s.maker_fills, s.taker_fills, s.maker_volume_ratio
+    )?;
+    writeln!(
+        out,
+        "  {:<28} {} (cancels={}, otr={})",
+        "Orders", s.order_count, s.cancel_count, s.order_to_trade_ratio
+    )?;
     writeln!(out, "  {:<28} {}", "Turnover Notional", s.turnover_notional)?;
     writeln!(out, "  {:<28} {}", "Avg Hold (ms)", s.avg_hold_ms)?;
     writeln!(out, "  {:<28} {}", "Max Drawdown", s.max_drawdown)?;
-    writeln!(out, "  {:<28} {}", "Pending Unsubmitted", s.pending_unsubmitted_commands)?;
+    writeln!(
+        out,
+        "  {:<28} {}",
+        "Pending Unsubmitted", s.pending_unsubmitted_commands
+    )?;
     if let Some(st) = stats {
-        let shp = st.sharpe.map_or_else(|| st.sharpe_unavailable_reason.as_deref().unwrap_or("unavailable").to_owned(), |v| format!("{v:.4}"));
-        writeln!(out, "  {:<28} {} (bucket={}ms, n={})", "Sharpe", shp, st.bucket_ms, st.sample_count)?;
+        let shp = st.sharpe.map_or_else(
+            || {
+                st.sharpe_unavailable_reason
+                    .as_deref()
+                    .unwrap_or("unavailable")
+                    .to_owned()
+            },
+            |v| format!("{v:.4}"),
+        );
+        writeln!(
+            out,
+            "  {:<28} {} (bucket={}ms, n={})",
+            "Sharpe", shp, st.bucket_ms, st.sample_count
+        )?;
     }
-    if let Some(err) = engine_error { writeln!(out, "  {:<28} {}", "Engine Error", err)?; }
+    if let Some(err) = engine_error {
+        writeln!(out, "  {:<28} {}", "Engine Error", err)?;
+    }
     if !strategies.is_empty() {
-        writeln!(out, "\nStrategies\n  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  Error", "Name", "State", "Quotes", "Trades", "Books", "Bars")?;
+        writeln!(
+            out,
+            "\nStrategies\n  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  Error",
+            "Name", "State", "Quotes", "Trades", "Books", "Bars"
+        )?;
         for st in strategies {
-            writeln!(out, "  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  {}", st.name, st.state.as_str(), st.quotes_processed, st.trades_processed, st.book_updates_processed, st.bars_processed, st.last_error.as_deref().unwrap_or("-"))?;
+            writeln!(
+                out,
+                "  {:<20} {:<10} {:>8} {:>8} {:>8} {:>8}  {}",
+                st.name,
+                st.state.as_str(),
+                st.quotes_processed,
+                st.trades_processed,
+                st.book_updates_processed,
+                st.bars_processed,
+                st.last_error.as_deref().unwrap_or("-")
+            )?;
         }
     }
     out.flush()
@@ -357,23 +717,43 @@ fn write_human_summary(status: &str, engine_error: Option<&str>, s: &BacktestSum
 
 fn export_fills_csv(path: &Path, fills: &[FillReport]) -> io::Result<()> {
     let mut w = BufWriter::new(File::create(path)?);
-    writeln!(w, "trade_id,ts_event_ms,instrument,side,liquidity_side,qty,price,commission,client_order_id,venue_order_id")?;
+    writeln!(
+        w,
+        "trade_id,ts_event_ms,instrument,side,liquidity_side,qty,price,commission,client_order_id,venue_order_id"
+    )?;
     for f in fills {
-        writeln!(w, "{},{},{},{},{},{},{},{},{},{}", f.trade_id, f.ts_event.as_u64() / 1_000_000, f.instrument_id, f.order_side, f.liquidity_side, f.last_qty, f.last_px, f.commission.as_decimal(), f.client_order_id.map(|c| c.to_string()).unwrap_or_default(), f.venue_order_id)?;
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{},{},{},{}",
+            f.trade_id,
+            f.ts_event.as_u64() / 1_000_000,
+            f.instrument_id,
+            f.order_side,
+            f.liquidity_side,
+            f.last_qty,
+            f.last_px,
+            f.commission.as_decimal(),
+            f.client_order_id.map(|c| c.to_string()).unwrap_or_default(),
+            f.venue_order_id
+        )?;
     }
     w.flush()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use serde_json::json;
     use velo_command::strategy::{StrategyParamSpec, StrategyParamType, coerce_cli_params};
-    use super::*;
 
     #[test]
     fn parse_raw_params_validates_syntax_and_duplicates() {
-        let p = parse_raw_params(&["fast=5".into(), "spread=0.01".into(), "tag=a=b".into()]).unwrap();
-        assert_eq!((p["fast"].as_str(), p["spread"].as_str(), p["tag"].as_str()), ("5", "0.01", "a=b"));
+        let p =
+            parse_raw_params(&["fast=5".into(), "spread=0.01".into(), "tag=a=b".into()]).unwrap();
+        assert_eq!(
+            (p["fast"].as_str(), p["spread"].as_str(), p["tag"].as_str()),
+            ("5", "0.01", "a=b")
+        );
         assert!(parse_raw_params(&["missing_equals".into()]).is_err());
         assert!(parse_raw_params(&["=123".into()]).is_err());
         assert!(parse_raw_params(&["fast=5".into(), "fast=10".into()]).is_err());
@@ -382,23 +762,73 @@ mod tests {
     fn positive_u64_rejects_zero_and_non_numeric() {
         assert_eq!(positive_u64("1"), Ok(1));
         assert_eq!(positive_u64("3600000"), Ok(3_600_000));
-        assert!(positive_u64("0").is_err() && positive_u64("-5").is_err() && positive_u64("abc").is_err());
+        assert!(
+            positive_u64("0").is_err()
+                && positive_u64("-5").is_err()
+                && positive_u64("abc").is_err()
+        );
     }
     #[test]
     fn coerce_cli_params_handles_all_declared_types_and_rejects_invalid() {
-        let spec = |t, d| StrategyParamSpec { param_type: t, default: d, min: None, max: None, unit: None, allowed: None, description: None };
+        let spec = |t, d| StrategyParamSpec {
+            param_type: t,
+            default: d,
+            min: None,
+            max: None,
+            unit: None,
+            allowed: None,
+            description: None,
+        };
         let schema = BTreeMap::from([
             ("num".into(), spec(StrategyParamType::Number, json!(1.5))),
             ("int".into(), spec(StrategyParamType::Integer, json!(5))),
-            ("dec".into(), spec(StrategyParamType::Decimal, json!("0.01"))),
-            ("flag".into(), spec(StrategyParamType::Boolean, json!(false))),
-            ("mode".into(), spec(StrategyParamType::String, json!("maker"))),
+            (
+                "dec".into(),
+                spec(StrategyParamType::Decimal, json!("0.01")),
+            ),
+            (
+                "flag".into(),
+                spec(StrategyParamType::Boolean, json!(false)),
+            ),
+            (
+                "mode".into(),
+                spec(StrategyParamType::String, json!("maker")),
+            ),
         ]);
-        let coerced = coerce_cli_params(&schema, &BTreeMap::from([
-            ("num".into(), "2.25".into()), ("int".into(), "-10".into()), ("dec".into(), "0.025".into()), ("flag".into(), "true".into()), ("mode".into(), "taker".into()),
-        ])).unwrap();
-        assert_eq!((&coerced["num"], &coerced["int"], &coerced["dec"], &coerced["flag"], &coerced["mode"]), (&json!(2.25), &json!(-10), &json!("0.025"), &json!(true), &json!("taker")));
-        for (k, v) in [("unknown", "1"), ("num", "NaN"), ("int", "1.5"), ("dec", "1e5"), ("flag", "yes")] {
+        let coerced = coerce_cli_params(
+            &schema,
+            &BTreeMap::from([
+                ("num".into(), "2.25".into()),
+                ("int".into(), "-10".into()),
+                ("dec".into(), "0.025".into()),
+                ("flag".into(), "true".into()),
+                ("mode".into(), "taker".into()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                &coerced["num"],
+                &coerced["int"],
+                &coerced["dec"],
+                &coerced["flag"],
+                &coerced["mode"]
+            ),
+            (
+                &json!(2.25),
+                &json!(-10),
+                &json!("0.025"),
+                &json!(true),
+                &json!("taker")
+            )
+        );
+        for (k, v) in [
+            ("unknown", "1"),
+            ("num", "NaN"),
+            ("int", "1.5"),
+            ("dec", "1e5"),
+            ("flag", "yes"),
+        ] {
             assert!(coerce_cli_params(&schema, &BTreeMap::from([(k.into(), v.into())])).is_err());
         }
     }

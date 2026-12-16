@@ -38,14 +38,9 @@ use tokio::{
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::strategy::StrategyExecutionEvent;
-use velo_venues::{
-    BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment,
-};
+use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
-    bridge::{
-        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry,
-        VeloStrategyBridge,
-    },
+    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 

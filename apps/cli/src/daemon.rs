@@ -64,8 +64,12 @@ impl SessionClient {
         timeout_dur: Duration,
         idempotent: bool,
     ) -> io::Result<Reply> {
-        self.send_ipc(&IpcRequest::Command(request.clone()), timeout_dur, idempotent)
-            .await
+        self.send_ipc(
+            &IpcRequest::Command(request.clone()),
+            timeout_dur,
+            idempotent,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -106,11 +110,7 @@ impl SessionClient {
         }
     }
 
-    async fn try_exchange(
-        &mut self,
-        req: &IpcRequest,
-        timeout_dur: Duration,
-    ) -> io::Result<Reply> {
+    async fn try_exchange(&mut self, req: &IpcRequest, timeout_dur: Duration) -> io::Result<Reply> {
         if self.conn.is_none() {
             let stream = timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
                 .await
@@ -125,10 +125,7 @@ impl SessionClient {
         match timeout(timeout_dur, read_frame::<_, Reply>(stream))
             .await
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Timed out waiting for velod reply",
-                )
+                io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for velod reply")
             })?
             .map_err(frame_to_io)?
         {
@@ -301,9 +298,7 @@ pub fn removed_flag_message(flag: &str, environment: Option<Environment>) -> Str
         }
         _ => "velo start --environment <testnet|mainnet> --live".to_owned(),
     };
-    format!(
-        "`{flag}` has been removed. Start live trading explicitly with `{live_hint}`."
-    )
+    format!("`{flag}` has been removed. Start live trading explicitly with `{live_hint}`.")
 }
 
 pub fn infer_environment_from_args<'a>(
@@ -441,7 +436,10 @@ pub fn parse_control_command(
 }
 
 fn handle_clap_err<T>(err: clap::Error) -> Result<T, ControlParseOutcome> {
-    if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+    if matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
         print!("{err}");
         let _ = io::stdout().flush();
         Err(ControlParseOutcome::DisplayedHelp)
@@ -517,7 +515,10 @@ fn validate_start_args(args: &StartArgs) -> io::Result<()> {
 }
 
 pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
-    let mut args = vec!["--environment".to_owned(), spec.environment.as_str().to_owned()];
+    let mut args = vec![
+        "--environment".to_owned(),
+        spec.environment.as_str().to_owned(),
+    ];
     if spec.live {
         args.push("--live".to_owned());
     }
@@ -682,7 +683,10 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("Timed out waiting for velod ({}) launch lock", spec.environment),
+                format!(
+                    "Timed out waiting for velod ({}) launch lock",
+                    spec.environment
+                ),
             ));
         }
         sleep(backoff).await;
@@ -806,7 +810,11 @@ pub async fn run_status(args: StatusArgs, json: bool) -> Result<ExitCode, Box<dy
     match query_daemon_info(&endpoint, CONTROL_TIMEOUT).await? {
         Some(info) if json => writeln!(stdout, "{}", serde_json::to_string(&info)?)?,
         Some(info) => output::write_daemon_status(&mut stdout, &info)?,
-        None if json => writeln!(stdout, "{}", serde_json::json!({ "running": false, "environment": args.environment }))?,
+        None if json => writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({ "running": false, "environment": args.environment })
+        )?,
         None => writeln!(stdout, "velo: velod ({}) is not running", args.environment)?,
     }
     stdout.flush()?;
@@ -896,7 +904,10 @@ fn resolve_velod_binary() -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        format!("could not find sibling velod binary at {}", candidate.display()),
+        format!(
+            "could not find sibling velod binary at {}",
+            candidate.display()
+        ),
     ))
 }
 

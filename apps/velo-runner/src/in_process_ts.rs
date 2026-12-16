@@ -53,10 +53,17 @@ struct InProcessChannel {
 impl StrategyHostChannel for InProcessChannel {
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         let cache = self.cache_rc.borrow();
-        Ok(match answer_backtest_query_with_resolver(&self.instruments, query, Some(&cache), self.market_resolver.as_deref()) {
-            Ok(data) => StrategyQueryResult::Ok { data },
-            Err(error) => StrategyQueryResult::Error { error },
-        })
+        Ok(
+            match answer_backtest_query_with_resolver(
+                &self.instruments,
+                query,
+                Some(&cache),
+                self.market_resolver.as_deref(),
+            ) {
+                Ok(data) => StrategyQueryResult::Ok { data },
+                Err(error) => StrategyQueryResult::Error { error },
+            },
+        )
     }
 
     fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
@@ -96,9 +103,18 @@ impl InProcessBacktestStepHandlerFactory {
         status_tx: watch::Sender<StrategyStatus>,
     ) -> Self {
         Self {
-            staged: staged.into(), strategy_id, instruments: vec![instrument], roles: Vec::new(),
-            bar_type, indicator_bars, initial_raw_params: BTreeMap::new(), catalog_bars: BTreeMap::new(),
-            market_resolver: None, deferred_start_ns: None, guard_config, status_tx,
+            staged: staged.into(),
+            strategy_id,
+            instruments: vec![instrument],
+            roles: Vec::new(),
+            bar_type,
+            indicator_bars,
+            initial_raw_params: BTreeMap::new(),
+            catalog_bars: BTreeMap::new(),
+            market_resolver: None,
+            deferred_start_ns: None,
+            guard_config,
+            status_tx,
         }
     }
 
@@ -118,28 +134,60 @@ impl InProcessBacktestStepHandlerFactory {
             instruments.push(inst);
         }
         Self {
-            staged: staged.into(), strategy_id, instruments, roles, bar_type, indicator_bars,
-            initial_raw_params: BTreeMap::new(), catalog_bars: BTreeMap::new(),
-            market_resolver: None, deferred_start_ns: None, guard_config, status_tx,
+            staged: staged.into(),
+            strategy_id,
+            instruments,
+            roles,
+            bar_type,
+            indicator_bars,
+            initial_raw_params: BTreeMap::new(),
+            catalog_bars: BTreeMap::new(),
+            market_resolver: None,
+            deferred_start_ns: None,
+            guard_config,
+            status_tx,
         }
     }
 
     #[must_use]
-    pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self { self.initial_raw_params = raw_params; self }
-    pub fn with_catalog_bars(mut self, bars: BTreeMap<String, BarType>) -> Self { self.catalog_bars = bars; self }
-    pub fn with_catalog_start(mut self, from_ms: Option<u64>) -> Self { self.deferred_start_ns = from_ms.map(|ms| ms * 1_000_000); self }
-    pub fn with_market_resolver(mut self, resolver: Option<MarketResolver>) -> Self { self.market_resolver = resolver; self }
-
-    fn record_fault(status_tx: &watch::Sender<StrategyStatus>, message: &str) {
-        status_tx.send_modify(|s| { s.state = StrategyState::Faulted; s.last_error = Some(bounded_message(message)); });
+    pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
+        self.initial_raw_params = raw_params;
+        self
+    }
+    pub fn with_catalog_bars(mut self, bars: BTreeMap<String, BarType>) -> Self {
+        self.catalog_bars = bars;
+        self
+    }
+    pub fn with_catalog_start(mut self, from_ms: Option<u64>) -> Self {
+        self.deferred_start_ns = from_ms.map(|ms| ms * 1_000_000);
+        self
+    }
+    pub fn with_market_resolver(mut self, resolver: Option<MarketResolver>) -> Self {
+        self.market_resolver = resolver;
+        self
     }
 
-    fn build_inner(mut self, cache_rc: Rc<RefCell<Cache>>, stop_flag: Option<Arc<AtomicBool>>) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
-        if self.guard_config.stop_flag.is_none() && let Some(flag) = stop_flag {
+    fn record_fault(status_tx: &watch::Sender<StrategyStatus>, message: &str) {
+        status_tx.send_modify(|s| {
+            s.state = StrategyState::Faulted;
+            s.last_error = Some(bounded_message(message));
+        });
+    }
+
+    fn build_inner(
+        mut self,
+        cache_rc: Rc<RefCell<Cache>>,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
+        if self.guard_config.stop_flag.is_none()
+            && let Some(flag) = stop_flag
+        {
             self.guard_config.stop_flag = Some(flag);
         }
         if self.instruments.is_empty() {
-            return Err(io::Error::other("strategy must bind at least one instrument"));
+            return Err(io::Error::other(
+                "strategy must bind at least one instrument",
+            ));
         }
         let tokio_rt = tokio::runtime::Builder::new_current_thread().build()?;
         let emitted_trades: EmittedTrades = Rc::new(RefCell::new(Vec::new()));
@@ -150,100 +198,195 @@ impl InProcessBacktestStepHandlerFactory {
             emitted_trades: Rc::clone(&emitted_trades),
         }));
         let source_path = self.staged.source.path().to_path_buf();
-        let indicators_dir = self.staged.indicators.as_ref().map(|d| d.path().to_path_buf());
-        let (runtime, callbacks, indicators) = tokio_rt.block_on(async {
-            let source = read_source(&source_path)?;
-            StrategyRuntime::new_with_guard(&source_path, &source, Some(shared_channel), indicators_dir, Some(self.guard_config)).await
-        }).map_err(|msg| { Self::record_fault(&self.status_tx, &msg); io::Error::other(msg) })?;
+        let indicators_dir = self
+            .staged
+            .indicators
+            .as_ref()
+            .map(|d| d.path().to_path_buf());
+        let (runtime, callbacks, indicators) = tokio_rt
+            .block_on(async {
+                let source = read_source(&source_path)?;
+                StrategyRuntime::new_with_guard(
+                    &source_path,
+                    &source,
+                    Some(shared_channel),
+                    indicators_dir,
+                    Some(self.guard_config),
+                )
+                .await
+            })
+            .map_err(|msg| {
+                Self::record_fault(&self.status_tx, &msg);
+                io::Error::other(msg)
+            })?;
 
         let declared_schema = runtime.param_schema().clone();
         let (default_params, param_version) = (runtime.params().clone(), runtime.param_version());
-        self.status_tx.send_modify(|s| { s.param_version = param_version; s.params = default_params; s.param_schema = declared_schema.clone(); });
+        self.status_tx.send_modify(|s| {
+            s.param_version = param_version;
+            s.params = default_params;
+            s.param_schema = declared_schema.clone();
+        });
         let initial_params = coerce_cli_params(&declared_schema, &self.initial_raw_params)
-            .map_err(|msg| { Self::record_fault(&self.status_tx, &msg); io::Error::other(msg) })?;
+            .map_err(|msg| {
+                Self::record_fault(&self.status_tx, &msg);
+                io::Error::other(msg)
+            })?;
 
         let role_map: BTreeMap<String, InstrumentId> = self.roles.into_iter().collect();
-        let plan = RolePlan::compile(&indicators, &role_map)
-            .map_err(|msg| { Self::record_fault(&self.status_tx, &msg); io::Error::other(msg) })?;
+        let plan = RolePlan::compile(&indicators, &role_map).map_err(|msg| {
+            Self::record_fault(&self.status_tx, &msg);
+            io::Error::other(msg)
+        })?;
 
         let execution_callbacks = runtime.execution_callbacks;
-        let (session, bar_type, indicator_bars, subscribed, subscriptions, core) = if let Some(plan) = plan {
-            if self.bar_type.is_some() {
-                let msg = "Role strategies declare bars per role, not via global bar_type";
-                Self::record_fault(&self.status_tx, msg);
-                return Err(io::Error::other(msg));
-            }
-            let ordered_instruments: Vec<InstrumentAny> = plan.session.instrument_table.iter().map(|id| {
-                self.instruments.iter().find(|i| i.id() == *id).cloned()
-                    .ok_or_else(|| io::Error::other(format!("missing bound instrument {id}")))
-            }).collect::<io::Result<_>>()?;
-            let role_gate = RoleGate::new(plan, ordered_instruments.clone());
-            let session = role_gate.plan.session.clone();
-            let indicator_bars = role_gate.plan.bars.clone();
-            let subscriptions = role_gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
-            let subscribed = StrategyMarketCallbacks {
-                quote: subscriptions.quotes,
-                trade: subscriptions.trades,
-                book_deltas: subscriptions.book_deltas,
-                bar: !subscriptions.bar_types.is_empty(),
-                mark_funding: callbacks.mark_funding,
-                timer_ms: callbacks.timer_ms,
-            };
-            let core = BacktestStrategyCore::new_multi(self.strategy_id, ordered_instruments)
-                .with_role_gate(Some(role_gate))
-                .with_market_resolver(self.market_resolver);
-            (session, None, indicator_bars, subscribed, subscriptions, core)
-        } else {
-            for period in &indicators.timeframes {
-                if let Some(bt) = self.catalog_bars.get(period) {
-                    self.indicator_bars.insert(period.clone(), *bt);
-                } else if !self.indicator_bars.contains_key(period) {
-                    return Err(io::Error::other(format!("missing required bar input {period}")));
+        let (session, bar_type, indicator_bars, subscribed, subscriptions, core) =
+            if let Some(plan) = plan {
+                if self.bar_type.is_some() {
+                    let msg = "Role strategies declare bars per role, not via global bar_type";
+                    Self::record_fault(&self.status_tx, msg);
+                    return Err(io::Error::other(msg));
                 }
-            }
-            if (callbacks.bar || indicators.inputs.bar) && self.bar_type.is_none() {
-                if self.catalog_bars.len() != 1 { return Err(io::Error::other("on_bar requires one unambiguous catalog bar interval")); }
-                self.bar_type = self.catalog_bars.values().next().copied();
-            }
-            let subscribed = StrategyMarketCallbacks {
-                quote: callbacks.quote || indicators.inputs.quote,
-                trade: callbacks.trade || indicators.inputs.trade,
-                book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-                bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
-                mark_funding: callbacks.mark_funding,
-                timer_ms: callbacks.timer_ms,
+                let ordered_instruments: Vec<InstrumentAny> = plan
+                    .session
+                    .instrument_table
+                    .iter()
+                    .map(|id| {
+                        self.instruments
+                            .iter()
+                            .find(|i| i.id() == *id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                io::Error::other(format!("missing bound instrument {id}"))
+                            })
+                    })
+                    .collect::<io::Result<_>>()?;
+                let role_gate = RoleGate::new(plan, ordered_instruments.clone());
+                let session = role_gate.plan.session.clone();
+                let indicator_bars = role_gate.plan.bars.clone();
+                let subscriptions =
+                    role_gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
+                let subscribed = StrategyMarketCallbacks {
+                    quote: subscriptions.quotes,
+                    trade: subscriptions.trades,
+                    book_deltas: subscriptions.book_deltas,
+                    bar: !subscriptions.bar_types.is_empty(),
+                    mark_funding: callbacks.mark_funding,
+                    timer_ms: callbacks.timer_ms,
+                };
+                let core = BacktestStrategyCore::new_multi(self.strategy_id, ordered_instruments)
+                    .with_role_gate(Some(role_gate))
+                    .with_market_resolver(self.market_resolver);
+                (
+                    session,
+                    None,
+                    indicator_bars,
+                    subscribed,
+                    subscriptions,
+                    core,
+                )
+            } else {
+                for period in &indicators.timeframes {
+                    if let Some(bt) = self.catalog_bars.get(period) {
+                        self.indicator_bars.insert(period.clone(), *bt);
+                    } else if !self.indicator_bars.contains_key(period) {
+                        return Err(io::Error::other(format!(
+                            "missing required bar input {period}"
+                        )));
+                    }
+                }
+                if (callbacks.bar || indicators.inputs.bar) && self.bar_type.is_none() {
+                    if self.catalog_bars.len() != 1 {
+                        return Err(io::Error::other(
+                            "on_bar requires one unambiguous catalog bar interval",
+                        ));
+                    }
+                    self.bar_type = self.catalog_bars.values().next().copied();
+                }
+                let subscribed = StrategyMarketCallbacks {
+                    quote: callbacks.quote || indicators.inputs.quote,
+                    trade: callbacks.trade || indicators.inputs.trade,
+                    book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                    bar: callbacks.bar
+                        || indicators.inputs.bar
+                        || !indicators.timeframes.is_empty(),
+                    mark_funding: callbacks.mark_funding,
+                    timer_ms: callbacks.timer_ms,
+                };
+                let session_sub = StrategyMarketCallbacks {
+                    bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
+                    ..subscribed
+                };
+                let primary_id = self.instruments[0].id();
+                let extra_instruments: Vec<InstrumentId> = self
+                    .instruments
+                    .iter()
+                    .skip(1)
+                    .map(Instrument::id)
+                    .collect();
+                let session = Session::single(primary_id, session_sub);
+                let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
+                let subscriptions = BridgeSubscriptions {
+                    instrument_id: primary_id,
+                    extra_instruments,
+                    quotes: subscribed.quote || execution_callbacks,
+                    trades: subscribed.trade,
+                    book_deltas: true,
+                    bar_types,
+                    mark_funding: subscribed.mark_funding,
+                    timer_ms: subscribed.timer_ms,
+                    role_gate: None,
+                };
+                let core = BacktestStrategyCore::new_multi(self.strategy_id, self.instruments)
+                    .with_market_resolver(self.market_resolver);
+                (
+                    session,
+                    self.bar_type,
+                    self.indicator_bars,
+                    subscribed,
+                    subscriptions,
+                    core,
+                )
             };
-            let session_sub = StrategyMarketCallbacks { bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(), ..subscribed };
-            let primary_id = self.instruments[0].id();
-            let extra_instruments: Vec<InstrumentId> = self.instruments.iter().skip(1).map(Instrument::id).collect();
-            let session = Session::single(primary_id, session_sub);
-            let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
-            let subscriptions = BridgeSubscriptions {
-                instrument_id: primary_id, extra_instruments, quotes: subscribed.quote || execution_callbacks,
-                trades: subscribed.trade, book_deltas: true, bar_types,
-                mark_funding: subscribed.mark_funding, timer_ms: subscribed.timer_ms, role_gate: None,
-            };
-            let core = BacktestStrategyCore::new_multi(self.strategy_id, self.instruments)
-                .with_market_resolver(self.market_resolver);
-            (session, self.bar_type, self.indicator_bars, subscribed, subscriptions, core)
-        };
 
         let mut handler = InProcessBacktestStepHandler {
-            deferred_start_ns: self.deferred_start_ns, _staged: self.staged, runtime, emitted_trades,
-            tokio_rt, core, callbacks: subscribed, execution_callbacks, status_tx: self.status_tx, finished: false,
+            deferred_start_ns: self.deferred_start_ns,
+            _staged: self.staged,
+            runtime,
+            emitted_trades,
+            tokio_rt,
+            core,
+            callbacks: subscribed,
+            execution_callbacks,
+            status_tx: self.status_tx,
+            finished: false,
         };
         match handler.run_start(session, bar_type, indicator_bars, initial_params) {
             Ok((start_logs, start_cmds)) => {
-                let (rp, rv, rs) = (handler.runtime.params().clone(), handler.runtime.param_version(), handler.runtime.param_schema().clone());
+                let (rp, rv, rs) = (
+                    handler.runtime.params().clone(),
+                    handler.runtime.param_version(),
+                    handler.runtime.param_schema().clone(),
+                );
                 handler.core.set_startup_commands(start_cmds);
-                handler.core.publish_status(&handler.status_tx, start_logs, |s| {
-                    s.state = StrategyState::Running; s.param_version = rv; s.params = rp; s.param_schema = rs;
-                });
+                handler
+                    .core
+                    .publish_status(&handler.status_tx, start_logs, |s| {
+                        s.state = StrategyState::Running;
+                        s.param_version = rv;
+                        s.params = rp;
+                        s.param_schema = rs;
+                    });
             }
             Err(err) => {
                 let msg = err.to_string();
                 handler.finished = true;
-                handler.core.publish_status(&handler.status_tx, Vec::new(), |s| { s.state = StrategyState::Faulted; s.last_error = Some(bounded_message(&msg)); });
+                handler
+                    .core
+                    .publish_status(&handler.status_tx, Vec::new(), |s| {
+                        s.state = StrategyState::Faulted;
+                        s.last_error = Some(bounded_message(&msg));
+                    });
                 return Err(err);
             }
         }
@@ -252,15 +395,27 @@ impl InProcessBacktestStepHandlerFactory {
 }
 
 impl BacktestStepHandlerFactory for InProcessBacktestStepHandlerFactory {
-    fn build_on_engine_thread(self: Box<Self>, cache_rc: Rc<RefCell<Cache>>) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
+    fn build_on_engine_thread(
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
+    ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
         self.build_inner(cache_rc, None)
     }
-    fn build_on_engine_thread_with_stop_flag(self: Box<Self>, cache_rc: Rc<RefCell<Cache>>, stop_flag: Arc<AtomicBool>) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
+    fn build_on_engine_thread_with_stop_flag(
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
         self.build_inner(cache_rc, Some(stop_flag))
     }
     fn abort_startup(self: Box<Self>) {
         self.status_tx.send_modify(|s| {
-            if matches!(s.state, StrategyState::Starting | StrategyState::Running | StrategyState::Paused) { s.state = StrategyState::Stopped; }
+            if matches!(
+                s.state,
+                StrategyState::Starting | StrategyState::Running | StrategyState::Paused
+            ) {
+                s.state = StrategyState::Stopped;
+            }
         });
     }
 }
@@ -279,51 +434,104 @@ pub struct InProcessBacktestStepHandler {
 }
 
 impl InProcessBacktestStepHandler {
-    fn drain_emitted_trades(&self) -> Vec<WireTradeAction> { std::mem::take(&mut *self.emitted_trades.borrow_mut()) }
+    fn drain_emitted_trades(&self) -> Vec<WireTradeAction> {
+        std::mem::take(&mut *self.emitted_trades.borrow_mut())
+    }
 
     fn sync_warmed(&mut self) {
-        if self.runtime.has_indicator_deps() && let Some(gate) = self.core.role_gate().cloned() {
+        if self.runtime.has_indicator_deps()
+            && let Some(gate) = self.core.role_gate().cloned()
+        {
             let warmed = self.tokio_rt.block_on(self.runtime.warmed_indicators());
             gate.warmed(warmed);
         }
     }
 
-    fn plan_emitted(&mut self, cache: Option<&Cache>, ts_event_ns: u64, logs: &mut Vec<String>) -> io::Result<Vec<BufferedStrategyCommand>> {
+    fn plan_emitted(
+        &mut self,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        logs: &mut Vec<String>,
+    ) -> io::Result<Vec<BufferedStrategyCommand>> {
         let actions = self.drain_emitted_trades();
-        if actions.is_empty() { return Ok(Vec::new()); }
-        let (mut commands, denials) = self.core.plan_fire_and_forget_trades(actions, cache, ts_event_ns);
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (mut commands, denials) =
+            self.core
+                .plan_fire_and_forget_trades(actions, cache, ts_event_ns);
         if self.execution_callbacks && !denials.is_empty() {
             for denial in &denials {
-                logs.extend(self.tokio_rt.block_on(self.runtime.invoke_execution(denial)).map_err(io::Error::other)?);
+                logs.extend(
+                    self.tokio_rt
+                        .block_on(self.runtime.invoke_execution(denial))
+                        .map_err(io::Error::other)?,
+                );
             }
             let follow_up = self.drain_emitted_trades();
             if !follow_up.is_empty() {
-                commands.extend(self.core.plan_fire_and_forget_trades(follow_up, cache, ts_event_ns).0);
+                commands.extend(
+                    self.core
+                        .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns)
+                        .0,
+                );
             }
         }
         Ok(commands)
     }
 
-    fn run_start(&mut self, session: Session, bar_type: Option<BarType>, indicator_bars: BTreeMap<String, BarType>, initial_params: BTreeMap<String, Value>) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
-        let mut logs = self.tokio_rt.block_on(self.runtime.initialize_session(
-            session, bar_type, indicator_bars.clone(), build_bar_type_table(bar_type, &indicator_bars), initial_params, self.deferred_start_ns.is_some(),
-        )).map_err(io::Error::other)?;
-        let commands = self.plan_emitted(None, self.deferred_start_ns.unwrap_or_default(), &mut logs)?;
+    fn run_start(
+        &mut self,
+        session: Session,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
+    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
+        let mut logs = self
+            .tokio_rt
+            .block_on(self.runtime.initialize_session(
+                session,
+                bar_type,
+                indicator_bars.clone(),
+                build_bar_type_table(bar_type, &indicator_bars),
+                initial_params,
+                self.deferred_start_ns.is_some(),
+            ))
+            .map_err(io::Error::other)?;
+        let commands =
+            self.plan_emitted(None, self.deferred_start_ns.unwrap_or_default(), &mut logs)?;
         Ok((logs, commands))
     }
 
-    fn apply_step_logs(&mut self, res: Result<Vec<String>, String>, cache: &Cache, ts_ns: u64, all_commands: &mut Vec<BufferedStrategyCommand>, step_logs: &mut Vec<String>) -> Result<(), io::Error> {
+    fn apply_step_logs(
+        &mut self,
+        res: Result<Vec<String>, String>,
+        cache: &Cache,
+        ts_ns: u64,
+        all_commands: &mut Vec<BufferedStrategyCommand>,
+        step_logs: &mut Vec<String>,
+    ) -> Result<(), io::Error> {
         let mut logs = res.map_err(io::Error::other)?;
         all_commands.extend(self.plan_emitted(Some(cache), ts_ns, &mut logs)?);
         step_logs.extend(logs);
         Ok(())
     }
 
-    fn fault_step(&mut self, commands: Vec<BufferedStrategyCommand>, err: io::Error) -> BacktestStepOutput {
+    fn fault_step(
+        &mut self,
+        commands: Vec<BufferedStrategyCommand>,
+        err: io::Error,
+    ) -> BacktestStepOutput {
         self.finished = true;
         let msg = err.to_string();
-        self.status_tx.send_modify(|s| { s.state = StrategyState::Faulted; s.last_error = Some(bounded_message(&msg)); });
-        BacktestStepOutput { commands, faulted: Some(msg) }
+        self.status_tx.send_modify(|s| {
+            s.state = StrategyState::Faulted;
+            s.last_error = Some(bounded_message(&msg));
+        });
+        BacktestStepOutput {
+            commands,
+            faulted: Some(msg),
+        }
     }
 }
 
@@ -336,7 +544,9 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             Data::Bar(b) if self.callbacks.bar => MarketEvent::Bar(b),
             _ => return Ok(()),
         };
-        self.tokio_rt.block_on(self.runtime.process_market(event, true)).map_err(io::Error::other)?;
+        self.tokio_rt
+            .block_on(self.runtime.process_market(event, true))
+            .map_err(io::Error::other)?;
         if let Some(gate) = self.core.role_gate() {
             match event {
                 MarketEvent::BookDeltas(d) => gate.book(d),
@@ -351,7 +561,10 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
 
     fn open_trading_window(&mut self) -> io::Result<()> {
         if let Some(start_ns) = self.deferred_start_ns.take() {
-            let mut logs = self.tokio_rt.block_on(self.runtime.invoke("on_start", None)).map_err(io::Error::other)?;
+            let mut logs = self
+                .tokio_rt
+                .block_on(self.runtime.invoke("on_start", None))
+                .map_err(io::Error::other)?;
             let commands = self.plan_emitted(None, start_ns, &mut logs)?;
             self.core.set_startup_commands(commands);
             self.core.publish_status(&self.status_tx, logs, |_| {});
@@ -359,86 +572,166 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
         Ok(())
     }
 
-    fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput { BacktestStepOutput::default() }
-    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> { self.core.take_startup_commands() }
+    fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
+        BacktestStepOutput::default()
+    }
+    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+        self.core.take_startup_commands()
+    }
 
-    fn on_step_with_cache(&mut self, input: BacktestStepInput, cache: &Cache) -> BacktestStepOutput {
-        if self.finished { return BacktestStepOutput::default(); }
+    fn on_step_with_cache(
+        &mut self,
+        input: BacktestStepInput,
+        cache: &Cache,
+    ) -> BacktestStepOutput {
+        if self.finished {
+            return BacktestStepOutput::default();
+        }
         let mut all_commands = self.core.take_startup_commands();
         let mut step_logs = Vec::new();
         let (mut book_inc, mut quote_inc, mut trade_inc, mut bar_inc) = (0u64, 0u64, 0u64, 0u64);
         let ts = input.ts_event_ns;
 
-        if let Some(snapshot) = input.book_snapshot { self.runtime.update_book_snapshot(snapshot); }
+        if let Some(snapshot) = input.book_snapshot {
+            self.runtime.update_book_snapshot(snapshot);
+        }
         if self.execution_callbacks {
-            let denials = rejections_to_order_denied(self.core.strategy_id(), self.core.instrument().id(), &input.rejected_commands, ts);
+            let denials = rejections_to_order_denied(
+                self.core.strategy_id(),
+                self.core.instrument().id(),
+                &input.rejected_commands,
+                ts,
+            );
             for ev in input.execution_events.iter().chain(denials.iter()) {
                 let res = self.tokio_rt.block_on(self.runtime.invoke_execution(ev));
-                if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+                if let Err(e) =
+                    self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+                {
+                    return self.fault_step(all_commands, e);
+                }
             }
         }
-        if self.callbacks.mark_funding && let Some(ev) = input.mark_funding.as_ref() {
+        if self.callbacks.mark_funding
+            && let Some(ev) = input.mark_funding.as_ref()
+        {
             let res = self.tokio_rt.block_on(self.runtime.invoke_mark_funding(ev));
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
         }
-        if self.callbacks.book_deltas && let Some(d) = input.book_deltas.as_deref() {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::BookDeltas(d)));
+        if self.callbacks.book_deltas
+            && let Some(d) = input.book_deltas.as_deref()
+        {
+            let res = self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::BookDeltas(d)));
             if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() { gate.book(d); }
+                if let Some(gate) = self.core.role_gate() {
+                    gate.book(d);
+                }
                 self.sync_warmed();
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
             book_inc += 1;
         }
-        if self.callbacks.trade && let Some(t) = input.trade.as_ref() {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Trade(t)));
+        if self.callbacks.trade
+            && let Some(t) = input.trade.as_ref()
+        {
+            let res = self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Trade(t)));
             if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() { gate.trade(t); }
+                if let Some(gate) = self.core.role_gate() {
+                    gate.trade(t);
+                }
                 self.sync_warmed();
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
             trade_inc += 1;
         }
-        if self.callbacks.quote && let Some(q) = input.quote.as_ref() {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Quote(q)));
+        if self.callbacks.quote
+            && let Some(q) = input.quote.as_ref()
+        {
+            let res = self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Quote(q)));
             if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() { gate.quote(q); }
+                if let Some(gate) = self.core.role_gate() {
+                    gate.quote(q);
+                }
                 self.sync_warmed();
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
             quote_inc += 1;
         }
-        if self.callbacks.bar && let Some(b) = input.bar.as_ref() {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Bar(b)));
+        if self.callbacks.bar
+            && let Some(b) = input.bar.as_ref()
+        {
+            let res = self
+                .tokio_rt
+                .block_on(self.runtime.invoke_market(MarketEvent::Bar(b)));
             if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() { gate.bar(b); }
+                if let Some(gate) = self.core.role_gate() {
+                    gate.bar(b);
+                }
                 self.sync_warmed();
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
             bar_inc += 1;
         }
-        if self.callbacks.timer_ms.is_some() && let Some(now_ms) = input.timer_now_ms {
+        if self.callbacks.timer_ms.is_some()
+            && let Some(now_ms) = input.timer_now_ms
+        {
             let res = self.tokio_rt.block_on(self.runtime.invoke_timer(now_ms));
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
+            {
+                return self.fault_step(all_commands, e);
+            }
         }
         if !step_logs.is_empty() || book_inc > 0 || quote_inc > 0 || trade_inc > 0 || bar_inc > 0 {
             self.core.publish_status(&self.status_tx, step_logs, |s| {
-                s.book_updates_processed += book_inc; s.quotes_processed += quote_inc; s.trades_processed += trade_inc; s.bars_processed += bar_inc;
+                s.book_updates_processed += book_inc;
+                s.quotes_processed += quote_inc;
+                s.trades_processed += trade_inc;
+                s.bars_processed += bar_inc;
             });
         }
-        BacktestStepOutput { commands: all_commands, faulted: None }
+        BacktestStepOutput {
+            commands: all_commands,
+            faulted: None,
+        }
     }
 
     fn on_finish(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>) {
         self.on_finish_with_context(trailing_exec_events, Vec::new());
     }
 
-    fn on_finish_with_context(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>) {
+    fn on_finish_with_context(
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>,
+    ) {
         let _ = self.finish_inner(trailing_exec_events, trailing_rejections, None);
     }
 
     fn on_finish_with_cache(
-        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>, cache: &Cache,
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>,
+        cache: &Cache,
     ) -> Vec<BufferedStrategyCommand> {
         self.finish_inner(trailing_exec_events, trailing_rejections, Some(cache))
     }
@@ -446,45 +739,77 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
 
 impl InProcessBacktestStepHandler {
     fn finish_inner(
-        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>,
-        trailing_rejections: Vec<BacktestCommandRejection>, cache: Option<&Cache>,
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>,
+        cache: Option<&Cache>,
     ) -> Vec<BufferedStrategyCommand> {
         if self.deferred_start_ns.is_some() {
             self.finished = true;
-            self.status_tx.send_modify(|s| s.state = StrategyState::Stopped);
+            self.status_tx
+                .send_modify(|s| s.state = StrategyState::Stopped);
             return Vec::new();
         }
-        if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() { return Vec::new(); }
+        if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
+            return Vec::new();
+        }
         self.finished = true;
         self.core.clear_startup_commands();
         let fault = |tx: &watch::Sender<StrategyStatus>, msg: &str| {
-            tx.send_modify(|s| { s.state = StrategyState::Faulted; s.last_error = Some(bounded_message(msg)); });
+            tx.send_modify(|s| {
+                s.state = StrategyState::Faulted;
+                s.last_error = Some(bounded_message(msg));
+            });
         };
         if self.execution_callbacks {
-            let denials = rejections_to_order_denied(self.core.strategy_id(), self.core.instrument().id(), &trailing_rejections, 0);
+            let denials = rejections_to_order_denied(
+                self.core.strategy_id(),
+                self.core.instrument().id(),
+                &trailing_rejections,
+                0,
+            );
             for ev in trailing_exec_events.iter().chain(denials.iter()) {
                 match self.tokio_rt.block_on(self.runtime.invoke_execution(ev)) {
-                    Ok(logs) => { let _ = self.drain_emitted_trades(); self.core.publish_status(&self.status_tx, logs, |_| {}); }
-                    Err(err) => { fault(&self.status_tx, &err); return Vec::new(); }
+                    Ok(logs) => {
+                        let _ = self.drain_emitted_trades();
+                        self.core.publish_status(&self.status_tx, logs, |_| {});
+                    }
+                    Err(err) => {
+                        fault(&self.status_tx, &err);
+                        return Vec::new();
+                    }
                 }
             }
         }
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {
             Ok(mut stop_logs) => {
-                let stop_cmds = self.plan_emitted(cache, 0, &mut stop_logs).unwrap_or_default();
+                let stop_cmds = self
+                    .plan_emitted(cache, 0, &mut stop_logs)
+                    .unwrap_or_default();
                 self.core.publish_status(&self.status_tx, stop_logs, |_| {});
                 if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
-                    let msg = self.runtime.guard_fault().map_or("Strategy faulted during on_stop", |f| f.message());
+                    let msg = self
+                        .runtime
+                        .guard_fault()
+                        .map_or("Strategy faulted during on_stop", |f| f.message());
                     fault(&self.status_tx, msg);
                     return stop_cmds;
                 }
                 self.status_tx.send_modify(|s| {
-                    if matches!(s.state, StrategyState::Starting | StrategyState::Running | StrategyState::Paused) { s.state = StrategyState::Stopped; }
+                    if matches!(
+                        s.state,
+                        StrategyState::Starting | StrategyState::Running | StrategyState::Paused
+                    ) {
+                        s.state = StrategyState::Stopped;
+                    }
                 });
                 stop_cmds
             }
             Err(err) => {
-                let msg = self.runtime.guard_fault().map_or(err, |f| f.message().to_owned());
+                let msg = self
+                    .runtime
+                    .guard_fault()
+                    .map_or(err, |f| f.message().to_owned());
                 fault(&self.status_tx, &msg);
                 Vec::new()
             }

@@ -169,7 +169,9 @@ pub(crate) fn calculate_amount(
         Amount::Percent(_) => return Err(invalid("Order requires a quantity or quote amount")),
     };
     if quantity.is_zero() {
-        return Err(invalid("Quantity must be positive at the instrument step size"));
+        return Err(invalid(
+            "Quantity must be positive at the instrument step size",
+        ));
     }
     let notional = instrument
         .try_calculate_notional_value(quantity, price, None)
@@ -241,7 +243,9 @@ mod tests {
         assert_eq!(limit.quantity, Quantity::from("0.010"));
         assert_eq!(limit.limit_price, Price::from("50000"));
         assert_eq!(
-            evaluate("query quote", Environment::Paper, None).unwrap_err().code,
+            evaluate("query quote", Environment::Paper, None)
+                .unwrap_err()
+                .code,
             "market_data_unavailable"
         );
     }

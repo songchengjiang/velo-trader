@@ -18,10 +18,7 @@ use nautilus_model::{
     instruments::Instrument,
     types::{Price, Quantity},
 };
-use tokio::{
-    sync::oneshot,
-    time::timeout,
-};
+use tokio::{sync::oneshot, time::timeout};
 use velo_command::{
     command::StratCmd,
     ipc::{Endpoint, LocalListener, connect_sync},

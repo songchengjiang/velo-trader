@@ -20,7 +20,8 @@ use velo_command::{
     protocol::CommandError,
     strategy::{StrategyExecutionEvent, StrategyQueryResult},
     strategy_wire::{
-        AsyncWireReader, AsyncWireWriter, StepBatch, WireError, WireReply, WireRequest, WireTradeAction,
+        AsyncWireReader, AsyncWireWriter, StepBatch, WireError, WireReply, WireRequest,
+        WireTradeAction,
     },
 };
 use velo_engine_core::role_gate::RoleGate;

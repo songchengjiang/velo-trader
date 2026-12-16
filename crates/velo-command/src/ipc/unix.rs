@@ -1,19 +1,32 @@
+use super::Endpoint;
 use std::{
-    env, fs::{self, TryLockError}, io::{self, Read, Seek, SeekFrom, Write},
+    env,
+    fs::{self, TryLockError},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt}},
-    path::{Path, PathBuf}, time::Duration,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::net::{UnixListener, UnixStream};
-use super::Endpoint;
 
 pub type LocalClient = UnixStream;
 pub type LocalConnection = UnixStream;
 pub type SyncLocalClient = std::os::unix::net::UnixStream;
 
-pub struct LocalListener { socket: Option<UnixListener>, path: PathBuf, identity: (u64, u64), lifetime_lock: Option<fs::File> }
+pub struct LocalListener {
+    socket: Option<UnixListener>,
+    path: PathBuf,
+    identity: (u64, u64),
+    lifetime_lock: Option<fs::File>,
+}
 
-fn io_err(kind: io::ErrorKind, msg: &'static str) -> io::Error { io::Error::new(kind, msg) }
+fn io_err(kind: io::ErrorKind, msg: &'static str) -> io::Error {
+    io::Error::new(kind, msg)
+}
 
 impl LocalListener {
     /// Binds the environment socket in a private, runtime-only location.
@@ -31,14 +44,27 @@ impl LocalListener {
                 .and_then(|()| write_recorded_socket_identity(&mut lifetime_lock, identity))
             {
                 drop(socket);
-                if socket_identity(&path).is_ok_and(|id| id == identity) { let _ = fs::remove_file(&path); }
+                if socket_identity(&path).is_ok_and(|id| id == identity) {
+                    let _ = fs::remove_file(&path);
+                }
                 return Err(err);
             }
             Ok((socket, identity))
         })();
         match bound {
-            Ok((socket, identity)) => Ok(Self { socket: Some(socket), path, identity, lifetime_lock: Some(lifetime_lock) }),
-            Err(err) => { if !lock_preexisted { let _ = fs::remove_file(&lock_path); } drop(lifetime_lock); Err(err) }
+            Ok((socket, identity)) => Ok(Self {
+                socket: Some(socket),
+                path,
+                identity,
+                lifetime_lock: Some(lifetime_lock),
+            }),
+            Err(err) => {
+                if !lock_preexisted {
+                    let _ = fs::remove_file(&lock_path);
+                }
+                drop(lifetime_lock);
+                Err(err)
+            }
         }
     }
 
@@ -46,7 +72,9 @@ impl LocalListener {
         let socket = self.socket.as_ref().expect("listener socket is active");
         loop {
             let (conn, _) = socket.accept().await?;
-            if verify_peer(&conn).is_ok() { return Ok(conn); }
+            if verify_peer(&conn).is_ok() {
+                return Ok(conn);
+            }
         }
     }
 }
@@ -55,8 +83,12 @@ impl Drop for LocalListener {
     fn drop(&mut self) {
         let _binding = lock_socket_parent(&self.path).ok();
         drop(self.socket.take());
-        if socket_identity(&self.path).is_ok_and(|id| id == self.identity) { let _ = fs::remove_file(&self.path); }
-        if let Some(lock_file) = self.lifetime_lock.as_mut() { clear_recorded_socket_identity(lock_file); }
+        if socket_identity(&self.path).is_ok_and(|id| id == self.identity) {
+            let _ = fs::remove_file(&self.path);
+        }
+        if let Some(lock_file) = self.lifetime_lock.as_mut() {
+            clear_recorded_socket_identity(lock_file);
+        }
         drop(self.lifetime_lock.take());
     }
 }
@@ -74,10 +106,19 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if lifetime_lock_held(&path)? { return Ok(true); }
+    if lifetime_lock_held(&path)? {
+        return Ok(true);
+    }
     match tokio::time::timeout(Duration::from_millis(50), UnixStream::connect(&path)).await {
         Ok(Ok(_)) | Err(_) => Ok(true),
-        Ok(Err(e)) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(false),
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
         Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
         Ok(Err(e)) => Err(e),
     }
@@ -86,35 +127,59 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
 pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path(endpoint, false)?)?;
     stream.set_nonblocking(true)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
     let res: io::Result<std::os::unix::net::UnixStream> = (|| {
         let _g = runtime.enter();
         let async_stream = UnixStream::from_std(stream)?;
         verify_peer(&async_stream)?;
         async_stream.into_std()
     })();
-    if tokio::runtime::Handle::try_current().is_ok() { runtime.shutdown_background(); } else { drop(runtime); }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
     let stream = res?;
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
 
 // SAFETY: geteuid takes no arguments and returns the OS identity of this process.
-fn current_uid() -> u32 { unsafe { libc::geteuid() } }
+fn current_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
 
 fn verify_peer(socket: &UnixStream) -> io::Result<()> {
-    if socket.peer_cred()?.uid() != current_uid() { return Err(io_err(io::ErrorKind::PermissionDenied, "IPC peer belongs to a different OS user")); }
+    if socket.peer_cred()?.uid() != current_uid() {
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            "IPC peer belongs to a different OS user",
+        ));
+    }
     Ok(())
 }
 
 fn socket_path(endpoint: &Endpoint, create: bool) -> io::Result<PathBuf> {
-    let base = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
     let uid = current_uid();
     let dir = base.join(format!("velo-ipc-{uid}"));
-    if create && let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) && e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
+    if create
+        && let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
     let info = dir.symlink_metadata()?;
     if !info.is_dir() || info.uid() != uid || info.mode() & 0o077 != 0 {
-        return Err(io_err(io::ErrorKind::PermissionDenied, "IPC runtime directory must be private and owned by the current user"));
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            "IPC runtime directory must be private and owned by the current user",
+        ));
     }
     Ok(dir.join(format!("{}.sock", endpoint.name())))
 }
@@ -124,37 +189,61 @@ fn lock_socket_parent(path: &Path) -> io::Result<fs::File> {
     dir.lock()?;
     Ok(dir)
 }
-fn lock_path_for_socket(socket_path: &Path) -> PathBuf { socket_path.with_extension("lock") }
+fn lock_path_for_socket(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("lock")
+}
 fn verify_lockfile(file: &fs::File) -> io::Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != current_uid() {
-        return Err(io_err(io::ErrorKind::PermissionDenied, "IPC lifetime lockfile must be a regular file owned by the current user"));
+        return Err(io_err(
+            io::ErrorKind::PermissionDenied,
+            "IPC lifetime lockfile must be a regular file owned by the current user",
+        ));
     }
     Ok(())
 }
 
 fn acquire_lifetime_lock(socket_path: &Path) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new().read(true).write(true).create(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(lock_path_for_socket(socket_path))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path_for_socket(socket_path))?;
     verify_lockfile(&file)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(io_err(io::ErrorKind::AddrInUse, "IPC endpoint is already locked by a live listener")),
+        Err(TryLockError::WouldBlock) => Err(io_err(
+            io::ErrorKind::AddrInUse,
+            "IPC endpoint is already locked by a live listener",
+        )),
         Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
 fn lifetime_lock_held(socket_path: &Path) -> io::Result<bool> {
     let _binding = match lock_socket_parent(socket_path) {
-        Ok(b) => b, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e),
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
-    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(lock_path_for_socket(socket_path)) {
-        Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e),
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path_for_socket(socket_path))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
     verify_lockfile(&file)?;
     match file.try_lock_shared() {
-        Ok(()) => { drop(file); Ok(false) }
+        Ok(()) => {
+            drop(file);
+            Ok(false)
+        }
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(e)) => Err(e),
     }
@@ -163,7 +252,10 @@ fn lifetime_lock_held(socket_path: &Path) -> io::Result<bool> {
 fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
     let info = path.symlink_metadata()?;
     if !info.file_type().is_socket() || info.uid() != current_uid() {
-        return Err(io_err(io::ErrorKind::AddrInUse, "IPC path is not a socket owned by the current user"));
+        return Err(io_err(
+            io::ErrorKind::AddrInUse,
+            "IPC path is not a socket owned by the current user",
+        ));
     }
     Ok((info.dev(), info.ino()))
 }
@@ -172,36 +264,63 @@ fn read_recorded_socket_identity(lock_file: &mut fs::File) -> io::Result<Option<
     lock_file.seek(SeekFrom::Start(0))?;
     let mut s = String::new();
     lock_file.read_to_string(&mut s)?;
-    let Some((d, i)) = s.trim().split_once(':') else { return Ok(None); };
+    let Some((d, i)) = s.trim().split_once(':') else {
+        return Ok(None);
+    };
     Ok(d.parse().ok().zip(i.parse().ok()))
 }
 fn write_recorded_socket_identity(lock_file: &mut fs::File, id: (u64, u64)) -> io::Result<()> {
-    lock_file.seek(SeekFrom::Start(0))?; lock_file.set_len(0)?;
+    lock_file.seek(SeekFrom::Start(0))?;
+    lock_file.set_len(0)?;
     writeln!(lock_file, "{}:{}", id.0, id.1)?;
     lock_file.flush()
 }
 fn clear_recorded_socket_identity(lock_file: &mut fs::File) {
-    let _ = lock_file.seek(SeekFrom::Start(0)); let _ = lock_file.set_len(0); let _ = lock_file.flush();
+    let _ = lock_file.seek(SeekFrom::Start(0));
+    let _ = lock_file.set_len(0);
+    let _ = lock_file.flush();
 }
 
 fn remove_stale_socket(path: &Path, recorded_identity: Option<(u64, u64)>) -> io::Result<()> {
     let identity = match socket_identity(path) {
-        Ok(id) => id, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()), Err(e) => return Err(e),
+        Ok(id) => id,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     match probe_unix_socket_nonblocking(path) {
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
             #[cfg(target_os = "macos")]
             if recorded_identity != Some(identity) {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("existing legacy IPC socket at '{}' could not be proven stale on macOS; stop the legacy velod or remove the stale socket file", path.display())));
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "existing legacy IPC socket at '{}' could not be proven stale on macOS; stop the legacy velod or remove the stale socket file",
+                        path.display()
+                    ),
+                ));
             }
             #[cfg(not(target_os = "macos"))]
             let _ = recorded_identity;
-            if socket_identity(path)? == identity { return fs::remove_file(path); }
-            Err(io_err(io::ErrorKind::AddrInUse, "IPC endpoint changed while checking it"))
+            if socket_identity(path)? == identity {
+                return fs::remove_file(path);
+            }
+            Err(io_err(
+                io::ErrorKind::AddrInUse,
+                "IPC endpoint changed while checking it",
+            ))
         }
-        Ok(()) => Err(io_err(io::ErrorKind::AddrInUse, "IPC socket already has a listener")),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EINPROGRESS) => {
-            Err(io_err(io::ErrorKind::AddrInUse, "IPC socket already has a listener"))
+        Ok(()) => Err(io_err(
+            io::ErrorKind::AddrInUse,
+            "IPC socket already has a listener",
+        )),
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock
+                || e.raw_os_error() == Some(libc::EINPROGRESS) =>
+        {
+            Err(io_err(
+                io::ErrorKind::AddrInUse,
+                "IPC socket already has a listener",
+            ))
         }
         Err(e) => Err(e),
     }
@@ -212,25 +331,47 @@ fn probe_unix_socket_nonblocking(path: &Path) -> io::Result<()> {
     // SAFETY: sockaddr_un is a plain C struct safe to zero-initialize.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
-        return Err(io_err(io::ErrorKind::InvalidInput, "IPC socket path exceeds sockaddr_un length limit"));
+        return Err(io_err(
+            io::ErrorKind::InvalidInput,
+            "IPC socket path exceeds sockaddr_un length limit",
+        ));
     }
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) { *dst = src as libc::c_char; }
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
     // SAFETY: AF_UNIX/SOCK_STREAM socket creation returns a fresh fd or -1.
     let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if raw_fd < 0 { return Err(io::Error::last_os_error()); }
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: `raw_fd` was just returned by `socket` and is exclusively owned here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     // SAFETY: Setting FD_CLOEXEC and O_NONBLOCK on our owned socket fd is valid on all Unix OSes.
     unsafe {
-        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0 { return Err(io::Error::last_os_error()); }
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 { return Err(io::Error::last_os_error()); }
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
     // SAFETY: `addr` is properly initialized and nul-terminated with length `addr_len`.
-    let rc = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]

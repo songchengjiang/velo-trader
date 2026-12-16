@@ -6,10 +6,16 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt, io,
     rc::Rc,
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
-use nautilus_common::{actor::{DataActor, DataActorNative}, cache::Cache};
+use nautilus_common::{
+    actor::{DataActor, DataActorNative},
+    cache::Cache,
+};
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     data::{
@@ -28,7 +34,10 @@ use nautilus_model::{
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
-use nautilus_trading::{nautilus_strategy, strategy::{BatchModifyOrder, Strategy, StrategyConfig, StrategyCore}};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{BatchModifyOrder, Strategy, StrategyConfig, StrategyCore},
+};
 use rust_decimal::prelude::ToPrimitive;
 use tokio::sync::{Notify, mpsc, oneshot};
 use velo_command::{
@@ -61,11 +70,22 @@ pub struct BridgeSubscriptions {
 impl BridgeSubscriptions {
     #[must_use]
     pub fn single(
-        instrument_id: InstrumentId, quotes: bool, trades: bool, book_deltas: bool, bar_types: Vec<BarType>,
+        instrument_id: InstrumentId,
+        quotes: bool,
+        trades: bool,
+        book_deltas: bool,
+        bar_types: Vec<BarType>,
     ) -> Self {
         Self {
-            instrument_id, extra_instruments: Vec::new(), quotes, trades, book_deltas,
-            mark_funding: false, timer_ms: None, bar_types, role_gate: None,
+            instrument_id,
+            extra_instruments: Vec::new(),
+            quotes,
+            trades,
+            book_deltas,
+            mark_funding: false,
+            timer_ms: None,
+            bar_types,
+            role_gate: None,
         }
     }
 
@@ -76,11 +96,23 @@ impl BridgeSubscriptions {
         let extra_instruments = table[1..].to_vec();
         let quotes = gate.plan.session.subscriptions.iter().any(|s| s.quote);
         let trades = gate.plan.session.subscriptions.iter().any(|s| s.trade);
-        let book_deltas = gate.plan.session.subscriptions.iter().any(|s| s.book_deltas);
+        let book_deltas = gate
+            .plan
+            .session
+            .subscriptions
+            .iter()
+            .any(|s| s.book_deltas);
         let bar_types = gate.plan.bars.values().copied().collect();
         Self {
-            instrument_id, extra_instruments, quotes, trades, book_deltas,
-            mark_funding, timer_ms, bar_types, role_gate: Some(gate),
+            instrument_id,
+            extra_instruments,
+            quotes,
+            trades,
+            book_deltas,
+            mark_funding,
+            timer_ms,
+            bar_types,
+            role_gate: Some(gate),
         }
     }
 
@@ -89,7 +121,9 @@ impl BridgeSubscriptions {
         let mut out = Vec::with_capacity(1 + self.extra_instruments.len());
         out.push(self.instrument_id);
         for &id in &self.extra_instruments {
-            if !out.contains(&id) { out.push(id); }
+            if !out.contains(&id) {
+                out.push(id);
+            }
         }
         out
     }
@@ -157,11 +191,19 @@ pub struct MarketMailbox {
 impl MarketMailbox {
     #[must_use]
     pub fn new(instruments: Vec<InstrumentId>) -> Arc<Self> {
-        Self::with_capacities(instruments, DEFAULT_MAILBOX_TRADE_CAPACITY, DEFAULT_MAILBOX_BAR_CAPACITY)
+        Self::with_capacities(
+            instruments,
+            DEFAULT_MAILBOX_TRADE_CAPACITY,
+            DEFAULT_MAILBOX_BAR_CAPACITY,
+        )
     }
 
     #[must_use]
-    pub fn with_capacities(instruments: Vec<InstrumentId>, trade_capacity: usize, bar_capacity: usize) -> Arc<Self> {
+    pub fn with_capacities(
+        instruments: Vec<InstrumentId>,
+        trade_capacity: usize,
+        bar_capacity: usize,
+    ) -> Arc<Self> {
         let n = instruments.len().max(1);
         Arc::new(Self {
             instruments,
@@ -184,20 +226,34 @@ impl MarketMailbox {
         })
     }
 
-    fn index(&self, id: InstrumentId) -> Option<usize> { self.instruments.iter().position(|x| *x == id) }
+    fn index(&self, id: InstrumentId) -> Option<usize> {
+        self.instruments.iter().position(|x| *x == id)
+    }
 
     pub fn push_quote(&self, quote: QuoteTick) -> bool {
-        let Some(idx) = self.index(quote.instrument_id) else { return false };
-        let conflated = self.inner.lock().unwrap().latest_quotes[idx].replace(quote).is_some();
-        if conflated { self.conflated_quotes.fetch_add(1, Ordering::Relaxed); }
+        let Some(idx) = self.index(quote.instrument_id) else {
+            return false;
+        };
+        let conflated = self.inner.lock().unwrap().latest_quotes[idx]
+            .replace(quote)
+            .is_some();
+        if conflated {
+            self.conflated_quotes.fetch_add(1, Ordering::Relaxed);
+        }
         self.notify.notify_one();
         conflated
     }
 
     pub fn push_book_deltas(&self, deltas: OrderBookDeltas) -> bool {
-        let Some(idx) = self.index(deltas.instrument_id) else { return false };
-        let conflated = self.inner.lock().unwrap().latest_books[idx].replace(Box::new(deltas)).is_some();
-        if conflated { self.conflated_books.fetch_add(1, Ordering::Relaxed); }
+        let Some(idx) = self.index(deltas.instrument_id) else {
+            return false;
+        };
+        let conflated = self.inner.lock().unwrap().latest_books[idx]
+            .replace(Box::new(deltas))
+            .is_some();
+        if conflated {
+            self.conflated_books.fetch_add(1, Ordering::Relaxed);
+        }
         self.notify.notify_one();
         conflated
     }
@@ -226,7 +282,9 @@ impl MarketMailbox {
             inner.trades.push_back(trade);
             full
         };
-        if dropped { self.dropped_trades.fetch_add(1, Ordering::Relaxed); }
+        if dropped {
+            self.dropped_trades.fetch_add(1, Ordering::Relaxed);
+        }
         self.notify.notify_one();
         dropped
     }
@@ -235,14 +293,18 @@ impl MarketMailbox {
         let dropped = {
             let mut inner = self.inner.lock().unwrap();
             if inner.bars.len() >= self.bar_capacity {
-                inner.gaps.push((bar.instrument_id(), InputGap::Bar(bar.bar_type)));
+                inner
+                    .gaps
+                    .push((bar.instrument_id(), InputGap::Bar(bar.bar_type)));
                 true
             } else {
                 inner.bars.push_back(bar);
                 false
             }
         };
-        if dropped { self.dropped_bars.fetch_add(1, Ordering::Relaxed); }
+        if dropped {
+            self.dropped_bars.fetch_add(1, Ordering::Relaxed);
+        }
         self.notify.notify_one();
         dropped
     }
@@ -252,9 +314,16 @@ impl MarketMailbox {
         let inner = &mut *guard;
         let mut any = false;
         for slot in &mut inner.latest_mark_funding {
-            if let Some(v) = slot.take() { batch.mark_funding.push(v); any = true; }
+            if let Some(v) = slot.take() {
+                batch.mark_funding.push(v);
+                any = true;
+            }
         }
-        for (snap_slot, quote_slot) in inner.latest_book_snapshots.iter_mut().zip(inner.latest_quotes.iter_mut()) {
+        for (snap_slot, quote_slot) in inner
+            .latest_book_snapshots
+            .iter_mut()
+            .zip(inner.latest_quotes.iter_mut())
+        {
             let quote = quote_slot.take();
             if let Some(s) = snap_slot.take() {
                 batch.book_snapshots.push(s);
@@ -268,14 +337,29 @@ impl MarketMailbox {
                 });
                 any = true;
             }
-            if let Some(q) = quote { batch.quotes.push(q); any = true; }
+            if let Some(q) = quote {
+                batch.quotes.push(q);
+                any = true;
+            }
         }
         for slot in &mut inner.latest_books {
-            if let Some(d) = slot.take() { batch.book_deltas.push(*d); any = true; }
+            if let Some(d) = slot.take() {
+                batch.book_deltas.push(*d);
+                any = true;
+            }
         }
-        if !inner.trades.is_empty() { batch.trades.extend(inner.trades.drain(..)); any = true; }
-        if !inner.bars.is_empty() { batch.bars.extend(inner.bars.drain(..)); any = true; }
-        if !inner.gaps.is_empty() { batch.gaps.append(&mut inner.gaps); any = true; }
+        if !inner.trades.is_empty() {
+            batch.trades.extend(inner.trades.drain(..));
+            any = true;
+        }
+        if !inner.bars.is_empty() {
+            batch.bars.extend(inner.bars.drain(..));
+            any = true;
+        }
+        if !inner.gaps.is_empty() {
+            batch.gaps.append(&mut inner.gaps);
+            any = true;
+        }
         any
     }
 
@@ -284,26 +368,45 @@ impl MarketMailbox {
         let mut inner = self.inner.lock().unwrap();
         inner.latest_quotes.iter_mut().for_each(|s| *s = None);
         inner.latest_books.iter_mut().for_each(|s| *s = None);
-        inner.latest_book_snapshots.iter_mut().for_each(|s| *s = None);
+        inner
+            .latest_book_snapshots
+            .iter_mut()
+            .for_each(|s| *s = None);
         inner.latest_mark_funding.iter_mut().for_each(|s| *s = None);
         inner.trades.clear();
         inner.gaps.clear();
     }
 
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> { self.notify.notified() }
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
 }
 
 /// Captures a top-N numeric L2 [`BookSnapshot`] directly from Nautilus [`Cache`].
 #[must_use]
 pub fn capture_book_snapshot(
-    cache: &Cache, instrument_id: InstrumentId, depth: usize, fallback_quote: Option<&QuoteTick>,
+    cache: &Cache,
+    instrument_id: InstrumentId,
+    depth: usize,
+    fallback_quote: Option<&QuoteTick>,
 ) -> Option<BookSnapshot> {
     let depth = depth.max(1);
     if let Some(book) = cache.order_book(&instrument_id) {
-        let bids: Vec<_> = book.bids(Some(depth)).map(|l| (l.price.value.as_f64(), l.size())).collect();
-        let asks: Vec<_> = book.asks(Some(depth)).map(|l| (l.price.value.as_f64(), l.size())).collect();
+        let bids: Vec<_> = book
+            .bids(Some(depth))
+            .map(|l| (l.price.value.as_f64(), l.size()))
+            .collect();
+        let asks: Vec<_> = book
+            .asks(Some(depth))
+            .map(|l| (l.price.value.as_f64(), l.size()))
+            .collect();
         if !bids.is_empty() || !asks.is_empty() {
-            return Some(BookSnapshot { instrument_id, bids, asks, ts_ms: book.ts_last.as_u64() / 1_000_000 });
+            return Some(BookSnapshot {
+                instrument_id,
+                bids,
+                asks,
+                ts_ms: book.ts_last.as_u64() / 1_000_000,
+            });
         }
     }
     fallback_quote.map(|q| BookSnapshot {
@@ -346,17 +449,43 @@ pub struct BacktestStepInput {
 pub type BacktestActionReceipt = Arc<std::sync::OnceLock<Result<(), CommandError>>>;
 
 #[derive(Clone, Debug)]
-#[expect(clippy::large_enum_variant, reason = "Keep buffered strategy commands source-compatible")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep buffered strategy commands source-compatible"
+)]
 pub enum BufferedStrategyCommand {
-    SubmitOrder { order: OrderAny, position_id: Option<PositionId>, params: Option<Params>, risk: Vec<ProposedRiskOrder> },
-    SubmitOrderList { orders: Vec<OrderAny>, position_id: Option<PositionId>, params: Option<Params>, risk: Vec<ProposedRiskOrder> },
-    CancelOrder { receipt: BacktestActionReceipt, instrument_id: InstrumentId, client_order_id: ClientOrderId },
-    CancelAllOrders { instrument_id: InstrumentId },
+    SubmitOrder {
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        params: Option<Params>,
+        risk: Vec<ProposedRiskOrder>,
+    },
+    SubmitOrderList {
+        orders: Vec<OrderAny>,
+        position_id: Option<PositionId>,
+        params: Option<Params>,
+        risk: Vec<ProposedRiskOrder>,
+    },
+    CancelOrder {
+        receipt: BacktestActionReceipt,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+    },
+    CancelAllOrders {
+        instrument_id: InstrumentId,
+    },
     CancelAllOwnedOrders,
-    Leased { lease: DispatchLease, command: Box<BufferedStrategyCommand> },
+    Leased {
+        lease: DispatchLease,
+        command: Box<BufferedStrategyCommand>,
+    },
     ModifyOrder {
-        receipt: BacktestActionReceipt, instrument_id: InstrumentId, client_order_id: ClientOrderId,
-        quantity: Option<Quantity>, price: Option<Price>, trigger_price: Option<Price>,
+        receipt: BacktestActionReceipt,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
     },
 }
 
@@ -367,34 +496,57 @@ pub struct BacktestStepOutput {
 }
 
 pub trait BacktestStepHandler: 'static {
-    fn warmup(&mut self, _data: &Data) -> io::Result<()> { Ok(()) }
-    fn open_trading_window(&mut self) -> io::Result<()> { Ok(()) }
+    fn warmup(&mut self, _data: &Data) -> io::Result<()> {
+        Ok(())
+    }
+    fn open_trading_window(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput;
-    fn on_step_with_cache(&mut self, input: BacktestStepInput, _cache: &Cache) -> BacktestStepOutput { self.on_step(input) }
-    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> { Vec::new() }
+    fn on_step_with_cache(
+        &mut self,
+        input: BacktestStepInput,
+        _cache: &Cache,
+    ) -> BacktestStepOutput {
+        self.on_step(input)
+    }
+    fn take_startup_commands(&mut self) -> Vec<BufferedStrategyCommand> {
+        Vec::new()
+    }
     fn on_finish(&mut self, _trailing_exec_events: Vec<StrategyExecutionEvent>) {}
     fn on_finish_with_context(
-        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, _trailing_rejections: Vec<BacktestCommandRejection>,
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        _trailing_rejections: Vec<BacktestCommandRejection>,
     ) {
         self.on_finish(trailing_exec_events);
     }
     fn on_finish_with_cache(
-        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>,
+        &mut self,
+        trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>,
         _cache: &Cache,
     ) -> Vec<BufferedStrategyCommand> {
         self.on_finish_with_context(trailing_exec_events, trailing_rejections);
         Vec::new()
     }
-    fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput { BacktestStepOutput::default() }
-    fn is_paused(&self) -> bool { false }
+    fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput {
+        BacktestStepOutput::default()
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
 }
 
 pub trait BacktestStepHandlerFactory: Send + 'static {
     fn build_on_engine_thread(
-        self: Box<Self>, cache_rc: Rc<RefCell<Cache>>,
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
     ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)>;
     fn build_on_engine_thread_with_stop_flag(
-        self: Box<Self>, cache_rc: Rc<RefCell<Cache>>, _stop_flag: Arc<AtomicBool>,
+        self: Box<Self>,
+        cache_rc: Rc<RefCell<Cache>>,
+        _stop_flag: Arc<AtomicBool>,
     ) -> io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
         self.build_on_engine_thread(cache_rc)
     }
@@ -420,12 +572,24 @@ impl fmt::Debug for BridgeTelemetry {
         f.debug_struct("BridgeTelemetry")
             .field("quotes_seen", &self.quotes_seen.load(Ordering::Relaxed))
             .field("trades_seen", &self.trades_seen.load(Ordering::Relaxed))
-            .field("book_deltas_seen", &self.book_deltas_seen.load(Ordering::Relaxed))
+            .field(
+                "book_deltas_seen",
+                &self.book_deltas_seen.load(Ordering::Relaxed),
+            )
             .field("bars_seen", &self.bars_seen.load(Ordering::Relaxed))
-            .field("market_events_dropped", &self.market_events_dropped.load(Ordering::Relaxed))
+            .field(
+                "market_events_dropped",
+                &self.market_events_dropped.load(Ordering::Relaxed),
+            )
             .field("bars_dropped", &self.bars_dropped.load(Ordering::Relaxed))
-            .field("execution_events_seen", &self.execution_events_seen.load(Ordering::Relaxed))
-            .field("pending_unsubmitted_commands", &self.pending_unsubmitted_commands.load(Ordering::Relaxed))
+            .field(
+                "execution_events_seen",
+                &self.execution_events_seen.load(Ordering::Relaxed),
+            )
+            .field(
+                "pending_unsubmitted_commands",
+                &self.pending_unsubmitted_commands.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -485,59 +649,119 @@ impl fmt::Debug for VeloStrategyBridge {
 impl VeloStrategyBridge {
     #[must_use]
     pub fn new_live(
-        strategy_id: StrategyId, subscriptions: BridgeSubscriptions, mailbox: Arc<MarketMailbox>,
-        exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>, waiters: BridgeLiveWaiters,
-        risk_gate: RiskAdmissionGate, telemetry: BridgeTelemetry,
+        strategy_id: StrategyId,
+        subscriptions: BridgeSubscriptions,
+        mailbox: Arc<MarketMailbox>,
+        exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
+        waiters: BridgeLiveWaiters,
+        risk_gate: RiskAdmissionGate,
+        telemetry: BridgeTelemetry,
     ) -> Self {
-        let config = StrategyConfig { strategy_id: Some(strategy_id), order_id_tag: None, ..StrategyConfig::default() };
+        let config = StrategyConfig {
+            strategy_id: Some(strategy_id),
+            order_id_tag: None,
+            ..StrategyConfig::default()
+        };
         Self {
-            core: StrategyCore::new(config), strategy_id, subscriptions, warming_up: false, started: false,
-            mode: BridgeMode::Live { mailbox, exec_tx, waiters }, risk_gate, telemetry,
-            mark_funding_state: HashMap::new(), pending_backtest_mark_funding: HashMap::new(),
+            core: StrategyCore::new(config),
+            strategy_id,
+            subscriptions,
+            warming_up: false,
+            started: false,
+            mode: BridgeMode::Live {
+                mailbox,
+                exec_tx,
+                waiters,
+            },
+            risk_gate,
+            telemetry,
+            mark_funding_state: HashMap::new(),
+            pending_backtest_mark_funding: HashMap::new(),
         }
     }
 
     #[must_use]
     pub fn new_backtest(
-        strategy_id: StrategyId, subscriptions: BridgeSubscriptions, handler: Box<dyn BacktestStepHandler>,
-        latency_ms: u64, risk_gate: RiskAdmissionGate, telemetry: BridgeTelemetry,
+        strategy_id: StrategyId,
+        subscriptions: BridgeSubscriptions,
+        handler: Box<dyn BacktestStepHandler>,
+        latency_ms: u64,
+        risk_gate: RiskAdmissionGate,
+        telemetry: BridgeTelemetry,
     ) -> Self {
-        let config = StrategyConfig { strategy_id: Some(strategy_id), order_id_tag: None, ..StrategyConfig::default() };
+        let config = StrategyConfig {
+            strategy_id: Some(strategy_id),
+            order_id_tag: None,
+            ..StrategyConfig::default()
+        };
         Self {
-            core: StrategyCore::new(config), strategy_id, subscriptions, warming_up: false, started: false,
+            core: StrategyCore::new(config),
+            strategy_id,
+            subscriptions,
+            warming_up: false,
+            started: false,
             mode: BridgeMode::Backtest {
-                handler, startup_decision: Some(UnixNanos::default()), latency_ns: latency_ms.saturating_mul(1_000_000),
-                next_timer_ns: None, next_frame_buffer: VecDeque::new(), pending_deltas: Box::default(),
-                quote_frames: VecDeque::new(), pending_exec_events: Vec::new(),
-                pending_command_rejections: Vec::new(), faulted: false,
+                handler,
+                startup_decision: Some(UnixNanos::default()),
+                latency_ns: latency_ms.saturating_mul(1_000_000),
+                next_timer_ns: None,
+                next_frame_buffer: VecDeque::new(),
+                pending_deltas: Box::default(),
+                quote_frames: VecDeque::new(),
+                pending_exec_events: Vec::new(),
+                pending_command_rejections: Vec::new(),
+                faulted: false,
             },
-            risk_gate, telemetry, mark_funding_state: HashMap::new(), pending_backtest_mark_funding: HashMap::new(),
+            risk_gate,
+            telemetry,
+            mark_funding_state: HashMap::new(),
+            pending_backtest_mark_funding: HashMap::new(),
         }
     }
 
     #[must_use]
-    pub const fn strategy_id(&self) -> StrategyId { self.strategy_id }
+    pub const fn strategy_id(&self) -> StrategyId {
+        self.strategy_id
+    }
 
-    fn should_log_drop(count: u64) -> bool { count == 1 || count.is_power_of_two() || count.is_multiple_of(1_000) }
+    fn should_log_drop(count: u64) -> bool {
+        count == 1 || count.is_power_of_two() || count.is_multiple_of(1_000)
+    }
 
     fn record_market_event_drop(&self, kind: &'static str) {
-        let total = self.telemetry.market_events_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = self
+            .telemetry
+            .market_events_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         if Self::should_log_drop(total) {
-            eprintln!("velod bridge: strategy {} dropped {kind} due to backpressure (market_events_dropped={total})", self.strategy_id);
+            eprintln!(
+                "velod bridge: strategy {} dropped {kind} due to backpressure (market_events_dropped={total})",
+                self.strategy_id
+            );
         }
     }
 
     fn record_bar_drop(&self) {
         let bars = self.telemetry.bars_dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        let total = self.telemetry.market_events_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = self
+            .telemetry
+            .market_events_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
         if Self::should_log_drop(bars) {
-            eprintln!("velod bridge: strategy {} dropped closed bar due to backpressure (bars_dropped={bars}, market_events_dropped={total})", self.strategy_id);
+            eprintln!(
+                "velod bridge: strategy {} dropped closed bar due to backpressure (bars_dropped={bars}, market_events_dropped={total})",
+                self.strategy_id
+            );
         }
     }
 
     pub(crate) fn warmup(&mut self, data: &[Data]) -> io::Result<()> {
         self.warming_up = true;
-        let BridgeMode::Backtest { handler, .. } = &mut self.mode else { unreachable!() };
+        let BridgeMode::Backtest { handler, .. } = &mut self.mode else {
+            unreachable!()
+        };
         let sub = &self.subscriptions;
         for event in data {
             let subscribed = match event {
@@ -547,7 +771,9 @@ impl VeloStrategyBridge {
                 Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
                 _ => false,
             };
-            if subscribed { handler.warmup(event)?; }
+            if subscribed {
+                handler.warmup(event)?;
+            }
         }
         Ok(())
     }
@@ -563,7 +789,12 @@ impl VeloStrategyBridge {
     }
 
     pub(crate) fn start_handler_at(&mut self, start: UnixNanos) -> io::Result<()> {
-        if let BridgeMode::Backtest { handler, startup_decision, .. } = &mut self.mode {
+        if let BridgeMode::Backtest {
+            handler,
+            startup_decision,
+            ..
+        } = &mut self.mode
+        {
             handler.open_trading_window()?;
             *startup_decision = Some(start);
         }
@@ -571,10 +802,20 @@ impl VeloStrategyBridge {
     }
 
     pub(crate) fn stage_quote_frames(&mut self, frames: &[(InstrumentId, u64)]) {
-        if let BridgeMode::Backtest { quote_frames, pending_deltas, .. } = &mut self.mode {
+        if let BridgeMode::Backtest {
+            quote_frames,
+            pending_deltas,
+            ..
+        } = &mut self.mode
+        {
             pending_deltas.clear();
             quote_frames.clear();
-            quote_frames.extend(frames.iter().copied().filter(|(id, _)| self.subscriptions.contains_instrument(*id)));
+            quote_frames.extend(
+                frames
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| self.subscriptions.contains_instrument(*id)),
+            );
         }
     }
 
@@ -591,12 +832,18 @@ impl VeloStrategyBridge {
 
     fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
         self.subscriptions.contains_instrument(id)
-            && DataActorNative::cache_rc(self).borrow().order(&cid)
+            && DataActorNative::cache_rc(self)
+                .borrow()
+                .order(&cid)
                 .is_some_and(|o| o.instrument_id() == id && o.strategy_id() == self.strategy_id)
     }
 
     pub fn submit_strategy_order_ff(
-        &mut self, order: OrderAny, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<()> {
         let cid = order.client_order_id();
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
@@ -607,61 +854,114 @@ impl VeloStrategyBridge {
     }
 
     pub fn submit_strategy_order_list_ff(
-        &mut self, orders: Vec<OrderAny>, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        orders: Vec<OrderAny>,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<()> {
         let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
-        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
-            for cid in &cids { self.risk_gate.release(cid); }
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
+        {
+            for cid in &cids {
+                self.risk_gate.release(cid);
+            }
             return Err(err);
         }
         Ok(())
     }
 
     pub fn cancel_strategy_order_ff(
-        &mut self, instrument_id: InstrumentId, client_order_id: ClientOrderId, client_id: Option<ClientId>,
+        &mut self,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         Strategy::cancel_order(self, client_order_id, client_id, None)
     }
 
     pub fn cancel_strategy_orders_ff(
-        &mut self, instrument_id: InstrumentId, client_order_ids: Vec<ClientOrderId>, client_id: Option<ClientId>,
+        &mut self,
+        instrument_id: InstrumentId,
+        client_order_ids: Vec<ClientOrderId>,
+        client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        if client_order_ids.is_empty() { return Ok(()); }
+        if client_order_ids.is_empty() {
+            return Ok(());
+        }
         for &cid in &client_order_ids {
-            anyhow::ensure!(self.owns_order(instrument_id, cid), "Order outside the strategy binding");
+            anyhow::ensure!(
+                self.owns_order(instrument_id, cid),
+                "Order outside the strategy binding"
+            );
         }
         Strategy::cancel_orders(self, client_order_ids, client_id, None)
     }
 
     pub fn modify_strategy_order_ff(
-        &mut self, instrument_id: InstrumentId, update: BatchModifyOrder,
-        client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        instrument_id: InstrumentId,
+        update: BatchModifyOrder,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<()> {
         let (client_order_id, quantity, price, trigger_price) = update;
-        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
-        Strategy::modify_order(self, client_order_id, quantity, price, trigger_price, client_id, params)
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
+        Strategy::modify_order(
+            self,
+            client_order_id,
+            quantity,
+            price,
+            trigger_price,
+            client_id,
+            params,
+        )
     }
 
     pub fn modify_strategy_orders_ff(
-        &mut self, instrument_id: InstrumentId, updates: Vec<BatchModifyOrder>,
-        client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        instrument_id: InstrumentId,
+        updates: Vec<BatchModifyOrder>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<()> {
-        if updates.is_empty() { return Ok(()); }
+        if updates.is_empty() {
+            return Ok(());
+        }
         for &(cid, ..) in &updates {
-            anyhow::ensure!(self.owns_order(instrument_id, cid), "Order outside the strategy binding");
+            anyhow::ensure!(
+                self.owns_order(instrument_id, cid),
+                "Order outside the strategy binding"
+            );
         }
         Strategy::modify_orders(self, updates, client_id, params)
     }
 
     pub fn submit_strategy_order(
-        &mut self, order: OrderAny, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<oneshot::Receiver<ManualOrderAck>> {
         let cid = order.client_order_id();
         let waiters = self.live_waiters("submit_strategy_order")?;
         let rx = waiters.register_order(cid);
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
-            waiters.resolve_order(&cid, ManualOrderAck::Denied { client_order_id: cid, reason: err.to_string() });
+            waiters.resolve_order(
+                &cid,
+                ManualOrderAck::Denied {
+                    client_order_id: cid,
+                    reason: err.to_string(),
+                },
+            );
             self.risk_gate.release(&cid);
             return Err(err);
         }
@@ -669,14 +969,28 @@ impl VeloStrategyBridge {
     }
 
     pub fn submit_strategy_order_list(
-        &mut self, orders: Vec<OrderAny>, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+        &mut self,
+        orders: Vec<OrderAny>,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
     ) -> anyhow::Result<Vec<(ClientOrderId, oneshot::Receiver<ManualOrderAck>)>> {
         let waiters = self.live_waiters("submit_strategy_order_list")?;
         let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
-        let receivers = cids.iter().map(|&cid| (cid, waiters.register_order(cid))).collect();
-        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
+        let receivers = cids
+            .iter()
+            .map(|&cid| (cid, waiters.register_order(cid)))
+            .collect();
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
+        {
             for cid in &cids {
-                waiters.resolve_order(cid, ManualOrderAck::Denied { client_order_id: *cid, reason: err.to_string() });
+                waiters.resolve_order(
+                    cid,
+                    ManualOrderAck::Denied {
+                        client_order_id: *cid,
+                        reason: err.to_string(),
+                    },
+                );
                 self.risk_gate.release(cid);
             }
             return Err(err);
@@ -685,21 +999,37 @@ impl VeloStrategyBridge {
     }
 
     pub fn cancel_strategy_order(
-        &mut self, instrument_id: InstrumentId, client_order_id: ClientOrderId, client_id: Option<ClientId>,
+        &mut self,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        client_id: Option<ClientId>,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let waiters = self.live_waiters("cancel_strategy_order")?;
-        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.register_cancel(client_order_id);
         Strategy::cancel_order(self, client_order_id, client_id, None)?;
         Ok(rx)
     }
 
-    pub fn cancel_all_strategy_orders(&mut self, instrument_id: InstrumentId, client_id: Option<ClientId>) -> anyhow::Result<()> {
-        anyhow::ensure!(self.subscriptions.contains_instrument(instrument_id), "Instrument outside the strategy binding");
+    pub fn cancel_all_strategy_orders(
+        &mut self,
+        instrument_id: InstrumentId,
+        client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.subscriptions.contains_instrument(instrument_id),
+            "Instrument outside the strategy binding"
+        );
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None)
     }
 
-    pub fn cancel_all_owned_strategy_orders(&mut self, client_id: Option<ClientId>) -> anyhow::Result<()> {
+    pub fn cancel_all_owned_strategy_orders(
+        &mut self,
+        client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
         for inst in self.subscriptions.all_instruments() {
             Strategy::cancel_all_orders(self, inst, None, client_id, true, None)?;
         }
@@ -707,13 +1037,29 @@ impl VeloStrategyBridge {
     }
 
     pub fn modify_strategy_order(
-        &mut self, instrument_id: InstrumentId, client_order_id: ClientOrderId,
-        quantity: Option<Quantity>, price: Option<Price>, trigger_price: Option<Price>, client_id: Option<ClientId>,
+        &mut self,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        client_id: Option<ClientId>,
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let waiters = self.live_waiters("modify_strategy_order")?;
-        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
+        anyhow::ensure!(
+            self.owns_order(instrument_id, client_order_id),
+            "Order outside the strategy binding"
+        );
         let rx = waiters.try_register_modify(client_order_id)?;
-        if let Err(err) = Strategy::modify_order(self, client_order_id, quantity, price, trigger_price, client_id, None) {
+        if let Err(err) = Strategy::modify_order(
+            self,
+            client_order_id,
+            quantity,
+            price,
+            trigger_price,
+            client_id,
+            None,
+        ) {
             waiters.cancel_modify(&client_order_id);
             return Err(err);
         }
@@ -721,24 +1067,40 @@ impl VeloStrategyBridge {
     }
 
     fn dispatch_backtest_action(
-        &mut self, id: InstrumentId, cid: ClientOrderId, pending_event: fn(&OrderEventAny) -> bool,
+        &mut self,
+        id: InstrumentId,
+        cid: ClientOrderId,
+        pending_event: fn(&OrderEventAny) -> bool,
         dispatch: impl FnOnce(&mut Self) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         if !self.owns_order(id, cid) {
-            return Err(CommandError::new("order_not_owned", "Order outside the strategy binding"));
+            return Err(CommandError::new(
+                "order_not_owned",
+                "Order outside the strategy binding",
+            ));
         }
         let cache = DataActorNative::cache_rc(self);
         let event_index = {
             let c = cache.borrow();
-            let order = c.order(&cid).filter(|o| !o.is_closed() && !o.is_pending_cancel())
-                .ok_or_else(|| CommandError::new("order_not_open", "Order is closed or pending cancel"))?;
+            let order = c
+                .order(&cid)
+                .filter(|o| !o.is_closed() && !o.is_pending_cancel())
+                .ok_or_else(|| {
+                    CommandError::new("order_not_open", "Order is closed or pending cancel")
+                })?;
             (!order.is_active_local()).then(|| order.event_count())
         };
         dispatch(self)?;
         if let Some(index) = event_index
-            && !cache.borrow().order(&cid).is_some_and(|o| o.events().get(index).is_some_and(|ev| pending_event(ev)))
+            && !cache
+                .borrow()
+                .order(&cid)
+                .is_some_and(|o| o.events().get(index).is_some_and(|ev| pending_event(ev)))
         {
-            return Err(CommandError::new("order_not_open", "Order transition did not dispatch"));
+            return Err(CommandError::new(
+                "order_not_open",
+                "Order transition did not dispatch",
+            ));
         }
         Ok(())
     }
@@ -751,28 +1113,55 @@ impl VeloStrategyBridge {
     }
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
-        if !self.risk_gate.has_global_event_sync() { self.risk_gate.release(client_order_id); }
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.release(client_order_id);
+        }
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify(
                 client_order_id,
-                ManualActionAck::Rejected("Order reached terminal state while modify was pending".to_owned()),
+                ManualActionAck::Rejected(
+                    "Order reached terminal state while modify was pending".to_owned(),
+                ),
             );
         }
     }
 
     fn push_execution_event(&mut self, event: StrategyExecutionEvent) {
-        if !self.should_deliver_execution_event() { return; }
-        self.telemetry.execution_events_seen.fetch_add(1, Ordering::Relaxed);
+        if !self.should_deliver_execution_event() {
+            return;
+        }
+        self.telemetry
+            .execution_events_seen
+            .fetch_add(1, Ordering::Relaxed);
         match &mut self.mode {
-            BridgeMode::Live { exec_tx, .. } => { let _ = exec_tx.send(event); }
-            BridgeMode::Backtest { pending_exec_events, faulted: false, .. } => pending_exec_events.push(event),
+            BridgeMode::Live { exec_tx, .. } => {
+                let _ = exec_tx.send(event);
+            }
+            BridgeMode::Backtest {
+                pending_exec_events,
+                faulted: false,
+                ..
+            } => pending_exec_events.push(event),
             BridgeMode::Backtest { .. } => {}
         }
     }
 
-    fn push_backtest_rejection(&mut self, instrument_id: InstrumentId, client_order_ids: Vec<ClientOrderId>, error: CommandError) {
-        if let BridgeMode::Backtest { pending_command_rejections, .. } = &mut self.mode {
-            pending_command_rejections.push(BacktestCommandRejection { instrument_id, client_order_ids, error });
+    fn push_backtest_rejection(
+        &mut self,
+        instrument_id: InstrumentId,
+        client_order_ids: Vec<ClientOrderId>,
+        error: CommandError,
+    ) {
+        if let BridgeMode::Backtest {
+            pending_command_rejections,
+            ..
+        } = &mut self.mode
+        {
+            pending_command_rejections.push(BacktestCommandRejection {
+                instrument_id,
+                client_order_ids,
+                error,
+            });
         }
     }
 
@@ -783,74 +1172,145 @@ impl VeloStrategyBridge {
 
     fn drain_committed_startup_commands(&mut self) {
         let (decision, commands) = match &mut self.mode {
-            BridgeMode::Backtest { handler, startup_decision, faulted: false, .. } => {
-                let Some(d) = startup_decision.take() else { return };
+            BridgeMode::Backtest {
+                handler,
+                startup_decision,
+                faulted: false,
+                ..
+            } => {
+                let Some(d) = startup_decision.take() else {
+                    return;
+                };
                 (d, handler.take_startup_commands())
             }
             _ => return,
         };
         if !commands.is_empty() {
-            self.enqueue_backtest_output(decision.as_u64(), BacktestStepOutput { commands, faulted: None });
+            self.enqueue_backtest_output(
+                decision.as_u64(),
+                BacktestStepOutput {
+                    commands,
+                    faulted: None,
+                },
+            );
         }
     }
 
     /// Phase A (`BridgeMode::Backtest`): flushes eligible commands from `next_frame_buffer`.
     fn flush_backtest_next_frame_buffer(&mut self, current_ts_ns: u64) {
         self.drain_committed_startup_commands();
-        if self.is_backtest_paused() { return; }
+        if self.is_backtest_paused() {
+            return;
+        }
         let mut due = Vec::new();
-        if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
-            while next_frame_buffer.front().is_some_and(|f| f.eligible_ts_ns <= current_ts_ns) {
+        if let BridgeMode::Backtest {
+            next_frame_buffer, ..
+        } = &mut self.mode
+        {
+            while next_frame_buffer
+                .front()
+                .is_some_and(|f| f.eligible_ts_ns <= current_ts_ns)
+            {
                 due.push(next_frame_buffer.pop_front().unwrap().command);
             }
-            self.telemetry.pending_unsubmitted_commands.store(next_frame_buffer.len() as u64, Ordering::Relaxed);
+            self.telemetry
+                .pending_unsubmitted_commands
+                .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
         for cmd in due {
             let (lease, cmd) = match cmd {
                 BufferedStrategyCommand::Leased { lease, command } => (Some(lease), *command),
                 other => (None, other),
             };
-            if let Some(lease) = lease && !lease.valid(current_ts_ns) {
+            if let Some(lease) = lease
+                && !lease.valid(current_ts_ns)
+            {
                 let (inst, cids) = match &cmd {
-                    BufferedStrategyCommand::SubmitOrder { order, .. } => (order.instrument_id(), vec![order.client_order_id()]),
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                        (order.instrument_id(), vec![order.client_order_id()])
+                    }
                     BufferedStrategyCommand::SubmitOrderList { orders, .. } => (
-                        orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                        orders
+                            .first()
+                            .map_or(self.subscriptions.instrument_id, Order::instrument_id),
                         orders.iter().map(Order::client_order_id).collect(),
                     ),
                     _ => (self.subscriptions.instrument_id, Vec::new()),
                 };
-                for cid in &cids { self.risk_gate.release(cid); }
+                for cid in &cids {
+                    self.risk_gate.release(cid);
+                }
                 if !cids.is_empty() {
-                    self.push_backtest_rejection(inst, cids, CommandError::new("stale_dependency", "Input lease expired before dispatch"));
+                    self.push_backtest_rejection(
+                        inst,
+                        cids,
+                        CommandError::new(
+                            "stale_dependency",
+                            "Input lease expired before dispatch",
+                        ),
+                    );
                 }
                 continue;
             }
             match cmd {
                 BufferedStrategyCommand::Leased { .. } => unreachable!(),
-                BufferedStrategyCommand::SubmitOrder { order, position_id, params, .. } => {
+                BufferedStrategyCommand::SubmitOrder {
+                    order,
+                    position_id,
+                    params,
+                    ..
+                } => {
                     let (inst, cid) = (order.instrument_id(), order.client_order_id());
-                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
+                    if let Err(err) = Strategy::submit_order(self, order, position_id, None, params)
+                    {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);
-                        self.push_backtest_rejection(inst, vec![cid], CommandError::new("order_submit_failed", err.to_string()));
+                        self.push_backtest_rejection(
+                            inst,
+                            vec![cid],
+                            CommandError::new("order_submit_failed", err.to_string()),
+                        );
                     }
                 }
-                BufferedStrategyCommand::SubmitOrderList { orders, position_id, params, .. } => {
-                    let inst = orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id);
-                    let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
-                    if let Err(err) = Strategy::submit_order_list(self, orders, position_id, None, params) {
+                BufferedStrategyCommand::SubmitOrderList {
+                    orders,
+                    position_id,
+                    params,
+                    ..
+                } => {
+                    let inst = orders
+                        .first()
+                        .map_or(self.subscriptions.instrument_id, Order::instrument_id);
+                    let cids: Vec<ClientOrderId> =
+                        orders.iter().map(Order::client_order_id).collect();
+                    if let Err(err) =
+                        Strategy::submit_order_list(self, orders, position_id, None, params)
+                    {
                         eprintln!("velod bridge: backtest submit_order_list failed: {err}");
-                        for cid in &cids { self.risk_gate.release(cid); }
-                        self.push_backtest_rejection(inst, cids, CommandError::new("order_submit_failed", err.to_string()));
+                        for cid in &cids {
+                            self.risk_gate.release(cid);
+                        }
+                        self.push_backtest_rejection(
+                            inst,
+                            cids,
+                            CommandError::new("order_submit_failed", err.to_string()),
+                        );
                     }
                 }
-                BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, receipt } => {
+                BufferedStrategyCommand::CancelOrder {
+                    instrument_id,
+                    client_order_id,
+                    receipt,
+                } => {
                     receipt.get_or_init(|| {
                         self.dispatch_backtest_action(
-                            instrument_id, client_order_id,
+                            instrument_id,
+                            client_order_id,
                             |e| matches!(e, OrderEventAny::PendingCancel(_)),
-                            |b| Strategy::cancel_order(b, client_order_id, None, None)
-                                .map_err(|e| CommandError::new("cancel_failed", e.to_string())),
+                            |b| {
+                                Strategy::cancel_order(b, client_order_id, None, None)
+                                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))
+                            },
                         )
                     });
                 }
@@ -858,7 +1318,9 @@ impl VeloStrategyBridge {
                     if self.subscriptions.contains_instrument(instrument_id)
                         && let Err(err) = self.cancel_all_strategy_orders(instrument_id, None)
                     {
-                        eprintln!("velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}");
+                        eprintln!(
+                            "velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}"
+                        );
                     }
                 }
                 BufferedStrategyCommand::CancelAllOwnedOrders => {
@@ -866,13 +1328,31 @@ impl VeloStrategyBridge {
                         eprintln!("velod bridge: backtest cancel_all_owned_orders failed: {err}");
                     }
                 }
-                BufferedStrategyCommand::ModifyOrder { instrument_id, client_order_id, receipt, quantity, price, trigger_price } => {
+                BufferedStrategyCommand::ModifyOrder {
+                    instrument_id,
+                    client_order_id,
+                    receipt,
+                    quantity,
+                    price,
+                    trigger_price,
+                } => {
                     receipt.get_or_init(|| {
                         self.dispatch_backtest_action(
-                            instrument_id, client_order_id,
+                            instrument_id,
+                            client_order_id,
                             |e| matches!(e, OrderEventAny::PendingUpdate(_)),
-                            |b| Strategy::modify_order(b, client_order_id, quantity, price, trigger_price, None, None)
-                                .map_err(|e| CommandError::new("amend_failed", e.to_string())),
+                            |b| {
+                                Strategy::modify_order(
+                                    b,
+                                    client_order_id,
+                                    quantity,
+                                    price,
+                                    trigger_price,
+                                    None,
+                                    None,
+                                )
+                                .map_err(|e| CommandError::new("amend_failed", e.to_string()))
+                            },
                         )
                     });
                 }
@@ -884,17 +1364,33 @@ impl VeloStrategyBridge {
     fn enqueue_backtest_output(&mut self, frame_ts_ns: u64, output: BacktestStepOutput) {
         if let Some(err) = output.faulted {
             *self.telemetry.fault.lock().unwrap() = Some(err);
-            if let BridgeMode::Backtest { faulted, pending_deltas, pending_exec_events, pending_command_rejections, .. } = &mut self.mode {
+            if let BridgeMode::Backtest {
+                faulted,
+                pending_deltas,
+                pending_exec_events,
+                pending_command_rejections,
+                ..
+            } = &mut self.mode
+            {
                 *faulted = true;
                 pending_deltas.clear();
                 pending_exec_events.clear();
                 pending_command_rejections.clear();
             }
             self.release_buffered_backtest_reservations();
-            self.telemetry.pending_unsubmitted_commands.store(0, Ordering::Relaxed);
+            self.telemetry
+                .pending_unsubmitted_commands
+                .store(0, Ordering::Relaxed);
             return;
         }
-        let BridgeMode::Backtest { latency_ns, faulted: false, .. } = &self.mode else { return };
+        let BridgeMode::Backtest {
+            latency_ns,
+            faulted: false,
+            ..
+        } = &self.mode
+        else {
+            return;
+        };
         let eligible_ts_ns = eligible_at(frame_ts_ns, *latency_ns);
         for cmd in output.commands {
             let inner = match &cmd {
@@ -902,53 +1398,94 @@ impl VeloStrategyBridge {
                 other => other,
             };
             let (risk_check, cmd_inst, cmd_cids) = match inner {
-                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
-                    (self.risk_gate.admit(risk), order.instrument_id(), vec![order.client_order_id()])
-                }
+                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => (
+                    self.risk_gate.admit(risk),
+                    order.instrument_id(),
+                    vec![order.client_order_id()],
+                ),
                 BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => (
                     self.risk_gate.admit(risk),
-                    orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                    orders
+                        .first()
+                        .map_or(self.subscriptions.instrument_id, Order::instrument_id),
                     orders.iter().map(Order::client_order_id).collect(),
                 ),
-                BufferedStrategyCommand::ModifyOrder { instrument_id, client_order_id, price, quantity, .. } => (
-                    self.risk_gate.admit_amend(client_order_id, *price, quantity.map(|q| q.as_decimal()), None),
+                BufferedStrategyCommand::ModifyOrder {
+                    instrument_id,
+                    client_order_id,
+                    price,
+                    quantity,
+                    ..
+                } => (
+                    self.risk_gate.admit_amend(
+                        client_order_id,
+                        *price,
+                        quantity.map(|q| q.as_decimal()),
+                        None,
+                    ),
                     *instrument_id,
                     vec![*client_order_id],
                 ),
-                BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, .. } => {
-                    (self.risk_gate.admit_cancel(1), *instrument_id, vec![*client_order_id])
-                }
+                BufferedStrategyCommand::CancelOrder {
+                    instrument_id,
+                    client_order_id,
+                    ..
+                } => (
+                    self.risk_gate.admit_cancel(1),
+                    *instrument_id,
+                    vec![*client_order_id],
+                ),
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
                     (self.risk_gate.admit_cancel(1), *instrument_id, Vec::new())
                 }
-                BufferedStrategyCommand::CancelAllOwnedOrders => {
-                    (self.risk_gate.admit_cancel(1), self.subscriptions.instrument_id, Vec::new())
-                }
+                BufferedStrategyCommand::CancelAllOwnedOrders => (
+                    self.risk_gate.admit_cancel(1),
+                    self.subscriptions.instrument_id,
+                    Vec::new(),
+                ),
                 _ => (Ok(()), self.subscriptions.instrument_id, Vec::new()),
             };
             if let Err(err) = risk_check {
-                eprintln!("velod bridge: backtest strategy {} command denied by RiskAdmissionGate: {}", self.strategy_id, err.message);
+                eprintln!(
+                    "velod bridge: backtest strategy {} command denied by RiskAdmissionGate: {}",
+                    self.strategy_id, err.message
+                );
                 self.push_backtest_rejection(cmd_inst, cmd_cids, err);
                 continue;
             }
-            if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
-                next_frame_buffer.push_back(ScheduledCommand { eligible_ts_ns, command: cmd });
-                self.telemetry.pending_unsubmitted_commands.store(next_frame_buffer.len() as u64, Ordering::Relaxed);
+            if let BridgeMode::Backtest {
+                next_frame_buffer, ..
+            } = &mut self.mode
+            {
+                next_frame_buffer.push_back(ScheduledCommand {
+                    eligible_ts_ns,
+                    command: cmd,
+                });
+                self.telemetry
+                    .pending_unsubmitted_commands
+                    .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
             }
         }
     }
 
     fn release_buffered_backtest_reservations(&mut self) {
-        if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
+        if let BridgeMode::Backtest {
+            next_frame_buffer, ..
+        } = &mut self.mode
+        {
             for scheduled in next_frame_buffer.drain(..) {
                 let inner = match scheduled.command {
                     BufferedStrategyCommand::Leased { command, .. } => *command,
                     other => other,
                 };
                 match inner {
-                    BufferedStrategyCommand::SubmitOrder { order, .. } => self.risk_gate.release(&order.client_order_id()),
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                        self.risk_gate.release(&order.client_order_id())
+                    }
                     BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
-                        for o in orders { self.risk_gate.release(&o.client_order_id()); }
+                        for o in orders {
+                            self.risk_gate.release(&o.client_order_id());
+                        }
                     }
                     _ => {}
                 }
@@ -958,11 +1495,20 @@ impl VeloStrategyBridge {
 
     pub fn finish_unstarted_backtest(&mut self) {
         self.release_buffered_backtest_reservations();
-        if let BridgeMode::Backtest { handler, pending_exec_events, pending_command_rejections, faulted, .. } = &mut self.mode {
+        if let BridgeMode::Backtest {
+            handler,
+            pending_exec_events,
+            pending_command_rejections,
+            faulted,
+            ..
+        } = &mut self.mode
+        {
             let _ = handler.take_startup_commands();
             let trailing = std::mem::take(pending_exec_events);
             let rejections = std::mem::take(pending_command_rejections);
-            if !*faulted { handler.on_finish_with_context(trailing, rejections); }
+            if !*faulted {
+                handler.on_finish_with_context(trailing, rejections);
+            }
             *faulted = true;
         }
     }
@@ -971,7 +1517,11 @@ impl VeloStrategyBridge {
         self.drain_committed_startup_commands();
         let cache_rc = self.core.cache_rc();
         let output = match &mut self.mode {
-            BridgeMode::Backtest { handler, faulted: false, .. } => handler.poll_controls(&cache_rc.borrow(), ts_ns),
+            BridgeMode::Backtest {
+                handler,
+                faulted: false,
+                ..
+            } => handler.poll_controls(&cache_rc.borrow(), ts_ns),
             _ => return,
         };
         if !output.commands.is_empty() || output.faulted.is_some() {
@@ -979,12 +1529,16 @@ impl VeloStrategyBridge {
         }
     }
 
-    pub fn detach_backtest(&mut self) { self.finish_unstarted_backtest(); }
+    pub fn detach_backtest(&mut self) {
+        self.finish_unstarted_backtest();
+    }
 
     fn maybe_backtest_timer(&mut self, ts_ns: u64) -> Option<u64> {
         let interval_ms = self.subscriptions.timer_ms.filter(|&ms| ms > 0)?;
         let interval_ns = interval_ms.saturating_mul(1_000_000);
-        let BridgeMode::Backtest { next_timer_ns, .. } = &mut self.mode else { return None };
+        let BridgeMode::Backtest { next_timer_ns, .. } = &mut self.mode else {
+            return None;
+        };
         if next_timer_ns.is_none_or(|due| ts_ns >= due) {
             *next_timer_ns = Some(ts_ns.saturating_add(interval_ns));
             Some(ts_ns / 1_000_000)
@@ -994,31 +1548,58 @@ impl VeloStrategyBridge {
     }
 
     fn flush_pending_backtest_mark_funding(&mut self) {
-        if self.pending_backtest_mark_funding.is_empty() { return; }
-        let pending: Vec<MarkFundingEvent> = self.pending_backtest_mark_funding.drain().map(|(_, ev)| ev).collect();
+        if self.pending_backtest_mark_funding.is_empty() {
+            return;
+        }
+        let pending: Vec<MarkFundingEvent> = self
+            .pending_backtest_mark_funding
+            .drain()
+            .map(|(_, ev)| ev)
+            .collect();
         for ev in pending {
             self.dispatch_backtest_step_raw(ev.ts_event_ns, |_, i| i.mark_funding = Some(ev));
         }
     }
 
-    fn dispatch_backtest_step(&mut self, ts_ns: u64, populate: impl FnOnce(&Cache, &mut BacktestStepInput)) {
+    fn dispatch_backtest_step(
+        &mut self,
+        ts_ns: u64,
+        populate: impl FnOnce(&Cache, &mut BacktestStepInput),
+    ) {
         self.flush_pending_backtest_mark_funding();
         self.dispatch_backtest_step_raw(ts_ns, populate);
     }
 
-    fn dispatch_backtest_step_raw(&mut self, ts_ns: u64, populate: impl FnOnce(&Cache, &mut BacktestStepInput)) {
-        if !self.should_deliver_execution_event() { return; }
+    fn dispatch_backtest_step_raw(
+        &mut self,
+        ts_ns: u64,
+        populate: impl FnOnce(&Cache, &mut BacktestStepInput),
+    ) {
+        if !self.should_deliver_execution_event() {
+            return;
+        }
         self.drain_committed_startup_commands();
         let timer_now_ms = self.maybe_backtest_timer(ts_ns);
         let cache_rc = self.core.cache_rc();
         let output = match &mut self.mode {
-            BridgeMode::Backtest { handler, pending_exec_events, pending_command_rejections, faulted: false, .. } => {
+            BridgeMode::Backtest {
+                handler,
+                pending_exec_events,
+                pending_command_rejections,
+                faulted: false,
+                ..
+            } => {
                 let mut input = BacktestStepInput {
                     ts_event_ns: ts_ns,
                     execution_events: std::mem::take(pending_exec_events),
                     rejected_commands: std::mem::take(pending_command_rejections),
-                    book_deltas: None, book_snapshot: None, quote: None, trade: None, bar: None,
-                    mark_funding: None, timer_now_ms,
+                    book_deltas: None,
+                    book_snapshot: None,
+                    quote: None,
+                    trade: None,
+                    bar: None,
+                    mark_funding: None,
+                    timer_now_ms,
                 };
                 let cache_ref = cache_rc.borrow();
                 populate(&cache_ref, &mut input);
@@ -1029,8 +1610,16 @@ impl VeloStrategyBridge {
         self.enqueue_backtest_output(ts_ns, output);
     }
 
-    fn update_mark_funding(&mut self, id: InstrumentId, ts_ns: u64, defer_in_backtest: bool, f: impl FnOnce(&mut MarkFundingEvent)) {
-        if self.warming_up || !self.subscriptions.contains_instrument(id) { return; }
+    fn update_mark_funding(
+        &mut self,
+        id: InstrumentId,
+        ts_ns: u64,
+        defer_in_backtest: bool,
+        f: impl FnOnce(&mut MarkFundingEvent),
+    ) {
+        if self.warming_up || !self.subscriptions.contains_instrument(id) {
+            return;
+        }
         if defer_in_backtest
             && let Some(prev) = self.pending_backtest_mark_funding.get(&id).copied()
             && prev.ts_event_ns != ts_ns
@@ -1038,14 +1627,23 @@ impl VeloStrategyBridge {
             self.pending_backtest_mark_funding.remove(&id);
             self.dispatch_backtest_step_raw(prev.ts_event_ns, |_, i| i.mark_funding = Some(prev));
         }
-        let entry = self.mark_funding_state.entry(id).or_insert(MarkFundingEvent {
-            instrument_id: id, mark_price: 0.0, index_price: 0.0, funding_rate: 0.0,
-            next_funding_ts_ms: 0, ts_event_ns: 0,
-        });
+        let entry = self
+            .mark_funding_state
+            .entry(id)
+            .or_insert(MarkFundingEvent {
+                instrument_id: id,
+                mark_price: 0.0,
+                index_price: 0.0,
+                funding_rate: 0.0,
+                next_funding_ts_ms: 0,
+                ts_event_ns: 0,
+            });
         f(entry);
         entry.ts_event_ns = ts_ns;
         let ev = *entry;
-        if !self.subscriptions.mark_funding { return; }
+        if !self.subscriptions.mark_funding {
+            return;
+        }
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             mailbox.push_mark_funding(ev);
         } else if defer_in_backtest {
@@ -1063,7 +1661,11 @@ impl VeloStrategyBridge {
                 other => other,
             };
             match inner {
-                BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, .. } => {
+                BufferedStrategyCommand::CancelOrder {
+                    instrument_id,
+                    client_order_id,
+                    ..
+                } => {
                     if self.owns_order(instrument_id, client_order_id) {
                         let _ = Strategy::cancel_order(self, client_order_id, None, None);
                     }
@@ -1086,11 +1688,17 @@ pub(crate) fn eligible_at(decision_ns: u64, latency_ns: u64) -> u64 {
 }
 
 fn take_frame(
-    pending: &mut HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>, key: (InstrumentId, u64), quote: &QuoteTick,
+    pending: &mut HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>,
+    key: (InstrumentId, u64),
+    quote: &QuoteTick,
 ) -> Option<Box<OrderBookDeltas>> {
-    if key.0 != quote.instrument_id { return None; }
+    if key.0 != quote.instrument_id {
+        return None;
+    }
     let book = pending.get(&key)?;
-    if book.instrument_id != key.0 || book.sequence != key.1 || book.ts_event != quote.ts_event { return None; }
+    if book.instrument_id != key.0 || book.sequence != key.1 || book.ts_event != quote.ts_event {
+        return None;
+    }
     pending.remove(&key)
 }
 
@@ -1099,41 +1707,73 @@ impl DataActor for VeloStrategyBridge {
         self.started = true;
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.wants_book_deltas(inst) { self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None); }
-            if is_bt || self.subscriptions.wants_quotes(inst) { self.subscribe_quotes(inst, None, None); }
-            if self.subscriptions.wants_trades(inst) { self.subscribe_trades(inst, None, None); }
+            if is_bt || self.subscriptions.wants_book_deltas(inst) {
+                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None);
+            }
+            if is_bt || self.subscriptions.wants_quotes(inst) {
+                self.subscribe_quotes(inst, None, None);
+            }
+            if self.subscriptions.wants_trades(inst) {
+                self.subscribe_trades(inst, None, None);
+            }
             if self.subscriptions.mark_funding {
                 self.subscribe_mark_prices(inst, None, None);
                 self.subscribe_index_prices(inst, None, None);
                 self.subscribe_funding_rates(inst, None, None);
             }
         }
-        for bar_type in self.subscriptions.bar_types.clone() { self.subscribe_bars(bar_type, None, None); }
-        if !self.warming_up { self.drain_committed_startup_commands(); }
+        for bar_type in self.subscriptions.bar_types.clone() {
+            self.subscribe_bars(bar_type, None, None);
+        }
+        if !self.warming_up {
+            self.drain_committed_startup_commands();
+        }
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        if let Some(gate) = &self.subscriptions.role_gate { gate.stop(); }
+        if let Some(gate) = &self.subscriptions.role_gate {
+            gate.stop();
+        }
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
-        if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
+        if let BridgeMode::Backtest {
+            next_frame_buffer, ..
+        } = &mut self.mode
+        {
             // Final-frame guarantee: do NOT submit buffered commands when engine stops!
-            self.telemetry.pending_unsubmitted_commands.store(next_frame_buffer.len() as u64, Ordering::Relaxed);
+            self.telemetry
+                .pending_unsubmitted_commands
+                .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
         self.release_buffered_backtest_reservations();
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.wants_book_deltas(inst) { self.unsubscribe_book_deltas(inst, None, None); }
-            if is_bt || self.subscriptions.wants_quotes(inst) { self.unsubscribe_quotes(inst, None, None); }
-            if self.subscriptions.wants_trades(inst) { self.unsubscribe_trades(inst, None, None); }
+            if is_bt || self.subscriptions.wants_book_deltas(inst) {
+                self.unsubscribe_book_deltas(inst, None, None);
+            }
+            if is_bt || self.subscriptions.wants_quotes(inst) {
+                self.unsubscribe_quotes(inst, None, None);
+            }
+            if self.subscriptions.wants_trades(inst) {
+                self.unsubscribe_trades(inst, None, None);
+            }
             if self.subscriptions.mark_funding {
                 self.unsubscribe_mark_prices(inst, None, None);
                 self.unsubscribe_index_prices(inst, None, None);
                 self.unsubscribe_funding_rates(inst, None, None);
             }
         }
-        for bar_type in self.subscriptions.bar_types.clone() { self.unsubscribe_bars(bar_type, None, None); }
+        for bar_type in self.subscriptions.bar_types.clone() {
+            self.unsubscribe_bars(bar_type, None, None);
+        }
         let cache_rc = self.core.cache_rc();
-        let stop_cmds = if let BridgeMode::Backtest { handler, pending_exec_events, pending_command_rejections, faulted: false, .. } = &mut self.mode {
+        let stop_cmds = if let BridgeMode::Backtest {
+            handler,
+            pending_exec_events,
+            pending_command_rejections,
+            faulted: false,
+            ..
+        } = &mut self.mode
+        {
             handler.on_finish_with_cache(
                 std::mem::take(pending_exec_events),
                 std::mem::take(pending_command_rejections),
@@ -1149,12 +1789,16 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_mark_price(&mut self, m: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), true, |e| e.mark_price = m.value.as_f64());
+        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), true, |e| {
+            e.mark_price = m.value.as_f64()
+        });
         Ok(())
     }
 
     fn on_index_price(&mut self, idx: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(idx.instrument_id, idx.ts_event.as_u64(), true, |e| e.index_price = idx.value.as_f64());
+        self.update_mark_funding(idx.instrument_id, idx.ts_event.as_u64(), true, |e| {
+            e.index_price = idx.value.as_f64()
+        });
         Ok(())
     }
 
@@ -1167,49 +1811,91 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(deltas.instrument_id) { return Ok(()); }
-        self.telemetry.book_deltas_seen.fetch_add(1, Ordering::Relaxed);
+        if self.warming_up || !self.subscriptions.contains_instrument(deltas.instrument_id) {
+            return Ok(());
+        }
+        self.telemetry
+            .book_deltas_seen
+            .fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             if self.started
-                && let Some(s) = capture_book_snapshot(&self.core.cache_rc().borrow(), deltas.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, None)
+                && let Some(s) = capture_book_snapshot(
+                    &self.core.cache_rc().borrow(),
+                    deltas.instrument_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    None,
+                )
             {
                 mailbox.push_book_snapshot(s);
             }
-            if self.subscriptions.wants_book_deltas(deltas.instrument_id) { mailbox.push_book_deltas(deltas.clone()); }
+            if self.subscriptions.wants_book_deltas(deltas.instrument_id) {
+                mailbox.push_book_deltas(deltas.clone());
+            }
             return Ok(());
         }
-        if !self.should_deliver_execution_event() { return Ok(()); }
+        if !self.should_deliver_execution_event() {
+            return Ok(());
+        }
         // Phase A: flush prior-frame commands against frame k's newly applied book.
         self.flush_backtest_next_frame_buffer(deltas.ts_event.as_u64());
         if self.subscriptions.wants_book_deltas(deltas.instrument_id)
-            && let BridgeMode::Backtest { pending_deltas, quote_frames, .. } = &mut self.mode && !quote_frames.is_empty()
+            && let BridgeMode::Backtest {
+                pending_deltas,
+                quote_frames,
+                ..
+            } = &mut self.mode
+            && !quote_frames.is_empty()
         {
-            pending_deltas.insert((deltas.instrument_id, deltas.sequence), Box::new(deltas.clone()));
+            pending_deltas.insert(
+                (deltas.instrument_id, deltas.sequence),
+                Box::new(deltas.clone()),
+            );
         }
         Ok(())
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(quote.instrument_id) { return Ok(()); }
+        if self.warming_up || !self.subscriptions.contains_instrument(quote.instrument_id) {
+            return Ok(());
+        }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             // Only allocate full L2 snapshot when an order book exists in cache;
             // quote-only fallback snapshots are lazily constructed on drain (zero alloc on conflated ticks).
             if self.started
-                && let Some(s) = capture_book_snapshot(&self.core.cache_rc().borrow(), quote.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, None)
+                && let Some(s) = capture_book_snapshot(
+                    &self.core.cache_rc().borrow(),
+                    quote.instrument_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    None,
+                )
             {
                 mailbox.push_book_snapshot(s);
             }
             if self.subscriptions.wants_quotes(quote.instrument_id) && mailbox.push_quote(*quote) {
-                self.telemetry.conflated_quotes.fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .conflated_quotes
+                    .fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
         }
-        let paired = if let BridgeMode::Backtest { pending_deltas, quote_frames, .. } = &mut self.mode {
-            let p = quote_frames.front().copied().and_then(|k| take_frame(pending_deltas, k, quote));
-            if p.is_some() { quote_frames.pop_front(); }
+        let paired = if let BridgeMode::Backtest {
+            pending_deltas,
+            quote_frames,
+            ..
+        } = &mut self.mode
+        {
+            let p = quote_frames
+                .front()
+                .copied()
+                .and_then(|k| take_frame(pending_deltas, k, quote));
+            if p.is_some() {
+                quote_frames.pop_front();
+            }
             p
-        } else { None };
+        } else {
+            None
+        };
         let (wants_deltas, wants_quotes) = (
             self.subscriptions.wants_book_deltas(quote.instrument_id),
             self.subscriptions.wants_quotes(quote.instrument_id),
@@ -1223,7 +1909,12 @@ impl DataActor for VeloStrategyBridge {
             return Ok(());
         }
         self.dispatch_backtest_step(quote.ts_init.as_u64(), |cache, input| {
-            input.book_snapshot = capture_book_snapshot(cache, quote.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, Some(quote));
+            input.book_snapshot = capture_book_snapshot(
+                cache,
+                quote.instrument_id,
+                DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                Some(quote),
+            );
             input.book_deltas = paired.filter(|_| wants_deltas);
             input.quote = wants_quotes.then_some(*quote);
         });
@@ -1231,13 +1922,22 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(tick.instrument_id) { return Ok(()); }
+        if self.warming_up || !self.subscriptions.contains_instrument(tick.instrument_id) {
+            return Ok(());
+        }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            if self.subscriptions.wants_trades(tick.instrument_id) && mailbox.push_trade(*tick) { self.record_market_event_drop("trade"); }
+            if self.subscriptions.wants_trades(tick.instrument_id) && mailbox.push_trade(*tick) {
+                self.record_market_event_drop("trade");
+            }
         } else if self.subscriptions.wants_trades(tick.instrument_id) {
             self.dispatch_backtest_step(tick.ts_init.as_u64(), |cache, i| {
-                i.book_snapshot = capture_book_snapshot(cache, tick.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, cache.quote(&tick.instrument_id));
+                i.book_snapshot = capture_book_snapshot(
+                    cache,
+                    tick.instrument_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    cache.quote(&tick.instrument_id),
+                );
                 i.trade = Some(*tick);
             });
         }
@@ -1245,14 +1945,23 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.bar_types.contains(&bar.bar_type) { return Ok(()); }
+        if self.warming_up || !self.subscriptions.bar_types.contains(&bar.bar_type) {
+            return Ok(());
+        }
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            if mailbox.push_bar(*bar) { self.record_bar_drop(); }
+            if mailbox.push_bar(*bar) {
+                self.record_bar_drop();
+            }
         } else if bar.ts_init >= bar.ts_event {
             let inst_id = bar.bar_type.instrument_id();
             self.dispatch_backtest_step(bar.ts_init.as_u64(), |cache, i| {
-                i.book_snapshot = capture_book_snapshot(cache, inst_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, cache.quote(&inst_id));
+                i.book_snapshot = capture_book_snapshot(
+                    cache,
+                    inst_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    cache.quote(&inst_id),
+                );
                 i.bar = Some(*bar);
             });
         }
@@ -1264,44 +1973,94 @@ nautilus_strategy!(VeloStrategyBridge, {
     fn on_order_denied(&mut self, e: OrderDenied) {
         self.cleanup_terminal(&e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(&e.client_order_id, ManualOrderAck::Denied { client_order_id: e.client_order_id, reason: e.reason.to_string() });
+            waiters.resolve_order(
+                &e.client_order_id,
+                ManualOrderAck::Denied {
+                    client_order_id: e.client_order_id,
+                    reason: e.reason.to_string(),
+                },
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderDenied(e));
     }
     fn on_order_rejected(&mut self, e: OrderRejected) {
         self.cleanup_terminal(&e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(&e.client_order_id, ManualOrderAck::Rejected { client_order_id: e.client_order_id, reason: e.reason.to_string() });
+            waiters.resolve_order(
+                &e.client_order_id,
+                ManualOrderAck::Rejected {
+                    client_order_id: e.client_order_id,
+                    reason: e.reason.to_string(),
+                },
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderRejected(e));
     }
     fn on_order_accepted(&mut self, e: OrderAccepted) {
-        let imm = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id)
+        let imm = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&e.client_order_id)
             .is_some_and(|o| matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok));
         let report = self.build_order_report(e.client_order_id);
         if !imm && let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(&e.client_order_id, ManualOrderAck::Accepted { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
+            waiters.resolve_order(
+                &e.client_order_id,
+                ManualOrderAck::Accepted {
+                    client_order_id: e.client_order_id,
+                    venue_order_id: e.venue_order_id,
+                    report,
+                },
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderAccepted(e));
     }
-    fn on_order_triggered(&mut self, e: OrderTriggered) { self.push_execution_event(StrategyExecutionEvent::OrderTriggered(e)); }
+    fn on_order_triggered(&mut self, e: OrderTriggered) {
+        self.push_execution_event(StrategyExecutionEvent::OrderTriggered(e));
+    }
     fn on_order_filled(&mut self, e: &OrderFilled) {
-        let (is_closed, is_full, imm) = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id)
-            .map_or((false, false, false), |o| (
-                o.status() == OrderStatus::Filled || o.is_closed(),
-                o.status() == OrderStatus::Filled,
-                matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
-            ));
+        let (is_closed, is_full, imm) = DataActorNative::cache_rc(self)
+            .borrow()
+            .order(&e.client_order_id)
+            .map_or((false, false, false), |o| {
+                (
+                    o.status() == OrderStatus::Filled || o.is_closed(),
+                    o.status() == OrderStatus::Filled,
+                    matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
+                )
+            });
         if !self.risk_gate.has_global_event_sync() {
-            self.risk_gate.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+            self.risk_gate.on_order_filled(
+                &e.client_order_id,
+                e.instrument_id,
+                e.order_side,
+                e.last_qty.as_decimal(),
+                e.last_px.as_decimal(),
+                is_closed,
+            );
         }
-        if is_closed { self.cleanup_terminal(&e.client_order_id); }
+        if is_closed {
+            self.cleanup_terminal(&e.client_order_id);
+        }
         let report = self.build_order_report(e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             if is_full {
-                waiters.resolve_order(&e.client_order_id, ManualOrderAck::Filled { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
+                waiters.resolve_order(
+                    &e.client_order_id,
+                    ManualOrderAck::Filled {
+                        client_order_id: e.client_order_id,
+                        venue_order_id: e.venue_order_id,
+                        report,
+                    },
+                );
             } else if !imm {
-                waiters.resolve_order(&e.client_order_id, ManualOrderAck::Accepted { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
+                waiters.resolve_order(
+                    &e.client_order_id,
+                    ManualOrderAck::Accepted {
+                        client_order_id: e.client_order_id,
+                        venue_order_id: e.venue_order_id,
+                        report,
+                    },
+                );
             }
         }
         self.push_execution_event(StrategyExecutionEvent::OrderFilled(e.clone()));
@@ -1310,7 +2069,14 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.cleanup_terminal(&e.client_order_id);
         let report = self.build_order_report(e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(&e.client_order_id, ManualOrderAck::Canceled { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
+            waiters.resolve_order(
+                &e.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: e.client_order_id,
+                    venue_order_id: e.venue_order_id,
+                    report,
+                },
+            );
             waiters.resolve_cancel(&e.client_order_id, ManualActionAck::Confirmed);
         }
         self.push_execution_event(StrategyExecutionEvent::OrderCanceled(*e));
@@ -1319,63 +2085,100 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.cleanup_terminal(&e.client_order_id);
         let report = self.build_order_report(e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_order(&e.client_order_id, ManualOrderAck::Canceled { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
+            waiters.resolve_order(
+                &e.client_order_id,
+                ManualOrderAck::Canceled {
+                    client_order_id: e.client_order_id,
+                    venue_order_id: e.venue_order_id,
+                    report,
+                },
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderExpired(e));
     }
     fn on_order_cancel_rejected(&mut self, e: OrderCancelRejected) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_cancel(&e.client_order_id, ManualActionAck::Rejected(e.reason.to_string()));
+            waiters.resolve_cancel(
+                &e.client_order_id,
+                ManualActionAck::Rejected(e.reason.to_string()),
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderCancelRejected(e));
     }
     fn on_order_cancel_denied(&mut self, e: OrderCancelDenied) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_cancel(&e.client_order_id, ManualActionAck::Rejected(e.reason.to_string()));
+            waiters.resolve_cancel(
+                &e.client_order_id,
+                ManualActionAck::Rejected(e.reason.to_string()),
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderCancelDenied(e));
     }
     fn on_order_pending_update(&mut self, e: OrderPendingUpdate) {
-        if let Some(id) = e.causation_id && let BridgeMode::Live { waiters, .. } = &self.mode {
+        if let Some(id) = e.causation_id
+            && let BridgeMode::Live { waiters, .. } = &self.mode
+        {
             waiters.bind_modify_command_id(&e.client_order_id, id);
         }
     }
     fn on_order_updated(&mut self, e: OrderUpdated) {
         if !self.risk_gate.has_global_event_sync() {
-            let rem = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
-            self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
+            let rem = DataActorNative::cache_rc(self)
+                .borrow()
+                .order(&e.client_order_id)
+                .map(|o| o.leaves_qty().as_decimal());
+            self.risk_gate
+                .on_order_updated(&e.client_order_id, e.price, rem);
         }
-        if let BridgeMode::Live { waiters, .. } = &self.mode { waiters.resolve_modify_for_update(&e); }
+        if let BridgeMode::Live { waiters, .. } = &self.mode {
+            waiters.resolve_modify_for_update(&e);
+        }
         self.push_execution_event(StrategyExecutionEvent::OrderUpdated(e));
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_modify_for_reject(&e.client_order_id, e.causation_id, ManualActionAck::Rejected(e.reason.to_string()));
+            waiters.resolve_modify_for_reject(
+                &e.client_order_id,
+                e.causation_id,
+                ManualActionAck::Rejected(e.reason.to_string()),
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderModifyRejected(e));
     }
     fn on_order_modify_denied(&mut self, e: OrderModifyDenied) {
         if let BridgeMode::Live { waiters, .. } = &self.mode {
-            waiters.resolve_modify_for_reject(&e.client_order_id, e.causation_id, ManualActionAck::Rejected(e.reason.to_string()));
+            waiters.resolve_modify_for_reject(
+                &e.client_order_id,
+                e.causation_id,
+                ManualActionAck::Rejected(e.reason.to_string()),
+            );
         }
         self.push_execution_event(StrategyExecutionEvent::OrderModifyDenied(e));
     }
     fn on_position_opened(&mut self, e: PositionOpened) {
-        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        if let Some(g) = &self.subscriptions.role_gate {
+            g.position_changed(e.instrument_id);
+        }
         self.push_execution_event(StrategyExecutionEvent::PositionOpened(e));
     }
     fn on_position_changed(&mut self, e: PositionChanged) {
-        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        if let Some(g) = &self.subscriptions.role_gate {
+            g.position_changed(e.instrument_id);
+        }
         self.push_execution_event(StrategyExecutionEvent::PositionChanged(e));
     }
     fn on_position_closed(&mut self, e: PositionClosed) {
-        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        if let Some(g) = &self.subscriptions.role_gate {
+            g.position_changed(e.instrument_id);
+        }
         self.push_execution_event(StrategyExecutionEvent::PositionClosed(e));
     }
 });
 
 impl Drop for VeloStrategyBridge {
-    fn drop(&mut self) { self.release_buffered_backtest_reservations(); }
+    fn drop(&mut self) {
+        self.release_buffered_backtest_reservations();
+    }
 }
 
 #[cfg(test)]

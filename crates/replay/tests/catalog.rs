@@ -267,7 +267,10 @@ fn fail_closed_required_only() {
     {
         let mut x = v.clone();
         x["instruments"][0]["shards"][4]["sha256"] = json!("0".repeat(64));
-        assert!(check_with(&x, Source::L2Book, false), "default skips sha256");
+        assert!(
+            check_with(&x, Source::L2Book, false),
+            "default skips sha256"
+        );
         assert!(
             !check_with(&x, Source::L2Book, true),
             "--verify-hash rejects bad sha256"

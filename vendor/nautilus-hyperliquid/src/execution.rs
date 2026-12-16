@@ -1274,21 +1274,13 @@ impl HyperliquidExecutionClient {
 
         let timeout = Duration::from_secs(timeout_secs);
         let refresh_interval = timeout / 3;
-        if let Err(err) =
-            refresh_scheduled_cancel(&self.http_client, self.clock, timeout, refresh_interval).await
-        {
-            if is_dms_volume_threshold_error(&err) {
-                self.velo_gates.dms_armed.store(false, std::sync::atomic::Ordering::Release);
-                log::warn!(
-                    "Hyperliquid rejected scheduledCancel (DMS) due to account volume threshold; \
-                     continuing without DMS: {err:#}"
-                );
-                return Ok(());
-            }
-            return Err(err).context("failed to arm Hyperliquid scheduled cancellation");
+        let gates = self.velo_gates.clone();
+        gates.opening.set_dms_deadline(0);
+        if let Err(err) = refresh_scheduled_cancel(
+            &self.http_client, self.clock, timeout, refresh_interval, &gates,
+        ).await {
+            log::error!("DMS not confirmed, opening orders blocked until renewal: {err:#}");
         }
-        self.velo_gates.dms_armed.store(true, std::sync::atomic::Ordering::Release);
-
         let http_client = self.http_client.clone();
         let ws_client = self.ws_client.clone();
         let clock = self.clock;
@@ -1300,12 +1292,12 @@ impl HyperliquidExecutionClient {
                 &cancellation,
                 &ws_client,
                 &rearm,
-                || refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval),
+                || refresh_scheduled_cancel(&http_client, clock, timeout, refresh_interval, &gates),
             )
             .await;
         })?;
 
-        log::info!("Scheduled cancellation armed: timeout_secs={timeout_secs}");
+        log::info!("Scheduled cancellation refresh started: timeout_secs={timeout_secs}");
         Ok(())
     }
 
@@ -4156,6 +4148,12 @@ impl HyperliquidExecutionClient {
                 )
                 .await;
 
+                if let Some((conn, recovery)) = recovery_open
+                    && (velo_gates.connection.state().generation != conn
+                        || velo_gates.recovery.state().generation != recovery)
+                {
+                    continue;
+                }
                 match event {
                     Some(msg) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
@@ -4536,7 +4534,9 @@ async fn refresh_scheduled_cancel(
     clock: &AtomicTime,
     timeout: Duration,
     refresh_interval: Duration,
+    gates: &HyperliquidExecutionGates,
 ) -> anyhow::Result<()> {
+    let generation = gates.connection.state().generation;
     let timeout_ms = u64::try_from(timeout.as_millis())?;
     let deadline = clock
         .get_time_ms()
@@ -4548,7 +4548,15 @@ async fn refresh_scheduled_cancel(
         http_client.schedule_cancel(Some(deadline)),
     )
     .await
-    .context("scheduled cancellation request timed out")??;
+    .context("scheduled cancellation request timed out")?
+    .inspect_err(|err| {
+        if is_dms_volume_threshold_error(&anyhow::anyhow!("{err}")) {
+            gates.opening.set_dms_deadline(0);
+        }
+    })?;
+    anyhow::ensure!(generation == gates.connection.state().generation, "stale DMS response");
+    gates.opening.set_dms_deadline(deadline);
+    gates.dms_armed.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -4694,7 +4702,10 @@ fn spawn_reconnect_recovery(
                     .wait_for_subscriptions_confirmed(RECONNECT_SUBSCRIPTION_TIMEOUT)
                     .await
                 {
-                    log::warn!("{e}; recovering missed execution reports regardless");
+                    let delay = RECONNECT_RECOVERY_BACKOFF_MS[attempt.min(4)];
+                    log::warn!("Private subscriptions unconfirmed: {e}, retrying in {delay}ms");
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    continue;
                 }
                 waited_subscriptions = true;
                 if reconnect_tx.is_closed()

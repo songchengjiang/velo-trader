@@ -143,7 +143,15 @@ impl AuditLog {
         let logs_dir = data_dir.join("logs");
         let prefix = format!("audit-{environment}{suffix}");
         let path = logs_dir.join(format!("{prefix}-{date}.jsonl"));
-        Self::open_internal(path, DEFAULT_CHANNEL_CAPACITY, Some(RotationSpec { logs_dir, prefix, current_date: date }))
+        Self::open_internal(
+            path,
+            DEFAULT_CHANNEL_CAPACITY,
+            Some(RotationSpec {
+                logs_dir,
+                prefix,
+                current_date: date,
+            }),
+        )
     }
 
     /// Opens an audit log at an explicit file path using the default `8,192`-slot capacity.
@@ -156,7 +164,11 @@ impl AuditLog {
         Self::open_internal(path.into(), capacity, None)
     }
 
-    fn open_internal(path: PathBuf, capacity: usize, rotation: Option<RotationSpec>) -> Result<Self> {
+    fn open_internal(
+        path: PathBuf,
+        capacity: usize,
+        rotation: Option<RotationSpec>,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent).with_context(|| {
                 format!("failed to create audit log directory {}", parent.display())
@@ -227,7 +239,11 @@ struct RotationSpec {
     current_date: String,
 }
 
-fn run_writer(file: std::fs::File, rx: mpsc::Receiver<AuditRecord>, mut rotation: Option<RotationSpec>) {
+fn run_writer(
+    file: std::fs::File,
+    rx: mpsc::Receiver<AuditRecord>,
+    mut rotation: Option<RotationSpec>,
+) {
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut pending = 0usize;
     let mut last_flush = Instant::now();
@@ -246,7 +262,11 @@ fn run_writer(file: std::fs::File, rx: mpsc::Receiver<AuditRecord>, mut rotation
                         let _ = writer.flush();
                         pending = 0;
                         let next_path = rot.logs_dir.join(format!("{}-{today}.jsonl", rot.prefix));
-                        if let Ok(next_file) = OpenOptions::new().create(true).append(true).open(&next_path) {
+                        if let Ok(next_file) = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&next_path)
+                        {
                             writer = BufWriter::with_capacity(64 * 1024, next_file);
                             rot.current_date = today;
                         }

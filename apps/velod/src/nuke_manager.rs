@@ -3,17 +3,40 @@
 //! Synchronously latches `RiskGate` + `opening_gate`, freezes strategy participants, batch-cancels
 //! all cached + venue open orders, optionally submits `reduce_only` closes, and appends an audit record.
 
-use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::{Rc, Weak}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
-use nautilus_common::{messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand}, msgbus::{self, switchboard::MessagingSwitchboard}};
+use nautilus_common::{
+    messages::execution::{BatchCancelOrders, CancelOrder, TradingCommand},
+    msgbus::{self, switchboard::MessagingSwitchboard},
+};
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
-use nautilus_model::{enums::{OrderSide, PositionSide}, identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId}, instruments::{Instrument, InstrumentAny}, orders::Order};
+use nautilus_model::{
+    enums::{OrderSide, PositionSide},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    instruments::{Instrument, InstrumentAny},
+    orders::Order,
+};
 use rust_decimal::Decimal;
 use tokio::time::{Instant, sleep, timeout};
-use velo_command::{command::Command, protocol::{CommandError, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary, NukeReport, NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState}};
-use velo_engine_core::{manual_desk::MANUAL_DESK_STRATEGY_ID, order_planner::{OrderPlanner, PlanContext, PlannedSubmission}};
+use velo_command::{
+    command::Command,
+    protocol::{
+        CommandError, NukeCloseAttempt, NukeOrderSummary, NukeParticipantSummary, NukeReport,
+        NukeResidualPosition, NukeScope, NukeStatusSummary, NukeTaskState,
+    },
+};
+use velo_engine_core::{
+    manual_desk::MANUAL_DESK_STRATEGY_ID,
+    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
+};
 use velo_storage::{AuditEvent, AuditRecord};
 
 use crate::live_host::LiveNodeContext;
@@ -26,12 +49,21 @@ const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EmergencyFreezeSummary {
-    pub participant: String, pub frozen_count: usize, pub canceled_pending_count: usize,
-    pub frozen_ids: Vec<String>, pub errors: Vec<String>,
+    pub participant: String,
+    pub frozen_count: usize,
+    pub canceled_pending_count: usize,
+    pub frozen_ids: Vec<String>,
+    pub errors: Vec<String>,
 }
 impl From<EmergencyFreezeSummary> for NukeParticipantSummary {
     fn from(s: EmergencyFreezeSummary) -> Self {
-        Self { participant: s.participant, frozen_count: s.frozen_count, canceled_pending_count: s.canceled_pending_count, frozen_ids: s.frozen_ids, errors: s.errors }
+        Self {
+            participant: s.participant,
+            frozen_count: s.frozen_count,
+            canceled_pending_count: s.canceled_pending_count,
+            frozen_ids: s.frozen_ids,
+            errors: s.errors,
+        }
     }
 }
 
@@ -43,38 +75,81 @@ pub trait EmergencyStopParticipant {
 
 #[derive(Default)]
 pub(crate) struct NukeManagerState {
-    participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>, run_lock: Arc<tokio::sync::Mutex<()>>,
-    latest_report: RefCell<Option<NukeReport>>, in_progress: Cell<bool>,
+    participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
+    latest_report: RefCell<Option<NukeReport>>,
+    in_progress: Cell<bool>,
 }
 impl NukeManagerState {
-    pub(crate) fn new() -> Self { Self::default() }
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
     pub(crate) fn register_participant(&self, participant: Weak<dyn EmergencyStopParticipant>) {
         let mut list = self.participants.borrow_mut();
         list.retain(|w| w.strong_count() > 0);
-        if let Some(new_rc) = participant.upgrade() && !list.iter().any(|e| e.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, &new_rc))) {
+        if let Some(new_rc) = participant.upgrade()
+            && !list
+                .iter()
+                .any(|e| e.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, &new_rc)))
+        {
             list.push(participant);
         }
     }
-    pub(crate) fn is_in_progress(&self) -> bool { self.in_progress.get() }
-    pub(crate) fn latest_report(&self) -> Option<NukeReport> { self.latest_report.borrow().clone() }
-    pub(crate) fn status_summary(&self, latched: bool) -> Option<NukeStatusSummary> { self.latest_report.borrow().as_ref().map(|r| r.to_status_summary(latched)) }
-    pub(crate) fn sync_latched_flag(&self, latched: bool) { if let Some(r) = self.latest_report.borrow_mut().as_mut() { r.latched = latched; } }
+    pub(crate) fn is_in_progress(&self) -> bool {
+        self.in_progress.get()
+    }
+    pub(crate) fn latest_report(&self) -> Option<NukeReport> {
+        self.latest_report.borrow().clone()
+    }
+    pub(crate) fn status_summary(&self, latched: bool) -> Option<NukeStatusSummary> {
+        self.latest_report
+            .borrow()
+            .as_ref()
+            .map(|r| r.to_status_summary(latched))
+    }
+    pub(crate) fn sync_latched_flag(&self, latched: bool) {
+        if let Some(r) = self.latest_report.borrow_mut().as_mut() {
+            r.latched = latched;
+        }
+    }
     fn live_participants(&self) -> Vec<Rc<dyn EmergencyStopParticipant>> {
         let mut live = Vec::new();
-        self.participants.borrow_mut().retain(|w| match w.upgrade() { Some(rc) => { live.push(rc); true } None => false });
+        self.participants
+            .borrow_mut()
+            .retain(|w| match w.upgrade() {
+                Some(rc) => {
+                    live.push(rc);
+                    true
+                }
+                None => false,
+            });
         live
     }
 }
 
-pub struct NukeManager<'a> { ctx: &'a LiveNodeContext }
+pub struct NukeManager<'a> {
+    ctx: &'a LiveNodeContext,
+}
 impl<'a> NukeManager<'a> {
-    #[must_use] pub const fn new(ctx: &'a LiveNodeContext) -> Self { Self { ctx } }
-    pub async fn execute_nuke(&self, all: bool, force_close_all: bool, scope: Option<InstrumentId>) -> Result<NukeReport, CommandError> {
+    #[must_use]
+    pub const fn new(ctx: &'a LiveNodeContext) -> Self {
+        Self { ctx }
+    }
+    pub async fn execute_nuke(
+        &self,
+        all: bool,
+        force_close_all: bool,
+        scope: Option<InstrumentId>,
+    ) -> Result<NukeReport, CommandError> {
         execute_kill_switch(self.ctx, if all { None } else { scope }, force_close_all).await
     }
 }
 
-pub async fn execute_kill_switch(ctx: &LiveNodeContext, scope: Option<InstrumentId>, force_close: bool) -> Result<NukeReport, CommandError> {
+pub async fn execute_kill_switch(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    force_close: bool,
+) -> Result<NukeReport, CommandError> {
     let _guard = ctx.nuke_state.run_lock.lock().await;
     ctx.nuke_state.in_progress.set(true);
     let result = run_kill_switch_inner(ctx, scope, force_close).await;
@@ -82,58 +157,149 @@ pub async fn execute_kill_switch(ctx: &LiveNodeContext, scope: Option<Instrument
     result
 }
 
-async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId>, force_close: bool) -> Result<NukeReport, CommandError> {
+async fn run_kill_switch_inner(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    force_close: bool,
+) -> Result<NukeReport, CommandError> {
     let started_ms = now_ms();
     let mut failure_reasons = Vec::new();
 
-    ctx.risk_gate.set_paused_in_memory(true, Some(&ctx.risk_engine));
+    ctx.risk_gate
+        .set_paused_in_memory(true, Some(&ctx.risk_engine));
     if let Err(err) = ctx.set_risk_paused_async(true).await {
         failure_reasons.push(format!("risk_pause_persist_failed: {}", err.message));
     }
 
     let participants = ctx.nuke_state.live_participants();
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
-        participants.iter().map(|p| async { NukeParticipantSummary::from(p.freeze_and_cancel_pending().await) }),
-    ).await;
-    let (mut canceled_orders, mut seen_venue_ids, mut by_inst) = (Vec::new(), HashSet::new(), HashMap::<InstrumentId, Vec<CancelOrder>>::new());
+        participants
+            .iter()
+            .map(|p| async { NukeParticipantSummary::from(p.freeze_and_cancel_pending().await) }),
+    )
+    .await;
+    let (mut canceled_orders, mut seen_venue_ids, mut by_inst) = (
+        Vec::new(),
+        HashSet::new(),
+        HashMap::<InstrumentId, Vec<CancelOrder>>::new(),
+    );
     let ts_now = get_atomic_clock_realtime().get_time_ns();
-    for o in ctx.cache.borrow().orders_open(None, scope.as_ref(), None, None, None) {
-        if let Some(vid) = o.venue_order_id() { seen_venue_ids.insert((o.instrument_id(), vid)); }
-        by_inst.entry(o.instrument_id()).or_default().push(CancelOrder::new(
-            ctx.trader_id, None, o.strategy_id(), o.instrument_id(), o.client_order_id(), o.venue_order_id(), UUID4::new(), ts_now, None, None,
-        ));
+    for o in ctx
+        .cache
+        .borrow()
+        .orders_open(None, scope.as_ref(), None, None, None)
+    {
+        if let Some(vid) = o.venue_order_id() {
+            seen_venue_ids.insert((o.instrument_id(), vid));
+        }
+        by_inst
+            .entry(o.instrument_id())
+            .or_default()
+            .push(CancelOrder::new(
+                ctx.trader_id,
+                None,
+                o.strategy_id(),
+                o.instrument_id(),
+                o.client_order_id(),
+                o.venue_order_id(),
+                UUID4::new(),
+                ts_now,
+                None,
+                None,
+            ));
         canceled_orders.push(NukeOrderSummary {
-            instrument: o.instrument_id().to_string(), client_order_id: Some(o.client_order_id().to_string()),
-            venue_order_id: o.venue_order_id().map(|v| v.to_string()), cloid: None,
-            side: format!("{:?}", o.order_side()).to_lowercase(), quantity: o.quantity().as_decimal(),
-            filled_qty: o.filled_qty().as_decimal(), status: "cancel_sent".to_owned(), message: None,
+            instrument: o.instrument_id().to_string(),
+            client_order_id: Some(o.client_order_id().to_string()),
+            venue_order_id: o.venue_order_id().map(|v| v.to_string()),
+            cloid: None,
+            side: format!("{:?}", o.order_side()).to_lowercase(),
+            quantity: o.quantity().as_decimal(),
+            filled_qty: o.filled_qty().as_decimal(),
+            status: "cancel_sent".to_owned(),
+            message: None,
         });
     }
     for (inst_id, cancels) in &by_inst {
         for chunk in cancels.chunks(MAX_BATCH_CANCEL) {
-            msgbus::send_trading_command(MessagingSwitchboard::exec_engine_queue_execute(), TradingCommand::CancelOrders(BatchCancelOrders::new(
-                ctx.trader_id, None, StrategyId::from(MANUAL_DESK_STRATEGY_ID), *inst_id, chunk.to_vec(), UUID4::new(), ts_now, None, None,
-            )));
+            msgbus::send_trading_command(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                TradingCommand::CancelOrders(BatchCancelOrders::new(
+                    ctx.trader_id,
+                    None,
+                    StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+                    *inst_id,
+                    chunk.to_vec(),
+                    UUID4::new(),
+                    ts_now,
+                    None,
+                    None,
+                )),
+            );
         }
     }
-    if ctx.live_execution_enabled && let Some(adapter) = &ctx.adapter {
+    if ctx.live_execution_enabled
+        && let Some(adapter) = &ctx.adapter
+    {
         let instruments: Vec<InstrumentAny> = {
             let c = ctx.cache.borrow();
-            match scope { Some(id) => c.instrument(&id).cloned().into_iter().collect(), None => c.instruments(&ctx.primary_venue, None).into_iter().cloned().collect() }
+            match scope {
+                Some(id) => c.instrument(&id).cloned().into_iter().collect(),
+                None => c
+                    .instruments(&ctx.primary_venue, None)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            }
         };
         match timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)).await {
             Ok(Ok(venue_orders)) => {
-                let inst_map: HashMap<_, _> = instruments.into_iter().map(|i| (i.id(), i)).collect();
-                let futs: Vec<_> = venue_orders.into_iter()
-                    .filter(|o| scope.is_none_or(|id| o.instrument_id == id) && !seen_venue_ids.contains(&(o.instrument_id, VenueOrderId::from(o.venue_order_id.as_str()))))
-                    .filter_map(|o| inst_map.get(&o.instrument_id).cloned().map(|inst| (o, inst, Arc::clone(adapter))))
-                    .map(|(o, inst, ad)| async move { (o.clone(), timeout(VENUE_QUERY_TIMEOUT, ad.cancel_venue_order(&inst, &o.venue_order_id)).await) }).collect();
+                let inst_map: HashMap<_, _> =
+                    instruments.into_iter().map(|i| (i.id(), i)).collect();
+                let futs: Vec<_> = venue_orders
+                    .into_iter()
+                    .filter(|o| {
+                        scope.is_none_or(|id| o.instrument_id == id)
+                            && !seen_venue_ids.contains(&(
+                                o.instrument_id,
+                                VenueOrderId::from(o.venue_order_id.as_str()),
+                            ))
+                    })
+                    .filter_map(|o| {
+                        inst_map
+                            .get(&o.instrument_id)
+                            .cloned()
+                            .map(|inst| (o, inst, Arc::clone(adapter)))
+                    })
+                    .map(|(o, inst, ad)| async move {
+                        (
+                            o.clone(),
+                            timeout(
+                                VENUE_QUERY_TIMEOUT,
+                                ad.cancel_venue_order(&inst, &o.venue_order_id),
+                            )
+                            .await,
+                        )
+                    })
+                    .collect();
                 for (o, res) in join_all(futs).await {
-                    let (status, msg) = match res { Ok(Ok(())) => ("canceled".to_owned(), None), Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())), Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())) };
-                    if let Some(m) = &msg { failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id)); }
+                    let (status, msg) = match res {
+                        Ok(Ok(())) => ("canceled".to_owned(), None),
+                        Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())),
+                        Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())),
+                    };
+                    if let Some(m) = &msg {
+                        failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id));
+                    }
                     canceled_orders.push(NukeOrderSummary {
-                        instrument: o.instrument_id.to_string(), client_order_id: None, venue_order_id: Some(o.venue_order_id), cloid: o.cloid,
-                        side: format!("{:?}", o.side).to_lowercase(), quantity: o.quantity, filled_qty: o.filled_qty, status, message: msg,
+                        instrument: o.instrument_id.to_string(),
+                        client_order_id: None,
+                        venue_order_id: Some(o.venue_order_id),
+                        cloid: o.cloid,
+                        side: format!("{:?}", o.side).to_lowercase(),
+                        quantity: o.quantity,
+                        filled_qty: o.filled_qty,
+                        status,
+                        message: msg,
                     });
                 }
             }
@@ -146,34 +312,71 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
     if force_close {
         if !canceled_orders.is_empty() {
             let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
-            while Instant::now() < deadline && !ctx.cache.borrow().orders_open(None, scope.as_ref(), None, None, None).is_empty() {
+            while Instant::now() < deadline
+                && !ctx
+                    .cache
+                    .borrow()
+                    .orders_open(None, scope.as_ref(), None, None, None)
+                    .is_empty()
+            {
                 sleep(Duration::from_millis(25)).await;
             }
         }
         let mut submitted_closes = Vec::new();
-        for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons).await.into_iter().enumerate() {
+        for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons)
+            .await
+            .into_iter()
+            .enumerate()
+        {
             let (inst_id, side_s) = (inst.id(), format!("{side:?}").to_lowercase());
             match submit_reduce_only_close(ctx, &inst, side, qty) {
                 Ok(cid) => {
-                    submitted_closes.push((close_attempts.len(), cid, inst_id, side_s.clone(), qty.normalize()));
+                    submitted_closes.push((
+                        close_attempts.len(),
+                        cid,
+                        inst_id,
+                        side_s.clone(),
+                        qty.normalize(),
+                    ));
                     close_attempts.push(NukeCloseAttempt {
-                        instrument: inst_id.to_string(), action_id: format!("close-{idx}-{cid}"), side: side_s,
-                        requested_qty: qty.normalize(), filled_qty: Decimal::ZERO, status: "submitted".to_owned(), venue_order_id: None, message: None,
+                        instrument: inst_id.to_string(),
+                        action_id: format!("close-{idx}-{cid}"),
+                        side: side_s,
+                        requested_qty: qty.normalize(),
+                        filled_qty: Decimal::ZERO,
+                        status: "submitted".to_owned(),
+                        venue_order_id: None,
+                        message: None,
                     });
                 }
                 Err(err) => {
                     failure_reasons.push(format!("close {inst_id} failed: {}", err.message));
                     close_attempts.push(NukeCloseAttempt {
-                        instrument: inst_id.to_string(), action_id: format!("close-{idx}"), side: side_s.clone(),
-                        requested_qty: qty.normalize(), filled_qty: Decimal::ZERO, status: "failed".to_owned(), venue_order_id: None, message: Some(err.message),
+                        instrument: inst_id.to_string(),
+                        action_id: format!("close-{idx}"),
+                        side: side_s.clone(),
+                        requested_qty: qty.normalize(),
+                        filled_qty: Decimal::ZERO,
+                        status: "failed".to_owned(),
+                        venue_order_id: None,
+                        message: Some(err.message),
                     });
-                    residual_positions.push(NukeResidualPosition { instrument: inst_id.to_string(), side: side_s, quantity: qty.normalize(), unattributed: false });
+                    residual_positions.push(NukeResidualPosition {
+                        instrument: inst_id.to_string(),
+                        side: side_s,
+                        quantity: qty.normalize(),
+                        unattributed: false,
+                    });
                 }
             }
         }
         if !submitted_closes.is_empty() {
             let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
-            while Instant::now() < deadline && submitted_closes.iter().any(|(_, cid, ..)| ctx.cache.borrow().order(cid).is_none_or(|o| !o.is_closed())) {
+            while Instant::now() < deadline
+                && submitted_closes.iter().any(|(_, cid, ..)| {
+                    ctx.cache.borrow().order(cid).is_none_or(|o| !o.is_closed())
+                })
+            {
                 sleep(Duration::from_millis(25)).await;
             }
             let cache = ctx.cache.borrow();
@@ -185,82 +388,184 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
                     attempt.status = format!("{:?}", ord.status()).to_ascii_lowercase();
                     let rem = (req_qty - attempt.filled_qty).max(Decimal::ZERO);
                     if !ord.is_closed() || rem > Decimal::ZERO {
-                        let msg = if !ord.is_closed() { "close confirmation timed out".to_owned() } else { format!("residual {rem} after {}", attempt.status) };
+                        let msg = if !ord.is_closed() {
+                            "close confirmation timed out".to_owned()
+                        } else {
+                            format!("residual {rem} after {}", attempt.status)
+                        };
                         failure_reasons.push(format!("close {inst_id} {msg}"));
                         attempt.message = Some(msg);
-                        if rem > Decimal::ZERO { residual_positions.push(NukeResidualPosition { instrument: inst_id.to_string(), side: side_s, quantity: rem, unattributed: false }); }
+                        if rem > Decimal::ZERO {
+                            residual_positions.push(NukeResidualPosition {
+                                instrument: inst_id.to_string(),
+                                side: side_s,
+                                quantity: rem,
+                                unattributed: false,
+                            });
+                        }
                     }
                 } else {
                     attempt.status = "unknown".to_owned();
                     attempt.message = Some("close order missing from cache".to_owned());
                     failure_reasons.push(format!("close {inst_id} outcome unknown"));
-                    residual_positions.push(NukeResidualPosition { instrument: inst_id.to_string(), side: side_s, quantity: req_qty, unattributed: false });
+                    residual_positions.push(NukeResidualPosition {
+                        instrument: inst_id.to_string(),
+                        side: side_s,
+                        quantity: req_qty,
+                        unattributed: false,
+                    });
                 }
             }
         }
     }
 
-    ctx.audit_log.record(AuditRecord::now(AuditEvent::KillSwitch {
-        scope: scope.map(|id| id.to_string()), force_close,
-        canceled: canceled_orders.len(), closed: close_attempts.iter().filter(|a| a.filled_qty > Decimal::ZERO || a.status == "filled").count(),
-    }));
+    ctx.audit_log
+        .record(AuditRecord::now(AuditEvent::KillSwitch {
+            scope: scope.map(|id| id.to_string()),
+            force_close,
+            canceled: canceled_orders.len(),
+            closed: close_attempts
+                .iter()
+                .filter(|a| a.filled_qty > Decimal::ZERO || a.status == "filled")
+                .count(),
+        }));
 
     let finished_ms = now_ms();
     let report = NukeReport {
-        task_id: format!("nuke-{started_ms}"), account_id: ctx.account_id.to_string(),
-        state: if failure_reasons.is_empty() { NukeTaskState::CompletedLatched } else { NukeTaskState::HaltedForManualReview },
-        force_close_all: force_close, latched: true, created_at_ms: started_ms, updated_at_ms: finished_ms,
+        task_id: format!("nuke-{started_ms}"),
+        account_id: ctx.account_id.to_string(),
+        state: if failure_reasons.is_empty() {
+            NukeTaskState::CompletedLatched
+        } else {
+            NukeTaskState::HaltedForManualReview
+        },
+        force_close_all: force_close,
+        latched: true,
+        created_at_ms: started_ms,
+        updated_at_ms: finished_ms,
         verified_at_ms: failure_reasons.is_empty().then_some(finished_ms),
-        scope: match scope { Some(id) => NukeScope::Instrument { instrument: id.to_string() }, None => NukeScope::All },
+        scope: match scope {
+            Some(id) => NukeScope::Instrument {
+                instrument: id.to_string(),
+            },
+            None => NukeScope::All,
+        },
         instrument_scope: scope.map(|id| id.to_string()),
-        frozen_participants, canceled_orders, close_attempts, residual_positions, failure_reasons,
+        frozen_participants,
+        canceled_orders,
+        close_attempts,
+        residual_positions,
+        failure_reasons,
     };
     *ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
     Ok(report)
 }
 
-async fn collect_close_targets(ctx: &LiveNodeContext, scope: Option<InstrumentId>, failure_reasons: &mut Vec<String>) -> Vec<(InstrumentAny, OrderSide, Decimal)> {
+async fn collect_close_targets(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    failure_reasons: &mut Vec<String>,
+) -> Vec<(InstrumentAny, OrderSide, Decimal)> {
     let mut net: HashMap<InstrumentId, Decimal> = HashMap::new();
     let instruments: Vec<InstrumentAny> = {
         let cache = ctx.cache.borrow();
         for pos in cache.positions_open(None, scope.as_ref(), None, None, None) {
-            let signed = match pos.side { PositionSide::Long => pos.quantity.as_decimal().abs(), PositionSide::Short => -pos.quantity.as_decimal().abs(), _ => Decimal::ZERO };
+            let signed = match pos.side {
+                PositionSide::Long => pos.quantity.as_decimal().abs(),
+                PositionSide::Short => -pos.quantity.as_decimal().abs(),
+                _ => Decimal::ZERO,
+            };
             *net.entry(pos.instrument_id).or_default() += signed;
         }
         match scope {
             Some(id) => cache.instrument(&id).cloned().into_iter().collect(),
-            None => cache.instruments(&ctx.primary_venue, None).into_iter().cloned().collect(),
+            None => cache
+                .instruments(&ctx.primary_venue, None)
+                .into_iter()
+                .cloned()
+                .collect(),
         }
     };
-    if ctx.live_execution_enabled && let Some(adapter) = &ctx.adapter {
-        match timeout(VENUE_QUERY_TIMEOUT, adapter.query_all_position_snapshots(&instruments)).await {
+    if ctx.live_execution_enabled
+        && let Some(adapter) = &ctx.adapter
+    {
+        match timeout(
+            VENUE_QUERY_TIMEOUT,
+            adapter.query_all_position_snapshots(&instruments),
+        )
+        .await
+        {
             Ok(Ok(snap)) => {
-                if !snap.failed_clearinghouses.is_empty() { failure_reasons.push(format!("venue_positions_incomplete: {}", snap.failed_clearinghouses.join(", "))); }
-                for id in snap.covered_instruments { net.remove(&id); }
-                for d in snap.positions { if scope.is_none_or(|s| s == d.position.instrument_id) { net.insert(d.position.instrument_id, d.position.signed_decimal_qty); } }
+                if !snap.failed_clearinghouses.is_empty() {
+                    failure_reasons.push(format!(
+                        "venue_positions_incomplete: {}",
+                        snap.failed_clearinghouses.join(", ")
+                    ));
+                }
+                for id in snap.covered_instruments {
+                    net.remove(&id);
+                }
+                for d in snap.positions {
+                    if scope.is_none_or(|s| s == d.position.instrument_id) {
+                        net.insert(d.position.instrument_id, d.position.signed_decimal_qty);
+                    }
+                }
             }
             Ok(Err(e)) => failure_reasons.push(format!("venue_positions_failed: {e}")),
             Err(_) => failure_reasons.push("venue_positions_timeout".to_owned()),
         }
     }
     let cache = ctx.cache.borrow();
-    net.into_iter().filter(|(_, q)| !q.is_zero()).filter_map(|(id, signed)| {
-        Some((cache.instrument(&id)?.clone(), if signed.is_sign_positive() { OrderSide::Buy } else { OrderSide::Sell }, signed.abs()))
-    }).collect()
+    net.into_iter()
+        .filter(|(_, q)| !q.is_zero())
+        .filter_map(|(id, signed)| {
+            Some((
+                cache.instrument(&id)?.clone(),
+                if signed.is_sign_positive() {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                },
+                signed.abs(),
+            ))
+        })
+        .collect()
 }
 
-fn submit_reduce_only_close(ctx: &LiveNodeContext, inst: &InstrumentAny, pos_side: OrderSide, qty: Decimal) -> Result<ClientOrderId, CommandError> {
+fn submit_reduce_only_close(
+    ctx: &LiveNodeContext,
+    inst: &InstrumentAny,
+    pos_side: OrderSide,
+    qty: Decimal,
+) -> Result<ClientOrderId, CommandError> {
     let quote = ctx.cache.borrow().quote(&inst.id()).copied();
-    let cmd = Command::Close { amount: None, symbol: Some(inst.id().to_string()), all: false, ttl_ms: None };
-    let planned = OrderPlanner::plan_command(&cmd, &PlanContext {
-        trader_id: ctx.trader_id, strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID), instrument: inst,
-        quote, mark_price: None, available_quote_balance: None, open_position_qty: Some((pos_side, qty)),
-        ts_init: get_atomic_clock_realtime().get_time_ns(),
-    })?;
+    let cmd = Command::Close {
+        amount: None,
+        symbol: Some(inst.id().to_string()),
+        all: false,
+        ttl_ms: None,
+    };
+    let planned = OrderPlanner::plan_command(
+        &cmd,
+        &PlanContext {
+            trader_id: ctx.trader_id,
+            strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+            instrument: inst,
+            quote,
+            mark_price: None,
+            available_quote_balance: None,
+            open_position_qty: Some((pos_side, qty)),
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        },
+    )?;
     let (order, params) = match planned {
         PlannedSubmission::Single { order, params, .. } => (order, params),
         PlannedSubmission::List { orders, params, .. } => (
-            orders.into_iter().next().ok_or_else(|| CommandError::new("close_failed", "empty close plan"))?, params,
+            orders
+                .into_iter()
+                .next()
+                .ok_or_else(|| CommandError::new("close_failed", "empty close plan"))?,
+            params,
         ),
     };
     let cid = order.client_order_id();
@@ -268,4 +573,8 @@ fn submit_reduce_only_close(ctx: &LiveNodeContext, inst: &InstrumentAny, pos_sid
     Ok(cid)
 }
 
-fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

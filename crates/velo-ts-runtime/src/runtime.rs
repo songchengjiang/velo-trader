@@ -1,4 +1,8 @@
-use std::{collections::{BTreeMap, HashMap}, fs::File, io::Read, path::{Path, PathBuf}, rc::Rc, sync::OnceLock};
+use crate::{
+    channel::SharedChannel,
+    guard::{DEFAULT_HEAP_LIMIT_BYTES, GuardFault, RuntimeGuard, RuntimeGuardConfig},
+    indicators::{IndicatorRegistry, Input},
+};
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
     ModuleSource, ModuleSourceCode, ModuleSpecifier, ModuleType, OpState, PollEventLoopOptions,
@@ -11,10 +15,22 @@ use nautilus_model::{
     identifiers::InstrumentId,
 };
 use oxc::{
-    allocator::Allocator, codegen::Codegen, parser::Parser, semantic::SemanticBuilder,
-    span::SourceType, transformer::{TransformOptions, Transformer},
+    allocator::Allocator,
+    codegen::Codegen,
+    parser::Parser,
+    semantic::SemanticBuilder,
+    span::SourceType,
+    transformer::{TransformOptions, Transformer},
 };
 use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::OnceLock,
+};
 use velo_command::{
     indicator_registry::{read_module, valid_name},
     strategy::{
@@ -22,12 +38,9 @@ use velo_command::{
         StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
         validate_param_schema, validate_param_updates,
     },
-    strategy_wire::{InputGap, Session, StepBatch, build_bar_type_table, decode_trade_action_binary},
-};
-use crate::{
-    channel::SharedChannel,
-    guard::{DEFAULT_HEAP_LIMIT_BYTES, GuardFault, RuntimeGuard, RuntimeGuardConfig},
-    indicators::{IndicatorRegistry, Input},
+    strategy_wire::{
+        InputGap, Session, StepBatch, build_bar_type_table, decode_trade_action_binary,
+    },
 };
 
 const STRATEGY_MODULE: &str = "velo:strategy.ts";
@@ -50,29 +63,47 @@ fn transpiled_sdk() -> Result<String, String> {
 }
 
 #[derive(Default)]
-struct LocalBookCache { by_instrument: HashMap<InstrumentId, BookSnapshot> }
+struct LocalBookCache {
+    by_instrument: HashMap<InstrumentId, BookSnapshot>,
+}
 
 #[derive(Default)]
-struct NativeIndicators { registry: IndicatorRegistry, aliases: BTreeMap<String, u32> }
+struct NativeIndicators {
+    registry: IndicatorRegistry,
+    aliases: BTreeMap<String, u32>,
+}
 
 #[op2]
 #[serde]
-fn op_strategy_query(state: &OpState, #[string] query: String) -> Result<StrategyQueryResult, JsErrorBox> {
+fn op_strategy_query(
+    state: &OpState,
+    #[string] query: String,
+) -> Result<StrategyQueryResult, JsErrorBox> {
     let query = serde_json::from_str::<StrategyQuery>(&query)
         .map_err(|e| JsErrorBox::type_error(format!("Invalid strategy query: {e}")))?;
-    let channel = state.try_borrow::<SharedChannel>()
+    let channel = state
+        .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy query connection is unavailable"))?;
-    channel.borrow_mut().query(query).map_err(|e| JsErrorBox::generic(e.to_string()))
+    channel
+        .borrow_mut()
+        .query(query)
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
 #[op2(fast)]
 fn op_strategy_trade_bin(state: &OpState, #[buffer] buf: &[u8]) -> Result<(), JsErrorBox> {
-    let session = state.try_borrow::<Session>().ok_or_else(|| JsErrorBox::type_error("Unbound session"))?;
+    let session = state
+        .try_borrow::<Session>()
+        .ok_or_else(|| JsErrorBox::type_error("Unbound session"))?;
     let action = decode_trade_action_binary(buf, session)
         .map_err(|e| JsErrorBox::type_error(format!("Invalid binary trade action: {e}")))?;
-    let channel = state.try_borrow::<SharedChannel>()
+    let channel = state
+        .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
-    channel.borrow_mut().submit(session, action).map_err(|e| JsErrorBox::generic(e.to_string()))
+    channel
+        .borrow_mut()
+        .submit(session, action)
+        .map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
 struct BookV8Keys {
@@ -87,12 +118,17 @@ fn op_strategy_book<'s>(
     inst_idx: u32,
     depth: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let Some(inst_id) = state.try_borrow::<Session>().and_then(|s| s.instrument_table.get(inst_idx as usize).copied()) else {
+    let Some(inst_id) = state
+        .try_borrow::<Session>()
+        .and_then(|s| s.instrument_table.get(inst_idx as usize).copied())
+    else {
         return Ok(v8::null(scope).into());
     };
     let snap = {
         let books = state.borrow::<LocalBookCache>();
-        let Some(snap) = books.by_instrument.get(&inst_id) else { return Ok(v8::null(scope).into()); };
+        let Some(snap) = books.by_instrument.get(&inst_id) else {
+            return Ok(v8::null(scope).into());
+        };
         let limit = (depth as usize).max(1);
         (
             snap.bids.iter().take(limit).copied().collect::<Vec<_>>(),
@@ -103,7 +139,10 @@ fn op_strategy_book<'s>(
     let build_levels = |scope: &mut v8::PinScope<'s, '_>, levels: &[(f64, f64)]| {
         let mut elems: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(levels.len());
         for &(px, sz) in levels {
-            let pair = [v8::Number::new(scope, px).into(), v8::Number::new(scope, sz).into()];
+            let pair = [
+                v8::Number::new(scope, px).into(),
+                v8::Number::new(scope, sz).into(),
+            ];
             elems.push(v8::Array::new_with_elements(scope, &pair).into());
         }
         v8::Array::new_with_elements(scope, &elems)
@@ -122,83 +161,143 @@ fn op_strategy_book<'s>(
         let inst_v8 = if let Some(g) = keys.inst_strs.get(&inst_id) {
             v8::Local::new(scope, g)
         } else {
-            let s = v8::String::new_from_utf8(scope, inst_id.to_string().as_bytes(), v8::NewStringType::Internalized)
-                .ok_or_else(|| JsErrorBox::generic("Could not allocate instrument string"))?;
+            let s = v8::String::new_from_utf8(
+                scope,
+                inst_id.to_string().as_bytes(),
+                v8::NewStringType::Internalized,
+            )
+            .ok_or_else(|| JsErrorBox::generic("Could not allocate instrument string"))?;
             keys.inst_strs.insert(inst_id, v8::Global::new(scope, s));
             s
         };
         (names, inst_v8)
     };
-    let values: [v8::Local<'s, v8::Value>; 4] = [inst_v8.into(), bids.into(), asks.into(), ts_v8.into()];
+    let values: [v8::Local<'s, v8::Value>; 4] =
+        [inst_v8.into(), bids.into(), asks.into(), ts_v8.into()];
     Ok(build_null_record(scope, &names, &values).into())
 }
 
 #[op2]
 #[serde]
-fn op_strategy_indicator_read(state: &OpState, #[string] alias: &str) -> Result<Option<Value>, JsErrorBox> {
+fn op_strategy_indicator_read(
+    state: &OpState,
+    #[string] alias: &str,
+) -> Result<Option<Value>, JsErrorBox> {
     let indicators = state.borrow::<NativeIndicators>();
-    let id = indicators.aliases.get(alias)
+    let id = indicators
+        .aliases
+        .get(alias)
         .ok_or_else(|| JsErrorBox::type_error(format!("Unknown native indicator '{alias}'")))?;
     indicators.registry.get(*id).map_err(JsErrorBox::generic)
 }
 
 deno_core::extension!(
     strategy_ops,
-    ops = [op_strategy_query, op_strategy_trade_bin, op_strategy_book, op_strategy_indicator_read]
+    ops = [
+        op_strategy_query,
+        op_strategy_trade_bin,
+        op_strategy_book,
+        op_strategy_indicator_read
+    ]
 );
 
-struct GuardedJsRuntime { runtime: JsRuntime, guard: Option<RuntimeGuard>, entered: bool }
+struct GuardedJsRuntime {
+    runtime: JsRuntime,
+    guard: Option<RuntimeGuard>,
+    entered: bool,
+}
 
 impl GuardedJsRuntime {
     fn new(mut runtime: JsRuntime, config: Option<&RuntimeGuardConfig>) -> Result<Self, String> {
-        let guard = config.map(|cfg| RuntimeGuard::install(runtime.v8_isolate(), cfg)).transpose()?;
-        Ok(Self { runtime, guard, entered: true })
+        let guard = config
+            .map(|cfg| RuntimeGuard::install(runtime.v8_isolate(), cfg))
+            .transpose()?;
+        Ok(Self {
+            runtime,
+            guard,
+            entered: true,
+        })
     }
     fn enter(&mut self) {
-        if !self.entered { unsafe { self.runtime.v8_isolate().enter(); } self.entered = true; }
+        if !self.entered {
+            unsafe {
+                self.runtime.v8_isolate().enter();
+            }
+            self.entered = true;
+        }
     }
     fn exit(&mut self) {
-        if self.entered { unsafe { self.runtime.v8_isolate().exit(); } self.entered = false; }
+        if self.entered {
+            unsafe {
+                self.runtime.v8_isolate().exit();
+            }
+            self.entered = false;
+        }
     }
-    fn js(&mut self) -> &mut JsRuntime { &mut self.runtime }
-    fn guard_fault(&self) -> Option<GuardFault> { self.guard.as_ref().and_then(RuntimeGuard::fault) }
+    fn js(&mut self) -> &mut JsRuntime {
+        &mut self.runtime
+    }
+    fn guard_fault(&self) -> Option<GuardFault> {
+        self.guard.as_ref().and_then(RuntimeGuard::fault)
+    }
     fn check_preconditions(&mut self) -> Result<(), String> {
-        if let Some(g) = &mut self.guard { g.check_preconditions().map_err(|f| f.message().to_owned())?; }
+        if let Some(g) = &mut self.guard {
+            g.check_preconditions()
+                .map_err(|f| f.message().to_owned())?;
+        }
         Ok(())
     }
     fn enter_guard(&mut self, is_start: bool) -> Option<u64> {
         self.guard.as_mut().map(|g| {
-            let t = if is_start { g.start_timeout() } else { g.callback_timeout() };
+            let t = if is_start {
+                g.start_timeout()
+            } else {
+                g.callback_timeout()
+            };
             g.enter(t)
         })
     }
     fn leave(&mut self, token: Option<u64>) -> Option<GuardFault> {
-        match (self.guard.as_mut(), token) { (Some(g), Some(t)) => g.leave(t), _ => None }
+        match (self.guard.as_mut(), token) {
+            (Some(g), Some(t)) => g.leave(t),
+            _ => None,
+        }
     }
 }
 
 impl Drop for GuardedJsRuntime {
     fn drop(&mut self) {
         self.enter();
-        if let Some(guard) = self.guard.take() { guard.teardown(self.runtime.v8_isolate()); }
+        if let Some(guard) = self.guard.take() {
+            guard.teardown(self.runtime.v8_isolate());
+        }
     }
 }
 
 #[inline]
-fn v8_interned<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Result<v8::Global<v8::String>, String> {
+fn v8_interned<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    text: &str,
+) -> Result<v8::Global<v8::String>, String> {
     let local = v8::String::new_from_utf8(scope, text.as_bytes(), v8::NewStringType::Internalized)
         .ok_or_else(|| format!("Could not intern V8 string '{text}'"))?;
     Ok(v8::Global::new(scope, local))
 }
 
 #[inline]
-fn v8_str_bytes<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Result<v8::Local<'s, v8::String>, String> {
+fn v8_str_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Result<v8::Local<'s, v8::String>, String> {
     v8::String::new_from_utf8(scope, bytes, v8::NewStringType::Normal)
         .ok_or_else(|| "Could not allocate V8 string".to_owned())
 }
 
 #[inline]
-fn v8_name<'s>(scope: &mut v8::PinScope<'s, '_>, k: &v8::Global<v8::String>) -> v8::Local<'s, v8::Name> {
+fn v8_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    k: &v8::Global<v8::String>,
+) -> v8::Local<'s, v8::Name> {
     v8::Local::new(scope, k).into()
 }
 
@@ -276,7 +375,11 @@ struct V8MarketCache {
 
 impl V8MarketCache {
     fn new(scope: &mut v8::PinScope<'_, '_>) -> Result<Self, String> {
-        Ok(Self { k: V8Keys::new(scope)?, instrument_strs: HashMap::new(), bar_type_strs: HashMap::new() })
+        Ok(Self {
+            k: V8Keys::new(scope)?,
+            instrument_strs: HashMap::new(),
+            bar_type_strs: HashMap::new(),
+        })
     }
 
     #[inline]
@@ -285,7 +388,9 @@ impl V8MarketCache {
         scope: &mut v8::PinScope<'s, '_>,
         key: K,
     ) -> Result<v8::Local<'s, v8::String>, String> {
-        if let Some(g) = map.get(&key) { return Ok(v8::Local::new(scope, g)); }
+        if let Some(g) = map.get(&key) {
+            return Ok(v8::Local::new(scope, g));
+        }
         let g = v8_interned(scope, &key.to_string())?;
         let ret = v8::Local::new(scope, &g);
         map.insert(key, g);
@@ -293,7 +398,11 @@ impl V8MarketCache {
     }
 
     #[inline]
-    fn build_quote<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, tick: &QuoteTick) -> Result<v8::Local<'s, v8::Value>, String> {
+    fn build_quote<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &QuoteTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
         let inst = Self::intern_cached(&mut self.instrument_strs, scope, tick.instrument_id)?;
         let ty = v8::Local::new(scope, &self.k.v_quote_tick);
         Ok(v8_record!(scope, self.k,
@@ -305,13 +414,20 @@ impl V8MarketCache {
     }
 
     #[inline]
-    fn build_trade<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, tick: &TradeTick) -> Result<v8::Local<'s, v8::Value>, String> {
+    fn build_trade<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        tick: &TradeTick,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
         let inst = Self::intern_cached(&mut self.instrument_strs, scope, tick.instrument_id)?;
-        let side = v8::Local::new(scope, match tick.aggressor_side {
-            AggressorSide::Buy => &self.k.v_side_buy,
-            AggressorSide::Sell => &self.k.v_side_sell,
-            AggressorSide::NoAggressor => &self.k.v_aggressor_none,
-        });
+        let side = v8::Local::new(
+            scope,
+            match tick.aggressor_side {
+                AggressorSide::Buy => &self.k.v_side_buy,
+                AggressorSide::Sell => &self.k.v_side_sell,
+                AggressorSide::NoAggressor => &self.k.v_aggressor_none,
+            },
+        );
         let trade_id = v8_str_bytes(scope, tick.trade_id.as_str().as_bytes())?;
         let ty = v8::Local::new(scope, &self.k.v_trade_tick);
         Ok(v8_record!(scope, self.k,
@@ -322,30 +438,47 @@ impl V8MarketCache {
         ).into())
     }
 
-    fn build_book_deltas<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, batch: &OrderBookDeltas) -> Result<v8::Local<'s, v8::Value>, String> {
-        let _ = i32::try_from(batch.deltas.len()).map_err(|_| "OrderBookDeltas length exceeds V8 array limit".to_owned())?;
-        let batch_inst = Self::intern_cached(&mut self.instrument_strs, scope, batch.instrument_id)?;
+    fn build_book_deltas<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        batch: &OrderBookDeltas,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
+        let _ = i32::try_from(batch.deltas.len())
+            .map_err(|_| "OrderBookDeltas length exceeds V8 array limit".to_owned())?;
+        let batch_inst =
+            Self::intern_cached(&mut self.instrument_strs, scope, batch.instrument_id)?;
         let delta_ty = v8::Local::new(scope, &self.k.v_order_book_delta);
         let order_names = [
-            v8_name(scope, &self.k.k_side), v8_name(scope, &self.k.k_price),
-            v8_name(scope, &self.k.k_size), v8_name(scope, &self.k.k_order_id),
+            v8_name(scope, &self.k.k_side),
+            v8_name(scope, &self.k.k_price),
+            v8_name(scope, &self.k.k_size),
+            v8_name(scope, &self.k.k_order_id),
         ];
         let delta_names = [
-            v8_name(scope, &self.k.k_type), v8_name(scope, &self.k.k_instrument_id),
-            v8_name(scope, &self.k.k_action), v8_name(scope, &self.k.k_order),
-            v8_name(scope, &self.k.k_flags), v8_name(scope, &self.k.k_sequence),
-            v8_name(scope, &self.k.k_ts_event), v8_name(scope, &self.k.k_ts_init),
+            v8_name(scope, &self.k.k_type),
+            v8_name(scope, &self.k.k_instrument_id),
+            v8_name(scope, &self.k.k_action),
+            v8_name(scope, &self.k.k_order),
+            v8_name(scope, &self.k.k_flags),
+            v8_name(scope, &self.k.k_sequence),
+            v8_name(scope, &self.k.k_ts_event),
+            v8_name(scope, &self.k.k_ts_init),
         ];
         let mut elements: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(batch.deltas.len());
         for d in &batch.deltas {
-            let side = v8::Local::new(scope, match d.order.side {
-                Some(OrderSide::Buy) => &self.k.v_side_buy,
-                Some(OrderSide::Sell) => &self.k.v_side_sell,
-                None => &self.k.v_side_none,
-            });
+            let side = v8::Local::new(
+                scope,
+                match d.order.side {
+                    Some(OrderSide::Buy) => &self.k.v_side_buy,
+                    Some(OrderSide::Sell) => &self.k.v_side_sell,
+                    None => &self.k.v_side_none,
+                },
+            );
             let o_vals = [
-                v8_val(side), v8_val(v8_num(scope, d.order.price.as_f64())),
-                v8_val(v8_num(scope, d.order.size.as_f64())), v8_val(v8_num(scope, d.order.order_id as f64)),
+                v8_val(side),
+                v8_val(v8_num(scope, d.order.price.as_f64())),
+                v8_val(v8_num(scope, d.order.size.as_f64())),
+                v8_val(v8_num(scope, d.order.order_id as f64)),
             ];
             let o_obj = build_null_record(scope, &order_names, &o_vals);
             let d_inst = if d.instrument_id == batch.instrument_id {
@@ -353,17 +486,24 @@ impl V8MarketCache {
             } else {
                 Self::intern_cached(&mut self.instrument_strs, scope, d.instrument_id)?
             };
-            let action = v8::Local::new(scope, match d.action {
-                BookAction::Add => &self.k.v_action_add,
-                BookAction::Update => &self.k.v_action_update,
-                BookAction::Delete => &self.k.v_action_delete,
-                BookAction::Clear => &self.k.v_action_clear,
-            });
+            let action = v8::Local::new(
+                scope,
+                match d.action {
+                    BookAction::Add => &self.k.v_action_add,
+                    BookAction::Update => &self.k.v_action_update,
+                    BookAction::Delete => &self.k.v_action_delete,
+                    BookAction::Clear => &self.k.v_action_clear,
+                },
+            );
             let d_vals = [
-                v8_val(delta_ty), v8_val(d_inst), v8_val(action), v8_val(o_obj),
+                v8_val(delta_ty),
+                v8_val(d_inst),
+                v8_val(action),
+                v8_val(o_obj),
                 v8_val(v8::Integer::new_from_unsigned(scope, u32::from(d.flags))),
                 v8_val(v8_num(scope, d.sequence as f64)),
-                v8_val(v8_ms(scope, d.ts_event.as_u64())), v8_val(v8_ms(scope, d.ts_init.as_u64())),
+                v8_val(v8_ms(scope, d.ts_event.as_u64())),
+                v8_val(v8_ms(scope, d.ts_init.as_u64())),
             ];
             elements.push(build_null_record(scope, &delta_names, &d_vals).into());
         }
@@ -377,7 +517,11 @@ impl V8MarketCache {
     }
 
     #[inline]
-    fn build_bar<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, bar: &Bar) -> Result<v8::Local<'s, v8::Value>, String> {
+    fn build_bar<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        bar: &Bar,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
         let bar_type = Self::intern_cached(&mut self.bar_type_strs, scope, bar.bar_type)?;
         let ty = v8::Local::new(scope, &self.k.v_bar);
         Ok(v8_record!(scope, self.k,
@@ -390,7 +534,11 @@ impl V8MarketCache {
     }
 
     #[inline]
-    fn build_mark_funding<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, ev: &MarkFundingEvent) -> Result<v8::Local<'s, v8::Value>, String> {
+    fn build_mark_funding<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        ev: &MarkFundingEvent,
+    ) -> Result<v8::Local<'s, v8::Value>, String> {
         let inst = Self::intern_cached(&mut self.instrument_strs, scope, ev.instrument_id)?;
         Ok(v8_record!(scope, self.k,
             k_instrument_id: inst,
@@ -441,29 +589,54 @@ enum FastCall<'a> {
 
 impl StrategyRuntime {
     pub async fn new(
-        path: &Path, source: &str, channel: Option<SharedChannel>, indicators: Option<PathBuf>,
-    ) -> Result<(Self, StrategyMarketCallbacks, StrategyIndicatorSubscriptions), String> {
+        path: &Path,
+        source: &str,
+        channel: Option<SharedChannel>,
+        indicators: Option<PathBuf>,
+    ) -> Result<
+        (
+            Self,
+            StrategyMarketCallbacks,
+            StrategyIndicatorSubscriptions,
+        ),
+        String,
+    > {
         Self::new_with_guard(path, source, channel, indicators, None).await
     }
 
     pub async fn new_with_guard(
-        path: &Path, source: &str, channel: Option<SharedChannel>,
-        indicators: Option<PathBuf>, guard_config: Option<RuntimeGuardConfig>,
-    ) -> Result<(Self, StrategyMarketCallbacks, StrategyIndicatorSubscriptions), String> {
+        path: &Path,
+        source: &str,
+        channel: Option<SharedChannel>,
+        indicators: Option<PathBuf>,
+        guard_config: Option<RuntimeGuardConfig>,
+    ) -> Result<
+        (
+            Self,
+            StrategyMarketCallbacks,
+            StrategyIndicatorSubscriptions,
+        ),
+        String,
+    > {
         let source = transpile(path, source, true)?;
         let sdk = transpiled_sdk()?;
-        let heap_limit_bytes = guard_config.as_ref().map_or(DEFAULT_HEAP_LIMIT_BYTES, |c| c.heap_limit_bytes);
+        let heap_limit_bytes = guard_config
+            .as_ref()
+            .map_or(DEFAULT_HEAP_LIMIT_BYTES, |c| c.heap_limit_bytes);
         let raw_runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
             extensions: vec![strategy_ops::init()],
             create_params: Some(v8::CreateParams::default().heap_limits(0, heap_limit_bytes)),
             ..Default::default()
-        }).map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
         let mut runtime = GuardedJsRuntime::new(raw_runtime, guard_config.as_ref())?;
         {
             let state = runtime.js().op_state();
             let mut state = state.borrow_mut();
-            if let Some(channel) = channel { state.put(channel); }
+            if let Some(channel) = channel {
+                state.put(channel);
+            }
             state.put(NativeIndicators::default());
             state.put(LocalBookCache::default());
         }
@@ -498,79 +671,195 @@ impl StrategyRuntime {
                     ),
                 ).map_err(|e| e.to_string())?;
             }
-            let bootstrap = runtime.js().execute_script("velo:bootstrap", BOOTSTRAP).map_err(|e| e.to_string())?;
+            let bootstrap = runtime
+                .js()
+                .execute_script("velo:bootstrap", BOOTSTRAP)
+                .map_err(|e| e.to_string())?;
             let bootstrap = as_function(runtime.js(), bootstrap)?;
 
             let specifier = ModuleSpecifier::parse(STRATEGY_MODULE).map_err(|e| e.to_string())?;
-            let entry = runtime.js().load_main_es_module_from_code(&specifier, source).await.map_err(|e| e.to_string())?;
+            let entry = runtime
+                .js()
+                .load_main_es_module_from_code(&specifier, source)
+                .await
+                .map_err(|e| e.to_string())?;
             let eval = runtime.js().mod_evaluate(entry);
-            runtime.js().with_event_loop_promise(eval, PollEventLoopOptions::default()).await.map_err(|e| e.to_string())?;
-            let namespace = runtime.js().get_module_namespace(entry).map_err(|e| e.to_string())?;
+            runtime
+                .js()
+                .with_event_loop_promise(eval, PollEventLoopOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let namespace = runtime
+                .js()
+                .get_module_namespace(entry)
+                .map_err(|e| e.to_string())?;
             let args = {
                 deno_core::scope!(scope, runtime.js());
                 let ns = v8::Local::new(scope, namespace);
                 let limit = v8::Integer::new_from_unsigned(scope, 128);
-                [v8::Global::new(scope, v8_val(ns)), v8::Global::new(scope, v8_val(limit))]
+                [
+                    v8::Global::new(scope, v8_val(ns)),
+                    v8::Global::new(scope, v8_val(limit)),
+                ]
             };
-            let prepared = runtime.js().call_with_args(&bootstrap, &args).await.map_err(|e| e.to_string())?;
-            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators) = {
+            let prepared = runtime
+                .js()
+                .call_with_args(&bootstrap, &args)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (
+                invoke,
+                callbacks,
+                subscriptions,
+                native_declarations,
+                execution_callbacks,
+                param_schema,
+                params,
+                has_custom_indicators,
+            ) = {
                 deno_core::scope!(scope, runtime.js());
-                let arr = v8::Local::<v8::Array>::try_from(v8::Local::new(scope, prepared)).map_err(|e| e.to_string())?;
-                let v0 = arr.get_index(scope, 0).ok_or("Missing strategy dispatcher")?;
+                let arr = v8::Local::<v8::Array>::try_from(v8::Local::new(scope, prepared))
+                    .map_err(|e| e.to_string())?;
+                let v0 = arr
+                    .get_index(scope, 0)
+                    .ok_or("Missing strategy dispatcher")?;
                 let invoke = v8::Local::<v8::Function>::try_from(v0).map_err(|e| e.to_string())?;
-                let v1 = arr.get_index(scope, 1).ok_or("Missing strategy market callbacks")?;
+                let v1 = arr
+                    .get_index(scope, 1)
+                    .ok_or("Missing strategy market callbacks")?;
                 let callbacks = serde_v8::from_v8(scope, v1).map_err(|e| e.to_string())?;
-                let v2 = arr.get_index(scope, 2).ok_or("Missing strategy indicator subscriptions")?;
-                let subscriptions: StrategyIndicatorSubscriptions = serde_v8::from_v8(scope, v2).map_err(|e| e.to_string())?;
-                let v3 = arr.get_index(scope, 3).ok_or("Missing native indicator declarations")?;
-                let native = v8::Local::<v8::String>::try_from(v3).map_err(|e| e.to_string())?.to_rust_string_lossy(scope);
-                let native_declarations = serde_json::from_str(&native).map_err(|e| e.to_string())?;
+                let v2 = arr
+                    .get_index(scope, 2)
+                    .ok_or("Missing strategy indicator subscriptions")?;
+                let subscriptions: StrategyIndicatorSubscriptions =
+                    serde_v8::from_v8(scope, v2).map_err(|e| e.to_string())?;
+                let v3 = arr
+                    .get_index(scope, 3)
+                    .ok_or("Missing native indicator declarations")?;
+                let native = v8::Local::<v8::String>::try_from(v3)
+                    .map_err(|e| e.to_string())?
+                    .to_rust_string_lossy(scope);
+                let native_declarations =
+                    serde_json::from_str(&native).map_err(|e| e.to_string())?;
                 let execution_callbacks = arr.get_index(scope, 4).is_some_and(|v| v.is_true());
-                let v5 = arr.get_index(scope, 5).ok_or("Missing strategy param declarations")?;
-                let raw_params = v8::Local::<v8::String>::try_from(v5).map_err(|e| e.to_string())?.to_rust_string_lossy(scope);
-                let raw_schema: BTreeMap<String, StrategyParamSpec> = serde_json::from_str(&raw_params)
-                    .map_err(|e| format!("Invalid strategy params schema: {e}"))?;
+                let v5 = arr
+                    .get_index(scope, 5)
+                    .ok_or("Missing strategy param declarations")?;
+                let raw_params = v8::Local::<v8::String>::try_from(v5)
+                    .map_err(|e| e.to_string())?
+                    .to_rust_string_lossy(scope);
+                let raw_schema: BTreeMap<String, StrategyParamSpec> =
+                    serde_json::from_str(&raw_params)
+                        .map_err(|e| format!("Invalid strategy params schema: {e}"))?;
                 let (param_schema, params) = validate_param_schema(raw_schema)?;
                 let has_custom_indicators = arr.get_index(scope, 6).is_some_and(|v| v.is_true());
-                (v8::Global::new(scope, invoke), callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators)
+                (
+                    v8::Global::new(scope, invoke),
+                    callbacks,
+                    subscriptions,
+                    native_declarations,
+                    execution_callbacks,
+                    param_schema,
+                    params,
+                    has_custom_indicators,
+                )
             };
             if !params.is_empty() {
                 let init_args = {
                     deno_core::scope!(scope, runtime.js());
-                    let hook = v8::String::new(scope, "__init_params").ok_or("Could not allocate param init hook name")?;
+                    let hook = v8::String::new(scope, "__init_params")
+                        .ok_or("Could not allocate param init hook name")?;
                     let params_v8 = serde_v8::to_v8(scope, &params).map_err(|e| e.to_string())?;
                     let ver_v8 = v8::Integer::new_from_unsigned(scope, 1);
-                    [v8::Global::new(scope, v8_val(hook)), v8::Global::new(scope, params_v8), v8::Global::new(scope, v8_val(ver_v8))]
+                    [
+                        v8::Global::new(scope, v8_val(hook)),
+                        v8::Global::new(scope, params_v8),
+                        v8::Global::new(scope, v8_val(ver_v8)),
+                    ]
                 };
-                runtime.js().call_with_args(&invoke, &init_args).await.map_err(|e| e.to_string())?;
+                runtime
+                    .js()
+                    .call_with_args(&invoke, &init_args)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>((invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators))
-        }.await;
-        if let Some(fault) = runtime.leave(guard_token) { return Err(fault.message().to_owned()); }
-            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators) = init_result?;
-            IndicatorRegistry::validate_declarations(&native_declarations)?;
-            let market_cache = { deno_core::scope!(scope, runtime.js()); V8MarketCache::new(scope)? };
-            runtime.exit();
-            Ok((
-                Self {
-                    invoke: Some(invoke), market_cache: Some(market_cache), runtime,
-                    declaration: subscriptions.clone(),
-                    native_declarations, param_schema, params, param_version: 1, started: false,
-                    has_custom_indicators, execution_callbacks,
-                },
+            Ok::<_, String>((
+                invoke,
                 callbacks,
                 subscriptions,
+                native_declarations,
+                execution_callbacks,
+                param_schema,
+                params,
+                has_custom_indicators,
             ))
+        }
+        .await;
+        if let Some(fault) = runtime.leave(guard_token) {
+            return Err(fault.message().to_owned());
+        }
+        let (
+            invoke,
+            callbacks,
+            subscriptions,
+            native_declarations,
+            execution_callbacks,
+            param_schema,
+            params,
+            has_custom_indicators,
+        ) = init_result?;
+        IndicatorRegistry::validate_declarations(&native_declarations)?;
+        let market_cache = {
+            deno_core::scope!(scope, runtime.js());
+            V8MarketCache::new(scope)?
+        };
+        runtime.exit();
+        Ok((
+            Self {
+                invoke: Some(invoke),
+                market_cache: Some(market_cache),
+                runtime,
+                declaration: subscriptions.clone(),
+                native_declarations,
+                param_schema,
+                params,
+                param_version: 1,
+                started: false,
+                has_custom_indicators,
+                execution_callbacks,
+            },
+            callbacks,
+            subscriptions,
+        ))
     }
 
-    #[must_use] pub fn guard_fault(&self) -> Option<GuardFault> { self.runtime.guard_fault() }
-    #[must_use] pub fn is_oom(&self) -> bool { self.guard_fault() == Some(GuardFault::OutOfMemory) }
-    #[must_use] pub fn param_schema(&self) -> &BTreeMap<String, StrategyParamSpec> { &self.param_schema }
-    #[must_use] pub fn params(&self) -> &BTreeMap<String, Value> { &self.params }
-    #[must_use] pub fn param_version(&self) -> u64 { self.param_version }
+    #[must_use]
+    pub fn guard_fault(&self) -> Option<GuardFault> {
+        self.runtime.guard_fault()
+    }
+    #[must_use]
+    pub fn is_oom(&self) -> bool {
+        self.guard_fault() == Some(GuardFault::OutOfMemory)
+    }
+    #[must_use]
+    pub fn param_schema(&self) -> &BTreeMap<String, StrategyParamSpec> {
+        &self.param_schema
+    }
+    #[must_use]
+    pub fn params(&self) -> &BTreeMap<String, Value> {
+        &self.params
+    }
+    #[must_use]
+    pub fn param_version(&self) -> u64 {
+        self.param_version
+    }
 
-    #[must_use] pub fn has_indicator_deps(&self) -> bool {
-        self.declaration.roles.iter().any(|r| r.depends_on.iter().any(|d| d.starts_with("indicator:")))
+    #[must_use]
+    pub fn has_indicator_deps(&self) -> bool {
+        self.declaration
+            .roles
+            .iter()
+            .any(|r| r.depends_on.iter().any(|d| d.starts_with("indicator:")))
     }
 
     /// Returns sorted aliases of currently initialized native & custom indicators.
@@ -579,7 +868,11 @@ impl StrategyRuntime {
             let state = self.runtime.js().op_state();
             let state = state.borrow();
             let ind = state.borrow::<NativeIndicators>();
-            ind.aliases.iter().filter(|&(_, &id)| ind.registry.is_warmed(id)).map(|(k, _)| k.clone()).collect()
+            ind.aliases
+                .iter()
+                .filter(|&(_, &id)| ind.registry.is_warmed(id))
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         if self.has_custom_indicators
             && let Ok(custom) = self.invoke("__warmed", None).await
@@ -593,35 +886,74 @@ impl StrategyRuntime {
 
     /// Updates the zero-latency local L2 order book cache read by `ctx.book()`.
     pub fn update_book_snapshot(&mut self, snapshot: BookSnapshot) {
-        self.runtime.js().op_state().borrow_mut().borrow_mut::<LocalBookCache>()
-            .by_instrument.insert(snapshot.instrument_id, snapshot);
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<LocalBookCache>()
+            .by_instrument
+            .insert(snapshot.instrument_id, snapshot);
     }
 
-    pub async fn start(&mut self, instrument_id: InstrumentId, bar_type: Option<BarType>, indicator_bars: BTreeMap<String, BarType>) -> Result<Vec<String>, String> {
-        self.start_with_params(instrument_id, bar_type, indicator_bars, BTreeMap::new()).await
+    pub async fn start(
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+    ) -> Result<Vec<String>, String> {
+        self.start_with_params(instrument_id, bar_type, indicator_bars, BTreeMap::new())
+            .await
     }
 
     pub async fn start_with_params(
-        &mut self, instrument_id: InstrumentId, bar_type: Option<BarType>,
-        indicator_bars: BTreeMap<String, BarType>, initial_params: BTreeMap<String, Value>,
+        &mut self,
+        instrument_id: InstrumentId,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
         let bars = build_bar_type_table(bar_type, &indicator_bars);
-        self.start_session(Session::all(instrument_id), bar_type, indicator_bars, bars, initial_params).await
+        self.start_session(
+            Session::all(instrument_id),
+            bar_type,
+            indicator_bars,
+            bars,
+            initial_params,
+        )
+        .await
     }
 
     pub async fn start_session(
-        &mut self, session: Session, bar_type: Option<BarType>,
-        indicator_bars: BTreeMap<String, BarType>, bars: Vec<BarType>, initial_params: BTreeMap<String, Value>,
+        &mut self,
+        session: Session,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        bars: Vec<BarType>,
+        initial_params: BTreeMap<String, Value>,
     ) -> Result<Vec<String>, String> {
-        self.initialize_session(session, bar_type, indicator_bars, bars, initial_params, false).await
+        self.initialize_session(
+            session,
+            bar_type,
+            indicator_bars,
+            bars,
+            initial_params,
+            false,
+        )
+        .await
     }
 
     pub async fn initialize_session(
-        &mut self, session: Session, bar_type: Option<BarType>,
-        indicator_bars: BTreeMap<String, BarType>, bars: Vec<BarType>,
-        initial_params: BTreeMap<String, Value>, defer_start: bool,
+        &mut self,
+        session: Session,
+        bar_type: Option<BarType>,
+        indicator_bars: BTreeMap<String, BarType>,
+        bars: Vec<BarType>,
+        initial_params: BTreeMap<String, Value>,
+        defer_start: bool,
     ) -> Result<Vec<String>, String> {
-        if self.started { return Err("duplicate Start".into()); }
+        if self.started {
+            return Err("duplicate Start".into());
+        }
         session.validate_start(&self.declaration, bar_type, &indicator_bars, &bars)?;
         let resolved_params = if initial_params.is_empty() {
             self.params.clone()
@@ -630,15 +962,23 @@ impl StrategyRuntime {
         };
         let mut indicators = NativeIndicators::default();
         for (name, mut decl) in std::mem::take(&mut self.native_declarations) {
-            let target = decl.as_object_mut().ok_or("invalid indicator")?.remove("instrument");
+            let target = decl
+                .as_object_mut()
+                .ok_or("invalid indicator")?
+                .remove("instrument");
             let (instrument_id, indicator_bar) = session.indicator_source(
-                target.as_ref().map(|v| v.as_str().ok_or("invalid indicator target")).transpose()?,
+                target
+                    .as_ref()
+                    .map(|v| v.as_str().ok_or("invalid indicator target"))
+                    .transpose()?,
                 decl["input"].as_str().ok_or("missing input")?,
                 decl.get("timeframe").and_then(Value::as_str),
                 bar_type,
                 &indicator_bars,
             )?;
-            let id = indicators.registry.add(decl, instrument_id, indicator_bar)
+            let id = indicators
+                .registry
+                .add(decl, instrument_id, indicator_bar)
                 .map_err(|e| format!("Indicator '{name}': {e}"))?;
             if name.is_empty() || indicators.aliases.insert(name, id).is_some() {
                 return Err("invalid or duplicate indicator alias".into());
@@ -675,27 +1015,44 @@ impl StrategyRuntime {
             self.call_logs_with_budget(&args, true).await
         }.await;
         self.runtime.exit();
-        if res.is_ok() { self.started = true; }
+        if res.is_ok() {
+            self.started = true;
+        }
         res
     }
 
     pub async fn update_params(
-        &mut self, updates: BTreeMap<String, Value>, expected_version: Option<u64>,
+        &mut self,
+        updates: BTreeMap<String, Value>,
+        expected_version: Option<u64>,
     ) -> Result<(u64, BTreeMap<String, Value>, Vec<String>), String> {
-        if let Some(expected) = expected_version && expected != self.param_version {
-            return Err(format!("Parameter version mismatch: expected {expected}, current is {}", self.param_version));
+        if let Some(expected) = expected_version
+            && expected != self.param_version
+        {
+            return Err(format!(
+                "Parameter version mismatch: expected {expected}, current is {}",
+                self.param_version
+            ));
         }
         let next_params = validate_param_updates(&self.param_schema, &self.params, &updates)?;
-        let next_version = self.param_version.checked_add(1).ok_or_else(|| "Parameter version overflow".to_owned())?;
+        let next_version = self
+            .param_version
+            .checked_add(1)
+            .ok_or_else(|| "Parameter version overflow".to_owned())?;
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
             let args = {
                 deno_core::scope!(scope, self.runtime.js());
-                let hook = v8::String::new(scope, "__update_params").ok_or("Could not allocate update_params hook name")?;
+                let hook = v8::String::new(scope, "__update_params")
+                    .ok_or("Could not allocate update_params hook name")?;
                 let params_v8 = serde_v8::to_v8(scope, &next_params).map_err(|e| e.to_string())?;
                 let ver_v8 = v8::Number::new(scope, next_version as f64);
-                [v8::Global::new(scope, v8_val(hook)), v8::Global::new(scope, params_v8), v8::Global::new(scope, v8_val(ver_v8))]
+                [
+                    v8::Global::new(scope, v8_val(hook)),
+                    v8::Global::new(scope, params_v8),
+                    v8::Global::new(scope, v8_val(ver_v8)),
+                ]
             };
             let logs = match self.call_logs_with_budget(&args, false).await {
                 Ok(logs) => logs,
@@ -703,21 +1060,26 @@ impl StrategyRuntime {
                     if !self.is_oom() && self.guard_fault().is_none() {
                         let rb = {
                             deno_core::scope!(scope, self.runtime.js());
-                            v8::String::new(scope, "__rollback_params").map(|h| [v8::Global::new(scope, v8_val(h))])
+                            v8::String::new(scope, "__rollback_params")
+                                .map(|h| [v8::Global::new(scope, v8_val(h))])
                         };
-                        if let Some(rb) = rb { let _ = self.call_logs_with_budget(&rb, false).await; }
+                        if let Some(rb) = rb {
+                            let _ = self.call_logs_with_budget(&rb, false).await;
+                        }
                     }
                     return Err(err);
                 }
             };
             let commit_args = {
                 deno_core::scope!(scope, self.runtime.js());
-                let hook = v8::String::new(scope, "__commit_params").ok_or("Could not allocate commit_params hook name")?;
+                let hook = v8::String::new(scope, "__commit_params")
+                    .ok_or("Could not allocate commit_params hook name")?;
                 [v8::Global::new(scope, v8_val(hook))]
             };
             let _ = self.call_logs_with_budget(&commit_args, false).await?;
             Ok::<Vec<String>, String>(logs)
-        }.await;
+        }
+        .await;
         self.runtime.exit();
         let logs = res?;
         self.params = next_params;
@@ -725,8 +1087,14 @@ impl StrategyRuntime {
         Ok((self.param_version, self.params.clone(), logs))
     }
 
-    pub async fn invoke(&mut self, hook: &str, event: Option<MarketEvent<'_>>) -> Result<Vec<String>, String> {
-        if let Some(ev) = event { return self.invoke_fast(FastCall::Market(hook, ev)).await; }
+    pub async fn invoke(
+        &mut self,
+        hook: &str,
+        event: Option<MarketEvent<'_>>,
+    ) -> Result<Vec<String>, String> {
+        if let Some(ev) = event {
+            return self.invoke_fast(FastCall::Market(hook, ev)).await;
+        }
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
@@ -734,10 +1102,14 @@ impl StrategyRuntime {
                 deno_core::scope!(scope, self.runtime.js());
                 let h = v8::String::new(scope, hook).ok_or("Could not allocate hook name")?;
                 let u = v8::undefined(scope);
-                [v8::Global::new(scope, v8_val(h)), v8::Global::new(scope, v8_val(u))]
+                [
+                    v8::Global::new(scope, v8_val(h)),
+                    v8::Global::new(scope, v8_val(u)),
+                ]
             };
             self.call_logs_with_budget(&args, hook == "on_start").await
-        }.await;
+        }
+        .await;
         self.runtime.exit();
         res
     }
@@ -748,57 +1120,113 @@ impl StrategyRuntime {
     }
 
     /// Invokes `on_mark_funding(ctx, ev)` with pure numeric fields on the single-scope fast path.
-    pub async fn invoke_mark_funding(&mut self, ev: &MarkFundingEvent) -> Result<Vec<String>, String> {
+    pub async fn invoke_mark_funding(
+        &mut self,
+        ev: &MarkFundingEvent,
+    ) -> Result<Vec<String>, String> {
         self.invoke_fast(FastCall::MarkFunding(ev)).await
     }
 
-    pub async fn invoke_execution(&mut self, event: &StrategyExecutionEvent) -> Result<Vec<String>, String> {
+    pub async fn invoke_execution(
+        &mut self,
+        event: &StrategyExecutionEvent,
+    ) -> Result<Vec<String>, String> {
         self.invoke_fast(FastCall::Execution(event)).await
     }
 
     /// Processes an entire coalesced [`StepBatch`] in a single V8 isolate entry + guard window.
-    pub async fn process_step_batch(&mut self, batch: &StepBatch, warming_up: bool) -> Result<Vec<String>, String> {
-        for snap in &batch.book_snapshots { self.update_book_snapshot(snap.clone()); }
+    pub async fn process_step_batch(
+        &mut self,
+        batch: &StepBatch,
+        warming_up: bool,
+    ) -> Result<Vec<String>, String> {
+        for snap in &batch.book_snapshots {
+            self.update_book_snapshot(snap.clone());
+        }
         if !batch.quotes.is_empty() {
             let state = self.runtime.js().op_state();
             let mut state = state.borrow_mut();
             let books = state.borrow_mut::<LocalBookCache>();
             for q in &batch.quotes {
-                if batch.book_snapshots.iter().any(|s| s.instrument_id == q.instrument_id) {
+                if batch
+                    .book_snapshots
+                    .iter()
+                    .any(|s| s.instrument_id == q.instrument_id)
+                {
                     continue;
                 }
-                books.by_instrument.insert(q.instrument_id, BookSnapshot {
-                    instrument_id: q.instrument_id,
-                    bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
-                    asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
-                    ts_ms: q.ts_event.as_u64() / 1_000_000,
-                });
+                books.by_instrument.insert(
+                    q.instrument_id,
+                    BookSnapshot {
+                        instrument_id: q.instrument_id,
+                        bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
+                        asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
+                        ts_ms: q.ts_event.as_u64() / 1_000_000,
+                    },
+                );
             }
         }
         let mut all_logs = Vec::new();
-        for ev in &batch.execution_events { all_logs.extend(self.invoke_execution(ev).await?); }
-        for &(id, source) in &batch.gaps { all_logs.extend(self.invalidate(id, source).await?); }
-        if !warming_up {
-            for mf in &batch.mark_funding { all_logs.extend(self.invoke_mark_funding(mf).await?); }
+        for ev in &batch.execution_events {
+            all_logs.extend(self.invoke_execution(ev).await?);
         }
-        for d in &batch.book_deltas { all_logs.extend(self.process_market(MarketEvent::BookDeltas(d), warming_up).await?); }
-        for t in &batch.trades { all_logs.extend(self.process_market(MarketEvent::Trade(t), warming_up).await?); }
-        for q in &batch.quotes { all_logs.extend(self.process_market(MarketEvent::Quote(q), warming_up).await?); }
-        for b in &batch.bars { all_logs.extend(self.process_market(MarketEvent::Bar(b), warming_up).await?); }
-        if let Some(now_ms) = batch.timer_now_ms && !warming_up {
+        for &(id, source) in &batch.gaps {
+            all_logs.extend(self.invalidate(id, source).await?);
+        }
+        if !warming_up {
+            for mf in &batch.mark_funding {
+                all_logs.extend(self.invoke_mark_funding(mf).await?);
+            }
+        }
+        for d in &batch.book_deltas {
+            all_logs.extend(
+                self.process_market(MarketEvent::BookDeltas(d), warming_up)
+                    .await?,
+            );
+        }
+        for t in &batch.trades {
+            all_logs.extend(
+                self.process_market(MarketEvent::Trade(t), warming_up)
+                    .await?,
+            );
+        }
+        for q in &batch.quotes {
+            all_logs.extend(
+                self.process_market(MarketEvent::Quote(q), warming_up)
+                    .await?,
+            );
+        }
+        for b in &batch.bars {
+            all_logs.extend(self.process_market(MarketEvent::Bar(b), warming_up).await?);
+        }
+        if let Some(now_ms) = batch.timer_now_ms
+            && !warming_up
+        {
             all_logs.extend(self.invoke_timer(now_ms).await?);
         }
         Ok(all_logs)
     }
 
-    async fn finish_fast_call(&mut self, scope_res: Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    async fn finish_fast_call(
+        &mut self,
+        scope_res: Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, String> {
         let logs = scope_res?;
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match self.runtime.js().poll_event_loop(&mut cx, PollEventLoopOptions::default()) {
+        match self
+            .runtime
+            .js()
+            .poll_event_loop(&mut cx, PollEventLoopOptions::default())
+        {
             std::task::Poll::Ready(Ok(())) => Ok(logs),
             std::task::Poll::Ready(Err(err)) => Err(err.to_string()),
-            std::task::Poll::Pending => self.runtime.js().run_event_loop(PollEventLoopOptions::default())
-                .await.map(|()| logs).map_err(|e| e.to_string()),
+            std::task::Poll::Pending => self
+                .runtime
+                .js()
+                .run_event_loop(PollEventLoopOptions::default())
+                .await
+                .map(|()| logs)
+                .map_err(|e| e.to_string()),
         }
     }
 
@@ -807,7 +1235,9 @@ impl StrategyRuntime {
         self.runtime.enter();
         let res = async {
             self.runtime.check_preconditions()?;
-            if self.invoke.is_none() { return Err("Strategy dispatcher has been dropped".to_owned()); }
+            if self.invoke.is_none() {
+                return Err("Strategy dispatcher has been dropped".to_owned());
+            }
             if self.market_cache.is_none() {
                 deno_core::scope!(scope, self.runtime.js());
                 self.market_cache = Some(V8MarketCache::new(scope)?);
@@ -815,29 +1245,44 @@ impl StrategyRuntime {
             let guard_token = self.runtime.enter_guard(is_start);
             let scope_res = (|| -> Result<Vec<String>, String> {
                 let invoke_global = self.invoke.as_ref().expect("invoke checked above");
-                let cache = self.market_cache.as_mut().expect("market_cache initialized");
+                let cache = self
+                    .market_cache
+                    .as_mut()
+                    .expect("market_cache initialized");
                 deno_core::scope!(scope, self.runtime.js());
-                let (hook_local, arg_local): (v8::Local<v8::Value>, v8::Local<v8::Value>) = match call {
-                    FastCall::Market(hook, ev) => {
-                        let h = match hook {
-                            "on_quote" => v8::Local::new(scope, &cache.k.hook_quote).into(),
-                            "on_trade" => v8::Local::new(scope, &cache.k.hook_trade).into(),
-                            "on_book_deltas" => v8::Local::new(scope, &cache.k.hook_book_deltas).into(),
-                            "on_bar" => v8::Local::new(scope, &cache.k.hook_bar).into(),
-                            other => v8_str_bytes(scope, other.as_bytes())?.into(),
-                        };
-                        let a = match ev {
-                            MarketEvent::Quote(t) => cache.build_quote(scope, t)?,
-                            MarketEvent::Trade(t) => cache.build_trade(scope, t)?,
-                            MarketEvent::BookDeltas(d) => cache.build_book_deltas(scope, d)?,
-                            MarketEvent::Bar(b) => cache.build_bar(scope, b)?,
-                        };
-                        (h, a)
-                    }
-                    FastCall::Timer(now_ms) => (v8::Local::new(scope, &cache.k.hook_timer).into(), v8_num(scope, now_ms as f64).into()),
-                    FastCall::MarkFunding(ev) => (v8::Local::new(scope, &cache.k.hook_mark_funding).into(), cache.build_mark_funding(scope, ev)?),
-                    FastCall::Execution(ev) => (v8::Local::new(scope, &cache.k.hook_execution).into(), serde_v8::to_v8(scope, ev).map_err(|e| e.to_string())?),
-                };
+                let (hook_local, arg_local): (v8::Local<v8::Value>, v8::Local<v8::Value>) =
+                    match call {
+                        FastCall::Market(hook, ev) => {
+                            let h = match hook {
+                                "on_quote" => v8::Local::new(scope, &cache.k.hook_quote).into(),
+                                "on_trade" => v8::Local::new(scope, &cache.k.hook_trade).into(),
+                                "on_book_deltas" => {
+                                    v8::Local::new(scope, &cache.k.hook_book_deltas).into()
+                                }
+                                "on_bar" => v8::Local::new(scope, &cache.k.hook_bar).into(),
+                                other => v8_str_bytes(scope, other.as_bytes())?.into(),
+                            };
+                            let a = match ev {
+                                MarketEvent::Quote(t) => cache.build_quote(scope, t)?,
+                                MarketEvent::Trade(t) => cache.build_trade(scope, t)?,
+                                MarketEvent::BookDeltas(d) => cache.build_book_deltas(scope, d)?,
+                                MarketEvent::Bar(b) => cache.build_bar(scope, b)?,
+                            };
+                            (h, a)
+                        }
+                        FastCall::Timer(now_ms) => (
+                            v8::Local::new(scope, &cache.k.hook_timer).into(),
+                            v8_num(scope, now_ms as f64).into(),
+                        ),
+                        FastCall::MarkFunding(ev) => (
+                            v8::Local::new(scope, &cache.k.hook_mark_funding).into(),
+                            cache.build_mark_funding(scope, ev)?,
+                        ),
+                        FastCall::Execution(ev) => (
+                            v8::Local::new(scope, &cache.k.hook_execution).into(),
+                            serde_v8::to_v8(scope, ev).map_err(|e| e.to_string())?,
+                        ),
+                    };
                 let func = v8::Local::new(scope, invoke_global);
                 let recv = v8::undefined(scope).into();
                 v8::tc_scope!(let tc_scope, scope);
@@ -850,25 +1295,44 @@ impl StrategyRuntime {
                 }
             })();
             let call_res = self.finish_fast_call(scope_res).await;
-            if let Some(fault) = self.runtime.leave(guard_token) { return Err(fault.message().to_owned()); }
+            if let Some(fault) = self.runtime.leave(guard_token) {
+                return Err(fault.message().to_owned());
+            }
             call_res
-        }.await;
+        }
+        .await;
         self.runtime.exit();
         res
     }
 
-    pub async fn invalidate(&mut self, id: InstrumentId, source: InputGap) -> Result<Vec<String>, String> {
-        self.runtime.js().op_state().borrow_mut().borrow_mut::<NativeIndicators>().registry.invalidate(id, source);
+    pub async fn invalidate(
+        &mut self,
+        id: InstrumentId,
+        source: InputGap,
+    ) -> Result<Vec<String>, String> {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<NativeIndicators>()
+            .registry
+            .invalidate(id, source);
         self.runtime.enter();
         let res = async {
             let args = {
                 deno_core::scope!(scope, self.runtime.js());
-                let hook = v8::String::new(scope, "__input_gap").ok_or("gap hook allocation failed")?;
-                let info = serde_v8::to_v8(scope, serde_json::json!([id, source])).map_err(|e| e.to_string())?;
-                [v8::Global::new(scope, v8_val(hook)), v8::Global::new(scope, info)]
+                let hook =
+                    v8::String::new(scope, "__input_gap").ok_or("gap hook allocation failed")?;
+                let info = serde_v8::to_v8(scope, serde_json::json!([id, source]))
+                    .map_err(|e| e.to_string())?;
+                [
+                    v8::Global::new(scope, v8_val(hook)),
+                    v8::Global::new(scope, info),
+                ]
             };
             self.call_logs_with_budget(&args, false).await
-        }.await;
+        }
+        .await;
         self.runtime.exit();
         res
     }
@@ -877,7 +1341,11 @@ impl StrategyRuntime {
         self.process_market(event, false).await
     }
 
-    pub async fn process_market(&mut self, event: MarketEvent<'_>, warming_up: bool) -> Result<Vec<String>, String> {
+    pub async fn process_market(
+        &mut self,
+        event: MarketEvent<'_>,
+        warming_up: bool,
+    ) -> Result<Vec<String>, String> {
         let (hook, input) = match event {
             MarketEvent::Quote(q) => ("on_quote", Input::Quote(q)),
             MarketEvent::Trade(t) => ("on_trade", Input::Trade(t)),
@@ -891,32 +1359,80 @@ impl StrategyRuntime {
                 match event {
                     MarketEvent::Quote(q) => s.index(q.instrument_id, |x| x.quote),
                     MarketEvent::Trade(t) => s.index(t.instrument_id, |x| x.trade),
-                    MarketEvent::BookDeltas(d) => s.index(d.instrument_id, |x| x.book_deltas && d.deltas.iter().all(|e| e.instrument_id == d.instrument_id)),
-                    MarketEvent::Bar(b) => s.index(b.instrument_id(), |x| x.bar && state.borrow::<Vec<BarType>>().contains(&b.bar_type)),
-                }.map_err(|e| e.to_string())?;
+                    MarketEvent::BookDeltas(d) => s.index(d.instrument_id, |x| {
+                        x.book_deltas && d.deltas.iter().all(|e| e.instrument_id == d.instrument_id)
+                    }),
+                    MarketEvent::Bar(b) => s.index(b.instrument_id(), |x| {
+                        x.bar && state.borrow::<Vec<BarType>>().contains(&b.bar_type)
+                    }),
+                }
+                .map_err(|e| e.to_string())?;
             }
         }
-        let gap = self.runtime.js().op_state().borrow().borrow::<NativeIndicators>().registry.discontinuity(input);
-        if let Some((id, source)) = gap { self.invalidate(id, source).await?; }
-        if self.runtime.js().op_state().borrow().borrow::<NativeIndicators>().registry.waiting_for_snapshot(input) {
+        let gap = self
+            .runtime
+            .js()
+            .op_state()
+            .borrow()
+            .borrow::<NativeIndicators>()
+            .registry
+            .discontinuity(input);
+        if let Some((id, source)) = gap {
+            self.invalidate(id, source).await?;
+        }
+        if self
+            .runtime
+            .js()
+            .op_state()
+            .borrow()
+            .borrow::<NativeIndicators>()
+            .registry
+            .waiting_for_snapshot(input)
+        {
             return Ok(vec![]);
         }
-        self.runtime.js().op_state().borrow_mut().borrow_mut::<NativeIndicators>().registry.update(input)?;
-        if warming_up { return self.invoke(&format!("__warmup_{hook}"), Some(event)).await; }
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<NativeIndicators>()
+            .registry
+            .update(input)?;
+        if warming_up {
+            return self.invoke(&format!("__warmup_{hook}"), Some(event)).await;
+        }
         self.invoke(hook, Some(event)).await
     }
 
-    async fn call_logs_with_budget(&mut self, args: &[v8::Global<v8::Value>], is_start: bool) -> Result<Vec<String>, String> {
+    async fn call_logs_with_budget(
+        &mut self,
+        args: &[v8::Global<v8::Value>],
+        is_start: bool,
+    ) -> Result<Vec<String>, String> {
         self.runtime.check_preconditions()?;
-        let invoke = self.invoke.as_ref().ok_or_else(|| "Strategy dispatcher has been dropped".to_owned())?;
+        let invoke = self
+            .invoke
+            .as_ref()
+            .ok_or_else(|| "Strategy dispatcher has been dropped".to_owned())?;
         let guard_token = self.runtime.enter_guard(is_start);
-        let result = self.runtime.js().call_with_args(invoke, args).await.map_err(|e| e.to_string());
+        let result = self
+            .runtime
+            .js()
+            .call_with_args(invoke, args)
+            .await
+            .map_err(|e| e.to_string());
         let loop_res = if result.is_ok() {
-            self.runtime.js().run_event_loop(PollEventLoopOptions::default()).await.map_err(|e| e.to_string())
+            self.runtime
+                .js()
+                .run_event_loop(PollEventLoopOptions::default())
+                .await
+                .map_err(|e| e.to_string())
         } else {
             Ok(())
         };
-        if let Some(fault) = self.runtime.leave(guard_token) { return Err(fault.message().to_owned()); }
+        if let Some(fault) = self.runtime.leave(guard_token) {
+            return Err(fault.message().to_owned());
+        }
         let result = result?;
         loop_res?;
         deno_core::scope!(scope, self.runtime.js());
@@ -925,27 +1441,45 @@ impl StrategyRuntime {
     }
 }
 
-fn extract_logs_fast<'s>(scope: &mut v8::PinScope<'s, '_>, value: v8::Local<'s, v8::Value>) -> Result<Vec<String>, String> {
+fn extract_logs_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Vec<String>, String> {
     if let Ok(arr) = v8::Local::<v8::Array>::try_from(value) {
         let len = arr.length();
-        if len == 0 { return Ok(Vec::new()); }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut logs = Vec::with_capacity(len as usize);
         for i in 0..len {
-            let item = arr.get_index(scope, i).ok_or_else(|| "Missing strategy log item".to_owned())?;
-            logs.push(v8::Local::<v8::String>::try_from(item).map_err(|e| e.to_string())?.to_rust_string_lossy(scope));
+            let item = arr
+                .get_index(scope, i)
+                .ok_or_else(|| "Missing strategy log item".to_owned())?;
+            logs.push(
+                v8::Local::<v8::String>::try_from(item)
+                    .map_err(|e| e.to_string())?
+                    .to_rust_string_lossy(scope),
+            );
         }
         return Ok(logs);
     }
     serde_v8::from_v8(scope, value).map_err(|e| e.to_string())
 }
 
-fn format_v8_exception<'s>(scope: &mut v8::PinScope<'s, '_>, exception: v8::Local<'s, v8::Value>) -> String {
+fn format_v8_exception<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    exception: v8::Local<'s, v8::Value>,
+) -> String {
     deno_core::error::JsError::from_v8_exception(scope, exception).to_string()
 }
 
-fn as_function(runtime: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<v8::Global<v8::Function>, String> {
+fn as_function(
+    runtime: &mut JsRuntime,
+    value: v8::Global<v8::Value>,
+) -> Result<v8::Global<v8::Function>, String> {
     deno_core::scope!(scope, runtime);
-    let func = v8::Local::<v8::Function>::try_from(v8::Local::new(scope, value)).map_err(|e| e.to_string())?;
+    let func = v8::Local::<v8::Function>::try_from(v8::Local::new(scope, value))
+        .map_err(|e| e.to_string())?;
     Ok(v8::Global::new(scope, func))
 }
 
@@ -954,55 +1488,105 @@ mod aliases;
 fn transpile(path: &Path, source: &str, strategy: bool) -> Result<String, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::ts()).parse();
-    if let Some(err) = parsed.errors.first() { return Err(format!("TypeScript parse error: {err}")); }
+    if let Some(err) = parsed.errors.first() {
+        return Err(format!("TypeScript parse error: {err}"));
+    }
     let mut program = parsed.program;
-    let analysis = SemanticBuilder::new().with_check_syntax_error(true).build(&program);
-    if let Some(err) = analysis.errors.first() { return Err(format!("TypeScript syntax error: {err}")); }
-    if strategy { aliases::validate(&program, &analysis.semantic)?; }
+    let analysis = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .build(&program);
+    if let Some(err) = analysis.errors.first() {
+        return Err(format!("TypeScript syntax error: {err}"));
+    }
+    if strategy {
+        aliases::validate(&program, &analysis.semantic)?;
+    }
     let result = Transformer::new(&allocator, path, &TransformOptions::default())
         .build_with_scoping(analysis.semantic.into_scoping(), &mut program);
-    if let Some(err) = result.errors.first() { return Err(format!("TypeScript transform error: {err}")); }
+    if let Some(err) = result.errors.first() {
+        return Err(format!("TypeScript transform error: {err}"));
+    }
     Ok(Codegen::new().build(&program).code)
 }
 
 pub fn read_source(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("Could not open strategy source: {e}"))?;
     let mut source = String::new();
-    file.take(MAX_SOURCE_BYTES as u64 + 1).read_to_string(&mut source)
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut source)
         .map_err(|e| format!("Could not read UTF-8 strategy source: {e}"))?;
-    if source.len() > MAX_SOURCE_BYTES { return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes")); }
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!("Strategy source exceeds {MAX_SOURCE_BYTES} bytes"));
+    }
     Ok(source)
 }
 
-struct StrategyLoader { sdk: String, indicators: Option<PathBuf> }
+struct StrategyLoader {
+    sdk: String,
+    indicators: Option<PathBuf>,
+}
 
 impl ModuleLoader for StrategyLoader {
-    fn resolve(&self, specifier: &str, _referrer: &str, kind: ResolutionKind) -> Result<ModuleSpecifier, JsErrorBox> {
+    fn resolve(
+        &self,
+        specifier: &str,
+        _referrer: &str,
+        kind: ResolutionKind,
+    ) -> Result<ModuleSpecifier, JsErrorBox> {
         let resolved = match (kind, specifier) {
             (ResolutionKind::MainModule, STRATEGY_MODULE) => STRATEGY_MODULE,
             (ResolutionKind::Import, SDK_IMPORT) => SDK_MODULE,
-            (ResolutionKind::Import, s) if let Some(name) = s.strip_prefix(INDICATOR_IMPORT) && valid_name(name) => {
-                return ModuleSpecifier::parse(&format!("{INDICATOR_MODULE}{name}")).map_err(|e| JsErrorBox::generic(e.to_string()));
+            (ResolutionKind::Import, s)
+                if let Some(name) = s.strip_prefix(INDICATOR_IMPORT)
+                    && valid_name(name) =>
+            {
+                return ModuleSpecifier::parse(&format!("{INDICATOR_MODULE}{name}"))
+                    .map_err(|e| JsErrorBox::generic(e.to_string()));
             }
-            _ => return Err(JsErrorBox::generic(format!("Strategy import is not allowed: {specifier}"))),
+            _ => {
+                return Err(JsErrorBox::generic(format!(
+                    "Strategy import is not allowed: {specifier}"
+                )));
+            }
         };
         ModuleSpecifier::parse(resolved).map_err(|e| JsErrorBox::generic(e.to_string()))
     }
 
-    fn load(&self, specifier: &ModuleSpecifier, _referrer: Option<&ModuleLoadReferrer>, _options: ModuleLoadOptions) -> ModuleLoadResponse {
+    fn load(
+        &self,
+        specifier: &ModuleSpecifier,
+        _referrer: Option<&ModuleLoadReferrer>,
+        _options: ModuleLoadOptions,
+    ) -> ModuleLoadResponse {
         let source = if specifier.as_str() == SDK_MODULE {
             Ok(self.sdk.clone())
-        } else if let Some(name) = specifier.as_str().strip_prefix(INDICATOR_MODULE) && valid_name(name) {
-            self.indicators.as_ref().ok_or_else(|| format!("Indicator '{name}' is not registered")).and_then(|dir| {
-                let path = dir.join(format!("{name}.ts"));
-                read_module(&path).map_err(|e| e.to_string()).and_then(|src| transpile(&path, &src, false))
-            })
+        } else if let Some(name) = specifier.as_str().strip_prefix(INDICATOR_MODULE)
+            && valid_name(name)
+        {
+            self.indicators
+                .as_ref()
+                .ok_or_else(|| format!("Indicator '{name}' is not registered"))
+                .and_then(|dir| {
+                    let path = dir.join(format!("{name}.ts"));
+                    read_module(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|src| transpile(&path, &src, false))
+                })
         } else {
             Err(format!("Unsupported strategy module: {specifier}"))
         };
-        ModuleLoadResponse::Sync(source.map(|code| {
-            ModuleSource::new(ModuleType::JavaScript, ModuleSourceCode::String(code.into()), specifier, None)
-        }).map_err(JsErrorBox::generic))
+        ModuleLoadResponse::Sync(
+            source
+                .map(|code| {
+                    ModuleSource::new(
+                        ModuleType::JavaScript,
+                        ModuleSourceCode::String(code.into()),
+                        specifier,
+                        None,
+                    )
+                })
+                .map_err(JsErrorBox::generic),
+        )
     }
 }
 
@@ -1016,7 +1600,9 @@ mod tests {
         types::{Price, Quantity},
     };
     use velo_command::{
-        strategy::{BookSnapshot, MarkFundingEvent, StrategyQuery, StrategyQueryResult, StrategyTrade},
+        strategy::{
+            BookSnapshot, MarkFundingEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        },
         strategy_wire::{Session, StepBatch, WireTradeAction},
     };
 
@@ -1100,14 +1686,10 @@ export default defineStrategy({
 });
 "#;
         let chan = Rc::new(RefCell::new(TestChannel::default()));
-        let (mut rt, callbacks, _) = StrategyRuntime::new(
-            Path::new("hft.ts"),
-            source,
-            Some(chan.clone()),
-            None,
-        )
-        .await
-        .unwrap();
+        let (mut rt, callbacks, _) =
+            StrategyRuntime::new(Path::new("hft.ts"), source, Some(chan.clone()), None)
+                .await
+                .unwrap();
         assert!(callbacks.quote);
         assert!(callbacks.mark_funding);
         assert_eq!(callbacks.timer_ms, Some(250));
@@ -1195,10 +1777,9 @@ export default {
 };
 "#;
         let chan = Rc::new(RefCell::new(TestChannel::default()));
-        let (mut rt, _, _) =
-            StrategyRuntime::new(Path::new("p.ts"), source, Some(chan), None)
-                .await
-                .unwrap();
+        let (mut rt, _, _) = StrategyRuntime::new(Path::new("p.ts"), source, Some(chan), None)
+            .await
+            .unwrap();
         rt.start(btc, None, BTreeMap::new()).await.unwrap();
 
         assert!(
@@ -1285,44 +1866,76 @@ export default VeloStrategy({
             fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
                 if let StrategyQuery::ResolveMarket { ref instrument } = query {
                     if instrument == "SOL" {
-                        return Ok(StrategyQueryResult::Ok { data: serde_json::json!(self.sol.to_string()) });
+                        return Ok(StrategyQueryResult::Ok {
+                            data: serde_json::json!(self.sol.to_string()),
+                        });
                     }
                     return Ok(StrategyQueryResult::Error {
-                        error: velo_command::protocol::CommandError::new("unknown_instrument", "not found"),
+                        error: velo_command::protocol::CommandError::new(
+                            "unknown_instrument",
+                            "not found",
+                        ),
                     });
                 }
                 self.queries.push(query);
-                Ok(StrategyQueryResult::Ok { data: serde_json::json!([]) })
+                Ok(StrategyQueryResult::Ok {
+                    data: serde_json::json!([]),
+                })
             }
             fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
                 self.trades.push(action);
                 Ok(())
             }
         }
-        let chan = Rc::new(RefCell::new(ResolveChannel { queries: vec![], trades: vec![], sol }));
-        let (mut rt, _, subs) = StrategyRuntime::new(Path::new("form_b.ts"), source, Some(chan.clone()), None).await.unwrap();
+        let chan = Rc::new(RefCell::new(ResolveChannel {
+            queries: vec![],
+            trades: vec![],
+            sol,
+        }));
+        let (mut rt, _, subs) =
+            StrategyRuntime::new(Path::new("form_b.ts"), source, Some(chan.clone()), None)
+                .await
+                .unwrap();
         assert_eq!(subs.roles.len(), 2);
         assert!(rt.has_indicator_deps());
         let plan = velo_command::binding::RolePlan::compile(
             &subs,
             &BTreeMap::from([("leader".into(), btc), ("BTC".into(), eth)]),
-        ).unwrap().unwrap();
+        )
+        .unwrap()
+        .unwrap();
         let bar_table = plan.bars.values().copied().collect();
-        rt.start_session(plan.session, None, plan.bars, bar_table, BTreeMap::new()).await.unwrap();
+        rt.start_session(plan.session, None, plan.bars, bar_table, BTreeMap::new())
+            .await
+            .unwrap();
         assert!(rt.warmed_indicators().await.is_empty());
 
         let q = QuoteTick::new(
-            btc, Price::from("50000"), Price::from("50001"), Quantity::from("1"), Quantity::from("1"),
-            1_000_000_000u64.into(), 1_000_000_000u64.into(),
+            btc,
+            Price::from("50000"),
+            Price::from("50001"),
+            Quantity::from("1"),
+            Quantity::from("1"),
+            1_000_000_000u64.into(),
+            1_000_000_000u64.into(),
         );
         rt.invoke_market(MarketEvent::Quote(&q)).await.unwrap();
         assert_eq!(rt.warmed_indicators().await, vec!["custom_sig", "fast"]);
 
         let ch = chan.borrow();
-        assert_eq!(ch.queries, vec![
-            StrategyQuery::Positions { instrument: Some(eth.to_string()) },
-            StrategyQuery::Fills { instrument: Some(eth.to_string()), from_ms: None, to_ms: None },
-        ]);
+        assert_eq!(
+            ch.queries,
+            vec![
+                StrategyQuery::Positions {
+                    instrument: Some(eth.to_string())
+                },
+                StrategyQuery::Fills {
+                    instrument: Some(eth.to_string()),
+                    from_ms: None,
+                    to_ms: None
+                },
+            ]
+        );
         assert!(matches!(ch.trades.as_slice(), [a] if a.trade == StrategyTrade::CancelAllOwned {}));
     }
 
@@ -1366,48 +1979,110 @@ export default defineStrategy({
         struct RecChan(Vec<WireTradeAction>);
         impl StrategyHostChannel for RecChan {
             fn query(&mut self, _: StrategyQuery) -> io::Result<StrategyQueryResult> {
-                Ok(StrategyQueryResult::Ok { data: serde_json::json!(null) })
+                Ok(StrategyQueryResult::Ok {
+                    data: serde_json::json!(null),
+                })
             }
-            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> { self.0.push(action); Ok(()) }
+            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+                self.0.push(action);
+                Ok(())
+            }
         }
         let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let chan = Rc::new(RefCell::new(RecChan(Vec::new())));
-        let (mut rt, _, _) = StrategyRuntime::new(Path::new("ff_ev.ts"), source, Some(chan.clone()), None).await.unwrap();
+        let (mut rt, _, _) =
+            StrategyRuntime::new(Path::new("ff_ev.ts"), source, Some(chan.clone()), None)
+                .await
+                .unwrap();
         rt.start_session(
             Session::single(btc, StrategyMarketCallbacks::default()),
-            None, BTreeMap::new(), vec![], BTreeMap::new(),
-        ).await.unwrap();
-        assert!(matches!(chan.borrow().0.as_slice(), [a] if matches!(a.trade, StrategyTrade::CancelAll { .. })));
+            None,
+            BTreeMap::new(),
+            vec![],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(chan.borrow().0.as_slice(), [a] if matches!(a.trade, StrategyTrade::CancelAll { .. }))
+        );
 
         let (tid, sid, cid, vid, acc) = (
-            TraderId::from("TRADER-1"), StrategyId::from("STRAT-1"),
-            ClientOrderId::from("O-1"), VenueOrderId::from("V-1"), AccountId::from("HYPERLIQUID-001"),
+            TraderId::from("TRADER-1"),
+            StrategyId::from("STRAT-1"),
+            ClientOrderId::from("O-1"),
+            VenueOrderId::from("V-1"),
+            AccountId::from("HYPERLIQUID-001"),
         );
         let events = vec![
             StrategyExecutionEvent::OrderUpdated(OrderUpdated::new(
-                tid, sid, btc, cid, Quantity::from("0.01"), Default::default(), 1u64.into(), 1u64.into(),
-                false, Some(vid), Some(acc), Some(Price::from("50100")), None, None, false,
+                tid,
+                sid,
+                btc,
+                cid,
+                Quantity::from("0.01"),
+                Default::default(),
+                1u64.into(),
+                1u64.into(),
+                false,
+                Some(vid),
+                Some(acc),
+                Some(Price::from("50100")),
+                None,
+                None,
+                false,
             )),
             StrategyExecutionEvent::OrderModifyRejected(OrderModifyRejected::new(
-                tid, sid, btc, cid, "post_only".into(), Default::default(), 2u64.into(), 2u64.into(),
-                false, Some(vid), Some(acc),
+                tid,
+                sid,
+                btc,
+                cid,
+                "post_only".into(),
+                Default::default(),
+                2u64.into(),
+                2u64.into(),
+                false,
+                Some(vid),
+                Some(acc),
             )),
             StrategyExecutionEvent::OrderCancelRejected(OrderCancelRejected::new(
-                tid, sid, btc, cid, "unknown".into(), Default::default(), 3u64.into(), 3u64.into(),
-                false, Some(vid), Some(acc),
+                tid,
+                sid,
+                btc,
+                cid,
+                "unknown".into(),
+                Default::default(),
+                3u64.into(),
+                3u64.into(),
+                false,
+                Some(vid),
+                Some(acc),
             )),
             StrategyExecutionEvent::OrderExpired(OrderExpired::new(
-                tid, sid, btc, cid, Default::default(), 4u64.into(), 4u64.into(),
-                false, Some(vid), Some(acc),
+                tid,
+                sid,
+                btc,
+                cid,
+                Default::default(),
+                4u64.into(),
+                4u64.into(),
+                false,
+                Some(vid),
+                Some(acc),
             )),
         ];
         let mut logs = Vec::new();
-        for ev in &events { logs.extend(rt.invoke_execution(ev).await.unwrap()); }
-        assert_eq!(logs, vec![
-            "ev:OrderUpdated:O-1",
-            "ev:OrderModifyRejected:O-1",
-            "ev:OrderCancelRejected:O-1",
-            "ev:OrderExpired:O-1",
-        ]);
+        for ev in &events {
+            logs.extend(rt.invoke_execution(ev).await.unwrap());
+        }
+        assert_eq!(
+            logs,
+            vec![
+                "ev:OrderUpdated:O-1",
+                "ev:OrderModifyRejected:O-1",
+                "ev:OrderCancelRejected:O-1",
+                "ev:OrderExpired:O-1",
+            ]
+        );
     }
 }

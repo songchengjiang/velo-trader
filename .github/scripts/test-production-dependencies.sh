@@ -63,13 +63,19 @@ done
 check_case 'velo-runner allows offline replay and venues-core' velo-runner 0 \
   $'0 velo-runner v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-replay v0.1.0\n2 velo-venues-core v0.1.0' 0 \
   'velo-runner passed normal dependency checks (4 tree entries)'
-for dep in rusqlite velo-storage velo-venues velo-replay nautilus-live nautilus-network nautilus-hyperliquid; do
+for dep in rusqlite smart-orders velo-venues velo-replay nautilus-live nautilus-network nautilus-hyperliquid; do
   check_case "transitive $dep in velo-engine-core" velo-engine-core 0 \
     "$(printf '0 velo-engine-core v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
     "velo-engine-core -> intermediate -> $dep"
 done
-for dep in rusqlite velo-storage velo-venues nautilus-live nautilus-network nautilus-hyperliquid; do
+for dep in rusqlite smart-orders velo-venues nautilus-live nautilus-network nautilus-hyperliquid; do
   check_case "transitive $dep in velo-runner" velo-runner 0 \
     "$(printf '0 velo-runner v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
     "velo-runner -> intermediate -> $dep"
 done
+
+for pkg in velo-engine-core velo-runner; do
+  check_case "allow storage in $pkg" "$pkg" 0 \
+    "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 0 "$pkg passed"
+done
+check_case 'CLI cannot link parquet' velo-cli 0 $'0 velo-cli v0.1.0\n1 parquet v60.2.0' 1 'velo-cli -> parquet'

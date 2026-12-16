@@ -16,46 +16,91 @@ use crate::{ReplayError, batch::MarketMerge, decode::SourceStream};
 
 mod funding;
 
-pub(crate) fn invalid(reason: impl ToString) -> ReplayError { ReplayError::Batch(reason.to_string()) }
+pub(crate) fn invalid(reason: impl ToString) -> ReplayError {
+    ReplayError::Batch(reason.to_string())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
-pub enum Source { L2Book, Trades, Bars, Funding, SettlementOracle }
+pub enum Source {
+    L2Book,
+    Trades,
+    Bars,
+    Funding,
+    SettlementOracle,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CatalogFile { version: u32, instruments: Vec<Entry> }
+struct CatalogFile {
+    version: u32,
+    instruments: Vec<Entry>,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Entry { instrument_id: String, aliases: Vec<String>, specs: Vec<Spec>, shards: Vec<Shard> }
+struct Entry {
+    instrument_id: String,
+    aliases: Vec<String>,
+    specs: Vec<Spec>,
+    shards: Vec<Shard>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Spec { version: u32, pub from: i64, pub to: i64, #[serde(rename = "szDecimals")] pub sz: u8 }
+pub(crate) struct Spec {
+    version: u32,
+    pub from: i64,
+    pub to: i64,
+    #[serde(rename = "szDecimals")]
+    pub sz: u8,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shard {
-    pub source: Source, pub interval_ms: Option<i64>, time_unit: String,
-    pub from: i64, pub to: i64, pub path: PathBuf, sha256: String,
-    #[serde(skip)] pub boundary: bool,
+    pub source: Source,
+    pub interval_ms: Option<i64>,
+    time_unit: String,
+    pub from: i64,
+    pub to: i64,
+    pub path: PathBuf,
+    sha256: String,
+    #[serde(skip)]
+    pub boundary: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct RequiredSource {
-    pub instrument: String, pub source: Source, pub interval_ms: Option<i64>, pub points_ms: Vec<i64>,
+    pub instrument: String,
+    pub source: Source,
+    pub interval_ms: Option<i64>,
+    pub points_ms: Vec<i64>,
 }
 
 #[derive(Debug)]
-pub struct Catalog { root: PathBuf, aliases: BTreeMap<String, InstrumentId>, entries: BTreeMap<InstrumentId, Entry> }
+pub struct Catalog {
+    root: PathBuf,
+    aliases: BTreeMap<String, InstrumentId>,
+    entries: BTreeMap<InstrumentId, Entry>,
+}
 
 pub(crate) fn interval_name(ms: i64) -> Result<&'static str, ReplayError> {
     Ok(match ms {
-        60_000 => "1-MINUTE", 180_000 => "3-MINUTE", 300_000 => "5-MINUTE", 900_000 => "15-MINUTE",
-        1_800_000 => "30-MINUTE", 3_600_000 => "1-HOUR", 7_200_000 => "2-HOUR", 14_400_000 => "4-HOUR",
-        28_800_000 => "8-HOUR", 43_200_000 => "12-HOUR", 86_400_000 => "1-DAY", 259_200_000 => "3-DAY",
-        604_800_000 => "1-WEEK", _ => return Err(invalid("unsupported fixed bar interval")),
+        60_000 => "1-MINUTE",
+        180_000 => "3-MINUTE",
+        300_000 => "5-MINUTE",
+        900_000 => "15-MINUTE",
+        1_800_000 => "30-MINUTE",
+        3_600_000 => "1-HOUR",
+        7_200_000 => "2-HOUR",
+        14_400_000 => "4-HOUR",
+        28_800_000 => "8-HOUR",
+        43_200_000 => "12-HOUR",
+        86_400_000 => "1-DAY",
+        259_200_000 => "3-DAY",
+        604_800_000 => "1-WEEK",
+        _ => return Err(invalid("unsupported fixed bar interval")),
     })
 }
 
@@ -68,40 +113,67 @@ fn range(from: i64, to: i64) -> Result<(), ReplayError> {
 
 impl Catalog {
     pub fn canonical_id(name: &str) -> Option<InstrumentId> {
-        velo_command::binding::is_canonical_instrument_id(name).then(|| InstrumentId::from_str(name).ok()).flatten()
+        velo_command::binding::is_canonical_instrument_id(name)
+            .then(|| InstrumentId::from_str(name).ok())
+            .flatten()
     }
 
     pub fn load(path: &Path) -> Result<Self, ReplayError> {
         let path = path.canonicalize()?;
-        let root = path.parent().ok_or_else(|| invalid("catalog directory"))?.to_path_buf();
+        let root = path
+            .parent()
+            .ok_or_else(|| invalid("catalog directory"))?
+            .to_path_buf();
         let raw: CatalogFile = serde_json::from_reader(File::open(path)?).map_err(invalid)?;
-        if raw.version != 1 || raw.instruments.is_empty() { return Err(invalid("expected catalog v1 instruments")); }
-        let (mut aliases, mut entries, mut paths) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        if raw.version != 1 || raw.instruments.is_empty() {
+            return Err(invalid("expected catalog v1 instruments"));
+        }
+        let (mut aliases, mut entries, mut paths) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         for mut e in raw.instruments {
-            let id = Self::canonical_id(&e.instrument_id).ok_or_else(|| invalid("noncanonical perpetual"))?;
-            if entries.contains_key(&id) { return Err(invalid("duplicate instrument")); }
+            let id = Self::canonical_id(&e.instrument_id)
+                .ok_or_else(|| invalid("noncanonical perpetual"))?;
+            if entries.contains_key(&id) {
+                return Err(invalid("duplicate instrument"));
+            }
             for name in &e.aliases {
-                if name.is_empty() || name.trim() != name || name.contains('*') || aliases.insert(name.clone(), id).is_some() {
+                if name.is_empty()
+                    || name.trim() != name
+                    || name.contains('*')
+                    || aliases.insert(name.clone(), id).is_some()
+                {
                     return Err(invalid("ambiguous instrument or alias"));
                 }
             }
             let mut versions = BTreeSet::new();
             e.specs.sort_by_key(|s| s.from);
-            if e.specs.is_empty() || e.specs.windows(2).any(|p| p[0].to > p[1].from) { return Err(invalid("missing or overlapping specs")); }
+            if e.specs.is_empty() || e.specs.windows(2).any(|p| p[0].to > p[1].from) {
+                return Err(invalid("missing or overlapping specs"));
+            }
             for s in &e.specs {
                 range(s.from, s.to)?;
-                if s.sz > 6 || s.version == 0 || !versions.insert(s.version) { return Err(invalid("invalid spec")); }
+                if s.sz > 6 || s.version == 0 || !versions.insert(s.version) {
+                    return Err(invalid("invalid spec"));
+                }
             }
             for s in &e.shards {
                 range(s.from, s.to)?;
-                if s.time_unit != "ms" || s.sha256.len() != 64 || !s.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-                    || s.path.as_os_str().is_empty() || s.path.to_string_lossy().contains([':', '\\'])
-                    || s.path.components().any(|c| !matches!(c, Component::Normal(_))) || !paths.insert(s.path.clone())
+                if s.time_unit != "ms"
+                    || s.sha256.len() != 64
+                    || !s.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+                    || s.path.as_os_str().is_empty()
+                    || s.path.to_string_lossy().contains([':', '\\'])
+                    || s.path
+                        .components()
+                        .any(|c| !matches!(c, Component::Normal(_)))
+                    || !paths.insert(s.path.clone())
                 {
                     return Err(invalid("invalid shard metadata"));
                 }
                 match (s.source, s.interval_ms) {
-                    (Source::Bars, Some(ms)) => { interval_name(ms)?; }
+                    (Source::Bars, Some(ms)) => {
+                        interval_name(ms)?;
+                    }
                     (Source::Bars, None) | (_, Some(_)) => return Err(invalid("invalid interval")),
                     _ => {}
                 }
@@ -110,34 +182,78 @@ impl Catalog {
             e.shards.sort_by_key(|s| (s.source, s.interval_ms, s.from));
             entries.insert(id, e);
         }
-        if entries.keys().any(|id| aliases.contains_key(&id.to_string())) { return Err(invalid("ambiguous instrument or alias")); }
-        Ok(Self { root, aliases, entries })
+        if entries
+            .keys()
+            .any(|id| aliases.contains_key(&id.to_string()))
+        {
+            return Err(invalid("ambiguous instrument or alias"));
+        }
+        Ok(Self {
+            root,
+            aliases,
+            entries,
+        })
     }
 
-    pub(crate) fn ids(&self) -> impl Iterator<Item = InstrumentId> + '_ { self.entries.keys().copied() }
+    pub(crate) fn ids(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.entries.keys().copied()
+    }
 
     pub(crate) fn fingerprint(&self) -> Result<String, ReplayError> {
-        let bytes = serde_json::to_vec(&(1, self.entries.values().collect::<Vec<_>>())).map_err(invalid)?;
+        let bytes =
+            serde_json::to_vec(&(1, self.entries.values().collect::<Vec<_>>())).map_err(invalid)?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
     fn entry(&self, id: InstrumentId) -> Result<&Entry, ReplayError> {
-        self.entries.get(&id).ok_or_else(|| invalid(format!("unknown instrument {id}")))
+        self.entries
+            .get(&id)
+            .ok_or_else(|| invalid(format!("unknown instrument {id}")))
     }
 
     pub(crate) fn bounds(&self, id: InstrumentId) -> Result<(i64, i64), ReplayError> {
         let entry = self.entry(id)?;
         let books = || entry.shards.iter().filter(|s| s.source == Source::L2Book);
-        Ok((books().map(|s| s.from).min().ok_or_else(|| invalid("missing L2 source"))?, books().map(|s| s.to).max().unwrap()))
+        Ok((
+            books()
+                .map(|s| s.from)
+                .min()
+                .ok_or_else(|| invalid("missing L2 source"))?,
+            books().map(|s| s.to).max().unwrap(),
+        ))
     }
 
-    pub(crate) fn streams(&self, id: InstrumentId) -> Result<BTreeSet<(Source, Option<i64>)>, ReplayError> {
-        Ok(self.entry(id)?.shards.iter().filter(|s| !matches!(s.source, Source::Funding | Source::SettlementOracle)).map(|s| (s.source, s.interval_ms)).collect())
+    pub(crate) fn streams(
+        &self,
+        id: InstrumentId,
+    ) -> Result<BTreeSet<(Source, Option<i64>)>, ReplayError> {
+        Ok(self
+            .entry(id)?
+            .shards
+            .iter()
+            .filter(|s| !matches!(s.source, Source::Funding | Source::SettlementOracle))
+            .map(|s| (s.source, s.interval_ms))
+            .collect())
     }
 
-    pub(crate) fn precision(&self, id: InstrumentId, from: i64, to: i64) -> Result<u8, ReplayError> {
-        let sizes: BTreeSet<_> = self.entry(id)?.specs.iter().filter(|s| s.to > from && s.from < to).map(|s| s.sz).collect();
-        if sizes.len() != 1 { return Err(invalid("execution requires one effective size precision per instrument")); }
+    pub(crate) fn precision(
+        &self,
+        id: InstrumentId,
+        from: i64,
+        to: i64,
+    ) -> Result<u8, ReplayError> {
+        let sizes: BTreeSet<_> = self
+            .entry(id)?
+            .specs
+            .iter()
+            .filter(|s| s.to > from && s.from < to)
+            .map(|s| s.sz)
+            .collect();
+        if sizes.len() != 1 {
+            return Err(invalid(
+                "execution requires one effective size precision per instrument",
+            ));
+        }
         Ok(*sizes.first().unwrap())
     }
 
@@ -149,58 +265,125 @@ impl Catalog {
     }
 
     pub fn resolve(&self, name: &str) -> Result<InstrumentId, ReplayError> {
-        self.lookup(name).ok_or_else(|| invalid(format!("unknown instrument {name}")))
+        self.lookup(name)
+            .ok_or_else(|| invalid(format!("unknown instrument {name}")))
     }
 
-    pub fn validate_coverage(&self, from: i64, to: i64, required: &[RequiredSource], verify_hash: bool) -> Result<(), ReplayError> {
+    pub fn validate_coverage(
+        &self,
+        from: i64,
+        to: i64,
+        required: &[RequiredSource],
+        verify_hash: bool,
+    ) -> Result<(), ReplayError> {
         let _ = self.prepare_streams(from, to, required, verify_hash)?;
         Ok(())
     }
 
-    fn prepare_streams(&self, from: i64, to: i64, required: &[RequiredSource], verify_hash: bool) -> Result<Vec<SourceStream>, ReplayError> {
+    fn prepare_streams(
+        &self,
+        from: i64,
+        to: i64,
+        required: &[RequiredSource],
+        verify_hash: bool,
+    ) -> Result<Vec<SourceStream>, ReplayError> {
         range(from, to)?;
-        if required.is_empty() { return Err(invalid("no sources")); }
-        let (mut seen, mut files, mut streams) = (BTreeSet::new(), BTreeSet::new(), Vec::with_capacity(required.len()));
+        if required.is_empty() {
+            return Err(invalid("no sources"));
+        }
+        let (mut seen, mut files, mut streams) = (
+            BTreeSet::new(),
+            BTreeSet::new(),
+            Vec::with_capacity(required.len()),
+        );
         for req in required {
             let id = self.resolve(&req.instrument)?;
             let key = (req.source, id, req.interval_ms);
-            if matches!(req.source, Source::Funding | Source::SettlementOracle) || !seen.insert(key) || req.points_ms.iter().any(|p| !(from..to).contains(p)) {
+            if matches!(req.source, Source::Funding | Source::SettlementOracle)
+                || !seen.insert(key)
+                || req.points_ms.iter().any(|p| !(from..to).contains(p))
+            {
                 return Err(invalid("invalid source requirement"));
             }
             let e = self.entry(id)?;
-            let mut shards: Vec<_> = e.shards.iter()
-                .filter(|s| s.source == req.source && s.interval_ms == req.interval_ms && s.from < to && (s.source == Source::Bars || s.to >= from))
-                .cloned().collect();
+            let mut shards: Vec<_> = e
+                .shards
+                .iter()
+                .filter(|s| {
+                    s.source == req.source
+                        && s.interval_ms == req.interval_ms
+                        && s.from < to
+                        && (s.source == Source::Bars || s.to >= from)
+                })
+                .cloned()
+                .collect();
             shards.sort_by_key(|s| s.from);
-            let starts: BTreeSet<_> = e.shards.iter().filter(|n| n.source == req.source && n.interval_ms == req.interval_ms).map(|s| s.from).collect();
+            let starts: BTreeSet<_> = e
+                .shards
+                .iter()
+                .filter(|n| n.source == req.source && n.interval_ms == req.interval_ms)
+                .map(|s| s.from)
+                .collect();
             let (mut edge, mut prior_end) = (from, None);
             for s in &mut shards {
                 s.boundary = starts.contains(&s.to) && s.source != Source::Bars;
-                if prior_end.is_some_and(|t| t > s.from) || s.from > edge { return Err(invalid("gap or overlap in coverage")); }
+                if prior_end.is_some_and(|t| t > s.from) || s.from > edge {
+                    return Err(invalid("gap or overlap in coverage"));
+                }
                 prior_end = Some(s.to);
                 edge = edge.max(s.to);
                 let mut pos = s.from.max(from);
-                for spec in &e.specs { if spec.from <= pos && pos < spec.to { pos = spec.to; } }
-                if pos < s.to.min(to) { return Err(invalid("missing effective spec")); }
+                for spec in &e.specs {
+                    if spec.from <= pos && pos < spec.to {
+                        pos = spec.to;
+                    }
+                }
+                if pos < s.to.min(to) {
+                    return Err(invalid("missing effective spec"));
+                }
                 s.path = self.root.join(&s.path).canonicalize()?;
-                if !s.path.starts_with(&self.root) || !files.insert(s.path.clone()) { return Err(invalid("ambiguous shard path")); }
+                if !s.path.starts_with(&self.root) || !files.insert(s.path.clone()) {
+                    return Err(invalid("ambiguous shard path"));
+                }
                 if verify_hash {
                     let mut hash = Sha256::new();
                     io::copy(&mut File::open(&s.path)?, &mut hash)?;
-                    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&s.sha256) { return Err(invalid("shard hash mismatch")); }
+                    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&s.sha256) {
+                        return Err(invalid("shard hash mismatch"));
+                    }
                 }
             }
-            if edge < to { return Err(invalid("missing required source")); }
-            streams.push(SourceStream::new(key, from, to, e.specs.clone(), shards, &req.points_ms)?);
+            if edge < to {
+                return Err(invalid("missing required source"));
+            }
+            streams.push(SourceStream::new(
+                key,
+                from,
+                to,
+                e.specs.clone(),
+                shards,
+                &req.points_ms,
+            )?);
         }
         Ok(streams)
     }
 
-    pub fn open_with_options(&self, from: i64, to: i64, required: &[RequiredSource], verify_hash: bool) -> Result<MarketMerge, ReplayError> {
+    pub fn open_with_options(
+        &self,
+        from: i64,
+        to: i64,
+        required: &[RequiredSource],
+        verify_hash: bool,
+    ) -> Result<MarketMerge, ReplayError> {
         MarketMerge::new(self.prepare_streams(from, to, required, verify_hash)?)
     }
 
-    pub fn open(&self, from: i64, to: i64, required: &[RequiredSource]) -> Result<MarketMerge, ReplayError> {
+    pub fn open(
+        &self,
+        from: i64,
+        to: i64,
+        required: &[RequiredSource],
+    ) -> Result<MarketMerge, ReplayError> {
         self.open_with_options(from, to, required, false)
     }
 }

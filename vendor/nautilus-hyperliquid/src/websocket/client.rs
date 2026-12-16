@@ -916,6 +916,18 @@ impl HyperliquidWebSocketClient {
         } else {
             guard
         };
+        let timed;
+        let guard = if let Some(expiry) = expires_after {
+            let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+            let denial = OrderDenial::PostQueueTimeout;
+            let err = |reason| PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(reason));
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(expiry.saturating_sub(now)))
+                .ok_or_else(|| err(denial))?;
+            timed = guard.cloned().map_or_else(|| OrderGuard::acquire([]), Ok)
+                .and_then(|g| g.with_pre_send_deadline(deadline, denial)).map_err(err)?;
+            Some(&timed)
+        } else { guard };
         if let Some(guard) = guard {
             guard.check().map_err(|denial| {
                 PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
@@ -3319,12 +3331,6 @@ pub(crate) mod tests {
 
         assert!(observer.is_active());
         assert!(Arc::ptr_eq(&observer.connection_mode.load_full(), &mode));
-    }
-
-    pub(crate) fn command_sender_lock(
-        client: &HyperliquidWebSocketClient,
-    ) -> &tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>> {
-        &client.cmd_tx
     }
 
     #[rstest]

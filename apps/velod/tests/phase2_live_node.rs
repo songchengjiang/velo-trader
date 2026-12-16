@@ -210,7 +210,10 @@ fn risk_gate_enforces_daily_loss_drawdown_auto_halt_and_per_strategy_limits() {
 #[test]
 fn hyperliquid_live_options_default_dms_enabled_and_freshness_enforced() {
     let opts = HyperliquidLiveOptions::default();
-    assert_eq!(opts.scheduled_cancel_timeout_secs, Some(DEFAULT_DMS_TIMEOUT_SECS));
+    assert_eq!(
+        opts.scheduled_cancel_timeout_secs,
+        Some(DEFAULT_DMS_TIMEOUT_SECS)
+    );
     assert_eq!(DEFAULT_DMS_TIMEOUT_SECS, 30);
 
     let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
@@ -271,16 +274,22 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
 
             // 1. Place resting limit -> Submitted + Accepted, then cancel -> Canceled.
             let limit_res = ctx
-                .execute_manual_command(&Command::parse_repl("limit buy 0.01 48000").unwrap(), Some("BTC"))
+                .execute_manual_command(
+                    &Command::parse_repl("limit buy 0.01 48000").unwrap(),
+                    Some("BTC"),
+                )
                 .await
                 .unwrap();
             let cid = match limit_res.exchange {
                 Some(ExchangeResult::Order(o)) => o.client_order_id.unwrap().to_string(),
                 other => panic!("expected Order, got {other:?}"),
             };
-            ctx.execute_manual_command(&Command::parse_repl(&format!("cancel {cid}")).unwrap(), Some("BTC"))
-                .await
-                .unwrap();
+            ctx.execute_manual_command(
+                &Command::parse_repl(&format!("cancel {cid}")).unwrap(),
+                Some("BTC"),
+            )
+            .await
+            .unwrap();
 
             // 2. Execute market buy -> Submitted + Accepted + Filled -> fill updates equity (taker fee > 0.01 USDC)!
             ctx.execute_manual_command(&Command::parse_repl("buy 0.1").unwrap(), Some("BTC"))
@@ -292,7 +301,10 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
 
             // Next opening order must trigger real-time daily-loss auto-halt!
             let breach = ctx
-                .execute_manual_command(&Command::parse_repl("limit buy 0.01 48000").unwrap(), Some("BTC"))
+                .execute_manual_command(
+                    &Command::parse_repl("limit buy 0.01 48000").unwrap(),
+                    Some("BTC"),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(breach.code, "risk_breach_halted", "{breach:?}");
@@ -312,8 +324,28 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderSubmitted { .. })), "missing OrderSubmitted in {records:?}");
-    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderAccepted { .. })), "missing OrderAccepted in {records:?}");
-    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderCanceled { .. })), "missing OrderCanceled in {records:?}");
-    assert!(records.iter().any(|r| matches!(r.event, AuditEvent::OrderFilled { .. })), "missing OrderFilled in {records:?}");
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.event, AuditEvent::OrderSubmitted { .. })),
+        "missing OrderSubmitted in {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.event, AuditEvent::OrderAccepted { .. })),
+        "missing OrderAccepted in {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.event, AuditEvent::OrderCanceled { .. })),
+        "missing OrderCanceled in {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r.event, AuditEvent::OrderFilled { .. })),
+        "missing OrderFilled in {records:?}"
+    );
 }

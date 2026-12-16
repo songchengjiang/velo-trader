@@ -486,7 +486,11 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_opt_and_replay() {
             .args(["--param", "qty=0.01,0.02", "--jobs", jobs, "--json"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["completed_trials"], 2, "{v}");
         v["trials"].clone()
@@ -502,7 +506,10 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_opt_and_replay() {
 
     let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root), &[]);
     daemon.cli(&format!("replay load '{}'", manifest.display()));
-    daemon.cli_error("strat start pair --symbol BTC --bind leader=BTC,target=ETH", "invalid_binding");
+    daemon.cli_error(
+        "strat start pair --symbol BTC --bind leader=BTC,target=ETH",
+        "invalid_binding",
+    );
     daemon.cli("strat start pair --bind leader=BTC,target=ETH -p qty=0.02");
     daemon.cli("replay start");
     let finished = daemon.event("replay_finished");
@@ -559,7 +566,10 @@ fn form_b_dependency_rejects_one_leg_without_masking_or_atomic_rollback() {
         "62000",
     ]);
     let logs = a["strategies"][0]["recent_logs"].to_string();
-    assert!(logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:stale_dependency"), "{a}");
+    assert!(
+        logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:stale_dependency"),
+        "{a}"
+    );
     assert!(logs.contains("ok:BTC-USD-PERP.HYPERLIQUID"), "{a}");
     assert_eq!(a["summary"]["fill_count"], 1, "{a}");
 }
@@ -632,7 +642,10 @@ fn form_b_query_role_precedence_and_indicator_dependency() {
     assert!(logs.contains("role_btc:ETH-USD-PERP.HYPERLIQUID"), "{a}");
     assert!(logs.contains("qlen:0:0"), "{a}");
     assert!(logs.contains("unbound:unknown_instrument"), "{a}");
-    assert!(logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:cold_indicator"), "{a}");
+    assert!(
+        logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:cold_indicator"),
+        "{a}"
+    );
     assert!(logs.contains("filled:ETH-USD-PERP.HYPERLIQUID"), "{a}");
     assert_eq!(a["summary"]["fill_count"], 1, "{a}");
 }
@@ -695,13 +708,17 @@ fn form_b_paper_all_owned_excludes_manual_and_sibling() {
     let run = ev["result"]["exchange"]["data"][0]["run_id"]
         .as_str()
         .unwrap();
-    daemon.strategy_until(run, |s| s["recent_logs"].to_string().contains("cancel_sent"));
+    daemon.strategy_until(run, |s| {
+        s["recent_logs"].to_string().contains("cancel_sent")
+    });
     let deadline = Instant::now() + WAIT;
     loop {
         let (_, ev) = daemon.cli("query orders");
         let orders = ev["result"]["exchange"]["data"].as_array().unwrap();
         if orders.len() == 2
-            && orders.iter().all(|o| o["instrument_id"] == "ETH-USD-PERP.HYPERLIQUID")
+            && orders
+                .iter()
+                .all(|o| o["instrument_id"] == "ETH-USD-PERP.HYPERLIQUID")
             && ev.to_string().contains("2600")
             && ev.to_string().contains("2700")
         {

@@ -118,7 +118,9 @@ impl PersistedRiskConfig {
         }
         for (sid, limit) in &self.per_strategy {
             if limit.max_open_orders == Some(0) {
-                return Err(format!("invalid per_strategy[{sid}].max_open_orders (0): must be greater than zero"));
+                return Err(format!(
+                    "invalid per_strategy[{sid}].max_open_orders (0): must be greater than zero"
+                ));
             }
             if let Some(v) = limit.max_order_notional
                 && v <= Decimal::ZERO
@@ -195,8 +197,9 @@ impl RiskConfigStore {
                 return Ok(PersistedRiskConfig::default());
             }
             Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to read risk config {}", self.path.display()));
+                return Err(err).with_context(|| {
+                    format!("failed to read risk config {}", self.path.display())
+                });
             }
         };
         let cfg: PersistedRiskConfig = serde_json::from_slice(&bytes)
@@ -213,9 +216,8 @@ impl RiskConfigStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        ensure_private_dir(parent).with_context(|| {
-            format!("failed to create config directory {}", parent.display())
-        })?;
+        ensure_private_dir(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
 
         let file_name = self
             .path
@@ -228,7 +230,10 @@ impl RiskConfigStore {
 
         {
             let mut file = File::create(&tmp_path).with_context(|| {
-                format!("failed to create temporary risk config {}", tmp_path.display())
+                format!(
+                    "failed to create temporary risk config {}",
+                    tmp_path.display()
+                )
             })?;
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())

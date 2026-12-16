@@ -1,7 +1,15 @@
 //! In-process V8 execution safety guards: near-heap-limit OOM soft interrupt + generational watchdog.
 
-use std::{ffi::c_void, sync::{Arc, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use deno_core::v8;
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 pub const DEFAULT_HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_OOM_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
@@ -16,7 +24,11 @@ const TERMINATED_MASK: u64 = TERMINATED_TIMEOUT_BIT | TERMINATED_CANCELLED_BIT;
 
 /// Reason why the in-process execution guard interrupted V8 execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GuardFault { OutOfMemory, CallbackTimeout, Cancelled }
+pub enum GuardFault {
+    OutOfMemory,
+    CallbackTimeout,
+    Cancelled,
+}
 
 impl GuardFault {
     #[must_use]
@@ -44,9 +56,12 @@ pub struct RuntimeGuardConfig {
 impl Default for RuntimeGuardConfig {
     fn default() -> Self {
         Self {
-            historical_seed: None, heap_limit_bytes: DEFAULT_HEAP_LIMIT_BYTES,
-            oom_headroom_bytes: DEFAULT_OOM_HEADROOM_BYTES, start_timeout: DEFAULT_START_TIMEOUT,
-            callback_timeout: DEFAULT_CALLBACK_TIMEOUT, poll_interval: DEFAULT_WATCHDOG_POLL_INTERVAL,
+            historical_seed: None,
+            heap_limit_bytes: DEFAULT_HEAP_LIMIT_BYTES,
+            oom_headroom_bytes: DEFAULT_OOM_HEADROOM_BYTES,
+            start_timeout: DEFAULT_START_TIMEOUT,
+            callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            poll_interval: DEFAULT_WATCHDOG_POLL_INTERVAL,
             stop_flag: None,
         }
     }
@@ -54,7 +69,10 @@ impl Default for RuntimeGuardConfig {
 
 impl RuntimeGuardConfig {
     #[must_use]
-    pub fn with_stop_flag(mut self, stop_flag: Arc<AtomicBool>) -> Self { self.stop_flag = Some(stop_flag); self }
+    pub fn with_stop_flag(mut self, stop_flag: Arc<AtomicBool>) -> Self {
+        self.stop_flag = Some(stop_flag);
+        self
+    }
 }
 
 struct NearHeapLimitContext {
@@ -64,8 +82,14 @@ struct NearHeapLimitContext {
     headroom_grants: AtomicUsize,
 }
 
-unsafe extern "C" fn near_heap_limit_callback(data: *mut c_void, current_heap_limit: usize, _initial_heap_limit: usize) -> usize {
-    if data.is_null() { return current_heap_limit; }
+unsafe extern "C" fn near_heap_limit_callback(
+    data: *mut c_void,
+    current_heap_limit: usize,
+    _initial_heap_limit: usize,
+) -> usize {
+    if data.is_null() {
+        return current_heap_limit;
+    }
     // SAFETY: `data` comes from `Box::into_raw` in `OomGuard::install` and lives until unregistered.
     let ctx = unsafe { &*(data.cast::<NearHeapLimitContext>()) };
     ctx.oom_triggered.store(true, Ordering::SeqCst);
@@ -77,19 +101,31 @@ unsafe extern "C" fn near_heap_limit_callback(data: *mut c_void, current_heap_li
     }
 }
 
-struct OomGuard { ctx_ptr: *mut NearHeapLimitContext, oom_triggered: Arc<AtomicBool>, registered: bool }
+struct OomGuard {
+    ctx_ptr: *mut NearHeapLimitContext,
+    oom_triggered: Arc<AtomicBool>,
+    registered: bool,
+}
 
 impl OomGuard {
     fn install(isolate: &mut v8::OwnedIsolate, headroom_bytes: usize) -> Self {
         let oom_triggered = Arc::new(AtomicBool::new(false));
         let ctx_ptr = Box::into_raw(Box::new(NearHeapLimitContext {
-            isolate_handle: isolate.thread_safe_handle(), oom_triggered: Arc::clone(&oom_triggered),
-            headroom_bytes, headroom_grants: AtomicUsize::new(0),
+            isolate_handle: isolate.thread_safe_handle(),
+            oom_triggered: Arc::clone(&oom_triggered),
+            headroom_bytes,
+            headroom_grants: AtomicUsize::new(0),
         }));
         isolate.add_near_heap_limit_callback(near_heap_limit_callback, ctx_ptr.cast::<c_void>());
-        Self { ctx_ptr, oom_triggered, registered: true }
+        Self {
+            ctx_ptr,
+            oom_triggered,
+            registered: true,
+        }
     }
-    fn is_oom(&self) -> bool { self.oom_triggered.load(Ordering::Acquire) }
+    fn is_oom(&self) -> bool {
+        self.oom_triggered.load(Ordering::Acquire)
+    }
     fn unregister(mut self, isolate: &mut v8::OwnedIsolate) {
         if self.registered {
             isolate.remove_near_heap_limit_callback(near_heap_limit_callback, 0);
@@ -105,7 +141,10 @@ impl OomGuard {
 
 impl Drop for OomGuard {
     fn drop(&mut self) {
-        debug_assert!(!self.registered, "OomGuard dropped while still registered on a V8 Isolate");
+        debug_assert!(
+            !self.registered,
+            "OomGuard dropped while still registered on a V8 Isolate"
+        );
         if !self.registered && !self.ctx_ptr.is_null() {
             // SAFETY: Already unregistered; reclaiming `Box::into_raw`.
             let _ = unsafe { Box::from_raw(self.ctx_ptr) };
@@ -123,16 +162,29 @@ struct WatchdogShared {
 }
 
 impl WatchdogShared {
-    fn now_ms(&self) -> u64 { self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64 }
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
 }
 
-struct ExecutionWatchdog { shared: Arc<WatchdogShared>, next_generation: u64, handle: Option<JoinHandle<()>> }
+struct ExecutionWatchdog {
+    shared: Arc<WatchdogShared>,
+    next_generation: u64,
+    handle: Option<JoinHandle<()>>,
+}
 
 impl ExecutionWatchdog {
-    fn spawn(isolate_handle: v8::IsolateHandle, poll_interval: Duration, stop_flag: Option<Arc<AtomicBool>>) -> Result<Self, String> {
+    fn spawn(
+        isolate_handle: v8::IsolateHandle,
+        poll_interval: Duration,
+        stop_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
         let shared = Arc::new(WatchdogShared {
-            epoch: Instant::now(), active_generation: AtomicU64::new(0),
-            deadline_ms: AtomicU64::new(u64::MAX), stop_flag, shutdown: AtomicBool::new(false),
+            epoch: Instant::now(),
+            active_generation: AtomicU64::new(0),
+            deadline_ms: AtomicU64::new(u64::MAX),
+            stop_flag,
+            shutdown: AtomicBool::new(false),
         });
         let poll = poll_interval.max(Duration::from_millis(5));
         let worker = Arc::clone(&shared);
@@ -140,27 +192,48 @@ impl ExecutionWatchdog {
             .name("velo-v8-watchdog".into())
             .spawn(move || watchdog_loop(worker, isolate_handle, poll))
             .map_err(|err| format!("Failed to spawn V8 watchdog thread: {err}"))?;
-        Ok(Self { shared, next_generation: 1, handle: Some(handle) })
+        Ok(Self {
+            shared,
+            next_generation: 1,
+            handle: Some(handle),
+        })
     }
     fn is_stop_requested(&self) -> bool {
-        self.shared.stop_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+        self.shared
+            .stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
     }
     #[inline]
     fn enter(&mut self, timeout: Duration) -> u64 {
         let generation = self.next_generation;
         self.next_generation = generation.wrapping_add(2);
-        if (self.next_generation & TERMINATED_MASK) != 0 || self.next_generation == 0 { self.next_generation = 1; }
+        if (self.next_generation & TERMINATED_MASK) != 0 || self.next_generation == 0 {
+            self.next_generation = 1;
+        }
         let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
-        self.shared.deadline_ms.store(self.shared.now_ms().saturating_add(timeout_ms).max(1), Ordering::Relaxed);
-        self.shared.active_generation.store(generation, Ordering::Release);
+        self.shared.deadline_ms.store(
+            self.shared.now_ms().saturating_add(timeout_ms).max(1),
+            Ordering::Relaxed,
+        );
+        self.shared
+            .active_generation
+            .store(generation, Ordering::Release);
         generation
     }
     #[inline]
     fn leave(&self, active_gen: u64) -> Option<GuardFault> {
-        let prev = self.shared.active_generation.swap(active_gen.wrapping_add(1) & !TERMINATED_MASK, Ordering::AcqRel);
-        if (prev & TERMINATED_CANCELLED_BIT) != 0 { Some(GuardFault::Cancelled) }
-        else if (prev & TERMINATED_TIMEOUT_BIT) != 0 { Some(GuardFault::CallbackTimeout) }
-        else { None }
+        let prev = self.shared.active_generation.swap(
+            active_gen.wrapping_add(1) & !TERMINATED_MASK,
+            Ordering::AcqRel,
+        );
+        if (prev & TERMINATED_CANCELLED_BIT) != 0 {
+            Some(GuardFault::Cancelled)
+        } else if (prev & TERMINATED_TIMEOUT_BIT) != 0 {
+            Some(GuardFault::CallbackTimeout)
+        } else {
+            None
+        }
     }
     fn shutdown_inner(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
@@ -172,20 +245,39 @@ impl ExecutionWatchdog {
 }
 
 impl Drop for ExecutionWatchdog {
-    fn drop(&mut self) { self.shutdown_inner(); }
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
 }
 
-fn watchdog_loop(shared: Arc<WatchdogShared>, isolate_handle: v8::IsolateHandle, poll_interval: Duration) {
+fn watchdog_loop(
+    shared: Arc<WatchdogShared>,
+    isolate_handle: v8::IsolateHandle,
+    poll_interval: Duration,
+) {
     while !shared.shutdown.load(Ordering::Acquire) {
         let generation = shared.active_generation.load(Ordering::Acquire);
         if (generation & 1) == 1 && (generation & TERMINATED_MASK) == 0 {
-            let reason_bit = if shared.stop_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+            let reason_bit = if shared
+                .stop_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
                 Some(TERMINATED_CANCELLED_BIT)
             } else {
-                (shared.now_ms() >= shared.deadline_ms.load(Ordering::Relaxed)).then_some(TERMINATED_TIMEOUT_BIT)
+                (shared.now_ms() >= shared.deadline_ms.load(Ordering::Relaxed))
+                    .then_some(TERMINATED_TIMEOUT_BIT)
             };
             if let Some(bit) = reason_bit
-                && shared.active_generation.compare_exchange(generation, generation | bit, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                && shared
+                    .active_generation
+                    .compare_exchange(
+                        generation,
+                        generation | bit,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
             {
                 isolate_handle.terminate_execution();
             }
@@ -204,41 +296,81 @@ pub(crate) struct RuntimeGuard {
 }
 
 impl RuntimeGuard {
-    pub(crate) fn install(isolate: &mut v8::OwnedIsolate, config: &RuntimeGuardConfig) -> Result<Self, String> {
+    pub(crate) fn install(
+        isolate: &mut v8::OwnedIsolate,
+        config: &RuntimeGuardConfig,
+    ) -> Result<Self, String> {
         let handle = isolate.thread_safe_handle();
         let oom = OomGuard::install(isolate, config.oom_headroom_bytes);
-        let watchdog = match ExecutionWatchdog::spawn(handle, config.poll_interval, config.stop_flag.clone()) {
+        let watchdog = match ExecutionWatchdog::spawn(
+            handle,
+            config.poll_interval,
+            config.stop_flag.clone(),
+        ) {
             Ok(w) => w,
-            Err(err) => { oom.unregister(isolate); return Err(err); }
+            Err(err) => {
+                oom.unregister(isolate);
+                return Err(err);
+            }
         };
-        Ok(Self { oom, watchdog, start_timeout: config.start_timeout, callback_timeout: config.callback_timeout, fault: None })
+        Ok(Self {
+            oom,
+            watchdog,
+            start_timeout: config.start_timeout,
+            callback_timeout: config.callback_timeout,
+            fault: None,
+        })
     }
     #[must_use]
     pub(crate) fn fault(&self) -> Option<GuardFault> {
-        if self.oom.is_oom() { Some(GuardFault::OutOfMemory) } else { self.fault }
+        if self.oom.is_oom() {
+            Some(GuardFault::OutOfMemory)
+        } else {
+            self.fault
+        }
     }
     #[must_use]
-    pub(crate) const fn start_timeout(&self) -> Duration { self.start_timeout }
+    pub(crate) const fn start_timeout(&self) -> Duration {
+        self.start_timeout
+    }
     #[must_use]
-    pub(crate) const fn callback_timeout(&self) -> Duration { self.callback_timeout }
+    pub(crate) const fn callback_timeout(&self) -> Duration {
+        self.callback_timeout
+    }
 
     pub(crate) fn check_preconditions(&mut self) -> Result<(), GuardFault> {
-        let fault = if self.oom.is_oom() { Some(GuardFault::OutOfMemory) }
-            else if let Some(f) = self.fault { Some(f) }
-            else if self.watchdog.is_stop_requested() { Some(GuardFault::Cancelled) }
-            else { None };
-        if let Some(f) = fault { self.fault = Some(f); return Err(f); }
+        let fault = if self.oom.is_oom() {
+            Some(GuardFault::OutOfMemory)
+        } else if let Some(f) = self.fault {
+            Some(f)
+        } else if self.watchdog.is_stop_requested() {
+            Some(GuardFault::Cancelled)
+        } else {
+            None
+        };
+        if let Some(f) = fault {
+            self.fault = Some(f);
+            return Err(f);
+        }
         Ok(())
     }
 
     #[inline]
-    pub(crate) fn enter(&mut self, timeout: Duration) -> u64 { self.watchdog.enter(timeout) }
+    pub(crate) fn enter(&mut self, timeout: Duration) -> u64 {
+        self.watchdog.enter(timeout)
+    }
 
     #[inline]
     pub(crate) fn leave(&mut self, active_gen: u64) -> Option<GuardFault> {
         let watchdog_fault = self.watchdog.leave(active_gen);
-        let fault = if self.oom.is_oom() { Some(GuardFault::OutOfMemory) } else { watchdog_fault };
-        if let Some(f) = fault { self.fault = Some(f); }
+        let fault = if self.oom.is_oom() {
+            Some(GuardFault::OutOfMemory)
+        } else {
+            watchdog_fault
+        };
+        if let Some(f) = fault {
+            self.fault = Some(f);
+        }
         fault
     }
 

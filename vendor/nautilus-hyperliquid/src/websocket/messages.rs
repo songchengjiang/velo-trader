@@ -1284,7 +1284,7 @@ mod tests {
             dec!(0.1234567890123456789012345678),
             dec!(1234567890.1234567890123456789),
         ];
-        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json")
+        let mut json = include_str!("../../test_data/ws_active_asset_data_decimal.json").replace("\r\n", "\n")
             .replace("\"cross\"", &format!("\"{leverage_type}\""));
 
         if encoding != "number" {
@@ -1377,7 +1377,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let mut json =
-            include_str!("../../test_data/ws_active_asset_data_decimal.json").to_string();
+            include_str!("../../test_data/ws_active_asset_data_decimal.json").replace("\r\n", "\n").to_string();
         let key = format!("\"{field}\": ");
         let start = json.find(&key).unwrap() + key.len();
         let end = start + json[start..].find(']').unwrap() + 1;

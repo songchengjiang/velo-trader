@@ -1173,7 +1173,8 @@ fn e2e_paper_limit_ioc_receipts_are_submission_snapshots() {
         (50000, OrderStatus::Canceled, "0.00000"),
         (50010, OrderStatus::Filled, "0.00100"),
     ] {
-        let (output, event) = daemon.cli(&format!("limit buy 0.001 {limit} --tif ioc --symbol BTC"));
+        let (output, event) =
+            daemon.cli(&format!("limit buy 0.001 {limit} --tif ioc --symbol BTC"));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("Accepted"), "{stdout}");
         let receipt: OrderStatusReport =
@@ -1857,8 +1858,10 @@ export default VeloStrategy({
         .to_owned();
     let po_run = paper_offline.strategy_until(&po_run_id, |r| {
         r["recent_logs"].as_array().is_some_and(|logs| {
-            logs.iter()
-                .any(|l| l.as_str().is_some_and(|s| s.starts_with("offline_paper_ok cloid=S")))
+            logs.iter().any(|l| {
+                l.as_str()
+                    .is_some_and(|s| s.starts_with("offline_paper_ok cloid=S"))
+            })
         })
     });
     let po_logs: Vec<&str> = po_run["recent_logs"]
@@ -1868,7 +1871,9 @@ export default VeloStrategy({
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        !po_logs.iter().any(|l| l.starts_with("offline_paper_denied")),
+        !po_logs
+            .iter()
+            .any(|l| l.starts_with("offline_paper_denied")),
         "Default offline Paper batch market legs must not be denied: {po_logs:?}"
     );
     paper_offline.cli(&format!("strat stop {po_run_id}"));
@@ -1962,10 +1967,15 @@ export default VeloStrategy({
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(bt_logs.contains(&"hist_good_batch has_cid=true"), "{bt_logs:?}");
+    assert!(
+        bt_logs.contains(&"hist_good_batch has_cid=true"),
+        "{bt_logs:?}"
+    );
     assert!(bt_logs.contains(&"hist_good_dep_ok"), "{bt_logs:?}");
     assert!(
-        bt_logs.iter().any(|l| l.starts_with("hist_bad_batch_denied reason=")),
+        bt_logs
+            .iter()
+            .any(|l| l.starts_with("hist_bad_batch_denied reason=")),
         "{bt_logs:?}"
     );
 
@@ -1996,10 +2006,15 @@ export default VeloStrategy({
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(rp_logs.contains(&"hist_good_batch has_cid=true"), "{rp_logs:?}");
+    assert!(
+        rp_logs.contains(&"hist_good_batch has_cid=true"),
+        "{rp_logs:?}"
+    );
     assert!(rp_logs.contains(&"hist_good_dep_ok"), "{rp_logs:?}");
     assert!(
-        rp_logs.iter().any(|l| l.starts_with("hist_bad_batch_denied reason=")),
+        rp_logs
+            .iter()
+            .any(|l| l.starts_with("hist_bad_batch_denied reason=")),
         "{rp_logs:?}"
     );
     rp.stop();
@@ -2199,7 +2214,10 @@ export default VeloStrategy({
         d_risk.cli(&format!("{prefix} start"));
         let done_risk = d_risk.event(done_event);
         assert_eq!(done_risk["status"]["state"], "completed", "{done_risk}");
-        assert_eq!(done_risk["summary"]["fills_count"], 0, "{prefix}: {done_risk}");
+        assert_eq!(
+            done_risk["summary"]["fills_count"], 0,
+            "{prefix}: {done_risk}"
+        );
         let run_risk = d_risk.strategy_until(&run_id_risk, |r| r["state"] == "stopped");
         let logs_risk: Vec<&str> = run_risk["recent_logs"]
             .as_array()
@@ -2301,7 +2319,10 @@ export default VeloStrategy({
     ]);
     assert_eq!(bt_json["status"], "completed", "{bt_json}");
     assert_eq!(bt_json["summary"]["fill_count"], 3, "{bt_json}");
-    assert_eq!(bt_json["summary"]["pending_unsubmitted_commands"], 1, "{bt_json}");
+    assert_eq!(
+        bt_json["summary"]["pending_unsubmitted_commands"], 1,
+        "{bt_json}"
+    );
     let bt_logs: Vec<&str> = bt_json["strategies"][0]["recent_logs"]
         .as_array()
         .unwrap()
@@ -2346,9 +2367,15 @@ export default VeloStrategy({
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(logs.contains(&"on_start_batch filled=2"), "{prefix}: {logs:?}");
+        assert!(
+            logs.contains(&"on_start_batch filled=2"),
+            "{prefix}: {logs:?}"
+        );
         assert!(logs.contains(&"on_start_dep_ok"), "{prefix}: {logs:?}");
-        assert!(logs.contains(&"final_frame_submitted"), "{prefix}: {logs:?}");
+        assert!(
+            logs.contains(&"final_frame_submitted"),
+            "{prefix}: {logs:?}"
+        );
         d.stop();
     }
 
@@ -2598,7 +2625,10 @@ export default VeloStrategy({
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(bt_zero_logs.contains(&"zero_start_buffered"), "{bt_zero_logs:?}");
+    assert!(
+        bt_zero_logs.contains(&"zero_start_buffered"),
+        "{bt_zero_logs:?}"
+    );
     assert!(bt_zero_logs.contains(&"zero_stopped"), "{bt_zero_logs:?}");
 
     // 2. Consecutive Replay runs on the SAME daemon with tight `--max-market-exposure 2.5`:

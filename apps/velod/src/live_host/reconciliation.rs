@@ -48,7 +48,11 @@ impl LiveNodeContext {
         let price_checks = extract_opening_price_checks(orders, params, inst, quote);
         let opening = risk.iter().any(|r| !r.reduce_only);
         let try_admit = || {
-            if self.connection_gate.as_ref().is_some_and(|g| !g.state().ready) {
+            if self
+                .connection_gate
+                .as_ref()
+                .is_some_and(|g| !g.state().ready)
+            {
                 return Err(CommandError::new(
                     "execution_disconnected",
                     "Execution client is disconnected; refusing order submission.",
@@ -102,7 +106,11 @@ impl LiveNodeContext {
             return Ok(());
         };
         let generation = self.connection_gate.as_ref().map(|g| g.state().generation);
-        if self.connection_gate.as_ref().is_some_and(|g| !g.state().ready) {
+        if self
+            .connection_gate
+            .as_ref()
+            .is_some_and(|g| !g.state().ready)
+        {
             self.risk_gate.set_reconcile_blocking(true);
             return Err("Execution disconnected before account reconciliation".into());
         }
@@ -118,7 +126,10 @@ impl LiveNodeContext {
         let collect = async {
             tokio::join!(
                 timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)),
-                timeout(VENUE_QUERY_TIMEOUT, adapter.query_all_position_snapshots(&instruments)),
+                timeout(
+                    VENUE_QUERY_TIMEOUT,
+                    adapter.query_all_position_snapshots(&instruments)
+                ),
                 self.fetch_account_balance(),
             )
         };
@@ -162,9 +173,9 @@ impl LiveNodeContext {
                         .map(|p| p.as_decimal())
                         .or(d.position.avg_px_open)
                         .or_else(|| {
-                            cache
-                                .quote(&d.position.instrument_id)
-                                .map(|q| (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO)
+                            cache.quote(&d.position.instrument_id).map(|q| {
+                                (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                            })
                         })
                         .unwrap_or(Decimal::ZERO);
                     (d.position.instrument_id, d.position.signed_decimal_qty, px)
@@ -199,7 +210,8 @@ impl LiveNodeContext {
                 .collect();
             drop(cache);
 
-            self.risk_gate.sync_from_snapshot(&pos_entries, &order_entries);
+            self.risk_gate
+                .sync_from_snapshot(&pos_entries, &order_entries);
             if let Some(state) = account {
                 self.portfolio.borrow_mut().update_account(&state);
                 self.update_risk_equity(Some(&state));

@@ -766,7 +766,6 @@ export default VeloStrategy({
     }
 }
 
-
 #[test]
 fn backtest_run_realistic_sim_flags_and_export_trades_csv() {
     let dir = tempfile::tempdir().unwrap();
@@ -847,7 +846,12 @@ export default VeloStrategy({
     let mut lines = csv.lines();
     assert_eq!(
         lines.next(),
-        Some("trade_id,ts_event_ms,instrument,side,liquidity_side,qty,price,commission,client_order_id,venue_order_id")
+        Some(
+            "trade_id,ts_event_ms,instrument,side,liquidity_side,qty,price,commission,client_order_id,venue_order_id"
+        )
     );
-    assert!(lines.next().is_some(), "expected at least one exported fill row: {csv}");
+    assert!(
+        lines.next().is_some(),
+        "expected at least one exported fill row: {csv}"
+    );
 }

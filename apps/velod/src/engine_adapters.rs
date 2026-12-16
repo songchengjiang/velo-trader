@@ -109,7 +109,9 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
                 .data
                 .iter()
                 .filter_map(|d| match d {
-                    nautilus_model::data::Data::BookDeltas(b) => Some((b.instrument_id, b.sequence)),
+                    nautilus_model::data::Data::BookDeltas(b) => {
+                        Some((b.instrument_id, b.sequence))
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -121,11 +123,14 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
     }
 
     fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
-        Ok(self.batcher.next_decoded_frame()?.map(|frame| BacktestDecodedFrame {
-            time_ms: frame.time_ms,
-            quote_frames: vec![(frame.quote.instrument_id, frame.sequence)],
-            data: frame_to_nautilus_data(frame),
-        }))
+        Ok(self
+            .batcher
+            .next_decoded_frame()?
+            .map(|frame| BacktestDecodedFrame {
+                time_ms: frame.time_ms,
+                quote_frames: vec![(frame.quote.instrument_id, frame.sequence)],
+                data: frame_to_nautilus_data(frame),
+            }))
     }
 }
 
@@ -161,6 +166,7 @@ pub fn spawn_backtest_host_with_params<D: HistoricalDataDecoder + 'static>(
     cfg: BacktestRunConfig,
     execution: SimExecutionParams,
 ) -> anyhow::Result<BacktestHostHandle> {
-    let venue_cfg = simulated_venue_spec_for_hyperliquid_with_params(cfg.initial_balance, execution)?;
+    let venue_cfg =
+        simulated_venue_spec_for_hyperliquid_with_params(cfg.initial_balance, execution)?;
     BacktestHostHandle::spawn(venue_cfg, ReplayBacktestSource::new(decoder), cfg)
 }

@@ -1,29 +1,63 @@
-use std::{collections::HashSet, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
-use nautilus_model::{enums::OrderStatus, events::{AccountState, OrderEventAny}, identifiers::{InstrumentId, StrategyId}, instruments::Instrument, orders::Order};
-use tokio::{sync::watch, time::{Instant, timeout}};
+use nautilus_model::{
+    enums::OrderStatus,
+    events::{AccountState, OrderEventAny},
+    identifiers::{InstrumentId, StrategyId},
+    instruments::Instrument,
+    orders::Order,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use velo_storage::{AuditEvent, AuditRecord};
 
 use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_gate::RiskAdmissionGate};
 
-use super::{LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription, compute_effective_reconcile_grace};
+use super::{
+    LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription,
+    compute_effective_reconcile_grace,
+};
 
 const ACCOUNT_EVENT_PATTERN: &str = "events.account.*";
 
 struct AccountEventSubscription(TypedHandler<AccountState>);
 impl Drop for AccountEventSubscription {
-    fn drop(&mut self) { msgbus::unsubscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), &self.0); }
+    fn drop(&mut self) {
+        msgbus::unsubscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), &self.0);
+    }
 }
 
 struct RiskSyncGuard(RiskAdmissionGate);
 impl Drop for RiskSyncGuard {
-    fn drop(&mut self) { self.0.set_global_event_sync(false); }
+    fn drop(&mut self) {
+        self.0.set_global_event_sync(false);
+    }
 }
 
-fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscription, AccountEventSubscription, RiskSyncGuard) {
-    let (audit, risk, cache, acct_id) = (ctx.audit_log.clone(), ctx.risk_gate.clone(), std::rc::Rc::clone(&ctx.cache), ctx.account_id);
+fn subscribe_order_audit_and_equity(
+    ctx: &LiveNodeContext,
+) -> (
+    OrderEventSubscription,
+    AccountEventSubscription,
+    RiskSyncGuard,
+) {
+    let (audit, risk, cache, acct_id) = (
+        ctx.audit_log.clone(),
+        ctx.risk_gate.clone(),
+        std::rc::Rc::clone(&ctx.cache),
+        ctx.account_id,
+    );
     risk.set_global_event_sync(true);
     let risk_guard = RiskSyncGuard(risk.clone());
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
@@ -31,55 +65,91 @@ fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscri
         OrderEventAny::Submitted(e) => {
             let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(
                 || ("unknown".to_owned(), "0".to_owned(), None),
-                |o| (format!("{:?}", o.order_side()).to_lowercase(), o.quantity().to_string(), o.price().map(|p| p.to_string())),
+                |o| {
+                    (
+                        format!("{:?}", o.order_side()).to_lowercase(),
+                        o.quantity().to_string(),
+                        o.price().map(|p| p.to_string()),
+                    )
+                },
             );
             audit.record(AuditRecord::now(AuditEvent::OrderSubmitted {
-                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(),
-                side, qty, price, strategy_id: Some(e.strategy_id.to_string()),
+                client_order_id: e.client_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                side,
+                qty,
+                price,
+                strategy_id: Some(e.strategy_id.to_string()),
             }));
         }
         OrderEventAny::Accepted(e) => audit.record(AuditRecord::now(AuditEvent::OrderAccepted {
-            client_order_id: e.client_order_id.to_string(), venue_order_id: e.venue_order_id.to_string(),
+            client_order_id: e.client_order_id.to_string(),
+            venue_order_id: e.venue_order_id.to_string(),
             instrument_id: e.instrument_id.to_string(),
         })),
         OrderEventAny::Filled(e) => {
-            let is_closed = cache.borrow().order(&e.client_order_id)
+            let is_closed = cache
+                .borrow()
+                .order(&e.client_order_id)
                 .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
-            risk.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+            risk.on_order_filled(
+                &e.client_order_id,
+                e.instrument_id,
+                e.order_side,
+                e.last_qty.as_decimal(),
+                e.last_px.as_decimal(),
+                is_closed,
+            );
             audit.record(AuditRecord::now(AuditEvent::OrderFilled {
-                client_order_id: e.client_order_id.to_string(), venue_order_id: e.venue_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(), last_qty: e.last_qty.to_string(),
-                last_px: e.last_px.to_string(), liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
+                client_order_id: e.client_order_id.to_string(),
+                venue_order_id: e.venue_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                last_qty: e.last_qty.to_string(),
+                last_px: e.last_px.to_string(),
+                liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
             }));
             let c = ctx_fill.clone();
-            tokio::task::spawn_local(async move { c.update_risk_equity(None); });
+            tokio::task::spawn_local(async move {
+                c.update_risk_equity(None);
+            });
         }
         OrderEventAny::Canceled(e) => {
             risk.on_order_canceled(&e.client_order_id);
             audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
-                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: None,
+                client_order_id: e.client_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                reason: None,
             }));
         }
         OrderEventAny::Rejected(e) => {
             risk.on_order_rejected(&e.client_order_id);
             audit.record(AuditRecord::now(AuditEvent::OrderRejected {
-                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
+                client_order_id: e.client_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                reason: e.reason.to_string(),
             }));
         }
         OrderEventAny::Denied(e) => {
             risk.on_order_denied(&e.client_order_id);
             audit.record(AuditRecord::now(AuditEvent::OrderRejected {
-                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
+                client_order_id: e.client_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                reason: e.reason.to_string(),
             }));
         }
         OrderEventAny::Expired(e) => {
             risk.on_order_expired(&e.client_order_id);
             audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
-                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: Some("expired".to_owned()),
+                client_order_id: e.client_order_id.to_string(),
+                instrument_id: e.instrument_id.to_string(),
+                reason: Some("expired".to_owned()),
             }));
         }
         OrderEventAny::Updated(e) => {
-            let rem = cache.borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
+            let rem = cache
+                .borrow()
+                .order(&e.client_order_id)
+                .map(|o| o.leaves_qty().as_decimal());
             risk.on_order_updated(&e.client_order_id, e.price, rem);
         }
         _ => {}
@@ -87,12 +157,18 @@ fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscri
     let account_handler = TypedHandler::from(move |state: &AccountState| {
         if state.account_id == acct_id {
             let (c, st) = (ctx_acct.clone(), state.clone());
-            tokio::task::spawn_local(async move { c.update_risk_equity(Some(&st)); });
+            tokio::task::spawn_local(async move {
+                c.update_risk_equity(Some(&st));
+            });
         }
     });
     msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), order_handler.clone(), None);
     msgbus::subscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), account_handler.clone(), None);
-    (OrderEventSubscription(order_handler), AccountEventSubscription(account_handler), risk_guard)
+    (
+        OrderEventSubscription(order_handler),
+        AccountEventSubscription(account_handler),
+        risk_guard,
+    )
 }
 
 pub(super) struct WatcherGuard {
@@ -100,7 +176,11 @@ pub(super) struct WatcherGuard {
 }
 
 impl WatcherGuard {
-    pub(super) fn new(handle: tokio::task::JoinHandle<()>) -> Self { Self { handle: Some(handle) } }
+    pub(super) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
     pub(super) async fn finish(&mut self, cancel: &watch::Sender<bool>) {
         let _ = cancel.send(true);
         if let Some(handle) = self.handle.as_mut() {
@@ -110,21 +190,39 @@ impl WatcherGuard {
     }
 }
 impl Drop for WatcherGuard {
-    fn drop(&mut self) { if let Some(handle) = self.handle.take() { handle.abort(); } }
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 async fn wait_watcher_cancel(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow() && rx.changed().await.is_ok() {}
 }
-fn is_stopping(state: NodeState) -> bool { matches!(state, NodeState::ShuttingDown | NodeState::Stopped) }
+fn is_stopping(state: NodeState) -> bool {
+    matches!(state, NodeState::ShuttingDown | NodeState::Stopped)
+}
 
-fn claim_new_instruments(ctx: &LiveNodeContext, manual_sid: StrategyId, claimed: &mut HashSet<InstrumentId>) {
-    let new_ids: Vec<InstrumentId> = ctx.cache.borrow().instruments(&ctx.primary_venue, None)
-        .into_iter().map(Instrument::id).filter(|id| !claimed.contains(id)).collect();
+fn claim_new_instruments(
+    ctx: &LiveNodeContext,
+    manual_sid: StrategyId,
+    claimed: &mut HashSet<InstrumentId>,
+) {
+    let new_ids: Vec<InstrumentId> = ctx
+        .cache
+        .borrow()
+        .instruments(&ctx.primary_venue, None)
+        .into_iter()
+        .map(Instrument::id)
+        .filter(|id| !claimed.contains(id))
+        .collect();
     if !new_ids.is_empty() {
         let mut cache = ctx.cache.borrow_mut();
         for id in new_ids {
-            if cache.external_order_claim(&id).is_none() { let _ = cache.register_external_order_claims(manual_sid, &[id]); }
+            if cache.external_order_claim(&id).is_none() {
+                let _ = cache.register_external_order_claims(manual_sid, &[id]);
+            }
             claimed.insert(id);
         }
     }
@@ -137,7 +235,11 @@ fn spawn_ready_watcher(
 ) -> WatcherGuard {
     WatcherGuard::new(tokio::task::spawn_local(async move {
         let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
-        let (mut changes, manual_sid, mut claimed) = (None, StrategyId::from(MANUAL_DESK_STRATEGY_ID), HashSet::new());
+        let (mut changes, manual_sid, mut claimed) = (
+            None,
+            StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+            HashSet::new(),
+        );
         loop {
             tokio::select! {
                 () = wait_watcher_cancel(&mut cancel_rx) => break,
@@ -191,7 +293,7 @@ fn spawn_ready_watcher(
                             let cancelled = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => true, () = tokio::time::sleep(backoff) => false };
                             if cancelled || is_stopping(ready_ctx.node_handle.state()) { break; }
                             let attempt = tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => None, res = ready_ctx.reconcile_account_recovery_if_needed() => Some(res) };
-                            match attempt { None | Some(Ok(())) => break, Some(Err(_)) => backoff = (backoff * 2).min(Duration::from_secs(2)) }
+                            match attempt { None | Some(Ok(())) => break, Some(Err(_)) => backoff = (backoff * 2).min(Duration::from_secs(3)) }
                         }
                         if !ready_ctx.risk_gate.reconcile_blocking()
                             && let Some((gate, generation)) = recovery_lease
@@ -211,8 +313,14 @@ fn spawn_ready_watcher(
     }))
 }
 
-async fn monitor_live_account(ctx: &LiveNodeContext, changes: Option<watch::Receiver<velo_venues::OrderGateState>>) {
-    let (Some(gate), Some(mut changes)) = (ctx.connection_gate.as_ref(), changes) else { return };
+async fn monitor_live_account(
+    ctx: &LiveNodeContext,
+    changes: Option<watch::Receiver<velo_venues::OrderGateState>>,
+) {
+    let (Some(gate), Some(mut changes)) = (ctx.connection_gate.as_ref(), changes) else {
+        return;
+    };
+    let mut backoff = Duration::from_millis(200);
     let (mut pending_reconnect_sync, mut retry_at) = (false, Instant::now());
     while ctx.is_running() {
         tokio::select! {
@@ -222,13 +330,15 @@ async fn monitor_live_account(ctx: &LiveNodeContext, changes: Option<watch::Rece
                 if !ctx.opening_gate.as_ref().is_some_and(|g| g.account_snapshot_current()) {
                     ctx.risk_gate.set_reconcile_blocking(true);
                     pending_reconnect_sync = true;
+                    backoff = Duration::from_millis(200);
                     retry_at = Instant::now();
                 }
             }
             () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
                 if !ctx.is_running() { break; }
                 if ctx.is_nuke_in_progress() || ctx.reconcile_account_recovery().await.is_err() {
-                    retry_at = Instant::now() + Duration::from_secs(2);
+                    retry_at = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(3));
                 } else {
                     pending_reconnect_sync = false;
                 }
@@ -248,7 +358,9 @@ pub struct HostedLiveNode {
 }
 
 impl HostedLiveNode {
-    pub fn arm_unexpected_exit(&self) { self.unexpected_exit_armed.store(true, Ordering::Release); }
+    pub fn arm_unexpected_exit(&self) {
+        self.unexpected_exit_armed.store(true, Ordering::Release);
+    }
 
     async fn join_early_exit(&mut self, msg: &str) -> anyhow::Result<()> {
         if let Some(task) = self.node_task.take() {
@@ -261,41 +373,75 @@ impl HostedLiveNode {
         anyhow::bail!("{msg}")
     }
 
-    pub async fn wait_until_ready(&mut self, ctx: &LiveNodeContext, max_wait: Duration) -> anyhow::Result<()> {
+    pub async fn wait_until_ready(
+        &mut self,
+        ctx: &LiveNodeContext,
+        max_wait: Duration,
+    ) -> anyhow::Result<()> {
         let deadline = Instant::now() + max_wait;
         loop {
-            if self.node_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                return self.join_early_exit("LiveNode stopped before reaching Running state").await;
+            if self
+                .node_task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                return self
+                    .join_early_exit("LiveNode stopped before reaching Running state")
+                    .await;
             }
             match ctx.node_handle.state() {
                 NodeState::Running => break,
-                s if is_stopping(s) => return self.join_early_exit("LiveNode stopped before reaching Running state").await,
+                s if is_stopping(s) => {
+                    return self
+                        .join_early_exit("LiveNode stopped before reaching Running state")
+                        .await;
+                }
                 _ => {
-                    if Instant::now() >= deadline { anyhow::bail!("Timed out waiting for LiveNode startup"); }
+                    if Instant::now() >= deadline {
+                        anyhow::bail!("Timed out waiting for LiveNode startup");
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
         }
         while !*self.initial_ready_rx.borrow() {
-            if self.node_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                return self.join_early_exit("LiveNode stopped during startup reconciliation").await;
+            if self
+                .node_task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                return self
+                    .join_early_exit("LiveNode stopped during startup reconciliation")
+                    .await;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { anyhow::bail!("Timed out waiting for LiveNode startup reconciliation"); }
+            if remaining.is_zero() {
+                anyhow::bail!("Timed out waiting for LiveNode startup reconciliation");
+            }
             match timeout(remaining, self.initial_ready_rx.changed()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
                 Err(_) => anyhow::bail!("Timed out waiting for LiveNode startup reconciliation"),
             }
         }
-        if self.node_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-            return self.join_early_exit("LiveNode stopped during startup reconciliation").await;
+        if self
+            .node_task
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            return self
+                .join_early_exit("LiveNode stopped during startup reconciliation")
+                .await;
         }
         if !*self.initial_ready_rx.borrow() {
-            return self.join_early_exit("LiveNode stopped before completing startup reconciliation").await;
+            return self
+                .join_early_exit("LiveNode stopped before completing startup reconciliation")
+                .await;
         }
         if is_stopping(ctx.node_handle.state()) {
-            return self.join_early_exit("LiveNode stopped before startup completed").await;
+            return self
+                .join_early_exit("LiveNode stopped before startup completed")
+                .await;
         }
         Ok(())
     }
@@ -305,9 +451,13 @@ impl HostedLiveNode {
         let _ = self.cancel_watcher.send(true);
         let state = self.stop_handle.state();
         self.stop_handle.stop();
-        if matches!(state, NodeState::Idle | NodeState::Starting) { let _ = self.abort_startup.send(true); }
+        if matches!(state, NodeState::Idle | NodeState::Starting) {
+            let _ = self.abort_startup.send(true);
+        }
         match self.node_task.take() {
-            Some(task) => task.await.map_err(|e| anyhow::anyhow!("LiveNode task failed: {e}"))?,
+            Some(task) => task
+                .await
+                .map_err(|e| anyhow::anyhow!("LiveNode task failed: {e}"))?,
             None => Ok(()),
         }
     }
@@ -319,11 +469,15 @@ impl Drop for HostedLiveNode {
         let _ = self.cancel_watcher.send(true);
         let _ = self.abort_startup.send(true);
         self.stop_handle.stop();
-        if let Some(task) = self.node_task.take() { task.abort(); }
+        if let Some(task) = self.node_task.take() {
+            task.abort();
+        }
     }
 }
 impl Drop for LiveNodeHost {
-    fn drop(&mut self) { self.node.dispose(); }
+    fn drop(&mut self) {
+        self.node.dispose();
+    }
 }
 
 impl LiveNodeHost {
@@ -332,12 +486,21 @@ impl LiveNodeHost {
         mut self,
         unexpected_exit: Option<tokio::sync::mpsc::UnboundedSender<anyhow::Result<()>>>,
     ) -> (LiveNodeContext, HostedLiveNode) {
-        let (ctx, ready_ctx, stop_handle) = (self.ctx.clone(), self.ctx.clone(), self.ctx.node_handle.clone());
+        let (ctx, ready_ctx, stop_handle) = (
+            self.ctx.clone(),
+            self.ctx.clone(),
+            self.ctx.node_handle.clone(),
+        );
         let (cancel_watcher, cancel_rx) = watch::channel(false);
-        let (cancel_inner, (abort_startup, mut abort_rx)) = (cancel_watcher.clone(), watch::channel(false));
+        let (cancel_inner, (abort_startup, mut abort_rx)) =
+            (cancel_watcher.clone(), watch::channel(false));
         let (initial_ready_tx, initial_ready_rx) = watch::channel(false);
-        let (stopping, unexpected_exit_armed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (stopping_inner, armed_inner) = (Arc::clone(&stopping), Arc::clone(&unexpected_exit_armed));
+        let (stopping, unexpected_exit_armed) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (stopping_inner, armed_inner) =
+            (Arc::clone(&stopping), Arc::clone(&unexpected_exit_armed));
 
         let node_task = tokio::task::spawn_local(async move {
             let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, Some(initial_ready_tx));
@@ -348,15 +511,29 @@ impl LiveNodeHost {
             watcher.finish(&cancel_inner).await;
             tokio::task::yield_now().await;
             drop(self);
-            if armed_inner.load(Ordering::Acquire) && !stopping_inner.load(Ordering::Acquire) && let Some(tx) = unexpected_exit {
-                let _ = tx.send(match &node_result { Ok(()) => Ok(()), Err(e) => Err(anyhow::anyhow!("{e:#}")) });
+            if armed_inner.load(Ordering::Acquire)
+                && !stopping_inner.load(Ordering::Acquire)
+                && let Some(tx) = unexpected_exit
+            {
+                let _ = tx.send(match &node_result {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                });
             }
             node_result
         });
-        (ctx, HostedLiveNode {
-            stop_handle, cancel_watcher, abort_startup, initial_ready_rx,
-            stopping, unexpected_exit_armed, node_task: Some(node_task),
-        })
+        (
+            ctx,
+            HostedLiveNode {
+                stop_handle,
+                cancel_watcher,
+                abort_startup,
+                initial_ready_rx,
+                stopping,
+                unexpected_exit_armed,
+                node_task: Some(node_task),
+            },
+        )
     }
 
     pub async fn run_hosted<F, Fut>(mut self, host_task: F) -> anyhow::Result<()>
@@ -364,7 +541,11 @@ impl LiveNodeHost {
         F: FnOnce(LiveNodeContext) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        let (ctx, ready_ctx, stop_handle) = (self.ctx.clone(), self.ctx.clone(), self.ctx.node_handle.clone());
+        let (ctx, ready_ctx, stop_handle) = (
+            self.ctx.clone(),
+            self.ctx.clone(),
+            self.ctx.node_handle.clone(),
+        );
         let (cancel_watcher, cancel_rx) = watch::channel(false);
         let mut watcher = spawn_ready_watcher(ready_ctx, cancel_rx, None);
         let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));

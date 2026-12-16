@@ -20,14 +20,9 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
 };
-use velo_command::{
-    command::Command, protocol::ExchangeResult, strategy::StrategyExecutionEvent,
-};
+use velo_command::{command::Command, protocol::ExchangeResult, strategy::StrategyExecutionEvent};
 use velod::{
-    bridge::{
-        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry,
-        VeloStrategyBridge,
-    },
+    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     live_host::{LiveNodeContext, LiveNodeHost},
     manual_desk::MANUAL_DESK_STRATEGY_ID,
 };
@@ -597,7 +592,10 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                     tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
                 let submit = async |expression: &str| {
                     let result = ctx
-                        .execute_manual_command(&Command::parse_repl(expression).unwrap(), Some("ETH"))
+                        .execute_manual_command(
+                            &Command::parse_repl(expression).unwrap(),
+                            Some("ETH"),
+                        )
                         .await
                         .unwrap();
                     let Some(ExchangeResult::Order(order)) = result.exchange else {
@@ -629,9 +627,8 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
                 ctx.execute_manual_command(&amend, Some("ETH"))
                     .await
                     .unwrap();
-                let query =
-                    Command::parse_repl(&format!("query order {}", resting.venue_order_id))
-                        .unwrap();
+                let query = Command::parse_repl(&format!("query order {}", resting.venue_order_id))
+                    .unwrap();
                 let read_order = async || {
                     let reply = ctx
                         .execute_manual_command(&query, Some("ETH"))
@@ -753,7 +750,6 @@ async fn paper_manual_only_confirms_empty_ask_and_fills_on_a_fresh_quote() {
         })
         .await;
 }
-
 
 #[test]
 fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget() {

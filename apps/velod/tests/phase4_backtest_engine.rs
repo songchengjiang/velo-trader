@@ -827,7 +827,9 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
 fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
     use nautilus_model::{enums::OrderSide, identifiers::StrategyId};
     use velo_command::strategy::{StrategyTimeInForce, StrategyTrade};
-    use velo_engine_core::order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission};
+    use velo_engine_core::order_planner::{
+        OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission,
+    };
 
     let dir = TempDir::new().unwrap();
     // Entry Buy limit @ 50001 -> price rises to 50500 (TP @ 50400 triggers!) -> drops to 49000 (SL @ 49500 must already be canceled!)
@@ -854,8 +856,12 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
     }
     impl BacktestStepHandler for TpslHandler {
         fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
-            if self.sent { return BacktestStepOutput::default(); }
-            let Some(quote) = input.quote else { return BacktestStepOutput::default(); };
+            if self.sent {
+                return BacktestStepOutput::default();
+            }
+            let Some(quote) = input.quote else {
+                return BacktestStepOutput::default();
+            };
             self.sent = true;
             let trade = StrategyTrade::Limit {
                 instrument_id: self.inst.id(),
@@ -879,13 +885,27 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
                 open_position_qty: None,
                 ts_init: UnixNanos::from(input.ts_event_ns),
             };
-            let PlannedStrategyTrade::Submit(sub) = OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap() else {
+            let PlannedStrategyTrade::Submit(sub) =
+                OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap()
+            else {
                 panic!("expected submit");
             };
-            let PlannedSubmission::List { orders, params, risk } = *sub else { panic!("expected OTO/OCO list"); };
+            let PlannedSubmission::List {
+                orders,
+                params,
+                risk,
+            } = *sub
+            else {
+                panic!("expected OTO/OCO list");
+            };
             assert_eq!(orders.len(), 3);
             BacktestStepOutput {
-                commands: vec![BufferedStrategyCommand::SubmitOrderList { orders, position_id: None, params, risk }],
+                commands: vec![BufferedStrategyCommand::SubmitOrderList {
+                    orders,
+                    position_id: None,
+                    params,
+                    risk,
+                }],
                 faulted: None,
             }
         }
@@ -918,7 +938,11 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
                         timer_ms: None,
                         role_gate: None,
                     },
-                    handler: Box::new(TpslHandler { inst, sid, sent: false }),
+                    handler: Box::new(TpslHandler {
+                        inst,
+                        sid,
+                        sent: false,
+                    }),
                 },
                 telemetry: BridgeTelemetry::default(),
             }],
@@ -926,7 +950,12 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
     )
     .unwrap();
     let status = handle.wait_blocking();
-    assert_eq!(status.state, ReplayState::Completed, "Backtest failed: {:?}", status.error);
+    assert_eq!(
+        status.state,
+        ReplayState::Completed,
+        "Backtest failed: {:?}",
+        status.error
+    );
     let snap = handle.snapshot();
     // Entry fills on frame 2; TP @ 50400 triggers on frame 3; SL @ 49500 is OCO-canceled before frame 4!
     assert_eq!(
@@ -936,5 +965,9 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
         snap.fills,
         snap.orders,
     );
-    assert!(snap.positions.is_empty(), "Expected flat position after TP fill: {:?}", snap.positions);
+    assert!(
+        snap.positions.is_empty(),
+        "Expected flat position after TP fill: {:?}",
+        snap.positions
+    );
 }

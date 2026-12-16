@@ -3,10 +3,14 @@
 
 use std::{fs::File, path::Path};
 
-use arrow_array::{Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray};
+use arrow_array::{
+    Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+};
 use arrow_schema::{DataType, Schema};
 use parquet::{
-    arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
+    arrow::arrow_reader::{
+        ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    },
     file::statistics::Statistics,
 };
 use rust_decimal::Decimal;
@@ -18,7 +22,13 @@ pub use velo_venues_core::{Frame, Level, ReplayError};
 pub const BATCH_SIZE: usize = 1024;
 
 #[derive(Clone, Copy)]
-struct BookColIdx { time: usize, levels: usize, px: usize, sz: usize, n: usize }
+struct BookColIdx {
+    time: usize,
+    levels: usize,
+    px: usize,
+    sz: usize,
+    n: usize,
+}
 
 pub struct ReplayReader {
     reader: ParquetRecordBatchReader,
@@ -35,37 +45,73 @@ pub struct ReplayReader {
     coverage: Option<(u64, u64, bool)>,
 }
 
-fn select_row_groups(metadata: &ArrowReaderMetadata, time_col_name: &str, from: u64, to: u64) -> (Vec<usize>, u64, usize, u64) {
+fn select_row_groups(
+    metadata: &ArrowReaderMetadata,
+    time_col_name: &str,
+    from: u64,
+    to: u64,
+) -> (Vec<usize>, u64, usize, u64) {
     let pq = metadata.metadata();
-    let time_leaf = pq.file_metadata().schema_descr().columns().iter().position(|c| c.name() == time_col_name);
+    let time_leaf = pq
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .position(|c| c.name() == time_col_name);
     let mut total_file_rows = 0u64;
     let mut rg_stats = Vec::with_capacity(pq.num_row_groups());
     for rg in pq.row_groups() {
         let rows = rg.num_rows().max(0) as u64;
         total_file_rows += rows;
         let bounds = time_leaf.and_then(|idx| match rg.column(idx).statistics()? {
-            Statistics::Int64(s) => Some((u64::try_from(*s.min_opt()?).ok()?, u64::try_from(*s.max_opt()?).ok()?)),
+            Statistics::Int64(s) => Some((
+                u64::try_from(*s.min_opt()?).ok()?,
+                u64::try_from(*s.max_opt()?).ok()?,
+            )),
             _ => None,
         });
         rg_stats.push((rows, bounds));
     }
-    let (mut selected, mut skipped_leading, mut pruned, mut seen, mut prev_max) = (Vec::with_capacity(rg_stats.len()), 0u64, 0usize, false, None::<u64>);
+    let (mut selected, mut skipped_leading, mut pruned, mut seen, mut prev_max) = (
+        Vec::with_capacity(rg_stats.len()),
+        0u64,
+        0usize,
+        false,
+        None::<u64>,
+    );
     for (idx, &(rows, bounds)) in rg_stats.iter().enumerate() {
-        let Some((min, max)) = bounds else { selected.push(idx); seen = true; continue; };
+        let Some((min, max)) = bounds else {
+            selected.push(idx);
+            seen = true;
+            continue;
+        };
         let mono = prev_max.is_none_or(|pm| min >= pm);
         prev_max = Some(prev_max.map_or(max, |pm| pm.max(max)));
-        if max < from && mono && !seen { skipped_leading += rows; pruned += 1; continue; }
-        if min >= to && mono && !rg_stats[idx + 1..].iter().any(|&(_, b)| b.is_none_or(|(lm, _)| lm < max)) {
-            pruned += 1; continue;
+        if max < from && mono && !seen {
+            skipped_leading += rows;
+            pruned += 1;
+            continue;
         }
-        selected.push(idx); seen = true;
+        if min >= to
+            && mono
+            && !rg_stats[idx + 1..]
+                .iter()
+                .any(|&(_, b)| b.is_none_or(|(lm, _)| lm < max))
+        {
+            pruned += 1;
+            continue;
+        }
+        selected.push(idx);
+        seen = true;
     }
     (selected, skipped_leading, pruned, total_file_rows)
 }
 
 impl ReplayReader {
     pub fn open(path: &Path, from: u64, to: u64) -> Result<Self, ReplayError> {
-        if from > to { return Err(ReplayError::Window); }
+        if from > to {
+            return Err(ReplayError::Window);
+        }
         let file = File::open(path)?;
         let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
         let cols = resolve_book_cols(metadata.schema()).ok_or(ReplayError::Schema)?;
@@ -75,53 +121,103 @@ impl ReplayReader {
             select_row_groups(&metadata, "time", from, to)
         };
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
-            .with_row_groups(selected_rgs).with_batch_size(BATCH_SIZE).build()?;
+            .with_row_groups(selected_rgs)
+            .with_batch_size(BATCH_SIZE)
+            .build()?;
         Ok(Self {
-            reader, batch: None, cols, row: 0, sequence: skipped_leading, total_file_rows,
-            pruned_row_groups, previous_time: None, from, to, finished: from == to, coverage: None,
+            reader,
+            batch: None,
+            cols,
+            row: 0,
+            sequence: skipped_leading,
+            total_file_rows,
+            pruned_row_groups,
+            previous_time: None,
+            from,
+            to,
+            finished: from == to,
+            coverage: None,
         })
     }
 
-    pub(crate) fn shard(shard: &crate::catalog::Shard, from: i64, to: i64) -> Result<Self, ReplayError> {
+    pub(crate) fn shard(
+        shard: &crate::catalog::Shard,
+        from: i64,
+        to: i64,
+    ) -> Result<Self, ReplayError> {
         let mut r = Self::open(&shard.path, from as u64, to as u64)?;
         r.coverage = Some((shard.from as u64, shard.to as u64, shard.boundary));
         Ok(r)
     }
 
-    pub(crate) fn is_empty(&self) -> bool { self.total_file_rows == 0 }
-    #[must_use] pub const fn pruned_row_groups(&self) -> usize { self.pruned_row_groups }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_file_rows == 0
+    }
+    #[must_use]
+    pub const fn pruned_row_groups(&self) -> usize {
+        self.pruned_row_groups
+    }
 
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReplayError> {
         let cols = self.cols;
         while !self.finished {
             if self.batch.as_ref().is_none_or(|b| self.row == b.num_rows()) {
-                let Some(batch) = self.reader.next() else { self.finished = true; break; };
+                let Some(batch) = self.reader.next() else {
+                    self.finished = true;
+                    break;
+                };
                 self.batch = Some(batch.map_err(|e| ReplayError::Batch(e.to_string()))?);
                 self.row = 0;
                 continue;
             }
             let batch = self.batch.as_ref().expect("batch loaded");
             let row = self.row;
-            self.row += 1; self.sequence += 1;
+            self.row += 1;
+            self.sequence += 1;
             let sequence = self.sequence;
-            let err = |reason: &str| ReplayError::Row { sequence, reason: reason.to_owned() };
-            let times = batch.column(cols.time).as_any().downcast_ref::<Int64Array>().filter(|a| a.is_valid(row))
+            let err = |reason: &str| ReplayError::Row {
+                sequence,
+                reason: reason.to_owned(),
+            };
+            let times = batch
+                .column(cols.time)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .filter(|a| a.is_valid(row))
                 .ok_or_else(|| err("time must be a nonnegative int64"))?;
-            let time = u64::try_from(times.value(row)).map_err(|_| err("time must be a nonnegative int64"))?;
-            if self.previous_time.is_some_and(|p| time < p) { return Err(err("time decreased")); }
-            if let Some((start, end, split)) = self.coverage && (time < start || time > end || (time == end && !split)) {
+            let time = u64::try_from(times.value(row))
+                .map_err(|_| err("time must be a nonnegative int64"))?;
+            if self.previous_time.is_some_and(|p| time < p) {
+                return Err(err("time decreased"));
+            }
+            if let Some((start, end, split)) = self.coverage
+                && (time < start || time > end || (time == end && !split))
+            {
                 return Err(err("time outside shard coverage"));
             }
             self.previous_time = Some(time);
-            if time < self.from || time >= self.to { continue; }
-            let levels_col = batch.column(cols.levels).as_any().downcast_ref::<ListArray>().filter(|a| a.is_valid(row))
+            if time < self.from || time >= self.to {
+                continue;
+            }
+            let levels_col = batch
+                .column(cols.levels)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .filter(|a| a.is_valid(row))
                 .ok_or_else(|| err("levels must be a list"))?;
             let sides_arr = levels_col.value(row);
-            let sides = sides_arr.as_any().downcast_ref::<ListArray>().filter(|a| a.len() == 2 && a.null_count() == 0)
+            let sides = sides_arr
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .filter(|a| a.len() == 2 && a.null_count() == 0)
                 .ok_or_else(|| err("levels must contain a bid list and an ask list"))?;
             let bids = decode_side(sides.value(0).as_ref(), cols).map_err(err)?;
             let asks = decode_side(sides.value(1).as_ref(), cols).map_err(err)?;
-            return Ok(Some(Frame { sequence, time_ms: time, levels: [bids, asks] }));
+            return Ok(Some(Frame {
+                sequence,
+                time_ms: time,
+                levels: [bids, asks],
+            }));
         }
         Ok(None)
     }
@@ -129,43 +225,105 @@ impl ReplayReader {
 
 fn resolve_book_cols(schema: &Schema) -> Option<BookColIdx> {
     let find_u = |name: &str| {
-        let mut it = schema.fields.iter().enumerate().filter(|(_, f)| f.name() == name);
+        let mut it = schema
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name() == name);
         let first = it.next()?;
         it.next().is_none().then_some(first)
     };
     let (time, tf) = find_u("time")?;
-    if *tf.data_type() != DataType::Int64 { return None; }
+    if *tf.data_type() != DataType::Int64 {
+        return None;
+    }
     let (levels, lf) = find_u("levels")?;
-    let DataType::List(sides) = lf.data_type() else { return None; };
-    let DataType::List(lvl) = sides.data_type() else { return None; };
-    let DataType::Struct(fields) = lvl.data_type() else { return None; };
+    let DataType::List(sides) = lf.data_type() else {
+        return None;
+    };
+    let DataType::List(lvl) = sides.data_type() else {
+        return None;
+    };
+    let DataType::Struct(fields) = lvl.data_type() else {
+        return None;
+    };
     let find_s = |name: &str, ty: DataType| {
         let mut it = fields.iter().enumerate().filter(|(_, f)| f.name() == name);
         let (idx, f) = it.next()?;
         (it.next().is_none() && *f.data_type() == ty).then_some(idx)
     };
-    Some(BookColIdx { time, levels, px: find_s("px", DataType::Utf8)?, sz: find_s("sz", DataType::Utf8)?, n: find_s("n", DataType::Int32)? })
+    Some(BookColIdx {
+        time,
+        levels,
+        px: find_s("px", DataType::Utf8)?,
+        sz: find_s("sz", DataType::Utf8)?,
+        n: find_s("n", DataType::Int32)?,
+    })
 }
 
 fn decode_side(array: &dyn Array, cols: BookColIdx) -> Result<Vec<Level>, &'static str> {
-    let lvls = array.as_any().downcast_ref::<StructArray>().filter(|a| a.null_count() == 0).ok_or("each level must be a struct")?;
-    let px = lvls.column(cols.px).as_any().downcast_ref::<StringArray>().filter(|a| a.null_count() == 0).ok_or("px must be a decimal string")?;
-    let sz = lvls.column(cols.sz).as_any().downcast_ref::<StringArray>().filter(|a| a.null_count() == 0).ok_or("sz must be a decimal string")?;
-    let n = lvls.column(cols.n).as_any().downcast_ref::<Int32Array>().filter(|a| a.null_count() == 0).ok_or("n must be an int32")?;
+    let lvls = array
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .filter(|a| a.null_count() == 0)
+        .ok_or("each level must be a struct")?;
+    let px = lvls
+        .column(cols.px)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .filter(|a| a.null_count() == 0)
+        .ok_or("px must be a decimal string")?;
+    let sz = lvls
+        .column(cols.sz)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .filter(|a| a.null_count() == 0)
+        .ok_or("sz must be a decimal string")?;
+    let n = lvls
+        .column(cols.n)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .filter(|a| a.null_count() == 0)
+        .ok_or("n must be an int32")?;
     let mut out = Vec::with_capacity(lvls.len());
     for row in 0..lvls.len() {
-        out.push(Level { px: decimal(px.value(row)).map_err(|_| "invalid px decimal")?, sz: decimal(sz.value(row)).map_err(|_| "invalid sz decimal")?, n: n.value(row) });
+        out.push(Level {
+            px: decimal(px.value(row)).map_err(|_| "invalid px decimal")?,
+            sz: decimal(sz.value(row)).map_err(|_| "invalid sz decimal")?,
+            n: n.value(row),
+        });
     }
     Ok(out)
 }
 
 #[derive(Clone, Copy)]
 enum RowCols {
-    Trades { time: usize, tid: usize, px: usize, sz: usize, side: usize },
-    Bars { t: usize, t_end: usize, ts_visible: usize, closed: usize, o: usize, h: usize, l: usize, c: usize, v: usize },
+    Trades {
+        time: usize,
+        tid: usize,
+        px: usize,
+        sz: usize,
+        side: usize,
+    },
+    Bars {
+        t: usize,
+        t_end: usize,
+        ts_visible: usize,
+        closed: usize,
+        o: usize,
+        h: usize,
+        l: usize,
+        c: usize,
+        v: usize,
+    },
 }
 
-pub(crate) struct Rows { reader: ParquetRecordBatchReader, cols: RowCols, batch: Option<RecordBatch>, offset: usize }
+pub(crate) struct Rows {
+    reader: ParquetRecordBatchReader,
+    cols: RowCols,
+    batch: Option<RecordBatch>,
+    offset: usize,
+}
 pub(crate) struct Row<'a>(&'a RecordBatch, usize, RowCols);
 
 fn select_bar_row_groups(metadata: &ArrowReaderMetadata, from: u64, to: u64) -> Vec<usize> {
@@ -173,23 +331,51 @@ fn select_bar_row_groups(metadata: &ArrowReaderMetadata, from: u64, to: u64) -> 
     let cols = pq.file_metadata().schema_descr().columns();
     let vis_leaf = cols.iter().position(|c| c.name() == "ts_visible");
     let end_leaf = cols.iter().position(|c| c.name() == "T");
-    let stats: Vec<_> = pq.row_groups().iter().map(|rg| {
-        let stat_u64 = |leaf: Option<usize>| leaf.and_then(|idx| match rg.column(idx).statistics()? {
-            Statistics::Int64(s) => Some((u64::try_from(*s.min_opt()?).ok()?, u64::try_from(*s.max_opt()?).ok()?)),
-            _ => None,
-        });
-        (stat_u64(vis_leaf), stat_u64(end_leaf))
-    }).collect();
-    let (mut selected, mut seen, mut prev_vis_max, mut prev_end_max) = (Vec::with_capacity(stats.len()), false, None::<u64>, None::<u64>);
+    let stats: Vec<_> = pq
+        .row_groups()
+        .iter()
+        .map(|rg| {
+            let stat_u64 = |leaf: Option<usize>| {
+                leaf.and_then(|idx| match rg.column(idx).statistics()? {
+                    Statistics::Int64(s) => Some((
+                        u64::try_from(*s.min_opt()?).ok()?,
+                        u64::try_from(*s.max_opt()?).ok()?,
+                    )),
+                    _ => None,
+                })
+            };
+            (stat_u64(vis_leaf), stat_u64(end_leaf))
+        })
+        .collect();
+    let (mut selected, mut seen, mut prev_vis_max, mut prev_end_max) = (
+        Vec::with_capacity(stats.len()),
+        false,
+        None::<u64>,
+        None::<u64>,
+    );
     for (idx, &(vis, end)) in stats.iter().enumerate() {
-        let (Some((vmin, vmax)), Some((emin, emax))) = (vis, end) else { selected.push(idx); seen = true; continue; };
+        let (Some((vmin, vmax)), Some((emin, emax))) = (vis, end) else {
+            selected.push(idx);
+            seen = true;
+            continue;
+        };
         let mono_v = prev_vis_max.is_none_or(|pm| vmin >= pm);
         let mono_e = prev_end_max.is_none_or(|pm| emin >= pm);
         prev_vis_max = Some(prev_vis_max.map_or(vmax, |pm| pm.max(vmax)));
         prev_end_max = Some(prev_end_max.map_or(emax, |pm| pm.max(emax)));
-        if vmax < from && mono_v && !seen { continue; }
-        if emin >= to && mono_e && !stats[idx + 1..].iter().any(|&(_, b)| b.is_none_or(|(lm, _)| lm < emax)) { continue; }
-        selected.push(idx); seen = true;
+        if vmax < from && mono_v && !seen {
+            continue;
+        }
+        if emin >= to
+            && mono_e
+            && !stats[idx + 1..]
+                .iter()
+                .any(|&(_, b)| b.is_none_or(|(lm, _)| lm < emax))
+        {
+            continue;
+        }
+        selected.push(idx);
+        seen = true;
     }
     selected
 }
@@ -200,7 +386,11 @@ impl Rows {
         let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
         let schema = metadata.schema();
         let col = |name: &str, dtype: DataType| -> Result<usize, ReplayError> {
-            let mut m = schema.fields.iter().enumerate().filter(|(_, f)| f.name() == name);
+            let mut m = schema
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name() == name);
             match (m.next(), m.next()) {
                 (Some((i, f)), None) if *f.data_type() == dtype => Ok(i),
                 _ => Err(invalid(format!("invalid {name} column"))),
@@ -209,56 +399,120 @@ impl Rows {
         use DataType::{Boolean, Int64, Utf8};
         let (cols, selected_rgs) = match source {
             Source::Trades => {
-                let cols = RowCols::Trades { time: col("time", Int64)?, tid: col("tid", Utf8)?, px: col("px", Utf8)?, sz: col("sz", Utf8)?, side: col("side", Utf8)? };
-                let rgs = if from >= 0 && to > from { select_row_groups(&metadata, "time", from as u64, to as u64).0 } else { (0..metadata.metadata().num_row_groups()).collect() };
+                let cols = RowCols::Trades {
+                    time: col("time", Int64)?,
+                    tid: col("tid", Utf8)?,
+                    px: col("px", Utf8)?,
+                    sz: col("sz", Utf8)?,
+                    side: col("side", Utf8)?,
+                };
+                let rgs = if from >= 0 && to > from {
+                    select_row_groups(&metadata, "time", from as u64, to as u64).0
+                } else {
+                    (0..metadata.metadata().num_row_groups()).collect()
+                };
                 (cols, rgs)
             }
             Source::Bars => {
-                let cols = RowCols::Bars { t: col("t", Int64)?, t_end: col("T", Int64)?, ts_visible: col("ts_visible", Int64)?, closed: col("closed", Boolean)?, o: col("o", Utf8)?, h: col("h", Utf8)?, l: col("l", Utf8)?, c: col("c", Utf8)?, v: col("v", Utf8)? };
-                let rgs = if from >= 0 && to > from { select_bar_row_groups(&metadata, from as u64, to as u64) } else { (0..metadata.metadata().num_row_groups()).collect() };
+                let cols = RowCols::Bars {
+                    t: col("t", Int64)?,
+                    t_end: col("T", Int64)?,
+                    ts_visible: col("ts_visible", Int64)?,
+                    closed: col("closed", Boolean)?,
+                    o: col("o", Utf8)?,
+                    h: col("h", Utf8)?,
+                    l: col("l", Utf8)?,
+                    c: col("c", Utf8)?,
+                    v: col("v", Utf8)?,
+                };
+                let rgs = if from >= 0 && to > from {
+                    select_bar_row_groups(&metadata, from as u64, to as u64)
+                } else {
+                    (0..metadata.metadata().num_row_groups()).collect()
+                };
                 (cols, rgs)
             }
             _ => return Err(invalid("invalid source")),
         };
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
-            .with_row_groups(selected_rgs).with_batch_size(BATCH_SIZE).build()?;
-        Ok(Self { reader, cols, batch: None, offset: 0 })
+            .with_row_groups(selected_rgs)
+            .with_batch_size(BATCH_SIZE)
+            .build()?;
+        Ok(Self {
+            reader,
+            cols,
+            batch: None,
+            offset: 0,
+        })
     }
 
     pub fn next(&mut self) -> Result<Option<Row<'_>>, ReplayError> {
-        while self.batch.as_ref().is_none_or(|b| self.offset == b.num_rows()) {
-            let Some(batch) = self.reader.next() else { return Ok(None); };
+        while self
+            .batch
+            .as_ref()
+            .is_none_or(|b| self.offset == b.num_rows())
+        {
+            let Some(batch) = self.reader.next() else {
+                return Ok(None);
+            };
             self.batch = Some(batch.map_err(invalid)?);
             self.offset = 0;
         }
         self.offset += 1;
-        Ok(Some(Row(self.batch.as_ref().unwrap(), self.offset - 1, self.cols)))
+        Ok(Some(Row(
+            self.batch.as_ref().unwrap(),
+            self.offset - 1,
+            self.cols,
+        )))
     }
 }
 
 impl Row<'_> {
     fn col_idx(&self, k: &str) -> Result<usize, ReplayError> {
         match (self.2, k) {
-            (RowCols::Trades { time, .. }, "time") => Ok(time), (RowCols::Trades { tid, .. }, "tid") => Ok(tid),
-            (RowCols::Trades { px, .. }, "px") => Ok(px), (RowCols::Trades { sz, .. }, "sz") => Ok(sz), (RowCols::Trades { side, .. }, "side") => Ok(side),
-            (RowCols::Bars { t, .. }, "t") => Ok(t), (RowCols::Bars { t_end, .. }, "T") => Ok(t_end),
-            (RowCols::Bars { ts_visible, .. }, "ts_visible") => Ok(ts_visible), (RowCols::Bars { closed, .. }, "closed") => Ok(closed),
-            (RowCols::Bars { o, .. }, "o") => Ok(o), (RowCols::Bars { h, .. }, "h") => Ok(h),
-            (RowCols::Bars { l, .. }, "l") => Ok(l), (RowCols::Bars { c, .. }, "c") => Ok(c), (RowCols::Bars { v, .. }, "v") => Ok(v),
+            (RowCols::Trades { time, .. }, "time") => Ok(time),
+            (RowCols::Trades { tid, .. }, "tid") => Ok(tid),
+            (RowCols::Trades { px, .. }, "px") => Ok(px),
+            (RowCols::Trades { sz, .. }, "sz") => Ok(sz),
+            (RowCols::Trades { side, .. }, "side") => Ok(side),
+            (RowCols::Bars { t, .. }, "t") => Ok(t),
+            (RowCols::Bars { t_end, .. }, "T") => Ok(t_end),
+            (RowCols::Bars { ts_visible, .. }, "ts_visible") => Ok(ts_visible),
+            (RowCols::Bars { closed, .. }, "closed") => Ok(closed),
+            (RowCols::Bars { o, .. }, "o") => Ok(o),
+            (RowCols::Bars { h, .. }, "h") => Ok(h),
+            (RowCols::Bars { l, .. }, "l") => Ok(l),
+            (RowCols::Bars { c, .. }, "c") => Ok(c),
+            (RowCols::Bars { v, .. }, "v") => Ok(v),
             _ => Err(invalid(format!("missing {k}"))),
         }
     }
     fn get<T: Array + 'static>(&self, k: &str) -> Result<&T, ReplayError> {
         let idx = self.col_idx(k)?;
-        self.0.column(idx).as_any().downcast_ref::<T>().filter(|a| a.is_valid(self.1)).ok_or_else(|| invalid(format!("missing {k}")))
+        self.0
+            .column(idx)
+            .as_any()
+            .downcast_ref::<T>()
+            .filter(|a| a.is_valid(self.1))
+            .ok_or_else(|| invalid(format!("missing {k}")))
     }
-    pub fn time(&self, k: &str) -> Result<i64, ReplayError> { Ok(self.get::<Int64Array>(k)?.value(self.1)) }
-    pub fn closed(&self) -> Result<bool, ReplayError> { Ok(self.get::<BooleanArray>("closed")?.value(self.1)) }
-    pub fn text(&self, k: &str) -> Result<&str, ReplayError> { Ok(self.get::<StringArray>(k)?.value(self.1)) }
-    pub fn decimal(&self, k: &str) -> Result<Decimal, ReplayError> { decimal(self.text(k)?).map_err(invalid) }
+    pub fn time(&self, k: &str) -> Result<i64, ReplayError> {
+        Ok(self.get::<Int64Array>(k)?.value(self.1))
+    }
+    pub fn closed(&self) -> Result<bool, ReplayError> {
+        Ok(self.get::<BooleanArray>("closed")?.value(self.1))
+    }
+    pub fn text(&self, k: &str) -> Result<&str, ReplayError> {
+        Ok(self.get::<StringArray>(k)?.value(self.1))
+    }
+    pub fn decimal(&self, k: &str) -> Result<Decimal, ReplayError> {
+        decimal(self.text(k)?).map_err(invalid)
+    }
 }
 
 fn decimal(s: &str) -> Result<Decimal, &'static str> {
-    if !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return Err("expected decimal string"); }
+    if !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err("expected decimal string");
+    }
     Decimal::from_str_exact(s).map_err(|_| "invalid decimal")
 }

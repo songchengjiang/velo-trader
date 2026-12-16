@@ -114,7 +114,11 @@ fn wire_v3_compact_sizes_and_large_payload_within_4mib_cap() {
         &ctx,
     )
     .unwrap();
-    assert_eq!(empty_reply.len(), 12, "Empty StepDone frame must be 12 bytes");
+    assert_eq!(
+        empty_reply.len(),
+        12,
+        "Empty StepDone frame must be 12 bytes"
+    );
 
     // > 160 KiB OrderBookDeltas & QueryResult round-trip within 4 MiB frame cap.
     let start_req = WireRequest::Start {
@@ -167,8 +171,12 @@ fn wire_v3_compact_sizes_and_large_payload_within_4mib_cap() {
         quotes: vec![sample_quote(inst, 1)],
         ..StepBatch::default()
     };
-    encode_request_frame(&mut batch_buf, &WireRequest::StepBatch(Box::new(batch)), &mut ctx)
-        .unwrap();
+    encode_request_frame(
+        &mut batch_buf,
+        &WireRequest::StepBatch(Box::new(batch)),
+        &mut ctx,
+    )
+    .unwrap();
     assert!(
         batch_buf.len() < 160,
         "1-quote StepBatch frame should be < 160B, got {}B",
@@ -275,7 +283,7 @@ export default {
         let mut cmd = Command::new(velo_runner_bin());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .env_clear()
             .env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
             .env(STRATEGY_ENDPOINT_ENV, ep.name())
@@ -427,8 +435,12 @@ fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, 
         frames * depth * 2,
     )));
     let mut times = Vec::with_capacity(frames);
-    let bid_pxs: Vec<String> = (0..depth).map(|l| format!("{:.1}", 50000.0 - l as f64)).collect();
-    let ask_pxs: Vec<String> = (0..depth).map(|l| format!("{:.1}", 50001.0 + l as f64)).collect();
+    let bid_pxs: Vec<String> = (0..depth)
+        .map(|l| format!("{:.1}", 50000.0 - l as f64))
+        .collect();
+    let ask_pxs: Vec<String> = (0..depth)
+        .map(|l| format!("{:.1}", 50001.0 + l as f64))
+        .collect();
     for f in 0..frames {
         times.push(t0_ms + (f as i64) * 10);
         let top_sz = if f % 2 == 0 { "1.50000" } else { "2.00000" };
@@ -436,9 +448,17 @@ fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, 
             let sides = levels.values();
             for (lvl, px) in pxs.iter().enumerate() {
                 let st = sides.values();
-                st.field_builder::<StringBuilder>(0).unwrap().append_value(px);
-                let sz = if lvl == 0 && side_idx == 0 { top_sz } else { "3.00000" };
-                st.field_builder::<StringBuilder>(1).unwrap().append_value(sz);
+                st.field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                let sz = if lvl == 0 && side_idx == 0 {
+                    top_sz
+                } else {
+                    "3.00000"
+                };
+                st.field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value(sz);
                 st.field_builder::<Int32Builder>(2).unwrap().append_value(1);
                 st.append(true);
             }
@@ -451,7 +471,8 @@ fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, 
         ("levels", Arc::new(levels.finish()) as _),
     ])
     .unwrap();
-    let mut writer = ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 }

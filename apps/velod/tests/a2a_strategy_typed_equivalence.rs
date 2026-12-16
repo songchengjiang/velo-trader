@@ -59,9 +59,7 @@ use velo_engine_core::{
     backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
     risk_gate::RiskAdmissionGate,
 };
-use velo_venues::{
-    BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment,
-};
+use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
     bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     live_host::{LiveNodeHost, LiveNodeHostConfig},
@@ -347,100 +345,100 @@ async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) 
                     json!({ "status": "ok", "response": { "type": "default" } })
                 } else {
                     match req_type {
-                    "allPerpMetas" => json!([{
-                        "universe": [{
-                            "name": "BTC",
-                            "szDecimals": 5,
-                            "maxLeverage": 50,
-                            "onlyIsolated": false
-                        }]
-                    }]),
-                    "meta" => json!({
-                        "universe": [{
-                            "name": "BTC",
-                            "szDecimals": 5,
-                            "maxLeverage": 50,
-                            "onlyIsolated": false
-                        }]
-                    }),
-                    "metaAndAssetCtxs" => json!([
-                        {
+                        "allPerpMetas" => json!([{
                             "universe": [{
                                 "name": "BTC",
                                 "szDecimals": 5,
                                 "maxLeverage": 50,
                                 "onlyIsolated": false
                             }]
-                        },
-                        [{
-                            "funding": "0.0001",
-                            "openInterest": "1000.0",
-                            "prevDayPx": "50000.0",
-                            "dayNtlVlm": "10000000.0",
-                            "premium": "0.0001",
-                            "oraclePx": "50000.0",
-                            "markPx": "50000.0",
-                            "midPx": "50000.0",
-                            "impactPxs": ["49999.0", "50000.0"]
-                        }]
-                    ]),
-                    "spotMeta" => json!({
-                        "tokens": [
+                        }]),
+                        "meta" => json!({
+                            "universe": [{
+                                "name": "BTC",
+                                "szDecimals": 5,
+                                "maxLeverage": 50,
+                                "onlyIsolated": false
+                            }]
+                        }),
+                        "metaAndAssetCtxs" => json!([
                             {
-                                "name": "USDC",
-                                "szDecimals": 8,
-                                "weiDecimals": 8,
-                                "index": 0,
-                                "tokenId": "0x00000000000000000000000000000000",
-                                "isCanonical": true
-                            }
-                        ],
-                        "universe": []
-                    }),
-                    "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
-                    "perpDexs" => json!([null]),
-                    "clearinghouseState" => json!({
-                        "assetPositions": [],
-                        "crossMaintenanceMarginUsed": "0.0",
-                        "crossMarginSummary": {
-                            "accountValue": "100000.0",
-                            "totalMarginUsed": "0.0",
-                            "totalNtlPos": "0.0",
-                            "totalRawUsd": "100000.0"
-                        },
-                        "marginSummary": {
-                            "accountValue": "100000.0",
-                            "totalMarginUsed": "0.0",
-                            "totalNtlPos": "0.0",
-                            "totalRawUsd": "100000.0"
-                        },
-                        "time": 1_700_000_000_000u64,
-                        "withdrawable": "100000.0"
-                    }),
-                    "activeAssetData" => json!({
-                        "user": "0x0000000000000000000000000000000000000001",
-                        "coin": "BTC",
-                        "leverage": { "type": "cross", "value": 5 },
-                        "maxTradeSzs": ["10.0", "10.0"],
-                        "availableToTrade": ["100000.0", "100000.0"],
-                        "markPx": "50000.0"
-                    }),
-                    "l2Book" => json!({
-                        "coin": "BTC",
-                        "time": std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis() as u64,
-                        "levels": [
-                            [{"px": "49999.0", "sz": "5.00000", "n": 1}],
-                            [{"px": "50000.0", "sz": "5.00000", "n": 1}]
-                        ]
-                    }),
-                    "spotClearinghouseState" => json!({ "balances": [] }),
-                    "userAbstraction" => json!("disabled"),
-                    "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                    | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
-                    _ => json!({}),
+                                "universe": [{
+                                    "name": "BTC",
+                                    "szDecimals": 5,
+                                    "maxLeverage": 50,
+                                    "onlyIsolated": false
+                                }]
+                            },
+                            [{
+                                "funding": "0.0001",
+                                "openInterest": "1000.0",
+                                "prevDayPx": "50000.0",
+                                "dayNtlVlm": "10000000.0",
+                                "premium": "0.0001",
+                                "oraclePx": "50000.0",
+                                "markPx": "50000.0",
+                                "midPx": "50000.0",
+                                "impactPxs": ["49999.0", "50000.0"]
+                            }]
+                        ]),
+                        "spotMeta" => json!({
+                            "tokens": [
+                                {
+                                    "name": "USDC",
+                                    "szDecimals": 8,
+                                    "weiDecimals": 8,
+                                    "index": 0,
+                                    "tokenId": "0x00000000000000000000000000000000",
+                                    "isCanonical": true
+                                }
+                            ],
+                            "universe": []
+                        }),
+                        "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
+                        "perpDexs" => json!([null]),
+                        "clearinghouseState" => json!({
+                            "assetPositions": [],
+                            "crossMaintenanceMarginUsed": "0.0",
+                            "crossMarginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "marginSummary": {
+                                "accountValue": "100000.0",
+                                "totalMarginUsed": "0.0",
+                                "totalNtlPos": "0.0",
+                                "totalRawUsd": "100000.0"
+                            },
+                            "time": 1_700_000_000_000u64,
+                            "withdrawable": "100000.0"
+                        }),
+                        "activeAssetData" => json!({
+                            "user": "0x0000000000000000000000000000000000000001",
+                            "coin": "BTC",
+                            "leverage": { "type": "cross", "value": 5 },
+                            "maxTradeSzs": ["10.0", "10.0"],
+                            "availableToTrade": ["100000.0", "100000.0"],
+                            "markPx": "50000.0"
+                        }),
+                        "l2Book" => json!({
+                            "coin": "BTC",
+                            "time": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
+                            "levels": [
+                                [{"px": "49999.0", "sz": "5.00000", "n": 1}],
+                                [{"px": "50000.0", "sz": "5.00000", "n": 1}]
+                            ]
+                        }),
+                        "spotClearinghouseState" => json!({ "balances": [] }),
+                        "userAbstraction" => json!("disabled"),
+                        "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
+                        | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
+                        _ => json!({}),
                     }
                 };
                 let body = serde_json::to_vec(&resp_json).unwrap();
@@ -1405,7 +1403,9 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         let cmd = plan_backtest_trade(hist_sid, &btc_hist, trade, Some(&hist_cache), 100).unwrap();
         match cmd {
             BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
-                hist_risk.admit_with_price_guard(&risk, &[], None, 1).unwrap();
+                hist_risk
+                    .admit_with_price_guard(&risk, &[], None, 1)
+                    .unwrap();
                 hist_signatures.push(signature_from_order(&order));
             }
             BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
@@ -1795,10 +1795,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let expected_entries = [
-        "funding:unsupported_query",
-        "leverage:unsupported_query",
-    ];
+    let expected_entries = ["funding:unsupported_query", "leverage:unsupported_query"];
 
     let parquet = dir.path().join("live_only.parquet");
     write_l2_parquet(

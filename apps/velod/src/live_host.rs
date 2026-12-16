@@ -12,18 +12,26 @@ mod tests;
 
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
-use nautilus_common::{cache::Cache, msgbus::{self, typed_handler::TypedHandler}};
+use nautilus_common::{
+    cache::Cache,
+    msgbus::{self, typed_handler::TypedHandler},
+};
 use nautilus_data::engine::DataEngine;
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::node::{LiveNode, LiveNodeHandle};
-use nautilus_model::{events::OrderEventAny, identifiers::{AccountId, TraderId, Venue}};
+use nautilus_model::{
+    events::OrderEventAny,
+    identifiers::{AccountId, TraderId, Venue},
+};
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_risk::engine::RiskEngine;
 use nautilus_system::{controller::Controller, trader::Trader};
 use rust_decimal::Decimal;
 use tokio::time::{Instant, timeout};
 use velo_command::protocol::{CancelResult, CommandError, ExchangeResult};
-use velo_venues::{HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, VenueCredentials, VenueEnvironment};
+use velo_venues::{
+    HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, VenueCredentials, VenueEnvironment,
+};
 
 use crate::{
     manual_desk::{ManualDeskWaiters, ManualOrderAck},
@@ -44,7 +52,9 @@ const MAX_NATIVE_CANCEL_ORDERS: usize = 100;
 
 struct OrderEventSubscription(TypedHandler<OrderEventAny>);
 impl Drop for OrderEventSubscription {
-    fn drop(&mut self) { msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0); }
+    fn drop(&mut self) {
+        msgbus::unsubscribe_order_events(ORDER_EVENT_PATTERN.into(), &self.0);
+    }
 }
 
 /// Configuration for building a [`LiveNodeHost`].
@@ -110,28 +120,52 @@ pub struct LiveNodeHost {
 
 fn ack_to_exchange_result(ack: ManualOrderAck) -> Result<ExchangeResult, CommandError> {
     match ack {
-        ManualOrderAck::Accepted { report: Some(r), .. }
-        | ManualOrderAck::Filled { report: Some(r), .. }
-        | ManualOrderAck::Canceled { report: Some(r), .. } => Ok(ExchangeResult::Order(r)),
-        ManualOrderAck::Accepted { client_order_id, venue_order_id, report: None }
-        | ManualOrderAck::Filled { client_order_id, venue_order_id, report: None } => Ok(
-            ExchangeResult::Cancel(CancelResult { order_id: format!("{client_order_id}:{venue_order_id}") }),
-        ),
-        ManualOrderAck::Canceled { client_order_id, venue_order_id, report: None } => Ok(
-            ExchangeResult::Cancel(CancelResult {
-                order_id: venue_order_id.map_or_else(|| client_order_id.to_string(), |v| format!("{client_order_id}:{v}")),
-            }),
-        ),
+        ManualOrderAck::Accepted {
+            report: Some(r), ..
+        }
+        | ManualOrderAck::Filled {
+            report: Some(r), ..
+        }
+        | ManualOrderAck::Canceled {
+            report: Some(r), ..
+        } => Ok(ExchangeResult::Order(r)),
+        ManualOrderAck::Accepted {
+            client_order_id,
+            venue_order_id,
+            report: None,
+        }
+        | ManualOrderAck::Filled {
+            client_order_id,
+            venue_order_id,
+            report: None,
+        } => Ok(ExchangeResult::Cancel(CancelResult {
+            order_id: format!("{client_order_id}:{venue_order_id}"),
+        })),
+        ManualOrderAck::Canceled {
+            client_order_id,
+            venue_order_id,
+            report: None,
+        } => Ok(ExchangeResult::Cancel(CancelResult {
+            order_id: venue_order_id.map_or_else(
+                || client_order_id.to_string(),
+                |v| format!("{client_order_id}:{v}"),
+            ),
+        })),
         ManualOrderAck::Denied { reason, .. } => Err(denial_reason_to_cmd(&reason)),
         ManualOrderAck::Rejected { reason, .. } => Err(CommandError::new("order_rejected", reason)),
     }
 }
 
 pub(crate) fn denial_reason_to_cmd(reason: &str) -> CommandError {
-    let code = if reason.contains("disconnected") { "execution_disconnected" }
-        else if reason.contains("reconciliation") { "execution_recovering" }
-        else if reason.contains("paused") || reason.contains("REDUCING") { "risk_paused" }
-        else { "order_denied" };
+    let code = if reason.contains("disconnected") {
+        "execution_disconnected"
+    } else if reason.contains("reconciliation") {
+        "execution_recovering"
+    } else if reason.contains("paused") || reason.contains("REDUCING") {
+        "risk_paused"
+    } else {
+        "order_denied"
+    };
     CommandError::new(code, reason)
 }
 
@@ -151,7 +185,9 @@ async fn venue_query<T>(
 }
 
 fn release_risk_orders(gate: &RiskAdmissionGate, risk: &[ProposedRiskOrder]) {
-    for r in risk { gate.release(&r.client_order_id); }
+    for r in risk {
+        gate.release(&r.client_order_id);
+    }
 }
 
 #[doc(hidden)]

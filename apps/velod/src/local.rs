@@ -363,13 +363,20 @@ async fn dispatch_request(
     match backend {
         LocalBackend::Historical(jobs) => {
             let res = if let Command::Nuke { force, symbol } = &command {
-                let frozen = velod::nuke_manager::EmergencyStopParticipant::freeze_and_cancel_pending(supervisor.as_ref()).await;
-                let report = jobs.execute_nuke(*force, symbol.as_deref(), vec![frozen.into()]).await?;
+                let frozen =
+                    velod::nuke_manager::EmergencyStopParticipant::freeze_and_cancel_pending(
+                        supervisor.as_ref(),
+                    )
+                    .await;
+                let report = jobs
+                    .execute_nuke(*force, symbol.as_deref(), vec![frozen.into()])
+                    .await?;
                 let mut r = result;
                 r.exchange = Some(ExchangeResult::Nuke(report));
                 r
             } else {
-                jobs.execute_command(&command, request.instrument.as_deref()).await?
+                jobs.execute_command(&command, request.instrument.as_deref())
+                    .await?
             };
             let simulated = command.creates_order()
                 || matches!(
@@ -461,15 +468,18 @@ async fn dispatch_readonly_live(
             environment,
             "manage live orders or positions",
         )),
-        Command::Limit { reduce_only: false, .. }
-        | Command::Market { reduce_only: false, .. } => {
+        Command::Limit {
+            reduce_only: false, ..
+        }
+        | Command::Market {
+            reduce_only: false, ..
+        } => {
             let inst = match instrument_query {
                 Some(q) => ctx.resolve_instrument(q)?,
                 None => return Err(instrument_required()),
             };
             let quote = ctx.query_quote(&inst).await.ok();
-            let evaluated =
-                crate::command::evaluate_command(result, environment, &inst, quote)?;
+            let evaluated = crate::command::evaluate_command(result, environment, &inst, quote)?;
             if evaluated.limit.is_some() || evaluated.market_estimate.is_some() {
                 return Ok((true, evaluated));
             }
@@ -512,9 +522,7 @@ fn dispatch_offline(
 
     match &result.command {
         Command::Use { symbol, clear } => {
-            if !clear
-                && let Some(sym) = symbol.as_deref()
-            {
+            if !clear && let Some(sym) = symbol.as_deref() {
                 let inst = resolve_fixture(sym)?;
                 result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(inst)));
             }
@@ -569,7 +577,9 @@ fn requires_explicit_instrument(command: &Command) -> bool {
         | Command::Limit { .. }
         | Command::Stop { .. }
         | Command::Leverage { .. } => true,
-        Command::Query { target } => matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. }),
+        Command::Query { target } => {
+            matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. })
+        }
         _ => false,
     }
 }

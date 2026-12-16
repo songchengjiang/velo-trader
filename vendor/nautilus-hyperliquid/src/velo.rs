@@ -137,7 +137,7 @@ impl HyperliquidExecutionGates {
     /// Returns whether Hyperliquid `scheduleCancel` (DMS) is currently armed.
     #[must_use]
     pub fn is_dms_armed(&self) -> bool {
-        self.dms_armed.load(std::sync::atomic::Ordering::Acquire)
+        self.dms_armed.load(std::sync::atomic::Ordering::Acquire) && self.opening.dms_ready()
     }
 
     /// Updates the latest true account equity snapshot in USDC.

@@ -939,15 +939,19 @@ async fn shared_action_window_and_adapter_queries_work_over_single_ws() {
     // Slot 2: set_leverage(10x)
     let ad1 = h.adapter.clone();
     let btc1 = btc.clone();
-    let lev1 =
-        tokio::spawn(async move { ad1.set_leverage(&btc1, NonZeroU32::new(10).unwrap(), true).await });
+    let lev1 = tokio::spawn(async move {
+        ad1.set_leverage(&btc1, NonZeroU32::new(10).unwrap(), true)
+            .await
+    });
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     // Slot 3 (queued): set_leverage(12x)
     let ad2 = h.adapter.clone();
     let btc2 = btc.clone();
-    let lev2 =
-        tokio::spawn(async move { ad2.set_leverage(&btc2, NonZeroU32::new(12).unwrap(), true).await });
+    let lev2 = tokio::spawn(async move {
+        ad2.set_leverage(&btc2, NonZeroU32::new(12).unwrap(), true)
+            .await
+    });
 
     release_tx.send(()).await.unwrap();
     lev1.await.unwrap().unwrap();
@@ -1010,8 +1014,10 @@ async fn timed_out_action_holds_shared_slot_until_ack_and_disconnect_denies_orde
 
     let ad2 = h.adapter.clone();
     let btc2 = btc.clone();
-    let p2_task =
-        tokio::spawn(async move { ad2.set_leverage(&btc2, NonZeroU32::new(6).unwrap(), true).await });
+    let p2_task = tokio::spawn(async move {
+        ad2.set_leverage(&btc2, NonZeroU32::new(6).unwrap(), true)
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(80)).await;
     ack_tx.send(()).await.unwrap();
     p2_task.await.unwrap().unwrap();
@@ -1076,29 +1082,33 @@ async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expi
     let mut ord1 = make_limit_order("ORD-BM-1", OrderSide::Buy, "0.010", "48000", false);
     let mut ord2 = make_limit_order("ORD-BM-2", OrderSide::Sell, "0.020", "52000", false);
     for (ord, oid) in [(&mut ord1, "701"), (&mut ord2, "702")] {
-        ord.apply(OrderEventAny::Submitted(nautilus_model::events::OrderSubmitted::new(
-            TraderId::from("TRADER-001"),
-            StrategyId::from("VELO-MANUAL-001"),
-            ord.instrument_id(),
-            ord.client_order_id(),
-            AccountId::from("HYPERLIQUID-001"),
-            UUID4::new(),
-            UnixNanos::from(2),
-            UnixNanos::from(2),
-        )))
+        ord.apply(OrderEventAny::Submitted(
+            nautilus_model::events::OrderSubmitted::new(
+                TraderId::from("TRADER-001"),
+                StrategyId::from("VELO-MANUAL-001"),
+                ord.instrument_id(),
+                ord.client_order_id(),
+                AccountId::from("HYPERLIQUID-001"),
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+            ),
+        ))
         .unwrap();
-        ord.apply(OrderEventAny::Accepted(nautilus_model::events::OrderAccepted::new(
-            TraderId::from("TRADER-001"),
-            StrategyId::from("VELO-MANUAL-001"),
-            ord.instrument_id(),
-            ord.client_order_id(),
-            VenueOrderId::from(oid),
-            AccountId::from("HYPERLIQUID-001"),
-            UUID4::new(),
-            UnixNanos::from(3),
-            UnixNanos::from(3),
-            false,
-        )))
+        ord.apply(OrderEventAny::Accepted(
+            nautilus_model::events::OrderAccepted::new(
+                TraderId::from("TRADER-001"),
+                StrategyId::from("VELO-MANUAL-001"),
+                ord.instrument_id(),
+                ord.client_order_id(),
+                VenueOrderId::from(oid),
+                AccountId::from("HYPERLIQUID-001"),
+                UUID4::new(),
+                UnixNanos::from(3),
+                UnixNanos::from(3),
+                false,
+            ),
+        ))
         .unwrap();
     }
 
@@ -1107,30 +1117,58 @@ async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expi
         cache.add_order(ord1.clone(), None, None, false).unwrap();
         cache.add_order(ord2.clone(), None, None, false).unwrap();
     }
-    let expires_ms = nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis() + 5_000;
+    let expires_ms = nautilus_core::time::get_atomic_clock_realtime()
+        .get_time_ns()
+        .as_millis()
+        + 5_000;
     let params: Params = serde_json::from_value(serde_json::json!({
         nautilus_hyperliquid::velo::PARAMS_EXPIRES_AFTER_MS: expires_ms,
     }))
     .unwrap();
     let modifies = vec![
         ModifyOrder::new(
-            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
-            ord1.client_order_id(), ord1.venue_order_id(),
-            Some(Quantity::from("0.015")), Some(Price::from("48100")), None,
-            UUID4::new(), UnixNanos::from(4), Some(params.clone()), None,
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("VELO-MANUAL-001"),
+            btc.id(),
+            ord1.client_order_id(),
+            ord1.venue_order_id(),
+            Some(Quantity::from("0.015")),
+            Some(Price::from("48100")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(4),
+            Some(params.clone()),
+            None,
         ),
         ModifyOrder::new(
-            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
-            ord2.client_order_id(), ord2.venue_order_id(),
-            None, Some(Price::from("51900")), None,
-            UUID4::new(), UnixNanos::from(4), Some(params.clone()), None,
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("VELO-MANUAL-001"),
+            btc.id(),
+            ord2.client_order_id(),
+            ord2.venue_order_id(),
+            None,
+            Some(Price::from("51900")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(4),
+            Some(params.clone()),
+            None,
         ),
     ];
     ExecutionClient::batch_modify_orders(
         &h.client,
         BatchModifyOrders::new(
-            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
-            modifies, UUID4::new(), UnixNanos::from(4), Some(params), None,
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("VELO-MANUAL-001"),
+            btc.id(),
+            modifies,
+            UUID4::new(),
+            UnixNanos::from(4),
+            Some(params),
+            None,
         ),
     )
     .unwrap();
@@ -1148,7 +1186,9 @@ async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expi
     assert_eq!(modifies[1]["order"]["p"], "51900", "{modifies:?}");
     assert_eq!(modifies[1]["order"]["s"], "0.02", "{modifies:?}");
     assert!(
-        posted["request"]["payload"]["expiresAfter"].as_u64().is_some(),
+        posted["request"]["payload"]["expiresAfter"]
+            .as_u64()
+            .is_some(),
         "batchModify must propagate expiresAfter when ttl_ms is set: {posted}"
     );
 
@@ -1205,25 +1245,89 @@ async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
         ClientOrderId::from("TPSL-SL"),
     );
     let entry = OrderAny::Limit(LimitOrder::new(
-        tid, sid, btc.id(), cid_entry, OrderSide::Buy, Quantity::from("0.01"), Price::from("49000"),
-        TimeInForce::Gtc, None, false, false, false, None, None, None,
-        Some(ContingencyType::Oto), Some(ol_id), Some(vec![cid_tp, cid_sl]), None,
-        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+        tid,
+        sid,
+        btc.id(),
+        cid_entry,
+        OrderSide::Buy,
+        Quantity::from("0.01"),
+        Price::from("49000"),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        Some(ContingencyType::Oto),
+        Some(ol_id),
+        Some(vec![cid_tp, cid_sl]),
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
     ));
     let tp = OrderAny::MarketIfTouched(MarketIfTouchedOrder::new(
-        tid, sid, btc.id(), cid_tp, OrderSide::Sell, Quantity::from("0.01"), Price::from("55000"),
-        TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None,
-        Some(ContingencyType::Oco), Some(ol_id), Some(vec![cid_sl]), Some(cid_entry),
-        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+        tid,
+        sid,
+        btc.id(),
+        cid_tp,
+        OrderSide::Sell,
+        Quantity::from("0.01"),
+        Price::from("55000"),
+        TriggerType::Default,
+        TimeInForce::Gtc,
+        None,
+        true,
+        false,
+        None,
+        None,
+        Some(ContingencyType::Oco),
+        Some(ol_id),
+        Some(vec![cid_sl]),
+        Some(cid_entry),
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
     ));
     let sl = OrderAny::StopMarket(StopMarketOrder::new(
-        tid, sid, btc.id(), cid_sl, OrderSide::Sell, Quantity::from("0.01"), Price::from("45000"),
-        TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None, None,
-        Some(ContingencyType::Oco), Some(ol_id), Some(vec![cid_tp]), Some(cid_entry),
-        None, None, None, None, UUID4::new(), UnixNanos::from(1),
+        tid,
+        sid,
+        btc.id(),
+        cid_sl,
+        OrderSide::Sell,
+        Quantity::from("0.01"),
+        Price::from("45000"),
+        TriggerType::Default,
+        TimeInForce::Gtc,
+        None,
+        true,
+        false,
+        None,
+        None,
+        None,
+        Some(ContingencyType::Oco),
+        Some(ol_id),
+        Some(vec![cid_tp]),
+        Some(cid_entry),
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
     ));
     let list = OrderList::new(
-        ol_id, btc.id(), sid,
+        ol_id,
+        btc.id(),
+        sid,
         vec![cid_entry, cid_tp, cid_sl],
         UnixNanos::from(1),
     );
@@ -1236,9 +1340,21 @@ async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
     }
     h.client
         .submit_order_list(SubmitOrderList::new(
-            tid, None, sid, list,
-            vec![entry.init_event().clone(), tp.init_event().clone(), sl.init_event().clone()],
-            None, None, None, UUID4::new(), UnixNanos::from(1), None,
+            tid,
+            None,
+            sid,
+            list,
+            vec![
+                entry.init_event().clone(),
+                tp.init_event().clone(),
+                sl.init_event().clone(),
+            ],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
         ))
         .unwrap();
 
@@ -1248,13 +1364,29 @@ async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
         .unwrap();
     let action = &posted["request"]["payload"]["action"];
     assert_eq!(action["type"], "order", "{posted}");
-    assert_eq!(action["grouping"], "normalTpsl", "must submit native normalTpsl atomically: {action}");
+    assert_eq!(
+        action["grouping"], "normalTpsl",
+        "must submit native normalTpsl atomically: {action}"
+    );
     let orders = action["orders"].as_array().unwrap();
-    assert_eq!(orders.len(), 3, "entry + tp + sl must all be in one atomic normalTpsl batch: {action}");
-    assert_eq!(orders[0]["r"], false, "entry must be non-reduce-only: {orders:?}");
-    assert_eq!(orders[1]["r"], true, "TP child must be reduce-only: {orders:?}");
+    assert_eq!(
+        orders.len(),
+        3,
+        "entry + tp + sl must all be in one atomic normalTpsl batch: {action}"
+    );
+    assert_eq!(
+        orders[0]["r"], false,
+        "entry must be non-reduce-only: {orders:?}"
+    );
+    assert_eq!(
+        orders[1]["r"], true,
+        "TP child must be reduce-only: {orders:?}"
+    );
     assert_eq!(orders[1]["t"]["trigger"]["tpsl"], "tp", "{orders:?}");
-    assert_eq!(orders[2]["r"], true, "SL child must be reduce-only: {orders:?}");
+    assert_eq!(
+        orders[2]["r"], true,
+        "SL child must be reduce-only: {orders:?}"
+    );
     assert_eq!(orders[2]["t"]["trigger"]["tpsl"], "sl", "{orders:?}");
 
     h.client.disconnect().await.unwrap();

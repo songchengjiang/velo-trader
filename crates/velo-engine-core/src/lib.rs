@@ -14,4 +14,6 @@ pub mod risk_gate;
 pub mod role_gate;
 pub mod strategy_staging;
 
-pub use velo_storage::{AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit};
+pub use velo_storage::{
+    AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit,
+};

@@ -92,11 +92,7 @@ fn auto_start_replay_and_paper_multi_client_sharing_and_stop_restart() {
     let info1 = query_daemon_info(Environment::Replay, &ns).expect("replay daemon running");
 
     // 2. Second client attaches to the exact same singleton PID.
-    let status = run_velo(
-        &ns,
-        data_dir.path(),
-        &["status", "--environment", "replay"],
-    );
+    let status = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
     assert!(status.status.success());
     assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("pid={}", info1.pid)));
 

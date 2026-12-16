@@ -76,15 +76,48 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
     let cli = Cli::new("invalid");
     for (args, hint) in [
         (&[][..], "velo start --environment paper"),
-        (&["--environment", "paper"], "velo start --environment paper"),
-        (&["--environment", "replay"], "velo start --environment replay"),
-        (&["start", "--live"], "--live requires --environment testnet or mainnet"),
-        (&["start", "--environment", "replay", "--live"], "--live requires --environment testnet or mainnet"),
-        (&["start", "--environment", "testnet", "--offline", "--live"], "--offline"),
-        (&["start", "--environment", "testnet", "--execute"], "--live"),
-        (&["start", "--environment", "mainnet", "--connect"], "--live"),
-        (&["start", "--environment", "testnet", "--dms-timeout-secs", "5"], "--dms-timeout-secs"),
-        (&["start", "--environment", "testnet", "--instrument", "  "], "--instrument requires a non-blank symbol"),
+        (
+            &["--environment", "paper"],
+            "velo start --environment paper",
+        ),
+        (
+            &["--environment", "replay"],
+            "velo start --environment replay",
+        ),
+        (
+            &["start", "--live"],
+            "--live requires --environment testnet or mainnet",
+        ),
+        (
+            &["start", "--environment", "replay", "--live"],
+            "--live requires --environment testnet or mainnet",
+        ),
+        (
+            &["start", "--environment", "testnet", "--offline", "--live"],
+            "--offline",
+        ),
+        (
+            &["start", "--environment", "testnet", "--execute"],
+            "--live",
+        ),
+        (
+            &["start", "--environment", "mainnet", "--connect"],
+            "--live",
+        ),
+        (
+            &[
+                "start",
+                "--environment",
+                "testnet",
+                "--dms-timeout-secs",
+                "5",
+            ],
+            "--dms-timeout-secs",
+        ),
+        (
+            &["start", "--environment", "testnet", "--instrument", "  "],
+            "--instrument requires a non-blank symbol",
+        ),
     ] {
         let out = cli.run(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -184,7 +217,10 @@ async fn start_attaches_to_compatible_daemon_and_rejects_readonly_when_live_requ
     let conflict = cli.start(Environment::Testnet, &["-d", "--live"]).await;
     assert!(!conflict.status.success());
     let stderr = String::from_utf8_lossy(&conflict.stderr);
-    assert!(stderr.contains("velo stop --environment testnet"), "{stderr}");
+    assert!(
+        stderr.contains("velo stop --environment testnet"),
+        "{stderr}"
+    );
 
     // Scripted --stdin session reuses ONE persistent IPC connection across multiple commands!
     let mut child = cli
@@ -198,7 +234,9 @@ async fn start_attaches_to_compatible_daemon_and_rejects_readonly_when_live_requ
     {
         use std::io::Write;
         let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(b"query risk\nquery risk\nquery risk\n").unwrap();
+        stdin
+            .write_all(b"query risk\nquery risk\nquery risk\n")
+            .unwrap();
     }
     let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
         .await

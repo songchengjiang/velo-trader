@@ -42,7 +42,10 @@ pub(crate) fn interrupt() -> io::Result<Interrupt> {
 
 pub(crate) fn extract_watch_command(cmd: &Command) -> Option<(Command, String)> {
     let Command::Strat {
-        cmd: StratCmd::Status { target, watch: true },
+        cmd: StratCmd::Status {
+            target,
+            watch: true,
+        },
     } = cmd
     else {
         return None;

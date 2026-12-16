@@ -28,16 +28,28 @@ fn write_l2_fixture(path: &Path) {
         for price in ["50000.0", "50001.0"] {
             let side = levels.values();
             let level = side.values();
-            level.field_builder::<StringBuilder>(0).unwrap().append_value(price);
-            level.field_builder::<StringBuilder>(1).unwrap().append_value("2.00000");
-            level.field_builder::<Int32Builder>(2).unwrap().append_value(1);
+            level
+                .field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(price);
+            level
+                .field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("2.00000");
+            level
+                .field_builder::<Int32Builder>(2)
+                .unwrap()
+                .append_value(1);
             level.append(true);
             side.append(true);
         }
         levels.append(true);
     }
     let batch = RecordBatch::try_from_iter([
-        ("time", Arc::new(Int64Array::from(vec![1000, 1100, 1200])) as _),
+        (
+            "time",
+            Arc::new(Int64Array::from(vec![1000, 1100, 1200])) as _,
+        ),
         ("levels", Arc::new(levels.finish()) as _),
     ])
     .unwrap();
@@ -82,7 +94,10 @@ fn e2e_velod_paper_and_replay_typed_command_flow() {
             if let Ok(c) = velo_command::ipc::connect(&endpoint).await {
                 break c;
             }
-            assert!(tokio::time::Instant::now() < deadline, "velod replay did not bind");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "velod replay did not bind"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
 
@@ -95,9 +110,14 @@ fn e2e_velod_paper_and_replay_typed_command_flow() {
         )
         .await
         .unwrap();
-        let info: velo_command::protocol::Reply =
-            velo_command::ipc::read_frame(&mut conn).await.unwrap().unwrap();
-        assert!(matches!(info, velo_command::protocol::Reply::DaemonInfo { .. }));
+        let info: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            info,
+            velo_command::protocol::Reply::DaemonInfo { .. }
+        ));
 
         for line in [
             format!(
@@ -118,8 +138,10 @@ fn e2e_velod_paper_and_replay_typed_command_flow() {
             )
             .await
             .unwrap();
-            let reply: velo_command::protocol::Reply =
-                velo_command::ipc::read_frame(&mut conn).await.unwrap().unwrap();
+            let reply: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
                 matches!(reply, velo_command::protocol::Reply::CommandResult { .. }),
                 "command {line:?} failed: {reply:?}"
@@ -134,8 +156,10 @@ fn e2e_velod_paper_and_replay_typed_command_flow() {
         )
         .await
         .unwrap();
-        let ack: velo_command::protocol::Reply =
-            velo_command::ipc::read_frame(&mut conn).await.unwrap().unwrap();
+        let ack: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(ack, velo_command::protocol::Reply::ShutdownAck));
     });
 
@@ -186,8 +210,12 @@ fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
             for px in [b, a] {
                 let s = levels.values();
                 let l = s.values();
-                l.field_builder::<StringBuilder>(0).unwrap().append_value(px);
-                l.field_builder::<StringBuilder>(1).unwrap().append_value("5.00000");
+                l.field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                l.field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value("5.00000");
                 l.field_builder::<Int32Builder>(2).unwrap().append_value(1);
                 l.append(true);
                 s.append(true);
@@ -200,7 +228,8 @@ fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
             ("levels", Arc::new(levels.finish()) as ArrayRef),
         ])
         .unwrap();
-        let mut w = ArrowWriter::try_new(File::create(&l2_path).unwrap(), batch.schema(), None).unwrap();
+        let mut w =
+            ArrowWriter::try_new(File::create(&l2_path).unwrap(), batch.schema(), None).unwrap();
         w.write(&batch).unwrap();
         w.close().unwrap();
     }
@@ -260,7 +289,11 @@ fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
             ]
         }]
     });
-    std::fs::write(cat_dir.join("catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+    std::fs::write(
+        cat_dir.join("catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
 
     let ns = format!("step10-replay-parity-{}", std::process::id());
     let data_dir = tmp.path().join("data");
@@ -274,7 +307,10 @@ fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
         .spawn()
         .unwrap();
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let ep = velo_command::ipc::Endpoint::with_namespace(
             velo_command::protocol::Environment::Replay,
@@ -567,8 +603,12 @@ export default VeloStrategy({
             for px in [b, a] {
                 let s = levels.values();
                 let l = s.values();
-                l.field_builder::<StringBuilder>(0).unwrap().append_value(px);
-                l.field_builder::<StringBuilder>(1).unwrap().append_value("5.0000");
+                l.field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                l.field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value("5.0000");
                 l.field_builder::<Int32Builder>(2).unwrap().append_value(1);
                 l.append(true);
                 s.append(true);
@@ -581,7 +621,8 @@ export default VeloStrategy({
             ("levels", Arc::new(levels.finish()) as ArrayRef),
         ])
         .unwrap();
-        let mut w = ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
+        let mut w =
+            ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
         w.write(&batch).unwrap();
         w.close().unwrap();
     };
@@ -615,7 +656,10 @@ export default VeloStrategy({
         let fr = cat_dir.join(format!("{coin}_funding.json"));
         std::fs::write(
             &fr,
-            serde_json::to_vec(&json!([{"coin": coin, "time": 3_600_000, "fundingRate": "0.0001"}])).unwrap(),
+            serde_json::to_vec(
+                &json!([{"coin": coin, "time": 3_600_000, "fundingRate": "0.0001"}]),
+            )
+            .unwrap(),
         )
         .unwrap();
         let rc = cat_dir.join(format!("{coin}_receipt.json"));
@@ -677,7 +721,11 @@ export default VeloStrategy({
             }
         ]
     });
-    std::fs::write(cat_dir.join("catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+    std::fs::write(
+        cat_dir.join("catalog.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
 
     let assert_summary_line = |mode: &str, logs: &[String]| {
         let line = logs
@@ -693,12 +741,32 @@ export default VeloStrategy({
                 .unwrap_or_else(|| panic!("[{mode}] missing {key} in {line}"))
                 .to_owned()
         };
-        assert!(parse_val("timer").parse::<u64>().unwrap() >= 1, "[{mode}] timer=0: {line}");
-        assert!(parse_val("book").parse::<u64>().unwrap() >= 1, "[{mode}] book=0: {line}");
-        assert!(parse_val("mf").parse::<u64>().unwrap() >= 1, "[{mode}] mf=0: {line}");
-        assert_eq!(parse_val("mod"), "true", "[{mode}] batchModify did not fire: {line}");
-        assert!(parse_val("acc").parse::<u64>().unwrap() >= 4, "[{mode}] expected >=4 accepted orders: {line}");
-        assert_eq!(parse_val("insts"), "2", "[{mode}] expected 2 instruments (BTC+ETH): {line}");
+        assert!(
+            parse_val("timer").parse::<u64>().unwrap() >= 1,
+            "[{mode}] timer=0: {line}"
+        );
+        assert!(
+            parse_val("book").parse::<u64>().unwrap() >= 1,
+            "[{mode}] book=0: {line}"
+        );
+        assert!(
+            parse_val("mf").parse::<u64>().unwrap() >= 1,
+            "[{mode}] mf=0: {line}"
+        );
+        assert_eq!(
+            parse_val("mod"),
+            "true",
+            "[{mode}] batchModify did not fire: {line}"
+        );
+        assert!(
+            parse_val("acc").parse::<u64>().unwrap() >= 4,
+            "[{mode}] expected >=4 accepted orders: {line}"
+        );
+        assert_eq!(
+            parse_val("insts"),
+            "2",
+            "[{mode}] expected 2 instruments (BTC+ETH): {line}"
+        );
     };
 
     // 1. BACKTEST mode (`velo-runner run` with `--leverage`, `--submit-latency-ms`, `--cancel-latency-ms`, `--bind`).
@@ -742,7 +810,10 @@ export default VeloStrategy({
         .collect();
     assert_summary_line("backtest", &bt_logs);
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         async fn send_req<S>(
             conn: &mut S,
@@ -794,7 +865,10 @@ export default VeloStrategy({
                 if let Ok(c) = velo_command::ipc::connect(&ep).await {
                     break c;
                 }
-                assert!(tokio::time::Instant::now() < deadline, "paper velod did not bind");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "paper velod did not bind"
+                );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
 
@@ -805,32 +879,48 @@ export default VeloStrategy({
             )
             .await;
             let run_id = match start_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                    Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => runs.remove(0).run_id,
-                    other => panic!("paper strat start unexpected exchange: {other:?}"),
-                },
+                velo_command::protocol::Reply::CommandResult { result, .. } => {
+                    match result.exchange {
+                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
+                            runs.remove(0).run_id
+                        }
+                        other => panic!("paper strat start unexpected exchange: {other:?}"),
+                    }
+                }
                 other => panic!("paper strat start failed: {other:?}"),
             };
 
             // Let multi-instrument quotes, on_timer (100ms), batchModify, and on_mark_funding execute!
             tokio::time::sleep(Duration::from_millis(750)).await;
-            let stop_rep = send_req(&mut conn, &format!("strat stop {run_id}"), Some(workdir.clone())).await;
+            let stop_rep = send_req(
+                &mut conn,
+                &format!("strat stop {run_id}"),
+                Some(workdir.clone()),
+            )
+            .await;
             let logs = match stop_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                    Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => runs.remove(0).recent_logs,
-                    other => panic!("paper strat stop unexpected exchange: {other:?}"),
-                },
+                velo_command::protocol::Reply::CommandResult { result, .. } => {
+                    match result.exchange {
+                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
+                            runs.remove(0).recent_logs
+                        }
+                        other => panic!("paper strat stop unexpected exchange: {other:?}"),
+                    }
+                }
                 other => panic!("paper strat stop failed: {other:?}"),
             };
             assert_summary_line("paper", &logs);
 
             velo_command::ipc::write_frame(
                 &mut conn,
-                &velo_command::protocol::IpcRequest::Control(velo_command::protocol::ControlRequest::Shutdown),
+                &velo_command::protocol::IpcRequest::Control(
+                    velo_command::protocol::ControlRequest::Shutdown,
+                ),
             )
             .await
             .unwrap();
-            let _ = velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
+            let _ =
+                velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
             assert!(child.wait().unwrap().success());
         }
 
@@ -858,7 +948,10 @@ export default VeloStrategy({
                 if let Ok(c) = velo_command::ipc::connect(&ep).await {
                     break c;
                 }
-                assert!(tokio::time::Instant::now() < deadline, "replay velod did not bind");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "replay velod did not bind"
+                );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
 
@@ -877,10 +970,14 @@ export default VeloStrategy({
             )
             .await;
             let run_id = match start_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                    Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => runs.remove(0).run_id,
-                    other => panic!("replay strat start unexpected exchange: {other:?}"),
-                },
+                velo_command::protocol::Reply::CommandResult { result, .. } => {
+                    match result.exchange {
+                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
+                            runs.remove(0).run_id
+                        }
+                        other => panic!("replay strat start unexpected exchange: {other:?}"),
+                    }
+                }
                 other => panic!("replay strat start failed: {other:?}"),
             };
             assert!(matches!(
@@ -891,31 +988,47 @@ export default VeloStrategy({
             loop {
                 if let velo_command::protocol::Reply::CommandResult { result, .. } =
                     send_req(&mut conn, "replay status", Some(workdir.clone())).await
-                    && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) = result.exchange
+                    && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) =
+                        result.exchange
                     && st.state == velo_command::protocol::ReplayState::Completed
                 {
                     break;
                 }
-                assert!(tokio::time::Instant::now() < done_deadline, "replay did not finish");
+                assert!(
+                    tokio::time::Instant::now() < done_deadline,
+                    "replay did not finish"
+                );
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
-            let status_rep = send_req(&mut conn, &format!("strat status {run_id}"), Some(workdir.clone())).await;
+            let status_rep = send_req(
+                &mut conn,
+                &format!("strat status {run_id}"),
+                Some(workdir.clone()),
+            )
+            .await;
             let logs = match status_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                    Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => runs.remove(0).recent_logs,
-                    other => panic!("replay strat status unexpected exchange: {other:?}"),
-                },
+                velo_command::protocol::Reply::CommandResult { result, .. } => {
+                    match result.exchange {
+                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
+                            runs.remove(0).recent_logs
+                        }
+                        other => panic!("replay strat status unexpected exchange: {other:?}"),
+                    }
+                }
                 other => panic!("replay strat status failed: {other:?}"),
             };
             assert_summary_line("replay", &logs);
 
             velo_command::ipc::write_frame(
                 &mut conn,
-                &velo_command::protocol::IpcRequest::Control(velo_command::protocol::ControlRequest::Shutdown),
+                &velo_command::protocol::IpcRequest::Control(
+                    velo_command::protocol::ControlRequest::Shutdown,
+                ),
             )
             .await
             .unwrap();
-            let _ = velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
+            let _ =
+                velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
             assert!(child.wait().unwrap().success());
         }
     });
