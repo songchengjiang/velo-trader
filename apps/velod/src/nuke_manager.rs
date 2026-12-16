@@ -316,19 +316,24 @@ async fn run_kill_switch_inner(
     }
 
     let (mut close_attempts, mut residual_positions) = (Vec::new(), Vec::new());
-    if force_close {
-        if !canceled_orders.is_empty() {
-            let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
-            while Instant::now() < deadline
-                && !ctx
-                    .cache
-                    .borrow()
-                    .orders_open(None, scope.as_ref(), None, None, None)
-                    .is_empty()
-            {
-                sleep(Duration::from_millis(25)).await;
-            }
+    if !canceled_orders.is_empty() {
+        let deadline = Instant::now()
+            + if force_close {
+                CANCEL_CONFIRM_WAIT
+            } else {
+                Duration::from_millis(100)
+            };
+        while Instant::now() < deadline
+            && !ctx
+                .cache
+                .borrow()
+                .orders_open(None, scope.as_ref(), None, None, None)
+                .is_empty()
+        {
+            sleep(Duration::from_millis(25)).await;
         }
+    }
+    if force_close {
         if !ctx
             .cache
             .borrow()

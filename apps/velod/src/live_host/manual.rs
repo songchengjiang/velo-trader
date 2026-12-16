@@ -657,7 +657,7 @@ impl LiveNodeContext {
                 ));
             }
             QueryTarget::Balance => {
-                result.exchange = Some(ExchangeResult::Account(self.query_account().await?))
+                result.exchange = Some(ExchangeResult::Account(self.query_account_from_cache()?))
             }
             QueryTarget::Positions { .. } => {
                 let inst = self.resolve_opt_instrument(effective)?;

@@ -4,7 +4,7 @@ use nautilus_core::Params;
 use nautilus_model::{
     data::QuoteTick,
     enums::TimeInForce,
-    identifiers::ClientOrderId,
+    identifiers::{ClientOrderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     types::Price,
@@ -123,6 +123,7 @@ impl LiveNodeContext {
             .cloned()
             .collect();
 
+        let revision = self.execution_revision.get();
         let collect = async {
             tokio::join!(
                 timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)),
@@ -163,6 +164,9 @@ impl LiveNodeContext {
                 return Err("Connection changed during account reconciliation".into());
             }
 
+            if self.execution_revision.get() != revision {
+                return Err("Execution changed during account read, retrying snapshot".into());
+            }
             let cache = self.cache.borrow();
             let pos_entries: Vec<_> = pos_snap
                 .positions
@@ -182,6 +186,13 @@ impl LiveNodeContext {
                 })
                 .collect();
 
+            if pos_entries
+                .iter()
+                .any(|(_, q, p)| !q.is_zero() && *p <= Decimal::ZERO)
+            {
+                return Err("Missing price for non-flat venue position".into());
+            }
+            let handle = adapter.execution_handle();
             let order_entries: Vec<OpenOrderSnapshot> = venue_orders
                 .iter()
                 .filter_map(|o| {
@@ -190,15 +201,29 @@ impl LiveNodeContext {
                     let raw_px = o.limit_price.or(o.trigger_price).unwrap_or(Decimal::ZERO);
                     let price = Price::from_decimal_dp(raw_px, inst.price_precision())
                         .unwrap_or_else(|_| Price::from("0"));
-                    let cid = o
-                        .cloid
-                        .as_deref()
-                        .and_then(|s| ClientOrderId::new_checked(s).ok())
-                        .unwrap_or_else(|| ClientOrderId::from(o.venue_order_id.as_str()));
+                    let vid = VenueOrderId::from(o.venue_order_id.as_str());
+                    let mapped = o.cloid.as_deref().and_then(|cloid| {
+                        handle.as_ref()?.ws_client.get_cloid_mapping(&cloid.into())
+                    });
+                    let by_venue = cache.client_order_id(&vid).copied();
+                    if matches!((by_venue,mapped), (Some(a),Some(b)) if a != b) {
+                        return None;
+                    }
+                    let local = by_venue.or(mapped);
+                    if local
+                        .and_then(|cid| cache.order(&cid))
+                        .is_some_and(|order| order.instrument_id() != o.instrument_id)
+                    {
+                        return None;
+                    }
+                    let cid = local
+                        .unwrap_or_else(|| ClientOrderId::from(format!("VENUE-{vid}").as_str()));
                     Some(OpenOrderSnapshot {
                         client_order_id: cid,
                         instrument_id: o.instrument_id,
-                        strategy_id: cache.order(&cid).map(|ord| ord.strategy_id()),
+                        strategy_id: local
+                            .and_then(|id| cache.order(&id))
+                            .map(|ord| ord.strategy_id()),
                         side: o.side,
                         price,
                         remaining_qty: rem,
@@ -208,10 +233,20 @@ impl LiveNodeContext {
                     })
                 })
                 .collect();
-            drop(cache);
-
+            let mut seen = std::collections::HashSet::new();
+            if order_entries
+                .iter()
+                .any(|o| !seen.insert(o.client_order_id))
+                || order_entries.len() != venue_orders.len()
+                || order_entries
+                    .iter()
+                    .any(|o| o.price.raw() <= 0 && !o.reduce_only)
+            {
+                return Err("Incomplete venue order snapshot".into());
+            }
             self.risk_gate
-                .sync_from_snapshot(&pos_entries, &order_entries);
+                .reconcile_snapshot(&pos_entries, &order_entries, Some(&cache));
+            drop(cache);
             if let Some(state) = account {
                 self.portfolio.borrow_mut().update_account(&state);
                 self.update_risk_equity(Some(&state));

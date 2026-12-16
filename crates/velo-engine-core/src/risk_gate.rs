@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     hash::Hash,
     rc::Rc,
@@ -228,6 +228,7 @@ struct OpenOrderEntry {
 /// O(1) incremental exposure, resting-book, and drawdown ledger.
 #[derive(Clone, Debug, Default)]
 pub struct ExposureLedger {
+    unattributed: HashSet<InstrumentId>,
     net_position_qty: HashMap<InstrumentId, Decimal>,
     position_mark_px: HashMap<InstrumentId, Decimal>,
     position_notional: HashMap<InstrumentId, Decimal>,
@@ -941,6 +942,19 @@ impl RiskAdmissionGate {
             }
             for o in proposed.iter().filter(|p| !p.reduce_only) {
                 if let Some(sid) = o.strategy_id
+                    && inner.ledger.unattributed.contains(&o.instrument_id)
+                    && inner
+                        .config
+                        .per_strategy
+                        .get(sid.as_str())
+                        .is_some_and(|s| s.max_market_exposure.is_some())
+                {
+                    return Err(rerr(
+                        "strategy_position_unattributed",
+                        "Unattributed venue position prevents verifying the strategy limit",
+                    ));
+                }
+                if let Some(sid) = o.strategy_id
                     && inner
                         .config
                         .per_strategy
@@ -1297,6 +1311,9 @@ impl RiskAdmissionGate {
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             inner.ledger.update_position_qty(id, prev + signed, fill_px);
+            if order_sid.is_none() {
+                inner.ledger.unattributed.insert(id);
+            }
             if let Some(sid) = order_sid {
                 let sp = inner
                     .ledger
@@ -1385,10 +1402,71 @@ impl RiskAdmissionGate {
         positions: &[(InstrumentId, Decimal, Decimal)],
         open_orders: &[OpenOrderSnapshot],
     ) {
+        self.reconcile_snapshot(positions, open_orders, None);
+    }
+
+    pub fn reconcile_snapshot(
+        &self,
+        positions: &[(InstrumentId, Decimal, Decimal)],
+        open_orders: &[OpenOrderSnapshot],
+        cache: Option<&Cache>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
+        let mut known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
+        let mut cached = HashMap::new();
+        let mut pending = Vec::new();
+        if let Some(cache) = cache {
+            for p in cache.positions_open(None, None, None, None, None) {
+                let signed = if p.side == PositionSide::Short {
+                    -p.quantity.as_decimal()
+                } else {
+                    p.quantity.as_decimal()
+                };
+                *cached
+                    .entry((p.strategy_id, p.instrument_id))
+                    .or_insert(Decimal::ZERO) += signed;
+            }
+            for o in cache.orders_inflight(None, None, None, None, None) {
+                let cid = o.client_order_id();
+                if let Some(entry) = inner.ledger.open_order_notional.get(&cid) {
+                    pending.push((cid, entry.clone()));
+                }
+            }
+        }
+        // Prefer observed fills over an aggregate netting account's last strategy ID.
+        let mut net = HashMap::new();
+        for (&(_, id), &q) in &known {
+            *net.entry(id).or_insert(Decimal::ZERO) += q;
+        }
+        let from_cache: HashSet<_> = cached
+            .keys()
+            .map(|&(_, i)| i)
+            .filter(|id| !net.contains_key(id))
+            .collect();
+        for ((sid, id), q) in cached {
+            if from_cache.contains(&id) {
+                known.insert((sid, id), q);
+                *net.entry(id).or_insert(Decimal::ZERO) += q;
+            }
+        }
         inner.ledger.clear_orders_and_positions();
         for &(id, qty, px) in positions {
             inner.ledger.update_position_qty(id, qty, px);
+            if qty != net.get(&id).copied().unwrap_or_default() {
+                inner.ledger.unattributed.insert(id);
+            }
+        }
+        for ((sid, id), q) in known {
+            if inner.ledger.net_position_qty.contains_key(&id)
+                || (cache.is_some() && net.get(&id).is_some_and(Decimal::is_zero))
+            {
+                inner
+                    .ledger
+                    .update_strategy_position_qty(sid, id, q, Decimal::ZERO);
+            }
+        }
+        for (cid, entry) in pending {
+            inner.ledger.insert_open_order(cid, entry);
         }
         for o in open_orders {
             let rem = o.remaining_qty.abs();
@@ -1408,26 +1486,22 @@ impl RiskAdmissionGate {
         }
     }
     pub fn sync_from_cache(&self, cache: &Cache) {
-        let mut strat_positions = Vec::new();
-        let positions: Vec<_> = cache
-            .positions_open(None, None, None, None, None)
-            .into_iter()
-            .filter_map(|p| {
-                let signed = match p.side {
-                    PositionSide::Long => p.quantity.as_decimal().abs(),
-                    PositionSide::Short => -p.quantity.as_decimal().abs(),
-                    _ => return None,
-                };
-                if signed.is_zero() {
-                    return None;
-                }
-                let px = cache.quote(&p.instrument_id).map_or(p.avg_px_open, |q| {
-                    (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
-                });
-                strat_positions.push((p.strategy_id, p.instrument_id, signed, px));
-                Some((p.instrument_id, signed, px))
-            })
-            .collect();
+        let mut totals = HashMap::new();
+        for p in cache.positions_open(None, None, None, None, None) {
+            let signed = match p.side {
+                PositionSide::Long => p.quantity.as_decimal().abs(),
+                PositionSide::Short => -p.quantity.as_decimal().abs(),
+                _ => continue,
+            };
+            let px = cache.quote(&p.instrument_id).map_or(p.avg_px_open, |q| {
+                (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+            });
+            totals
+                .entry(p.instrument_id)
+                .or_insert((Decimal::ZERO, px))
+                .0 += signed;
+        }
+        let positions: Vec<_> = totals.into_iter().map(|(i, (q, p))| (i, q, p)).collect();
         let open_orders: Vec<_> = cache
             .orders_open(None, None, None, None, None)
             .into_iter()
@@ -1453,13 +1527,7 @@ impl RiskAdmissionGate {
                 })
             })
             .collect();
-        self.sync_from_snapshot(&positions, &open_orders);
-        let mut inner = self.inner.lock().unwrap();
-        for (sid, id, signed, px) in strat_positions {
-            inner
-                .ledger
-                .update_strategy_position_qty(sid, id, signed, px);
-        }
+        self.reconcile_snapshot(&positions, &open_orders, Some(cache));
     }
 }
 
@@ -1818,6 +1886,46 @@ mod tests {
             true,
         )])
         .unwrap();
+    }
+
+    #[test]
+    fn recovered_strategy_exposure_and_unknown_ownership_are_not_zero() {
+        let mut cfg = PersistedRiskConfig::default();
+        cfg.per_strategy.insert(
+            "STRAT-1".into(),
+            StrategyRiskLimit {
+                max_market_exposure: Some(100.into()),
+                ..Default::default()
+            },
+        );
+        let gate = RiskAdmissionGate::in_memory_with_config(cfg.clone()).unwrap();
+        let inst = "BTC-USD-PERP.HYPERLIQUID";
+        let order = |cid, qty| prop(cid, inst, Some("STRAT-1"), OrderSide::Buy, "40", qty, false);
+        let filled = order("A", "2");
+        let id = filled.instrument_id;
+        gate.admit(std::slice::from_ref(&filled)).unwrap();
+        gate.on_order_filled(
+            &filled.client_order_id,
+            id,
+            OrderSide::Buy,
+            2.into(),
+            40.into(),
+            true,
+        );
+        let snapshot = [(id, 2.into(), 40.into())];
+        for _ in 0..2 {
+            assert_eq!(
+                gate.admit(&[order("B", "1")]).unwrap_err().code,
+                "risk_limit_exceeded"
+            );
+            gate.sync_from_snapshot(&snapshot, &[]);
+        }
+        let cold = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
+        cold.sync_from_snapshot(&snapshot, &[]);
+        assert_eq!(
+            cold.admit(&[order("C", "1")]).unwrap_err().code,
+            "strategy_position_unattributed"
+        );
     }
 
     #[test]

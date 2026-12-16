@@ -61,101 +61,108 @@ fn subscribe_order_audit_and_equity(
     risk.set_global_event_sync(true);
     let risk_guard = RiskSyncGuard(risk.clone());
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
-    let order_handler = TypedHandler::from(move |event: &OrderEventAny| match event {
-        OrderEventAny::Submitted(e) => {
-            let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(
-                || ("unknown".to_owned(), "0".to_owned(), None),
-                |o| {
-                    (
-                        format!("{:?}", o.order_side()).to_lowercase(),
-                        o.quantity().to_string(),
-                        o.price().map(|p| p.to_string()),
-                    )
-                },
-            );
-            audit.record(AuditRecord::now(AuditEvent::OrderSubmitted {
-                client_order_id: e.client_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                side,
-                qty,
-                price,
-                strategy_id: Some(e.strategy_id.to_string()),
-            }));
+    let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
+        ctx_fill
+            .execution_revision
+            .set(ctx_fill.execution_revision.get().wrapping_add(1));
+        match event {
+            OrderEventAny::Submitted(e) => {
+                let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(
+                    || ("unknown".to_owned(), "0".to_owned(), None),
+                    |o| {
+                        (
+                            format!("{:?}", o.order_side()).to_lowercase(),
+                            o.quantity().to_string(),
+                            o.price().map(|p| p.to_string()),
+                        )
+                    },
+                );
+                audit.record(AuditRecord::now(AuditEvent::OrderSubmitted {
+                    client_order_id: e.client_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    side,
+                    qty,
+                    price,
+                    strategy_id: Some(e.strategy_id.to_string()),
+                }));
+            }
+            OrderEventAny::Accepted(e) => {
+                audit.record(AuditRecord::now(AuditEvent::OrderAccepted {
+                    client_order_id: e.client_order_id.to_string(),
+                    venue_order_id: e.venue_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                }))
+            }
+            OrderEventAny::Filled(e) => {
+                let is_closed = cache
+                    .borrow()
+                    .order(&e.client_order_id)
+                    .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+                risk.on_order_filled(
+                    &e.client_order_id,
+                    e.instrument_id,
+                    e.order_side,
+                    e.last_qty.as_decimal(),
+                    e.last_px.as_decimal(),
+                    is_closed,
+                );
+                audit.record(AuditRecord::now(AuditEvent::OrderFilled {
+                    client_order_id: e.client_order_id.to_string(),
+                    venue_order_id: e.venue_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    last_qty: e.last_qty.to_string(),
+                    last_px: e.last_px.to_string(),
+                    liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
+                }));
+                let c = ctx_fill.clone();
+                let ts = e.ts_event.as_u64() / 1_000_000;
+                tokio::task::spawn_local(async move {
+                    if let Some(eq) = c.sample_equity_usdc(None) {
+                        c.risk_gate.on_equity_at(eq, ts);
+                    }
+                });
+            }
+            OrderEventAny::Canceled(e) => {
+                risk.on_order_canceled(&e.client_order_id);
+                audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
+                    client_order_id: e.client_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    reason: None,
+                }));
+            }
+            OrderEventAny::Rejected(e) => {
+                risk.on_order_rejected(&e.client_order_id);
+                audit.record(AuditRecord::now(AuditEvent::OrderRejected {
+                    client_order_id: e.client_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    reason: e.reason.to_string(),
+                }));
+            }
+            OrderEventAny::Denied(e) => {
+                risk.on_order_denied(&e.client_order_id);
+                audit.record(AuditRecord::now(AuditEvent::OrderRejected {
+                    client_order_id: e.client_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    reason: e.reason.to_string(),
+                }));
+            }
+            OrderEventAny::Expired(e) => {
+                risk.on_order_expired(&e.client_order_id);
+                audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
+                    client_order_id: e.client_order_id.to_string(),
+                    instrument_id: e.instrument_id.to_string(),
+                    reason: Some("expired".to_owned()),
+                }));
+            }
+            OrderEventAny::Updated(e) => {
+                let rem = cache
+                    .borrow()
+                    .order(&e.client_order_id)
+                    .map(|o| o.leaves_qty().as_decimal());
+                risk.on_order_updated(&e.client_order_id, e.price, rem);
+            }
+            _ => {}
         }
-        OrderEventAny::Accepted(e) => audit.record(AuditRecord::now(AuditEvent::OrderAccepted {
-            client_order_id: e.client_order_id.to_string(),
-            venue_order_id: e.venue_order_id.to_string(),
-            instrument_id: e.instrument_id.to_string(),
-        })),
-        OrderEventAny::Filled(e) => {
-            let is_closed = cache
-                .borrow()
-                .order(&e.client_order_id)
-                .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
-            risk.on_order_filled(
-                &e.client_order_id,
-                e.instrument_id,
-                e.order_side,
-                e.last_qty.as_decimal(),
-                e.last_px.as_decimal(),
-                is_closed,
-            );
-            audit.record(AuditRecord::now(AuditEvent::OrderFilled {
-                client_order_id: e.client_order_id.to_string(),
-                venue_order_id: e.venue_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                last_qty: e.last_qty.to_string(),
-                last_px: e.last_px.to_string(),
-                liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
-            }));
-            let c = ctx_fill.clone();
-            let ts = e.ts_event.as_u64() / 1_000_000;
-            tokio::task::spawn_local(async move {
-                if let Some(eq) = c.sample_equity_usdc(None) {
-                    c.risk_gate.on_equity_at(eq, ts);
-                }
-            });
-        }
-        OrderEventAny::Canceled(e) => {
-            risk.on_order_canceled(&e.client_order_id);
-            audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
-                client_order_id: e.client_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                reason: None,
-            }));
-        }
-        OrderEventAny::Rejected(e) => {
-            risk.on_order_rejected(&e.client_order_id);
-            audit.record(AuditRecord::now(AuditEvent::OrderRejected {
-                client_order_id: e.client_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                reason: e.reason.to_string(),
-            }));
-        }
-        OrderEventAny::Denied(e) => {
-            risk.on_order_denied(&e.client_order_id);
-            audit.record(AuditRecord::now(AuditEvent::OrderRejected {
-                client_order_id: e.client_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                reason: e.reason.to_string(),
-            }));
-        }
-        OrderEventAny::Expired(e) => {
-            risk.on_order_expired(&e.client_order_id);
-            audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
-                client_order_id: e.client_order_id.to_string(),
-                instrument_id: e.instrument_id.to_string(),
-                reason: Some("expired".to_owned()),
-            }));
-        }
-        OrderEventAny::Updated(e) => {
-            let rem = cache
-                .borrow()
-                .order(&e.client_order_id)
-                .map(|o| o.leaves_qty().as_decimal());
-            risk.on_order_updated(&e.client_order_id, e.price, rem);
-        }
-        _ => {}
     });
     let account_handler = TypedHandler::from(move |state: &AccountState| {
         if state.account_id == acct_id {

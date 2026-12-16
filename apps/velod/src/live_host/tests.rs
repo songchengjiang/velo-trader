@@ -411,6 +411,13 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
                 .await
                 .unwrap();
             assert_eq!(report.state, NukeTaskState::CompletedLatched);
+            assert!(report.verified_at_ms.is_some());
+            assert!(
+                ctx.cache
+                    .borrow()
+                    .orders_open(None, None, None, None, None)
+                    .is_empty()
+            );
             assert!(ctx.risk_gate.is_paused());
             assert!(!report.canceled_orders.is_empty());
             let _ = std::mem::replace(&mut ctx.audit_log, AuditLog::noop());

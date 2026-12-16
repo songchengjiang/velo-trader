@@ -104,6 +104,7 @@ pub struct LiveNodeContext {
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
+    execution_revision: Rc<std::cell::Cell<u64>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     initial_reconcile_grace: Duration,
