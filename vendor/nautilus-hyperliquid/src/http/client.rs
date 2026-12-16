@@ -78,7 +78,7 @@ use crate::{
             bar_type_to_interval, cache_alias_for_symbol, candle_to_bar,
             derive_market_order_limit_price, determine_order_list_grouping, extract_inner_error,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, parse_outcome_symbol,
+            compute_account_equity_usdc, parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
             time_in_force_to_hyperliquid_tif,
         },
@@ -3753,6 +3753,14 @@ impl HyperliquidHttpClient {
     /// propagated so the caller sees real API errors instead of a silently truncated or
     /// misread snapshot.
     pub async fn request_account_state(&self, user: &str) -> Result<AccountState> {
+        Ok(self.request_account_state_with_equity(user).await?.0)
+    }
+
+    /// Requests the combined account state along with true account equity in USDC.
+    pub async fn request_account_state_with_equity(
+        &self,
+        user: &str,
+    ) -> Result<(AccountState, Option<Decimal>)> {
         let account_id = self
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
@@ -3784,17 +3792,21 @@ impl HyperliquidHttpClient {
         let (balances, margins) =
             parse_combined_account_balances_and_margins(&perp_state, &spot_state, abstraction)
                 .map_err(|e| Error::decode(e.to_string()))?;
+        let equity = compute_account_equity_usdc(&perp_state, &spot_state, abstraction);
 
-        Ok(AccountState::new(
-            account_id,
-            AccountType::Margin,
-            balances,
-            margins,
-            true, // reported
-            UUID4::new(),
-            ts_init,
-            ts_init,
-            None,
+        Ok((
+            AccountState::new(
+                account_id,
+                AccountType::Margin,
+                balances,
+                margins,
+                true, // reported
+                UUID4::new(),
+                ts_init,
+                ts_init,
+                None,
+            ),
+            equity,
         ))
     }
 

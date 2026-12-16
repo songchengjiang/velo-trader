@@ -46,6 +46,11 @@ pub(super) struct ActionReceivers {
     normal: mpsc::Receiver<QueuedAction>,
 }
 
+enum WriteOutcome {
+    Finished(DispatchResult),
+    Preempted(Option<QueuedAction>),
+}
+
 #[derive(Debug)]
 pub(super) struct ActionWriter {
     connection: OrderGate,
@@ -204,25 +209,47 @@ impl ActionWriter {
         loop {
             // Drain priority actions first to prevent any head-of-line blocking.
             if let Ok(mut prio) = queues.priority.try_recv() {
-                let result = self
-                    .write_action(&mut prio, None, socket, rate_limits, router)
-                    .await;
-                let _ = prio.dispatch.send(result);
+                if let WriteOutcome::Finished(result) = self
+                    .write_action(&mut prio, None, None, socket, rate_limits, router)
+                    .await
+                {
+                    let _ = prio.dispatch.send(result);
+                }
                 continue;
             }
 
             if let Some(mut normal) = pending_normal.take() {
                 if let Ok(normal_permit) = self.normal_slots.clone().try_acquire_owned() {
-                    let result = self
+                    match self
                         .write_action(
                             &mut normal,
                             Some(normal_permit),
+                            Some(&mut queues.priority),
                             socket,
                             rate_limits,
                             router,
                         )
-                        .await;
-                    let _ = normal.dispatch.send(result);
+                        .await
+                    {
+                        WriteOutcome::Finished(result) => {
+                            let _ = normal.dispatch.send(result);
+                        }
+                        WriteOutcome::Preempted(Some(mut prio)) => {
+                            pending_normal = Some(normal);
+                            if let WriteOutcome::Finished(result) = self
+                                .write_action(&mut prio, None, None, socket, rate_limits, router)
+                                .await
+                            {
+                                let _ = prio.dispatch.send(result);
+                            }
+                        }
+                        WriteOutcome::Preempted(None) => {
+                            let _ = normal
+                                .dispatch
+                                .send(Err(not_sent(OrderDenial::Disconnected)));
+                            break;
+                        }
+                    }
                     continue;
                 }
 
@@ -255,10 +282,12 @@ impl ActionWriter {
                 match outcome {
                     WaitOutcome::Priority(Some(mut prio)) => {
                         pending_normal = Some(normal);
-                        let result = self
-                            .write_action(&mut prio, None, socket, rate_limits, router)
-                            .await;
-                        let _ = prio.dispatch.send(result);
+                        if let WriteOutcome::Finished(result) = self
+                            .write_action(&mut prio, None, None, socket, rate_limits, router)
+                            .await
+                        {
+                            let _ = prio.dispatch.send(result);
+                        }
                     }
                     WaitOutcome::Priority(None) => {
                         let _ = normal
@@ -276,16 +305,36 @@ impl ActionWriter {
                         pending_normal = Some(normal);
                     }
                     WaitOutcome::NormalSlot(normal_permit) => {
-                        let result = self
+                        match self
                             .write_action(
                                 &mut normal,
                                 Some(normal_permit),
+                                Some(&mut queues.priority),
                                 socket,
                                 rate_limits,
                                 router,
                             )
-                            .await;
-                        let _ = normal.dispatch.send(result);
+                            .await
+                        {
+                            WriteOutcome::Finished(result) => {
+                                let _ = normal.dispatch.send(result);
+                            }
+                            WriteOutcome::Preempted(Some(mut prio)) => {
+                                pending_normal = Some(normal);
+                                if let WriteOutcome::Finished(result) = self
+                                    .write_action(&mut prio, None, None, socket, rate_limits, router)
+                                    .await
+                                {
+                                    let _ = prio.dispatch.send(result);
+                                }
+                            }
+                            WriteOutcome::Preempted(None) => {
+                                let _ = normal
+                                    .dispatch
+                                    .send(Err(not_sent(OrderDenial::Disconnected)));
+                                break;
+                            }
+                        }
                     }
                     WaitOutcome::Failed(err) => {
                         let _ = normal.dispatch.send(Err(err));
@@ -298,10 +347,12 @@ impl ActionWriter {
                 biased;
                 prio = queues.priority.recv() => {
                     let Some(mut prio) = prio else { break };
-                    let result = self
-                        .write_action(&mut prio, None, socket, rate_limits, router)
-                        .await;
-                    let _ = prio.dispatch.send(result);
+                    if let WriteOutcome::Finished(result) = self
+                        .write_action(&mut prio, None, None, socket, rate_limits, router)
+                        .await
+                    {
+                        let _ = prio.dispatch.send(result);
+                    }
                 }
                 changed = conn_watch.changed() => {
                     if changed.is_ok() && !conn_watch.borrow_and_update().ready {
@@ -330,10 +381,11 @@ impl ActionWriter {
         &self,
         action: &mut QueuedAction,
         normal_permit: Option<OwnedSemaphorePermit>,
+        mut priority_rx: Option<&mut mpsc::Receiver<QueuedAction>>,
         socket: &WebSocketClient,
         rate_limits: &WebSocketRateLimits,
         router: &Arc<PostRouter>,
-    ) -> DispatchResult {
+    ) -> WriteOutcome {
         let reserve = async {
             // Only this serial writer takes total action slots. Wait for capacity without
             // counting a rate-limited action as sent, or spending a rate token early.
@@ -354,16 +406,25 @@ impl ActionWriter {
         };
         let (action_slot, venue_slot) = tokio::select! {
             biased;
-            denial = action.guard.invalidated() => return Err(not_sent(denial)),
-            () = sleep_until(action.deadline) => return Err(not_sent(OrderDenial::PostQueueTimeout)),
-            () = action.caller_cancelled.cancelled() => return Err(not_sent(OrderDenial::PostQueueTimeout)),
-            permits = reserve => permits.map_err(PostRequestError::BeforeDispatch)?,
+            prio = async {
+                match priority_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => return WriteOutcome::Preempted(prio),
+            denial = action.guard.invalidated() => return WriteOutcome::Finished(Err(not_sent(denial))),
+            () = sleep_until(action.deadline) => return WriteOutcome::Finished(Err(not_sent(OrderDenial::PostQueueTimeout))),
+            () = action.caller_cancelled.cancelled() => return WriteOutcome::Finished(Err(not_sent(OrderDenial::PostQueueTimeout))),
+            permits = reserve => match permits {
+                Ok(p) => p,
+                Err(err) => return WriteOutcome::Finished(Err(PostRequestError::BeforeDispatch(err))),
+            },
         };
 
         // The registration owns the permits independently of the caller's receipt
         // deadline. Bulk epoch/disconnect cleanup replaces per-action spawned tasks.
         let registration = CancellationToken::new();
-        let response = router
+        let response = match router
             .register_reserved(
                 action.id,
                 &registration,
@@ -373,7 +434,10 @@ impl ActionWriter {
                 normal_permit,
             )
             .await
-            .map_err(PostRequestError::BeforeDispatch)?;
+        {
+            Ok(resp) => resp,
+            Err(err) => return WriteOutcome::Finished(Err(PostRequestError::BeforeDispatch(err))),
+        };
         let result = self.write_registered(action, socket).await;
         if matches!(&result, Err(PostRequestError::BeforeDispatch(_))) {
             router.cancel_registration(action.id, &registration).await;
@@ -381,7 +445,7 @@ impl ActionWriter {
             // Connection dropped right after write; bulk cleanup frees permits promptly.
             router.cancel_all_actions().await;
         }
-        result.map(|()| response)
+        WriteOutcome::Finished(result.map(|()| response))
     }
 
     async fn write_registered(

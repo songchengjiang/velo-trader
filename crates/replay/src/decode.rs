@@ -110,7 +110,7 @@ impl SourceStream {
                 let cursor = if source == Source::L2Book {
                     Cursor::Book(Box::new(ReplayReader::shard(&s, self.from, self.to)?))
                 } else {
-                    Cursor::Other(Box::new(Rows::open(&s.path, source)?))
+                    Cursor::Other(Box::new(Rows::open(&s.path, source, self.from, self.to)?))
                 };
                 self.active = Some((s, cursor));
             }

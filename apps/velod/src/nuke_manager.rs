@@ -26,13 +26,9 @@ const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EmergencyFreezeSummary {
-    pub participant: String,
-    pub frozen_count: usize,
-    pub canceled_pending_count: usize,
-    pub frozen_ids: Vec<String>,
-    pub errors: Vec<String>,
+    pub participant: String, pub frozen_count: usize, pub canceled_pending_count: usize,
+    pub frozen_ids: Vec<String>, pub errors: Vec<String>,
 }
-
 impl From<EmergencyFreezeSummary> for NukeParticipantSummary {
     fn from(s: EmergencyFreezeSummary) -> Self {
         Self { participant: s.participant, frozen_count: s.frozen_count, canceled_pending_count: s.canceled_pending_count, frozen_ids: s.frozen_ids, errors: s.errors }
@@ -47,46 +43,32 @@ pub trait EmergencyStopParticipant {
 
 #[derive(Default)]
 pub(crate) struct NukeManagerState {
-    participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>,
-    run_lock: Arc<tokio::sync::Mutex<()>>,
-    latest_report: RefCell<Option<NukeReport>>,
-    in_progress: Cell<bool>,
+    participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>, run_lock: Arc<tokio::sync::Mutex<()>>,
+    latest_report: RefCell<Option<NukeReport>>, in_progress: Cell<bool>,
 }
-
 impl NukeManagerState {
     pub(crate) fn new() -> Self { Self::default() }
     pub(crate) fn register_participant(&self, participant: Weak<dyn EmergencyStopParticipant>) {
         let mut list = self.participants.borrow_mut();
         list.retain(|w| w.strong_count() > 0);
-        if let Some(new_rc) = participant.upgrade()
-            && !list.iter().any(|e| e.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, &new_rc)))
-        {
+        if let Some(new_rc) = participant.upgrade() && !list.iter().any(|e| e.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, &new_rc))) {
             list.push(participant);
         }
     }
     pub(crate) fn is_in_progress(&self) -> bool { self.in_progress.get() }
     pub(crate) fn latest_report(&self) -> Option<NukeReport> { self.latest_report.borrow().clone() }
-    pub(crate) fn status_summary(&self, latched: bool) -> Option<NukeStatusSummary> {
-        self.latest_report.borrow().as_ref().map(|r| r.to_status_summary(latched))
-    }
-    pub(crate) fn sync_latched_flag(&self, latched: bool) {
-        if let Some(r) = self.latest_report.borrow_mut().as_mut() { r.latched = latched; }
-    }
+    pub(crate) fn status_summary(&self, latched: bool) -> Option<NukeStatusSummary> { self.latest_report.borrow().as_ref().map(|r| r.to_status_summary(latched)) }
+    pub(crate) fn sync_latched_flag(&self, latched: bool) { if let Some(r) = self.latest_report.borrow_mut().as_mut() { r.latched = latched; } }
     fn live_participants(&self) -> Vec<Rc<dyn EmergencyStopParticipant>> {
         let mut live = Vec::new();
-        self.participants.borrow_mut().retain(|w| match w.upgrade() {
-            Some(rc) => { live.push(rc); true }
-            None => false,
-        });
+        self.participants.borrow_mut().retain(|w| match w.upgrade() { Some(rc) => { live.push(rc); true } None => false });
         live
     }
 }
 
 pub struct NukeManager<'a> { ctx: &'a LiveNodeContext }
-
 impl<'a> NukeManager<'a> {
-    #[must_use]
-    pub const fn new(ctx: &'a LiveNodeContext) -> Self { Self { ctx } }
+    #[must_use] pub const fn new(ctx: &'a LiveNodeContext) -> Self { Self { ctx } }
     pub async fn execute_nuke(&self, all: bool, force_close_all: bool, scope: Option<InstrumentId>) -> Result<NukeReport, CommandError> {
         execute_kill_switch(self.ctx, if all { None } else { scope }, force_close_all).await
     }
@@ -182,13 +164,13 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
 
     let (mut close_attempts, mut residual_positions) = (Vec::new(), Vec::new());
     if force_close {
-        if !by_inst.is_empty() {
+        if !canceled_orders.is_empty() {
             let deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
             while Instant::now() < deadline && !ctx.cache.borrow().orders_open(None, scope.as_ref(), None, None, None).is_empty() {
                 sleep(Duration::from_millis(25)).await;
             }
         }
-        for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope).into_iter().enumerate() {
+        for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons).await.into_iter().enumerate() {
             let inst_id = inst.id();
             let side_s = format!("{side:?}").to_lowercase();
             match submit_reduce_only_close(ctx, &inst, side, qty) {
@@ -227,17 +209,31 @@ async fn run_kill_switch_inner(ctx: &LiveNodeContext, scope: Option<InstrumentId
     Ok(report)
 }
 
-fn collect_close_targets(ctx: &LiveNodeContext, scope: Option<InstrumentId>) -> Vec<(InstrumentAny, OrderSide, Decimal)> {
+async fn collect_close_targets(ctx: &LiveNodeContext, scope: Option<InstrumentId>, failure_reasons: &mut Vec<String>) -> Vec<(InstrumentAny, OrderSide, Decimal)> {
     let mut net: HashMap<InstrumentId, Decimal> = HashMap::new();
-    let cache = ctx.cache.borrow();
-    for pos in cache.positions_open(None, scope.as_ref(), None, None, None) {
-        let signed = match pos.side {
-            PositionSide::Long => pos.quantity.as_decimal().abs(),
-            PositionSide::Short => -pos.quantity.as_decimal().abs(),
-            _ => Decimal::ZERO,
-        };
-        *net.entry(pos.instrument_id).or_default() += signed;
+    let instruments: Vec<InstrumentAny> = {
+        let cache = ctx.cache.borrow();
+        for pos in cache.positions_open(None, scope.as_ref(), None, None, None) {
+            let signed = match pos.side { PositionSide::Long => pos.quantity.as_decimal().abs(), PositionSide::Short => -pos.quantity.as_decimal().abs(), _ => Decimal::ZERO };
+            *net.entry(pos.instrument_id).or_default() += signed;
+        }
+        match scope {
+            Some(id) => cache.instrument(&id).cloned().into_iter().collect(),
+            None => cache.instruments(&ctx.primary_venue, None).into_iter().cloned().collect(),
+        }
+    };
+    if ctx.live_execution_enabled && let Some(adapter) = &ctx.adapter {
+        match timeout(VENUE_QUERY_TIMEOUT, adapter.query_all_position_snapshots(&instruments)).await {
+            Ok(Ok(snap)) => {
+                if !snap.failed_clearinghouses.is_empty() { failure_reasons.push(format!("venue_positions_incomplete: {}", snap.failed_clearinghouses.join(", "))); }
+                for id in snap.covered_instruments { net.remove(&id); }
+                for d in snap.positions { if scope.is_none_or(|s| s == d.position.instrument_id) { net.insert(d.position.instrument_id, d.position.signed_decimal_qty); } }
+            }
+            Ok(Err(e)) => failure_reasons.push(format!("venue_positions_failed: {e}")),
+            Err(_) => failure_reasons.push("venue_positions_timeout".to_owned()),
+        }
     }
+    let cache = ctx.cache.borrow();
     net.into_iter().filter(|(_, q)| !q.is_zero()).filter_map(|(id, signed)| {
         Some((cache.instrument(&id)?.clone(), if signed.is_sign_positive() { OrderSide::Buy } else { OrderSide::Sell }, signed.abs()))
     }).collect()

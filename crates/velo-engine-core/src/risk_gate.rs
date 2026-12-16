@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell, collections::{BTreeMap, HashMap}, fmt, hash::Hash, rc::Rc,
-    sync::{Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nautilus_common::cache::Cache;
@@ -293,7 +293,11 @@ impl GateInner {
 /// Thread-safe, strictly O(1) incremental risk admission gate shared across Live, Paper, Replay, and Backtest.
 #[derive(Clone)]
 pub struct RiskAdmissionGate {
-    inner: Arc<Mutex<GateInner>>, store: Option<Arc<RiskConfigStore>>, audit: Option<Arc<AuditLog>>,
+    inner: Arc<Mutex<GateInner>>,
+    persist_lock: Arc<Mutex<()>>,
+    global_event_sync: Arc<AtomicBool>,
+    store: Option<Arc<RiskConfigStore>>,
+    audit: Option<Arc<AuditLog>>,
 }
 
 impl fmt::Debug for RiskAdmissionGate {
@@ -308,29 +312,37 @@ impl RiskAdmissionGate {
         Self::in_memory_with_config(PersistedRiskConfig::default()).expect("default risk config must be valid")
     }
     pub fn in_memory_with_config(config: PersistedRiskConfig) -> Result<Self, String> {
-        Ok(Self { inner: Arc::new(Mutex::new(GateInner::from_config(config)?)), store: None, audit: None })
+        Ok(Self { inner: Arc::new(Mutex::new(GateInner::from_config(config)?)), persist_lock: Arc::new(Mutex::new(())), global_event_sync: Arc::new(AtomicBool::new(false)), store: None, audit: None })
     }
     pub fn with_store(store: Arc<RiskConfigStore>, audit: Option<Arc<AuditLog>>) -> anyhow::Result<Self> {
         let inner = GateInner::from_config(store.load()?).map_err(anyhow::Error::msg)?;
-        Ok(Self { inner: Arc::new(Mutex::new(inner)), store: Some(store), audit })
+        Ok(Self { inner: Arc::new(Mutex::new(inner)), persist_lock: Arc::new(Mutex::new(())), global_event_sync: Arc::new(AtomicBool::new(false)), store: Some(store), audit })
     }
     #[must_use] pub fn with_audit_log(mut self, audit: Arc<AuditLog>) -> Self { self.audit = Some(audit); self }
+    pub fn set_global_event_sync(&self, enabled: bool) { self.global_event_sync.store(enabled, Ordering::Release); }
+    #[must_use] pub fn has_global_event_sync(&self) -> bool { self.global_event_sync.load(Ordering::Acquire) }
 
     fn mutate_config(
         &self, risk_engine: Option<&Rc<RefCell<RiskEngine>>>, refresh_limiters: bool, sync_gates: bool,
         f: impl FnOnce(&mut PersistedRiskConfig) -> Result<(), CommandError>,
     ) -> Result<RiskStatus, CommandError> {
-        let status = {
-            let mut inner = self.inner.lock().unwrap();
+        let _persist_guard = self.persist_lock.lock().unwrap();
+        let (mut candidate, limiters) = {
+            let inner = self.inner.lock().unwrap();
             let mut candidate = inner.config.clone();
             f(&mut candidate)?;
             let limiters = if refresh_limiters {
                 candidate.validate().map_err(|m| rerr("invalid_argument", m))?;
                 Some(parse_rate_limiters(&candidate).map_err(|m| rerr("invalid_argument", m))?)
             } else { None };
-            if let Some(store) = &self.store {
-                store.save(&candidate).map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
-            }
+            (candidate, limiters)
+        };
+        if let Some(store) = &self.store {
+            store.save(&candidate).map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
+        }
+        let status = {
+            let mut inner = self.inner.lock().unwrap();
+            if !sync_gates { candidate.paused = inner.config.paused; }
             inner.config = candidate;
             if let Some((sub, can)) = limiters { inner.submit_limiter = sub; inner.cancel_limiter = can; }
             if sync_gates { inner.sync_gates(); }
@@ -446,32 +458,32 @@ impl RiskAdmissionGate {
                 if crosses { return Err(rerr("self_trade_prevented", format!("Batch legs self-cross on {}", order.instrument_id))); }
             }
         }
-        if let Some(max_open) = inner.config.max_open_orders && inner.ledger.open_orders_count + proposed.len() > max_open {
-            return Err(rerr("risk_limit_exceeded", format!("Open orders ({} + {}) exceed max_open_orders ({max_open})", inner.ledger.open_orders_count, proposed.len())));
+        let opening_count = proposed.iter().filter(|o| !o.reduce_only).count();
+        if opening_count > 0 && let Some(max_open) = inner.config.max_open_orders && inner.ledger.open_orders_count + opening_count > max_open {
+            return Err(rerr("risk_limit_exceeded", format!("Open orders ({} + {opening_count}) exceed max_open_orders ({max_open})", inner.ledger.open_orders_count)));
         }
         let mut added_account_notional = Decimal::ZERO;
         if proposed.len() == 1 {
             let o = &proposed[0];
-            let ntl = effective_notional(o);
             if !o.reduce_only {
+                let ntl = effective_notional(o);
                 check_single_notional(&inner.config, o, ntl)?;
                 added_account_notional = ntl;
                 check_market_exposure(&inner.config, &inner.ledger, o.instrument_id, ntl)?;
+                if let Some(sid) = o.strategy_id { check_strategy_limits(&inner.config, &inner.ledger, sid, 1, Some(ntl))?; }
             }
-            if let Some(sid) = o.strategy_id { check_strategy_limits(&inner.config, &inner.ledger, sid, 1, (!o.reduce_only).then_some(ntl))?; }
         } else {
             let (mut per_market, mut per_strat) = (HashMap::<InstrumentId, Decimal>::new(), HashMap::<StrategyId, (usize, Decimal)>::new());
             for o in proposed {
+                if o.reduce_only { continue; }
                 let ntl = effective_notional(o);
-                if !o.reduce_only {
-                    check_single_notional(&inner.config, o, ntl)?;
-                    *per_market.entry(o.instrument_id).or_insert(Decimal::ZERO) += ntl;
-                    added_account_notional += ntl;
-                }
+                check_single_notional(&inner.config, o, ntl)?;
+                *per_market.entry(o.instrument_id).or_insert(Decimal::ZERO) += ntl;
+                added_account_notional += ntl;
                 if let Some(sid) = o.strategy_id {
                     let e = per_strat.entry(sid).or_insert((0, Decimal::ZERO));
                     e.0 += 1;
-                    if !o.reduce_only { e.1 += ntl; }
+                    e.1 += ntl;
                 }
             }
             for (inst, add) in per_market { check_market_exposure(&inner.config, &inner.ledger, inst, add)?; }
@@ -481,7 +493,7 @@ impl RiskAdmissionGate {
             let p = inner.ledger.account_exposure() + added_account_notional;
             if p > limit { return Err(rerr("risk_limit_exceeded", format!("Account exposure {p} exceeds limit {limit}"))); }
         }
-        if let Some(lim) = inner.submit_limiter.as_mut() && !lim.try_consume(leg_count.max(1)) {
+        if opening_count > 0 && let Some(lim) = inner.submit_limiter.as_mut() && !lim.try_consume(leg_count.max(1)) {
             return Err(rerr("order_denied", "Order submit rate limit exceeded"));
         }
         for o in proposed {
@@ -869,5 +881,29 @@ mod tests {
         // Independent cancel rate limit: 1 allowed, 2nd rate-limited
         gate.admit_cancel(1).unwrap();
         assert_eq!(gate.admit_cancel(1).unwrap_err().code, "cancel_rate_limited");
+    }
+
+    #[test]
+    fn reduce_only_exempt_from_open_order_caps_and_submit_rate_limit() {
+        let mut cfg = PersistedRiskConfig {
+            max_open_orders: Some(1),
+            max_order_submit_rate: Some("1/00:00:10".to_owned()),
+            ..PersistedRiskConfig::default()
+        };
+        cfg.per_strategy.insert("STRAT-1".to_owned(), StrategyRiskLimit {
+            paused: false,
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_open_orders: Some(1),
+        });
+        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
+        gate.admit(&[prop("O1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Buy, "50000", "0.01", false)]).unwrap();
+        assert_eq!(
+            gate.admit(&[prop("O2", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Buy, "49000", "0.01", false)]).unwrap_err().code,
+            "risk_limit_exceeded",
+        );
+        // reduce_only close/SL must always pass even when open order cap & submit rate are exhausted.
+        gate.admit(&[prop("EXIT1", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Sell, "50000", "0.01", true)]).unwrap();
+        gate.admit(&[prop("EXIT2", "BTC-USD-PERP.HYPERLIQUID", Some("STRAT-1"), OrderSide::Sell, "49500", "0.01", true)]).unwrap();
     }
 }

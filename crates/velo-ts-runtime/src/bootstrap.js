@@ -506,7 +506,7 @@
     function warmedCustom() {
       return keys(customWarmed);
     }
-    return { subscriptions, native, reads, bind, update, invalidate, warmedCustom };
+    return { subscriptions, native, reads, bind, update, invalidate, warmedCustom, hasCustom: custom.length > 0 };
   }
 
   return function prepare(namespace, _maxPendingTrades) {
@@ -579,6 +579,434 @@
       }
     }
 
+    const emptyRoles = freeze(create(null));
+    let active = false;
+    let currentHookName = "";
+
+    function ensureActive(action) {
+      if (!active) {
+        throw new StrategyError(`Strategy ${action} require the current callback context`);
+      }
+    }
+
+    function resolveQueryId(selector, required) {
+      if (!routing) throw commandError({ code: "unknown_instrument", message: "Unbound session" });
+      if (selector === undefined || selector === null) {
+        if (!required) return undefined;
+        if (!routing.single) throw commandError({ code: "unknown_instrument", message: "An explicit instrument is required" });
+        return routing.table[0];
+      }
+      if (typeof selector !== "string" || selector.length === 0 || selector === "*") {
+        throw commandError({ code: "unknown_instrument", message: "Unknown instrument" });
+      }
+      if (routing.roles[selector] !== undefined) return routing.roles[selector];
+      if (routing.idToIdx[selector] !== undefined) return selector;
+      const resolved = queryOp(stringify({ kind: "resolve_market", instrument: selector }));
+      if (resolved.status === "ok" && typeof resolved.data === "string" && routing.idToIdx[resolved.data] !== undefined) {
+        return resolved.data;
+      }
+      throw commandError({ code: "unknown_instrument", message: `Unknown or unbound instrument '${selector}'` });
+    }
+
+    function request(query, options) {
+      ensureActive("queries");
+      setPrototypeOf(query, null);
+      if (typeof options === "string") {
+        query.instrument = options;
+      } else if (options !== undefined && options !== null) {
+        query.instrument = options.instrument;
+        query.from_ms = options.from_ms;
+        query.to_ms = options.to_ms;
+      }
+      validateInteger(query.page, "query page");
+      validateInteger(query.from_ms, "query from_ms");
+      validateInteger(query.to_ms, "query to_ms");
+      if (apply(arrayIncludes, ["instrument", "quote", "book", "leverage", "funding"], [query.kind])) {
+        const resolvedId = resolveQueryId(query.instrument, true);
+        delete query.instrument;
+        query.instrument_id = resolvedId;
+      } else if (apply(arrayIncludes, ["balance", "positions", "orders", "order", "fills"], [query.kind])) {
+        if (query.instrument !== undefined && query.instrument !== null) {
+          query.instrument = resolveQueryId(query.instrument, false);
+        }
+      }
+      const result = queryOp(stringify(query));
+      if (result.status === "error") throw commandError(result.error);
+      return result.data;
+    }
+
+    function readBook(instrument, depth) {
+      ensureActive("book reads");
+      const id = resolveQueryId(instrument, true);
+      const idx = routing.idToIdx[id];
+      const d = depth === undefined ? 20 : depth;
+      if (!isSafeInteger(d) || d < 1 || d > 100) {
+        throw new ErrorType("ctx.book depth must be an integer in 1..=100");
+      }
+      const local = bookOp(idx, d);
+      if (local !== null) return local;
+      return null;
+    }
+
+    function checkTradeAllowed(isCancel) {
+      ensureActive("trades");
+      if (currentHookName === "on_stop" && !isCancel) {
+        throw new StrategyError("Strategy on_stop may only cancel orders");
+      }
+    }
+
+    function flushTradeBin(cloid) {
+      tradeBinOp(tradeBuf.subarray(0, encOff));
+      return cloid;
+    }
+
+    function encodeMarket(options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy market trade options");
+      checkUnknownKeys(
+        options,
+        ["instrument", "side", "amount", "slippage_bps", "sl", "tp", "reduce_only", "ttl_ms"],
+        "strategy trade option",
+      );
+      const idx = resolveTargetIdx(options, true);
+      validateDecimalInput(options.amount, "amount", true);
+      validateDecimalInput(options.sl, "sl");
+      validateDecimalInput(options.tp, "tp");
+      validateInteger(options.slippage_bps, "trade slippage_bps");
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(1); // TRADE_TAG_MARKET
+      encU16(idx);
+      encAsciiStr(cloid);
+      encU8(encSide(options.side));
+      const hasSlip = options.slippage_bps !== undefined;
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
+      if (hasSlip) encU32(options.slippage_bps);
+      if (hasTtl) encU64(options.ttl_ms);
+      encAsciiStr(options.amount);
+      encOptStr(options.sl);
+      encOptStr(options.tp);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeLimit(options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy limit trade options");
+      checkUnknownKeys(
+        options,
+        ["instrument", "side", "amount", "price", "tif", "sl", "tp", "reduce_only", "ttl_ms"],
+        "strategy trade option",
+      );
+      const idx = resolveTargetIdx(options, true);
+      validateDecimalInput(options.amount, "amount", true);
+      validateDecimalInput(options.price, "price", true);
+      validateDecimalInput(options.sl, "sl");
+      validateDecimalInput(options.tp, "tp");
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(2); // TRADE_TAG_LIMIT
+      encU16(idx);
+      encAsciiStr(cloid);
+      encU8(encSide(options.side));
+      encU8(encTif(options.tif));
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+      if (hasTtl) encU64(options.ttl_ms);
+      encAsciiStr(options.amount);
+      encAsciiStr(options.price);
+      encOptStr(options.sl);
+      encOptStr(options.tp);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeTrigger(tag, requireAmount, options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy trigger trade options");
+      checkUnknownKeys(
+        options,
+        ["instrument", "side", "amount", "trigger", "limit_price", "reduce_only", "ttl_ms"],
+        "strategy trade option",
+      );
+      const idx = resolveTargetIdx(options, true);
+      validateDecimalInput(options.amount, "amount", requireAmount);
+      validateDecimalInput(options.trigger, "trigger", true);
+      validateDecimalInput(options.limit_price, "limit_price");
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(tag);
+      encU16(idx);
+      encAsciiStr(cloid);
+      encU8(encSide(options.side));
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
+      if (hasTtl) encU64(options.ttl_ms);
+      if (requireAmount) {
+        encAsciiStr(options.amount);
+      } else {
+        encOptStr(options.amount);
+      }
+      encAsciiStr(options.trigger);
+      encOptStr(options.limit_price);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeCancel(options) {
+      checkTradeAllowed(true);
+      requireObject(options, "Strategy cancel options");
+      checkUnknownKeys(options, ["instrument", "order_id"], "strategy trade option");
+      const idx = resolveTargetIdx(options, true);
+      if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+        throw new ErrorType("Strategy cancel requires order_id");
+      }
+      const cloid = nextCloid();
+      encReset();
+      encU8(5); // TRADE_TAG_CANCEL
+      encU16(idx);
+      encAsciiStr(cloid);
+      encAsciiStr(options.order_id);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeBatchCancel(options) {
+      checkTradeAllowed(true);
+      requireObject(options, "Strategy batchCancel options");
+      checkUnknownKeys(options, ["instrument", "order_ids"], "strategy trade option");
+      const idx = resolveTargetIdx(options, true);
+      const oids = options.order_ids;
+      if (!isArray(oids) || oids.length === 0 || oids.length > 50) {
+        throw new ErrorType("Strategy batchCancel requires 1 to 50 order_ids");
+      }
+      const cloid = nextCloid();
+      encReset();
+      encU8(6); // TRADE_TAG_BATCH_CANCEL
+      encU16(idx);
+      encAsciiStr(cloid);
+      encU16(oids.length);
+      for (let i = 0; i < oids.length; i++) {
+        if (typeof oids[i] !== "string" || oids[i].length === 0) {
+          throw new ErrorType(`Invalid order_ids[${i}]`);
+        }
+        encAsciiStr(oids[i]);
+      }
+      return flushTradeBin(cloid);
+    }
+
+    function encodeAmend(options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy amend options");
+      checkUnknownKeys(options, ["instrument", "order_id", "price", "amount", "ttl_ms"], "strategy trade option");
+      const idx = resolveTargetIdx(options, true);
+      if (typeof options.order_id !== "string" || options.order_id.length === 0) {
+        throw new ErrorType("Strategy amend requires order_id");
+      }
+      validateDecimalInput(options.price, "price");
+      validateDecimalInput(options.amount, "amount");
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(7); // TRADE_TAG_AMEND
+      encU16(idx);
+      encAsciiStr(cloid);
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8(hasTtl ? 1 : 0);
+      if (hasTtl) encU64(options.ttl_ms);
+      encAsciiStr(options.order_id);
+      encOptStr(options.price);
+      encOptStr(options.amount);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeBatchModify(options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy batchModify options");
+      checkUnknownKeys(options, ["instrument", "modifies", "ttl_ms"], "strategy trade option");
+      const idx = resolveTargetIdx(options, true);
+      const modifies = options.modifies;
+      if (!isArray(modifies) || modifies.length === 0 || modifies.length > 50) {
+        throw new ErrorType("Strategy batchModify requires 1 to 50 legs");
+      }
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(8); // TRADE_TAG_BATCH_MODIFY
+      encU16(idx);
+      encAsciiStr(cloid);
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8(hasTtl ? 1 : 0);
+      if (hasTtl) encU64(options.ttl_ms);
+      encU16(modifies.length);
+      for (let i = 0; i < modifies.length; i++) {
+        const leg = modifies[i];
+        requireObject(leg, `batchModify[${i}]`);
+        checkUnknownKeys(leg, ["order_id", "price", "amount"], "batchModify leg option");
+        if (typeof leg.order_id !== "string" || leg.order_id.length === 0) {
+          throw new ErrorType(`batchModify[${i}] requires order_id`);
+        }
+        validateDecimalInput(leg.price, "price");
+        validateDecimalInput(leg.amount, "amount");
+        encAsciiStr(leg.order_id);
+        encOptStr(leg.price);
+        encOptStr(leg.amount);
+      }
+      return flushTradeBin(cloid);
+    }
+
+    function encodeCancelAll(options) {
+      checkTradeAllowed(true);
+      if (options === undefined) options = create(null);
+      requireObject(options, "Strategy cancelAll options");
+      const owned = hasOwn(options, "all_owned");
+      if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
+      const cloid = nextCloid();
+      encReset();
+      if (owned) {
+        if ("instrument" in options || options.all_owned !== true) {
+          throw new ErrorType("cancelAll requires exactly one scope");
+        }
+        encU8(10); // TRADE_TAG_CANCEL_ALL_OWNED
+        encU16(0);
+        encAsciiStr(cloid);
+      } else {
+        const idx = resolveTargetIdx(options, true, true);
+        encU8(9); // TRADE_TAG_CANCEL_ALL
+        encU16(idx);
+        encAsciiStr(cloid);
+      }
+      return flushTradeBin(cloid);
+    }
+
+    function encodeClose(options) {
+      checkTradeAllowed(false);
+      if (options === undefined) options = create(null);
+      requireObject(options, "Strategy close options");
+      checkUnknownKeys(options, ["instrument", "amount", "ttl_ms"], "strategy trade option");
+      const idx = resolveTargetIdx(options, true);
+      validateDecimalInput(options.amount, "amount");
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(11); // TRADE_TAG_CLOSE
+      encU16(idx);
+      encAsciiStr(cloid);
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8(hasTtl ? 1 : 0);
+      if (hasTtl) encU64(options.ttl_ms);
+      encOptStr(options.amount);
+      return flushTradeBin(cloid);
+    }
+
+    function encodeBatch(options) {
+      checkTradeAllowed(false);
+      requireObject(options, "Strategy batch trade options");
+      checkUnknownKeys(options, ["instrument", "orders", "ttl_ms"], "strategy trade option");
+      const rawOrders = options.orders;
+      if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
+        throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
+      }
+      const idx = resolveTargetIdx(options, true);
+      validateInteger(options.ttl_ms, "trade ttl_ms");
+      const cloid = nextCloid();
+      encReset();
+      encU8(12); // TRADE_TAG_BATCH
+      encU16(idx);
+      encAsciiStr(cloid);
+      const hasTtl = options.ttl_ms !== undefined;
+      encU8(hasTtl ? 1 : 0);
+      if (hasTtl) encU64(options.ttl_ms);
+      encU16(rawOrders.length);
+      for (let i = 0; i < rawOrders.length; i++) {
+        const item = rawOrders[i];
+        requireObject(item, `Strategy batch order[${i}]`);
+        if ("instrument" in item && resolveTargetIdx(item, true) !== idx) {
+          throw new ErrorType("Mixed instrument batch");
+        }
+        const kind = item.kind;
+        if (kind === "market") {
+          checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "slippage_bps", "reduce_only"], "strategy batch order option");
+          validateInteger(item.slippage_bps, "batch trade slippage_bps");
+          if (item.slippage_bps !== undefined && item.slippage_bps > 10000) {
+            throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
+          }
+          validateDecimalInput(item.amount, "amount", true);
+          encU8(1);
+          encU8(encSide(item.side));
+          const hasSlip = item.slippage_bps !== undefined;
+          encU8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
+          if (hasSlip) encU32(item.slippage_bps);
+          encAsciiStr(item.amount);
+        } else if (kind === "limit") {
+          checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "price", "tif", "reduce_only"], "strategy batch order option");
+          validateDecimalInput(item.amount, "amount", true);
+          validateDecimalInput(item.price, "price", true);
+          encU8(2);
+          encU8(encSide(item.side));
+          encU8(encTif(item.tif));
+          encU8(item.reduce_only ? 1 : 0);
+          encAsciiStr(item.amount);
+          encAsciiStr(item.price);
+        } else if (kind === "stop" || kind === "take") {
+          checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "trigger", "limit_price", "reduce_only"], "strategy batch order option");
+          if (item.amount === undefined || String(item.amount).trim() === "") {
+            throw new ErrorType(`Strategy batch ${kind} order requires an explicit amount`);
+          }
+          validateDecimalInput(item.amount, "amount", true);
+          validateDecimalInput(item.trigger, "trigger", true);
+          validateDecimalInput(item.limit_price, "limit_price");
+          encU8(kind === "stop" ? 3 : 4);
+          encU8(encSide(item.side));
+          encU8(item.reduce_only ? 1 : 0);
+          encAsciiStr(item.amount);
+          encAsciiStr(item.trigger);
+          encOptStr(item.limit_price);
+        } else {
+          throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
+        }
+      }
+      return flushTradeBin(cloid);
+    }
+
+    const sharedQuery = freeze({
+      quote: (instrument) => request({ kind: "quote", instrument }),
+      book: (instrument, depth) => request({ kind: "book", instrument, depth }),
+      instrument: (instrument) => request({ kind: "instrument", instrument }),
+      instruments: (page) => request({ kind: "instruments", page }),
+      balance: (instrument) => request({ kind: "balance", instrument }),
+      positions: (instrument) => request({ kind: "positions", instrument }),
+      orders: (instrument) => request({ kind: "orders", instrument }),
+      order: (id, instrument) => request({ kind: "order", id, instrument }),
+      fills: (options) => request({ kind: "fills" }, options),
+      funding: (options) => request({ kind: "funding" }, options),
+      leverage: (instrument) => request({ kind: "leverage", instrument }),
+      status: () => request({ kind: "status" }),
+      risk: () => request({ kind: "risk" }),
+    });
+    const sharedTrade = freeze({
+      market: encodeMarket,
+      limit: encodeLimit,
+      stop: (opts) => encodeTrigger(3, false, opts),
+      take: (opts) => encodeTrigger(4, true, opts),
+      batch: encodeBatch,
+      amend: encodeAmend,
+      batchModify: encodeBatchModify,
+      cancel: encodeCancel,
+      batchCancel: encodeBatchCancel,
+      cancelAll: encodeCancelAll,
+      close: encodeClose,
+    });
+    const ctx = create(null);
+    ctx.roles = emptyRoles;
+    ctx.log = log;
+    ctx.book = readBook;
+    ctx.indicators = indicators.reads;
+    ctx.params = liveParams;
+    ctx.paramVersion = liveParamVersion;
+    ctx.query = sharedQuery;
+    ctx.trade = sharedTrade;
+
     function invoke(name, event, details) {
       if (name === "__warmed") {
         return indicators.warmedCustom();
@@ -634,432 +1062,12 @@
       }
 
       logs = setPrototypeOf([], null);
-      let active = true;
-
-      function ensureActive(action) {
-        if (!active) {
-          throw new StrategyError(`Strategy ${action} require the current callback context`);
-        }
-      }
-
-      function resolveQueryId(selector, required) {
-        if (!routing) throw commandError({ code: "unknown_instrument", message: "Unbound session" });
-        if (selector === undefined || selector === null) {
-          if (!required) return undefined;
-          if (!routing.single) throw commandError({ code: "unknown_instrument", message: "An explicit instrument is required" });
-          return routing.table[0];
-        }
-        if (typeof selector !== "string" || selector.length === 0 || selector === "*") {
-          throw commandError({ code: "unknown_instrument", message: "Unknown instrument" });
-        }
-        if (routing.roles[selector] !== undefined) return routing.roles[selector];
-        if (routing.idToIdx[selector] !== undefined) return selector;
-        const resolved = queryOp(stringify({ kind: "resolve_market", instrument: selector }));
-        if (resolved.status === "ok" && typeof resolved.data === "string" && routing.idToIdx[resolved.data] !== undefined) {
-          return resolved.data;
-        }
-        throw commandError({ code: "unknown_instrument", message: `Unknown or unbound instrument '${selector}'` });
-      }
-
-      function request(query, options) {
-        ensureActive("queries");
-        setPrototypeOf(query, null);
-        if (typeof options === "string") {
-          query.instrument = options;
-        } else if (options !== undefined && options !== null) {
-          query.instrument = options.instrument;
-          query.from_ms = options.from_ms;
-          query.to_ms = options.to_ms;
-        }
-        validateInteger(query.page, "query page");
-        validateInteger(query.from_ms, "query from_ms");
-        validateInteger(query.to_ms, "query to_ms");
-        if (apply(arrayIncludes, ["instrument", "quote", "book", "leverage", "funding"], [query.kind])) {
-          const resolvedId = resolveQueryId(query.instrument, true);
-          delete query.instrument;
-          query.instrument_id = resolvedId;
-        } else if (apply(arrayIncludes, ["balance", "positions", "orders", "order", "fills"], [query.kind])) {
-          if (query.instrument !== undefined && query.instrument !== null) {
-            query.instrument = resolveQueryId(query.instrument, false);
-          }
-        }
-        const result = queryOp(stringify(query));
-        if (result.status === "error") throw commandError(result.error);
-        return result.data;
-      }
-
-      function readBook(instrument, depth) {
-        ensureActive("book reads");
-        const id = resolveQueryId(instrument, true);
-        const idx = routing.idToIdx[id];
-        const d = depth === undefined ? 20 : depth;
-        if (!isSafeInteger(d) || d < 1 || d > 100) {
-          throw new ErrorType("ctx.book depth must be an integer in 1..=100");
-        }
-        const local = bookOp(idx, d);
-        if (local !== null) return local;
-        return null;
-      }
-
-      function checkTradeAllowed(isCancel) {
-        ensureActive("trades");
-        if (name === "on_stop" && !isCancel) {
-          throw new StrategyError("Strategy on_stop may only cancel orders");
-        }
-      }
-
-      function flushTradeBin(cloid) {
-        tradeBinOp(tradeBuf.subarray(0, encOff));
-        return cloid;
-      }
-
-      function encodeMarket(options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy market trade options");
-        checkUnknownKeys(
-          options,
-          ["instrument", "side", "amount", "slippage_bps", "sl", "tp", "reduce_only", "ttl_ms"],
-          "strategy trade option",
-        );
-        const idx = resolveTargetIdx(options, true);
-        validateDecimalInput(options.amount, "amount", true);
-        validateDecimalInput(options.sl, "sl");
-        validateDecimalInput(options.tp, "tp");
-        validateInteger(options.slippage_bps, "trade slippage_bps");
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(1); // TRADE_TAG_MARKET
-        encU16(idx);
-        encAsciiStr(cloid);
-        encU8(encSide(options.side));
-        const hasSlip = options.slippage_bps !== undefined;
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8((options.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0) | (hasTtl ? 4 : 0));
-        if (hasSlip) encU32(options.slippage_bps);
-        if (hasTtl) encU64(options.ttl_ms);
-        encAsciiStr(options.amount);
-        encOptStr(options.sl);
-        encOptStr(options.tp);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeLimit(options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy limit trade options");
-        checkUnknownKeys(
-          options,
-          ["instrument", "side", "amount", "price", "tif", "sl", "tp", "reduce_only", "ttl_ms"],
-          "strategy trade option",
-        );
-        const idx = resolveTargetIdx(options, true);
-        validateDecimalInput(options.amount, "amount", true);
-        validateDecimalInput(options.price, "price", true);
-        validateDecimalInput(options.sl, "sl");
-        validateDecimalInput(options.tp, "tp");
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(2); // TRADE_TAG_LIMIT
-        encU16(idx);
-        encAsciiStr(cloid);
-        encU8(encSide(options.side));
-        encU8(encTif(options.tif));
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-        if (hasTtl) encU64(options.ttl_ms);
-        encAsciiStr(options.amount);
-        encAsciiStr(options.price);
-        encOptStr(options.sl);
-        encOptStr(options.tp);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeTrigger(tag, requireAmount, options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy trigger trade options");
-        checkUnknownKeys(
-          options,
-          ["instrument", "side", "amount", "trigger", "limit_price", "reduce_only", "ttl_ms"],
-          "strategy trade option",
-        );
-        const idx = resolveTargetIdx(options, true);
-        validateDecimalInput(options.amount, "amount", requireAmount);
-        validateDecimalInput(options.trigger, "trigger", true);
-        validateDecimalInput(options.limit_price, "limit_price");
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(tag);
-        encU16(idx);
-        encAsciiStr(cloid);
-        encU8(encSide(options.side));
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8((options.reduce_only ? 1 : 0) | (hasTtl ? 2 : 0));
-        if (hasTtl) encU64(options.ttl_ms);
-        if (requireAmount) {
-          encAsciiStr(options.amount);
-        } else {
-          encOptStr(options.amount);
-        }
-        encAsciiStr(options.trigger);
-        encOptStr(options.limit_price);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeCancel(options) {
-        checkTradeAllowed(true);
-        requireObject(options, "Strategy cancel options");
-        checkUnknownKeys(options, ["instrument", "order_id"], "strategy trade option");
-        const idx = resolveTargetIdx(options, true);
-        if (typeof options.order_id !== "string" || options.order_id.length === 0) {
-          throw new ErrorType("Strategy cancel requires order_id");
-        }
-        const cloid = nextCloid();
-        encReset();
-        encU8(5); // TRADE_TAG_CANCEL
-        encU16(idx);
-        encAsciiStr(cloid);
-        encAsciiStr(options.order_id);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeBatchCancel(options) {
-        checkTradeAllowed(true);
-        requireObject(options, "Strategy batchCancel options");
-        checkUnknownKeys(options, ["instrument", "order_ids"], "strategy trade option");
-        const idx = resolveTargetIdx(options, true);
-        const oids = options.order_ids;
-        if (!isArray(oids) || oids.length === 0 || oids.length > 50) {
-          throw new ErrorType("Strategy batchCancel requires 1 to 50 order_ids");
-        }
-        const cloid = nextCloid();
-        encReset();
-        encU8(6); // TRADE_TAG_BATCH_CANCEL
-        encU16(idx);
-        encAsciiStr(cloid);
-        encU16(oids.length);
-        for (let i = 0; i < oids.length; i++) {
-          if (typeof oids[i] !== "string" || oids[i].length === 0) {
-            throw new ErrorType(`Invalid order_ids[${i}]`);
-          }
-          encAsciiStr(oids[i]);
-        }
-        return flushTradeBin(cloid);
-      }
-
-      function encodeAmend(options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy amend options");
-        checkUnknownKeys(options, ["instrument", "order_id", "price", "amount", "ttl_ms"], "strategy trade option");
-        const idx = resolveTargetIdx(options, true);
-        if (typeof options.order_id !== "string" || options.order_id.length === 0) {
-          throw new ErrorType("Strategy amend requires order_id");
-        }
-        validateDecimalInput(options.price, "price");
-        validateDecimalInput(options.amount, "amount");
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(7); // TRADE_TAG_AMEND
-        encU16(idx);
-        encAsciiStr(cloid);
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8(hasTtl ? 1 : 0);
-        if (hasTtl) encU64(options.ttl_ms);
-        encAsciiStr(options.order_id);
-        encOptStr(options.price);
-        encOptStr(options.amount);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeBatchModify(options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy batchModify options");
-        checkUnknownKeys(options, ["instrument", "modifies", "ttl_ms"], "strategy trade option");
-        const idx = resolveTargetIdx(options, true);
-        const modifies = options.modifies;
-        if (!isArray(modifies) || modifies.length === 0 || modifies.length > 50) {
-          throw new ErrorType("Strategy batchModify requires 1 to 50 legs");
-        }
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(8); // TRADE_TAG_BATCH_MODIFY
-        encU16(idx);
-        encAsciiStr(cloid);
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8(hasTtl ? 1 : 0);
-        if (hasTtl) encU64(options.ttl_ms);
-        encU16(modifies.length);
-        for (let i = 0; i < modifies.length; i++) {
-          const leg = modifies[i];
-          requireObject(leg, `batchModify[${i}]`);
-          checkUnknownKeys(leg, ["order_id", "price", "amount"], "batchModify leg option");
-          if (typeof leg.order_id !== "string" || leg.order_id.length === 0) {
-            throw new ErrorType(`batchModify[${i}] requires order_id`);
-          }
-          validateDecimalInput(leg.price, "price");
-          validateDecimalInput(leg.amount, "amount");
-          encAsciiStr(leg.order_id);
-          encOptStr(leg.price);
-          encOptStr(leg.amount);
-        }
-        return flushTradeBin(cloid);
-      }
-
-      function encodeCancelAll(options) {
-        checkTradeAllowed(true);
-        if (options === undefined) options = create(null);
-        requireObject(options, "Strategy cancelAll options");
-        const owned = hasOwn(options, "all_owned");
-        if ("all_owned" in options && !owned) throw new ErrorType("Inherited scope is invalid");
-        const cloid = nextCloid();
-        encReset();
-        if (owned) {
-          if ("instrument" in options || options.all_owned !== true) {
-            throw new ErrorType("cancelAll requires exactly one scope");
-          }
-          encU8(10); // TRADE_TAG_CANCEL_ALL_OWNED
-          encU16(0);
-          encAsciiStr(cloid);
-        } else {
-          const idx = resolveTargetIdx(options, true, true);
-          encU8(9); // TRADE_TAG_CANCEL_ALL
-          encU16(idx);
-          encAsciiStr(cloid);
-        }
-        return flushTradeBin(cloid);
-      }
-
-      function encodeClose(options) {
-        checkTradeAllowed(false);
-        if (options === undefined) options = create(null);
-        requireObject(options, "Strategy close options");
-        checkUnknownKeys(options, ["instrument", "amount", "ttl_ms"], "strategy trade option");
-        const idx = resolveTargetIdx(options, true);
-        validateDecimalInput(options.amount, "amount");
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(11); // TRADE_TAG_CLOSE
-        encU16(idx);
-        encAsciiStr(cloid);
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8(hasTtl ? 1 : 0);
-        if (hasTtl) encU64(options.ttl_ms);
-        encOptStr(options.amount);
-        return flushTradeBin(cloid);
-      }
-
-      function encodeBatch(options) {
-        checkTradeAllowed(false);
-        requireObject(options, "Strategy batch trade options");
-        checkUnknownKeys(options, ["instrument", "orders", "ttl_ms"], "strategy trade option");
-        const rawOrders = options.orders;
-        if (!isArray(rawOrders) || rawOrders.length === 0 || rawOrders.length > 50) {
-          throw new ErrorType("Strategy batch trade requires 1 to 50 orders");
-        }
-        const idx = resolveTargetIdx(options, true);
-        validateInteger(options.ttl_ms, "trade ttl_ms");
-        const cloid = nextCloid();
-        encReset();
-        encU8(12); // TRADE_TAG_BATCH
-        encU16(idx);
-        encAsciiStr(cloid);
-        const hasTtl = options.ttl_ms !== undefined;
-        encU8(hasTtl ? 1 : 0);
-        if (hasTtl) encU64(options.ttl_ms);
-        encU16(rawOrders.length);
-        for (let i = 0; i < rawOrders.length; i++) {
-          const item = rawOrders[i];
-          requireObject(item, `Strategy batch order[${i}]`);
-          if ("instrument" in item && resolveTargetIdx(item, true) !== idx) {
-            throw new ErrorType("Mixed instrument batch");
-          }
-          const kind = item.kind;
-          if (kind === "market") {
-            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "slippage_bps", "reduce_only"], "strategy batch order option");
-            validateInteger(item.slippage_bps, "batch trade slippage_bps");
-            if (item.slippage_bps !== undefined && item.slippage_bps > 10000) {
-              throw new ErrorType("batch trade slippage_bps must be between 0 and 10000");
-            }
-            validateDecimalInput(item.amount, "amount", true);
-            encU8(1);
-            encU8(encSide(item.side));
-            const hasSlip = item.slippage_bps !== undefined;
-            encU8((item.reduce_only ? 1 : 0) | (hasSlip ? 2 : 0));
-            if (hasSlip) encU32(item.slippage_bps);
-            encAsciiStr(item.amount);
-          } else if (kind === "limit") {
-            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "price", "tif", "reduce_only"], "strategy batch order option");
-            validateDecimalInput(item.amount, "amount", true);
-            validateDecimalInput(item.price, "price", true);
-            encU8(2);
-            encU8(encSide(item.side));
-            encU8(encTif(item.tif));
-            encU8(item.reduce_only ? 1 : 0);
-            encAsciiStr(item.amount);
-            encAsciiStr(item.price);
-          } else if (kind === "stop" || kind === "take") {
-            checkUnknownKeys(item, ["kind", "instrument", "side", "amount", "trigger", "limit_price", "reduce_only"], "strategy batch order option");
-            if (item.amount === undefined || String(item.amount).trim() === "") {
-              throw new ErrorType(`Strategy batch ${kind} order requires an explicit amount`);
-            }
-            validateDecimalInput(item.amount, "amount", true);
-            validateDecimalInput(item.trigger, "trigger", true);
-            validateDecimalInput(item.limit_price, "limit_price");
-            encU8(kind === "stop" ? 3 : 4);
-            encU8(encSide(item.side));
-            encU8(item.reduce_only ? 1 : 0);
-            encAsciiStr(item.amount);
-            encAsciiStr(item.trigger);
-            encOptStr(item.limit_price);
-          } else {
-            throw new ErrorType(`Invalid strategy batch order kind: ${String(kind)}`);
-          }
-        }
-        return flushTradeBin(cloid);
-      }
-
-      const ctx = create(null);
-      ctx.roles = routing ? routing.roles : freeze(create(null));
-      ctx.log = log;
-      ctx.book = readBook;
-      ctx.indicators = indicators.reads;
+      active = true;
+      currentHookName = name;
+      ctx.roles = routing ? routing.roles : emptyRoles;
       ctx.params = liveParams;
       ctx.paramVersion = liveParamVersion;
-      ctx.query = {
-        quote: (instrument) => request({ kind: "quote", instrument }),
-        book: (instrument, depth) => request({ kind: "book", instrument, depth }),
-        instrument: (instrument) => request({ kind: "instrument", instrument }),
-        instruments: (page) => request({ kind: "instruments", page }),
-        balance: (instrument) => request({ kind: "balance", instrument }),
-        positions: (instrument) => request({ kind: "positions", instrument }),
-        orders: (instrument) => request({ kind: "orders", instrument }),
-        order: (id, instrument) => request({ kind: "order", id, instrument }),
-        fills: (options) => request({ kind: "fills" }, options),
-        funding: (options) => request({ kind: "funding" }, options),
-        leverage: (instrument) => request({ kind: "leverage", instrument }),
-        status: () => request({ kind: "status" }),
-        risk: () => request({ kind: "risk" }),
-      };
-      ctx.trade =
-        name === "__update_params"
-          ? paramChangeReadOnlyTrade
-          : {
-              market: encodeMarket,
-              limit: encodeLimit,
-              stop: (opts) => encodeTrigger(3, false, opts),
-              take: (opts) => encodeTrigger(4, true, opts),
-              batch: encodeBatch,
-              amend: encodeAmend,
-              batchModify: encodeBatchModify,
-              cancel: encodeCancel,
-              batchCancel: encodeBatchCancel,
-              cancelAll: encodeCancelAll,
-              close: encodeClose,
-            };
+      ctx.trade = name === "__update_params" ? paramChangeReadOnlyTrade : sharedTrade;
 
       try {
         if (name === "__update_params") {
@@ -1098,6 +1106,7 @@
         return logs;
       } finally {
         active = false;
+        currentHookName = "";
         logs = undefined;
       }
     }
@@ -1118,6 +1127,7 @@
       stringify(indicators.native),
       hasExecutionCallbacks,
       stringify(paramSpecs),
+      indicators.hasCustom,
     ];
   };
 })();

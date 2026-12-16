@@ -30,7 +30,7 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::get_exec_event_sender,
     messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+        BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
@@ -78,7 +78,7 @@ use crate::{
             clamp_price_to_precision, derive_limit_from_trigger, derive_market_order_price,
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, round_to_sig_figs,
+            parse_combined_account_balances_and_margins, compute_account_equity_usdc, round_to_sig_figs,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -1141,6 +1141,7 @@ impl HyperliquidExecutionClient {
         // registers for await_account_registered.
         emit_account_state(
             &self.emitter,
+            &self.velo_gates,
             &perp_state,
             &spot_state,
             abstraction,
@@ -2489,6 +2490,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
         Ok(())
     }
 
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.batch_modify_orders(cmd.modifies)
+    }
+
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         log::debug!("Cancelling order: {cmd}");
 
@@ -2868,6 +2873,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let account_address = self.get_account_address()?;
         let emitter = self.emitter.clone();
+        let velo_gates = self.velo_gates.clone();
         let clock = self.clock;
 
         self.spawn_task("query_account", async move {
@@ -2892,7 +2898,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .context("failed to fetch user abstraction")?;
 
             let ts_event = clock.get_time_ns();
-            emit_account_state(&emitter, &perp_state, &spot_state, abstraction, ts_event)
+            emit_account_state(&emitter, &velo_gates, &perp_state, &spot_state, abstraction, ts_event)
         });
 
         Ok(())
@@ -3149,6 +3155,17 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         log::info!("Disconnecting Hyperliquid execution client");
+
+        let disarm_dms = self.config.scheduled_cancel_timeout_secs.is_some() && self.core.is_connected();
+        self.velo_gates.mark_disconnected();
+        self.begin_session_shutdown();
+        if disarm_dms {
+            match tokio::time::timeout(Duration::from_secs(2), self.http_client.schedule_cancel(None)).await {
+                Ok(Ok(())) => log::info!("Cleared Hyperliquid scheduled cancel (DMS) on graceful disconnect"),
+                Ok(Err(e)) => log::warn!("Failed to clear Hyperliquid scheduled cancel on disconnect: {e}"),
+                Err(_) => log::warn!("Timed out clearing Hyperliquid scheduled cancel on disconnect"),
+            }
+        }
 
         self.teardown_partial_connect().await?;
 
@@ -4344,6 +4361,7 @@ impl HyperliquidExecutionClient {
                             let state = data.clearinghouse_state;
                             emit_account_state(
                                 &emitter,
+                                &velo_gates,
                                 &state,
                                 &spot_state,
                                 abstraction,
@@ -4355,6 +4373,7 @@ impl HyperliquidExecutionClient {
                         NautilusWsMessage::SpotState(state) => {
                             emit_account_state(
                                 &emitter,
+                                &velo_gates,
                                 &perp_state,
                                 &state,
                                 abstraction,
@@ -4422,6 +4441,7 @@ impl HyperliquidExecutionClient {
 
 fn emit_account_state(
     emitter: &ExecutionEventEmitter,
+    velo_gates: &HyperliquidExecutionGates,
     perp_state: &ClearinghouseState,
     spot_state: &SpotClearinghouseState,
     abstraction: HyperliquidAccountAbstraction,
@@ -4430,6 +4450,9 @@ fn emit_account_state(
     let (balances, margins) =
         parse_combined_account_balances_and_margins(perp_state, spot_state, abstraction)
             .context("failed to parse combined account balances and margins")?;
+    if let Some(equity) = compute_account_equity_usdc(perp_state, spot_state, abstraction) {
+        velo_gates.set_latest_equity_usdc(equity);
+    }
     emitter.emit_account_state(balances, margins, true, ts_event, None);
     Ok(())
 }

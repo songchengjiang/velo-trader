@@ -4,9 +4,12 @@ use nautilus_common::actor::registry::try_get_actor_unchecked;
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_live::node::NodeState;
 use nautilus_model::{
+    events::AccountState,
     identifiers::{InstrumentId, StrategyId},
     orders::{Order, OrderAny},
+    types::Currency,
 };
+use rust_decimal::Decimal;
 use ustr::Ustr;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
 use velo_venues::HyperliquidAdapter;
@@ -180,6 +183,32 @@ impl LiveNodeContext {
             now_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
             feed_connected: feed_ready,
             sequence_recovered: feed_ready,
+        }
+    }
+
+    pub(super) fn sample_equity_usdc(&self, state: Option<&AccountState>) -> Option<Decimal> {
+        if self.live_execution_enabled
+            && let Some(eq) = self.adapter.as_ref().and_then(|a| a.latest_equity_usdc())
+        {
+            return Some(eq);
+        }
+        let base = state
+            .and_then(|s| s.balances.iter().find(|b| b.currency == Currency::USDC()).map(|b| b.total.as_decimal()))
+            .or_else(|| {
+                self.cache.borrow().account_for_venue(&self.primary_venue)
+                    .and_then(|a| a.balance(Some(Currency::USDC())).copied())
+                    .map(|b| b.total.as_decimal())
+            })?;
+        let unreal = self.portfolio.try_borrow_mut().ok()
+            .and_then(|mut p| p.unrealized_pnls(&self.primary_venue, None, None))
+            .and_then(|m| m.get(&Currency::USDC()).copied())
+            .map_or(Decimal::ZERO, |m| m.as_decimal());
+        Some(base + unreal)
+    }
+
+    pub(super) fn update_risk_equity(&self, state: Option<&AccountState>) {
+        if let Some(eq) = self.sample_equity_usdc(state) {
+            self.risk_gate.on_equity_update(eq);
         }
     }
 

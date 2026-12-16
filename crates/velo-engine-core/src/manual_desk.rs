@@ -295,7 +295,7 @@ impl VeloManualDesk {
     }
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
-        self.risk_gate.release(client_order_id);
+        if !self.risk_gate.has_global_event_sync() { self.risk_gate.release(client_order_id); }
         self.waiters.resolve_modify(
             client_order_id,
             ManualActionAck::Rejected("Order reached terminal state while modify was pending".to_owned()),
@@ -383,7 +383,9 @@ nautilus_strategy!(VeloManualDesk, {
     fn on_order_filled(&mut self, e: &OrderFilled) {
         let is_closed = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id)
             .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
-        self.risk_gate.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+        }
         if is_closed { self.cleanup_terminal(&e.client_order_id); }
         let report = self.build_order_report(e.client_order_id);
         self.waiters.resolve_order(&e.client_order_id, ManualOrderAck::Filled { client_order_id: e.client_order_id, venue_order_id: e.venue_order_id, report });
@@ -414,8 +416,10 @@ nautilus_strategy!(VeloManualDesk, {
         if let Some(id) = e.causation_id { self.waiters.bind_modify_command_id(&e.client_order_id, id); }
     }
     fn on_order_updated(&mut self, e: OrderUpdated) {
-        let rem = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
-        self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
+        if !self.risk_gate.has_global_event_sync() {
+            let rem = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
+            self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
+        }
         self.waiters.resolve_modify_for_update(&e);
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {

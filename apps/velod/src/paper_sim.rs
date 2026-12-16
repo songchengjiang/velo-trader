@@ -60,6 +60,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             sim: PaperSimState {
                 cache, virtual_clock, exchange, inner,
                 registered: Rc::new(RefCell::new(HashSet::new())), last_quotes: Rc::new(RefCell::new(HashMap::new())),
+                live_mark_instruments: Rc::new(RefCell::new(HashSet::new())),
             },
             connected: AtomicBool::new(false), quote_subscription_active: false,
         }))
@@ -76,6 +77,7 @@ struct PaperSimState {
     inner: BacktestExecutionClient,
     registered: Rc<RefCell<HashSet<InstrumentId>>>,
     last_quotes: Rc<RefCell<HashMap<InstrumentId, QuoteTick>>>,
+    live_mark_instruments: Rc<RefCell<HashSet<InstrumentId>>>,
 }
 
 impl PaperSimState {
@@ -140,6 +142,13 @@ impl LiveSimulatedPaperClient {
         Ok(())
     }
 
+    fn push_mid_mark_price(exchange: &mut SimulatedExchange, quote: QuoteTick) {
+        let mid = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
+        if let Ok(value) = Price::from_decimal_dp(mid, quote.bid_price.precision) {
+            let _ = exchange.process_mark_price(&MarkPriceUpdate::new(quote.instrument_id, value, quote.ts_event, quote.ts_init));
+        }
+    }
+
     fn schedule_submission_flush(&self, instrument_id: InstrumentId) {
         if let Some(mut desk) = try_get_actor_unchecked::<VeloManualDesk>(&Ustr::from(MANUAL_DESK_STRATEGY_ID)) && desk.is_running() {
             desk.pin_paper_quotes(instrument_id);
@@ -157,7 +166,12 @@ impl LiveSimulatedPaperClient {
                     sim.advance_clock(quote.map_or(now, |q| q.ts_init.max(now)));
                     let mut ex = sim.exchange.borrow_mut();
                     sim.register_inst(&mut ex, inst);
-                    if let Some(q) = quote { let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q); }
+                    if let Some(q) = quote {
+                        let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
+                        if !sim.live_mark_instruments.borrow().contains(&q.instrument_id) {
+                            Self::push_mid_mark_price(&mut ex, q);
+                        }
+                    }
                 }
             }
             sim.inner.drain_queued_events();
@@ -211,12 +225,36 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                         let mut ex = sim.exchange.borrow_mut();
                         if let Some(inst) = inst_opt { sim.register_inst(&mut ex, inst); }
                         let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
+                        if !sim.live_mark_instruments.borrow().contains(&q.instrument_id) {
+                            Self::push_mid_mark_price(&mut ex, q);
+                        }
                         ex.process(ts);
                     }
                     sim.inner.drain_queued_events();
                 });
             });
             msgbus::subscribe_quotes(pattern, handler, None);
+
+            let sim_mp = self.sim.clone();
+            let mp_pattern = MStr::<Pattern>::from(format!("data.mark_prices.{}.*", self.venue));
+            let mp_handler = TypedHandler::from(move |mp: &MarkPriceUpdate| {
+                let (update, sim) = (*mp, sim_mp.clone());
+                tokio::task::spawn_local(async move {
+                    sim.live_mark_instruments.borrow_mut().insert(update.instrument_id);
+                    let inst_opt = (!sim.registered.borrow().contains(&update.instrument_id))
+                        .then(|| sim.cache.borrow().instrument(&update.instrument_id).cloned()).flatten();
+                    let ts = sim.advance_clock(update.ts_init.max(get_atomic_clock_realtime().get_time_ns()));
+                    sim.inner.drain_queued_events();
+                    {
+                        let mut ex = sim.exchange.borrow_mut();
+                        if let Some(inst) = inst_opt { sim.register_inst(&mut ex, inst); }
+                        let _ = ex.process_mark_price(&update);
+                        ex.process(ts);
+                    }
+                    sim.inner.drain_queued_events();
+                });
+            });
+            msgbus::subscribe_mark_prices(mp_pattern, mp_handler, None);
             self.quote_subscription_active = true;
         }
         let balances = self.starting_balances.iter().map(|m| AccountBalance::new(*m, Money::new(0.0, m.currency), *m)).collect();

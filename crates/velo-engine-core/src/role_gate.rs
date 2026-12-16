@@ -1,7 +1,7 @@
 //! Per-instance visible market progress, shared by admission and dispatch.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap},
     fmt,
     sync::{
         Arc, Mutex,
@@ -30,12 +30,10 @@ struct Progress {
     gaps: HashMap<Feed, u64>,
     positions: HashMap<InstrumentId, u64>,
     stopped: bool,
-    queued: HashMap<Feed, VecDeque<Option<u64>>>,
     books: HashMap<InstrumentId, u64>,
     bars: HashMap<BarType, u64>,
     ready: BTreeSet<String>,
     connection: u64,
-    dropped: HashSet<Feed>,
 }
 
 type ConnectionReader = Arc<dyn Fn() -> (bool, u64, u64) + Send + Sync>;
@@ -109,12 +107,6 @@ impl RoleGate {
         self.feeds()
     }
 
-    pub fn dropped(&self, feed: Feed) {
-        let mut p = self.progress.lock().unwrap();
-        *p.gaps.entry(feed).or_default() += 1;
-        p.dropped.insert(feed);
-    }
-
     fn ttl(source: InputGap) -> u64 {
         match source {
             InputGap::Bar(bt) => period(bt),
@@ -124,16 +116,13 @@ impl RoleGate {
     }
 
     fn healthy(p: &Progress, feed: &Feed, now: u64) -> bool {
-        !p.dropped.contains(feed)
-            && p.queued.get(feed).is_none_or(VecDeque::is_empty)
-            && p.visible.get(feed).is_some_and(|ts| now.checked_sub(*ts).is_some_and(|age| age < Self::ttl(feed.1)))
+        p.visible.get(feed).is_some_and(|ts| now.checked_sub(*ts).is_some_and(|age| age < Self::ttl(feed.1)))
     }
 
     fn feed_warning(p: &Progress, feed: &Feed, now: u64) -> String {
         format!(
-            "Missing, stale or pending {} {:?} (visible_ns={:?}, now_ns={now}, pending={}, dropped={})",
+            "Missing or stale {} {:?} (visible_ns={:?}, now_ns={now})",
             feed.0, feed.1, p.visible.get(feed),
-            p.queued.get(feed).map_or(0, VecDeque::len), p.dropped.contains(feed),
         )
     }
 
@@ -158,6 +147,12 @@ impl RoleGate {
         ready && generation == p.connection && ts_init >= opened_ns
     }
 
+    #[must_use]
+    pub fn is_live_connected(&self) -> bool {
+        let p = self.progress.lock().unwrap();
+        self.connected(&p)
+    }
+
     fn connected(&self, p: &Progress) -> bool {
         self.connection.as_ref().is_none_or(|read| {
             let (ready, generation, _) = read();
@@ -169,7 +164,6 @@ impl RoleGate {
         let mut p = self.progress.lock().unwrap();
         p.visible.remove(&feed);
         *p.gaps.entry(feed).or_default() += 1;
-        p.dropped.remove(&feed);
         match feed.1 {
             InputGap::BookDeltas => { p.books.remove(&feed.0); }
             InputGap::Bar(bt) => { p.bars.remove(&bt); }
@@ -221,8 +215,7 @@ impl RoleGate {
 
     fn update(&self, feed: Feed, ts: u64, valid: impl FnOnce(&mut Progress) -> bool) {
         let mut p = self.progress.lock().unwrap();
-        let queued = p.queued.get_mut(&feed).and_then(VecDeque::pop_front);
-        if !self.connected(&p) || queued.is_some_and(|epoch| epoch != Some(p.connection)) {
+        if !self.connected(&p) {
             return;
         }
         if valid(&mut p) && p.visible.get(&feed).is_none_or(|v| *v <= ts) {

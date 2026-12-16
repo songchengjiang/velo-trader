@@ -16,7 +16,7 @@ use nautilus_common::{
     live::runner::set_exec_event_sender,
     messages::{
         ExecutionEvent,
-        execution::{CancelOrder, SubmitOrder, SubmitOrderList},
+        execution::{BatchModifyOrders, CancelOrder, ModifyOrder, SubmitOrder, SubmitOrderList},
     },
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -1102,17 +1102,38 @@ async fn batch_modify_orders_dispatches_single_ws_batch_modify_payload_with_expi
         .unwrap();
     }
 
-    h.adapter
-        .batch_modify_orders(
-            &btc,
-            vec![
-                (ord1, Some(Price::from("48100")), Some(Quantity::from("0.015"))),
-                (ord2, Some(Price::from("51900")), None),
-            ],
-            Some(5_000),
-        )
-        .await
-        .unwrap();
+    {
+        let mut cache = h.cache.borrow_mut();
+        cache.add_order(ord1.clone(), None, None, false).unwrap();
+        cache.add_order(ord2.clone(), None, None, false).unwrap();
+    }
+    let expires_ms = nautilus_core::time::get_atomic_clock_realtime().get_time_ns().as_millis() + 5_000;
+    let params: Params = serde_json::from_value(serde_json::json!({
+        nautilus_hyperliquid::velo::PARAMS_EXPIRES_AFTER_MS: expires_ms,
+    }))
+    .unwrap();
+    let modifies = vec![
+        ModifyOrder::new(
+            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
+            ord1.client_order_id(), ord1.venue_order_id(),
+            Some(Quantity::from("0.015")), Some(Price::from("48100")), None,
+            UUID4::new(), UnixNanos::from(4), Some(params.clone()), None,
+        ),
+        ModifyOrder::new(
+            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
+            ord2.client_order_id(), ord2.venue_order_id(),
+            None, Some(Price::from("51900")), None,
+            UUID4::new(), UnixNanos::from(4), Some(params.clone()), None,
+        ),
+    ];
+    ExecutionClient::batch_modify_orders(
+        &h.client,
+        BatchModifyOrders::new(
+            TraderId::from("TRADER-001"), None, StrategyId::from("VELO-MANUAL-001"), btc.id(),
+            modifies, UUID4::new(), UnixNanos::from(4), Some(params), None,
+        ),
+    )
+    .unwrap();
 
     let posted = timeout(Duration::from_secs(3), seen_rx.recv())
         .await

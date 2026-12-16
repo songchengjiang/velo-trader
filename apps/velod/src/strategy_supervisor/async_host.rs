@@ -20,7 +20,7 @@ use velo_command::{
     protocol::CommandError,
     strategy::{StrategyExecutionEvent, StrategyQueryResult},
     strategy_wire::{
-        AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, WireTradeAction,
+        AsyncWireReader, AsyncWireWriter, StepBatch, WireError, WireReply, WireRequest, WireTradeAction,
     },
 };
 use velo_engine_core::role_gate::RoleGate;
@@ -155,8 +155,7 @@ impl AsyncHost {
         &mut self,
         request: WireRequest,
     ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
-        let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
-        let mut query_budget = QUERY_BUDGET;
+        let deadline = Instant::now() + CALLBACK_TIMEOUT;
         let is_start = matches!(request, WireRequest::Start { .. });
         timeout_at(deadline, self.send_callback(request))
             .await
@@ -164,6 +163,26 @@ impl AsyncHost {
         if is_start {
             self.reader.sync_context(self.writer.context());
         }
+        self.await_callback_reply(deadline).await
+    }
+
+    pub(super) async fn callback_step_batch(
+        &mut self,
+        batch: &StepBatch,
+    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+        let deadline = Instant::now() + CALLBACK_TIMEOUT;
+        timeout_at(deadline, self.writer.write_step_batch_ref(batch))
+            .await
+            .map_err(callback_timed_out)?
+            .map_err(io::Error::other)?;
+        self.await_callback_reply(deadline).await
+    }
+
+    async fn await_callback_reply(
+        &mut self,
+        mut deadline: Instant,
+    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+        let mut query_budget = QUERY_BUDGET;
         loop {
             let reply = timeout_at(deadline, self.reader.read_reply())
                 .await

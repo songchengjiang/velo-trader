@@ -100,8 +100,8 @@ impl LiveNodeContext {
         let state = self.fetch_account_balance().await
             .map_err(|err| CommandError::new("exchange_query_failed", err))?
             .ok_or_else(|| CommandError::new("account_not_configured", "No account snapshot"))?;
-        if let Some(total) = state.balances.first().map(|b| b.total.as_decimal()) { self.risk_gate.on_equity_update(total); }
         self.portfolio.borrow_mut().update_account(&state);
+        self.update_risk_equity(Some(&state));
         Ok(state)
     }
 

@@ -4,7 +4,7 @@
 //!
 //! Keeps Velo's production invariants concentrated in one module while preserving
 //! upstream `nautilus-hyperliquid` behavior and config compatibility:
-//! 1. Shared 24-slot `ActionWriter` and `OrderGate` (`connection`/`recovery`/`opening`)
+//! 1. Shared `ActionWriter` (default 64 slots) and `OrderGate` (`connection`/`recovery`/`opening`)
 //!    for `HyperliquidExecutionClient` and `HyperliquidExtension`.
 //! 2. `HyperliquidExecutionHandleSlot` / `HyperliquidDataHandleSlot` back-filled
 //!    during `LiveNodeBuilder::build()`.
@@ -103,6 +103,8 @@ pub struct HyperliquidExecutionGates {
     pub opening: OrderGate,
     /// Coalesced signal for refreshing the account view after private stream activity.
     pub account_activity: Arc<tokio::sync::Notify>,
+    /// Latest true account equity in USDC (`accountValue` or unified spot USDC + perp uPnL).
+    pub latest_equity_usdc: Arc<RwLock<Option<Decimal>>>,
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -122,7 +124,19 @@ impl HyperliquidExecutionGates {
             recovery: OrderGate::new(OrderDenial::Recovering),
             opening,
             account_activity: Arc::default(),
+            latest_equity_usdc: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Updates the latest true account equity snapshot in USDC.
+    pub fn set_latest_equity_usdc(&self, equity: Decimal) {
+        *self.latest_equity_usdc.write() = Some(equity);
+    }
+
+    /// Returns the latest true account equity snapshot in USDC, if received.
+    #[must_use]
+    pub fn latest_equity_usdc(&self) -> Option<Decimal> {
+        *self.latest_equity_usdc.read()
     }
 
     /// Sets whether opening orders are paused (`halt` / `resume`).
@@ -185,7 +199,7 @@ impl HyperliquidExecutionGates {
 /// Shared handle to a constructed [`crate::execution::HyperliquidExecutionClient`]'s transport and gates.
 ///
 /// Back-filled into [`HyperliquidExecutionHandleSlot`] during `LiveNodeBuilder::build()` so
-/// venue extensions share the exact same WebSocket connection, 24-slot `ActionWriter`,
+/// venue extensions share the exact same WebSocket connection, shared `ActionWriter`,
 /// HTTP signer, and `OrderGate`s as standard Nautilus `TradingCommand`s.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionHandle {

@@ -1250,6 +1250,42 @@ pub fn parse_combined_account_balances_and_margins(
     Ok((balances, margins))
 }
 
+/// Computes true account equity in USDC from Hyperliquid perp + spot clearinghouse state.
+///
+/// Unlike `AccountBalance.total` (which uses `total_raw_usd` and turns negative when longs are open),
+/// this returns `cross_margin_summary.account_value` for standard perp accounts and
+/// `spot USDC total + perp unrealized PnL` for unified/portfolio margin accounts.
+#[must_use]
+pub fn compute_account_equity_usdc(
+    perp_state: &ClearinghouseState,
+    spot_state: &SpotClearinghouseState,
+    abstraction: HyperliquidAccountAbstraction,
+) -> Option<Decimal> {
+    let spot_usdc = spot_state
+        .balances
+        .iter()
+        .find(|b| b.coin.as_str() == "USDC")
+        .map(|b| b.total);
+    if abstraction.uses_spot_collateral() {
+        let upnl: Decimal = perp_state
+            .asset_positions
+            .iter()
+            .map(|p| p.position.unrealized_pnl)
+            .sum();
+        return spot_usdc.map(|usdc| usdc + upnl);
+    }
+    if let Some(summary) = &perp_state.cross_margin_summary {
+        let perp_active = summary.account_value != Decimal::ZERO
+            || summary.total_raw_usd != Decimal::ZERO
+            || summary.total_margin_used > Decimal::ZERO
+            || perp_state.withdrawable.unwrap_or(Decimal::ZERO) > Decimal::ZERO;
+        if perp_active {
+            return Some(summary.account_value);
+        }
+    }
+    spot_usdc.or_else(|| perp_state.cross_margin_summary.as_ref().map(|s| s.account_value))
+}
+
 // Account updates keep any currency an update omits, so a balance that reached zero must still be
 // reported to clear the previous one: spot tokens the venue lists at zero, and USDC whenever the
 // update would otherwise carry none. The venue keeps every token an
@@ -2381,6 +2417,17 @@ mod tests {
 
         assert_eq!(margins.len(), 1);
         assert_eq!(margins[0].initial.as_decimal(), dec!(963.798764));
+
+        // True equity must come from account_value (positive!), never negative total_raw_usd.
+        let empty_spot = SpotClearinghouseState { balances: vec![] };
+        let eq = compute_account_equity_usdc(
+            &state,
+            &empty_spot,
+            HyperliquidAccountAbstraction::Default,
+        )
+        .unwrap();
+        assert_eq!(eq, state.cross_margin_summary.as_ref().unwrap().account_value);
+        assert!(eq > Decimal::ZERO, "equity must be positive despite negative total_raw_usd: {eq}");
     }
 
     #[rstest]

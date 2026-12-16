@@ -56,7 +56,7 @@ impl VeloStrategySupervisor {
         match command {
             StratCmd::List => self.status_list(None).await,
             StratCmd::Status { target, .. } => self.status_list(target.as_deref()).await,
-            StratCmd::Start { name, symbol, bind, candle, params, .. } => {
+            StratCmd::Start { name, symbol, bind, candle, params } => {
                 if symbol.is_some() && !bind.is_empty() {
                     return Err(error("invalid_binding", "Cannot combine --symbol with --bind"));
                 }
@@ -264,22 +264,43 @@ impl VeloStrategySupervisor {
         let host_bin = strategy_host_executable(&daemon)?;
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
-        let mut pre_handshake = if !params.is_empty()
+        let needs_probe = !params.is_empty()
             || !roles.is_empty()
-            || matches!(&self.backend, SupervisorBackend::Backtest { jobs, .. } if jobs.has_catalog())
-        {
-            let mut probe = spawn_and_handshake(
-                &host_bin, self.backend.environment(), staged.source.path(),
-                staged.indicators.as_ref().map(|d| d.path()), self.backend.pending_trade_limit(), None,
-            ).await.map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type) {
-                kill_child(&mut probe.child).await;
-                return Err(e);
-            }
-            Some(probe)
-        } else {
-            None
-        };
+            || matches!(&self.backend, SupervisorBackend::Backtest { jobs, .. } if jobs.has_catalog());
+        let is_backtest = matches!(&self.backend, SupervisorBackend::Backtest { .. });
+        let (mut pre_handshake, mut pre_backtest): (Option<WireHostHandshake>, Option<(tokio::runtime::Runtime, WireHostHandshake)>) =
+            if needs_probe && is_backtest {
+                let (bin, env, src, inds, limit) = (
+                    host_bin.clone(), self.backend.environment(), staged.source.path().to_path_buf(),
+                    staged.indicators.as_ref().map(|d| d.path().to_path_buf()), self.backend.pending_trade_limit(),
+                );
+                let (rt, mut probe) = tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                    let h = rt.block_on(spawn_and_handshake(&bin, env, &src, inds.as_deref(), limit, None))?;
+                    Ok::<_, io::Error>((rt, h))
+                }).await.map_err(|e| error("strategy_load_failed", e.to_string()))?
+                    .map_err(|e| error("strategy_load_failed", e.to_string()))?;
+                if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(probe.reader); drop(probe.writer);
+                        rt.block_on(kill_child(&mut probe.child));
+                    }).await;
+                    return Err(e);
+                }
+                (None, Some((rt, probe)))
+            } else if needs_probe {
+                let mut probe = spawn_and_handshake(
+                    &host_bin, self.backend.environment(), staged.source.path(),
+                    staged.indicators.as_ref().map(|d| d.path()), self.backend.pending_trade_limit(), None,
+                ).await.map_err(|e| error("strategy_load_failed", e.to_string()))?;
+                if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type) {
+                    kill_child(&mut probe.child).await;
+                    return Err(e);
+                }
+                (Some(probe), None)
+            } else {
+                (None, None)
+            };
 
         let started_res = {
             let mut runs = self.runs.lock().await;
@@ -297,10 +318,17 @@ impl VeloStrategySupervisor {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some(mut probe) = pre_handshake.take() { kill_child(&mut probe.child).await; }
+                if let Some((rt, mut probe)) = pre_backtest.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        drop(probe.reader); drop(probe.writer);
+                        rt.block_on(kill_child(&mut probe.child));
+                    }).await;
+                }
                 return Err(err);
             }
         };
 
+        let probed_ref = pre_handshake.as_ref().or_else(|| pre_backtest.as_ref().map(|(_, h)| h));
         let initial = StrategyStatus {
             name: name.to_owned(), instrument_id: Some(instrument_id), run_id: run_id.clone(),
             version: hash, state: StrategyState::Starting,
@@ -308,14 +336,13 @@ impl VeloStrategySupervisor {
             market_events_dropped: 0, conflated_quotes: 0, bars_dropped: 0,
             candle_interval: candle_interval.map(str::to_owned),
             recent_logs: Vec::new(), last_error: None, param_version: 1,
-            params: pre_handshake.as_ref().map(|h| h.initial_params.clone()).unwrap_or_default(),
-            param_schema: pre_handshake.as_ref().map(|h| h.param_schema.clone()).unwrap_or_default(),
+            params: probed_ref.map(|h| h.initial_params.clone()).unwrap_or_default(),
+            param_schema: probed_ref.map(|h| h.param_schema.clone()).unwrap_or_default(),
             run_epoch,
         };
 
         match &self.backend {
             SupervisorBackend::Backtest { jobs, .. } => {
-                if let Some(mut probe) = pre_handshake { kill_child(&mut probe.child).await; }
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let (pending_limit, environment) = (self.backend.pending_trade_limit(), self.backend.environment());
                 let market_resolver = jobs.market_resolver();
@@ -325,7 +352,7 @@ impl VeloStrategySupervisor {
                     move |status_tx, paused, cancel| {
                         let (handler, subs) = SubprocessBacktestStepHandler::spawn_and_start_with_controls(
                             &host_bin, environment, staged, strategy_id, instruments, roles,
-                            market_resolver, pending_limit, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
+                            market_resolver, pending_limit, pre_backtest, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
                         )?;
                         Ok((Box::new(handler), subs))
                     },

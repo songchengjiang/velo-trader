@@ -763,22 +763,34 @@ fn is_stamped_request(msg_type: u8) -> bool {
     matches!(msg_type, OP_STEP_BATCH | OP_QUOTE | OP_TRADE_TICK | OP_BOOK_DELTAS | OP_BAR | OP_TIMER_TICK | OP_MARK_FUNDING | OP_BOOK_SNAPSHOT | OP_INPUT_GAP | OP_WARMUP)
 }
 
+fn encode_step_batch_body(buf: &mut Vec<u8>, batch: &StepBatch, context: &WireContext) -> Result<(), WireError> {
+    let s = context.session()?;
+    write_u16_vec(buf, &batch.execution_events, enc_exec)?;
+    put_opt_ttl(buf, batch.timer_now_ms);
+    write_u16_vec(buf, &batch.mark_funding, |b, x| enc_mf(b, s, x))?;
+    write_u16_vec(buf, &batch.quotes, |b, x| enc_quote(b, s, x))?;
+    write_u16_vec(buf, &batch.trades, |b, x| enc_trade(b, s, x))?;
+    write_u16_vec(buf, &batch.book_deltas, |b, x| enc_deltas(b, s, x))?;
+    write_u16_vec(buf, &batch.book_snapshots, |b, x| enc_snap(b, s, x))?;
+    write_u16_vec(buf, &batch.bars, |b, x| enc_bar(b, context, x))?;
+    write_u16_vec(buf, &batch.gaps, |b, &(id, src)| enc_gap(b, context, id, src))
+}
+
+pub fn encode_step_batch_frame(buf: &mut Vec<u8>, batch: &StepBatch, context: &WireContext) -> Result<(), WireError> {
+    buf.clear();
+    buf.resize(WIRE_HEADER_BYTES, 0);
+    encode_step_batch_body(buf, batch, context)?;
+    buf.extend_from_slice(&context.stamp);
+    finalize_header(buf, OP_STEP_BATCH, FLAG_COMPACT)
+}
+
 pub fn encode_request_frame(buf: &mut Vec<u8>, request: &WireRequest, context: &mut WireContext) -> Result<(), WireError> {
     buf.clear();
     buf.resize(WIRE_HEADER_BYTES, 0);
     let mut pending_bind = None;
     let (msg_type, flags) = match request {
         WireRequest::StepBatch(batch) => {
-            let s = context.session()?;
-            write_u16_vec(buf, &batch.execution_events, enc_exec)?;
-            put_opt_ttl(buf, batch.timer_now_ms);
-            write_u16_vec(buf, &batch.mark_funding, |b, x| enc_mf(b, s, x))?;
-            write_u16_vec(buf, &batch.quotes, |b, x| enc_quote(b, s, x))?;
-            write_u16_vec(buf, &batch.trades, |b, x| enc_trade(b, s, x))?;
-            write_u16_vec(buf, &batch.book_deltas, |b, x| enc_deltas(b, s, x))?;
-            write_u16_vec(buf, &batch.book_snapshots, |b, x| enc_snap(b, s, x))?;
-            write_u16_vec(buf, &batch.bars, |b, x| enc_bar(b, context, x))?;
-            write_u16_vec(buf, &batch.gaps, |b, &(id, src)| enc_gap(b, context, id, src))?;
+            encode_step_batch_body(buf, batch, context)?;
             (OP_STEP_BATCH, FLAG_COMPACT)
         }
         WireRequest::QueryResult { id, result } => {
@@ -1011,6 +1023,10 @@ macro_rules! def_wire_io {
             }
             pub $($a)? fn write_request(&mut self, request: &WireRequest) -> Result<(), WireError> {
                 let r = encode_request_frame(&mut self.buf, request, &mut self.context);
+                await_if!($($a)?, self.send(r))
+            }
+            pub $($a)? fn write_step_batch_ref(&mut self, batch: &StepBatch) -> Result<(), WireError> {
+                let r = encode_step_batch_frame(&mut self.buf, batch, &self.context);
                 await_if!($($a)?, self.send(r))
             }
             pub $($a)? fn write_reply(&mut self, reply: &WireReply) -> Result<(), WireError> {

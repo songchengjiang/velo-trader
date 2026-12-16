@@ -14,14 +14,13 @@ use nautilus_model::{
     identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
-use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::sync::watch;
 use velo_command::{
     binding::RolePlan,
     strategy::{
-        StrategyExecutionEvent, StrategyMarketCallbacks, StrategyParamSpec, StrategyParamType,
-        StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus,
+        StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
+        StrategyState, StrategyStatus, coerce_cli_params,
     },
     strategy_wire::{Session, WireTradeAction, build_bar_type_table},
 };
@@ -69,47 +68,6 @@ impl StrategyHostChannel for InProcessChannel {
         self.emitted_trades.borrow_mut().push(action);
         Ok(())
     }
-}
-
-/// Coerces raw CLI `--param KEY=VALUE` strings against a strategy's declared parameter schema.
-pub fn coerce_cli_params(
-    schema: &BTreeMap<String, StrategyParamSpec>,
-    raw_params: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, Value>, String> {
-    let mut coerced = BTreeMap::new();
-    for (key, raw) in raw_params {
-        let spec = schema.get(key).ok_or_else(|| format!("Unknown strategy parameter '{key}'"))?;
-        let trimmed_ok = raw.trim() == raw && !raw.is_empty();
-        let value = match spec.param_type {
-            StrategyParamType::Number => {
-                let parsed = trimmed_ok.then(|| raw.parse::<f64>().ok().filter(|v| v.is_finite())).flatten()
-                    .ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
-                let num = serde_json::Number::from_f64(if parsed == 0.0 { 0.0 } else { parsed })
-                    .ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
-                Value::Number(num)
-            }
-            StrategyParamType::Integer => {
-                let parsed = trimmed_ok.then(|| raw.parse::<i64>().ok()).flatten()
-                    .ok_or_else(|| format!("Parameter '{key}' must be an integer, got {raw:?}"))?;
-                Value::Number(parsed.into())
-            }
-            StrategyParamType::Decimal => {
-                if !trimmed_ok || raw.starts_with('+') {
-                    return Err(format!("Parameter '{key}' must be a valid decimal string, got {raw:?}"));
-                }
-                Decimal::from_str_exact(raw).map_err(|e| format!("Parameter '{key}' must be a valid decimal string, got {raw:?}: {e}"))?;
-                Value::String(raw.clone())
-            }
-            StrategyParamType::Boolean => match raw.as_str() {
-                "true" => Value::Bool(true),
-                "false" => Value::Bool(false),
-                _ => return Err(format!("Parameter '{key}' must be 'true' or 'false', got {raw:?}")),
-            },
-            StrategyParamType::String => Value::String(raw.clone()),
-        };
-        coerced.insert(key.clone(), value);
-    }
-    Ok(coerced)
 }
 
 pub struct InProcessBacktestStepHandlerFactory {
@@ -419,10 +377,6 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
                 if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
             }
         }
-        if self.callbacks.timer_ms.is_some() && let Some(now_ms) = input.timer_now_ms {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_timer(now_ms));
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
-        }
         if self.callbacks.mark_funding && let Some(ev) = input.mark_funding.as_ref() {
             let res = self.tokio_rt.block_on(self.runtime.invoke_mark_funding(ev));
             if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
@@ -436,15 +390,6 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
             book_inc += 1;
         }
-        if self.callbacks.quote && let Some(q) = input.quote.as_ref() {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Quote(q)));
-            if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() { gate.quote(q); }
-                self.sync_warmed();
-            }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
-            quote_inc += 1;
-        }
         if self.callbacks.trade && let Some(t) = input.trade.as_ref() {
             let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Trade(t)));
             if res.is_ok() {
@@ -454,6 +399,15 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
             trade_inc += 1;
         }
+        if self.callbacks.quote && let Some(q) = input.quote.as_ref() {
+            let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Quote(q)));
+            if res.is_ok() {
+                if let Some(gate) = self.core.role_gate() { gate.quote(q); }
+                self.sync_warmed();
+            }
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
+            quote_inc += 1;
+        }
         if self.callbacks.bar && let Some(b) = input.bar.as_ref() {
             let res = self.tokio_rt.block_on(self.runtime.invoke_market(MarketEvent::Bar(b)));
             if res.is_ok() {
@@ -462,6 +416,10 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             }
             if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
             bar_inc += 1;
+        }
+        if self.callbacks.timer_ms.is_some() && let Some(now_ms) = input.timer_now_ms {
+            let res = self.tokio_rt.block_on(self.runtime.invoke_timer(now_ms));
+            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs) { return self.fault_step(all_commands, e); }
         }
         if !step_logs.is_empty() || book_inc > 0 || quote_inc > 0 || trade_inc > 0 || bar_inc > 0 {
             self.core.publish_status(&self.status_tx, step_logs, |s| {
@@ -476,12 +434,27 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
     }
 
     fn on_finish_with_context(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>) {
+        let _ = self.finish_inner(trailing_exec_events, trailing_rejections, None);
+    }
+
+    fn on_finish_with_cache(
+        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>, cache: &Cache,
+    ) -> Vec<BufferedStrategyCommand> {
+        self.finish_inner(trailing_exec_events, trailing_rejections, Some(cache))
+    }
+}
+
+impl InProcessBacktestStepHandler {
+    fn finish_inner(
+        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>, cache: Option<&Cache>,
+    ) -> Vec<BufferedStrategyCommand> {
         if self.deferred_start_ns.is_some() {
             self.finished = true;
             self.status_tx.send_modify(|s| s.state = StrategyState::Stopped);
-            return;
+            return Vec::new();
         }
-        if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() { return; }
+        if self.finished || self.runtime.is_oom() || self.runtime.guard_fault().is_some() { return Vec::new(); }
         self.finished = true;
         self.core.clear_startup_commands();
         let fault = |tx: &watch::Sender<StrategyStatus>, msg: &str| {
@@ -492,26 +465,28 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
             for ev in trailing_exec_events.iter().chain(denials.iter()) {
                 match self.tokio_rt.block_on(self.runtime.invoke_execution(ev)) {
                     Ok(logs) => { let _ = self.drain_emitted_trades(); self.core.publish_status(&self.status_tx, logs, |_| {}); }
-                    Err(err) => { fault(&self.status_tx, &err); return; }
+                    Err(err) => { fault(&self.status_tx, &err); return Vec::new(); }
                 }
             }
         }
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {
-            Ok(stop_logs) => {
-                let _ = self.drain_emitted_trades();
+            Ok(mut stop_logs) => {
+                let stop_cmds = self.plan_emitted(cache, 0, &mut stop_logs).unwrap_or_default();
                 self.core.publish_status(&self.status_tx, stop_logs, |_| {});
                 if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
                     let msg = self.runtime.guard_fault().map_or("Strategy faulted during on_stop", |f| f.message());
                     fault(&self.status_tx, msg);
-                    return;
+                    return stop_cmds;
                 }
                 self.status_tx.send_modify(|s| {
                     if matches!(s.state, StrategyState::Starting | StrategyState::Running | StrategyState::Paused) { s.state = StrategyState::Stopped; }
                 });
+                stop_cmds
             }
             Err(err) => {
                 let msg = self.runtime.guard_fault().map_or(err, |f| f.message().to_owned());
                 fault(&self.status_tx, &msg);
+                Vec::new()
             }
         }
     }

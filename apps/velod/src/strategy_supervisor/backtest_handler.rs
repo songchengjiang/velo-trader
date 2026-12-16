@@ -55,6 +55,11 @@ struct SubprocessWireHost {
 
 type WireParts<'a> = (&'a tokio::runtime::Runtime, &'a mut SubprocessWireConn, &'a [InstrumentAny], Option<&'a RoleGate>, Option<&'a MarketResolver>);
 
+enum WireSend<'a> {
+    Request(&'a WireRequest),
+    StepBatch(&'a StepBatch),
+}
+
 impl SubprocessWireHost {
     fn wire_parts(&mut self) -> io::Result<WireParts<'_>> {
         let rt = self.runtime.as_ref().ok_or_else(|| io::Error::other("Strategy wire runtime is closed"))?;
@@ -63,6 +68,14 @@ impl SubprocessWireHost {
     }
 
     fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>, cancel: Option<&StartupCancel>) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+        self.exchange_send(WireSend::Request(&request), cache, cancel)
+    }
+
+    fn exchange_step_batch(&mut self, batch: &StepBatch, cache: Option<&Cache>, cancel: Option<&StartupCancel>) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+        self.exchange_send(WireSend::StepBatch(batch), cache, cancel)
+    }
+
+    fn exchange_send(&mut self, payload: WireSend<'_>, cache: Option<&Cache>, cancel: Option<&StartupCancel>) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
         if cancel.is_some_and(StartupCancel::is_cancelled) {
             self.abort_and_reap_child();
             return Err(shutting_down_err());
@@ -70,10 +83,13 @@ impl SubprocessWireHost {
         type ExchangeOutcome = Result<io::Result<(Vec<WireTradeAction>, Vec<String>)>, ()>;
         let outcome: ExchangeOutcome = {
             let (rt, conn, instruments, role_gate, resolver) = self.wire_parts()?;
-            let is_start = matches!(request, WireRequest::Start { .. });
+            let is_start = matches!(payload, WireSend::Request(WireRequest::Start { .. }));
             rt.block_on(async move {
                 let exchange = async {
-                    conn.writer.write_request(&request).await.map_err(io::Error::other)?;
+                    match payload {
+                        WireSend::Request(req) => conn.writer.write_request(req).await,
+                        WireSend::StepBatch(batch) => conn.writer.write_step_batch_ref(batch).await,
+                    }.map_err(io::Error::other)?;
                     if is_start { conn.reader.sync_context(conn.writer.context()); }
                     loop {
                         let reply = conn.reader.read_reply().await.map_err(io::Error::other)?
@@ -184,15 +200,28 @@ impl SubprocessBacktestStepHandler {
         executable: &Path, environment: Environment, staged: StagedStrategy, strategy_id: StrategyId,
         instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>,
         market_resolver: Option<MarketResolver>, pending_limit: usize,
+        pre_spawned: Option<(tokio::runtime::Runtime, WireHostHandshake)>,
         status_tx: watch::Sender<StrategyStatus>, paused: Arc<AtomicBool>,
         cancel: Option<Arc<StartupCancel>>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
-        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) { return Err(shutting_down_err()); }
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let mut handshake = runtime.block_on(spawn_and_handshake(
-            executable, environment, staged.source.path(),
-            staged.indicators.as_ref().map(|dir| dir.path()), pending_limit, cancel.clone(),
-        ))?;
+        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            if let Some((rt, mut h)) = pre_spawned {
+                drop(h.reader); drop(h.writer);
+                rt.block_on(kill_child(&mut h.child));
+            }
+            return Err(shutting_down_err());
+        }
+        let (runtime, mut handshake) = match pre_spawned {
+            Some(pair) => pair,
+            None => {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                let handshake = runtime.block_on(spawn_and_handshake(
+                    executable, environment, staged.source.path(),
+                    staged.indicators.as_ref().map(|dir| dir.path()), pending_limit, cancel.clone(),
+                ))?;
+                (runtime, handshake)
+            }
+        };
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             drop(handshake.reader);
             drop(handshake.writer);
@@ -314,6 +343,31 @@ impl SubprocessBacktestStepHandler {
         Ok((handler, subs))
     }
 
+    fn run_step_batch(
+        &mut self,
+        batch: &StepBatch,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        cancel: Option<&StartupCancel>,
+    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
+        let (trades, mut logs) = self.host.exchange_step_batch(batch, cache, cancel)?;
+        if let Some(gate) = self.core.role_gate() {
+            for d in &batch.book_deltas { gate.book(d); }
+            for q in &batch.quotes { gate.quote(q); }
+            for t in &batch.trades { gate.trade(t); }
+            for b in &batch.bars { gate.bar(b); }
+        }
+        let (mut commands, denials) = self.core.plan_fire_and_forget_trades(trades, cache, ts_event_ns);
+        if self.execution_callbacks && !denials.is_empty() {
+            let follow = StepBatch { execution_events: denials, ..StepBatch::default() };
+            let (follow_trades, follow_logs) = self.host.exchange_step_batch(&follow, cache, cancel)?;
+            logs.extend(follow_logs);
+            let (follow_cmds, _) = self.core.plan_fire_and_forget_trades(follow_trades, cache, ts_event_ns);
+            commands.extend(follow_cmds);
+        }
+        Ok((logs, commands))
+    }
+
     fn run_callback(
         &mut self,
         request: WireRequest,
@@ -414,17 +468,7 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         if self.callbacks.bar && let Some(b) = input.bar { batch.bars.push(b); bar_inc = 1; }
 
         if !batch.is_empty() {
-            let gate_books = self.core.role_gate().is_some().then(|| batch.book_deltas.clone());
-            let gate_quotes = self.core.role_gate().is_some().then(|| batch.quotes.clone());
-            let gate_trades = self.core.role_gate().is_some().then(|| batch.trades.clone());
-            let gate_bars = self.core.role_gate().is_some().then(|| batch.bars.clone());
-            let update_gate = |gate: &RoleGate| {
-                if let Some(books) = &gate_books { for d in books { gate.book(d); } }
-                if let Some(quotes) = &gate_quotes { for q in quotes { gate.quote(q); } }
-                if let Some(trades) = &gate_trades { for t in trades { gate.trade(t); } }
-                if let Some(bars) = &gate_bars { for b in bars { gate.bar(b); } }
-            };
-            match self.run_callback(WireRequest::StepBatch(Box::new(batch)), Some(cache), input.ts_event_ns, None, Some(&update_gate)) {
+            match self.run_step_batch(&batch, Some(cache), input.ts_event_ns, None) {
                 Ok((logs, cmds)) => {
                     self.core.publish_status(&self.status_tx, logs, |s| {
                         s.book_updates_processed += book_inc;
@@ -476,24 +520,61 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
     }
 
     fn on_finish_with_context(&mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>) {
-        if self.finished { return; }
+        let _ = self.finish_inner(trailing_exec_events, trailing_rejections, None);
+    }
+
+    fn on_finish_with_cache(
+        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>, cache: &Cache,
+    ) -> Vec<BufferedStrategyCommand> {
+        self.finish_inner(trailing_exec_events, trailing_rejections, Some(cache))
+    }
+}
+
+impl SubprocessBacktestStepHandler {
+    fn finish_inner(
+        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>,
+        trailing_rejections: Vec<BacktestCommandRejection>, cache: Option<&Cache>,
+    ) -> Vec<BufferedStrategyCommand> {
+        if self.finished { return Vec::new(); }
         self.finished = true;
         self.core.clear_startup_commands();
         if self.execution_callbacks {
             let mut batch = StepBatch::default();
             self.collect_exec_and_rejections(&mut batch, trailing_exec_events, trailing_rejections, 0);
             if !batch.execution_events.is_empty()
-                && let Ok((_, logs)) = self.host.exchange_frame(WireRequest::StepBatch(Box::new(batch)), None, None)
+                && let Ok((_, logs)) = self.host.exchange_frame(WireRequest::StepBatch(Box::new(batch)), cache, None)
             {
                 self.core.publish_status(&self.status_tx, logs, |_| {});
             }
         }
-        for req in [WireRequest::Stop, WireRequest::FinishStop] {
-            if let Ok((_, logs)) = self.host.exchange_frame(req, None, None) {
+        let mut stop_cmds = Vec::new();
+        let mut faulted = false;
+        match self.host.exchange_frame(WireRequest::Stop, cache, None) {
+            Ok((trades, logs)) => {
+                if !trades.is_empty() {
+                    let (cmds, _) = self.core.plan_fire_and_forget_trades(trades, cache, 0);
+                    stop_cmds = cmds;
+                }
                 self.core.publish_status(&self.status_tx, logs, |_| {});
+            }
+            Err(e) => {
+                self.mark_faulted(&e.to_string());
+                faulted = true;
+            }
+        }
+        if !faulted {
+            match self.host.exchange_frame(WireRequest::FinishStop, cache, None) {
+                Ok((_, logs)) => self.core.publish_status(&self.status_tx, logs, |_| {}),
+                Err(e) => {
+                    self.mark_faulted(&e.to_string());
+                    faulted = true;
+                }
             }
         }
         self.host.wait_exit();
-        self.status_tx.send_modify(|s| { if is_active(s.state) { s.state = StrategyState::Stopped; } });
+        if !faulted {
+            self.status_tx.send_modify(|s| { if is_active(s.state) { s.state = StrategyState::Stopped; } });
+        }
+        stop_cmds
     }
 }

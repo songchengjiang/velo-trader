@@ -168,10 +168,37 @@ enum RowCols {
 pub(crate) struct Rows { reader: ParquetRecordBatchReader, cols: RowCols, batch: Option<RecordBatch>, offset: usize }
 pub(crate) struct Row<'a>(&'a RecordBatch, usize, RowCols);
 
+fn select_bar_row_groups(metadata: &ArrowReaderMetadata, from: u64, to: u64) -> Vec<usize> {
+    let pq = metadata.metadata();
+    let cols = pq.file_metadata().schema_descr().columns();
+    let vis_leaf = cols.iter().position(|c| c.name() == "ts_visible");
+    let end_leaf = cols.iter().position(|c| c.name() == "T");
+    let stats: Vec<_> = pq.row_groups().iter().map(|rg| {
+        let stat_u64 = |leaf: Option<usize>| leaf.and_then(|idx| match rg.column(idx).statistics()? {
+            Statistics::Int64(s) => Some((u64::try_from(*s.min_opt()?).ok()?, u64::try_from(*s.max_opt()?).ok()?)),
+            _ => None,
+        });
+        (stat_u64(vis_leaf), stat_u64(end_leaf))
+    }).collect();
+    let (mut selected, mut seen, mut prev_vis_max, mut prev_end_max) = (Vec::with_capacity(stats.len()), false, None::<u64>, None::<u64>);
+    for (idx, &(vis, end)) in stats.iter().enumerate() {
+        let (Some((vmin, vmax)), Some((emin, emax))) = (vis, end) else { selected.push(idx); seen = true; continue; };
+        let mono_v = prev_vis_max.is_none_or(|pm| vmin >= pm);
+        let mono_e = prev_end_max.is_none_or(|pm| emin >= pm);
+        prev_vis_max = Some(prev_vis_max.map_or(vmax, |pm| pm.max(vmax)));
+        prev_end_max = Some(prev_end_max.map_or(emax, |pm| pm.max(emax)));
+        if vmax < from && mono_v && !seen { continue; }
+        if emin >= to && mono_e && !stats[idx + 1..].iter().any(|&(_, b)| b.is_none_or(|(lm, _)| lm < emax)) { continue; }
+        selected.push(idx); seen = true;
+    }
+    selected
+}
+
 impl Rows {
-    pub fn open(path: &Path, source: Source) -> Result<Self, ReplayError> {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-        let schema = builder.schema();
+    pub fn open(path: &Path, source: Source, from: i64, to: i64) -> Result<Self, ReplayError> {
+        let file = File::open(path)?;
+        let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
+        let schema = metadata.schema();
         let col = |name: &str, dtype: DataType| -> Result<usize, ReplayError> {
             let mut m = schema.fields.iter().enumerate().filter(|(_, f)| f.name() == name);
             match (m.next(), m.next()) {
@@ -180,12 +207,22 @@ impl Rows {
             }
         };
         use DataType::{Boolean, Int64, Utf8};
-        let cols = match source {
-            Source::Trades => RowCols::Trades { time: col("time", Int64)?, tid: col("tid", Utf8)?, px: col("px", Utf8)?, sz: col("sz", Utf8)?, side: col("side", Utf8)? },
-            Source::Bars => RowCols::Bars { t: col("t", Int64)?, t_end: col("T", Int64)?, ts_visible: col("ts_visible", Int64)?, closed: col("closed", Boolean)?, o: col("o", Utf8)?, h: col("h", Utf8)?, l: col("l", Utf8)?, c: col("c", Utf8)?, v: col("v", Utf8)? },
+        let (cols, selected_rgs) = match source {
+            Source::Trades => {
+                let cols = RowCols::Trades { time: col("time", Int64)?, tid: col("tid", Utf8)?, px: col("px", Utf8)?, sz: col("sz", Utf8)?, side: col("side", Utf8)? };
+                let rgs = if from >= 0 && to > from { select_row_groups(&metadata, "time", from as u64, to as u64).0 } else { (0..metadata.metadata().num_row_groups()).collect() };
+                (cols, rgs)
+            }
+            Source::Bars => {
+                let cols = RowCols::Bars { t: col("t", Int64)?, t_end: col("T", Int64)?, ts_visible: col("ts_visible", Int64)?, closed: col("closed", Boolean)?, o: col("o", Utf8)?, h: col("h", Utf8)?, l: col("l", Utf8)?, c: col("c", Utf8)?, v: col("v", Utf8)? };
+                let rgs = if from >= 0 && to > from { select_bar_row_groups(&metadata, from as u64, to as u64) } else { (0..metadata.metadata().num_row_groups()).collect() };
+                (cols, rgs)
+            }
             _ => return Err(invalid("invalid source")),
         };
-        Ok(Self { reader: builder.with_batch_size(BATCH_SIZE).build()?, cols, batch: None, offset: 0 })
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+            .with_row_groups(selected_rgs).with_batch_size(BATCH_SIZE).build()?;
+        Ok(Self { reader, cols, batch: None, offset: 0 })
     }
 
     pub fn next(&mut self) -> Result<Option<Row<'_>>, ReplayError> {

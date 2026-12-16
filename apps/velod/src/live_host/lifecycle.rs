@@ -2,11 +2,11 @@ use std::{collections::HashSet, sync::{Arc, atomic::{AtomicBool, Ordering}}, tim
 
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
-use nautilus_model::{events::{AccountState, OrderEventAny}, identifiers::{InstrumentId, StrategyId}, instruments::Instrument, orders::Order, types::Currency};
+use nautilus_model::{enums::OrderStatus, events::{AccountState, OrderEventAny}, identifiers::{InstrumentId, StrategyId}, instruments::Instrument, orders::Order};
 use tokio::{sync::watch, time::{Instant, timeout}};
 use velo_storage::{AuditEvent, AuditRecord};
 
-use crate::manual_desk::MANUAL_DESK_STRATEGY_ID;
+use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_gate::RiskAdmissionGate};
 
 use super::{LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription, compute_effective_reconcile_grace};
 
@@ -17,11 +17,16 @@ impl Drop for AccountEventSubscription {
     fn drop(&mut self) { msgbus::unsubscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), &self.0); }
 }
 
-fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscription, AccountEventSubscription) {
-    let (audit, risk, cache, acct_id, venue) = (
-        ctx.audit_log.clone(), ctx.risk_gate.clone(), std::rc::Rc::clone(&ctx.cache), ctx.account_id, ctx.primary_venue,
-    );
-    let risk_fill = risk.clone();
+struct RiskSyncGuard(RiskAdmissionGate);
+impl Drop for RiskSyncGuard {
+    fn drop(&mut self) { self.0.set_global_event_sync(false); }
+}
+
+fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscription, AccountEventSubscription, RiskSyncGuard) {
+    let (audit, risk, cache, acct_id) = (ctx.audit_log.clone(), ctx.risk_gate.clone(), std::rc::Rc::clone(&ctx.cache), ctx.account_id);
+    risk.set_global_event_sync(true);
+    let risk_guard = RiskSyncGuard(risk.clone());
+    let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
     let order_handler = TypedHandler::from(move |event: &OrderEventAny| match event {
         OrderEventAny::Submitted(e) => {
             let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(
@@ -38,41 +43,46 @@ fn subscribe_order_audit_and_equity(ctx: &LiveNodeContext) -> (OrderEventSubscri
             instrument_id: e.instrument_id.to_string(),
         })),
         OrderEventAny::Filled(e) => {
+            let is_closed = cache.borrow().order(&e.client_order_id)
+                .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
+            risk.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
             audit.record(AuditRecord::now(AuditEvent::OrderFilled {
                 client_order_id: e.client_order_id.to_string(), venue_order_id: e.venue_order_id.to_string(),
                 instrument_id: e.instrument_id.to_string(), last_qty: e.last_qty.to_string(),
                 last_px: e.last_px.to_string(), liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
             }));
-            // Portfolio applies fill commissions to Cache synchronously after events.order.* handlers;
-            // sample the updated equity on the next LocalSet tick (zero blocking, exact post-fill balance).
-            let (c, r) = (std::rc::Rc::clone(&cache), risk_fill.clone());
-            tokio::task::spawn_local(async move {
-                if let Some(total) = c.borrow().account_for_venue(&venue)
-                    .and_then(|a| a.balance(Some(Currency::USDC())).copied())
-                    .map(|b| b.total.as_decimal())
-                {
-                    r.on_equity_update(total);
-                }
-            });
+            let c = ctx_fill.clone();
+            tokio::task::spawn_local(async move { c.update_risk_equity(None); });
         }
-        OrderEventAny::Canceled(e) => audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
-            client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: None,
-        })),
-        OrderEventAny::Rejected(e) => audit.record(AuditRecord::now(AuditEvent::OrderRejected {
-            client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
-        })),
+        OrderEventAny::Canceled(e) => {
+            risk.on_order_canceled(&e.client_order_id);
+            audit.record(AuditRecord::now(AuditEvent::OrderCanceled {
+                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: None,
+            }));
+        }
+        OrderEventAny::Rejected(e) => {
+            risk.on_order_rejected(&e.client_order_id);
+            audit.record(AuditRecord::now(AuditEvent::OrderRejected {
+                client_order_id: e.client_order_id.to_string(), instrument_id: e.instrument_id.to_string(), reason: e.reason.to_string(),
+            }));
+        }
+        OrderEventAny::Denied(e) => risk.on_order_denied(&e.client_order_id),
+        OrderEventAny::Expired(e) => risk.on_order_expired(&e.client_order_id),
+        OrderEventAny::Updated(e) => {
+            let rem = cache.borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
+            risk.on_order_updated(&e.client_order_id, e.price, rem);
+        }
         _ => {}
     });
     let account_handler = TypedHandler::from(move |state: &AccountState| {
-        if state.account_id == acct_id
-            && let Some(bal) = state.balances.iter().find(|b| b.currency == Currency::USDC()).or_else(|| state.balances.first())
-        {
-            risk.on_equity_update(bal.total.as_decimal());
+        if state.account_id == acct_id {
+            let (c, st) = (ctx_acct.clone(), state.clone());
+            tokio::task::spawn_local(async move { c.update_risk_equity(Some(&st)); });
         }
     });
     msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), order_handler.clone(), None);
     msgbus::subscribe_account_state(ACCOUNT_EVENT_PATTERN.into(), account_handler.clone(), None);
-    (OrderEventSubscription(order_handler), AccountEventSubscription(account_handler))
+    (OrderEventSubscription(order_handler), AccountEventSubscription(account_handler), risk_guard)
 }
 
 pub(super) struct WatcherGuard {

@@ -6,7 +6,7 @@ use std::str::FromStr;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::QuoteTick,
-    enums::{OrderSide, TimeInForce, TriggerType},
+    enums::{ContingencyType, OrderSide, TimeInForce, TriggerType},
     identifiers::{ClientOrderId, OrderListId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
     orders::{
@@ -88,7 +88,7 @@ impl OrderPlanner {
         let canonical = command.clone().canonicalize();
         match &canonical {
             Command::Market { side, amount, slippage_bps, reduce_only, ttl_ms, .. } => {
-                Self::plan_market(ctx, side_to_nautilus(*side), *amount, *slippage_bps, *reduce_only, *ttl_ms, None)
+                Self::plan_market(ctx, side_to_nautilus(*side), *amount, *slippage_bps, *reduce_only, EntryOpts::ttl(*ttl_ms))
             }
             Command::Limit { side, amount, price, tif, post_only, reduce_only, ttl_ms, .. } => {
                 let (order_tif, po) = match (tif, *post_only) {
@@ -96,7 +96,7 @@ impl OrderPlanner {
                     (Some(Tif::Alo), _) => (TimeInForce::Gtc, true),
                     (Some(Tif::Gtc) | None, po) => (TimeInForce::Gtc, po),
                 };
-                Self::plan_limit(ctx, side_to_nautilus(*side), *amount, *price, (order_tif, po, *reduce_only), *ttl_ms, None)
+                Self::plan_limit(ctx, side_to_nautilus(*side), *amount, *price, (order_tif, po, *reduce_only), EntryOpts::ttl(*ttl_ms))
             }
             Command::Stop { side, amount, trigger, limit, reduce_only, .. } => {
                 Self::plan_trigger(ctx, side_to_nautilus(*side), *amount, (*trigger, *limit, true), *reduce_only, None, None)
@@ -110,15 +110,14 @@ impl OrderPlanner {
         trade.check_target(ctx.instrument.id())?;
         let wrap = |r: Result<PlannedSubmission, CommandError>| r.map(Box::new).map(PlannedStrategyTrade::Submit);
         match trade {
-            StrategyTrade::Market { side, amount, slippage_bps, reduce_only, ttl_ms, client_order_id, .. } => {
-                wrap(Self::plan_market(ctx, *side, parse_amount(amount)?, *slippage_bps, *reduce_only, *ttl_ms, client_order_id.as_deref()))
+            StrategyTrade::Market { side, amount, slippage_bps, sl, tp, reduce_only, ttl_ms, client_order_id, .. } => {
+                let opts = EntryOpts { ttl_ms: *ttl_ms, explicit_cid: client_order_id.as_deref(), sl: sl.as_deref(), tp: tp.as_deref() };
+                wrap(Self::plan_market(ctx, *side, parse_amount(amount)?, *slippage_bps, *reduce_only, opts))
             }
-            StrategyTrade::Limit { side, amount, price, tif, reduce_only, ttl_ms, client_order_id, .. } => {
+            StrategyTrade::Limit { side, amount, price, tif, sl, tp, reduce_only, ttl_ms, client_order_id, .. } => {
                 let (order_tif, po) = strategy_tif(*tif);
-                wrap(Self::plan_limit(
-                    ctx, *side, parse_amount(amount)?, parse_positive_decimal(price, "price")?,
-                    (order_tif, po, *reduce_only), *ttl_ms, client_order_id.as_deref(),
-                ))
+                let opts = EntryOpts { ttl_ms: *ttl_ms, explicit_cid: client_order_id.as_deref(), sl: sl.as_deref(), tp: tp.as_deref() };
+                wrap(Self::plan_limit(ctx, *side, parse_amount(amount)?, parse_positive_decimal(price, "price")?, (order_tif, po, *reduce_only), opts))
             }
             StrategyTrade::Stop { side, amount, trigger, limit_price, reduce_only, ttl_ms, client_order_id, .. } => {
                 let amt = amount.as_deref().map(parse_amount).transpose()?;
@@ -231,42 +230,74 @@ impl OrderPlanner {
 
     fn plan_market(
         ctx: &PlanContext<'_>, side: OrderSide, amount: Amount, slippage_bps: Option<u32>,
-        reduce_only: bool, ttl_ms: Option<u64>, explicit_cid: Option<&str>,
+        reduce_only: bool, opts: EntryOpts<'_>,
     ) -> Result<PlannedSubmission, CommandError> {
         validate_slippage_bps(slippage_bps)?;
         let ref_px = reference_market_price(ctx, side)?;
         let qty = resolve_amount(ctx, amount, ref_px, reduce_only)?;
-        let cid = resolve_client_order_id(explicit_cid, "MKT")?;
+        let cid = resolve_client_order_id(opts.explicit_cid, "MKT")?;
         let (budget_ntl, buy_cap) = market_budget_notional_and_cap(ctx.instrument, side, qty, ref_px, slippage_bps);
 
         let mut params_obj = Map::new();
         if let Some(bps) = slippage_bps { params_obj.insert("market_order_slippage_bps".to_owned(), json!(bps)); }
-        if let Some(cap) = buy_cap {
-            let mut cap_map = Map::new();
-            cap_map.insert(cid.to_string(), json!(cap.to_string()));
-            params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), Value::Object(cap_map));
-        }
-        attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
+        let mut cap_map = Map::new();
+        if let Some(cap) = buy_cap { cap_map.insert(cid.to_string(), json!(cap.to_string())); }
+        attach_ttl(&mut params_obj, ctx.ts_init, opts.ttl_ms);
 
-        let order = make_market_order(ctx, cid, side, qty, reduce_only, None);
-        let risk = vec![risk_for(&order, ref_px, budget_ntl, false)];
-        Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk })
+        if opts.sl.is_none() && opts.tp.is_none() {
+            if !cap_map.is_empty() { params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), Value::Object(cap_map)); }
+            let order = make_market_order(ctx, cid, side, qty, reduce_only, None);
+            let risk = vec![risk_for(&order, ref_px, budget_ntl, false)];
+            return Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk });
+        }
+        let tpsl = plan_tpsl_children(ctx, (side, qty, ref_px, reduce_only), cid, opts, &mut cap_map)?;
+        if !cap_map.is_empty() { params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), Value::Object(cap_map)); }
+        let entry = OrderAny::Market(MarketOrder::new(
+            ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty,
+            TimeInForce::Ioc, UUID4::new(), ctx.ts_init, false, false, Some(ContingencyType::Oto),
+            Some(tpsl.ol_id), Some(tpsl.child_ids), None, None, None, None, None,
+        ));
+        let mut risk = Vec::with_capacity(1 + tpsl.risk.len());
+        risk.push(risk_for(&entry, ref_px, budget_ntl, false));
+        risk.extend(tpsl.risk);
+        let mut orders = Vec::with_capacity(1 + tpsl.children.len());
+        orders.push(entry);
+        orders.extend(tpsl.children);
+        Ok(PlannedSubmission::List { orders, params: map_to_params(params_obj), risk })
     }
 
     fn plan_limit(
         ctx: &PlanContext<'_>, side: OrderSide, amount: Amount, raw_price: Decimal,
-        flags: (TimeInForce, bool, bool), ttl_ms: Option<u64>, explicit_cid: Option<&str>,
+        flags: (TimeInForce, bool, bool), opts: EntryOpts<'_>,
     ) -> Result<PlannedSubmission, CommandError> {
-        let (tif, _, reduce_only) = flags;
+        let (tif, post_only, reduce_only) = flags;
         let px = normalize_price(ctx.instrument, raw_price)?;
         let qty = resolve_amount(ctx, amount, px, reduce_only)?;
-        let cid = resolve_client_order_id(explicit_cid, "LMT")?;
+        let cid = resolve_client_order_id(opts.explicit_cid, "LMT")?;
         let mut params_obj = Map::new();
-        attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
+        attach_ttl(&mut params_obj, ctx.ts_init, opts.ttl_ms);
+        let resting = !matches!(tif, TimeInForce::Ioc | TimeInForce::Fok);
 
-        let order = make_limit_order(ctx, cid, side, qty, px, flags, None);
-        let risk = vec![risk_for(&order, px, qty.as_decimal() * px.as_decimal(), !matches!(tif, TimeInForce::Ioc | TimeInForce::Fok))];
-        Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk })
+        if opts.sl.is_none() && opts.tp.is_none() {
+            let order = make_limit_order(ctx, cid, side, qty, px, flags, None);
+            let risk = vec![risk_for(&order, px, qty.as_decimal() * px.as_decimal(), resting)];
+            return Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk });
+        }
+        let mut cap_map = Map::new();
+        let tpsl = plan_tpsl_children(ctx, (side, qty, px, reduce_only), cid, opts, &mut cap_map)?;
+        if !cap_map.is_empty() { params_obj.insert(PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(), Value::Object(cap_map)); }
+        let entry = OrderAny::Limit(LimitOrder::new(
+            ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty, px,
+            tif, None, post_only, false, false, None, None, None, Some(ContingencyType::Oto),
+            Some(tpsl.ol_id), Some(tpsl.child_ids), None, None, None, None, None, UUID4::new(), ctx.ts_init,
+        ));
+        let mut risk = Vec::with_capacity(1 + tpsl.risk.len());
+        risk.push(risk_for(&entry, px, qty.as_decimal() * px.as_decimal(), resting));
+        risk.extend(tpsl.risk);
+        let mut orders = Vec::with_capacity(1 + tpsl.children.len());
+        orders.push(entry);
+        orders.extend(tpsl.children);
+        Ok(PlannedSubmission::List { orders, params: map_to_params(params_obj), risk })
     }
 
     fn plan_trigger(
@@ -321,6 +352,72 @@ impl OrderPlanner {
         let risk = vec![risk_for(&order, ref_px, budget_ntl, false)];
         Ok(PlannedSubmission::Single { order, params: map_to_params(params_obj), risk })
     }
+}
+
+#[derive(Clone, Copy)]
+struct EntryOpts<'a> {
+    ttl_ms: Option<u64>,
+    explicit_cid: Option<&'a str>,
+    sl: Option<&'a str>,
+    tp: Option<&'a str>,
+}
+impl EntryOpts<'_> {
+    const fn ttl(ttl_ms: Option<u64>) -> Self { Self { ttl_ms, explicit_cid: None, sl: None, tp: None } }
+}
+
+struct PlannedTpsl {
+    ol_id: OrderListId,
+    child_ids: Vec<ClientOrderId>,
+    children: Vec<OrderAny>,
+    risk: Vec<ProposedRiskOrder>,
+}
+
+fn plan_tpsl_children(
+    ctx: &PlanContext<'_>, entry: (OrderSide, Quantity, Price, bool),
+    entry_cid: ClientOrderId, opts: EntryOpts<'_>, cap_map: &mut Map<String, Value>,
+) -> Result<PlannedTpsl, CommandError> {
+    let (side, qty, entry_ref, reduce_only) = entry;
+    if reduce_only { return Err(invalid("Bracket sl/tp cannot be combined with reduce_only")); }
+    let sl_px = opts.sl.map(|s| normalize_price(ctx.instrument, parse_positive_decimal(s, "sl")?)).transpose()?;
+    let tp_px = opts.tp.map(|s| normalize_price(ctx.instrument, parse_positive_decimal(s, "tp")?)).transpose()?;
+    let is_buy = side == OrderSide::Buy;
+    if let Some(sl) = sl_px && ((is_buy && sl >= entry_ref) || (!is_buy && sl <= entry_ref)) {
+        return Err(invalid(if is_buy { "Buy stop-loss must be below entry price" } else { "Sell stop-loss must be above entry price" }));
+    }
+    if let Some(tp) = tp_px && ((is_buy && tp <= entry_ref) || (!is_buy && tp >= entry_ref)) {
+        return Err(invalid(if is_buy { "Buy take-profit must be above entry price" } else { "Sell take-profit must be below entry price" }));
+    }
+    let exit_side = if is_buy { OrderSide::Sell } else { OrderSide::Buy };
+    let ol_id = OrderListId::from(format!("OL-TPSL-{}", UUID4::new()).as_str());
+    let tp_cid = tp_px.map(|_| resolve_client_order_id(opts.explicit_cid.map(|b| format!("{b}-tp")).as_deref(), "BTP")).transpose()?;
+    let sl_cid = sl_px.map(|_| resolve_client_order_id(opts.explicit_cid.map(|b| format!("{b}-sl")).as_deref(), "BSL")).transpose()?;
+    let (mut child_ids, mut children, mut risk) = (Vec::with_capacity(2), Vec::with_capacity(2), Vec::with_capacity(2));
+    if let (Some(px), Some(cid)) = (tp_px, tp_cid) {
+        let linked = sl_cid.map(|s| vec![s]);
+        let ord = OrderAny::MarketIfTouched(MarketIfTouchedOrder::new(
+            ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, exit_side, qty, px,
+            TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None, Some(ContingencyType::Oco),
+            Some(ol_id), linked, Some(entry_cid), None, None, None, None, UUID4::new(), ctx.ts_init,
+        ));
+        let (ntl, eff_px) = trigger_notional_and_cap(ctx.instrument, exit_side, qty, px, None, cid, cap_map);
+        risk.push(risk_for(&ord, eff_px, ntl, false));
+        child_ids.push(cid);
+        children.push(ord);
+    }
+    if let (Some(px), Some(cid)) = (sl_px, sl_cid) {
+        let linked = tp_cid.map(|t| vec![t]);
+        let ord = OrderAny::StopMarket(StopMarketOrder::new(
+            ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, exit_side, qty, px,
+            TriggerType::Default, TimeInForce::Gtc, None, true, false, None, None, None,
+            Some(ContingencyType::Oco), Some(ol_id), linked, Some(entry_cid), None, None, None, None,
+            UUID4::new(), ctx.ts_init,
+        ));
+        let (ntl, eff_px) = trigger_notional_and_cap(ctx.instrument, exit_side, qty, px, None, cid, cap_map);
+        risk.push(risk_for(&ord, eff_px, ntl, false));
+        child_ids.push(cid);
+        children.push(ord);
+    }
+    Ok(PlannedTpsl { ol_id, child_ids, children, risk })
 }
 
 fn check_batch_len(len: usize, label: &str, unit: &str) -> Result<(), CommandError> {
@@ -382,22 +479,22 @@ fn make_trigger_order(
     match (is_stop, lim) {
         (true, None) => OrderAny::StopMarket(StopMarketOrder::new(
             ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty, trig,
-            TriggerType::MarkPrice, TimeInForce::Gtc, None, reduce_only, false, None, None, None,
+            TriggerType::Default, TimeInForce::Gtc, None, reduce_only, false, None, None, None,
             None, order_list_id, None, None, None, None, None, None, UUID4::new(), ctx.ts_init,
         )),
         (true, Some(lpx)) => OrderAny::StopLimit(StopLimitOrder::new(
             ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty, lpx, trig,
-            TriggerType::MarkPrice, TimeInForce::Gtc, None, false, reduce_only, false, None, None,
+            TriggerType::Default, TimeInForce::Gtc, None, false, reduce_only, false, None, None,
             None, None, order_list_id, None, None, None, None, None, None, UUID4::new(), ctx.ts_init,
         )),
         (false, None) => OrderAny::MarketIfTouched(MarketIfTouchedOrder::new(
             ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty, trig,
-            TriggerType::MarkPrice, TimeInForce::Gtc, None, reduce_only, false, None, None, None,
+            TriggerType::Default, TimeInForce::Gtc, None, reduce_only, false, None, None, None,
             order_list_id, None, None, None, None, None, None, UUID4::new(), ctx.ts_init,
         )),
         (false, Some(lpx)) => OrderAny::LimitIfTouched(LimitIfTouchedOrder::new(
             ctx.trader_id, ctx.strategy_id, ctx.instrument.id(), cid, side, qty, lpx, trig,
-            TriggerType::MarkPrice, TimeInForce::Gtc, None, false, reduce_only, false, None, None,
+            TriggerType::Default, TimeInForce::Gtc, None, false, reduce_only, false, None, None,
             None, None, order_list_id, None, None, None, None, None, None, UUID4::new(), ctx.ts_init,
         )),
     }
@@ -600,5 +697,65 @@ mod tests {
         assert!(order.is_reduce_only());
         assert_eq!(order.order_side(), OrderSide::Sell);
         assert_eq!(order.quantity().as_decimal(), Decimal::from_str_exact("0.25").unwrap());
+    }
+
+    #[test]
+    fn plans_native_normal_tpsl_brackets_and_validates_bounds() {
+        let inst = btc_inst();
+        let quote = QuoteTick::new(
+            inst.id(), Price::from("50000.00"), Price::from("50001.00"),
+            Quantity::from("2.0"), Quantity::from("2.0"),
+            UnixNanos::from(1_000_000_000), UnixNanos::from(1_000_000_000),
+        );
+        let ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("STRAT-1"),
+            instrument: &inst,
+            quote: Some(quote),
+            mark_price: None,
+            available_quote_balance: Some(Decimal::from(10_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(1_700_000_000_000_000_000),
+        };
+        let trade = StrategyTrade::Limit {
+            instrument_id: inst.id(),
+            side: OrderSide::Buy,
+            amount: "0.1".into(),
+            price: "49500".into(),
+            tif: Some(StrategyTimeInForce::Gtc),
+            sl: Some("48500".into()),
+            tp: Some("52000".into()),
+            reduce_only: false,
+            ttl_ms: None,
+            client_order_id: Some("ENT-1".into()),
+        };
+        let PlannedStrategyTrade::Submit(sub) = OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap() else {
+            panic!("expected submit");
+        };
+        let PlannedSubmission::List { orders, risk, .. } = *sub else { panic!("expected bracket list"); };
+        assert_eq!(orders.len(), 3);
+        assert_eq!(orders[0].contingency_type(), Some(ContingencyType::Oto));
+        assert!(!orders[0].is_reduce_only());
+        assert_eq!(orders[1].contingency_type(), Some(ContingencyType::Oco));
+        assert!(orders[1].is_reduce_only());
+        assert_eq!(orders[1].parent_order_id(), Some(orders[0].client_order_id()));
+        assert_eq!(orders[2].contingency_type(), Some(ContingencyType::Oco));
+        assert!(orders[2].is_reduce_only());
+        assert_eq!(orders[2].parent_order_id(), Some(orders[0].client_order_id()));
+        assert_eq!(orders[1].linked_order_ids(), Some([orders[2].client_order_id()].as_slice()));
+        assert_eq!(orders[2].linked_order_ids(), Some([orders[1].client_order_id()].as_slice()));
+        assert!(!risk[0].reduce_only && risk[1].reduce_only && risk[2].reduce_only);
+
+        // Reject invalid SL direction and reduce_only + sl/tp
+        let bad_sl = StrategyTrade::Market {
+            instrument_id: inst.id(), side: OrderSide::Buy, amount: "0.1".into(), slippage_bps: None,
+            sl: Some("51000".into()), tp: None, reduce_only: false, ttl_ms: None, client_order_id: None,
+        };
+        assert_eq!(OrderPlanner::plan_strategy_trade(&bad_sl, &ctx).unwrap_err().code, "invalid_input");
+        let bad_ro = StrategyTrade::Market {
+            instrument_id: inst.id(), side: OrderSide::Buy, amount: "0.1".into(), slippage_bps: None,
+            sl: Some("49000".into()), tp: None, reduce_only: true, ttl_ms: None, client_order_id: None,
+        };
+        assert_eq!(OrderPlanner::plan_strategy_trade(&bad_ro, &ctx).unwrap_err().code, "invalid_input");
     }
 }

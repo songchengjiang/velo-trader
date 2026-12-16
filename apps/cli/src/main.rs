@@ -399,7 +399,7 @@ fn is_idempotent(cmd: &Command) -> bool {
     matches!(cmd, Command::Query { .. } | Command::Use { .. }
         | Command::Strat { cmd: StratCmd::List | StratCmd::Status { .. } }
         | Command::Risk { cmd: velo_command::command::RiskCmd::Status }
-        | Command::Replay { cmd: velo_command::command::ReplayCmd::Status { .. } })
+        | Command::Replay { cmd: velo_command::command::ReplayCmd::Status })
 }
 
 pub(crate) fn command_timeout(environment: Environment, cmd: &Command) -> Duration {

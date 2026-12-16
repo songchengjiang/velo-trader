@@ -50,7 +50,7 @@ struct Args {
     /// Disable public market data and exchange execution.
     #[arg(long)]
     offline: bool,
-    /// In-flight WebSocket action POSTs for live or testnet execution (default 24, range 1..=100; env: VELO_WS_ACTION_INFLIGHT).
+    /// In-flight WebSocket action POSTs for live or testnet execution (default 64, range 1..=96; env: VELO_WS_ACTION_INFLIGHT).
     #[arg(long, conflicts_with = "offline", value_parser = clap::value_parser!(u16).range(1..=MAX_WS_ACTION_LIMIT as i64))]
     ws_action_inflight: Option<u16>,
     /// Maximum order submission rate counted per order leg as `<limit>/<HH:MM:SS>` (default 100/00:00:01; env: VELO_MAX_ORDER_SUBMIT_RATE).

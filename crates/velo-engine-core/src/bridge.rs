@@ -28,7 +28,7 @@ use nautilus_model::{
     reports::OrderStatusReport,
     types::{Price, Quantity},
 };
-use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
+use nautilus_trading::{nautilus_strategy, strategy::{BatchModifyOrder, Strategy, StrategyConfig, StrategyCore}};
 use rust_decimal::prelude::ToPrimitive;
 use tokio::sync::{Notify, mpsc, oneshot};
 use velo_command::{
@@ -128,18 +128,23 @@ pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
 pub const DEFAULT_MAILBOX_BAR_CAPACITY: usize = 4_096;
 pub const DEFAULT_BOOK_SNAPSHOT_DEPTH: usize = 20;
 
+#[derive(Debug)]
+struct MailboxInner {
+    latest_quotes: Vec<Option<QuoteTick>>,
+    latest_books: Vec<Option<Box<OrderBookDeltas>>>,
+    latest_book_snapshots: Vec<Option<BookSnapshot>>,
+    latest_mark_funding: Vec<Option<MarkFundingEvent>>,
+    trades: VecDeque<TradeTick>,
+    bars: VecDeque<Bar>,
+    gaps: Vec<(InstrumentId, InputGap)>,
+}
+
 /// Conflated market mailbox: latest quotes/books/snapshots/mark_funding overwrite per-instrument
-/// slots in O(1), while ordered trades and bars use bounded FIFO queues.
+/// slots in O(1) under a single lock, while ordered trades and bars use bounded FIFO queues.
 #[derive(Debug)]
 pub struct MarketMailbox {
     instruments: Vec<InstrumentId>,
-    latest_quotes: Mutex<Vec<Option<QuoteTick>>>,
-    latest_books: Mutex<Vec<Option<Box<OrderBookDeltas>>>>,
-    latest_book_snapshots: Mutex<Vec<Option<BookSnapshot>>>,
-    latest_mark_funding: Mutex<Vec<Option<MarkFundingEvent>>>,
-    trades: Mutex<VecDeque<TradeTick>>,
-    bars: Mutex<VecDeque<Bar>>,
-    gaps: Mutex<Vec<(InstrumentId, InputGap)>>,
+    inner: Mutex<MailboxInner>,
     trade_capacity: usize,
     bar_capacity: usize,
     notify: Notify,
@@ -160,13 +165,15 @@ impl MarketMailbox {
         let n = instruments.len().max(1);
         Arc::new(Self {
             instruments,
-            latest_quotes: Mutex::new(vec![None; n]),
-            latest_books: Mutex::new(vec![None; n]),
-            latest_book_snapshots: Mutex::new(vec![None; n]),
-            latest_mark_funding: Mutex::new(vec![None; n]),
-            trades: Mutex::new(VecDeque::with_capacity(trade_capacity.min(1024))),
-            bars: Mutex::new(VecDeque::with_capacity(bar_capacity.min(256))),
-            gaps: Mutex::new(Vec::new()),
+            inner: Mutex::new(MailboxInner {
+                latest_quotes: vec![None; n],
+                latest_books: vec![None; n],
+                latest_book_snapshots: vec![None; n],
+                latest_mark_funding: vec![None; n],
+                trades: VecDeque::with_capacity(trade_capacity.min(1024)),
+                bars: VecDeque::with_capacity(bar_capacity.min(256)),
+                gaps: Vec::new(),
+            }),
             trade_capacity: trade_capacity.max(1),
             bar_capacity: bar_capacity.max(1),
             notify: Notify::new(),
@@ -181,7 +188,7 @@ impl MarketMailbox {
 
     pub fn push_quote(&self, quote: QuoteTick) -> bool {
         let Some(idx) = self.index(quote.instrument_id) else { return false };
-        let conflated = self.latest_quotes.lock().unwrap()[idx].replace(quote).is_some();
+        let conflated = self.inner.lock().unwrap().latest_quotes[idx].replace(quote).is_some();
         if conflated { self.conflated_quotes.fetch_add(1, Ordering::Relaxed); }
         self.notify.notify_one();
         conflated
@@ -189,7 +196,7 @@ impl MarketMailbox {
 
     pub fn push_book_deltas(&self, deltas: OrderBookDeltas) -> bool {
         let Some(idx) = self.index(deltas.instrument_id) else { return false };
-        let conflated = self.latest_books.lock().unwrap()[idx].replace(Box::new(deltas)).is_some();
+        let conflated = self.inner.lock().unwrap().latest_books[idx].replace(Box::new(deltas)).is_some();
         if conflated { self.conflated_books.fetch_add(1, Ordering::Relaxed); }
         self.notify.notify_one();
         conflated
@@ -197,82 +204,90 @@ impl MarketMailbox {
 
     pub fn push_book_snapshot(&self, snapshot: BookSnapshot) {
         if let Some(idx) = self.index(snapshot.instrument_id) {
-            self.latest_book_snapshots.lock().unwrap()[idx] = Some(snapshot);
+            self.inner.lock().unwrap().latest_book_snapshots[idx] = Some(snapshot);
         }
     }
 
     pub fn push_mark_funding(&self, ev: MarkFundingEvent) {
         if let Some(idx) = self.index(ev.instrument_id) {
-            self.latest_mark_funding.lock().unwrap()[idx] = Some(ev);
+            self.inner.lock().unwrap().latest_mark_funding[idx] = Some(ev);
             self.notify.notify_one();
         }
     }
 
     pub fn push_trade(&self, trade: TradeTick) -> bool {
         let dropped = {
-            let mut q = self.trades.lock().unwrap();
-            let full = q.len() >= self.trade_capacity;
-            if full { q.pop_front(); }
-            q.push_back(trade);
+            let mut inner = self.inner.lock().unwrap();
+            let full = inner.trades.len() >= self.trade_capacity;
+            if full {
+                inner.trades.pop_front();
+                inner.gaps.push((trade.instrument_id, InputGap::Trade));
+            }
+            inner.trades.push_back(trade);
             full
         };
-        if dropped {
-            self.dropped_trades.fetch_add(1, Ordering::Relaxed);
-            self.gaps.lock().unwrap().push((trade.instrument_id, InputGap::Trade));
-        }
+        if dropped { self.dropped_trades.fetch_add(1, Ordering::Relaxed); }
         self.notify.notify_one();
         dropped
     }
 
     pub fn push_bar(&self, bar: Bar) -> bool {
         let dropped = {
-            let mut q = self.bars.lock().unwrap();
-            if q.len() >= self.bar_capacity { true } else { q.push_back(bar); false }
+            let mut inner = self.inner.lock().unwrap();
+            if inner.bars.len() >= self.bar_capacity {
+                inner.gaps.push((bar.instrument_id(), InputGap::Bar(bar.bar_type)));
+                true
+            } else {
+                inner.bars.push_back(bar);
+                false
+            }
         };
-        if dropped {
-            self.dropped_bars.fetch_add(1, Ordering::Relaxed);
-            self.gaps.lock().unwrap().push((bar.instrument_id(), InputGap::Bar(bar.bar_type)));
-        }
+        if dropped { self.dropped_bars.fetch_add(1, Ordering::Relaxed); }
         self.notify.notify_one();
         dropped
     }
 
     pub fn drain_into_batch(&self, batch: &mut StepBatch) -> bool {
-        fn drain_slots<T>(m: &Mutex<Vec<Option<T>>>, dst: &mut Vec<T>, any: &mut bool) {
-            for slot in m.lock().unwrap().iter_mut() {
-                if let Some(v) = slot.take() { dst.push(v); *any = true; }
-            }
-        }
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
         let mut any = false;
-        drain_slots(&self.latest_mark_funding, &mut batch.mark_funding, &mut any);
-        drain_slots(&self.latest_book_snapshots, &mut batch.book_snapshots, &mut any);
-        for slot in self.latest_books.lock().unwrap().iter_mut() {
+        for slot in &mut inner.latest_mark_funding {
+            if let Some(v) = slot.take() { batch.mark_funding.push(v); any = true; }
+        }
+        for (snap_slot, quote_slot) in inner.latest_book_snapshots.iter_mut().zip(inner.latest_quotes.iter_mut()) {
+            let quote = quote_slot.take();
+            if let Some(s) = snap_slot.take() {
+                batch.book_snapshots.push(s);
+                any = true;
+            } else if let Some(q) = quote {
+                batch.book_snapshots.push(BookSnapshot {
+                    instrument_id: q.instrument_id,
+                    bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
+                    asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
+                    ts_ms: q.ts_event.as_u64() / 1_000_000,
+                });
+                any = true;
+            }
+            if let Some(q) = quote { batch.quotes.push(q); any = true; }
+        }
+        for slot in &mut inner.latest_books {
             if let Some(d) = slot.take() { batch.book_deltas.push(*d); any = true; }
         }
-        drain_slots(&self.latest_quotes, &mut batch.quotes, &mut any);
-        {
-            let mut trades = self.trades.lock().unwrap();
-            if !trades.is_empty() { batch.trades.extend(trades.drain(..)); any = true; }
-        }
-        {
-            let mut bars = self.bars.lock().unwrap();
-            if !bars.is_empty() { batch.bars.extend(bars.drain(..)); any = true; }
-        }
-        {
-            let mut gaps = self.gaps.lock().unwrap();
-            if !gaps.is_empty() { batch.gaps.extend(gaps.drain(..)); any = true; }
-        }
+        if !inner.trades.is_empty() { batch.trades.extend(inner.trades.drain(..)); any = true; }
+        if !inner.bars.is_empty() { batch.bars.extend(inner.bars.drain(..)); any = true; }
+        if !inner.gaps.is_empty() { batch.gaps.append(&mut inner.gaps); any = true; }
         any
     }
 
     /// Clears ephemeral quote/book/trade slots on resume while preserving closed bar continuity.
     pub fn clear(&self) {
-        self.latest_quotes.lock().unwrap().iter_mut().for_each(|s| *s = None);
-        self.latest_books.lock().unwrap().iter_mut().for_each(|s| *s = None);
-        self.latest_book_snapshots.lock().unwrap().iter_mut().for_each(|s| *s = None);
-        self.latest_mark_funding.lock().unwrap().iter_mut().for_each(|s| *s = None);
-        self.trades.lock().unwrap().clear();
-        self.gaps.lock().unwrap().clear();
+        let mut inner = self.inner.lock().unwrap();
+        inner.latest_quotes.iter_mut().for_each(|s| *s = None);
+        inner.latest_books.iter_mut().for_each(|s| *s = None);
+        inner.latest_book_snapshots.iter_mut().for_each(|s| *s = None);
+        inner.latest_mark_funding.iter_mut().for_each(|s| *s = None);
+        inner.trades.clear();
+        inner.gaps.clear();
     }
 
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> { self.notify.notified() }
@@ -363,6 +378,13 @@ pub trait BacktestStepHandler: 'static {
     ) {
         self.on_finish(trailing_exec_events);
     }
+    fn on_finish_with_cache(
+        &mut self, trailing_exec_events: Vec<StrategyExecutionEvent>, trailing_rejections: Vec<BacktestCommandRejection>,
+        _cache: &Cache,
+    ) -> Vec<BufferedStrategyCommand> {
+        self.on_finish_with_context(trailing_exec_events, trailing_rejections);
+        Vec::new()
+    }
     fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput { BacktestStepOutput::default() }
     fn is_paused(&self) -> bool { false }
 }
@@ -447,6 +469,7 @@ pub struct VeloStrategyBridge {
     risk_gate: RiskAdmissionGate,
     telemetry: BridgeTelemetry,
     mark_funding_state: HashMap<InstrumentId, MarkFundingEvent>,
+    pending_backtest_mark_funding: HashMap<InstrumentId, MarkFundingEvent>,
 }
 
 impl fmt::Debug for VeloStrategyBridge {
@@ -470,7 +493,7 @@ impl VeloStrategyBridge {
         Self {
             core: StrategyCore::new(config), strategy_id, subscriptions, warming_up: false, started: false,
             mode: BridgeMode::Live { mailbox, exec_tx, waiters }, risk_gate, telemetry,
-            mark_funding_state: HashMap::new(),
+            mark_funding_state: HashMap::new(), pending_backtest_mark_funding: HashMap::new(),
         }
     }
 
@@ -488,7 +511,7 @@ impl VeloStrategyBridge {
                 quote_frames: VecDeque::new(), pending_exec_events: Vec::new(),
                 pending_command_rejections: Vec::new(), faulted: false,
             },
-            risk_gate, telemetry, mark_funding_state: HashMap::new(),
+            risk_gate, telemetry, mark_funding_state: HashMap::new(), pending_backtest_mark_funding: HashMap::new(),
         }
     }
 
@@ -570,6 +593,65 @@ impl VeloStrategyBridge {
         self.subscriptions.contains_instrument(id)
             && DataActorNative::cache_rc(self).borrow().order(&cid)
                 .is_some_and(|o| o.instrument_id() == id && o.strategy_id() == self.strategy_id)
+    }
+
+    pub fn submit_strategy_order_ff(
+        &mut self, order: OrderAny, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        let cid = order.client_order_id();
+        if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
+            self.risk_gate.release(&cid);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn submit_strategy_order_list_ff(
+        &mut self, orders: Vec<OrderAny>, position_id: Option<PositionId>, client_id: Option<ClientId>, params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
+        if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params) {
+            for cid in &cids { self.risk_gate.release(cid); }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn cancel_strategy_order_ff(
+        &mut self, instrument_id: InstrumentId, client_order_id: ClientOrderId, client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
+        Strategy::cancel_order(self, client_order_id, client_id, None)
+    }
+
+    pub fn cancel_strategy_orders_ff(
+        &mut self, instrument_id: InstrumentId, client_order_ids: Vec<ClientOrderId>, client_id: Option<ClientId>,
+    ) -> anyhow::Result<()> {
+        if client_order_ids.is_empty() { return Ok(()); }
+        for &cid in &client_order_ids {
+            anyhow::ensure!(self.owns_order(instrument_id, cid), "Order outside the strategy binding");
+        }
+        Strategy::cancel_orders(self, client_order_ids, client_id, None)
+    }
+
+    pub fn modify_strategy_order_ff(
+        &mut self, instrument_id: InstrumentId, update: BatchModifyOrder,
+        client_id: Option<ClientId>, params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        let (client_order_id, quantity, price, trigger_price) = update;
+        anyhow::ensure!(self.owns_order(instrument_id, client_order_id), "Order outside the strategy binding");
+        Strategy::modify_order(self, client_order_id, quantity, price, trigger_price, client_id, params)
+    }
+
+    pub fn modify_strategy_orders_ff(
+        &mut self, instrument_id: InstrumentId, updates: Vec<BatchModifyOrder>,
+        client_id: Option<ClientId>, params: Option<Params>,
+    ) -> anyhow::Result<()> {
+        if updates.is_empty() { return Ok(()); }
+        for &(cid, ..) in &updates {
+            anyhow::ensure!(self.owns_order(instrument_id, cid), "Order outside the strategy binding");
+        }
+        Strategy::modify_orders(self, updates, client_id, params)
     }
 
     pub fn submit_strategy_order(
@@ -669,7 +751,7 @@ impl VeloStrategyBridge {
     }
 
     fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
-        self.risk_gate.release(client_order_id);
+        if !self.risk_gate.has_global_event_sync() { self.risk_gate.release(client_order_id); }
         if let BridgeMode::Live { waiters, .. } = &self.mode {
             waiters.resolve_modify(
                 client_order_id,
@@ -897,7 +979,20 @@ impl VeloStrategyBridge {
         }
     }
 
+    fn flush_pending_backtest_mark_funding(&mut self) {
+        if self.pending_backtest_mark_funding.is_empty() { return; }
+        let pending: Vec<MarkFundingEvent> = self.pending_backtest_mark_funding.drain().map(|(_, ev)| ev).collect();
+        for ev in pending {
+            self.dispatch_backtest_step_raw(ev.ts_event_ns, |_, i| i.mark_funding = Some(ev));
+        }
+    }
+
     fn dispatch_backtest_step(&mut self, ts_ns: u64, populate: impl FnOnce(&Cache, &mut BacktestStepInput)) {
+        self.flush_pending_backtest_mark_funding();
+        self.dispatch_backtest_step_raw(ts_ns, populate);
+    }
+
+    fn dispatch_backtest_step_raw(&mut self, ts_ns: u64, populate: impl FnOnce(&Cache, &mut BacktestStepInput)) {
         if !self.should_deliver_execution_event() { return; }
         self.drain_committed_startup_commands();
         let timer_now_ms = self.maybe_backtest_timer(ts_ns);
@@ -920,8 +1015,15 @@ impl VeloStrategyBridge {
         self.enqueue_backtest_output(ts_ns, output);
     }
 
-    fn update_mark_funding(&mut self, id: InstrumentId, ts_ns: u64, f: impl FnOnce(&mut MarkFundingEvent)) {
+    fn update_mark_funding(&mut self, id: InstrumentId, ts_ns: u64, defer_in_backtest: bool, f: impl FnOnce(&mut MarkFundingEvent)) {
         if self.warming_up || !self.subscriptions.contains_instrument(id) { return; }
+        if defer_in_backtest
+            && let Some(prev) = self.pending_backtest_mark_funding.get(&id).copied()
+            && prev.ts_event_ns != ts_ns
+        {
+            self.pending_backtest_mark_funding.remove(&id);
+            self.dispatch_backtest_step_raw(prev.ts_event_ns, |_, i| i.mark_funding = Some(prev));
+        }
         let entry = self.mark_funding_state.entry(id).or_insert(MarkFundingEvent {
             instrument_id: id, mark_price: 0.0, index_price: 0.0, funding_rate: 0.0,
             next_funding_ts_ms: 0, ts_event_ns: 0,
@@ -932,8 +1034,34 @@ impl VeloStrategyBridge {
         if !self.subscriptions.mark_funding { return; }
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             mailbox.push_mark_funding(ev);
+        } else if defer_in_backtest {
+            self.pending_backtest_mark_funding.insert(id, ev);
         } else {
-            self.dispatch_backtest_step(ev.ts_event_ns, |_, i| i.mark_funding = Some(ev));
+            self.pending_backtest_mark_funding.remove(&id);
+            self.dispatch_backtest_step_raw(ev.ts_event_ns, |_, i| i.mark_funding = Some(ev));
+        }
+    }
+
+    fn execute_stop_cancel_commands(&mut self, cmds: Vec<BufferedStrategyCommand>) {
+        for cmd in cmds {
+            let inner = match cmd {
+                BufferedStrategyCommand::Leased { command, .. } => *command,
+                other => other,
+            };
+            match inner {
+                BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, .. } => {
+                    if self.owns_order(instrument_id, client_order_id) {
+                        let _ = Strategy::cancel_order(self, client_order_id, None, None);
+                    }
+                }
+                BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
+                    let _ = self.cancel_all_strategy_orders(instrument_id, None);
+                }
+                BufferedStrategyCommand::CancelAllOwnedOrders => {
+                    let _ = self.cancel_all_owned_strategy_orders(None);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -962,6 +1090,7 @@ impl DataActor for VeloStrategyBridge {
             if self.subscriptions.wants_trades(inst) { self.subscribe_trades(inst, None, None); }
             if self.subscriptions.mark_funding {
                 self.subscribe_mark_prices(inst, None, None);
+                self.subscribe_index_prices(inst, None, None);
                 self.subscribe_funding_rates(inst, None, None);
             }
         }
@@ -984,28 +1113,39 @@ impl DataActor for VeloStrategyBridge {
             if self.subscriptions.wants_trades(inst) { self.unsubscribe_trades(inst, None, None); }
             if self.subscriptions.mark_funding {
                 self.unsubscribe_mark_prices(inst, None, None);
+                self.unsubscribe_index_prices(inst, None, None);
                 self.unsubscribe_funding_rates(inst, None, None);
             }
         }
         for bar_type in self.subscriptions.bar_types.clone() { self.unsubscribe_bars(bar_type, None, None); }
-        if let BridgeMode::Backtest { handler, pending_exec_events, pending_command_rejections, faulted: false, .. } = &mut self.mode {
-            handler.on_finish_with_context(std::mem::take(pending_exec_events), std::mem::take(pending_command_rejections));
+        let cache_rc = self.core.cache_rc();
+        let stop_cmds = if let BridgeMode::Backtest { handler, pending_exec_events, pending_command_rejections, faulted: false, .. } = &mut self.mode {
+            handler.on_finish_with_cache(
+                std::mem::take(pending_exec_events),
+                std::mem::take(pending_command_rejections),
+                &cache_rc.borrow(),
+            )
+        } else {
+            Vec::new()
+        };
+        if !stop_cmds.is_empty() {
+            self.execute_stop_cancel_commands(stop_cmds);
         }
         Ok(())
     }
 
     fn on_mark_price(&mut self, m: &MarkPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), |e| e.mark_price = m.value.as_f64());
+        self.update_mark_funding(m.instrument_id, m.ts_event.as_u64(), true, |e| e.mark_price = m.value.as_f64());
         Ok(())
     }
 
     fn on_index_price(&mut self, idx: &IndexPriceUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(idx.instrument_id, idx.ts_event.as_u64(), |e| e.index_price = idx.value.as_f64());
+        self.update_mark_funding(idx.instrument_id, idx.ts_event.as_u64(), true, |e| e.index_price = idx.value.as_f64());
         Ok(())
     }
 
     fn on_funding_rate(&mut self, f: &FundingRateUpdate) -> anyhow::Result<()> {
-        self.update_mark_funding(f.instrument_id, f.ts_event.as_u64(), |e| {
+        self.update_mark_funding(f.instrument_id, f.ts_event.as_u64(), false, |e| {
             e.funding_rate = f.rate.to_f64().unwrap_or(0.0);
             e.next_funding_ts_ms = f.next_funding_ns.map_or(0, |ns| ns.as_u64() / 1_000_000);
         });
@@ -1039,17 +1179,13 @@ impl DataActor for VeloStrategyBridge {
         if self.warming_up || !self.subscriptions.contains_instrument(quote.instrument_id) { return Ok(()); }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            let snap = if self.started {
-                capture_book_snapshot(&self.core.cache_rc().borrow(), quote.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, Some(quote))
-            } else {
-                Some(BookSnapshot {
-                    instrument_id: quote.instrument_id,
-                    bids: vec![(quote.bid_price.as_f64(), quote.bid_size.as_f64())],
-                    asks: vec![(quote.ask_price.as_f64(), quote.ask_size.as_f64())],
-                    ts_ms: quote.ts_event.as_u64() / 1_000_000,
-                })
-            };
-            if let Some(s) = snap { mailbox.push_book_snapshot(s); }
+            // Only allocate full L2 snapshot when an order book exists in cache;
+            // quote-only fallback snapshots are lazily constructed on drain (zero alloc on conflated ticks).
+            if self.started
+                && let Some(s) = capture_book_snapshot(&self.core.cache_rc().borrow(), quote.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, None)
+            {
+                mailbox.push_book_snapshot(s);
+            }
             if self.subscriptions.wants_quotes(quote.instrument_id) && mailbox.push_quote(*quote) {
                 self.telemetry.conflated_quotes.fetch_add(1, Ordering::Relaxed);
             }
@@ -1135,7 +1271,9 @@ nautilus_strategy!(VeloStrategyBridge, {
                 o.status() == OrderStatus::Filled,
                 matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
             ));
-        self.risk_gate.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+        if !self.risk_gate.has_global_event_sync() {
+            self.risk_gate.on_order_filled(&e.client_order_id, e.instrument_id, e.order_side, e.last_qty.as_decimal(), e.last_px.as_decimal(), is_closed);
+        }
         if is_closed { self.cleanup_terminal(&e.client_order_id); }
         let report = self.build_order_report(e.client_order_id);
         if let BridgeMode::Live { waiters, .. } = &self.mode {
@@ -1179,8 +1317,10 @@ nautilus_strategy!(VeloStrategyBridge, {
         }
     }
     fn on_order_updated(&mut self, e: OrderUpdated) {
-        let rem = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
-        self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
+        if !self.risk_gate.has_global_event_sync() {
+            let rem = DataActorNative::cache_rc(self).borrow().order(&e.client_order_id).map(|o| o.leaves_qty().as_decimal());
+            self.risk_gate.on_order_updated(&e.client_order_id, e.price, rem);
+        }
         if let BridgeMode::Live { waiters, .. } = &self.mode { waiters.resolve_modify_for_update(&e); }
     }
     fn on_order_modify_rejected(&mut self, e: OrderModifyRejected) {

@@ -124,7 +124,7 @@ impl<'a> Resolver<'_, 'a> {
             expr = match self.resolve(&call.callee)? {
                 Expression::Identifier(reference) => match self.declaration(reference)? {
                     AstKind::ImportSpecifier(import)
-                        if import.imported.name() == "VeloStrategy"
+                        if matches!(import.imported.name().as_str(), "VeloStrategy" | "defineStrategy")
                             && self.sdk_import(reference) =>
                     {
                         call.arguments.first()?.as_expression()?
@@ -133,7 +133,7 @@ impl<'a> Resolver<'_, 'a> {
                     _ => return None,
                 },
                 Expression::StaticMemberExpression(member)
-                    if member.property.name == "VeloStrategy"
+                    if matches!(member.property.name.as_str(), "VeloStrategy" | "defineStrategy")
                         && let Expression::Identifier(namespace) =
                             self.resolve(&member.object)?
                         && matches!(

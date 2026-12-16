@@ -116,6 +116,10 @@ impl OrderGate {
         self.state.subscribe()
     }
 
+    pub fn same_gate(&self, other: &Self) -> bool {
+        self.state.same_channel(&other.state)
+    }
+
     pub fn close(&self) {
         self.state.send_modify(|state| {
             state.generation += 1;
@@ -144,8 +148,21 @@ pub struct OrderGuard {
 }
 
 impl OrderGuard {
+    fn push_gate(&mut self, gate: OrderGate, generation: u64) {
+        if self
+            .gates
+            .iter()
+            .any(|(existing, existing_gen)| existing.same_gate(&gate) && *existing_gen == generation)
+        {
+            return;
+        }
+        self.gates.push((gate, generation));
+    }
+
     pub(crate) fn extend(&mut self, other: &Self) {
-        self.gates.extend(other.gates.iter().cloned());
+        for (gate, generation) in &other.gates {
+            self.push_gate(gate.clone(), *generation);
+        }
         if let Some((other_deadline, other_denial)) = other.pre_send_deadline {
             self.pre_send_deadline = match self.pre_send_deadline {
                 Some((cur_deadline, cur_denial)) if cur_deadline <= other_deadline => {
@@ -157,22 +174,23 @@ impl OrderGuard {
     }
 
     pub fn acquire(gates: impl IntoIterator<Item = OrderGate>) -> Result<Self, OrderDenial> {
-        let guard = Self {
-            gates: gates
-                .into_iter()
-                .flat_map(|gate| {
-                    // Keep the original connection lease even if an opening
-                    // lease is acquired alone or the watcher coalesces edges.
-                    let connection = gate.snapshot.get().map(|snapshot| {
-                        let connection = &snapshot.connection;
-                        (connection.clone(), connection.state().generation)
-                    });
-                    let generation = gate.state().generation;
-                    std::iter::once((gate, generation)).chain(connection)
-                })
-                .collect(),
+        let mut guard = Self {
+            gates: Vec::new(),
             pre_send_deadline: None,
         };
+        for gate in gates {
+            // Keep the original connection lease even if an opening
+            // lease is acquired alone or the watcher coalesces edges.
+            let connection = gate.snapshot.get().map(|snapshot| {
+                let connection = &snapshot.connection;
+                (connection.clone(), connection.state().generation)
+            });
+            let generation = gate.state().generation;
+            guard.push_gate(gate, generation);
+            if let Some((conn, conn_gen)) = connection {
+                guard.push_gate(conn, conn_gen);
+            }
+        }
         guard.check()?;
         Ok(guard)
     }

@@ -319,6 +319,7 @@ pub struct BacktestSnapshot {
 pub enum BacktestControl {
     Pause { reply: oneshot::Sender<Result<ReplayStatus, CommandError>> },
     Resume { reply: oneshot::Sender<Result<ReplayStatus, CommandError>> },
+    SetSpeed { speed: Decimal, reply: oneshot::Sender<Result<ReplayStatus, CommandError>> },
     Stop { reply: oneshot::Sender<Result<BacktestRunStatus, CommandError>> },
     AttachStrategy { strategy: MountedBacktestStrategy, reply: oneshot::Sender<Result<(), CommandError>> },
     PollStrategyControls { strategy_id: StrategyId, reply: oneshot::Sender<Result<(), CommandError>> },
@@ -427,6 +428,9 @@ impl BacktestHostHandle {
 
     pub async fn pause(&self) -> Result<ReplayStatus, CommandError> { self.call_control(|reply| BacktestControl::Pause { reply }).await }
     pub async fn resume(&self) -> Result<ReplayStatus, CommandError> { self.call_control(|reply| BacktestControl::Resume { reply }).await }
+    pub async fn set_speed(&self, speed: Decimal) -> Result<ReplayStatus, CommandError> {
+        self.call_control(|reply| BacktestControl::SetSpeed { speed, reply }).await
+    }
 
     pub async fn stop(&self) -> Result<BacktestRunStatus, CommandError> {
         self.stop_flag.store(true, Ordering::SeqCst);
@@ -648,6 +652,7 @@ fn run_engine_thread(
                     BacktestControl::Stop { reply } => { was_stopped = true; stopped_reply = Some(reply); }
                     BacktestControl::Pause { reply } => { let _ = reply.send(Err(CommandError::new("unsupported_in_backtest", "Backtest batch mode does not support pause; use stop"))); }
                     BacktestControl::Resume { reply } => { let _ = reply.send(Err(CommandError::new("unsupported_in_backtest", "Backtest batch mode does not support resume"))); }
+                    BacktestControl::SetSpeed { reply, .. } => { let _ = reply.send(Err(CommandError::new("unsupported_in_backtest", "Backtest batch mode does not support speed control"))); }
                     BacktestControl::AttachStrategy { reply, .. } => { let _ = reply.send(Err(CommandError::new("backtest_already_running", "Mount strategies with `strat start` before running `backtest start`"))); }
                     BacktestControl::ManualCommand { reply, .. } | BacktestControl::Query { reply, .. } => {
                         let _ = reply.send(Err(CommandError::new("unsupported_in_backtest", "Interactive commands are only supported in replay mode")));
@@ -672,9 +677,10 @@ fn run_engine_thread(
             progress.set(total_frames, last_time_ms);
         },
         BacktestRunMode::Replay { speed } => {
-            let speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
+            let mut speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
             let poll = Duration::from_millis(5);
-            let wall_start = Instant::now();
+            let mut pace_wall_start = Instant::now();
+            let mut pace_sim_start_ms = cfg.from_ms;
             let (mut paused_at, mut paused_total) = (None::<Instant>, Duration::ZERO);
             let mut pending_frame = match batcher.next_decoded_frame() {
                 Ok(frame) => frame,
@@ -704,6 +710,19 @@ fn run_engine_thread(
                             } else {
                                 let _ = reply.send(Err(CommandError::new("replay_not_paused", "Pause the replay before resuming it")));
                             }
+                        }
+                        BacktestControl::SetSpeed { speed: next, reply } => {
+                            let Some(next_f64) = next.to_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+                                let _ = reply.send(Err(CommandError::new("invalid_argument", "Replay speed must be strictly positive")));
+                                continue;
+                            };
+                            let now = Instant::now();
+                            pace_sim_start_ms = last_time_ms.unwrap_or(cfg.from_ms);
+                            pace_wall_start = now;
+                            paused_total = Duration::ZERO;
+                            if paused_at.is_some() { paused_at = Some(now); }
+                            speed_f64 = next_f64;
+                            let _ = reply.send(Ok(to_replay_status(&status_tx.borrow())));
                         }
                         BacktestControl::Stop { reply } => { was_stopped = true; stopped_reply = Some(reply); }
                         BacktestControl::AttachStrategy { strategy, reply } => {
@@ -769,8 +788,8 @@ fn run_engine_thread(
                 if was_stopped { break; }
                 if paused_at.is_some() { std::thread::sleep(poll); continue; }
                 let Some(frame) = pending_frame.take() else { break };
-                let target_secs = frame.time_ms.saturating_sub(cfg.from_ms) as f64 / 1_000.0 / speed_f64;
-                let remaining = target_secs - wall_start.elapsed().saturating_sub(paused_total).as_secs_f64();
+                let target_secs = frame.time_ms.saturating_sub(pace_sim_start_ms) as f64 / 1_000.0 / speed_f64;
+                let remaining = target_secs - pace_wall_start.elapsed().saturating_sub(paused_total).as_secs_f64();
                 if remaining > 0.0 {
                     pending_frame = Some(frame);
                     std::thread::sleep(Duration::from_secs_f64(remaining.min(poll.as_secs_f64())));

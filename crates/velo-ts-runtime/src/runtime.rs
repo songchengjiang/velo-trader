@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, HashMap}, fs::File, io::Read, path::{Path, PathBuf}, rc::Rc};
+use std::{collections::{BTreeMap, HashMap}, fs::File, io::Read, path::{Path, PathBuf}, rc::Rc, sync::OnceLock};
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
     ModuleSource, ModuleSourceCode, ModuleSpecifier, ModuleType, OpState, PollEventLoopOptions,
@@ -38,6 +38,16 @@ const INDICATOR_MODULE: &str = "velo:indicator/";
 const SDK_SOURCE: &str = include_str!("../../../packages/strategy-sdk/index.ts");
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+static TRANSPILED_SDK: OnceLock<String> = OnceLock::new();
+
+fn transpiled_sdk() -> Result<String, String> {
+    if let Some(cached) = TRANSPILED_SDK.get() {
+        return Ok(cached.clone());
+    }
+    let built = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE, false)?;
+    let _ = TRANSPILED_SDK.set(built.clone());
+    Ok(built)
+}
 
 #[derive(Default)]
 struct LocalBookCache { by_instrument: HashMap<InstrumentId, BookSnapshot> }
@@ -379,6 +389,7 @@ pub struct StrategyRuntime {
     params: BTreeMap<String, Value>,
     param_version: u64,
     started: bool,
+    has_custom_indicators: bool,
     pub execution_callbacks: bool,
 }
 
@@ -417,7 +428,7 @@ impl StrategyRuntime {
         indicators: Option<PathBuf>, guard_config: Option<RuntimeGuardConfig>,
     ) -> Result<(Self, StrategyMarketCallbacks, StrategyIndicatorSubscriptions), String> {
         let source = transpile(path, source, true)?;
-        let sdk = transpile(Path::new("strategy-sdk.ts"), SDK_SOURCE, false)?;
+        let sdk = transpiled_sdk()?;
         let heap_limit_bytes = guard_config.as_ref().map_or(DEFAULT_HEAP_LIMIT_BYTES, |c| c.heap_limit_bytes);
         let raw_runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
@@ -464,7 +475,7 @@ impl StrategyRuntime {
                 [v8::Global::new(scope, v8_val(ns)), v8::Global::new(scope, v8_val(limit))]
             };
             let prepared = runtime.js().call_with_args(&bootstrap, &args).await.map_err(|e| e.to_string())?;
-            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params) = {
+            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators) = {
                 deno_core::scope!(scope, runtime.js());
                 let arr = v8::Local::<v8::Array>::try_from(v8::Local::new(scope, prepared)).map_err(|e| e.to_string())?;
                 let v0 = arr.get_index(scope, 0).ok_or("Missing strategy dispatcher")?;
@@ -482,7 +493,8 @@ impl StrategyRuntime {
                 let raw_schema: BTreeMap<String, StrategyParamSpec> = serde_json::from_str(&raw_params)
                     .map_err(|e| format!("Invalid strategy params schema: {e}"))?;
                 let (param_schema, params) = validate_param_schema(raw_schema)?;
-                (v8::Global::new(scope, invoke), callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params)
+                let has_custom_indicators = arr.get_index(scope, 6).is_some_and(|v| v.is_true());
+                (v8::Global::new(scope, invoke), callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators)
             };
             if !params.is_empty() {
                 let init_args = {
@@ -494,10 +506,10 @@ impl StrategyRuntime {
                 };
                 runtime.js().call_with_args(&invoke, &init_args).await.map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>((invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params))
+            Ok::<_, String>((invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators))
         }.await;
         if let Some(fault) = runtime.leave(guard_token) { return Err(fault.message().to_owned()); }
-            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params) = init_result?;
+            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params, has_custom_indicators) = init_result?;
             IndicatorRegistry::validate_declarations(&native_declarations)?;
             let market_cache = { deno_core::scope!(scope, runtime.js()); V8MarketCache::new(scope)? };
             runtime.exit();
@@ -505,7 +517,8 @@ impl StrategyRuntime {
                 Self {
                     invoke: Some(invoke), market_cache: Some(market_cache), runtime,
                     declaration: subscriptions.clone(),
-                    native_declarations, param_schema, params, param_version: 1, started: false, execution_callbacks,
+                    native_declarations, param_schema, params, param_version: 1, started: false,
+                    has_custom_indicators, execution_callbacks,
                 },
                 callbacks,
                 subscriptions,
@@ -530,7 +543,9 @@ impl StrategyRuntime {
             let ind = state.borrow::<NativeIndicators>();
             ind.aliases.iter().filter(|&(_, &id)| ind.registry.is_warmed(id)).map(|(k, _)| k.clone()).collect()
         };
-        if let Ok(custom) = self.invoke("__warmed", None).await {
+        if self.has_custom_indicators
+            && let Ok(custom) = self.invoke("__warmed", None).await
+        {
             warmed.extend(custom);
         }
         warmed.sort();
@@ -1268,5 +1283,24 @@ export default VeloStrategy({
             StrategyQuery::Fills { instrument: Some(eth.to_string()), from_ms: None, to_ms: None },
         ]);
         assert!(matches!(ch.trades.as_slice(), [a] if a.trade == StrategyTrade::CancelAllOwned {}));
+    }
+
+    #[tokio::test]
+    async fn define_strategy_rejects_duplicate_indicator_keys() {
+        let source = r#"
+import { defineStrategy, indicators } from "@velo/strategy-sdk";
+export default defineStrategy({
+  indicators: {
+    fast: indicators.ema({ period: 5 }),
+    fast: indicators.ema({ period: 10 }),
+  },
+  on_bar() {},
+});
+"#;
+        let err = match StrategyRuntime::new(Path::new("dup_define.ts"), source, None, None).await {
+            Ok(_) => panic!("expected duplicate indicator key error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Duplicate"), "unexpected error: {err}");
     }
 }

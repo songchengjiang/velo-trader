@@ -228,17 +228,34 @@ impl ReplayJobManager {
 
     pub async fn handle_replay(&self, command: &ReplayCmd) -> Result<ReplayStatus, CommandError> {
         match command {
-            ReplayCmd::Status { .. } => Ok(self.current_replay_status().await),
+            ReplayCmd::Status => Ok(self.current_replay_status().await),
             ReplayCmd::Load { path, from, to, speed, latency_ms, balance } => self.load_input(path, *from, *to, *speed, *latency_ms, *balance).await,
             ReplayCmd::Start => Ok(to_replay_status(&self.start_job().await?)),
             ReplayCmd::Pause => self.active_handle().await?.pause().await,
             ReplayCmd::Resume => self.active_handle().await?.resume().await,
             ReplayCmd::Speed { speed } => {
-                if let Some(input) = self.state.lock().await.input.as_mut() { input.speed = *speed; }
+                let active = {
+                    let mut st = self.state.lock().await;
+                    if let Some(input) = st.input.as_mut() { input.speed = *speed; }
+                    st.active_running()
+                };
+                if let Some(handle) = active { return handle.set_speed(*speed).await; }
                 Ok(self.current_replay_status().await)
             }
             ReplayCmd::Seek { ts_ms } => {
-                if let Some(input) = self.state.lock().await.input.as_mut() { input.from_ms = *ts_ms; }
+                let mut st = self.state.lock().await;
+                if st.active_running().is_some() {
+                    return Err(CommandError::new("replay_already_running", "Stop the running replay before seeking"));
+                }
+                let input = st.input.as_mut().ok_or_else(|| CommandError::new("replay_input_required", "Load a dataset first with `replay load`"))?;
+                if *ts_ms >= input.to_ms {
+                    return Err(CommandError::new("invalid_time_range", format!("Seek timestamp {ts_ms} must be before end timestamp {}", input.to_ms)));
+                }
+                if let Some(ds) = self.dataset.write().unwrap().as_mut() {
+                    ds.seek(*ts_ms).map_err(|e| CommandError::new("invalid_time_range", e.to_string()))?;
+                }
+                input.from_ms = *ts_ms;
+                drop(st);
                 Ok(self.current_replay_status().await)
             }
             ReplayCmd::Stop => Ok(to_replay_status(&self.stop_job().await?)),
@@ -646,6 +663,16 @@ mod tests {
                 );
                 mgr.handle_replay(&ReplayCmd::Stop).await.unwrap();
             }
+
+            // Seek rejects running replay & out-of-range timestamps, updates dataset bounds when idle.
+            let err = mgr.handle_replay(&ReplayCmd::Seek { ts_ms: 4000 }).await.unwrap_err();
+            assert_eq!(err.code, "invalid_time_range");
+            mgr.handle_replay(&ReplayCmd::Seek { ts_ms: 2000 }).await.unwrap();
+            mgr.handle_replay(&ReplayCmd::Start).await.unwrap();
+            let err = mgr.handle_replay(&ReplayCmd::Seek { ts_ms: 2500 }).await.unwrap_err();
+            assert_eq!(err.code, "replay_already_running");
+            mgr.handle_replay(&ReplayCmd::Speed { speed: dec("10") }).await.unwrap();
+            mgr.handle_replay(&ReplayCmd::Stop).await.unwrap();
         });
     }
 }

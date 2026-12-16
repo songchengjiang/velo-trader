@@ -91,6 +91,15 @@ impl Dataset {
     #[must_use]
     pub fn catalog(&self) -> &Arc<Catalog> { &self.catalog }
 
+    pub fn seek(&mut self, from_ms: u64) -> Result<()> {
+        ensure!(from_ms < self.to, "seek timestamp must be before dataset end ({})", self.to);
+        let data_from = from_ms.checked_sub(self.warmup_ms).ok_or_else(|| anyhow::anyhow!("invalid warmup"))?;
+        self.catalog.validate_coverage(data_from.try_into()?, self.to.try_into()?, &self.required, self.verify_hash)?;
+        self.from = from_ms;
+        self.data_from = data_from;
+        Ok(())
+    }
+
     pub fn decode_all_batches(&self, chunk_frames: usize) -> Result<(Vec<BacktestDataBatch>, Vec<BacktestDataBatch>)> {
         let merge = self.catalog.open_with_options(self.data_from.try_into()?, self.to.try_into()?, &self.required, self.verify_hash)?;
         let mut stream = Stream { merge, from: self.from, chunk: chunk_frames.max(1), pending: VecDeque::new(), lookahead: None };

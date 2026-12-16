@@ -210,7 +210,6 @@ pub enum StratCmd {
         #[arg(long, short = 's')] symbol: Option<String>,
         #[arg(long, value_delimiter = ',')] bind: Vec<BindSpec>,
         #[arg(long)] candle: Option<String>,
-        #[arg(long)] version: Option<String>,
         #[arg(short = 'p', long = "param")] params: Vec<ParamAssignment>,
     },
     /// Pause a running strategy (`*` for all).
@@ -277,7 +276,7 @@ pub enum ReplayCmd {
     /// Stop the active replay job.
     Stop,
     /// Show replay job status.
-    Status { #[arg(long)] watch: bool },
+    Status,
 }
 
 /// Top-level typed trading & control command shared across CLI, REPL, IPC v8.0, and all modes.

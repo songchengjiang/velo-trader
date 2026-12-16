@@ -822,3 +822,119 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
     assert!(accepted_count.load(Ordering::SeqCst) >= 2);
     assert_eq!(filled_count.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
+    use nautilus_model::{enums::OrderSide, identifiers::StrategyId};
+    use velo_command::strategy::{StrategyTimeInForce, StrategyTrade};
+    use velo_engine_core::order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission};
+
+    let dir = TempDir::new().unwrap();
+    // Entry Buy limit @ 50001 -> price rises to 50500 (TP @ 50400 triggers!) -> drops to 49000 (SL @ 49500 must already be canceled!)
+    let parquet_path = write_l2_parquet(
+        dir.path(),
+        "tpsl_bracket.parquet",
+        &[
+            (1000, "50000.00", "50001.00"),
+            (2000, "50000.00", "50001.00"),
+            (3000, "50450.00", "50460.00"),
+            (4000, "49000.00", "49010.00"),
+        ],
+    );
+
+    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
+    let inst = decoder.instrument().clone();
+    let inst_id = inst.id();
+    let sid = StrategyId::from("VELO-STRAT-TPSL-1");
+
+    struct TpslHandler {
+        inst: nautilus_model::instruments::InstrumentAny,
+        sid: StrategyId,
+        sent: bool,
+    }
+    impl BacktestStepHandler for TpslHandler {
+        fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
+            if self.sent { return BacktestStepOutput::default(); }
+            let Some(quote) = input.quote else { return BacktestStepOutput::default(); };
+            self.sent = true;
+            let trade = StrategyTrade::Limit {
+                instrument_id: self.inst.id(),
+                side: OrderSide::Buy,
+                amount: "0.01".into(),
+                price: "50001".into(),
+                tif: Some(StrategyTimeInForce::Gtc),
+                sl: Some("49500".into()),
+                tp: Some("50400".into()),
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: Some("BRK-1".into()),
+            };
+            let ctx = PlanContext {
+                trader_id: TraderId::from("TRADER-BT-TPSL"),
+                strategy_id: self.sid,
+                instrument: &self.inst,
+                quote: Some(quote),
+                mark_price: None,
+                available_quote_balance: Some(Decimal::from(100_000)),
+                open_position_qty: None,
+                ts_init: UnixNanos::from(input.ts_event_ns),
+            };
+            let PlannedStrategyTrade::Submit(sub) = OrderPlanner::plan_strategy_trade(&trade, &ctx).unwrap() else {
+                panic!("expected submit");
+            };
+            let PlannedSubmission::List { orders, params, risk } = *sub else { panic!("expected OTO/OCO list"); };
+            assert_eq!(orders.len(), 3);
+            BacktestStepOutput {
+                commands: vec![BufferedStrategyCommand::SubmitOrderList { orders, position_id: None, params, risk }],
+                faulted: None,
+            }
+        }
+    }
+
+    let mut handle = velod::engine_adapters::spawn_backtest_host(
+        decoder,
+        BacktestRunConfig {
+            job_id: 99,
+            trader_id: TraderId::from("TRADER-BT-TPSL"),
+            venue: Venue::from("HYPERLIQUID"),
+            parquet_path,
+            from_ms: 1000,
+            to_ms: 5000,
+            initial_balance: Money::new(100_000.0, Currency::USDC()),
+            latency_ms: 0,
+            mode: BacktestRunMode::Batch { chunk_frames: 4 },
+            risk_gate: RiskAdmissionGate::in_memory(),
+            strategies: vec![MountedBacktestStrategy {
+                strategy_id: sid,
+                handler: MountedHandler::Ready {
+                    subscriptions: BridgeSubscriptions {
+                        instrument_id: inst_id,
+                        extra_instruments: vec![],
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
+                        role_gate: None,
+                    },
+                    handler: Box::new(TpslHandler { inst, sid, sent: false }),
+                },
+                telemetry: BridgeTelemetry::default(),
+            }],
+        },
+    )
+    .unwrap();
+    let status = handle.wait_blocking();
+    assert_eq!(status.state, ReplayState::Completed, "Backtest failed: {:?}", status.error);
+    let snap = handle.snapshot();
+    // Entry fills on frame 2; TP @ 50400 triggers on frame 3; SL @ 49500 is OCO-canceled before frame 4!
+    assert_eq!(
+        snap.fills.len(),
+        2,
+        "Expected entry + TP fill (and OCO-canceled SL), got fills: {:?}, orders: {:?}",
+        snap.fills,
+        snap.orders,
+    );
+    assert!(snap.positions.is_empty(), "Expected flat position after TP fill: {:?}", snap.positions);
+}

@@ -71,8 +71,8 @@ pub(super) async fn supervise_async(
                         gate.bind_generation(run_epoch, Arc::clone(&epoch_gate));
                         if let SupervisorBackend::Live { .. } = &backend {
                             let slot = backend.live_slot().map_err(|e| io::Error::other(e.message))?;
-                            if let Some(cg) = slot.ctx.connection_gate.clone() {
-                                gate.live_with_clock(move || { let s = cg.state(); (s.ready, s.generation, s.opened_ns) });
+                            if let Some(mg) = slot.ctx.market_gate.clone() {
+                                gate.live_with_clock(move || { let s = mg.state(); (s.ready, s.generation, s.opened_ns) });
                             } else {
                                 gate.live_with_clock(|| (true, 1, 0));
                             }
@@ -232,7 +232,14 @@ pub(super) async fn supervise_async(
     lp.frozen = true;
     let reply = match loop_result {
         Ok(r) => r,
-        Err(e) => { detach_live(&backend, attached, strategy_id); let _ = lp.host.terminate().await; return Err(e); }
+        Err(e) => {
+            if attached && let Ok(slot) = backend.live_slot() {
+                slot.ctx.cancel_strategy_orders_on_fault(strategy_id);
+            }
+            detach_live(&backend, attached, strategy_id);
+            let _ = lp.host.terminate().await;
+            return Err(e);
+        }
     };
     let (stop_logs, stopped) = lp.host.stop().await;
     detach_live(&backend, attached, strategy_id);
@@ -308,27 +315,30 @@ impl LiveLoop<'_> {
         }
         if drain_mailbox { self.feed.drain_if_mailbox(&mut batch); }
         if let Some(gate) = &self.host.role_gate {
-            batch.gaps.extend(gate.reconnect());
+            let reconn = gate.reconnect();
+            let drop_ephemeral = !reconn.is_empty() || !gate.is_live_connected();
+            batch.gaps.extend(reconn);
             batch.quotes.retain(|q| gate.accept_live(q.ts_init.as_u64()));
             batch.trades.retain(|t| gate.accept_live(t.ts_init.as_u64()));
             batch.book_deltas.retain(|d| gate.accept_live(d.ts_init.as_u64()));
             batch.bars.retain(|b| gate.accept_live(b.ts_init.as_u64()));
+            if drop_ephemeral {
+                batch.book_snapshots.clear();
+                batch.mark_funding.clear();
+            }
         }
         let (q_cnt, t_cnt, b_cnt, bar_cnt) = (
             batch.quotes.len() as u64, batch.trades.len() as u64,
             batch.book_deltas.len() as u64, batch.bars.len() as u64,
         );
         for q in &batch.quotes { self.host.last_quotes.insert(q.instrument_id, *q); }
-        let gate_events = self.host.role_gate.is_some().then(|| (
-            batch.gaps.clone(), batch.book_deltas.clone(), batch.quotes.clone(), batch.trades.clone(), batch.bars.clone(),
-        ));
-        let (trades, step_logs) = self.host.callback(WireRequest::StepBatch(Box::new(batch))).await?;
-        if let (Some(gate), Some((gaps, books, quotes, trades_ev, bars))) = (&self.host.role_gate, gate_events) {
-            for gap in gaps { gate.gap(gap); }
-            for d in &books { gate.book(d); }
-            for q in &quotes { gate.quote(q); }
-            for t in &trades_ev { gate.trade(t); }
-            for b in &bars { gate.bar(b); }
+        let (trades, step_logs) = self.host.callback_step_batch(&batch).await?;
+        if let Some(gate) = &self.host.role_gate {
+            for &gap in &batch.gaps { gate.gap(gap); }
+            for d in &batch.book_deltas { gate.book(d); }
+            for q in &batch.quotes { gate.quote(q); }
+            for t in &batch.trades { gate.trade(t); }
+            for b in &batch.bars { gate.bar(b); }
         }
         if q_cnt > 0 { self.counters.quotes_processed.fetch_add(q_cnt, Ordering::Relaxed); }
         if t_cnt > 0 { self.counters.trades_processed.fetch_add(t_cnt, Ordering::Relaxed); }

@@ -366,9 +366,8 @@ fn export_fills_csv(path: &Path, fills: &[FillReport]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use velo_command::strategy::{StrategyParamSpec, StrategyParamType};
+    use velo_command::strategy::{StrategyParamSpec, StrategyParamType, coerce_cli_params};
     use super::*;
-    use crate::in_process_ts::coerce_cli_params;
 
     #[test]
     fn parse_raw_params_validates_syntax_and_duplicates() {

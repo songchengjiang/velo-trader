@@ -201,10 +201,8 @@ impl LiveNodeContext {
 
             self.risk_gate.sync_from_snapshot(&pos_entries, &order_entries);
             if let Some(state) = account {
-                if let Some(total) = state.balances.first().map(|b| b.total.as_decimal()) {
-                    self.risk_gate.on_equity_update(total);
-                }
                 self.portfolio.borrow_mut().update_account(&state);
+                self.update_risk_equity(Some(&state));
             }
             if let (Some(gate), Some(generation_id)) = (&self.opening_gate, generation) {
                 gate.confirm_account_snapshot(generation_id);
