@@ -41,6 +41,7 @@ use crate::{
     backtest_strategy_core::order_to_status_report,
     manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck},
     risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    role_gate::{DispatchLease, RoleGate},
 };
 
 /// Market data subscriptions declared by a TS strategy instance.
@@ -54,6 +55,7 @@ pub struct BridgeSubscriptions {
     pub mark_funding: bool,
     pub timer_ms: Option<u64>,
     pub bar_types: Vec<BarType>,
+    pub role_gate: Option<RoleGate>,
 }
 
 impl BridgeSubscriptions {
@@ -63,7 +65,22 @@ impl BridgeSubscriptions {
     ) -> Self {
         Self {
             instrument_id, extra_instruments: Vec::new(), quotes, trades, book_deltas,
-            mark_funding: false, timer_ms: None, bar_types,
+            mark_funding: false, timer_ms: None, bar_types, role_gate: None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_role_gate(gate: RoleGate, mark_funding: bool, timer_ms: Option<u64>) -> Self {
+        let table = &gate.plan.session.instrument_table;
+        let instrument_id = table[0];
+        let extra_instruments = table[1..].to_vec();
+        let quotes = gate.plan.session.subscriptions.iter().any(|s| s.quote);
+        let trades = gate.plan.session.subscriptions.iter().any(|s| s.trade);
+        let book_deltas = gate.plan.session.subscriptions.iter().any(|s| s.book_deltas);
+        let bar_types = gate.plan.bars.values().copied().collect();
+        Self {
+            instrument_id, extra_instruments, quotes, trades, book_deltas,
+            mark_funding, timer_ms, bar_types, role_gate: Some(gate),
         }
     }
 
@@ -80,6 +97,30 @@ impl BridgeSubscriptions {
     #[must_use]
     pub fn contains_instrument(&self, id: InstrumentId) -> bool {
         id == self.instrument_id || self.extra_instruments.contains(&id)
+    }
+
+    #[must_use]
+    pub fn wants_quotes(&self, id: InstrumentId) -> bool {
+        match &self.role_gate {
+            Some(g) => g.plan.session.index(id, |s| s.quote).is_ok(),
+            None => self.quotes && self.contains_instrument(id),
+        }
+    }
+
+    #[must_use]
+    pub fn wants_trades(&self, id: InstrumentId) -> bool {
+        match &self.role_gate {
+            Some(g) => g.plan.session.index(id, |s| s.trade).is_ok(),
+            None => self.trades && self.contains_instrument(id),
+        }
+    }
+
+    #[must_use]
+    pub fn wants_book_deltas(&self, id: InstrumentId) -> bool {
+        match &self.role_gate {
+            Some(g) => g.plan.session.index(id, |s| s.book_deltas).is_ok(),
+            None => self.book_deltas && self.contains_instrument(id),
+        }
     }
 }
 
@@ -268,6 +309,7 @@ pub enum BridgeMarketEvent {
 
 #[derive(Clone, Debug)]
 pub struct BacktestCommandRejection {
+    pub instrument_id: InstrumentId,
     pub client_order_ids: Vec<ClientOrderId>,
     pub error: CommandError,
 }
@@ -295,6 +337,8 @@ pub enum BufferedStrategyCommand {
     SubmitOrderList { orders: Vec<OrderAny>, position_id: Option<PositionId>, params: Option<Params>, risk: Vec<ProposedRiskOrder> },
     CancelOrder { receipt: BacktestActionReceipt, instrument_id: InstrumentId, client_order_id: ClientOrderId },
     CancelAllOrders { instrument_id: InstrumentId },
+    CancelAllOwnedOrders,
+    Leased { lease: DispatchLease, command: Box<BufferedStrategyCommand> },
     ModifyOrder {
         receipt: BacktestActionReceipt, instrument_id: InstrumentId, client_order_id: ClientOrderId,
         quantity: Option<Quantity>, price: Option<Price>, trigger_price: Option<Price>,
@@ -474,9 +518,9 @@ impl VeloStrategyBridge {
         let sub = &self.subscriptions;
         for event in data {
             let subscribed = match event {
-                Data::BookDeltas(d) => sub.book_deltas && sub.contains_instrument(d.instrument_id),
-                Data::Quote(q) => sub.quotes && sub.contains_instrument(q.instrument_id),
-                Data::Trade(t) => sub.trades && sub.contains_instrument(t.instrument_id),
+                Data::BookDeltas(d) => sub.wants_book_deltas(d.instrument_id),
+                Data::Quote(q) => sub.wants_quotes(q.instrument_id),
+                Data::Trade(t) => sub.wants_trades(t.instrument_id),
                 Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
                 _ => false,
             };
@@ -573,6 +617,13 @@ impl VeloStrategyBridge {
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None)
     }
 
+    pub fn cancel_all_owned_strategy_orders(&mut self, client_id: Option<ClientId>) -> anyhow::Result<()> {
+        for inst in self.subscriptions.all_instruments() {
+            Strategy::cancel_all_orders(self, inst, None, client_id, true, None)?;
+        }
+        Ok(())
+    }
+
     pub fn modify_strategy_order(
         &mut self, instrument_id: InstrumentId, client_order_id: ClientOrderId,
         quantity: Option<Quantity>, price: Option<Price>, trigger_price: Option<Price>, client_id: Option<ClientId>,
@@ -637,9 +688,9 @@ impl VeloStrategyBridge {
         }
     }
 
-    fn push_backtest_rejection(&mut self, client_order_ids: Vec<ClientOrderId>, error: CommandError) {
+    fn push_backtest_rejection(&mut self, instrument_id: InstrumentId, client_order_ids: Vec<ClientOrderId>, error: CommandError) {
         if let BridgeMode::Backtest { pending_command_rejections, .. } = &mut self.mode {
-            pending_command_rejections.push(BacktestCommandRejection { client_order_ids, error });
+            pending_command_rejections.push(BacktestCommandRejection { instrument_id, client_order_ids, error });
         }
     }
 
@@ -673,21 +724,42 @@ impl VeloStrategyBridge {
             self.telemetry.pending_unsubmitted_commands.store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
         for cmd in due {
+            let (lease, cmd) = match cmd {
+                BufferedStrategyCommand::Leased { lease, command } => (Some(lease), *command),
+                other => (None, other),
+            };
+            if let Some(lease) = lease && !lease.valid(current_ts_ns) {
+                let (inst, cids) = match &cmd {
+                    BufferedStrategyCommand::SubmitOrder { order, .. } => (order.instrument_id(), vec![order.client_order_id()]),
+                    BufferedStrategyCommand::SubmitOrderList { orders, .. } => (
+                        orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                        orders.iter().map(Order::client_order_id).collect(),
+                    ),
+                    _ => (self.subscriptions.instrument_id, Vec::new()),
+                };
+                for cid in &cids { self.risk_gate.release(cid); }
+                if !cids.is_empty() {
+                    self.push_backtest_rejection(inst, cids, CommandError::new("stale_dependency", "Input lease expired before dispatch"));
+                }
+                continue;
+            }
             match cmd {
+                BufferedStrategyCommand::Leased { .. } => unreachable!(),
                 BufferedStrategyCommand::SubmitOrder { order, position_id, params, .. } => {
-                    let cid = order.client_order_id();
+                    let (inst, cid) = (order.instrument_id(), order.client_order_id());
                     if let Err(err) = Strategy::submit_order(self, order, position_id, None, params) {
                         eprintln!("velod bridge: backtest submit_order {cid} failed: {err}");
                         self.risk_gate.release(&cid);
-                        self.push_backtest_rejection(vec![cid], CommandError::new("order_submit_failed", err.to_string()));
+                        self.push_backtest_rejection(inst, vec![cid], CommandError::new("order_submit_failed", err.to_string()));
                     }
                 }
                 BufferedStrategyCommand::SubmitOrderList { orders, position_id, params, .. } => {
+                    let inst = orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id);
                     let cids: Vec<ClientOrderId> = orders.iter().map(Order::client_order_id).collect();
                     if let Err(err) = Strategy::submit_order_list(self, orders, position_id, None, params) {
                         eprintln!("velod bridge: backtest submit_order_list failed: {err}");
                         for cid in &cids { self.risk_gate.release(cid); }
-                        self.push_backtest_rejection(cids, CommandError::new("order_submit_failed", err.to_string()));
+                        self.push_backtest_rejection(inst, cids, CommandError::new("order_submit_failed", err.to_string()));
                     }
                 }
                 BufferedStrategyCommand::CancelOrder { instrument_id, client_order_id, receipt } => {
@@ -705,6 +777,11 @@ impl VeloStrategyBridge {
                         && let Err(err) = self.cancel_all_strategy_orders(instrument_id, None)
                     {
                         eprintln!("velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}");
+                    }
+                }
+                BufferedStrategyCommand::CancelAllOwnedOrders => {
+                    if let Err(err) = self.cancel_all_owned_strategy_orders(None) {
+                        eprintln!("velod bridge: backtest cancel_all_owned_orders failed: {err}");
                     }
                 }
                 BufferedStrategyCommand::ModifyOrder { instrument_id, client_order_id, receipt, quantity, price, trigger_price } => {
@@ -738,16 +815,24 @@ impl VeloStrategyBridge {
         let BridgeMode::Backtest { latency_ns, faulted: false, .. } = &self.mode else { return };
         let eligible_ts_ns = eligible_at(frame_ts_ns, *latency_ns);
         for cmd in output.commands {
-            let (risk_check, cmd_cids) = match &cmd {
-                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => (self.risk_gate.admit(risk), vec![order.client_order_id()]),
-                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => {
-                    (self.risk_gate.admit(risk), orders.iter().map(Order::client_order_id).collect())
+            let inner = match &cmd {
+                BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
+                other => other,
+            };
+            let (risk_check, cmd_inst, cmd_cids) = match inner {
+                BufferedStrategyCommand::SubmitOrder { order, risk, .. } => {
+                    (self.risk_gate.admit(risk), order.instrument_id(), vec![order.client_order_id()])
                 }
-                _ => (Ok(()), Vec::new()),
+                BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } => (
+                    self.risk_gate.admit(risk),
+                    orders.first().map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                    orders.iter().map(Order::client_order_id).collect(),
+                ),
+                _ => (Ok(()), self.subscriptions.instrument_id, Vec::new()),
             };
             if let Err(err) = risk_check {
                 eprintln!("velod bridge: backtest strategy {} command denied by RiskAdmissionGate: {}", self.strategy_id, err.message);
-                self.push_backtest_rejection(cmd_cids, err);
+                self.push_backtest_rejection(cmd_inst, cmd_cids, err);
                 continue;
             }
             if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
@@ -760,7 +845,11 @@ impl VeloStrategyBridge {
     fn release_buffered_backtest_reservations(&mut self) {
         if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
             for scheduled in next_frame_buffer.drain(..) {
-                match scheduled.command {
+                let inner = match scheduled.command {
+                    BufferedStrategyCommand::Leased { command, .. } => *command,
+                    other => other,
+                };
+                match inner {
                     BufferedStrategyCommand::SubmitOrder { order, .. } => self.risk_gate.release(&order.client_order_id()),
                     BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
                         for o in orders { self.risk_gate.release(&o.client_order_id()); }
@@ -868,9 +957,9 @@ impl DataActor for VeloStrategyBridge {
         self.started = true;
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.book_deltas { self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None); }
-            if is_bt || self.subscriptions.quotes { self.subscribe_quotes(inst, None, None); }
-            if self.subscriptions.trades { self.subscribe_trades(inst, None, None); }
+            if is_bt || self.subscriptions.wants_book_deltas(inst) { self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None); }
+            if is_bt || self.subscriptions.wants_quotes(inst) { self.subscribe_quotes(inst, None, None); }
+            if self.subscriptions.wants_trades(inst) { self.subscribe_trades(inst, None, None); }
             if self.subscriptions.mark_funding {
                 self.subscribe_mark_prices(inst, None, None);
                 self.subscribe_funding_rates(inst, None, None);
@@ -882,6 +971,7 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        if let Some(gate) = &self.subscriptions.role_gate { gate.stop(); }
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         if let BridgeMode::Backtest { next_frame_buffer, .. } = &mut self.mode {
             // Final-frame guarantee: do NOT submit buffered commands when engine stops!
@@ -889,9 +979,9 @@ impl DataActor for VeloStrategyBridge {
         }
         self.release_buffered_backtest_reservations();
         for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.book_deltas { self.unsubscribe_book_deltas(inst, None, None); }
-            if is_bt || self.subscriptions.quotes { self.unsubscribe_quotes(inst, None, None); }
-            if self.subscriptions.trades { self.unsubscribe_trades(inst, None, None); }
+            if is_bt || self.subscriptions.wants_book_deltas(inst) { self.unsubscribe_book_deltas(inst, None, None); }
+            if is_bt || self.subscriptions.wants_quotes(inst) { self.unsubscribe_quotes(inst, None, None); }
+            if self.subscriptions.wants_trades(inst) { self.unsubscribe_trades(inst, None, None); }
             if self.subscriptions.mark_funding {
                 self.unsubscribe_mark_prices(inst, None, None);
                 self.unsubscribe_funding_rates(inst, None, None);
@@ -931,13 +1021,15 @@ impl DataActor for VeloStrategyBridge {
             {
                 mailbox.push_book_snapshot(s);
             }
-            if self.subscriptions.book_deltas { mailbox.push_book_deltas(deltas.clone()); }
+            if self.subscriptions.wants_book_deltas(deltas.instrument_id) { mailbox.push_book_deltas(deltas.clone()); }
             return Ok(());
         }
         if !self.should_deliver_execution_event() { return Ok(()); }
         // Phase A: flush prior-frame commands against frame k's newly applied book.
         self.flush_backtest_next_frame_buffer(deltas.ts_event.as_u64());
-        if let BridgeMode::Backtest { pending_deltas, quote_frames, .. } = &mut self.mode && !quote_frames.is_empty() {
+        if self.subscriptions.wants_book_deltas(deltas.instrument_id)
+            && let BridgeMode::Backtest { pending_deltas, quote_frames, .. } = &mut self.mode && !quote_frames.is_empty()
+        {
             pending_deltas.insert((deltas.instrument_id, deltas.sequence), Box::new(deltas.clone()));
         }
         Ok(())
@@ -958,7 +1050,7 @@ impl DataActor for VeloStrategyBridge {
                 })
             };
             if let Some(s) = snap { mailbox.push_book_snapshot(s); }
-            if self.subscriptions.quotes && mailbox.push_quote(*quote) {
+            if self.subscriptions.wants_quotes(quote.instrument_id) && mailbox.push_quote(*quote) {
                 self.telemetry.conflated_quotes.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(());
@@ -968,7 +1060,18 @@ impl DataActor for VeloStrategyBridge {
             if p.is_some() { quote_frames.pop_front(); }
             p
         } else { None };
-        let (wants_deltas, wants_quotes) = (self.subscriptions.book_deltas, self.subscriptions.quotes);
+        let (wants_deltas, wants_quotes) = (
+            self.subscriptions.wants_book_deltas(quote.instrument_id),
+            self.subscriptions.wants_quotes(quote.instrument_id),
+        );
+        let has_pending = matches!(
+            &self.mode,
+            BridgeMode::Backtest { pending_exec_events, pending_command_rejections, .. }
+            if !pending_exec_events.is_empty() || !pending_command_rejections.is_empty()
+        );
+        if !wants_deltas && !wants_quotes && !has_pending && self.subscriptions.timer_ms.is_none() {
+            return Ok(());
+        }
         self.dispatch_backtest_step(quote.ts_init.as_u64(), |cache, input| {
             input.book_snapshot = capture_book_snapshot(cache, quote.instrument_id, DEFAULT_BOOK_SNAPSHOT_DEPTH, Some(quote));
             input.book_deltas = paired.filter(|_| wants_deltas);
@@ -981,8 +1084,8 @@ impl DataActor for VeloStrategyBridge {
         if self.warming_up || !self.subscriptions.contains_instrument(tick.instrument_id) { return Ok(()); }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            if self.subscriptions.trades && mailbox.push_trade(*tick) { self.record_market_event_drop("trade"); }
-        } else if self.subscriptions.trades {
+            if self.subscriptions.wants_trades(tick.instrument_id) && mailbox.push_trade(*tick) { self.record_market_event_drop("trade"); }
+        } else if self.subscriptions.wants_trades(tick.instrument_id) {
             self.dispatch_backtest_step(tick.ts_init.as_u64(), |_, i| i.trade = Some(*tick));
         }
         Ok(())
@@ -1090,9 +1193,18 @@ nautilus_strategy!(VeloStrategyBridge, {
             waiters.resolve_modify_for_reject(&e.client_order_id, e.causation_id, ManualActionAck::Rejected(e.reason.to_string()));
         }
     }
-    fn on_position_opened(&mut self, e: PositionOpened) { self.push_execution_event(StrategyExecutionEvent::PositionOpened(e)); }
-    fn on_position_changed(&mut self, e: PositionChanged) { self.push_execution_event(StrategyExecutionEvent::PositionChanged(e)); }
-    fn on_position_closed(&mut self, e: PositionClosed) { self.push_execution_event(StrategyExecutionEvent::PositionClosed(e)); }
+    fn on_position_opened(&mut self, e: PositionOpened) {
+        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        self.push_execution_event(StrategyExecutionEvent::PositionOpened(e));
+    }
+    fn on_position_changed(&mut self, e: PositionChanged) {
+        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        self.push_execution_event(StrategyExecutionEvent::PositionChanged(e));
+    }
+    fn on_position_closed(&mut self, e: PositionClosed) {
+        if let Some(g) = &self.subscriptions.role_gate { g.position_changed(e.instrument_id); }
+        self.push_execution_event(StrategyExecutionEvent::PositionClosed(e));
+    }
 });
 
 impl Drop for VeloStrategyBridge {

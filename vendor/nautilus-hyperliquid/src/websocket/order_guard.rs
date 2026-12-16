@@ -27,11 +27,14 @@ pub enum OrderDenial {
         "Orderbook failed validation before dispatch (reason=book_invalidated). The order was not sent."
     )]
     BookInvalidated,
+    #[error("Strategy dispatch authorization expired. The order was not sent.")]
+    StrategyInvalidated,
 }
 
 impl OrderDenial {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::StrategyInvalidated => "strategy_invalidated",
             Self::Disconnected => "execution_disconnected",
             Self::Recovering => "execution_recovering",
             Self::MarketDisconnected => "strategy_market_disconnected",
@@ -45,6 +48,8 @@ impl OrderDenial {
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrderGateState {
+    /// Local receive-time floor for messages already queued upstream when this gate opened.
+    pub opened_ns: u64,
     pub generation: u64,
     pub ready: bool,
 }
@@ -69,6 +74,7 @@ impl OrderGate {
     pub fn new(denial: OrderDenial) -> Self {
         Self {
             state: watch::Sender::new(OrderGateState {
+                opened_ns: 0,
                 generation: 0,
                 ready: false,
             }),
@@ -122,6 +128,9 @@ impl OrderGate {
             if generation != state.generation || state.ready {
                 return false;
             }
+            state.opened_ns = nautilus_core::time::get_atomic_clock_realtime()
+                .get_time_ns()
+                .as_u64();
             state.ready = true;
             true
         });

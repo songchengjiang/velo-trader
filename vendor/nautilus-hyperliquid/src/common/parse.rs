@@ -65,14 +65,15 @@ pub use nautilus_core::serialization::{
 };
 use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
-    data::{bar::BarType, quote::QuoteTick},
+    data::{Bar, bar::BarType, quote::QuoteTick},
     enums::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
         TimeInForce,
     },
     identifiers::{ClientOrderId, TradeId},
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, any::OrderAny},
-    types::{AccountBalance, Currency, MarginBalance, Money},
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
@@ -86,7 +87,7 @@ use crate::{
         types::HyperliquidAssetId,
     },
     http::models::{
-        ClearinghouseState, Cloid, HyperliquidExchangeCancelByCloidRequest,
+        ClearinghouseState, Cloid, HyperliquidCandle, HyperliquidExchangeCancelByCloidRequest,
         HyperliquidExchangeCancelStatus, HyperliquidExchangeGrouping,
         HyperliquidExchangeLimitParams, HyperliquidExchangeModifyStatus,
         HyperliquidExchangeOrderKind, HyperliquidExchangeOrderStatus,
@@ -515,6 +516,124 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
     };
 
     Ok(interval)
+}
+
+/// Candles carry unsigned decimal strings. Generic decimal parsing can round an
+/// overlong fraction onto the grid before the instrument is known.
+pub(crate) fn deserialize_candle_decimal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Decimal, D::Error> {
+    use serde::{Deserialize, de::Error};
+
+    let text = String::deserialize(deserializer)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let valid = match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(&text),
+    };
+    if !valid {
+        return Err(D::Error::custom("expected unsigned candle decimal"));
+    }
+    Decimal::from_str_exact(&text).map_err(D::Error::custom)
+}
+
+/// Both transports validate the original decimals before fixed-point conversion.
+/// REST has no per-row receipt time. A live update can arrive before its close.
+pub(crate) fn candle_to_bar(
+    candle: &HyperliquidCandle,
+    bar_type: BarType,
+    instrument: &InstrumentAny,
+    received: Option<UnixNanos>,
+) -> anyhow::Result<Bar> {
+    anyhow::ensure!(
+        bar_type.instrument_id() == instrument.id()
+            && candle.coin == instrument.raw_symbol().inner()
+            && candle.interval.as_str() == bar_type_to_interval(&bar_type)?.as_str(),
+        "unexpected candle market or interval"
+    );
+    let close = candle_close(candle.timestamp, candle.end_timestamp, &bar_type)?;
+    let ts_init = received.unwrap_or(close);
+    anyhow::ensure!(
+        millis_to_nanos(candle.timestamp)? <= ts_init,
+        "future candle open"
+    );
+
+    let price_dp = instrument.price_precision();
+    let size_dp = instrument.size_precision();
+    let perp = matches!(instrument, InstrumentAny::CryptoPerpetual(_));
+    let max_scale = if perp {
+        price_dp.min(
+            6u8.checked_sub(size_dp)
+                .context("invalid perpetual size precision")?,
+        )
+    } else {
+        price_dp
+    };
+    for price in [candle.open, candle.high, candle.low, candle.close] {
+        // Trailing zeroes carry no precision. Integer prices have no digit cap.
+        let px = price.normalize();
+        anyhow::ensure!(
+            px > Decimal::ZERO
+                && px.scale() <= u32::from(max_scale)
+                && (!perp || px.scale() == 0 || px.mantissa() < 100_000),
+            "candle price off grid: {price}"
+        );
+    }
+    let range = candle.low..=candle.high;
+    anyhow::ensure!(
+        range.contains(&candle.open) && range.contains(&candle.close),
+        "inconsistent candle prices"
+    );
+    anyhow::ensure!(
+        candle.volume >= Decimal::ZERO && candle.volume.normalize().scale() <= u32::from(size_dp),
+        "candle volume off grid: {}",
+        candle.volume
+    );
+
+    Bar::new_checked(
+        bar_type,
+        Price::from_decimal_dp(candle.open, price_dp)?,
+        Price::from_decimal_dp(candle.high, price_dp)?,
+        Price::from_decimal_dp(candle.low, price_dp)?,
+        Price::from_decimal_dp(candle.close, price_dp)?,
+        Quantity::from_decimal_dp(candle.volume, size_dp)?,
+        close,
+        ts_init,
+    )
+}
+
+/// Convert Hyperliquid's inclusive T to the exclusive UTC close. Validate both
+/// ends before an update can revise a pending bar or confirm its predecessor.
+pub(crate) fn candle_close(
+    open_ms: u64,
+    end_ms: u64,
+    bar_type: &BarType,
+) -> anyhow::Result<UnixNanos> {
+    let close_ms = end_ms
+        .checked_add(1)
+        .context("candle close boundary overflow")?;
+    let close = millis_to_nanos(close_ms)?;
+    let interval = bar_type_to_interval(bar_type)?;
+    let valid = if interval == OneMonth {
+        // A calendar month has no fixed millisecond duration.
+        let open = jiff::Timestamp::from_millisecond(open_ms.try_into()?)?
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        open.day() == 1
+            && open_ms.is_multiple_of(86_400_000)
+            && open
+                .checked_add(jiff::Span::new().months(1))?
+                .timestamp()
+                .as_millisecond()
+                == i64::try_from(close_ms)?
+    } else {
+        let period = u64::try_from(bar_type.spec().timedelta().as_millis())?;
+        // As in the historical decoder, weeks start on Monday, other fixed
+        // intervals at the Unix epoch.
+        let anchor = if interval == OneWeek { 345_600_000 } else { 0 };
+        open_ms % period == anchor && open_ms.checked_add(period) == Some(close_ms)
+    };
+    anyhow::ensure!(valid, "invalid candle interval for {bar_type}");
+    Ok(close)
 }
 
 /// Converts a Nautilus order to Hyperliquid request using a pre-resolved asset index.
@@ -2894,6 +3013,16 @@ mod tests {
     #[case(18_446_744_073_709, 18_446_744_073_709_000_000)]
     fn test_millis_to_nanos_is_exact(#[case] millis: u64, #[case] expected: u64) {
         assert_eq!(millis_to_nanos(millis).unwrap(), UnixNanos::from(expected));
+    }
+
+    #[rstest]
+    fn candle_close_follows_utc_weeks_and_calendar_months() {
+        let week = BarType::from("BTC-PERP.HYPERLIQUID-1-WEEK-LAST-EXTERNAL");
+        let month = BarType::from("BTC-PERP.HYPERLIQUID-1-MONTH-LAST-EXTERNAL");
+        assert!(candle_close(345_600_000, 950_399_999, &week).is_ok());
+        assert!(candle_close(0, 604_799_999, &week).is_err());
+        assert!(candle_close(0, 2_678_399_999, &month).is_ok());
+        assert!(candle_close(0, 2_591_999_999, &month).is_err());
     }
 
     #[rstest]

@@ -110,6 +110,8 @@ async fn run_loop(connection: Rc<RefCell<WireChannel>>, path: PathBuf, indicator
     })?;
 
     let (mut bound, mut stopping, mut warming_up) = (None::<velo_command::strategy_wire::Session>, false, false);
+    let mut last_warmed: Vec<String> = Vec::new();
+    let track_warmed = runtime.has_indicator_deps();
     loop {
         let Some(request) = connection.borrow_mut().receive()? else { break };
         let finished = matches!(request, WireRequest::FinishStop);
@@ -126,6 +128,12 @@ async fn run_loop(connection: Rc<RefCell<WireChannel>>, path: PathBuf, indicator
                 }
             },
             other => {
+                let maybe_updates_warmed = track_warmed && matches!(
+                    other,
+                    WireRequest::Start { .. } | WireRequest::Warmup(_) | WireRequest::StepBatch(_)
+                    | WireRequest::InputGap { .. } | WireRequest::Quote(_) | WireRequest::TradeTick(_)
+                    | WireRequest::BookDeltas(_) | WireRequest::Bar(_)
+                );
                 let result = match other {
                     WireRequest::InputGap { instrument_id, source } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
                     WireRequest::FinishStop if stopping => Ok(Vec::new()),
@@ -152,6 +160,13 @@ async fn run_loop(connection: Rc<RefCell<WireChannel>>, path: PathBuf, indicator
                     WireRequest::Stop if bound.is_some() => { stopping = true; runtime.invoke("on_stop", None).await }
                     _ => Err("Unexpected strategy lifecycle request".to_owned()),
                 };
+                if maybe_updates_warmed && result.is_ok() {
+                    let next = runtime.warmed_indicators().await;
+                    if next != last_warmed {
+                        last_warmed = next.clone();
+                        connection.borrow_mut().send(&WireReply::Warmed(next))?;
+                    }
+                }
                 let trades = connection.borrow_mut().take_pending_trades();
                 (match result { Ok(logs) => WireReply::StepDone { trades, logs }, Err(m) => failure(m) }, false)
             }

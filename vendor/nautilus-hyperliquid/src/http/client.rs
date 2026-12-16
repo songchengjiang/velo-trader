@@ -21,7 +21,7 @@
 //! data or an [`Error`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     num::NonZeroU32,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -75,34 +75,35 @@ use crate::{
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidProductType,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, derive_market_order_limit_price,
-            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
+            bar_type_to_interval, cache_alias_for_symbol, candle_to_bar,
+            derive_market_order_limit_price, determine_order_list_grouping, extract_inner_error,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, parse_outcome_symbol,
             parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
             time_in_force_to_hyperliquid_tif,
         },
     },
-    data::{candle_to_bar, funding_entry_to_update},
+    data::funding_entry_to_update,
     data_types::HyperliquidPublicTrade,
     http::{
         error::{Error, Result},
         models::{
-            ClearinghouseState, Cloid, HyperliquidCandleSnapshot, HyperliquidExchangeAction,
-            HyperliquidExchangeBuilderFee, HyperliquidExchangeCancelByCloidRequest,
-            HyperliquidExchangeCancelOrderRequest, HyperliquidExchangeGrouping,
-            HyperliquidExchangeLimitParams, HyperliquidExchangeMergeOutcomeParams,
-            HyperliquidExchangeMergeQuestionParams, HyperliquidExchangeModifyOrderRequest,
-            HyperliquidExchangeModifyTarget, HyperliquidExchangeNegateOutcomeParams,
-            HyperliquidExchangeOrderKind, HyperliquidExchangeOrderResponseData,
-            HyperliquidExchangeOrderStatus, HyperliquidExchangePlaceOrderRequest,
-            HyperliquidExchangeRequest, HyperliquidExchangeResponse,
-            HyperliquidExchangeResponseData, HyperliquidExchangeSplitOutcomeParams,
-            HyperliquidExchangeTif, HyperliquidExchangeTpSl, HyperliquidExchangeTriggerParams,
-            HyperliquidExchangeUserOutcomeOp, HyperliquidFills, HyperliquidFundingHistoryEntry,
-            HyperliquidL2Book, HyperliquidMeta, HyperliquidOrderStatus,
-            HyperliquidOrderStatusEntry, HyperliquidRecentTrade, OutcomeMeta, PerpDex, PerpMeta,
-            PerpMetaAndCtxs, RESPONSE_STATUS_OK, SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
+            ClearinghouseState, Cloid, HyperliquidCandle, HyperliquidCandleSnapshot,
+            HyperliquidExchangeAction, HyperliquidExchangeBuilderFee,
+            HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
+            HyperliquidExchangeGrouping, HyperliquidExchangeLimitParams,
+            HyperliquidExchangeMergeOutcomeParams, HyperliquidExchangeMergeQuestionParams,
+            HyperliquidExchangeModifyOrderRequest, HyperliquidExchangeModifyTarget,
+            HyperliquidExchangeNegateOutcomeParams, HyperliquidExchangeOrderKind,
+            HyperliquidExchangeOrderResponseData, HyperliquidExchangeOrderStatus,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeRequest,
+            HyperliquidExchangeResponse, HyperliquidExchangeResponseData,
+            HyperliquidExchangeSplitOutcomeParams, HyperliquidExchangeTif, HyperliquidExchangeTpSl,
+            HyperliquidExchangeTriggerParams, HyperliquidExchangeUserOutcomeOp, HyperliquidFills,
+            HyperliquidFundingHistoryEntry, HyperliquidL2Book, HyperliquidMeta,
+            HyperliquidOrderStatus, HyperliquidOrderStatusEntry, HyperliquidRecentTrade,
+            OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs, RESPONSE_STATUS_OK,
+            SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
         },
         parse::{
             DEFAULT_OUTCOME_QUOTE_CURRENCY, HyperliquidInstrumentDef, create_instrument_from_def,
@@ -123,6 +124,45 @@ use crate::{
     },
     websocket::messages::WsBasicOrderData,
 };
+
+/// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
+///
+/// Unclosed bars (`T >= now_ms`, i.e. exclusive close `C = T + 1 ms > now_ms`) and
+/// malformed rows are excluded. When explicit `start` and/or `end` bounds are
+/// supplied, only bars whose exclusive close timestamp (`ts_event = C = T + 1 ms`)
+/// lies within the inclusive `[start, end]` range (unbounded on any `None` side)
+/// are retained. For each close timestamp the last valid in-window row in wire
+/// order wins; results are returned in ascending close-time order and truncated to
+/// `limit` (when non-zero) only after deduplication.
+fn collect_snapshot_bars(
+    candles: &[HyperliquidCandle],
+    bar_type: BarType,
+    instrument: &InstrumentAny,
+    now_ms: u64,
+    start: Option<jiff::Timestamp>,
+    end: Option<jiff::Timestamp>,
+    limit: Option<u32>,
+) -> Vec<Bar> {
+    let start_ns = start.map(jiff::Timestamp::as_nanosecond);
+    let end_ns = end.map(jiff::Timestamp::as_nanosecond);
+    let mut by_close = BTreeMap::new();
+    for candle in candles.iter().filter(|row| row.end_timestamp < now_ms) {
+        match candle_to_bar(candle, bar_type, instrument, None) {
+            Ok(bar) => {
+                let close_ns = i128::from(bar.ts_event.as_u64());
+                if start_ns.is_some_and(|bound| close_ns < bound)
+                    || end_ns.is_some_and(|bound| close_ns > bound)
+                {
+                    continue;
+                }
+                by_close.insert(bar.ts_event, bar);
+            }
+            Err(e) => log::warn!("Invalid snapshot candle for {bar_type}: {e}"),
+        }
+    }
+    let count = limit.filter(|&n| n != 0).map_or(usize::MAX, |n| n as usize);
+    by_close.into_values().take(count).collect()
+}
 
 fn deduplicate_historical_order_reports(reports: Vec<OrderStatusReport>) -> Vec<OrderStatusReport> {
     let mut best_by_venue_order_id = AHashMap::new();
@@ -645,7 +685,18 @@ impl HyperliquidRawHttpClient {
             response
         );
 
-        serde_json::from_value(response).map_err(Error::Serde)
+        // A malformed decimal or a missing label invalidates just that row.
+        let Value::Array(rows) = response else {
+            return Err(Error::Decode("expected candle snapshot array".into()));
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                serde_json::from_value(row)
+                    .inspect_err(|e| log::warn!("Malformed candle snapshot row: {e}"))
+                    .ok()
+            })
+            .collect())
     }
 
     /// Get historical funding rates for a coin.
@@ -3886,7 +3937,12 @@ impl HyperliquidHttpClient {
     /// Request historical bars for an instrument.
     ///
     /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where end_timestamp >= current time) are filtered out.
+    /// Incomplete bars (where `end_timestamp >= now_ms`, i.e., exclusive close
+    /// `C = T + 1 ms > now_ms`) and malformed rows are filtered out. When explicit
+    /// `start` and/or `end` bounds are supplied, bars whose exclusive close
+    /// (`ts_event = T + 1 ms`) falls outside the inclusive `[start, end]` range
+    /// (unbounded on any `None` side) are excluded before per-close deduplication
+    /// and `limit` truncation.
     ///
     /// # Errors
     ///
@@ -3924,23 +3980,33 @@ impl HyperliquidHttpClient {
                 Error::bad_request(InstrumentLookupError::not_found(instrument_id).to_string())
             })?;
 
-        // Use raw_symbol which has the correct Hyperliquid API format:
-        // - Perps: base currency (e.g., "BTC")
-        // - Spot PURR: slash format (e.g., "PURR/USDC")
-        // - Spot others: @{index} format (e.g., "@107")
+        self.request_bars_for_instrument(&instrument, bar_type, start, end, limit)
+            .await
+    }
+
+    /// Shared snapshot path for direct HTTP and DataClient requests. Both
+    /// callers resolve the exact instrument from their respective caches.
+    ///
+    /// Explicit `start` / `end` bounds filter bars by exclusive close timestamp
+    /// (`ts_event = T + 1 ms`, inclusive on each provided bound, unbounded when
+    /// omitted) before per-close deduplication and `limit` truncation.
+    pub(crate) async fn request_bars_for_instrument(
+        &self,
+        instrument: &InstrumentAny,
+        bar_type: BarType,
+        start: Option<jiff::Timestamp>,
+        end: Option<jiff::Timestamp>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bar>> {
         let coin = instrument.raw_symbol().inner();
-
-        let price_precision = instrument.price_precision();
-        let size_precision = instrument.size_precision();
-
         let interval =
             bar_type_to_interval(&bar_type).map_err(|e| Error::bad_request(e.to_string()))?;
 
         // Hyperliquid uses millisecond timestamps
         let now = jiff::Timestamp::now();
-        let end_time = end.unwrap_or(now).as_millisecond() as u64;
+        let end_time = end.unwrap_or(now).as_millisecond().max(0) as u64;
         let start_time = if let Some(start) = start {
-            start.as_millisecond() as u64
+            start.as_millisecond().max(0) as u64
         } else {
             // Default to 1000 bars before end_time
             let spec = bar_type.spec();
@@ -3959,38 +4025,10 @@ impl HyperliquidHttpClient {
             .info_candle_snapshot(coin.as_str(), interval, start_time, end_time)
             .await?;
 
-        // Filter out incomplete bars where end_timestamp >= current time
-        let now_ms = now.as_millisecond() as u64;
-
-        let mut bars: Vec<Bar> = candles
-            .iter()
-            .filter(|candle| candle.end_timestamp < now_ms)
-            .enumerate()
-            .filter_map(|(i, candle)| {
-                candle_to_bar(candle, bar_type, price_precision, size_precision)
-                    .map_err(|e| {
-                        log::error!("Failed to convert candle {i} to bar: {candle:?} error: {e}");
-                        e
-                    })
-                    .ok()
-            })
-            .collect();
-
-        // 0 means no limit
-        if let Some(limit) = limit
-            && limit > 0
-            && bars.len() > limit as usize
-        {
-            bars.truncate(limit as usize);
-        }
-
-        log::debug!(
-            "Received {} bars for {} (filtered {} incomplete)",
-            bars.len(),
-            bar_type,
-            candles.len() - bars.len()
-        );
-        Ok(bars)
+        let now_ms = now.as_millisecond().max(0) as u64;
+        Ok(collect_snapshot_bars(
+            &candles, bar_type, instrument, now_ms, start, end, limit,
+        ))
     }
 
     /// Request the recent public trade snapshot for an instrument.

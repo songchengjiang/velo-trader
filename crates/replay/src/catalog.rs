@@ -68,10 +68,7 @@ fn range(from: i64, to: i64) -> Result<(), ReplayError> {
 
 impl Catalog {
     pub fn canonical_id(name: &str) -> Option<InstrumentId> {
-        let base = name.strip_suffix("-USD-PERP.HYPERLIQUID")?;
-        if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'_') { return None; }
-        let id = InstrumentId::from_str(name).ok()?;
-        (id.to_string() == name).then_some(id)
+        velo_command::binding::is_canonical_instrument_id(name).then(|| InstrumentId::from_str(name).ok()).flatten()
     }
 
     pub fn load(path: &Path) -> Result<Self, ReplayError> {
@@ -144,11 +141,15 @@ impl Catalog {
         Ok(*sizes.first().unwrap())
     }
 
-    pub fn resolve(&self, name: &str) -> Result<InstrumentId, ReplayError> {
+    pub fn lookup(&self, name: &str) -> Option<InstrumentId> {
         match Self::canonical_id(name) {
             Some(id) => self.entries.contains_key(&id).then_some(id),
             None => self.aliases.get(name).copied(),
-        }.ok_or_else(|| invalid(format!("unknown instrument {name}")))
+        }
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<InstrumentId, ReplayError> {
+        self.lookup(name).ok_or_else(|| invalid(format!("unknown instrument {name}")))
     }
 
     pub fn validate_coverage(&self, from: i64, to: i64, required: &[RequiredSource], verify_hash: bool) -> Result<(), ReplayError> {

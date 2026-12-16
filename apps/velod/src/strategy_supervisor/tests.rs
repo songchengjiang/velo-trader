@@ -500,6 +500,7 @@ fn replay_shutdown_during_in_flight_startup_prevents_mount_and_kills_child() {
                                 bar_types: vec![],
                                 mark_funding: false,
                                 timer_ms: None,
+                                role_gate: None,
                             },
                         ))
                     },
@@ -816,6 +817,7 @@ fn replay_start_preserves_terminal_state_published_before_or_during_mount() {
                                 bar_types: vec![],
                                 mark_funding: false,
                                 timer_ms: None,
+                                role_gate: None,
                             },
                         ))
                     },
@@ -884,6 +886,7 @@ fn stale_run_epoch_trade_intent_is_deterministically_rejected() {
             &SupervisorBackend::OfflinePaperFixture,
             StrategyId::from("VELO-STRAT-STALE"),
             std::slice::from_ref(&inst),
+            None,
             &action,
             &HashMap::new(),
             1,

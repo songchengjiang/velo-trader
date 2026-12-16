@@ -52,14 +52,13 @@ fn velo_cli_bin() -> PathBuf {
     candidate
 }
 
-fn future_minute_ms() -> u64 {
+fn burst_start_ms(count: usize) -> u64 {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock")
         .as_millis() as u64;
-    // Keep synthetic candle timestamps in the future so Hyperliquid's wall-clock expiry timer
-    // leaves the trailing delimiter candle pending until explicitly closed by the next frame.
-    ((now_ms / MINUTE_MS) + 10) * MINUTE_MS
+    // Leave time for the recovery bar to close and pass the publication grace.
+    (now_ms / MINUTE_MS - count as u64 - 2) * MINUTE_MS
 }
 
 fn candle_frame(open_ms: u64, close_px: u64) -> String {
@@ -561,9 +560,9 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     assert_eq!(running.candle_interval.as_deref(), Some("1m"));
     venue.wait_candle_subscribed().await;
 
-    let base_ms = future_minute_ms();
     let expected_bars = 1_000usize;
-    let frames: Vec<String> = (0..=expected_bars)
+    let base_ms = burst_start_ms(expected_bars);
+    let frames: Vec<String> = (0..expected_bars)
         .map(|i| candle_frame(base_ms + (i as u64) * MINUTE_MS, 100 + (i as u64 % 101)))
         .collect();
     venue.send_burst(frames);
@@ -584,10 +583,10 @@ async fn candle_burst_delivers_1000_closed_bars_without_gaps_or_drops() {
     let perf = parse_bar_perf(&stopped[0].recent_logs);
     assert_eq!(perf["count"], expected_bars);
     assert_eq!(perf["gaps"], 0);
-    assert_eq!(perf["firstTs"], base_ms);
+    assert_eq!(perf["firstTs"], base_ms + MINUTE_MS);
     assert_eq!(
         perf["lastTs"],
-        base_ms + ((expected_bars - 1) as u64) * MINUTE_MS
+        base_ms + (expected_bars as u64) * MINUTE_MS
     );
 
     daemon.shutdown().await;
@@ -615,8 +614,8 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
 
     let overflow_bars = 24usize;
     let total_closed_bars = LIVE_BAR_QUEUE_CAPACITY + overflow_bars;
-    let base_ms = future_minute_ms();
-    let frames: Vec<String> = (0..=total_closed_bars)
+    let base_ms = burst_start_ms(total_closed_bars);
+    let frames: Vec<String> = (0..total_closed_bars)
         .map(|i| candle_frame(base_ms + (i as u64) * MINUTE_MS, 100 + (i as u64 % 101)))
         .collect();
     venue.send_burst(frames);
@@ -654,9 +653,9 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     assert_eq!(drained.bars_dropped, overflow_bars as u64);
     assert_eq!(drained.market_events_dropped, overflow_bars as u64);
 
-    // Close the pending delimiter candle with one more frame after the backlog has drained.
+    // Send the next closed candle after the backlog has drained.
     let recovery_bar_ms = base_ms + total_closed_bars as u64 * MINUTE_MS;
-    venue.send_burst(vec![candle_frame(recovery_bar_ms + MINUTE_MS, 100)]);
+    venue.send_burst(vec![candle_frame(recovery_bar_ms, 100)]);
     let expected_processed = LIVE_BAR_QUEUE_CAPACITY + 1;
     let recovered = daemon
         .wait_status(&run_id, |st| st.bars_processed >= expected_processed as u64)
@@ -673,7 +672,7 @@ async fn candle_backpressure_overflow_reports_exact_drops_in_status_and_cli() {
     let perf = parse_bar_perf(&stopped[0].recent_logs);
     assert_eq!(perf["count"], expected_processed);
     assert_eq!(perf["gaps"], 1);
-    assert_eq!(perf["lastTs"], recovery_bar_ms);
+    assert_eq!(perf["lastTs"], recovery_bar_ms + MINUTE_MS);
 
     daemon.shutdown().await;
 }

@@ -1,5 +1,7 @@
 //! Normalize manifest and shorthand inputs through the same path.
 //! Keep duplicate-bearing inputs as lists until validation is complete.
+mod plan;
+pub use plan::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nautilus_model::identifiers::InstrumentId;
@@ -48,6 +50,16 @@ fn valid(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+/// The catalog v1 ID namespace is reserved even for markets outside this run.
+pub fn is_canonical_instrument_id(name: &str) -> bool {
+    name.strip_suffix("-USD-PERP.HYPERLIQUID")
+        .is_some_and(|base| !base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_')))
+}
+
+pub fn valid_role_name(name: &str) -> bool {
+    valid(name) && !is_canonical_instrument_id(name)
+}
+
 impl BindingSpec {
     /// A single market is a role-free Form A binding. Do not silently
     /// reinterpret incomplete role lists as single-symbol launches.
@@ -67,9 +79,9 @@ impl BindingSpec {
         let mut pairs = Vec::new();
         for pair in arg.split(',') {
             let (role, symbol) = pair.split_once('=').ok_or("expected role=SYMBOL,...")?;
-            if !valid(role)
+            if !valid_role_name(role)
                 || symbol.is_empty()
-                || symbol.contains('=')
+                || symbol.contains(['=', '*'])
                 || symbol.contains(char::is_whitespace)
                 || !roles.insert(role)
                 || !targets.insert(symbol)
@@ -86,7 +98,7 @@ fn validate_roles(roles: &[Role]) -> Result<(), String> {
     let mut remaining = BTreeMap::new();
     for role in roles {
         let deps = role.depends_on.iter().collect::<BTreeSet<_>>();
-        if !valid(&role.name)
+        if !valid_role_name(&role.name)
             || deps.len() != role.depends_on.len()
             || remaining.insert(&role.name, deps).is_some()
         {

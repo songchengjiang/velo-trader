@@ -31,8 +31,9 @@ use crate::common::{
         HyperliquidSide, HyperliquidTimeInForce,
     },
     parse::{
-        deserialize_decimal_from_str, deserialize_optional_decimal_from_str, is_false_or_none,
-        serialize_decimal_as_str, serialize_optional_decimal_as_str,
+        deserialize_candle_decimal, deserialize_decimal_from_str,
+        deserialize_optional_decimal_from_str, is_false_or_none, serialize_decimal_as_str,
+        serialize_optional_decimal_as_str,
     },
 };
 
@@ -471,6 +472,11 @@ pub struct HyperliquidMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperliquidCandle {
+    /// Raw Hyperliquid symbol and interval supplied by the venue.
+    #[serde(rename = "s")]
+    pub coin: Ustr,
+    #[serde(rename = "i")]
+    pub interval: Ustr,
     /// Candle start timestamp in milliseconds.
     #[serde(rename = "t")]
     pub timestamp: u64,
@@ -481,35 +487,35 @@ pub struct HyperliquidCandle {
     #[serde(
         rename = "o",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "deserialize_candle_decimal"
     )]
     pub open: Decimal,
     /// High price.
     #[serde(
         rename = "h",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "deserialize_candle_decimal"
     )]
     pub high: Decimal,
     /// Low price.
     #[serde(
         rename = "l",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "deserialize_candle_decimal"
     )]
     pub low: Decimal,
     /// Close price.
     #[serde(
         rename = "c",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "deserialize_candle_decimal"
     )]
     pub close: Decimal,
     /// Volume.
     #[serde(
         rename = "v",
         serialize_with = "serialize_decimal_as_str",
-        deserialize_with = "deserialize_decimal_from_str"
+        deserialize_with = "deserialize_candle_decimal"
     )]
     pub volume: Decimal,
     /// Number of trades (optional).

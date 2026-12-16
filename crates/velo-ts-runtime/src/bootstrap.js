@@ -98,6 +98,15 @@
     throw new ErrorType(`Invalid tif: ${String(tif)}`);
   }
 
+  // Mirror velo_command::binding::is_canonical_instrument_id, including absent markets.
+  const canonicalIdRe = /^[A-Za-z0-9_:]+-USD-PERP\.HYPERLIQUID$/;
+  const regexpExec = RegExp.prototype.exec;
+  function checkRoleName(name) {
+    if (typeof name !== "string" || name.length === 0 || apply(regexpExec, canonicalIdRe, [name]) !== null) {
+      throw new ErrorType("Invalid or reserved strategy role name");
+    }
+  }
+
   let routing;
   let runTag = "1";
   let tradeSeq = 0;
@@ -112,6 +121,7 @@
     }
     for (let i = 0; i < session.roles.length; i++) {
       const name = session.roles[i][0];
+      checkRoleName(name);
       const index = session.roles[i][1];
       roles[name] = table[index];
       roleIdx[name] = index;
@@ -147,21 +157,20 @@
         throw new ErrorType("An explicit instrument is required");
       }
       if (trading && !routing.trade[routing.table[0]]) {
-        throw new ErrorType("Unknown or read-only instrument");
+        throw commandError({ code: "unauthorized_instrument", message: "Unknown or read-only instrument" });
       }
       return 0;
     }
     if (typeof name !== "string" || name === "*") {
-      throw new ErrorType("Unknown or read-only instrument");
+      throw commandError({ code: "unknown_instrument", message: "Unknown or read-only instrument" });
     }
     let idx = routing.roleIdx[name];
     if (idx === undefined) idx = routing.idToIdx[name];
     if (idx === undefined) {
-      const upper = name.toUpperCase() + "-USD-PERP.HYPERLIQUID";
-      idx = routing.idToIdx[upper];
+      throw commandError({ code: "unknown_instrument", message: "Unknown or read-only instrument" });
     }
-    if (idx === undefined || (trading && !routing.trade[routing.table[idx]])) {
-      throw new ErrorType("Unknown or read-only instrument");
+    if (trading && !routing.trade[routing.table[idx]]) {
+      throw commandError({ code: "unauthorized_instrument", message: "Unknown or read-only instrument" });
     }
     return idx;
   }
@@ -334,8 +343,10 @@
     return out;
   }
 
-  function prepareIndicators(declarations) {
+  function prepareIndicators(declarations, strategyRoles) {
     const subscriptions = {
+      roles: strategyRoles === undefined ? setPrototypeOf([], null) : strategyRoles,
+      indicator_inputs: create(null),
       inputs: { quote: false, trade: false, book_deltas: false, bar: false, mark_funding: false, timer_ms: null },
       timeframes: setPrototypeOf([], null),
     };
@@ -343,6 +354,7 @@
     const custom = setPrototypeOf([], null);
     const reads = create(null);
     const updates = create(null);
+    const customWarmed = create(null);
     const inputTypes = ["quote", "trade", "book_deltas", "bar"];
 
     function registerInput(type, timeframe, label) {
@@ -373,6 +385,16 @@
         const declaration = declarations[alias];
         const label = `Indicator '${alias}'`;
         requireObject(declaration, label);
+        const sources = (subscriptions.indicator_inputs[alias] = setPrototypeOf([], null));
+        const recordSource = (inputObj, type, timeframe) => {
+          if (inputObj.instrument !== undefined) {
+            apply(arrayPush, sources, [
+              { role: inputObj.instrument, input: timeframe === undefined ? type : "bar:" + timeframe },
+            ]);
+          } else if (strategyRoles !== undefined) {
+            throw new ErrorType("Role indicators require an explicit instrument");
+          }
+        };
         const kind = declaration.kind;
         if (kind === "custom") {
           const { inputs, create: factory } = declaration;
@@ -386,6 +408,7 @@
             const input = inputs[name];
             requireObject(input, `${label} input '${name}'`);
             const { type, timeframe } = input;
+            recordSource(input, type, timeframe);
             registerInput(type, timeframe, `${label} input '${name}'`);
             apply(arrayPush, bindings, [{ name, type, timeframe, input }]);
           }
@@ -399,6 +422,7 @@
             if (field !== "kind") config[field] = declaration[field];
           }
           if (typeof kind !== "string") throw new ErrorType(`${label} kind must be a string`);
+          recordSource(config, config.input, config.timeframe);
           registerInput(config.input, config.timeframe, label);
           native[alias] = config;
           reads[alias] = freeze({
@@ -421,13 +445,17 @@
         let latest;
         const reset = () => {
           latest = undefined;
+          delete customWarmed[alias];
           instance = synchronous(apply(factory, undefined, []), label);
           updateFn = instance.update;
         };
         reads[alias] = freeze({ read: () => latest });
         const applyInput = (name, event) => {
           const result = synchronous(apply(updateFn, instance, [name, event]), `${label} update`);
-          if (result !== undefined) latest = result;
+          if (result !== undefined) {
+            latest = result;
+            customWarmed[alias] = true;
+          }
         };
         for (let j = 0; j < bindings.length; j++) {
           const { name, type, timeframe, input } = bindings[j];
@@ -475,13 +503,30 @@
         if (slot.id === id && slot.barType === bar) slot.reset();
       }
     }
-    return { subscriptions, native, reads, bind, update, invalidate };
+    function warmedCustom() {
+      return keys(customWarmed);
+    }
+    return { subscriptions, native, reads, bind, update, invalidate, warmedCustom };
   }
 
   return function prepare(namespace, _maxPendingTrades) {
     const strategy = namespace.default;
     if (strategy === null || typeof strategy !== "object") {
       throw new ErrorType("Strategy must default-export an object");
+    }
+
+    if (strategy.bindings !== undefined) {
+      throw new ErrorType("Use roles to declare instruments");
+    }
+    const strategyRoles = strategy.roles;
+    if (strategyRoles !== undefined) {
+      if (!isArray(strategyRoles) || strategyRoles.length === 0) {
+        throw new ErrorType("Strategy roles must be a nonempty array");
+      }
+      for (let i = 0; i < strategyRoles.length; i++) {
+        requireObject(strategyRoles[i], `Strategy roles[${i}]`);
+        checkRoleName(strategyRoles[i].name);
+      }
     }
 
     const hooks = create(null);
@@ -502,7 +547,7 @@
       timerMs = strategy.timer_ms;
     }
 
-    const indicators = prepareIndicators(strategy.indicators);
+    const indicators = prepareIndicators(strategy.indicators, strategyRoles);
     const paramSpecs = prepareParams(strategy.params);
     let mainBarType;
 
@@ -535,6 +580,9 @@
     }
 
     function invoke(name, event, details) {
+      if (name === "__warmed") {
+        return indicators.warmedCustom();
+      }
       if (name === "__input_gap") {
         indicators.invalidate(event[0], event[1]);
         return setPrototypeOf([], null);
@@ -594,10 +642,31 @@
         }
       }
 
+      function resolveQueryId(selector, required) {
+        if (!routing) throw commandError({ code: "unknown_instrument", message: "Unbound session" });
+        if (selector === undefined || selector === null) {
+          if (!required) return undefined;
+          if (!routing.single) throw commandError({ code: "unknown_instrument", message: "An explicit instrument is required" });
+          return routing.table[0];
+        }
+        if (typeof selector !== "string" || selector.length === 0 || selector === "*") {
+          throw commandError({ code: "unknown_instrument", message: "Unknown instrument" });
+        }
+        if (routing.roles[selector] !== undefined) return routing.roles[selector];
+        if (routing.idToIdx[selector] !== undefined) return selector;
+        const resolved = queryOp(stringify({ kind: "resolve_market", instrument: selector }));
+        if (resolved.status === "ok" && typeof resolved.data === "string" && routing.idToIdx[resolved.data] !== undefined) {
+          return resolved.data;
+        }
+        throw commandError({ code: "unknown_instrument", message: `Unknown or unbound instrument '${selector}'` });
+      }
+
       function request(query, options) {
         ensureActive("queries");
         setPrototypeOf(query, null);
-        if (options !== undefined && options !== null) {
+        if (typeof options === "string") {
+          query.instrument = options;
+        } else if (options !== undefined && options !== null) {
           query.instrument = options.instrument;
           query.from_ms = options.from_ms;
           query.to_ms = options.to_ms;
@@ -606,14 +675,13 @@
         validateInteger(query.from_ms, "query from_ms");
         validateInteger(query.to_ms, "query to_ms");
         if (apply(arrayIncludes, ["instrument", "quote", "book", "leverage", "funding"], [query.kind])) {
-          let idx;
-          try {
-            idx = resolveInstrumentIdx(query.instrument, false);
-          } catch {
-            throw commandError({ code: "unknown_instrument", message: "Unknown instrument" });
-          }
+          const resolvedId = resolveQueryId(query.instrument, true);
           delete query.instrument;
-          query.instrument_id = routing.table[idx];
+          query.instrument_id = resolvedId;
+        } else if (apply(arrayIncludes, ["balance", "positions", "orders", "order", "fills"], [query.kind])) {
+          if (query.instrument !== undefined && query.instrument !== null) {
+            query.instrument = resolveQueryId(query.instrument, false);
+          }
         }
         const result = queryOp(stringify(query));
         if (result.status === "error") throw commandError(result.error);
@@ -622,7 +690,8 @@
 
       function readBook(instrument, depth) {
         ensureActive("book reads");
-        const idx = resolveInstrumentIdx(instrument, false);
+        const id = resolveQueryId(instrument, true);
+        const idx = routing.idToIdx[id];
         const d = depth === undefined ? 20 : depth;
         if (!isSafeInteger(d) || d < 1 || d > 100) {
           throw new ErrorType("ctx.book depth must be an integer in 1..=100");
@@ -954,6 +1023,7 @@
       }
 
       const ctx = create(null);
+      ctx.roles = routing ? routing.roles : freeze(create(null));
       ctx.log = log;
       ctx.book = readBook;
       ctx.indicators = indicators.reads;

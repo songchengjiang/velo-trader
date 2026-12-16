@@ -199,6 +199,18 @@ impl LiveNodeContext {
                     })?;
                 }
             }
+            PlannedStrategyTrade::CancelAllOwned => {
+                let open_orders: Vec<(InstrumentId, ClientOrderId)> = self.cache.borrow()
+                    .orders_open(None, None, Some(&strategy_id), Some(&self.account_id), None)
+                    .into_iter().map(|o| (o.instrument_id(), o.client_order_id())).collect();
+                if !open_orders.is_empty() {
+                    self.risk_gate.admit_cancel(open_orders.len())?;
+                    self.with_strategy_bridge(strategy_id, &[], |b| {
+                        for (inst_id, cid) in open_orders { let _ = b.cancel_strategy_order(inst_id, cid, None); }
+                        Ok(())
+                    })?;
+                }
+            }
             PlannedStrategyTrade::Amend { client_order_id, price, remaining_quantity, .. } => {
                 let prepared = self.prepare_batch_modify(instrument, &[PlannedAmendLeg { client_order_id, price, remaining_quantity }])?;
                 self.modify_legs_via_bridge(strategy_id, instrument.id(), prepared)?;

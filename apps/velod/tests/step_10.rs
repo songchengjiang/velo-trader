@@ -486,6 +486,10 @@ let modifiedOnce = false;
 let acceptedCount = 0;
 
 export default VeloStrategy({
+  roles: [
+    { name: "leg_a", permission: "trade", inputs: ["quote"] },
+    { name: "leg_b", permission: "trade", inputs: ["quote"] },
+  ],
   timer_ms: 100,
   on_quote(ctx, q) {
     const book = ctx.book(q.instrument_id, 2);

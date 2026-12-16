@@ -75,6 +75,7 @@ pub enum PlannedStrategyTrade {
     Cancel { client_order_id: ClientOrderId },
     BatchCancel { client_order_ids: Vec<ClientOrderId> },
     CancelAll,
+    CancelAllOwned,
     Amend { client_order_id: ClientOrderId, price: Option<Price>, remaining_quantity: Option<Quantity>, ttl_ms: Option<u64> },
     BatchModify { legs: Vec<PlannedAmendLeg>, ttl_ms: Option<u64> },
 }
@@ -143,7 +144,8 @@ impl OrderPlanner {
                 let client_order_ids = order_ids.iter().map(|oid| parse_order_id(oid)).collect::<Result<_, _>>()?;
                 Ok(PlannedStrategyTrade::BatchCancel { client_order_ids })
             }
-            StrategyTrade::CancelAll { .. } | StrategyTrade::CancelAllOwned {} => Ok(PlannedStrategyTrade::CancelAll),
+            StrategyTrade::CancelAll { .. } => Ok(PlannedStrategyTrade::CancelAll),
+            StrategyTrade::CancelAllOwned {} => Ok(PlannedStrategyTrade::CancelAllOwned),
             StrategyTrade::Amend { order_id, price, amount, ttl_ms, .. } => {
                 let leg = plan_amend_leg(ctx.instrument, order_id, price.as_deref(), amount.as_deref())?;
                 Ok(PlannedStrategyTrade::Amend {

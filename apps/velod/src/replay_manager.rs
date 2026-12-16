@@ -89,10 +89,17 @@ impl ReplayJobManager {
 
     pub fn has_catalog(&self) -> bool { self.dataset.read().unwrap().is_some() }
 
+    pub fn market_resolver(&self) -> Option<velo_engine_core::backtest_strategy_core::MarketResolver> {
+        self.dataset.read().unwrap().as_ref().map(|ds| {
+            let cat = Arc::clone(ds.catalog());
+            Arc::new(move |s: &str| cat.lookup(s)) as _
+        })
+    }
+
     pub fn check_subscription(&self, sub: &velod::bridge::BridgeSubscriptions) -> Result<(), CommandError> {
         if let Some(ds) = self.dataset.read().unwrap().as_ref() {
             ds.check_inputs(sub).map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
-        } else if sub.instrument_id != self.default_instrument.id() {
+        } else if sub.instrument_id != self.default_instrument.id() || !sub.extra_instruments.is_empty() || sub.role_gate.is_some() {
             return Err(CommandError::new("unknown_instrument", "The selected instrument is unavailable in this input"));
         }
         Ok(())
@@ -136,7 +143,12 @@ impl ReplayJobManager {
             if let MountedHandler::Ready { subscriptions, .. } = &strategy.handler {
                 if let Some(ds) = &loaded_ds {
                     ds.check_inputs(subscriptions).map_err(|e| CommandError::new("invalid_replay_input", e.to_string()))?;
-                } else if subscriptions.instrument_id != self.default_instrument.id() || subscriptions.trades || !subscriptions.bar_types.is_empty() {
+                } else if subscriptions.instrument_id != self.default_instrument.id()
+                    || !subscriptions.extra_instruments.is_empty()
+                    || subscriptions.role_gate.is_some()
+                    || subscriptions.trades
+                    || !subscriptions.bar_types.is_empty()
+                {
                     return Err(CommandError::new("invalid_replay_input", "The L2 file cannot serve a mounted strategy's subscriptions"));
                 }
             }

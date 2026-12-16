@@ -170,6 +170,7 @@ fn alias_only_id_cannot_rebind_a_subscription_or_index_a_missing_market() {
         bar_types: vec![],
         mark_funding: false,
         timer_ms: None,
+        role_gate: None,
     };
     assert!(ds.check_inputs(&sub).is_err());
     sub.trades = true;

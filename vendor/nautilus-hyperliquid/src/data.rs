@@ -24,7 +24,6 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use jiff::Timestamp;
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -59,8 +58,8 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
-    enums::{BarAggregation, BookType, OrderSide},
+    data::{BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
+    enums::{BookType, OrderSide},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -76,23 +75,22 @@ use crate::{
     common::{
         consts::HYPERLIQUID_VENUE,
         credential::{Secrets, credential_env_vars},
-        parse::{bar_type_to_interval, millis_to_nanos},
         status::InstrumentStatusState,
     },
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data_types::register_hyperliquid_custom_data,
     http::{
         client::HyperliquidHttpClient,
-        models::{HyperliquidCandle, HyperliquidFundingHistoryEntry, HyperliquidL2Book},
+        models::{HyperliquidFundingHistoryEntry, HyperliquidL2Book},
         parse::parse_recent_trade,
     },
+    velo::{HyperliquidDataGates, HyperliquidDataHandle, HyperliquidDataVeloConfig},
     websocket::{
         DATA_STREAMS_ENDPOINT, SocketState,
         book::{BookStreamOptions, BookStreamUse},
         client::HyperliquidWebSocketClient,
         messages::NautilusWsMessage,
     },
-    velo::{HyperliquidDataGates, HyperliquidDataHandle, HyperliquidDataVeloConfig},
 };
 
 #[derive(Debug)]
@@ -1649,17 +1647,27 @@ impl DataClient for HyperliquidDataClient {
         let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
+        let limit = request
+            .limit
+            .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX));
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
-        let instruments = Arc::clone(&self.instruments);
+        let instrument = self
+            .instruments
+            .load()
+            .get(&bar_type.instrument_id())
+            .cloned()
+            .ok_or_else(|| InstrumentLookupError::not_found(bar_type.instrument_id()))?;
 
         self.spawn_task("request_bars", async move {
-            let bars = request_bars_from_http(http, bar_type, start, end, limit, instruments)
+            // Shared REST path validates each row, filters by explicit inclusive
+            // `[start, end]` close-time bounds, deduplicates by close, and limits.
+            let bars = http
+                .request_bars_for_instrument(&instrument, bar_type, start, end, limit)
                 .await
                 .context("bar request failed")?;
 
@@ -2686,105 +2694,6 @@ pub(crate) fn funding_entry_to_update(
     FundingRateUpdate::new(instrument_id, rate, Some(60), None, ts, ts)
 }
 
-pub(crate) fn candle_to_bar(
-    candle: &HyperliquidCandle,
-    bar_type: BarType,
-    price_precision: u8,
-    size_precision: u8,
-) -> anyhow::Result<Bar> {
-    let ts_event = millis_to_nanos(candle.timestamp)?;
-    let close_boundary = candle
-        .end_timestamp
-        .checked_add(1)
-        .context("candle close boundary overflow")?;
-    let ts_init = millis_to_nanos(close_boundary)?;
-
-    let open = Price::from_decimal_dp(candle.open, price_precision)
-        .map_err(|e| anyhow::anyhow!("invalid open price: {e}"))?;
-    let high = Price::from_decimal_dp(candle.high, price_precision)
-        .map_err(|e| anyhow::anyhow!("invalid high price: {e}"))?;
-    let low = Price::from_decimal_dp(candle.low, price_precision)
-        .map_err(|e| anyhow::anyhow!("invalid low price: {e}"))?;
-    let close = Price::from_decimal_dp(candle.close, price_precision)
-        .map_err(|e| anyhow::anyhow!("invalid close price: {e}"))?;
-    let volume = Quantity::from_decimal_dp(candle.volume, size_precision)
-        .map_err(|e| anyhow::anyhow!("invalid volume: {e}"))?;
-
-    Ok(Bar::new(
-        bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
-}
-
-/// Request bars from HTTP API.
-async fn request_bars_from_http(
-    http_client: HyperliquidHttpClient,
-    bar_type: BarType,
-    start: Option<Timestamp>,
-    end: Option<Timestamp>,
-    limit: Option<u32>,
-    instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-) -> anyhow::Result<Vec<Bar>> {
-    // Get instrument details for precision
-    let instrument_id = bar_type.instrument_id();
-    let instrument = instruments
-        .load()
-        .get(&instrument_id)
-        .cloned()
-        .context("instrument not found in cache")?;
-
-    let price_precision = instrument.price_precision();
-    let size_precision = instrument.size_precision();
-    let raw_symbol = instrument.raw_symbol();
-    let coin = raw_symbol.as_str();
-
-    let interval = bar_type_to_interval(&bar_type)?;
-
-    // Hyperliquid uses millisecond timestamps
-    let now = Timestamp::now();
-    let end_time = end.unwrap_or(now).as_millisecond() as u64;
-    let start_time = if let Some(start) = start {
-        start.as_millisecond() as u64
-    } else {
-        // Default to 1000 bars before end_time
-        let spec = bar_type.spec();
-        let step_ms = match spec.aggregation {
-            BarAggregation::Minute => spec.step.get() as u64 * 60_000,
-            BarAggregation::Hour => spec.step.get() as u64 * 3_600_000,
-            BarAggregation::Day => spec.step.get() as u64 * 86_400_000,
-            _ => 60_000,
-        };
-        end_time.saturating_sub(1000 * step_ms)
-    };
-
-    let candles = http_client
-        .info_candle_snapshot(coin, interval, start_time, end_time)
-        .await
-        .context("failed to fetch candle snapshot from Hyperliquid")?;
-
-    let now_ms = now.as_millisecond() as u64;
-    let mut bars: Vec<Bar> = candles
-        .iter()
-        .filter(|candle| candle.end_timestamp < now_ms)
-        .filter_map(|candle| {
-            candle_to_bar(candle, bar_type, price_precision, size_precision)
-                .map_err(|e| {
-                    log::warn!("Failed to convert candle to bar: {e}");
-                    e
-                })
-                .ok()
-        })
-        .collect();
-
-    if let Some(limit) = limit
-        && bars.len() > limit as usize
-    {
-        bars = bars.into_iter().take(limit as usize).collect();
-    }
-
-    log::debug!("Fetched {} bars for {}", bars.len(), bar_type);
-    Ok(bars)
-}
-
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
@@ -2809,15 +2718,21 @@ mod tests {
         testing::load_test_data,
     };
 
+    use crate::{common::parse::candle_to_bar, http::models::HyperliquidCandle};
+    use nautilus_model::data::BarType;
+
     fn btc_perp_id() -> InstrumentId {
         InstrumentId::from("BTC-PERP.HYPERLIQUID")
     }
 
     #[rstest]
     fn test_candle_to_bar_uses_causal_initialization_timestamp() {
+        let instrument = perp_instrument("BTC-USD-PERP", "0.1", UnixNanos::default());
         let candle = HyperliquidCandle {
-            timestamp: 1_700_000_000_000,
-            end_timestamp: 1_700_000_059_999,
+            coin: Ustr::from("BTC"),
+            interval: Ustr::from("1m"),
+            timestamp: 1_699_999_980_000,
+            end_timestamp: 1_700_000_039_999,
             open: dec!(100.0),
             high: dec!(101.0),
             low: dec!(99.0),
@@ -2827,20 +2742,31 @@ mod tests {
         };
         let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
 
-        let bar = candle_to_bar(&candle, bar_type, 1, 1).unwrap();
+        let bar = candle_to_bar(&candle, bar_type, &instrument, None).unwrap();
 
         assert_eq!(candle.end_timestamp - candle.timestamp, 59_999);
-        assert_eq!(bar.ts_event, millis_to_nanos(candle.timestamp).unwrap());
+        assert_eq!(bar.ts_event, bar.ts_init);
         assert_eq!(
             bar.ts_init,
-            millis_to_nanos(candle.end_timestamp + 1).unwrap()
+            crate::common::parse::millis_to_nanos(candle.end_timestamp + 1).unwrap()
         );
-        assert!(bar.ts_init > bar.ts_event);
+        assert!(
+            candle_to_bar(
+                &candle,
+                BarType::from("BTC-USD-PERP.HYPERLIQUID-5-MINUTE-LAST-EXTERNAL"),
+                &instrument,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[rstest]
     fn test_candle_to_bar_rejects_close_boundary_overflow() {
+        let instrument = perp_instrument("BTC-USD-PERP", "0.1", UnixNanos::default());
         let candle = HyperliquidCandle {
+            coin: Ustr::from("BTC"),
+            interval: Ustr::from("1m"),
             timestamp: 1_700_000_000_000,
             end_timestamp: u64::MAX,
             open: dec!(100.0),
@@ -2852,7 +2778,7 @@ mod tests {
         };
         let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
 
-        let err = candle_to_bar(&candle, bar_type, 1, 1).unwrap_err();
+        let err = candle_to_bar(&candle, bar_type, &instrument, None).unwrap_err();
 
         assert!(err.to_string().contains("close boundary overflow"));
     }

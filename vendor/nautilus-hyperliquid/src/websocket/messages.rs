@@ -47,7 +47,7 @@ use crate::{
             HyperliquidOrderStatus as HyperliquidOrderStatusEnum, HyperliquidSide,
             HyperliquidTimeInForce, HyperliquidTpSl, HyperliquidTwapStatus,
         },
-        parse::is_false_or_none,
+        parse::{deserialize_candle_decimal, is_false_or_none},
     },
     http::models::{
         ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeRequest, LeverageInfo,
@@ -563,19 +563,19 @@ pub struct CandleData {
     /// Interval.
     pub i: Ustr,
     /// Open price.
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "deserialize_candle_decimal")]
     pub o: Decimal,
     /// Close price.
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "deserialize_candle_decimal")]
     pub c: Decimal,
     /// High price.
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "deserialize_candle_decimal")]
     pub h: Decimal,
     /// Low price.
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "deserialize_candle_decimal")]
     pub l: Decimal,
     /// Volume.
-    #[serde(deserialize_with = "deserialize_decimal_from_str")]
+    #[serde(deserialize_with = "deserialize_candle_decimal")]
     pub v: Decimal,
     /// Number of trades.
     pub n: u32,
