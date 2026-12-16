@@ -125,6 +125,8 @@ use crate::{
     websocket::messages::WsBasicOrderData,
 };
 
+mod snapshots;
+
 /// Validates, filters, deduplicates, and limits a Hyperliquid REST candle snapshot.
 ///
 /// Unclosed bars (`T >= now_ms`, i.e. exclusive close `C = T + 1 ms > now_ms`) and
@@ -3788,11 +3790,20 @@ impl HyperliquidHttpClient {
 
         // Without the mode a unified account would be read from the default-dex perp summary.
         let abstraction = self.info_user_abstraction(user).await?;
+        Self::account_from_snapshot(account_id, ts_init, &perp_state, &spot_state, abstraction)
+    }
 
+    pub(crate) fn account_from_snapshot(
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        perp_state: &ClearinghouseState,
+        spot_state: &SpotClearinghouseState,
+        abstraction: HyperliquidAccountAbstraction,
+    ) -> Result<(AccountState, Option<Decimal>)> {
         let (balances, margins) =
-            parse_combined_account_balances_and_margins(&perp_state, &spot_state, abstraction)
+            parse_combined_account_balances_and_margins(perp_state, spot_state, abstraction)
                 .map_err(|e| Error::decode(e.to_string()))?;
-        let equity = compute_account_equity_usdc(&perp_state, &spot_state, abstraction);
+        let equity = compute_account_equity_usdc(perp_state, spot_state, abstraction);
 
         Ok((
             AccountState::new(
@@ -3889,6 +3900,15 @@ impl HyperliquidHttpClient {
             Error::bad_request(format!("Failed to parse spot clearinghouse state: {e}"))
         })?;
 
+        Ok(self.spot_position_reports(&state, account_id, instrument_id))
+    }
+
+    fn spot_position_reports(
+        &self,
+        state: &SpotClearinghouseState,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+    ) -> ReportSweep<PositionStatusReport> {
         let ts_init = self.clock.get_time_ns();
         let mut reports = Vec::with_capacity(state.balances.len());
         let mut complete = true;
@@ -3943,7 +3963,7 @@ impl HyperliquidHttpClient {
             }
         }
 
-        Ok(ReportSweep { reports, complete })
+        ReportSweep { reports, complete }
     }
 
     /// Request historical bars for an instrument.

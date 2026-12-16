@@ -154,13 +154,7 @@ impl LiveNodeContext {
                         "Cannot resume opening orders while an emergency nuke task is in progress.",
                     ));
                 }
-                if self.live_execution_enabled
-                    && self.is_running()
-                    && self.risk_gate.reconcile_blocking()
-                {
-                    let _ = self.try_reconcile_account_recovery_if_needed().await;
-                }
-                if self.risk_gate.reconcile_blocking() {
+                if self.require_current_account().is_err() || self.risk_gate.reconcile_blocking() {
                     return Err(CommandError::new(
                         "reconciliation_required",
                         "Account reconciliation has not completed; cannot resume opening orders.",
@@ -400,15 +394,14 @@ impl LiveNodeContext {
                         "Close quantity exceeds the current venue position",
                     ));
                 }
-                self.admit_with_price_guard_and_reconcile(
+                self.admit_with_price_guard(
                     &inst,
                     std::slice::from_ref(&order),
                     params.as_ref(),
                     quote,
                     &risk,
                     1,
-                )
-                .await?;
+                )?;
                 if live_close && is_cancelled(&cancel) {
                     release_risk_orders(&self.risk_gate, &risk);
                     return Err(close_disconnected_error());
@@ -431,15 +424,14 @@ impl LiveNodeContext {
                 params,
                 risk,
             } => {
-                self.admit_with_price_guard_and_reconcile(
+                self.admit_with_price_guard(
                     &inst,
                     &orders,
                     params.as_ref(),
                     quote,
                     &risk,
                     orders.len(),
-                )
-                .await?;
+                )?;
                 let receivers = self
                     .submit_list_via_manual_desk(orders, params)
                     .inspect_err(|_| release_risk_orders(&self.risk_gate, &risk))?;

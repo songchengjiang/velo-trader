@@ -3309,6 +3309,28 @@ impl ExecutionClient for HyperliquidExecutionClient {
             self.http_client.merge_instruments(pending);
         }
 
+        // Velo starts with an empty Cache and requests only current state. History
+        // can be truncated and recent activity is not an inventory of HIP-3 DEXes.
+        if lookback_mins == Some(0) && self.velo_gates.opening.requires_account_snapshot() {
+            let connection = self.velo_gates.connection.state();
+            anyhow::ensure!(
+                connection.ready,
+                "Disconnected before startup reconciliation"
+            );
+            let (mass, _, _) = self
+                .http_client
+                .current_execution_snapshot(&account_address, &self.ws_client, self.core.client_id)
+                .await?;
+            let current = self.velo_gates.connection.state();
+            anyhow::ensure!(
+                current.ready && current.generation == connection.generation,
+                "Connection changed during startup reconciliation"
+            );
+            self.velo_gates
+                .record_startup_snapshot(connection.generation, &mass);
+            return Ok(Some(mass));
+        }
+
         let lookback_start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
@@ -5411,7 +5433,7 @@ fn validate_query_order_fills(
     Ok(fills)
 }
 
-fn resolve_order_report_cloid(
+pub(crate) fn resolve_order_report_cloid(
     ws_client: &HyperliquidWebSocketClient,
     report: &mut OrderStatusReport,
 ) {

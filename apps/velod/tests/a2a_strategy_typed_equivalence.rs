@@ -300,15 +300,20 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 
 struct MockLiveState {
     next_oid: AtomicU64,
+    order_snapshots: AtomicUsize,
+    history_reads: AtomicUsize,
 }
 
 async fn spawn_minimal_mock_http(
     btc_position: Option<&'static str>,
+    partial_order: bool,
+    state: Arc<MockLiveState>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state);
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(4096);
                 let mut tmp = [0u8; 2048];
@@ -343,6 +348,15 @@ async fn spawn_minimal_mock_http(
                 let body_bytes = &buf[end..buf.len().min(end + content_len)];
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
+                match req_type {
+                    "frontendOpenOrders" | "openOrders" => {
+                        state.order_snapshots.fetch_add(1, Ordering::Relaxed);
+                    }
+                    "historicalOrders" | "userFills" | "userFillsByTime" => {
+                        state.history_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 let resp_json = if req_json.get("action").is_some() {
                     json!({ "status": "ok", "response": { "type": "default" } })
                 } else {
@@ -403,7 +417,8 @@ async fn spawn_minimal_mock_http(
                             "assetPositions": match btc_position {
                                 None | Some("0") => json!([]),
                                 Some(qty) => json!([{"type":"oneWay", "position":{
-                                    "coin":"BTC", "szi":qty, "entryPx":"50000", "positionValue":"100",
+                                    "coin":"BTC", "szi":qty, "entryPx":"50000",
+                                    "positionValue": if qty == "0.001" { "50" } else { "100" },
                                     "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
                                     "leverage":{"type":"cross","value":5},
                                     "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
@@ -457,10 +472,13 @@ async fn spawn_minimal_mock_http(
                             "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
                             "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                         }]),
-                        "frontendOpenOrders" if btc_position == Some("0.002") => json!([{
-                            "coin":"BTC","side":"B","limitPx":"49000","sz":"0.001","origSz":"0.001",
-                            "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
-                        }]),
+                        "frontendOpenOrders" if partial_order || btc_position == Some("0.002") => {
+                            json!([{
+                                "coin":"BTC","side":"B","limitPx":"49000","sz":"0.001",
+                                "origSz": if partial_order { "0.002" } else { "0.001" },
+                                "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
+                            }])
+                        }
                         "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
                         | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
                         _ => json!({}),
@@ -926,6 +944,7 @@ async fn recv_accepted_signatures(
 
 async fn mock_live_host(
     btc_position: Option<&'static str>,
+    partial_order: bool,
     max_order_notional: Option<Decimal>,
     max_market_exposure: Option<Decimal>,
 ) -> (
@@ -933,11 +952,15 @@ async fn mock_live_host(
     TempDir,
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
+    Arc<MockLiveState>,
 ) {
     let state = Arc::new(MockLiveState {
         next_oid: AtomicU64::new(90_000),
+        order_snapshots: AtomicUsize::new(0),
+        history_reads: AtomicUsize::new(0),
     });
-    let (http_addr, http_task) = spawn_minimal_mock_http(btc_position).await;
+    let (http_addr, http_task) =
+        spawn_minimal_mock_http(btc_position, partial_order, state.clone()).await;
     let (ws_addr, ws_task) = spawn_minimal_mock_ws(Arc::clone(&state)).await;
     let dir = TempDir::new().unwrap();
     let venue = Venue::from("HYPERLIQUID");
@@ -980,16 +1003,17 @@ async fn mock_live_host(
         max_order_modify_rate: None,
     })
     .unwrap();
-    (host, dir, http_task, ws_task)
+    (host, dir, http_task, ws_task, state)
 }
 
 #[test]
 fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
     use nautilus_model::identifiers::VenueOrderId;
 
-    for qty in ["0", "0.002"] {
+    for (qty, partial) in [("0", false), ("0", true), ("0.001", true), ("0.002", false)] {
         run_isolated_local_test(move || async move {
-            let (host, _dir, http, ws) = mock_live_host(Some(qty), None, None).await;
+            let (host, _dir, http, ws, state) =
+                mock_live_host(Some(qty), partial, None, None).await;
             host.run_hosted(move |ctx| async move {
                 ctx.wait_until_running(Duration::from_secs(5)).await?;
                 let ready = timeout(Duration::from_secs(4), async {
@@ -1003,6 +1027,9 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                 let rows = ctx.query_positions_from_cache(Some(btc)).unwrap();
                 let expected = Decimal::from_str_exact(qty).unwrap();
                 assert_eq!(rows.len(), usize::from(!expected.is_zero()));
+                if let Some(position) = rows.first() {
+                    assert_eq!(position.avg_px_open, Some(Decimal::from(50_000)));
+                }
                 assert_eq!(
                     rows.iter().map(|r| r.signed_decimal_qty).sum::<Decimal>(),
                     expected
@@ -1011,10 +1038,17 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                 assert!(cache.client_order_id(&VenueOrderId::from("42")).is_none());
                 let orders =
                     cache.orders_open_refs(None, Some(&btc), None, Some(&ctx.account_id), None);
-                assert_eq!(orders.len(), usize::from(!expected.is_zero()));
+                assert_eq!(orders.len(), usize::from(partial || !expected.is_zero()));
                 if let Some(order) = orders.first() {
                     assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("43")));
+                    assert_eq!(order.leaves_qty().as_decimal(), Decimal::new(1, 3));
+                    assert_eq!(!order.filled_qty().is_zero(), partial);
                 }
+                assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+                assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
+                let status = ctx.risk_gate.status();
+                assert_eq!(status.open_orders_count, orders.len());
+                assert_eq!(status.total_open_notional, Decimal::from(49 * orders.len()));
                 Ok(())
             })
             .await
@@ -1023,6 +1057,49 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(4), async {
+                while !gates.recovery.state().ready {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+            gates.mark_disconnected();
+            gates.mark_connected();
+            assert!(ctx.query_positions_from_cache(None).is_err());
+            assert!(ctx.reconcile_account_recovery().await.is_err());
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+            gates.mark_recovery_ready();
+            assert!(!gates.opening.account_snapshot_current());
+            timeout(Duration::from_secs(5), async {
+                while ctx.query_positions_from_cache(None).is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reconnect did not release account reads");
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                ctx.risk_gate.status().total_open_notional,
+                Decimal::from(49)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]
@@ -1039,8 +1116,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         let live_invalid_codes = Arc::clone(&live_invalid_codes);
         let live_risk_codes = Arc::clone(&live_risk_codes);
         run_isolated_local_test(move || async move {
-            let (host, _dir, http_task, ws_task) =
-                mock_live_host(None, max_order_notional, max_market_exposure).await;
+            let (host, _dir, http_task, ws_task, _) =
+                mock_live_host(None, false, max_order_notional, max_market_exposure).await;
 
             host.run_hosted(move |ctx| async move {
                 timeout(Duration::from_secs(10), async {

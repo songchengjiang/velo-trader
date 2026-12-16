@@ -1,0 +1,190 @@
+// Copyright (C) 2026 Velo contributors. Licensed under LGPL-3.0-or-later.
+
+//! Current-state reconciliation for the account-wide Hyperliquid execution client.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus};
+
+use super::{
+    AHashSet, ClearinghouseState, HYPERLIQUID_VENUE, HyperliquidHttpClient,
+    HyperliquidOrderStatusEnum, HyperliquidProductType, Instrument, SpotClearinghouseState,
+    WsBasicOrderData, parse_order_status_report_from_basic, perp_dex_from_activity_coin,
+};
+use crate::{
+    http::parse::parse_asset_position_status_report, websocket::client::HyperliquidWebSocketClient,
+};
+
+impl HyperliquidHttpClient {
+    // The activity window cannot establish that a named DEX has no resting orders.
+    // Feed the same native reports to startup and reconnect, including inactive DEXes.
+    pub(crate) async fn current_execution_snapshot(
+        &self,
+        user: &str,
+        ws: &HyperliquidWebSocketClient,
+        client_id: ClientId,
+    ) -> anyhow::Result<(
+        ExecutionMassStatus,
+        ClearinghouseState,
+        SpotClearinghouseState,
+    )> {
+        let account = self.account_id.context("Account ID not set")?;
+        let ts = self.clock.get_time_ns();
+        let (directory, default_orders, spot) = tokio::try_join!(
+            self.inner.load_perp_dexs(),
+            self.info_frontend_open_orders(user),
+            self.info_spot_clearinghouse_state(user),
+        )?;
+        ensure!(
+            matches!(directory.first(), Some(None)),
+            "Missing default DEX in perpDexs"
+        );
+        let mut dexes = BTreeSet::from([None]);
+        for entry in directory.into_iter().flatten() {
+            ensure!(
+                !entry.name.trim().is_empty() && dexes.insert(Some(entry.name)),
+                "Empty or duplicate perpDexs name"
+            );
+        }
+
+        let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
+        let (mut orders, mut states) = ws.account_snapshots(user, &names).await;
+        orders.insert(None, default_orders);
+        dexes.extend(states.keys().cloned());
+        // A subscription ACK is not an empty account. Backfill only missing responses.
+        let gaps: Vec<_> = dexes
+            .into_iter()
+            .filter_map(|dex| {
+                let missing_orders = !orders.contains_key(&dex);
+                let missing_state = !states.contains_key(&dex);
+                (missing_orders || missing_state).then_some((dex, missing_orders, missing_state))
+            })
+            .collect();
+        let mut pending = stream::iter(gaps)
+            .map(|(dex, missing_orders, missing_state)| async move {
+                let rows = if missing_orders {
+                    Some(
+                        self.info_frontend_open_orders_for_dex(user, dex.as_deref())
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let state = if missing_state {
+                    Some(
+                        self.info_clearinghouse_state_for_dex(user, dex.as_deref())
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, super::Error>((dex, rows, state))
+            })
+            .buffer_unordered(16);
+        while let Some((dex, rows, state)) = pending.try_next().await? {
+            if let Some(rows) = rows {
+                orders.insert(dex.clone(), rows);
+            }
+            if let Some(state) = state {
+                states.insert(dex, state);
+            }
+        }
+
+        let mut reports = Vec::new();
+        let mut oids = AHashSet::new();
+        let mut cids = AHashSet::new();
+        for (dex, rows) in orders {
+            for row in serde_json::from_value::<Vec<WsBasicOrderData>>(rows)? {
+                ensure!(
+                    row.oid != 0 && oids.insert(row.oid),
+                    "Invalid or duplicate open OID {}",
+                    row.oid
+                );
+                ensure!(
+                    row.sz > rust_decimal::Decimal::ZERO && row.sz <= row.orig_sz,
+                    "Invalid open quantity for {}",
+                    row.oid
+                );
+                let product = self.product_type_for_venue_coin(&row.coin);
+                ensure!(
+                    self.allows_product(product),
+                    "Unexpected product for {}",
+                    row.coin
+                );
+                if product == HyperliquidProductType::Perp {
+                    ensure!(
+                        perp_dex_from_activity_coin(&row.coin).as_deref() == dex.as_deref(),
+                        "Open order belongs to another DEX: {}",
+                        row.coin
+                    );
+                }
+                let inst = self
+                    .get_or_create_instrument(&row.coin, Some(product))
+                    .with_context(|| format!("Unknown open-order coin {}", row.coin))?;
+                let mut report = parse_order_status_report_from_basic(
+                    &row,
+                    &HyperliquidOrderStatusEnum::Open,
+                    &inst,
+                    account,
+                    ts,
+                )?;
+                crate::execution::resolve_order_report_cloid(ws, &mut report);
+                if let Some(cid) = report.client_order_id {
+                    ensure!(cids.insert(cid), "Duplicate open client order ID {cid}");
+                }
+                reports.push(report);
+            }
+        }
+
+        let mut positions = Vec::new();
+        let mut instruments = AHashSet::new();
+        let mut default_state = None;
+        for (dex, raw) in states {
+            ensure!(
+                raw.get("error").is_none() && raw["assetPositions"].is_array(),
+                "Incomplete clearinghouse state for {dex:?}"
+            );
+            let state: ClearinghouseState = serde_json::from_value(raw)?;
+            for row in &state.asset_positions {
+                let coin = &row.position.coin;
+                ensure!(
+                    perp_dex_from_activity_coin(coin).as_deref() == dex.as_deref(),
+                    "Position belongs to another DEX: {coin}"
+                );
+                let inst = self
+                    .get_or_create_instrument(coin, Some(HyperliquidProductType::Perp))
+                    .with_context(|| format!("Unknown position coin {coin}"))?;
+                ensure!(
+                    instruments.insert(inst.id()),
+                    "Duplicate position for {coin}"
+                );
+                positions.push(parse_asset_position_status_report(
+                    row, &inst, account, ts, ts,
+                )?);
+            }
+            if dex.is_none() {
+                default_state = Some(state);
+            }
+        }
+        ensure!(
+            spot["balances"].is_array() && spot.get("error").is_none(),
+            "Incomplete spot state"
+        );
+        let spot = serde_json::from_value(spot)?;
+        let spot_positions = self.spot_position_reports(&spot, account, None);
+        ensure!(spot_positions.complete, "Incomplete spot position reports");
+        positions.extend(spot_positions.reports);
+
+        let mut mass = ExecutionMassStatus::new(client_id, account, *HYPERLIQUID_VENUE, ts, None);
+        mass.set_report_window(Some(ts), true);
+        mass.add_order_reports(reports);
+        mass.add_position_reports(positions);
+        Ok((
+            mass,
+            default_state.context("Missing default clearinghouse")?,
+            spot,
+        ))
+    }
+}

@@ -96,6 +96,10 @@ impl OrderGate {
             .expect("account connection already bound");
     }
 
+    pub(crate) fn requires_account_snapshot(&self) -> bool {
+        self.snapshot.get().is_some()
+    }
+
     pub fn confirm_account_snapshot(&self, generation: u64) {
         if let Some(snapshot) = self.snapshot.get() {
             snapshot.confirmed.store(generation, Ordering::Release);

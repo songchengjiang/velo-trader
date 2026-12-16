@@ -21,13 +21,15 @@ use std::{
 
 use anyhow::Context;
 use dashmap::DashMap;
+use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
-    identifiers::{AccountId, InstrumentId},
-    instruments::Instrument,
+    events::AccountState,
+    identifiers::{AccountId, ClientId, InstrumentId},
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
-    reports::OrderStatusReport,
+    reports::{ExecutionMassStatus, OrderStatusReport},
     types::{Price, Quantity},
 };
 use parking_lot::RwLock;
@@ -112,6 +114,8 @@ pub struct HyperliquidExecutionGates {
     pub dms_armed: Arc<AtomicBool>,
     /// Wakes the DMS refresh loop immediately after a WebSocket reconnect.
     pub dms_rearm: Arc<tokio::sync::Notify>,
+    // Only needed between generate_mass_status and the first Running notification.
+    startup: Arc<RwLock<Option<(u64, Vec<OrderStatusReport>)>>>,
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -134,7 +138,32 @@ impl HyperliquidExecutionGates {
             latest_equity_usdc: Arc::new(RwLock::new(None)),
             dms_armed: Arc::new(AtomicBool::new(false)),
             dms_rearm: Arc::default(),
+            startup: Arc::default(),
         }
+    }
+
+    pub(crate) fn record_startup_snapshot(&self, generation: u64, mass: &ExecutionMassStatus) {
+        let partials = mass
+            .order_reports()
+            .into_values()
+            .filter(|report| !report.filled_qty.is_zero())
+            .collect();
+        *self.startup.write() = Some((generation, partials));
+    }
+
+    /// Return only the order quantities already covered by the startup position snapshot.
+    pub fn startup_partials(&self, generation: u64) -> Option<Vec<OrderStatusReport>> {
+        self.startup
+            .read()
+            .as_ref()
+            .filter(|(source, _)| *source == generation)
+            .map(|(_, reports)| reports.clone())
+    }
+
+    /// Release startup reports only once the engine and risk gate have applied them.
+    pub fn confirm_account_snapshot(&self, generation: u64) {
+        *self.startup.write() = None;
+        self.opening.confirm_account_snapshot(generation);
     }
 
     /// Returns whether Hyperliquid `scheduleCancel` (DMS) is currently armed.
@@ -227,6 +256,97 @@ pub struct HyperliquidExecutionHandle {
 }
 
 impl HyperliquidExecutionHandle {
+    /// Collect one native snapshot after the private stream has replayed the gap.
+    /// Balances and position reports use the same clearinghouse responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any required account data cannot be resolved.
+    pub async fn reconnect_snapshot(
+        &self,
+        client_id: ClientId,
+    ) -> anyhow::Result<(ExecutionMassStatus, AccountState, Option<Decimal>)> {
+        let (mass, perp, spot) = self
+            .http_client
+            .current_execution_snapshot(&self.account_address, &self.ws_client, client_id)
+            .await?;
+        let mode = self
+            .http_client
+            .info_user_abstraction(&self.account_address)
+            .await?;
+        let (account, equity) = HyperliquidHttpClient::account_from_snapshot(
+            self.account_id,
+            mass.ts_init,
+            &perp,
+            &spot,
+            mode,
+        )?;
+        Ok((mass, account, equity))
+    }
+
+    /// Runtime mass-status processing can report a discrepancy without repairing it.
+    /// Do not reopen on a missing terminal event or a fill still in the WS queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while the native cache has not caught up to the reconnect report.
+    pub fn check_reconnect_cache(
+        &self,
+        cache: &Cache,
+        mass: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            mass.account_id == self.account_id,
+            "Unexpected reconnect account"
+        );
+        let venue = Some(&mass.venue);
+        let account = Some(&self.account_id);
+        let mut orders = mass.order_reports();
+        for order in cache.orders_open_refs(venue, None, None, account, None) {
+            let oid = order
+                .venue_order_id()
+                .context("Open order without venue ID")?;
+            let row = orders
+                .swap_remove(&oid)
+                .with_context(|| format!("Waiting for terminal event for {oid}"))?;
+            anyhow::ensure!(
+                order.instrument_id() == row.instrument_id
+                    && Some(order.order_side()) == row.order_side
+                    && order.is_reduce_only() == row.reduce_only
+                    && order.leaves_qty().as_decimal()
+                        == row.quantity.as_decimal() - row.filled_qty.as_decimal()
+                    && order.price().is_none_or(|price| Some(price) == row.price)
+                    && order.trigger_price() == row.trigger_price,
+                "Open order {oid} has not reconciled"
+            );
+        }
+        anyhow::ensure!(
+            orders.is_empty(),
+            "Open orders missing from execution cache"
+        );
+        let mut net = std::collections::HashMap::<_, Decimal>::new();
+        for p in cache.positions_open_refs(venue, None, None, account, None) {
+            *net.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
+        }
+        for (id, rows) in mass.position_reports() {
+            for row in rows {
+                *net.entry(id).or_default() -= row.signed_decimal_qty;
+            }
+        }
+        for (id, delta) in net {
+            if !delta.is_zero() {
+                let instrument = cache
+                    .instrument(&id)
+                    .context("Missing position instrument")?;
+                anyhow::ensure!(
+                    !matches!(instrument, InstrumentAny::CryptoPerpetual(_)),
+                    "Position {id} has not reconciled"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a cloned WS client armed with `order_guard` (and `opening_guard` when opening).
     ///
     /// # Errors

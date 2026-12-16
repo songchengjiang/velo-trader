@@ -98,9 +98,32 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
             9.0,
         );
         add(ctx.account_id, "2", OrderSide::Buy, 3.0);
-        assert!(ctx.verify_cached_positions(&[]).is_err());
-        ctx.verify_cached_positions(&[(id, Decimal::from(3), Decimal::from(100))])
+        // The selected account has 300 of exposure. The other account's 900 must
+        // not be added, and the selected account's own position must not be lost.
+        let risk = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+            max_market_exposure: Some(Decimal::from(400)),
+            ..Default::default()
+        })
+        .unwrap();
+        let proposed = |quantity: u32| ProposedRiskOrder {
+            client_order_id: ClientOrderId::from("TEST-CACHE"),
+            instrument_id: id,
+            strategy_id: None,
+            side: OrderSide::Buy,
+            price: Price::from("100"),
+            quantity: Decimal::from(quantity),
+            reduce_only: false,
+            notional: None,
+            is_resting_limit: true,
+        };
+        risk.sync_account_from_cache(&ctx.cache.borrow(), &venue, &ctx.account_id)
             .unwrap();
+        risk.admit(&[proposed(1)]).unwrap();
+        risk.release(&proposed(1).client_order_id);
+        assert_eq!(
+            risk.admit(&[proposed(2)]).unwrap_err().code,
+            "risk_market_limit"
+        );
         for scope in [None, Some(id.to_string())] {
             let result = ctx
                 .execute_manual_command(&query, scope.as_deref())
@@ -144,7 +167,9 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         opening.confirm_account_snapshot(connection.state().generation);
         add(ctx.account_id, "4", OrderSide::Sell, 1.0);
         assert!(ctx.query_positions_from_cache(None).unwrap().is_empty());
-        ctx.verify_cached_positions(&[]).unwrap();
+        risk.sync_account_from_cache(&ctx.cache.borrow(), &venue, &ctx.account_id)
+            .unwrap();
+        risk.admit(&[proposed(4)]).unwrap();
     });
 }
 

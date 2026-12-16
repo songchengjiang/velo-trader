@@ -72,7 +72,9 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 
 `close all` 使用显式品种、会话默认品种或账户范围，依次按这些范围选择。账户范围只读取永续仓位，逐品种提交只减仓 IOC 并汇报回执。实盘的 `close`、`close all` 和 `query positions` 均从 Nautilus 的内存缓存读取账户净仓。同一合约下多个策略的持仓按方向相抵，净仓为零时不发平仓单。
 
-启动和重连时，Nautilus 对账并更新缓存，Velo 核对交易所持仓快照。运行中由私有交易事件更新余额、挂单和持仓。`query balance`、`query orders`、`query order <ID>` 和 `query positions` 仅读取引擎内存。单笔查单只覆盖引擎已知的订单。断线或对账尚未完成时，当前账户查询和依赖仓位的平仓请求返回 `recovery_in_progress`。
+启动时，Nautilus 的 Hyperliquid 执行客户端用当前挂单和持仓生成一份 `ExecutionMassStatus`。默认市场和所有具名 DEX 都在覆盖范围内，WebSocket 快照缺项时只补查缺项。启动对账不回放历史成交。对于部分成交的挂单，已成交量只计入订单，持仓数量和均价以交易所持仓快照为准。LiveNode 应用报告后，Velo 按账户和交易场所从 Nautilus Cache 初始化风控，按剩余挂单量预留额度。
+
+重连时，适配器先补齐断线期间的订单和成交，再用当前快照校验恢复结果。连接切换、快照不完整或缓存仍有差异时，开仓继续受限，后台重试。运行中由私有交易事件更新余额、挂单和持仓。`query balance`、`query orders`、`query order <ID>` 和 `query positions` 仅读取引擎内存。单笔查单只覆盖引擎已知的订单。断线或对账尚未完成时，当前账户查询和依赖仓位的平仓请求返回 `recovery_in_progress`。
 
 实盘平仓收到受理回执后，最多再等一秒接收成交或撤销事件。只成交一部分、余量已撤的 IOC 会保留实际成交量，订单显示 `CANCELED` 并从挂单列表移除。`INCOMPLETE` 表示尚未确认请求数量全部成交，程序不会自动补单。`query orders` 显示本地订单状态，核对剩余仓位请使用 `query positions for BTC`（替换为目标品种）。结果未知时，结合 `query pending` 和交易所订单、成交记录核对后再决定是否重试。
 

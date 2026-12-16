@@ -19,7 +19,7 @@ use nautilus_core::{Params, UUID4};
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, PositionSide, TimeInForce, TradingState},
-    identifiers::{ClientOrderId, InstrumentId, StrategyId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     types::Price,
@@ -1766,12 +1766,23 @@ impl RiskAdmissionGate {
         open_orders: &[OpenOrderSnapshot],
         cache: Option<&Cache>,
     ) {
+        self.reconcile_scoped_snapshot(positions, open_orders, cache, None, None);
+    }
+
+    fn reconcile_scoped_snapshot(
+        &self,
+        positions: &[(InstrumentId, Decimal, Decimal)],
+        open_orders: &[OpenOrderSnapshot],
+        cache: Option<&Cache>,
+        venue: Option<&Venue>,
+        account: Option<&AccountId>,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         let mut known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
         let mut cached = HashMap::new();
         let mut pending = Vec::new();
         if let Some(cache) = cache {
-            for p in cache.positions_open(None, None, None, None, None) {
+            for p in cache.positions_open_refs(venue, None, None, account, None) {
                 let signed = if p.side == PositionSide::Short {
                     -p.quantity.as_decimal()
                 } else {
@@ -1781,7 +1792,7 @@ impl RiskAdmissionGate {
                     .entry((p.strategy_id, p.instrument_id))
                     .or_insert(Decimal::ZERO) += signed;
             }
-            for o in cache.orders_inflight(None, None, None, None, None) {
+            for o in cache.orders_inflight_refs(venue, None, None, account, None) {
                 let cid = o.client_order_id();
                 if let Some(entry) = inner.ledger.open_order_notional.get(&cid) {
                     pending.push((cid, entry.clone()));
@@ -1851,16 +1862,51 @@ impl RiskAdmissionGate {
         }
     }
     pub fn sync_from_cache(&self, cache: &Cache) {
+        self.sync_cached_exposure(cache, None, None)
+            .expect("unscoped cache sync has no live account preconditions");
+    }
+
+    /// Rebuild this account's risk reservations only after native reconciliation.
+    pub fn sync_account_from_cache(
+        &self,
+        cache: &Cache,
+        venue: &Venue,
+        account: &AccountId,
+    ) -> Result<(), String> {
+        self.sync_cached_exposure(cache, Some(venue), Some(account))
+    }
+
+    fn sync_cached_exposure(
+        &self,
+        cache: &Cache,
+        venue: Option<&Venue>,
+        account: Option<&AccountId>,
+    ) -> Result<(), String> {
         let mut totals = HashMap::new();
-        for p in cache.positions_open(None, None, None, None, None) {
+        for p in cache.positions_open_refs(venue, None, None, account, None) {
+            if account.is_some() {
+                let inst = cache.instrument(&p.instrument_id).ok_or_else(|| {
+                    format!("Missing instrument for position {}", p.instrument_id)
+                })?;
+                // Spot inventory is already accounted for in the account balances.
+                if !matches!(inst, InstrumentAny::CryptoPerpetual(_)) {
+                    continue;
+                }
+            }
             let signed = match p.side {
                 PositionSide::Long => p.quantity.as_decimal().abs(),
                 PositionSide::Short => -p.quantity.as_decimal().abs(),
                 _ => continue,
             };
-            let px = cache.quote(&p.instrument_id).map_or(p.avg_px_open, |q| {
-                (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
-            });
+            let px = cache
+                .mark_price(&p.instrument_id)
+                .map(|m| m.value.as_decimal())
+                .or_else(|| {
+                    cache.quote(&p.instrument_id).map(|q| {
+                        (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+                    })
+                })
+                .unwrap_or(p.avg_px_open);
             totals
                 .entry(p.instrument_id)
                 .or_insert((Decimal::ZERO, px))
@@ -1868,7 +1914,7 @@ impl RiskAdmissionGate {
         }
         let positions: Vec<_> = totals.into_iter().map(|(i, (q, p))| (i, q, p)).collect();
         let open_orders: Vec<_> = cache
-            .orders_open(None, None, None, None, None)
+            .orders_open_refs(venue, None, None, account, None)
             .into_iter()
             .filter_map(|o| {
                 let remaining_qty = o.leaves_qty().as_decimal().abs();
@@ -1892,7 +1938,22 @@ impl RiskAdmissionGate {
                 })
             })
             .collect();
-        self.reconcile_snapshot(&positions, &open_orders, Some(cache));
+        if account.is_some() {
+            if positions
+                .iter()
+                .any(|(_, q, p)| !q.is_zero() && *p <= Decimal::ZERO)
+            {
+                return Err("Missing price for non-flat position".into());
+            }
+            if open_orders
+                .iter()
+                .any(|o| o.price.raw() <= 0 && !o.reduce_only)
+            {
+                return Err("Missing price for open order".into());
+            }
+        }
+        self.reconcile_scoped_snapshot(&positions, &open_orders, Some(cache), venue, account);
+        Ok(())
     }
 }
 

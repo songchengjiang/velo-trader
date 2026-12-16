@@ -26,7 +26,7 @@ use nautilus_hyperliquid::{
         error::Error as HyperliquidError,
         models::{
             ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeCancelOrderRequest,
-            HyperliquidExchangeResponse, PerpDex, RESPONSE_STATUS_OK,
+            HyperliquidExchangeResponse, RESPONSE_STATUS_OK,
         },
         parse::parse_position_status_report,
         query::{ActiveAssetDataParams, InfoRequest, InfoRequestParams, UserTimeRangeParams},
@@ -655,131 +655,6 @@ impl HyperliquidAdapter {
             )));
         }
         Ok(snapshot.positions)
-    }
-
-    /// Read the account, resolving only coins actually present in orders or positions.
-    /// The default frontendOpenOrders response also covers spot. Named DEXes need
-    /// their own explicit snapshots even if the account has no recent activity.
-    pub async fn query_recovery_snapshot(
-        &self,
-    ) -> VenueResult<(Vec<VenueOpenOrder>, Vec<VenuePositionDetails>)> {
-        let handle = self.require_exec_handle()?;
-        let request = InfoRequest::perp_dexs();
-        let (directory, default_orders) = tokio::try_join!(
-            handle.send_info_request_raw(&request),
-            handle.frontend_open_orders(None),
-        )
-        .map_err(map_transport_error)?;
-        let directory: Vec<Option<PerpDex>> = serde_json::from_value(directory)
-            .map_err(|_| invalid_snapshot("Invalid perpDexs directory"))?;
-        if !matches!(directory.first(), Some(None)) {
-            return Err(invalid_snapshot("Missing default DEX in perpDexs"));
-        }
-        let mut dexes = BTreeSet::from([None]);
-        for dex in directory.into_iter().flatten() {
-            if dex.name.trim().is_empty() || !dexes.insert(Some(dex.name)) {
-                return Err(invalid_snapshot("Empty or duplicate perpDexs name"));
-            }
-        }
-        let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
-        let (mut orders, mut states) = handle
-            .ws_client
-            .account_snapshots(&handle.account_address, &names)
-            .await;
-        orders.insert(None, default_orders);
-        dexes.extend(states.keys().cloned());
-
-        // ACKs and missing DEXes are not empty snapshots. Only backfill gaps.
-        let gaps = dexes
-            .iter()
-            .filter(|dex| !orders.contains_key(*dex) || !states.contains_key(*dex))
-            .collect();
-        let missing = run_bounded_concurrent(gaps, MAX_DEX_QUERY_CONCURRENCY, |dex| {
-            let (need_orders, need_state) = (!orders.contains_key(dex), !states.contains_key(dex));
-            let handle = &handle;
-            async move {
-                let rows = if need_orders {
-                    Some(
-                        handle
-                            .frontend_open_orders(dex.as_deref())
-                            .await
-                            .map_err(map_transport_error)?,
-                    )
-                } else {
-                    None
-                };
-                let state = if need_state {
-                    Some(fetch_clearinghouse_state(handle, dex.as_deref()).await?)
-                } else {
-                    None
-                };
-                Ok::<_, VenueError>((dex, rows, state))
-            }
-        })
-        .await;
-        for result in missing {
-            let (dex, rows, state) = result?;
-            if let Some(rows) = rows {
-                orders.insert(dex.clone(), rows);
-            }
-            if let Some(state) = state {
-                states.insert(dex.clone(), state);
-            }
-        }
-
-        let instruments = handle.ws_client.instruments_cache();
-        let cache = instruments.load();
-        let mut seen = HashMap::new();
-        let mut open = Vec::new();
-        for (dex, rows) in orders {
-            let mut by_coin = HashMap::new();
-            for row in rows
-                .as_array()
-                .ok_or_else(|| invalid_snapshot("Invalid open orders"))?
-            {
-                let coin = row["coin"]
-                    .as_str()
-                    .ok_or_else(|| invalid_snapshot("Missing order coin"))?;
-                let symbol = ustr::Ustr::from(coin);
-                let inst = cache
-                    .get(&symbol)
-                    .ok_or_else(|| invalid_snapshot(format!("Unknown open-order coin {coin}")))?;
-                if matches!(inst, InstrumentAny::CryptoPerpetual(_))
-                    && perp_dex_from_coin(coin) != dex
-                {
-                    return Err(invalid_snapshot("Open order belongs to another DEX"));
-                }
-                by_coin.insert(symbol, inst);
-            }
-            open.extend(parse_frontend_open_orders(
-                rows,
-                &by_coin,
-                dex.as_deref(),
-                &mut seen,
-            )?);
-        }
-        let mut held_positions = Vec::new();
-        let ts = get_atomic_clock_realtime().get_time_ns();
-        for (dex, raw) in states {
-            let state = parse_valid_clearinghouse_state(raw).map_err(invalid_snapshot)?;
-            let held: Vec<_> = state
-                .asset_positions
-                .iter()
-                .filter(|row| perp_dex_from_coin(row.position.coin.as_str()) == dex)
-                .filter_map(|row| cache.get(&ustr::Ustr::from(row.position.coin.as_str())))
-                .cloned()
-                .collect();
-            let (positions, complete) =
-                parse_clearinghouse_position_details(&state, None, &held, handle.account_id, ts)?;
-            if !complete {
-                return Err(invalid_snapshot(format!(
-                    "Unknown position in {}",
-                    dex.as_deref().unwrap_or("default")
-                )));
-            }
-            held_positions.extend(positions);
-        }
-        Ok((open, held_positions))
     }
 
     pub async fn query_all_position_snapshots(
@@ -1419,6 +1294,7 @@ mod tests {
             HyperliquidExecutionHandleSlot::new(),
         );
         let account_id = AccountId::from("HYPERLIQUID-001");
+        http.set_account_id(account_id);
         let ws = HyperliquidWebSocketClient::new(
             Some(ws_url.to_owned()),
             HyperliquidEnvironment::Testnet,
@@ -1533,8 +1409,8 @@ mod tests {
             &format!("ws://{}/ws", ws.local_addr().unwrap()),
         );
         let handle = adapter.execution_handle().unwrap();
-        handle.ws_client.cache_instrument(make_perp("BTC"));
-        handle.ws_client.cache_instrument(make_perp("d0:ETH"));
+        handle.http_client.cache_instrument(&make_perp("BTC"));
+        handle.http_client.cache_instrument(&make_perp("d0:ETH"));
         let http_task = tokio::spawn(async move {
             let mut calls = Vec::new();
             while let Ok((mut socket, _)) = http.accept().await {
@@ -1561,12 +1437,14 @@ mod tests {
                     ),
                     ("frontendOpenOrders", "") => json!([]),
                     ("frontendOpenOrders", "d1") => json!([]),
+                    ("spotClearinghouseState", "") => json!({"balances":[]}),
+                    ("userAbstraction", "") => json!("disabled"),
                     ("clearinghouseState", "d2") => json!({"assetPositions":[]}),
                     _ => panic!("unexpected account request {kind} {dex}"),
                 }
                 .to_string();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                if calls.len() == 4 {
+                if calls.len() == 6 {
                     return calls;
                 }
             }
@@ -1599,7 +1477,8 @@ mod tests {
                     "openOrders" => {
                         let dex = sub["dex"].as_str().unwrap();
                         let rows = if dex == "d0" {
-                            json!([{"coin":"d0:ETH","oid":7,"side":"B","sz":"1","limitPx":"42"}])
+                            json!([{"coin":"d0:ETH","oid":7,"side":"B","sz":"1","origSz":"1",
+                                "timestamp":1700000000000u64,"limitPx":"42"}])
                         } else {
                             json!([])
                         };
@@ -1616,15 +1495,27 @@ mod tests {
             }
             socket.close(None).await.unwrap();
         });
-        let (orders, positions) =
-            timeout(Duration::from_secs(10), adapter.query_recovery_snapshot())
-                .await
+        let handle = adapter.execution_handle().unwrap();
+        let (mass, _, _) = timeout(
+            Duration::from_secs(10),
+            handle.reconnect_snapshot(nautilus_model::identifiers::ClientId::from("HYPERLIQUID")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mass.order_reports().len(), 1);
+        assert_eq!(
+            mass.order_reports()
+                .values()
+                .next()
                 .unwrap()
-                .unwrap();
-        assert_eq!(orders.len(), 1);
-        assert_eq!(orders[0].venue_order_id, "7");
-        assert_eq!(positions.len(), 1);
-        assert_eq!(positions[0].position.instrument_id, make_perp("BTC").id());
+                .venue_order_id
+                .as_str(),
+            "7"
+        );
+        assert_eq!(mass.position_reports().len(), 1);
+        assert!(mass.position_reports().contains_key(&make_perp("BTC").id()));
+        assert!(mass.fill_reports().is_empty());
         ws_task.await.unwrap();
         let mut calls = timeout(Duration::from_secs(1), http_task)
             .await
@@ -1637,7 +1528,9 @@ mod tests {
                 "clearinghouseState:d2",
                 "frontendOpenOrders:",
                 "frontendOpenOrders:d1",
-                "perpDexs:"
+                "perpDexs:",
+                "spotClearinghouseState:",
+                "userAbstraction:"
             ]
         );
     }

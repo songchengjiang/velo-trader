@@ -153,6 +153,10 @@ impl LiveNodeContext {
                     && self.reconcile_lock.try_lock().is_err();
                 if !dms_blocked
                     && rec_ready
+                    && self
+                        .opening_gate
+                        .as_ref()
+                        .is_none_or(|g| g.account_snapshot_current())
                     && !retry_pending
                     && !self.risk_gate.reconcile_blocking()
                 {
