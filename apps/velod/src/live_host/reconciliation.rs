@@ -4,7 +4,7 @@ use nautilus_core::Params;
 use nautilus_model::{
     data::QuoteTick,
     enums::TimeInForce,
-    identifiers::{ClientOrderId, VenueOrderId},
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     types::Price,
@@ -36,6 +36,47 @@ pub(crate) fn compute_effective_reconcile_grace(
 }
 
 impl LiveNodeContext {
+    // LiveNode reconciles its execution cache before Running. Confirm that the
+    // independent venue read agrees before exposing that cache to account reads.
+    pub(super) fn verify_cached_positions(
+        &self,
+        positions: &[(InstrumentId, Decimal, Decimal)],
+    ) -> Result<(), String> {
+        let cache = self.cache.borrow();
+        let mut net = std::collections::HashMap::<_, Decimal>::new();
+        for p in cache.positions_open_refs(
+            Some(&self.primary_venue),
+            None,
+            None,
+            Some(&self.account_id),
+            None,
+        ) {
+            let Some(instrument) = cache.instrument(&p.instrument_id) else {
+                return Err(format!(
+                    "Nautilus is missing the instrument for {}",
+                    p.instrument_id
+                ));
+            };
+            if matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
+                *net.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &(id, qty, _) in positions {
+            if !seen.insert(id) || net.remove(&id).unwrap_or_default() != qty {
+                return Err(format!(
+                    "Nautilus position and venue snapshot disagree for {id}"
+                ));
+            }
+        }
+        if let Some((id, _)) = net.into_iter().find(|(_, qty)| !qty.is_zero()) {
+            return Err(format!(
+                "Nautilus has a position absent from the venue snapshot for {id}"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn admit_with_price_guard_and_reconcile(
         &self,
         inst: &InstrumentAny,
@@ -115,26 +156,14 @@ impl LiveNodeContext {
             return Err("Execution disconnected before account reconciliation".into());
         }
 
-        let instruments: Vec<InstrumentAny> = self
-            .cache
-            .borrow()
-            .instruments(&self.primary_venue, None)
-            .into_iter()
-            .cloned()
-            .collect();
-
         let revision = self.execution_revision.get();
         let collect = async {
             tokio::join!(
-                timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)),
-                timeout(
-                    VENUE_QUERY_TIMEOUT,
-                    adapter.query_all_position_snapshots(&instruments)
-                ),
+                timeout(VENUE_QUERY_TIMEOUT, adapter.query_recovery_snapshot()),
                 self.fetch_account_balance(),
             )
         };
-        let (orders_res, pos_res, account_res) = if interactive {
+        let (snapshot_res, account_res) = if interactive {
             timeout(Duration::from_secs(5), collect)
                 .await
                 .map_err(|_| "Account read exceeded interactive retry budget".to_owned())?
@@ -143,18 +172,9 @@ impl LiveNodeContext {
         };
 
         let result: Result<(), String> = (|| {
-            let venue_orders = orders_res
-                .map_err(|_| "Venue open-order query timed out".to_owned())?
-                .map_err(|e| format!("Venue open-order query failed: {e}"))?;
-            let pos_snap = pos_res
-                .map_err(|_| "Venue position snapshot timed out".to_owned())?
-                .map_err(|e| format!("Venue position snapshot failed: {e}"))?;
-            if !pos_snap.failed_clearinghouses.is_empty() {
-                return Err(format!(
-                    "Incomplete clearinghouse snapshot: {}",
-                    pos_snap.failed_clearinghouses.join(", ")
-                ));
-            }
+            let (venue_orders, positions) = snapshot_res
+                .map_err(|_| "Venue account snapshot timed out".to_owned())?
+                .map_err(|e| format!("Venue account snapshot failed: {e}"))?;
             let account = account_res?;
             if self
                 .connection_gate
@@ -168,8 +188,13 @@ impl LiveNodeContext {
                 return Err("Execution changed during account read, retrying snapshot".into());
             }
             let cache = self.cache.borrow();
-            let pos_entries: Vec<_> = pos_snap
-                .positions
+            if positions.iter().any(|d| {
+                d.position.account_id != self.account_id
+                    || d.position.instrument_id.venue != self.primary_venue
+            }) {
+                return Err("Unexpected account or venue in position snapshot".into());
+            }
+            let pos_entries: Vec<_> = positions
                 .iter()
                 .map(|d| {
                     let px = d
@@ -244,6 +269,7 @@ impl LiveNodeContext {
             {
                 return Err("Incomplete venue order snapshot".into());
             }
+            self.verify_cached_positions(&pos_entries)?;
             self.risk_gate
                 .reconcile_snapshot(&pos_entries, &order_entries, Some(&cache));
             drop(cache);

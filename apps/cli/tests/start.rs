@@ -72,6 +72,24 @@ impl Cli {
 }
 
 #[test]
+fn managed_command_never_launches_a_replacement_daemon() {
+    let cli = Cli::new("managed-command");
+    let output = cli.run(&["--no-autostart", "--environment", "testnet", "query status"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("os error") || error.contains("IPC"),
+        "{error}"
+    );
+    assert!(!cli.root.path().join("data").exists());
+    let output = cli.run(&["--no-autostart", "start"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--no-autostart conflicts with start")
+    );
+}
+
+#[test]
 fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
     let cli = Cli::new("invalid");
     for (args, hint) in [
@@ -163,6 +181,7 @@ fn mock_daemon(
             max_order_submit_rate: Some("100/00:00:01".into()),
             max_order_modify_rate: Some("100/00:00:01".into()),
             ws_action_inflight: Some(24),
+            dms_timeout_secs: execute_enabled.then_some(0),
         };
         while let Ok(mut stream) = listener.accept().await {
             conn_srv.fetch_add(1, Ordering::SeqCst);

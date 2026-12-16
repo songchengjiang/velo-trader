@@ -24,6 +24,131 @@ use velo_storage::AuditLog;
 use super::{lifecycle::WatcherGuard, *};
 
 #[test]
+fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
+    use nautilus_model::{
+        enums::{LiquiditySide, OmsType, OrderType},
+        events::OrderFilled,
+        identifiers::{AccountId, PositionId, TradeId, VenueOrderId},
+        position::Position,
+    };
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let venue = HyperliquidAdapter::venue_id();
+        let mut host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-CACHE"),
+            venue,
+            Money::from("1000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Use the live command path without an adapter. Any venue read would fail.
+        let ctx = &mut host.ctx;
+        ctx.live_execution_enabled = true;
+        assert!(ctx.adapter.is_none());
+        let inst = velo_replay::default_decoder_for_venue(venue)
+            .unwrap()
+            .instrument()
+            .clone();
+        ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+        let id = inst.id();
+        let ts = get_atomic_clock_realtime().get_time_ns();
+        let fill = |account, key: &str, side, qty| {
+            OrderFilled::new(
+                ctx.trader_id,
+                StrategyId::from(format!("S-{key}").as_str()),
+                id,
+                ClientOrderId::from(key),
+                VenueOrderId::from(key),
+                account,
+                TradeId::from(key),
+                side,
+                OrderType::Limit,
+                Quantity::new(qty, inst.size_precision()),
+                Price::new(100.0, inst.price_precision()),
+                inst.quote_currency(),
+                LiquiditySide::Maker,
+                nautilus_core::UUID4::new(),
+                ts,
+                ts,
+                true,
+                Some(PositionId::from(key)),
+                None,
+                None,
+            )
+        };
+        let add = |account, key, side, qty| {
+            let pos = Position::new(&inst, fill(account, key, side, qty));
+            ctx.cache
+                .borrow_mut()
+                .add_position_without_order(&pos, OmsType::Netting)
+                .unwrap();
+        };
+        let query = Command::parse_repl("query positions").unwrap();
+        assert!(ctx.query_positions_from_cache(None).unwrap().is_empty());
+        add(
+            AccountId::from("HYPERLIQUID-OTHER"),
+            "1",
+            OrderSide::Buy,
+            9.0,
+        );
+        add(ctx.account_id, "2", OrderSide::Buy, 3.0);
+        assert!(ctx.verify_cached_positions(&[]).is_err());
+        ctx.verify_cached_positions(&[(id, Decimal::from(3), Decimal::from(100))])
+            .unwrap();
+        for scope in [None, Some(id.to_string())] {
+            let result = ctx
+                .execute_manual_command(&query, scope.as_deref())
+                .await
+                .unwrap();
+            let Some(ExchangeResult::PositionDetails(rows)) = result.exchange else {
+                panic!("expected live position details")
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].position.signed_decimal_qty, Decimal::from(3));
+        }
+        add(ctx.account_id, "3", OrderSide::Sell, 2.0);
+        assert_eq!(
+            ctx.query_positions_from_cache(Some(id)).unwrap()[0].signed_decimal_qty,
+            Decimal::ONE
+        );
+        ctx.risk_gate.set_reconcile_blocking(true);
+        assert_eq!(
+            ctx.execute_manual_command(&query, None)
+                .await
+                .unwrap_err()
+                .code,
+            "recovery_in_progress"
+        );
+        assert!(ctx.query_open_orders_from_cache(None).is_err());
+        assert!(ctx.query_account_from_cache().is_err());
+        ctx.risk_gate.set_reconcile_blocking(false);
+        let connection = OrderGate::new(velo_venues::OrderDenial::Disconnected);
+        let opening = OrderGate::new(velo_venues::OrderDenial::Recovering);
+        opening.bind_account_connection(&connection);
+        ctx.connection_gate = Some(connection.clone());
+        ctx.opening_gate = Some(opening.clone());
+        connection.open(connection.state().generation);
+        assert!(ctx.query_positions_from_cache(None).is_err());
+        opening.confirm_account_snapshot(connection.state().generation);
+        assert_eq!(ctx.query_positions_from_cache(None).unwrap().len(), 1);
+        connection.close();
+        assert!(ctx.query_positions_from_cache(None).is_err());
+        connection.open(connection.state().generation);
+        assert!(ctx.query_positions_from_cache(None).is_err());
+        opening.confirm_account_snapshot(connection.state().generation);
+        add(ctx.account_id, "4", OrderSide::Sell, 1.0);
+        assert!(ctx.query_positions_from_cache(None).unwrap().is_empty());
+        ctx.verify_cached_positions(&[]).unwrap();
+    });
+}
+
+#[test]
 fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
     let _live_node_guard = LIVE_NODE_TEST_LOCK
         .lock()

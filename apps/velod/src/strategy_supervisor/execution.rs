@@ -166,7 +166,7 @@ pub(super) async fn execute_strategy_query(
                     .map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id()))
                     .transpose()?;
                 Some(
-                    serde_json::to_value(slot.ctx.query_positions_from_cache(id))
+                    serde_json::to_value(slot.ctx.query_positions_from_cache(id)?)
                         .map_err(ser_err)?,
                 )
             }

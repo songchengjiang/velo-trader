@@ -989,6 +989,7 @@ impl DataClient for HyperliquidDataClient {
         let instruments = self
             .bootstrap_instruments()
             .await
+            .inspect_err(|e| log::error!("Hyperliquid market data bootstrap failed: {e:#}"))
             .context("failed to bootstrap instruments")?;
 
         for instrument in instruments {
@@ -1000,6 +1001,7 @@ impl DataClient for HyperliquidDataClient {
         let session_result = async {
             self.spawn_ws()
                 .await
+                .inspect_err(|e| log::error!("Hyperliquid market data WebSocket failed: {e:#}"))
                 .context("failed to spawn WebSocket client")?;
             self.spawn_stream_health_monitor()?;
             self.spawn_instrument_refresh()?;

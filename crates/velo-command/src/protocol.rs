@@ -115,6 +115,9 @@ pub struct DaemonInfo {
     pub max_order_modify_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_action_inflight: Option<usize>,
+    /// Live configuration: 0 is off, positive seconds require DMS. Older daemons omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dms_timeout_secs: Option<u64>,
 }
 
 impl DaemonInfo {

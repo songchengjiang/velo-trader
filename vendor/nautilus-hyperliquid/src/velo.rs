@@ -56,6 +56,9 @@ use crate::{
     },
 };
 
+/// Report the policy compiled into the adapter, regardless of the launch environment.
+pub const HYPERLIQUID_LOOPBACK_ONLY: bool = crate::ci_network::LOOPBACK_ONLY;
+
 /// Default shared in-flight WebSocket action window per Hyperliquid execution connection.
 pub const DEFAULT_WS_ACTION_LIMIT: usize = 64;
 

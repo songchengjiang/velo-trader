@@ -62,7 +62,13 @@ impl LiveNodeContext {
             .and_then(|a| a.balance_free(Some(currency)))
             .map(|m| m.as_decimal());
         let local = cache
-            .positions_open(None, Some(&instrument.id()), Some(&strategy_id), None, None)
+            .positions_open_refs(
+                Some(&self.primary_venue),
+                Some(&instrument.id()),
+                Some(&strategy_id),
+                Some(&self.account_id),
+                None,
+            )
             .into_iter()
             .find(|p| !p.quantity.is_zero())
             .map(|p| {

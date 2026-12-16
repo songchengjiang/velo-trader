@@ -48,6 +48,7 @@ pub fn write_daemon_status(out: &mut impl Write, info: &DaemonInfo) -> io::Resul
     opt_ln!(out, "max_order_submit_rate", &info.max_order_submit_rate);
     opt_ln!(out, "max_order_modify_rate", &info.max_order_modify_rate);
     opt_ln!(out, "ws_action_inflight", info.ws_action_inflight);
+    opt_ln!(out, "dms_timeout_secs", info.dms_timeout_secs);
     Ok(())
 }
 

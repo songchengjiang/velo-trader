@@ -247,7 +247,7 @@ pub struct StartArgs {
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     pub clear_risk_limits: bool,
 
-    /// Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, min 15; 0 disables).
+    /// Account-wide DMS is off by default (0). Set >=15 seconds to require confirmation before opening.
     #[arg(long, conflicts_with = "offline")]
     pub dms_timeout_secs: Option<u64>,
 
@@ -564,7 +564,7 @@ pub fn build_velod_args(spec: &StartArgs) -> Vec<String> {
     if spec.clear_risk_limits {
         args.push("--clear-risk-limits".to_owned());
     }
-    if let Some(secs) = spec.dms_timeout_secs {
+    if let Some(secs) = spec.dms_timeout_secs.or(spec.live.then_some(0)) {
         args.push("--dms-timeout-secs".to_owned());
         args.push(secs.to_string());
     }
@@ -705,6 +705,9 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
     backoff = INITIAL_BACKOFF;
     loop {
         if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
+            if strict {
+                check_daemon_compatibility(spec, &info)?;
+            }
             return Ok(info);
         }
         if let Some(status) = child.try_wait()? {
@@ -759,6 +762,17 @@ fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result
             format!(
                 "velod ({}) is already running with offline={} (pid={}). Stop it first with `velo stop --environment {}`.",
                 spec.environment, info.offline, info.pid, spec.environment
+            ),
+        ));
+    }
+    if spec.live && info.dms_timeout_secs != Some(spec.dms_timeout_secs.unwrap_or(0)) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Running velod ({}) does not match the requested --dms-timeout-secs {}. Check `velo status --environment {}` and restart the daemon to change DMS.",
+                spec.environment,
+                spec.dms_timeout_secs.unwrap_or(0),
+                spec.environment
             ),
         ));
     }
@@ -966,6 +980,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_dms_is_off_by_default_and_must_match_on_attach() {
+        let mut spec = auto_start_spec(Environment::Testnet);
+        spec.live = true;
+        let mut info: DaemonInfo = serde_json::from_value(serde_json::json!({
+            "pid": 42, "environment": "testnet", "execute_enabled": true,
+            "offline": false, "book_feed": "l2Book"
+        }))
+        .unwrap();
+        // A legacy daemon without a reported setting cannot confirm the requested mode.
+        assert!(check_daemon_compatibility(&spec, &info).is_err());
+        for requested in [None, Some(0), Some(15), Some(30)] {
+            spec.dms_timeout_secs = requested;
+            let args = build_velod_args(&spec);
+            let value = requested.unwrap_or(0);
+            assert!(
+                args.windows(2)
+                    .any(|a| a[0] == "--dms-timeout-secs" && a[1] == value.to_string())
+            );
+            for actual in [0, 15, 30] {
+                info.dms_timeout_secs = Some(actual);
+                assert_eq!(
+                    check_daemon_compatibility(&spec, &info).is_ok(),
+                    actual == value
+                );
+            }
+        }
+    }
+
+    #[test]
     fn start_args_passthrough_live_dms_and_reject_removed_flags() {
         let cmd = parse_control_command(
             None,
@@ -1040,6 +1083,7 @@ mod tests {
                             max_order_submit_rate: None,
                             max_order_modify_rate: None,
                             ws_action_inflight: None,
+                            dms_timeout_secs: None,
                         },
                     },
                     IpcRequest::Command(r) => Reply::CommandResult {

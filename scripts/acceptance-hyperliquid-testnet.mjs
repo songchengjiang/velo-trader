@@ -4,11 +4,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { hrtime } from "node:process";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify, parseArgs } from "node:util";
+import { promisify, parseArgs, parseEnv, stripVTControlCharacters } from "node:util";
+import { readMarket, runTestnet } from "./acceptance-hyperliquid-smoke.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exec = promisify(execFile);
@@ -31,12 +31,6 @@ const credentialKeys = Object.values(networks).flatMap((network) => network.cred
 const market = "BTC-USD-PERP.HYPERLIQUID";
 const closedStatuses = /filled$|cancell?ed$|rejected$/i;
 const twapTerminal = /^(terminated|finished|error|cancell?ed)$/i;
-const siblingCanceled = (status) => /^siblingfilledcancell?ed$/i.test(status ?? "");
-const cases = ["lifecycle", "twap", "protection"];
-const riskLimits = { maxOrderNotional: 20, maxMarketExposure: 25 };
-const marketOrderCeiling = 15;
-const mainnetOrderCeiling = 16;
-const mainnetRiskLimits = { maxOrderNotional: 14, maxMarketExposure: 21 };
 const identifier = (value) => {
   const text = String(value ?? "");
   return /^(?:[1-9][0-9]*|0x[0-9a-f]{32})$/i.test(text) ? text : null;
@@ -72,16 +66,17 @@ const { values: args } = isMainModule
       execute: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
       environment: { type: "string", default: "testnet" },
-      "bin-dir": { type: "string", default: join(repo, "target", "debug") },
-      "protection-wait-seconds": { type: "string", default: "180" },
-      case: { type: "string", default: "all" },
-      instrument: { type: "string" },
+      "bin-dir": { type: "string", default: join(process.env.CARGO_TARGET_DIR || join(repo, "target"), "debug") },
+      "env-file": { type: "string" },
+      "dms-timeout-secs": { type: "string" },
+      "read-only": { type: "boolean", default: false },
+      case: { type: "string" },
       "verify-evidence": { type: "string" },
     },
   })
   : { values: {} };
 function redact(text) {
-  return String(text).replace(/(?:0x)?(?:[a-f0-9]{64,}|[a-f0-9]{40})(?![a-f0-9])/gi, "[redacted]")
+  return stripVTControlCharacters(String(text)).replace(/(?:0x)?(?:[a-f0-9]{64,}|[a-f0-9]{40})(?![a-f0-9])/gi, "[redacted]")
     .replace(/[\x00-\x1f]/g, " ").slice(0, 700);
 }
 
@@ -91,15 +86,18 @@ function selectedNetwork() {
 }
 
 function readEnvironment(network, keys = network.credentials) {
-  const source = join(repo, network.envFile);
-  const lines = existsSync(source)
-    ? readFileSync(source, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/).reverse()
-    : [];
+  const source = args["env-file"] ? resolve(args["env-file"]) : join(repo, network.envFile);
+  if (args["env-file"]) assert(existsSync(source), "Specified environment file does not exist");
+  const file = existsSync(source) ? parseEnv(readFileSync(source, "utf8").replace(/^\uFEFF/, "")) : {};
+  // An explicit file selects a single profile, never mix its address with an inherited key.
+  const config = args["env-file"] ? file : { ...file, ...process.env };
+  if (network.name === "testnet") {
+    assert(!config.HYPERLIQUID_TESTNET_VAULT, "Use a dedicated testnet account without a vault");
+  }
   const env = {};
   for (const key of keys) {
-    const line = lines.find((row) => row.includes("=") && row.split("=", 1)[0].trim() === key);
-    const value = (process.env[key] ?? line?.slice(line.indexOf("=") + 1) ?? "").trim();
-    if (!value) throw new Error(`Configure ${key} for the authorized ${network.name} account`);
+    const value = config[key]?.trim();
+    if (!value) throw new Error("Missing " + key + " for " + network.name);
     env[key] = value;
   }
   return env;
@@ -152,9 +150,13 @@ export class Session {
 
   async start(extraArgs) {
     if (extraArgs !== undefined) this.startupArgs = [...extraArgs];
+    const live = this.startupArgs.includes("--live");
+    if (live) assert.equal(this.network.name, "testnet", "Testnet execution only");
     this.records = [];
     this.stdoutLines = 0;
     this.stderr = "";
+    this.metadataWarning = "";
+    this.dmsError = "";
     this.child = spawn(this.binary("velod"), [
       "--environment", this.network.name, "--shutdown-on-stdin-eof",
       ...this.startupArgs,
@@ -164,6 +166,7 @@ export class Session {
     this.child.stderr.setEncoding("utf8").on("data", (part) => {
       this.stderr = (this.stderr + part).slice(-2500);
     });
+    createInterface({ input: this.child.stderr }).on("line", (line) => this.captureDmsError(line));
     this.finished = once(this.child, "close").then(
       ([code, signal]) => { this.exit = processExit(code, signal); },
       (error) => { this.exit = error.message; },
@@ -171,23 +174,34 @@ export class Session {
     const lines = createInterface({ input: this.child.stdout });
     lines.on("line", (line) => {
       this.stdoutLines += 1;
-      try { this.records.push(nativeJson(line)); } catch { return; }
+      try { this.records.push(nativeJson(line)); } catch {
+        this.captureDmsError(line);
+        // Nautilus writes the per-request cause to stdout before the aggregate bootstrap error.
+        const warning = line.match(/Failed to load (?:Hyperliquid (?:perp|spot) metadata|allPerpMetas).*$/);
+        if (warning) this.metadataWarning = redact(warning[0]);
+        return;
+      }
       this.notify();
     });
     try {
-      await this.wait(0, (row) => row.event === "process_ready",
-        75_000, `${this.network.name} read-only startup`);
-      const connectStart = this.records.length;
-      const { stdout } = await exec(this.binary("velo"), [
-        "start", "--environment", this.network.name, "--connect", "-d",
-      ], { cwd: this.cwd, env: this.cliEnv, windowsHide: true, timeout: 50_000 });
-      assert.match(stdout, /\bmode=LIVE\b/, `${this.network.name} --connect did not activate execution`);
-      await this.wait(connectStart, (row) => row.event === `${this.network.name}_execution_ready`,
-        75_000, `${this.network.name} execution activation`);
+      const ready = await this.wait(0, (row) => row.event === "process_ready",
+        75_000, this.network.name + " startup");
+      assert.equal(ready.environment, this.network.name, "Wrong daemon environment");
+      if (live) {
+        await this.wait(0, (row) => row.event === "testnet_execution_ready",
+          10_000, "Testnet execution activation");
+      }
     } catch (error) {
       await this.stop();
       throw error;
     }
+  }
+
+  captureDmsError(line) {
+    const cause = stripVTControlCharacters(line).match(
+      /(?:DMS not confirmed, opening orders blocked until renewal|Scheduled cancellation refresh failed; the last deadline may expire): (.+)/,
+    )?.[1];
+    if (cause) this.dmsError = redact(cause);
   }
 
   notify() {
@@ -204,7 +218,10 @@ export class Session {
       const check = () => {
         const reply = this.records.slice(start).find(predicate);
         if (reply) settle(null, reply);
-        else if (this.exit) settle(new Error(`${label}: ${this.exit} ${redact(this.stderr)}`));
+        else if (this.exit) {
+          const cause = this.stderr.includes("no usable metadata") ? this.metadataWarning : "";
+          settle(new Error(`${label}: ${this.exit} ${cause} ${redact(this.stderr)}`));
+        }
       };
       const settle = (error, result) => {
         clearTimeout(timer);
@@ -225,14 +242,19 @@ export class Session {
     try {
       const instrument = selected ? ["--instrument", this.instrument] : [];
       output = await exec(this.binary("velo"), [
-        "--environment", this.network.name, ...instrument, expression,
+        "--no-autostart", "--environment", this.network.name, ...instrument, expression,
       ], { cwd: this.cwd, env: this.cliEnv, windowsHide: true, timeout: timeoutMs });
     } catch (error) {
       output = error;
       exitCode = typeof error.code === "number" ? error.code : -1;
     }
     const reply = await this.wait(start, (row) => ["command_result", "command_error"].includes(row.event),
-      4_000, expression);
+      4_000, expression).catch((error) => {
+      if (exitCode && output.stderr) {
+        throw new Error(`${expression}: CLI ${redact(output.stderr)} (${error.message})`, { cause: error });
+      }
+      throw error;
+    });
     if (reply.event === "command_error") {
       const error = new Error(`${expression}: ${reply.error.code}: ${redact(reply.error.message)}`);
       error.code = reply.error.code;
@@ -250,698 +272,151 @@ export class Session {
     return result.exchange.data;
   }
 
-  marketQuery(target, kind, { id, from, to } = {}) {
-    const command = ["query", target];
-    if (id !== undefined) command.push(id);
-    command.push("for", this.instrument);
-    if (from !== undefined) command.push("from", from);
-    if (to !== undefined) command.push("to", to);
-    return this.query(command.join(" "), kind, false);
-  }
-
   async stop() {
     if (!this.child || this.exit) return;
     this.child.stdin.end();
-    const timer = setTimeout(() => { if (!this.exit) this.child.kill(); }, 4_000);
+    const timer = setTimeout(() => { if (!this.exit) this.child.kill(); }, 20_000);
     try { await this.finished; } finally { clearTimeout(timer); }
+    assert.equal(this.exit, "exit 0", "Daemon did not shut down cleanly: " + this.exit);
   }
+}
+
+export function runMode(options) {
+  assert(Object.hasOwn(networks, options.environment), "Expected --environment testnet or mainnet");
+  assert(!(options.execute && options["read-only"]), "Choose either --read-only or --execute");
+  const dms = options["dms-timeout-secs"];
+  if (dms !== undefined) {
+    assert(options.execute && options.environment === "testnet", "DMS options require --execute on testnet");
+    assert(dms === "0" || (/^[1-9]\d*$/.test(dms) && Number.isSafeInteger(Number(dms)) && Number(dms) >= 15),
+      "Expected --dms-timeout-secs 0 or an integer >= 15");
+  }
+  if (options.execute) {
+    assert.equal(options.environment, "testnet", "This runner never sends mainnet orders");
+    const scenario = options.case ?? "lifecycle";
+    assert(["preflight", "all", "lifecycle", "risk", "roundtrip"].includes(scenario),
+      "Expected --case preflight, lifecycle, risk, roundtrip or all");
+    return scenario;
+  }
+  assert(!options.case, "--case requires --execute on testnet");
+  return "read-only";
+}
+
+const onlineBuildHint =
+  "In a local shell without VELO_CI_LOOPBACK_ONLY, run cargo build --locked -p velo-cli -p velod " +
+  "and use the resulting binaries (--bin-dir if needed).";
+
+export function requireOnlineBuild(info) {
+  if (info?.hyperliquid_loopback_only === true) {
+    throw new Error("velod was compiled with VELO_CI_LOOPBACK_ONLY. This binary cannot reach Hyperliquid. " +
+      onlineBuildHint);
+  }
+  if (info?.hyperliquid_loopback_only !== false) {
+    throw new Error("Cannot confirm the velod transport policy. " + onlineBuildHint);
+  }
+}
+
+async function daemonBuildInfo(session) {
+  try {
+    const { stdout } = await exec(session.binary("velod"), ["--build-info"],
+      { cwd: session.cwd, env: session.cliEnv, windowsHide: true, timeout: 10_000 });
+    return nativeJson(stdout);
+  } catch (error) {
+    throw new Error("Failed to read velod --build-info (" + (error.code ?? "invalid output") +
+      "). " + onlineBuildHint, { cause: error });
+  }
+}
+
+async function checkManagedCli(session) {
+  try {
+    await exec(session.binary("velo"), ["--no-autostart", "--version"],
+      { cwd: session.cwd, env: session.cliEnv, windowsHide: true, timeout: 10_000 });
+  } catch (error) {
+    throw new Error("velo must support --no-autostart for managed acceptance. " + onlineBuildHint,
+      { cause: error });
+  }
+}
+
+function childEnvironment(dataDir, binDir) {
+  // Do not propagate wallet settings, endpoint overrides or another daemon's namespace.
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(HYPERLIQUID_|VELO_)/i.test(key)));
+  return {
+    ...env,
+    VELO_DATA_DIR: dataDir,
+    VELO_IPC_NAMESPACE: "hl-check-" + randomUUID(),
+    VELO_ALIASES_FILE: join(dataDir, "aliases.json"),
+    VELO_RUNNER: join(binDir, process.platform === "win32" ? "velo-runner.exe" : "velo-runner"),
+  };
 }
 
 async function main() {
   const network = selectedNetwork();
-  const mainnet = network.name === "mainnet";
-  const limits = mainnet ? mainnetRiskLimits : riskLimits;
-  const timeout = Number(args["protection-wait-seconds"]);
-  assert(Number.isInteger(timeout) && timeout >= 1 && timeout <= 900, "Invalid protection wait");
-  assert(["all", ...cases, "risk", "market", "advanced", "position"].includes(args.case), "Unknown case");
-  if (mainnet) {
-    assert(["lifecycle", "risk", "market", "protection", "advanced", "position"].includes(args.case),
-      "Mainnet requires an explicit --case lifecycle, risk, market, protection, advanced, or position");
-  } else {
-    assert(!["advanced", "position"].includes(args.case),
-      "The advanced and position profiles require --environment mainnet");
-  }
-  if (args.case === "market") {
-    assert(args.instrument?.trim(), "--case market requires --instrument <symbol>");
-  } else {
-    assert(args.instrument === undefined, "--instrument applies to --case market");
-  }
-  const allowed = args.case === "all" ? cases : [args.case];
+  const scenario = runMode(args);
+  const binDir = resolve(args["bin-dir"]);
   const target = join(repo, "target");
   mkdirSync(target, { recursive: true });
   const cwd = mkdtempSync(join(target, network.evidencePrefix));
   const dataDir = join(cwd, "data");
-  mkdirSync(dataDir, { recursive: true });
-  const namespace = `hl-${network.name}-acceptance-${randomUUID()}`;
-  const namespaceHash = createHash("sha256").update(namespace).digest("hex").slice(0, 16);
-  const binDir = resolve(args["bin-dir"]);
-  const binName = (name) => join(binDir, process.platform === "win32" ? `${name}.exe` : name);
-  const env = {
-    ...process.env,
-    VELO_DATA_DIR: dataDir,
-    VELO_IPC_NAMESPACE: namespace,
-    VELO_ALIASES_FILE: join(dataDir, "aliases.json"),
-    VELO_RUNNER: binName("velo-runner"),
-  };
-  for (const key of credentialKeys) delete env[key];
-  Object.assign(env, readEnvironment(network));
-  const sep = process.platform === "win32" ? ";" : ":";
-  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-  env[pathKey] = [binDir, env[pathKey]].filter(Boolean).join(sep);
-
+  mkdirSync(dataDir);
+  const env = childEnvironment(dataDir, binDir);
+  const session = new Session(binDir, cwd, env, network);
   const evidencePath = join(cwd, "acceptance.json");
-  const session = new Session(binDir, cwd, env, network, args.instrument?.trim());
-  const [{ stdout: version }, { stdout: status }, cliHash, serviceHash, runnerHash] = await Promise.all([
-    exec("git", ["rev-parse", "HEAD"], { cwd: repo }),
-    exec("git", ["status", "--porcelain"], { cwd: repo }),
-    sha256(session.binary("velo")),
-    sha256(session.binary("velod")),
-    sha256(session.binary("velo-runner")),
-  ]);
-  const evidence = { environment: network.name, venue: "Hyperliquid", scenario: args.case,
-    instrument: args.case === "market" ? null : market,
-    revision: version.trim(), worktreeDirty: status.trim() !== "",
-    binarySha256: { velo: cliHash, velod: serviceHash, veloRunner: runnerHash },
-    startedAt: new Date().toISOString(), results: [] };
+  const evidence = { format: 2, environment: network.name, venue: "Hyperliquid", scenario,
+    instrument: market, startedAt: new Date().toISOString(), status: "running", results: [] };
   const save = () => writeFileSync(evidencePath, JSON.stringify(evidence, null, 2) + "\n");
-  const emit = (stage, fields) => {
+  const emit = (stage, fields = {}) => {
     const row = { stage, at: new Date().toISOString(), ...fields };
     evidence.results.push(row);
     save();
     console.log(JSON.stringify(row));
   };
-  save();
   console.log(JSON.stringify({ evidence: evidencePath }));
+  save();
   let interrupted = false;
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { interrupted = true; });
-
-  const guard = () => assert(!interrupted, "Interrupted");
-  async function snapshot() {
-    const positions = await session.marketQuery("positions", "position_details");
-    const active = await session.marketQuery("orders", "orders");
-    const twap = await session.query("query twap", "twap_history");
-    return {
-      positions: positions.map((row) => row.position ?? row).filter((row) => numeric(row.quantity) !== 0),
-      active,
-      twap,
-    };
-  }
-  const flat = (s) => s.positions.length === 0 && s.active.length === 0
-    && latestTwaps(s.twap).every((row) => twapTerminal.test(row.status));
-  // SQLite v3 intent DB lives under `<VELO_DATA_DIR>/state/velo-<env>.<ns_hash>.sqlite3`.
-  const journalPath = join(dataDir, "state", `velo-${network.name}.${namespaceHash}.sqlite3`);
-  async function recordedIntents(clientOrderIds = null) {
-    if (!existsSync(journalPath)) return [];
-    const { DatabaseSync } = await import("node:sqlite");
-    const database = new DatabaseSync(journalPath, { readOnly: true });
-    try {
-      if (Array.isArray(clientOrderIds)) {
-        if (!clientOrderIds.length) return [];
-        const stmt = database.prepare(
-          "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only "
-          + "FROM order_intents WHERE client_order_id = ?",
-        );
-        return clientOrderIds.flatMap((cid) => (cid ? stmt.all(cid) : []));
-      }
-      return database.prepare(
-        "SELECT client_order_id, cloid, instrument_id, side, qty, price, order_type, reduce_only "
-        + "FROM order_intents",
-      ).all();
-    } finally { database.close(); }
-  }
-
+  const interrupt = () => { interrupted = true; };
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, interrupt);
+  const guard = () => assert(!interrupted, "Interrupted; checking outstanding orders");
   try {
-    const mainnetExposureCeiling = ["advanced", "position"].includes(args.case) ? 32 : mainnetOrderCeiling;
-    const startupArgs = args.case === "market"
-      ? ["--max-order-notional", String(mainnet ? mainnetOrderCeiling : marketOrderCeiling)]
-      : allowed.includes("risk") ? [
-        "--max-order-notional", String(limits.maxOrderNotional),
-        "--max-market-exposure", String(limits.maxMarketExposure),
-      ] : mainnet ? [
-        "--max-order-notional", String(mainnetOrderCeiling),
-        "--max-market-exposure", String(mainnetExposureCeiling),
-      ] : [];
-    await session.start(startupArgs);
-    if (mainnet) {
-      const risk = await session.query("query risk", "risk_status", false);
-      const pending = await session.query("query pending", "pending_orders", false);
-      assert.equal(risk.paused, false, "The isolated mainnet execution is paused");
-      assert.equal(pending.total, 0, "The isolated mainnet ledger contains unresolved submissions");
-    }
-    if (args.case === "market") {
-      const instrument = await session.query("query instrument", "instrument");
-      assert(["spot", "perpetual"].includes(instrument.product)
-        && instrument.instrument.endsWith(".HYPERLIQUID"), "Select a standard perpetual or spot market");
-      session.instrument = instrument.instrument;
-      Object.assign(evidence, { instrument: instrument.instrument, venueSymbol: instrument.symbol,
-        product: instrument.product });
-      await acceptMarket(session, instrument, recordedIntents, env[network.credentials[1]], env, emit, guard);
-      return;
-    }
-    const baseline = await snapshot();
-    assert(flat(baseline), "Preflight requires flat BTC, no BTC orders and only terminal BTC TWAPs");
-    const instrument = await session.query("query instrument", "instrument");
-    assert.equal(instrument.instrument, market);
-    const sizeStep = String(instrument.size_increment);
-    const decimals = sizeStep.split(".")[1]?.length ?? 0;
-    const step = numeric(sizeStep);
-    assert(Number.isFinite(step) && step > 0, "BTC size increment unavailable");
-    const account = await session.marketQuery("balance", "account");
-    const balance = account.balances?.find((row) => row.currency === "USDC");
-    const requiredFree = mainnet ? mainnetExposureCeiling
-      : allowed.includes("twap") ? 125 : 30;
-    assert(numeric(balance?.free) >= requiredFree,
-      `Preflight free ${network.name} USDC is below the case ceiling`);
-    const status = await session.command("query status", false).catch((error) => ({ error: error.code }));
-    const pending = await session.command("query pending", false).catch((error) => ({ error: error.code }));
-    const statusData = status.result?.exchange?.data;
-    const pendingData = pending.result?.exchange?.data;
-    emit("preflight", { flat: true, sizeStep,
-      dbPath: journalPath,
-      status: statusData ? {
-        state: statusData.state ?? statusData.recovery_state,
-        connected: statusData.execution_connected,
-        pendingCount: statusData.pending_count,
-        nativeUnconfirmedCount: statusData.native_unconfirmed_count,
-        db: statusData.db ?? null,
-      } : status.error ?? null,
-      pending: Array.isArray(pendingData) ? pendingData.length
-        : pendingData?.orders?.length ?? pending.error ?? null });
-
-    function sizeFor(notional, price, cap) {
-      const quantity = (Math.ceil(notional / price / step) * step).toFixed(decimals);
-      assert(numeric(quantity) * price <= cap, "Minimum quantity exceeds test ceiling");
-      return quantity;
-    }
-
-    async function quote() {
-      const { result, exitCode } = await session.command("query quote");
-      assert.equal(exitCode, 0);
-      const tick = result.quote;
-      const bid = numeric(tick?.bid_price);
-      const ask = numeric(tick?.ask_price);
-      const age = Date.now() - Number(tick?.ts_event) / 1e6;
-      assert(bid > 0 && ask >= bid && age >= -3000 && age <= 15_000, "Stale or invalid BTC quote");
-      return { bid, ask };
-    }
-
-    for (const name of allowed) {
-      guard();
-      const before = await snapshot();
-      assert(flat(before), `Account is no longer flat before ${name}`);
-      const own = new Map();
-      let twapId;
-      let buySize = 0;
-      const caseStarted = Date.now() - 2_000;
-      const notes = {};
-      const expressions = [];
-      let twapAttempt;
-      let afterCleanup;
-      const monitor = async (resolveState, seconds, waitMs = 500) => {
-        const deadline = hrtime.bigint() + BigInt(seconds) * 1_000_000_000n;
-        do {
-          guard();
-          const result = await resolveState();
-          if (result) return result;
-          await sleep(waitMs);
-        } while (hrtime.bigint() < deadline);
-        return null;
+    const git = (cmd) => exec("git", cmd, { cwd: repo, env: session.cliEnv, windowsHide: true })
+      .then(({ stdout }) => stdout.trim()).catch(() => null);
+    const [revision, changes, cli, daemon] = await Promise.all([
+      git(["rev-parse", "HEAD"]), git(["status", "--porcelain", "--untracked-files=no"]),
+      sha256(session.binary("velo")), sha256(session.binary("velod")),
+    ]);
+    Object.assign(evidence, { revision, worktreeDirty: changes === null ? null : Boolean(changes),
+      binarySha256: { velo: cli, velod: daemon } });
+    // Probe the actual artifact before loading wallet configuration or making any venue call.
+    evidence.daemonBuild = await daemonBuildInfo(session);
+    requireOnlineBuild(evidence.daemonBuild);
+    await checkManagedCli(session);
+    emit("build", { version: evidence.daemonBuild.version, loopbackOnly: false });
+    if (args.execute) {
+      Object.assign(env, readEnvironment(network));
+      const user = env.HYPERLIQUID_ACCOUNT_ADDRESS;
+      assert(/^0x[a-fA-F0-9]{40}$/.test(user), "Invalid testnet account address");
+      const venue = {
+        get: (type) => venueInfo(network, JSON.stringify({ type, user }), env),
+        order: (id) => queryVenueOrderStatus({ network, user, expectedCoin: "BTC", id, env }),
       };
-      const accountAddress = env[network.credentials[1]];
-      const byId = (id) => queryVenueOrderStatus({
-        network, user: accountAddress, expectedCoin: "BTC", id, env,
-      });
-      const twaps = () => session.query("query twap", "twap_history");
-      const active = () => session.marketQuery("orders", "orders");
-      const remember = (value, role = "unknown") => {
-        const id = identifier(value);
-        if (id) own.set(id, role);
-        return id;
-      };
-      let error;
-      let passed = false;
-      try {
-        const { bid, ask } = await quote();
-        if (name === "risk") {
-          assert(existsSync(journalPath), "Risk acceptance requires the isolated order journal");
-          notes.rejections = [];
-          const riskState = async (paused, expression = "query risk") => {
-            const state = await session.query(expression, "risk_status", false);
-            assert.equal(state.paused, paused, `${expression}: unexpected pause state`);
-            assert.equal(numeric(state.max_order_notional), limits.maxOrderNotional);
-            assert.equal(numeric(state.max_market_exposure), limits.maxMarketExposure);
-            return state;
-          };
-          const venueIds = (rows) => rows.map((row) => {
-            const id = identifier(row.venue_order_id);
-            assert(id, "Venue query returned an invalid BTC order ID");
-            return id;
-          }).sort();
-          const historyIds = async () => venueIds(await session.marketQuery("history", "order_history"));
-          const rejectOrder = async (order, code) => {
-            const intentsBefore = (await recordedIntents()).length;
-            const openBefore = venueIds(await active());
-            const historyBefore = new Set(await historyIds());
-            expressions.push(order.expression);
-            await assert.rejects(() => session.command(order.expression), (failure) => {
-              assert.equal(failure.code, code);
-              assert(failure.exitCode > 0, "CLI must exit with an error for a denied order");
-              return true;
-            });
-            assert.equal((await recordedIntents()).length, intentsBefore,
-              `${code}: denied order created a submission intent`);
-            assert.deepEqual(venueIds(await active()), openBefore, `${code}: open orders changed`);
-            const extraIds = (await historyIds()).filter((id) => !historyBefore.has(id) && !own.has(id));
-            assert.deepEqual(extraIds, [], `${code}: unexpected venue order IDs in history`);
-            notes.rejections.push({ expression: order.expression, code, newIntents: 0, newVenueOrders: 0 });
-          };
-          const riskOrder = (offset, notional = mainnet ? 11 : 13, ceiling = mainnet ? 13 : 15) => {
-            const price = Math.floor(bid * 0.96) - offset;
-            assert(price > 0, "Invalid BTC risk scenario price");
-            const quantity = sizeFor(notional, price, ceiling);
-            return { quantity, price, expression: `limit buy ${quantity} at ${price} tif alo` };
-          };
-          const place = async (order, phase, { terminal = false, reduceOnly = false } = {}) => {
-            expressions.push(order.expression);
-            const receipt = await session.query(order.expression, "order");
-            const role = reduceOnly ? "cleanup" : "buy";
-            const oid = remember(receipt.venue_order_id, role);
-            assert(oid, "Missing accepted risk scenario order ID");
-            let journalCloid;
-            if (terminal) {
-              const matches = receipt.client_order_id
-                ? await recordedIntents([receipt.client_order_id])
-                : [];
-              assert(matches.length <= 1, `${phase}: journal contains duplicate client order IDs`);
-              journalCloid = remember(matches[0]?.cloid, role);
-              emit("risk_order_acknowledged", { phase, oid, cloid: journalCloid,
-                filledQuantity: receipt.filled_qty });
-            }
-            let lastObservation = null;
-            let lastQueryError = null;
-            const lookup = (id) => byId(id).catch((error) => {
-              lastQueryError = redact(error.message);
-              return null;
-            });
-            const row = await monitor(async () => {
-              for (const id of journalCloid ? [journalCloid, oid] : [oid]) {
-                const found = await lookup(id);
-                if (!found) continue;
-                const foundOid = identifier(found.order?.oid);
-                const foundCloid = identifier(found.order?.cloid);
-                lastObservation = { lookup: id, oid: foundOid, cloid: foundCloid, status: found.status };
-                assert.equal(foundOid, oid, `${phase}: venue lookup returned a different OID`);
-                if (foundCloid && journalCloid) {
-                  assert.equal(foundCloid, journalCloid, `${phase}: venue CLOID does not match the acknowledged intent`);
-                }
-                if ((foundCloid || journalCloid) && (!terminal || closedStatuses.test(found.status))) return found;
-              }
-              return null;
-            }, terminal ? 16 : 8);
-            assert(row, `${phase}: venue order status unavailable for ${oid}; last observation `
-              + `${JSON.stringify(lastObservation)}; last query error ${lastQueryError ?? "none"}`);
-            const cloid = remember(identifier(row.order.cloid) ?? journalCloid, role);
-            assert(cloid, "Missing accepted risk scenario CLOID");
-            if (!terminal) assert.equal(row.status, "open", "Risk scenario order did not rest");
-            assert.equal(row.order.reduceOnly === true, reduceOnly, `${phase}: unexpected reduce-only flag`);
-            assert.equal(row.order.side, reduceOnly ? "A" : "B", `${phase}: unexpected venue order side`);
-            const record = { phase, oid, cloid, price: order.price, quantity: order.quantity,
-              venueStatus: row.status, reduceOnly, side: row.order.side };
-            emit("risk_order_placed", record);
-            return record;
-          };
-          const cancel = async (order) => {
-            const receipt = await session.query(`cancel ${order.oid}`, "cancel");
-            assert.equal(identifier(receipt.order_id), order.oid);
-            const final = await monitor(async () => {
-              const row = await byId(order.cloid);
-              return /cancell?ed$/i.test(row?.status ?? "") ? row : null;
-            }, 10);
-            assert.equal(identifier(final?.order?.oid), order.oid,
-              "Risk scenario order cancellation was not confirmed");
-            buySize = Math.max(buySize, filledQuantity(final));
-            order.venueStatus = final.status;
-            assert.equal(filledQuantity(final), 0, "Risk scenario passive order unexpectedly filled");
-          };
-          notes.configured = await riskState(false);
-          await rejectOrder(mainnet ? riskOrder(0, 14.25, mainnetOrderCeiling) : riskOrder(0, 21, 28),
-            "risk_order_limit");
-          notes.orders = [await place(riskOrder(1), "before_halt")];
-          const first = notes.orders[0];
-          await rejectOrder(riskOrder(2), "risk_market_limit");
-
-          await riskState(true, "halt");
-          await session.stop();
-          await session.start();
-          notes.afterRestart = await riskState(true);
-          await rejectOrder(riskOrder(3), "risk_paused");
-          assert.deepEqual(venueIds(await active()), [first.oid], "Order was not queryable while halted");
-          await cancel(first);
-
-          notes.afterResume = await riskState(false, "resume");
-          const second = await place(riskOrder(4), "after_resume");
-          notes.orders.push(second);
-          await cancel(second);
-
-          assert(flat(await snapshot()), "BTC must be flat before the reduce-only scenario");
-          const { ask: entryAsk } = await quote();
-          const entryPrice = Math.ceil(entryAsk * 1.002);
-          const entryQuantity = sizeFor(mainnet ? 11 : 13, entryPrice,
-            mainnet ? limits.maxOrderNotional : 16);
-          const entry = await place({
-            price: entryPrice, quantity: entryQuantity,
-            expression: `limit buy ${entryQuantity} at ${entryPrice} tif ioc`,
-          }, "reduce_entry", { terminal: true });
-          notes.orders.push(entry);
-
-          const positionAndFills = async () => {
-            const current = await snapshot();
-            assert.equal(current.active.length, 0, "Unexpected BTC order before halted close");
-            assert(latestTwaps(current.twap).every((row) => twapTerminal.test(row.status)),
-              "Unexpected active BTC TWAP before halted close");
-            assert(current.positions.length <= 1, "Unexpected BTC position before halted close");
-            const fills = await session.marketQuery("fills", "fills", { from: caseStarted });
-            assert(fills.length < 50 && fills.every((fill) =>
-              identifier(fill.venue_order_id) === entry.oid
-              && String(fill.order_side).toLowerCase() === "buy" && numeric(fill.last_qty) > 0),
-            "Recent BTC fills were incomplete or did not belong to the scenario entry");
-            if (!fills.length || !current.positions.length) return null;
-            const [position] = current.positions;
-            assert(/^long$/i.test(position.position_side), "The attributed BTC position must be long");
-            const bought = fills.reduce((sum, fill) => sum + numeric(fill.last_qty), 0);
-            const held = numeric(position.quantity);
-            assert(held > 0 && held <= numeric(entryQuantity) + step / 10,
-              "BTC position exceeds the scenario entry size");
-            if (Math.abs(held - bought) >= step / 10) return null;
-            return { quantity: held.toFixed(decimals),
-              fillIds: fills.map((fill) => String(fill.trade_id)).sort() };
-          };
-          const attributable = await monitor(positionAndFills, 10);
-          assert(attributable, "No attributable BTC fill and position were confirmed for the IOC entry");
-          buySize = numeric(attributable.quantity);
-          notes.beforeHaltedClose = attributable;
-          notes.haltedForClose = await riskState(true, "halt");
-          assert.deepEqual(await positionAndFills(), attributable,
-            "BTC position or entry fills changed after halt");
-          const reduction = await place({
-            quantity: attributable.quantity, expression: `close ${attributable.quantity}`,
-          }, "halted_close", { terminal: true, reduceOnly: true });
-          notes.orders.push(reduction);
-          const closeFillIds = await monitor(async () => {
-            if (!flat(await snapshot())) return null;
-            const fills = await session.marketQuery("fills", "fills", { from: caseStarted });
-            assert(fills.length < 50 && fills.every((fill) =>
-              [entry.oid, reduction.oid].includes(identifier(fill.venue_order_id))),
-            "Recent BTC fills after close were incomplete or had unexpected order IDs");
-            const sells = fills.filter((fill) => identifier(fill.venue_order_id) === reduction.oid);
-            assert(sells.every((fill) =>
-              String(fill.order_side).toLowerCase() === "sell" && numeric(fill.last_qty) > 0),
-            "Unexpected side or size in the halted close fills");
-            const reduced = sells.reduce((sum, fill) => sum + numeric(fill.last_qty), 0);
-            return Math.abs(reduced - numeric(attributable.quantity)) < step / 10
-              ? sells.map((fill) => String(fill.trade_id)).sort() : null;
-          }, 10);
-          assert(closeFillIds, "Halted close did not confirm the attributed reduction and flat BTC");
-          await riskState(true);
-          notes.afterHaltedClose = { position: "0", openOrders: 0, activeTwaps: 0, closeFillIds };
-          passed = true;
-        } else if (name === "lifecycle") {
-          const price = Math.floor(bid * 0.96);
-          const quantity = sizeFor(mainnet ? 11 : 12, price, mainnet ? mainnetOrderCeiling : 30);
-          const expression = `limit buy ${quantity} at ${price} tif alo`;
-          expressions.push(expression);
-          const receipt = await session.query(expression, "order");
-          const oid = remember(receipt.venue_order_id, "buy");
-          assert(oid, "Missing lifecycle order ID");
-          const first = await monitor(async () => {
-            const row = await byId(oid);
-            return row?.order?.cloid ? row : null;
-          }, 8);
-          assert.equal(first?.status, "open", "Order did not rest on the venue");
-          const cloid = remember(first.order.cloid, "buy");
-          assert(cloid, "Missing lifecycle CLOID");
-          buySize = Math.max(buySize, filledQuantity(first));
-          await session.stop();
-          await session.start();
-          const recovered = await byId(cloid);
-          assert.equal(identifier(recovered?.order?.oid), oid, "Restart changed venue ID");
-          const open = await active();
-          assert.deepEqual(open.map((row) => identifier(row.venue_order_id)), [oid],
-            "Expected the same single open order after restart");
-          await session.query(`cancel ${oid}`, "cancel");
-          const final = await monitor(async () => {
-            const row = await byId(cloid);
-            return /cancell?ed$/i.test(row?.status ?? "") ? row : null;
-          }, 10);
-          assert(final, "Lifecycle cancel terminal status was not confirmed");
-          buySize = Math.max(buySize, filledQuantity(final));
-          Object.assign(notes, { oid, cloid, price, quantity, restarted: true, venueStatus: final.status });
-          passed = true;
-        } else if (name === "advanced") {
-          const { acceptAdvanced } = await import("./acceptance-hyperliquid-advanced.mjs");
-          await acceptAdvanced({ session, instrument, quote, sizeFor, expressions, remember, monitor,
-            byId, active, notes, emit });
-          passed = true;
-        } else if (name === "position") {
-          const { acceptPosition } = await import("./acceptance-hyperliquid-position.mjs");
-          await acceptPosition({ session, instrument, quote, sizeFor, expressions, remember, monitor,
-            byId, active, notes, emit, snapshot, flat, caseStarted, decimals, step, recordedIntents,
-            setTwapId: (id) => { twapId = identifier(id); },
-            deferTwapRecovery: (attempt) => { twapAttempt = attempt; },
-            deferCleanup: (action) => { afterCleanup = action; } });
-          passed = true;
-        } else if (name === "twap") {
-          const quantity = sizeFor(105, ask, 125);
-          twapAttempt = { quantity, earliest: Date.now() - 1000,
-            baseline: new Set(before.twap.map((row) => identifier(row.twap_id))) };
-          const reply = await session.query(`twap buy ${quantity} over 5`, "twap_placed");
-          twapId = identifier(reply.twap_id);
-          assert(twapId, "Missing TWAP ID");
-          Object.assign(notes, { twapId, quantity, accepted: true });
-          emit("twap_accepted", notes);
-          const cancel = await session.query(`cancel twap ${twapId}`, "twap_cancel");
-          assert.equal(identifier(cancel.twap_id), twapId);
-          const final = await monitor(async () =>
-            (await twaps()).find((row) => identifier(row.twap_id) === twapId && twapTerminal.test(row.status)), 14);
-          assert(final, "TWAP ID did not appear with terminal history");
-          buySize = numeric(final.executed_size);
-          Object.assign(notes, { venueStatus: final.status, executed: final.executed_size });
-          assert(/terminat|cancel/i.test(final.status), "TWAP terminal state did not indicate cancellation");
-          passed = true;
-        } else {
-          // Use a marketable GTC entry to exercise the actual native linked group.
-          const mark = await btcMark(network, env);
-          const { ask } = await quote();
-          const price = Math.ceil(ask * 1.0002);
-          const quantity = sizeFor(mainnet ? 11 : 12, price, mainnet ? mainnetOrderCeiling : 30);
-          const sl = Math.floor(Math.min(mark, price) * 0.9997);
-          const tp = Math.ceil(Math.max(mark, price) * 1.0003);
-          assert(sl > 0 && sl < price && tp > price, "Invalid protection levels");
-          const expression = `limit buy ${quantity} at ${price} sl ${sl} tp ${tp}`;
-          expressions.push(expression);
-          const response = await session.command(expression);
-          assert.equal(response.result.exchange?.kind, "protected_entry");
-          const receipt = response.result.exchange.data;
-          const entryId = remember(receipt.entry_cloid, "buy");
-          remember(receipt.entry?.venue_order_id, "buy");
-          buySize = numeric(receipt.entry?.filled_qty) || 0;
-          const legs = receipt.legs.map((leg) => {
-            remember(leg.order?.venue_order_id, leg.kind);
-            return { kind: leg.kind, cloid: remember(leg.cloid, leg.kind),
-              state: leg.state, trigger: leg.trigger_price };
-          });
-          Object.assign(notes, { entryId, entryOid: identifier(receipt.entry?.venue_order_id),
-            price, quantity, mark, sl, tp, legs });
-          emit("protection_placed", notes);
-          assert(entryId && legs.length === 2 && legs.every((leg) => leg.cloid),
-            "Native bracket receipt lacks linked orders");
-          const filled = await monitor(async () => {
-            const entry = await byId(entryId);
-            buySize = Math.max(buySize, filledQuantity(entry));
-            return entry?.status === "filled" ? entry : null;
-          }, 20);
-          assert(filled, "Native bracket parent did not fully fill during entry window");
-          notes.entryStatus = filled.status;
-          const terminal = await monitor(async () => {
-            const states = [];
-            for (const leg of legs) {
-              const row = await byId(leg.cloid);
-              remember(row?.order?.oid, leg.kind);
-              states.push({ ...leg, oid: identifier(row?.order?.oid), status: row?.status ?? "unconfirmed" });
-            }
-            notes.lastStates = states;
-            const sibling = states.find((row) => siblingCanceled(row.status));
-            const triggered = states.find((row) => row.kind !== sibling?.kind);
-            if (!sibling || !triggered) return null;
-            if (triggered.status === "filled") return { triggered, sibling };
-            if (triggered.status !== "triggered" || !triggered.oid) return null;
-            const fills = await session.marketQuery("fills", "fills", { from: caseStarted });
-            const matching = fills.filter((fill) => identifier(fill.venue_order_id) === triggered.oid
-              && String(fill.order_side).toLowerCase() === "sell");
-            const executed = matching.reduce((quantity, fill) => quantity + numeric(fill.last_qty), 0);
-            return Math.abs(executed - numeric(quantity)) < step / 10
-              ? { triggered, sibling, fillIds: matching.map((fill) => fill.trade_id) }
-              : null;
-          }, timeout, 2_000);
-          if (terminal) {
-            Object.assign(notes, terminal);
-            passed = true;
-          } else {
-            notes.reason = "Natural market movement did not produce a confirmed fill and sibling cancellation in the window";
-          }
-        }
-      } catch (failure) {
-        error = failure;
-      }
-
-      const prepareCancellation = async () => {
-        if (!twapId && twapAttempt) {
-          const side = String(twapAttempt.side ?? "buy").toLowerCase();
-          const candidates = (await twaps()).filter((row) => {
-            const id = identifier(row.twap_id);
-            return id && !twapAttempt.baseline.has(id) && String(row.side).toLowerCase() === side
-              && row.reduce_only === (twapAttempt.reduceOnly ?? false)
-              && numeric(row.size) === numeric(twapAttempt.quantity)
-              && Number(row.ts_ms) >= twapAttempt.earliest && row.minutes === (twapAttempt.minutes ?? 5);
-          });
-          assert(candidates.length <= 1, "Cannot uniquely attribute a TWAP to this run");
-          twapId = identifier(candidates[0]?.twap_id);
-          if (mainnet) assert(twapId, "Cannot verify a terminal mainnet TWAP without its venue ID");
-        }
-        if (twapId) {
-          let final = (await twaps()).find((row) => identifier(row.twap_id) === twapId
-            && twapTerminal.test(row.status));
-          if (!final) {
-            await session.command(`cancel twap ${twapId}`).catch(() => {});
-            for (let attempt = 0; attempt < 5 && !final; attempt++) {
-              await sleep(700);
-              final = (await twaps()).find((row) => identifier(row.twap_id) === twapId
-                && twapTerminal.test(row.status));
-            }
-          }
-          assert(final, `Unconfirmed TWAP termination for ${twapId}`);
-          if (twapAttempt && !twapAttempt.reduceOnly) buySize = Math.max(buySize, numeric(final.executed_size));
-        }
-        const dormantProtection = new Set();
-        const linked = notes.advanced?.find((stage) => stage.phase === "linked_protection");
-        if (mainnet && linked) {
-          const entry = await byId(linked.entry.cloid);
-          if (identifier(entry?.order?.oid) === linked.entry.oid
-            && /cancell?ed$/i.test(entry.status) && numeric(entry.order.origSz) > 0
-            && numeric(entry.order.sz) === numeric(entry.order.origSz)) {
-            for (const leg of linked.legs) {
-              if (leg.state === "waiting_for_fill" && leg.afterCancel === "not_found") {
-                dormantProtection.add(leg.cloid);
-              }
-            }
-          }
-        }
-        return dormantProtection;
-      };
-
-      try {
-        const { ownedVenueIds, ownedBuys, unconfirmed, neverActivated, errors: cleanupErrors } =
-          await recoverCaseOwnedOrders({
-            mainnet,
-            caseName: name,
-            recordedIntents,
-            own,
-            twapId,
-            twapAttempt,
-            prepareCancellation,
-            byId,
-            session,
-            network,
-            user: accountAddress,
-            coin: "BTC",
-            env,
-          });
-        buySize = Math.max(buySize, Array.from(ownedBuys.values()).reduce((total, fill) => total + fill, 0));
-        const cleanupSnapshot = async () => {
-          if (!session.child || session.exit) await session.start();
-          return snapshot();
-        };
-        let settled = await cleanupSnapshot();
-        assert.equal(settled.active.length, 0, "An open BTC order remains after exact-ID cancellation");
-        assert(latestTwaps(settled.twap).every((row) => twapTerminal.test(row.status)),
-          "An unclear or active BTC TWAP remains");
-        if (mainnet) {
-          assert.equal(unconfirmed.length, 0, `Unconfirmed terminal state for ${unconfirmed.join(", ")}`);
-          assert.equal(
-            cleanupErrors.length,
-            0,
-            `Venue orderStatus lookup failed during cleanup: ${cleanupErrors.map((e) => `${e.id}: ${e.error}`).join("; ")}`,
-          );
-        }
-        if (settled.positions.length > 0 && twapId) {
-          const slices = await venueInfo(network, JSON.stringify({
-            type: "userTwapSliceFills", user: accountAddress,
-          }), env);
-          for (const { twapId: parentId, fill } of slices) {
-            const id = identifier(fill?.oid);
-            if (identifier(parentId) === twapId && fill?.coin === "BTC" && id) ownedVenueIds.add(id);
-          }
-        }
-        for (let attempt = 0; settled.positions.length > 0 && attempt < 3; attempt++) {
-          assert.equal(settled.positions.length, 1, "Unattributed position shape");
-          const [position] = settled.positions;
-          const quantity = numeric(position.quantity);
-          assert(/long/i.test(position.position_side) && quantity <= buySize + step / 10 && quantity > 0,
-            "Residual position exceeds the verified quantity from this run");
-          const fills = await session.marketQuery("fills", "fills", { from: caseStarted });
-          assert(fills.length < 50 && fills.every((fill) => ownedVenueIds.has(identifier(fill.venue_order_id))),
-            "Residual position includes unverified or incomplete fill history; no cleanup trade was sent");
-          const ownedNet = fills.reduce((total, fill) => {
-            const direction = String(fill.order_side).toLowerCase();
-            assert(["buy", "sell"].includes(direction) && numeric(fill.last_qty) > 0, "Invalid fill in cleanup evidence");
-            return total + (direction === "buy" ? 1 : -1) * numeric(fill.last_qty);
-          }, 0);
-          assert(Math.abs(ownedNet - quantity) < step / 10,
-            "Residual position does not match the fills from this run; no cleanup trade was sent");
-          const expression = `sell ${quantity.toFixed(decimals)} slippage 50bps reduce`;
-          const prior = mainnet ? new Set((await recordedIntents()).map((intent) => intent.cloid)) : null;
-          let cleanupOrder;
-          try {
-            cleanupOrder = await session.query(expression, "order");
-          } catch (error) {
-            if (!mainnet || error.code !== "order_outcome_unknown") throw error;
-          }
-          const cleanupId = remember(cleanupOrder?.venue_order_id, "cleanup");
-          if (cleanupId) ownedVenueIds.add(cleanupId);
-          if (mainnet) {
-            const { oid } = await confirmMainnetCleanupOrder({
-              cleanupId,
-              priorCloids: prior,
-              recordedIntents,
-              remember,
-              byId,
-            });
-            ownedVenueIds.add(oid);
-          }
-          await sleep(500);
-          settled = await cleanupSnapshot();
-        }
-        assert(flat(settled), "Final BTC state is not flat");
-        assert.equal(unconfirmed.length, 0, `Unconfirmed terminal state for ${unconfirmed.join(", ")}`);
-        if (afterCleanup) await afterCleanup();
-        notes.cleanup = { flat: true, openOrders: 0, activeTwaps: 0, orderIds: [...own.keys()], twapId,
-          ...(neverActivated.length ? { neverActivated } : {}) };
-      } catch (failure) {
-        notes.cleanup = { flat: false, error: redact(failure.message), orderIds: [...own.keys()], twapId };
-        error = error ? new Error(`${error.message}; cleanup: ${failure.message}`) : failure;
-      }
-      const status = error ? "failed" : passed ? "passed" : "incomplete";
-      emit(name, { status, ...notes, ...(error ? { error: redact(error.message) } : {}) });
-      if (error) throw error;
-      if (!passed) process.exitCode = 2;
+      await runTestnet({ session, venue, scenario, emit, guard, dmsTimeout: args["dms-timeout-secs"] });
+    } else {
+      await session.start();
+      emit("public_quote", await readMarket(session));
     }
+    guard();
+    await session.stop();
+    evidence.status = "passed";
   } catch (error) {
+    evidence.status = "failed";
     emit("run_error", { error: redact(error.message) });
     throw error;
   } finally {
-    await session.stop();
-    evidence.finishedAt = new Date().toISOString();
-    save();
+    try { await session.stop(); } finally {
+      for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, interrupt);
+      evidence.finishedAt = new Date().toISOString();
+      save();
+      console.log(JSON.stringify({ status: evidence.status, evidence: evidencePath }));
+    }
   }
 }
 
@@ -962,116 +437,6 @@ function balanceOf(rows, currency, key = "currency") {
   const total = numeric(matching[0]?.total ?? 0);
   assert(Number.isFinite(total) && total >= 0, `Invalid ${currency} balance`);
   return total;
-}
-
-function passiveMarketOrder(instrument, bid, targetNotional, ceiling) {
-  const target = bid * 0.96;
-  const priceStep = Math.max(numeric(instrument.price_increment),
-    10 ** Math.min(0, Math.floor(Math.log10(target)) - 4));
-  const sizeStep = numeric(instrument.size_increment);
-  assert(Number.isFinite(priceStep) && priceStep > 0 && Number.isFinite(sizeStep) && sizeStep > 0,
-    "Selected market is missing valid price or size increments");
-  const price = (Math.floor(target / priceStep) * priceStep)
-    .toFixed(Math.max(0, -Math.round(Math.log10(priceStep))));
-  assert(numeric(price) > 0 && numeric(price) < bid, "Cannot set a passive price on the selected market");
-  const quantity = (Math.ceil(targetNotional / numeric(price) / sizeStep) * sizeStep)
-    .toFixed(Math.max(0, -Math.round(Math.log10(sizeStep))));
-  const notional = numeric(quantity) * numeric(price);
-  assert(notional >= targetNotional - 0.01 && notional <= ceiling,
-    "Minimum quantity exceeds the market test ceiling");
-  return { price, quantity, notional, expression: `limit buy ${quantity} at ${price} tif alo` };
-}
-
-async function acceptMarket(session, instrument, recordedIntents, accountAddress, env, emit, guard) {
-  const { network } = session;
-  const mainnet = network.name === "mainnet";
-  const ceiling = mainnet ? mainnetOrderCeiling : marketOrderCeiling;
-  const base = instrument.product === "spot"
-    ? await spotBaseCurrency(network, instrument.instrument, instrument.symbol, env) : null;
-  const snapshot = async () => {
-    const orders = await session.marketQuery("orders", "orders");
-    const twaps = await session.query("query twap", "twap_history");
-    const { balances } = await session.marketQuery("balance", "account");
-    const cash = balances.find((row) => row.currency === "USDC");
-    const exposure = base ? { baseCurrency: base, baseTotal: balanceOf(balances, base),
-      quoteTotal: balanceOf(balances, "USDC") } : {
-      positions: (await session.marketQuery("positions", "position_details"))
-        .map((row) => row.position ?? row).filter((row) => numeric(row.quantity) !== 0)
-        .map((row) => ({ side: row.position_side, quantity: row.quantity })),
-    };
-    return { openOrders: orders.map((row) => identifier(row.venue_order_id)),
-      activeTwaps: latestTwaps(twaps).filter((row) => !twapTerminal.test(row.status)).length,
-      quoteFree: numeric(cash?.free ?? 0), exposure };
-  };
-  const byId = (id) => queryVenueOrderStatus({
-    network, user: accountAddress, expectedCoin: instrument.symbol, id, env,
-  });
-  const waitFor = async (id, predicate) => {
-    const deadline = Date.now() + 8_000;
-    do {
-      const row = await byId(id);
-      if (row && predicate(row)) return row;
-      await sleep(500);
-    } while (Date.now() < deadline);
-    return null;
-  };
-  const before = await snapshot();
-  assert(before.openOrders.length === 0 && before.activeTwaps === 0
-    && (before.exposure.positions?.length ?? 0) === 0,
-    "Preflight requires a clean selected market");
-  assert(before.quoteFree >= ceiling, `Insufficient free ${network.name} USDC in the selected account mode`);
-  const { result, exitCode } = await session.command("query quote");
-  const tick = result.quote;
-  const bid = numeric(tick?.bid_price);
-  const ask = numeric(tick?.ask_price);
-  const age = Date.now() - Number(tick?.ts_event) / 1e6;
-  assert(exitCode === 0 && tick?.instrument_id === instrument.instrument
-    && bid > 0 && ask >= bid && age >= -3000 && age <= 15_000, "Stale, invalid, or mismatched market quote");
-  const { expression, ...pricing } = passiveMarketOrder(instrument, bid, mainnet ? 11 : 12, ceiling);
-  emit("market_preflight", { before, ...pricing, bid, ask });
-  const notes = { ...pricing, before };
-  let failure;
-  guard();
-  try {
-    const receipt = await session.query(expression, "order");
-    assert.equal(receipt.instrument_id, instrument.instrument);
-    notes.oid = identifier(receipt.venue_order_id);
-    assert(/^\d+$/.test(notes.oid), "Missing venue order ID");
-    const resting = await waitFor(notes.oid, (row) => Boolean(row.order.cloid));
-    notes.cloid = identifier(resting?.order.cloid);
-    assert(notes.cloid?.startsWith("0x"), "Missing venue CLOID");
-    assert.equal(resting.status, "open", "The passive order did not rest");
-    assert.equal(numeric(resting.order.origSz), numeric(pricing.quantity));
-    assert.equal(numeric(resting.order.limitPx), numeric(pricing.price));
-    assert.equal(identifier((await byId(notes.cloid))?.order.oid), notes.oid,
-      "CLOID lookup returned a different order");
-    emit("market_order_placed", { oid: notes.oid, cloid: notes.cloid, ...pricing });
-  } catch (error) { failure = error; }
-
-  try {
-    await recoverAndCancelMarketOrder({
-      notes,
-      recordedIntents,
-      session,
-      byId,
-      waitFor,
-      snapshot,
-      before,
-      network,
-      user: accountAddress,
-      coin: instrument.symbol,
-      env,
-    });
-  } catch (error) {
-    failure = failure ? new Error(`${failure.message}; cleanup: ${error.message}`) : error;
-  }
-  if (failure && !notes.after && !session.exit) {
-    try { notes.after = await snapshot(); }
-    catch (error) { notes.snapshotError = redact(error.message); }
-  }
-  emit("market", { status: failure ? "failed" : "passed", ...notes,
-    ...(failure ? { error: redact(failure.message) } : {}) });
-  if (failure) throw failure;
 }
 
 export function resolveVenueInfoUrl(network, envObj = process.env) {
@@ -1105,6 +470,7 @@ export function resolveVenueInfoUrl(network, envObj = process.env) {
 export async function venueInfo(network, body, envObj = process.env) {
   const response = await fetch(resolveVenueInfoUrl(network, envObj), {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     body,
     signal: AbortSignal.timeout(7_000),
@@ -1191,7 +557,7 @@ export async function recoverCaseOwnedOrders({
   coin,
   env,
 }) {
-  // A dropped CLI reply may still leave an order intent in this run's isolated SQLite v3 journal.
+  // Compatibility for historical intent snapshots. The current runner does not use an intent store.
   const cloidToClientId = new Map();
   const terminalRequired = new Set();
   for (const intent of await recordedIntents()) {
@@ -1401,18 +767,14 @@ export async function confirmMainnetCleanupOrder({
   return { oid, cloid, row };
 }
 
-async function btcMark(network, envObj = process.env) {
-  const [meta, contexts] = await venueInfo(network, JSON.stringify({ type: "metaAndAssetCtxs" }), envObj);
-  const index = meta.universe.findIndex((asset) => asset.name === "BTC");
-  const mark = numeric(contexts[index]?.markPx);
-  assert(mark > 0 && Number.isFinite(mark), `${network.name} BTC mark price is unavailable`);
-  return mark;
-}
-
 async function verifyEvidence() {
   assert(!args.execute, "Choose either live acceptance or read-only verification");
   const network = selectedNetwork();
   const evidence = nativeJson(readFileSync(resolve(args["verify-evidence"]), "utf8"));
+  if (evidence.format === 2) {
+    assert(evidence.status === "passed" && network.name === "testnet"
+      && !["read-only", "preflight"].includes(evidence.scenario), "Expected a completed testnet trading run");
+  }
   const scoped = evidence.scenario === "market";
   const coin = scoped ? evidence.venueSymbol : "BTC";
   assert(evidence.environment === network.name && (scoped
@@ -1448,7 +810,7 @@ async function verifyEvidence() {
     if (item.stage === "lifecycle" && item.oid && ["passed", "canceled"].includes(item.status)) {
       await appendOrd("limit", item.oid, item.venueStatus ?? "canceled", item.quantity);
     }
-    if (["risk", "advanced", "position"].includes(item.stage) && item.status === "passed") {
+    if (["risk", "advanced", "position", "roundtrip"].includes(item.stage) && item.status === "passed") {
       for (const order of item.orders ?? []) {
         const row = await orderStatus(order.oid);
         const observed = row?.status ?? "unknown";
@@ -1519,30 +881,27 @@ async function verifyEvidence() {
 }
 
 if (isMainModule) {
-  if (args.help || (!args.execute && !args["verify-evidence"])) {
-    console.log(
-      "Phase 1 Hyperliquid Online Regression Runner (live connection + isolated SQLite v3 state)\n" +
-      "Note: `velod` starts read-only by default (no `--execute` flag on `velo`/`velod`); this runner\n" +
-      "activates live execution via `velo start --connect -d` and stores its v3 SQLite DB under `<VELO_DATA_DIR>/state/`.\n\n" +
-      "Usage:\n" +
-      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--bin-dir <path>] " +
-      "[--case all|lifecycle|twap|protection|risk] [--protection-wait-seconds <1..900>]\n" +
-      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute --case market --instrument <symbol> [--bin-dir <path>]\n" +
-      "  node scripts/acceptance-hyperliquid-testnet.mjs --environment mainnet --execute " +
-      "--case lifecycle|risk|market|protection|advanced|position [--instrument <symbol>] [--bin-dir <path>]\n" +
-      "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json> [--environment testnet|mainnet]\n\n" +
-      "The default environment is testnet. The risk scenario runs separately from all.\n" +
-      "Phase 1 Testnet Regression Checklist (requires Owner credentials & authorized test window):\n" +
-      "  1. `--case all` (lifecycle restart/reconcile + native twap + linked protection)\n" +
-      "  2. `--case risk` (notional/exposure caps + halt/resume persistence + reduce-only close)\n" +
-      "  3. `--case market --instrument ETH` / `--instrument HYPE/USDC` (multi-market routing)\n" +
-      "  4. `--verify-evidence <acceptance.json>` (independent public Hyperliquid info verification)",
-    );
-    process.exitCode = args.help ? 0 : 1;
+  if (args.help) {
+    console.log([
+      "Hyperliquid BTC perpetual acceptance. Default: public quotes only, no wallet.",
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --read-only [--environment testnet|mainnet]",
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--case preflight|lifecycle|risk|roundtrip|all]",
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json>",
+      "Options: --bin-dir <directory> --env-file <file>",
+      "--execute uses a dedicated, flat testnet account. The default lifecycle places a post-only order.",
+    "preflight checks recovery, open orders and positions without submitting orders. If enabled, DMS applies to the whole account.",
+      "Testnet DMS is off by default (0). Set --dms-timeout-secs >=15 to require venue confirmation.",
+      "roundtrip and all also request a BTC IOC fill and a reduce-only close. No mainnet execution.",
+    ].join("\n"));
   } else {
-    await (args["verify-evidence"] ? verifyEvidence() : main()).catch((error) => {
+    try {
+      if (process.env.VELO_CI_LOOPBACK_ONLY !== undefined) {
+        throw new Error("This shell has VELO_CI_LOOPBACK_ONLY set. Use a separate local shell for online acceptance.");
+      }
+      await (args["verify-evidence"] ? verifyEvidence() : main());
+    } catch (error) {
       console.error(redact(error.message));
       process.exitCode = 1;
-    });
+    }
   }
 }

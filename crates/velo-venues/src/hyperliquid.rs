@@ -26,7 +26,7 @@ use nautilus_hyperliquid::{
         error::Error as HyperliquidError,
         models::{
             ClearinghouseState, HyperliquidExchangeAction, HyperliquidExchangeCancelOrderRequest,
-            HyperliquidExchangeResponse, RESPONSE_STATUS_OK,
+            HyperliquidExchangeResponse, PerpDex, RESPONSE_STATUS_OK,
         },
         parse::parse_position_status_report,
         query::{ActiveAssetDataParams, InfoRequest, InfoRequestParams, UserTimeRangeParams},
@@ -62,7 +62,8 @@ use crate::{
     error::{VenueError, VenueResult},
 };
 
-pub const DEFAULT_DMS_TIMEOUT_SECS: u64 = 30;
+/// Zero disables scheduleCancel. A positive timeout requires venue confirmation.
+pub const DEFAULT_DMS_TIMEOUT_SECS: u64 = 0;
 pub const MIN_DMS_TIMEOUT_SECS: u64 = 15;
 
 const MAX_DEX_QUERY_CONCURRENCY: usize = 16;
@@ -104,7 +105,7 @@ impl Default for HyperliquidLiveOptions {
             normalize_prices: false,
             include_builder_attribution: false,
             auto_open_recovery_on_connect: false,
-            scheduled_cancel_timeout_secs: Some(DEFAULT_DMS_TIMEOUT_SECS),
+            scheduled_cancel_timeout_secs: None,
             default_order_ttl_ms: None,
         }
     }
@@ -230,7 +231,9 @@ impl HyperliquidAdapter {
                 .normalize_prices(opts.normalize_prices)
                 .include_builder_attribution(opts.include_builder_attribution)
                 .ws_post_timeout_secs(opts.ws_post_timeout_secs)
-                .maybe_scheduled_cancel_timeout_secs(opts.scheduled_cancel_timeout_secs)
+                .maybe_scheduled_cancel_timeout_secs(
+                    opts.scheduled_cancel_timeout_secs.filter(|&s| s != 0),
+                )
                 .maybe_account_address(creds.account_address.clone())
                 .maybe_vault_address(creds.vault_address.clone())
                 .maybe_base_url_http(opts.base_url_http.clone())
@@ -652,6 +655,131 @@ impl HyperliquidAdapter {
             )));
         }
         Ok(snapshot.positions)
+    }
+
+    /// Read the account, resolving only coins actually present in orders or positions.
+    /// The default frontendOpenOrders response also covers spot. Named DEXes need
+    /// their own explicit snapshots even if the account has no recent activity.
+    pub async fn query_recovery_snapshot(
+        &self,
+    ) -> VenueResult<(Vec<VenueOpenOrder>, Vec<VenuePositionDetails>)> {
+        let handle = self.require_exec_handle()?;
+        let request = InfoRequest::perp_dexs();
+        let (directory, default_orders) = tokio::try_join!(
+            handle.send_info_request_raw(&request),
+            handle.frontend_open_orders(None),
+        )
+        .map_err(map_transport_error)?;
+        let directory: Vec<Option<PerpDex>> = serde_json::from_value(directory)
+            .map_err(|_| invalid_snapshot("Invalid perpDexs directory"))?;
+        if !matches!(directory.first(), Some(None)) {
+            return Err(invalid_snapshot("Missing default DEX in perpDexs"));
+        }
+        let mut dexes = BTreeSet::from([None]);
+        for dex in directory.into_iter().flatten() {
+            if dex.name.trim().is_empty() || !dexes.insert(Some(dex.name)) {
+                return Err(invalid_snapshot("Empty or duplicate perpDexs name"));
+            }
+        }
+        let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
+        let (mut orders, mut states) = handle
+            .ws_client
+            .account_snapshots(&handle.account_address, &names)
+            .await;
+        orders.insert(None, default_orders);
+        dexes.extend(states.keys().cloned());
+
+        // ACKs and missing DEXes are not empty snapshots. Only backfill gaps.
+        let gaps = dexes
+            .iter()
+            .filter(|dex| !orders.contains_key(*dex) || !states.contains_key(*dex))
+            .collect();
+        let missing = run_bounded_concurrent(gaps, MAX_DEX_QUERY_CONCURRENCY, |dex| {
+            let (need_orders, need_state) = (!orders.contains_key(dex), !states.contains_key(dex));
+            let handle = &handle;
+            async move {
+                let rows = if need_orders {
+                    Some(
+                        handle
+                            .frontend_open_orders(dex.as_deref())
+                            .await
+                            .map_err(map_transport_error)?,
+                    )
+                } else {
+                    None
+                };
+                let state = if need_state {
+                    Some(fetch_clearinghouse_state(handle, dex.as_deref()).await?)
+                } else {
+                    None
+                };
+                Ok::<_, VenueError>((dex, rows, state))
+            }
+        })
+        .await;
+        for result in missing {
+            let (dex, rows, state) = result?;
+            if let Some(rows) = rows {
+                orders.insert(dex.clone(), rows);
+            }
+            if let Some(state) = state {
+                states.insert(dex.clone(), state);
+            }
+        }
+
+        let instruments = handle.ws_client.instruments_cache();
+        let cache = instruments.load();
+        let mut seen = HashMap::new();
+        let mut open = Vec::new();
+        for (dex, rows) in orders {
+            let mut by_coin = HashMap::new();
+            for row in rows
+                .as_array()
+                .ok_or_else(|| invalid_snapshot("Invalid open orders"))?
+            {
+                let coin = row["coin"]
+                    .as_str()
+                    .ok_or_else(|| invalid_snapshot("Missing order coin"))?;
+                let symbol = ustr::Ustr::from(coin);
+                let inst = cache
+                    .get(&symbol)
+                    .ok_or_else(|| invalid_snapshot(format!("Unknown open-order coin {coin}")))?;
+                if matches!(inst, InstrumentAny::CryptoPerpetual(_))
+                    && perp_dex_from_coin(coin) != dex
+                {
+                    return Err(invalid_snapshot("Open order belongs to another DEX"));
+                }
+                by_coin.insert(symbol, inst);
+            }
+            open.extend(parse_frontend_open_orders(
+                rows,
+                &by_coin,
+                dex.as_deref(),
+                &mut seen,
+            )?);
+        }
+        let mut held_positions = Vec::new();
+        let ts = get_atomic_clock_realtime().get_time_ns();
+        for (dex, raw) in states {
+            let state = parse_valid_clearinghouse_state(raw).map_err(invalid_snapshot)?;
+            let held: Vec<_> = state
+                .asset_positions
+                .iter()
+                .filter(|row| perp_dex_from_coin(row.position.coin.as_str()) == dex)
+                .filter_map(|row| cache.get(&ustr::Ustr::from(row.position.coin.as_str())))
+                .cloned()
+                .collect();
+            let (positions, complete) =
+                parse_clearinghouse_position_details(&state, None, &held, handle.account_id, ts)?;
+            if !complete {
+                return Err(invalid_snapshot(format!(
+                    "Unknown position in {}",
+                    dex.as_deref().unwrap_or("default")
+                )));
+            }
+            held_positions.extend(positions);
+        }
+        Ok((open, held_positions))
     }
 
     pub async fn query_all_position_snapshots(
@@ -1281,7 +1409,7 @@ mod tests {
         )
     }
 
-    fn build_test_adapter(info_url: &str) -> HyperliquidAdapter {
+    fn build_test_adapter(info_url: &str, ws_url: &str) -> HyperliquidAdapter {
         let mut http =
             HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 10, None).unwrap();
         http.set_base_info_url(info_url.to_owned());
@@ -1292,7 +1420,7 @@ mod tests {
         );
         let account_id = AccountId::from("HYPERLIQUID-001");
         let ws = HyperliquidWebSocketClient::new(
-            Some("ws://127.0.0.1:1/ws".to_owned()),
+            Some(ws_url.to_owned()),
             HyperliquidEnvironment::Testnet,
             Some(account_id),
             TransportBackend::default(),
@@ -1368,7 +1496,7 @@ mod tests {
                 });
             }
         });
-        let adapter = build_test_adapter(&format!("http://{addr}/info"));
+        let adapter = build_test_adapter(&format!("http://{addr}/info"), "ws://127.0.0.1:1/ws");
         let btc = vec![make_perp("BTC")];
         assert_eq!(
             adapter.cached_perp_dexs(&btc).await.unwrap(),
@@ -1390,6 +1518,128 @@ mod tests {
         assert_eq!(adapter.cached_user_abstraction().await.unwrap(), "default");
         assert_eq!(abstraction_hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn recovery_queries_only_account_snapshots_and_backfills_only_missing_dexes() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        const NAMED: usize = 295;
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = build_test_adapter(
+            &format!("http://{}/info", http.local_addr().unwrap()),
+            &format!("ws://{}/ws", ws.local_addr().unwrap()),
+        );
+        let handle = adapter.execution_handle().unwrap();
+        handle.ws_client.cache_instrument(make_perp("BTC"));
+        handle.ws_client.cache_instrument(make_perp("d0:ETH"));
+        let http_task = tokio::spawn(async move {
+            let mut calls = Vec::new();
+            while let Ok((mut socket, _)) = http.accept().await {
+                let mut data = Vec::new();
+                let mut buf = [0; 2048];
+                let req: Value = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(i) = data.windows(4).position(|s| s == b"\r\n\r\n")
+                        && let Ok(req) = serde_json::from_slice(&data[i + 4..])
+                    {
+                        break req;
+                    }
+                };
+                let kind = req["type"].as_str().unwrap();
+                let dex = req["dex"].as_str().unwrap_or("");
+                calls.push(format!("{kind}:{dex}"));
+                let body = match (kind, dex) {
+                    ("perpDexs", _) => Value::Array(
+                        std::iter::once(Value::Null)
+                            .chain((0..NAMED).map(|i| json!({"name": format!("d{i}")})))
+                            .collect(),
+                    ),
+                    ("frontendOpenOrders", "") => json!([]),
+                    ("frontendOpenOrders", "d1") => json!([]),
+                    ("clearinghouseState", "d2") => json!({"assetPositions":[]}),
+                    _ => panic!("unexpected account request {kind} {dex}"),
+                }
+                .to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                if calls.len() == 4 {
+                    return calls;
+                }
+            }
+            calls
+        });
+        let ws_task = tokio::spawn(async move {
+            let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+            for _ in 0..=NAMED {
+                let msg = socket.next().await.unwrap().unwrap();
+                let sub: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let sub = &sub["subscription"];
+                let user = &sub["user"];
+                assert_eq!(user, &handle.account_address);
+                let frame = match sub["type"].as_str().unwrap() {
+                    "allDexsClearinghouseState" => {
+                        let mut states = vec![
+                            json!(["",{"assetPositions":[{"type":"oneWay","position":{
+                                "coin":"BTC","szi":"0.01","entryPx":"100","positionValue":"1","marginUsed":"1",
+                                "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":1},
+                                "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                            }}]}]),
+                        ];
+                        states.extend(
+                            (0..NAMED)
+                                .filter(|&i| i != 2)
+                                .map(|i| json!([format!("d{i}"),{"assetPositions":[]}])),
+                        );
+                        json!({"channel":"allDexsClearinghouseState","data":{"user":user,"clearinghouseStates":states}})
+                    }
+                    "openOrders" => {
+                        let dex = sub["dex"].as_str().unwrap();
+                        let rows = if dex == "d0" {
+                            json!([{"coin":"d0:ETH","oid":7,"side":"B","sz":"1","limitPx":"42"}])
+                        } else {
+                            json!([])
+                        };
+                        let owner = if dex == "d1" {
+                            json!("different-account")
+                        } else {
+                            user.clone()
+                        };
+                        json!({"channel":"openOrders","data":{"user":owner,"dex":dex,"orders":rows}})
+                    }
+                    _ => panic!("unexpected subscription"),
+                };
+                socket.send(Message::text(frame.to_string())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+        let (orders, positions) =
+            timeout(Duration::from_secs(10), adapter.query_recovery_snapshot())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].venue_order_id, "7");
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].position.instrument_id, make_perp("BTC").id());
+        ws_task.await.unwrap();
+        let mut calls = timeout(Duration::from_secs(1), http_task)
+            .await
+            .unwrap()
+            .unwrap();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                "clearinghouseState:d2",
+                "frontendOpenOrders:",
+                "frontendOpenOrders:d1",
+                "perpDexs:"
+            ]
+        );
     }
 
     #[test]

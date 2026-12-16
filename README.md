@@ -101,10 +101,14 @@ replay stop
 
 ## Hyperliquid 测试网 / 主网实盘
 
-配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_TESTNET_VAULT`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_VAULT`）。默认以只读启动，加 `--live` 启用实盘交易连接，并默认开启 30 秒账户级 Dead-Man's Switch（`--dms-timeout-secs 30`；`--dms-timeout-secs 0` 可关闭；账户未达 Hyperliquid 14 日 \$1M 成交量门槛时自动告警降级不阻断启动）：
+配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_TESTNET_VAULT`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_VAULT`）。默认只读，加 `--live` 启用交易。
+
+测试网和主网的账户级定时撤单（DMS）默认关闭。省略 `--dms-timeout-secs` 或设为 `0` 时，进程退出或断线后挂单可能继续成交。设置至少 15 秒（例如 `--dms-timeout-secs 30`）会强制启用 DMS，未确认或过期时禁止开仓。已启用的 DMS 到期会撤销同一账户的全部挂单，包括其他客户端的挂单。通过 `velo status` 查看运行中的配置，修改配置需重启服务。
+
+[测试网自动验收](doc/implementation/07-hyperliquid-testnet.md#当前版本在线验收)使用独立服务和专用测试账户，默认只读行情。手动启动测试网交易服务可运行以下命令。
 
 ```sh
-./target/debug/velo start --environment testnet --live --dms-timeout-secs 30
+./target/debug/velo start --environment testnet --live
 ```
 
 支持手工止盈止损挂单（`limit` / `market` 加 `--sl` / `--tp` 或独立 `stop` / `take`）、日内亏损/峰值回撤水位线重置（`risk reset-drawdown`），以及紧急 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --force`（撤单后市价只减仓平仓并回报残留仓位）。Paper 模式加 `--mainnet-data` 可直连主网只读公共盘口。

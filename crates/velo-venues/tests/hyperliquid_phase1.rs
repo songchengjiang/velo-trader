@@ -59,9 +59,9 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use velo_venues::{
-    AccountProfile, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS, HyperliquidAdapter,
-    HyperliquidLiveOptions, MAX_LEVERAGE_INFO_KEY, PARAMS_EXPIRES_AFTER_MS, SimulatedVenueOptions,
-    VenueCredentials, VenueEnvironment,
+    AccountProfile, CredentialsStore, HyperliquidAdapter, HyperliquidLiveOptions,
+    MAX_LEVERAGE_INFO_KEY, PARAMS_EXPIRES_AFTER_MS, SimulatedVenueOptions, VenueCredentials,
+    VenueEnvironment,
 };
 
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -571,10 +571,7 @@ fn adapter_and_credentials_store_isolate_environments_and_default_dms() {
     );
 
     let live_opts = HyperliquidLiveOptions::default();
-    assert_eq!(
-        live_opts.scheduled_cancel_timeout_secs,
-        Some(DEFAULT_DMS_TIMEOUT_SECS)
-    );
+    assert_eq!(live_opts.scheduled_cancel_timeout_secs, None);
 
     let sim = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions::default()).unwrap();
     assert_eq!(sim.venue, *HYPERLIQUID_VENUE);

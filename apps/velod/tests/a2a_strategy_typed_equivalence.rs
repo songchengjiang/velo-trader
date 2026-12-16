@@ -302,7 +302,9 @@ struct MockLiveState {
     next_oid: AtomicU64,
 }
 
-async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn spawn_minimal_mock_http(
+    btc_position: Option<&'static str>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -398,7 +400,15 @@ async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) 
                         "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
                         "perpDexs" => json!([null]),
                         "clearinghouseState" => json!({
-                            "assetPositions": [],
+                            "assetPositions": match btc_position {
+                                None | Some("0") => json!([]),
+                                Some(qty) => json!([{"type":"oneWay", "position":{
+                                    "coin":"BTC", "szi":qty, "entryPx":"50000", "positionValue":"100",
+                                    "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
+                                    "leverage":{"type":"cross","value":5},
+                                    "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                                }}]),
+                            },
                             "crossMaintenanceMarginUsed": "0.0",
                             "crossMarginSummary": {
                                 "accountValue": "100000.0",
@@ -436,6 +446,21 @@ async fn spawn_minimal_mock_http() -> (SocketAddr, tokio::task::JoinHandle<()>) 
                         }),
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => json!("disabled"),
+                        // Only the closing fill survives in a bounded history window.
+                        "historicalOrders" if btc_position.is_some() => json!([{
+                            "order":{"coin":"BTC","side":"A","limitPx":"50000","sz":"0.001",
+                                "oid":42,"timestamp":1700000000000u64,"origSz":"0.002","tif":"Gtc"},
+                            "status":"canceled","statusTimestamp":1700000001000u64
+                        }]),
+                        "userFills" if btc_position.is_some() => json!([{
+                            "coin":"BTC","side":"A","px":"50000","sz":"0.001","oid":42,"tid":123,
+                            "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
+                            "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
+                        }]),
+                        "frontendOpenOrders" if btc_position == Some("0.002") => json!([{
+                            "coin":"BTC","side":"B","limitPx":"49000","sz":"0.001","origSz":"0.001",
+                            "timestamp":1700000002000u64,"oid":43,"orderType":"Limit","tif":"Gtc"
+                        }]),
                         "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
                         | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
                         _ => json!({}),
@@ -899,6 +924,107 @@ async fn recv_accepted_signatures(
     sigs
 }
 
+async fn mock_live_host(
+    btc_position: Option<&'static str>,
+    max_order_notional: Option<Decimal>,
+    max_market_exposure: Option<Decimal>,
+) -> (
+    LiveNodeHost,
+    TempDir,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let state = Arc::new(MockLiveState {
+        next_oid: AtomicU64::new(90_000),
+    });
+    let (http_addr, http_task) = spawn_minimal_mock_http(btc_position).await;
+    let (ws_addr, ws_task) = spawn_minimal_mock_ws(Arc::clone(&state)).await;
+    let dir = TempDir::new().unwrap();
+    let venue = Venue::from("HYPERLIQUID");
+
+    let host = LiveNodeHost::build(LiveNodeHostConfig {
+        trader_id: TraderId::from("TRADER-A2A-LIVE"),
+        venue,
+        venue_env: VenueEnvironment::Testnet,
+        account_id: AccountId::from("HYPERLIQUID-001"),
+        live_options: HyperliquidLiveOptions {
+            environment: VenueEnvironment::Testnet,
+            connect_execution: true,
+            account_id: Some(AccountId::from("HYPERLIQUID-001")),
+            book_feed: BookFeedMode::Snapshot,
+            normalize_prices: true,
+            include_builder_attribution: false,
+            ws_post_timeout_secs: 5,
+            base_url_http: Some(format!("http://{http_addr}/info")),
+            base_url_ws: Some(format!("ws://{ws_addr}/ws")),
+            base_url_exchange: Some(format!("http://{http_addr}/exchange")),
+            ..HyperliquidLiveOptions::default()
+        },
+        credentials: Some(VenueCredentials {
+            api_secret: TEST_PRIVATE_KEY.to_owned(),
+            api_key: None,
+            account_address: None,
+            vault_address: None,
+        }),
+        risk_config_store: Some(velo_storage::RiskConfigStore::new(
+            dir.path().join("risk.json"),
+        )),
+        audit_log: None,
+        max_order_notional,
+        max_market_exposure,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
+        clear_risk_limits: false,
+        max_order_submit_rate: None,
+        max_order_modify_rate: None,
+    })
+    .unwrap();
+    (host, dir, http_task, ws_task)
+}
+
+#[test]
+fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
+    use nautilus_model::identifiers::VenueOrderId;
+
+    for qty in ["0", "0.002"] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws) = mock_live_host(Some(qty), None, None).await;
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                let ready = timeout(Duration::from_secs(4), async {
+                    while ctx.risk_gate.reconcile_blocking() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(ready.is_ok(), "{:?}", ctx.recovery_status().last_error);
+                let btc = ctx.resolve_instrument("BTC").unwrap().id();
+                let rows = ctx.query_positions_from_cache(Some(btc)).unwrap();
+                let expected = Decimal::from_str_exact(qty).unwrap();
+                assert_eq!(rows.len(), usize::from(!expected.is_zero()));
+                assert_eq!(
+                    rows.iter().map(|r| r.signed_decimal_qty).sum::<Decimal>(),
+                    expected
+                );
+                let cache = ctx.cache.borrow();
+                assert!(cache.client_order_id(&VenueOrderId::from("42")).is_none());
+                let orders =
+                    cache.orders_open_refs(None, Some(&btc), None, Some(&ctx.account_id), None);
+                assert_eq!(orders.len(), usize::from(!expected.is_zero()));
+                if let Some(order) = orders.first() {
+                    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("43")));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
 #[test]
 fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     let max_order_notional = Some(Decimal::from(2_500));
@@ -913,51 +1039,8 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         let live_invalid_codes = Arc::clone(&live_invalid_codes);
         let live_risk_codes = Arc::clone(&live_risk_codes);
         run_isolated_local_test(move || async move {
-            let state = Arc::new(MockLiveState {
-                next_oid: AtomicU64::new(90_000),
-            });
-            let (http_addr, http_task) = spawn_minimal_mock_http().await;
-            let (ws_addr, ws_task) = spawn_minimal_mock_ws(Arc::clone(&state)).await;
-            let dir = TempDir::new().unwrap();
-            let venue = Venue::from("HYPERLIQUID");
-
-            let host = LiveNodeHost::build(LiveNodeHostConfig {
-                trader_id: TraderId::from("TRADER-A2A-LIVE"),
-                venue,
-                venue_env: VenueEnvironment::Testnet,
-                account_id: AccountId::from("HYPERLIQUID-001"),
-                live_options: HyperliquidLiveOptions {
-                    environment: VenueEnvironment::Testnet,
-                    connect_execution: true,
-                    account_id: Some(AccountId::from("HYPERLIQUID-001")),
-                    book_feed: BookFeedMode::Snapshot,
-                    normalize_prices: true,
-                    include_builder_attribution: false,
-                    ws_post_timeout_secs: 5,
-                    base_url_http: Some(format!("http://{http_addr}/info")),
-                    base_url_ws: Some(format!("ws://{ws_addr}/ws")),
-                    ..HyperliquidLiveOptions::default()
-                },
-                credentials: Some(VenueCredentials {
-                    api_secret: TEST_PRIVATE_KEY.to_owned(),
-                    api_key: None,
-                    account_address: None,
-                    vault_address: None,
-                }),
-                risk_config_store: Some(velo_storage::RiskConfigStore::new(
-                    dir.path().join("risk.json"),
-                )),
-                audit_log: None,
-                max_order_notional,
-                max_market_exposure,
-                max_account_exposure: None,
-                max_adverse_price_bps: None,
-                max_spread_bps: None,
-                clear_risk_limits: false,
-                max_order_submit_rate: None,
-                max_order_modify_rate: None,
-            })
-            .unwrap();
+            let (host, _dir, http_task, ws_task) =
+                mock_live_host(None, max_order_notional, max_market_exposure).await;
 
             host.run_hosted(move |ctx| async move {
                 timeout(Duration::from_secs(10), async {

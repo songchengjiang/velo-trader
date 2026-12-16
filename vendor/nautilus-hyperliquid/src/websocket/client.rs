@@ -111,6 +111,8 @@ use crate::{
     },
 };
 
+mod snapshots;
+
 const RESPONSE_STATUS_ERR: &str = "err";
 
 static NEXT_WEBSOCKET_CLIENT_ID: AtomicU64 = AtomicU64::new(1);

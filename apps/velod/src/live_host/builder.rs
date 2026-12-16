@@ -113,6 +113,9 @@ fn base_node_config(
         exec_engine: LiveExecutionEngineConfig {
             load_cache: false,
             reconciliation,
+            // Bootstrap from current positions and open orders. A bounded fill
+            // history can start with a close and leave a phantom position.
+            reconciliation_lookback_mins: reconciliation.then_some(0),
             ..Default::default()
         },
         timeout_connection: conn,

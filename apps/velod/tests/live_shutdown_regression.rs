@@ -173,6 +173,28 @@ fn live_node_host_disposes_tls_references_on_drop_and_startup_timeout() {
 }
 
 #[test]
+fn build_info_reports_the_compiled_policy_without_starting_a_service() {
+    let root = tempdir().unwrap();
+    let expected = velo_venues::HYPERLIQUID_LOOPBACK_ONLY;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_velod"));
+    cmd.arg("--build-info")
+        .current_dir(root.path())
+        .env("VELO_DATA_DIR", root.path())
+        .env("VELO_IPC_NAMESPACE", "invalid namespace");
+    if expected {
+        cmd.env_remove("VELO_CI_LOOPBACK_ONLY");
+    } else {
+        cmd.env("VELO_CI_LOOPBACK_ONLY", "1");
+    }
+    let output = cmd.output().unwrap();
+    assert!(output.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(info["hyperliquid_loopback_only"], expected);
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn velod_testnet_readonly_startup_timeout_exits_with_code_1_without_abort() {
     let root = tempdir().expect("tempdir");
     let cwd = root.path().join("cwd");

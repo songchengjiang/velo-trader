@@ -1,9 +1,13 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    accounts::Account,
+    accounts::{Account, AccountAny},
     data::QuoteTick,
+    enums::PositionSide,
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -11,10 +15,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
 };
-use velo_command::{
-    command::MarginMode,
-    protocol::{BookLevel, BookSnapshotResult, CommandError, PositionDetails},
-};
+use velo_command::protocol::{BookLevel, BookSnapshotResult, CommandError, PositionDetails};
 
 use super::{LiveNodeContext, order_to_status_report, venue_query};
 
@@ -160,21 +161,34 @@ impl LiveNodeContext {
         ))
     }
 
-    pub(super) async fn query_account(&self) -> Result<AccountState, CommandError> {
-        if !self.live_execution_enabled {
-            return self.query_account_from_cache();
+    /// A disconnected generation can still have positions in Cache. Never
+    /// interpret stale or not-yet-reconciled state as the current account.
+    pub(super) fn require_current_account(&self) -> Result<(), CommandError> {
+        if self.live_execution_enabled
+            && (self.risk_gate.reconcile_blocking()
+                || self
+                    .connection_gate
+                    .as_ref()
+                    .is_some_and(|g| !g.state().ready)
+                || self
+                    .recovery_gate
+                    .as_ref()
+                    .is_some_and(|g| !g.state().ready)
+                || self
+                    .opening_gate
+                    .as_ref()
+                    .is_some_and(|g| !g.account_snapshot_current()))
+        {
+            return Err(CommandError::new(
+                "recovery_in_progress",
+                "Waiting for the current connection's account reconciliation",
+            ));
         }
-        let state = self
-            .fetch_account_balance()
-            .await
-            .map_err(|err| CommandError::new("exchange_query_failed", err))?
-            .ok_or_else(|| CommandError::new("account_not_configured", "No account snapshot"))?;
-        self.portfolio.borrow_mut().update_account(&state);
-        self.update_risk_equity(Some(&state));
-        Ok(state)
+        Ok(())
     }
 
     pub fn query_account_from_cache(&self) -> Result<AccountState, CommandError> {
+        self.require_current_account()?;
         let cache = self.cache.borrow();
         let account = cache.account(&self.account_id).ok_or_else(|| {
             CommandError::new(
@@ -197,95 +211,127 @@ impl LiveNodeContext {
         }))
     }
 
-    pub(super) async fn query_venue_positions(
-        &self,
-        instrument: Option<&InstrumentAny>,
-    ) -> Result<Vec<PositionDetails>, CommandError> {
-        let (adapter, venue) = (
-            self.require_adapter()?,
-            instrument.map_or(self.primary_venue, |i| i.id().venue),
-        );
-        let instruments = match instrument {
-            Some(inst) => vec![inst.clone()],
-            None => self
-                .cache
-                .borrow()
-                .instruments(&venue, None)
-                .into_iter()
-                .cloned()
-                .collect(),
-        };
-        let details = venue_query(
-            adapter.query_position_details(instrument, &instruments),
-            "exchange_query_timeout",
-            "Position query timed out",
-        )
-        .await?;
-        let mut seen = HashSet::new();
-        details
-            .into_iter()
-            .map(|d| {
-                let id = d.position.instrument_id;
-                if d.position.account_id != self.account_id
-                    || id.venue != venue
-                    || instrument.is_some_and(|i| i.id() != id)
-                    || !seen.insert(id)
-                {
-                    return Err(CommandError::new(
-                        "invalid_snapshot",
-                        format!("Unexpected or duplicate position for {id}"),
-                    ));
-                }
-                Ok(PositionDetails {
-                    position: d.position,
-                    mark_price: d.mark_price,
-                    unrealized_pnl: d.unrealized_pnl,
-                    margin_used: d.margin_used,
-                    leverage: d.leverage,
-                    mode: d.mode.map(|m| match m {
-                        velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
-                        velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
-                    }),
-                })
-            })
-            .collect()
-    }
-
     pub fn query_positions_from_cache(
         &self,
         instrument_id: Option<InstrumentId>,
-    ) -> Vec<PositionStatusReport> {
+    ) -> Result<Vec<PositionStatusReport>, CommandError> {
+        self.require_current_account()?;
         let ts = get_atomic_clock_realtime().get_time_ns();
-        self.cache
-            .borrow()
-            .positions_open(None, instrument_id.as_ref(), None, None, None)
-            .into_iter()
-            .map(|p| {
-                PositionStatusReport::new(
+        let cache = self.cache.borrow();
+        let positions = cache.positions_open_refs(
+            Some(&self.primary_venue),
+            instrument_id.as_ref(),
+            None,
+            Some(&self.account_id),
+            None,
+        );
+        let mut rows = Vec::with_capacity(positions.len());
+        let mut indices = BTreeMap::new();
+        for p in positions {
+            // Nautilus may split ownership across strategies. Hyperliquid closes
+            // the account net, so never submit separate closes for opposing legs.
+            let row: &mut PositionStatusReport = if self.live_execution_enabled
+                && let Some(&idx) = indices.get(&p.instrument_id)
+            {
+                &mut rows[idx]
+            } else {
+                if self.live_execution_enabled {
+                    indices.insert(p.instrument_id, rows.len());
+                }
+                rows.push(PositionStatusReport::new(
                     p.account_id,
                     p.instrument_id,
                     p.side,
                     p.quantity,
-                    ts,
+                    p.ts_last,
                     ts,
                     None,
                     Some(p.id),
                     Some(p.avg_px_open),
-                )
-            })
-            .collect()
+                ));
+                continue;
+            };
+            let signed = row.signed_decimal_qty + p.signed_decimal_qty();
+            let qty = Quantity::from_decimal_dp(signed.abs(), p.quantity.precision)
+                .map_err(|e| CommandError::new("invalid_snapshot", e.to_string()))?;
+            let side = if signed.is_sign_negative() {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            };
+            *row = PositionStatusReport::new(
+                p.account_id,
+                p.instrument_id,
+                side,
+                qty,
+                row.ts_last.max(p.ts_last),
+                ts,
+                None,
+                None,
+                None,
+            );
+        }
+        rows.retain(|row| !row.quantity.is_zero());
+        Ok(rows)
+    }
+
+    pub(super) fn cached_position_details(
+        &self,
+        position: PositionStatusReport,
+    ) -> PositionDetails {
+        let id = position.instrument_id;
+        let (mark_price, margin_used, leverage, has_account) = {
+            let cache = self.cache.borrow();
+            let mark = cache.mark_price(&id).map(|m| m.value);
+            let account = cache.account(&self.account_id);
+            match account.as_deref() {
+                Some(AccountAny::Margin(a)) => (
+                    mark,
+                    a.margin(&id).map(|balance| balance.initial),
+                    a.leverages.get(&id).and_then(|v| u32::try_from(*v).ok()),
+                    true,
+                ),
+                _ => (mark, None, None, account.is_some()),
+            }
+        };
+        let unrealized_pnl = if has_account {
+            self.portfolio.borrow_mut().unrealized_pnl_for_account(
+                &id,
+                mark_price,
+                Some(&self.account_id),
+                None,
+            )
+        } else {
+            None
+        };
+        PositionDetails {
+            position,
+            mark_price,
+            unrealized_pnl,
+            margin_used,
+            leverage,
+            mode: None,
+        }
     }
 
     pub(super) fn query_open_orders_from_cache(
         &self,
         instrument_id: Option<InstrumentId>,
-    ) -> Vec<OrderStatusReport> {
-        self.cache
+    ) -> Result<Vec<OrderStatusReport>, CommandError> {
+        self.require_current_account()?;
+        Ok(self
+            .cache
             .borrow()
-            .orders_open(None, instrument_id.as_ref(), None, None, None)
+            .orders_open_refs(
+                Some(&self.primary_venue),
+                instrument_id.as_ref(),
+                None,
+                Some(&self.account_id),
+                None,
+            )
             .into_iter()
             .filter_map(|o| order_to_status_report(&o, self.account_id))
-            .collect()
+            .collect())
     }
 
     fn check_account_row(
@@ -306,25 +352,42 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    pub(super) async fn query_order_status(
+    pub(super) fn query_order_status(
         &self,
         id: &str,
         scope: Option<InstrumentId>,
     ) -> Result<Option<OrderStatusReport>, CommandError> {
-        if !self.live_execution_enabled {
-            return Ok(self.query_order_from_cache(id));
-        }
-        let Some(status) = venue_query(
-            self.require_adapter()?.query_order_status(id),
-            "exchange_query_timeout",
-            "Order query timed out",
-        )
-        .await?
-        else {
+        self.require_current_account()?;
+        let cache = self.cache.borrow();
+        let cid = ClientOrderId::from(id);
+        let mapped = if id.starts_with("0x") {
+            self.adapter
+                .as_ref()
+                .and_then(|a| a.execution_handle())
+                .and_then(|h| {
+                    h.ws_client
+                        .get_cloid_mapping(&ustr::Ustr::from(&id.to_ascii_lowercase()))
+                })
+        } else {
+            None
+        };
+        let order = cache
+            .order(&cid)
+            .or_else(|| mapped.and_then(|key| cache.order(&key)))
+            .or_else(|| {
+                cache
+                    .client_order_id(&VenueOrderId::from(id))
+                    .and_then(|key| cache.order(key))
+            });
+        let Some(order) = order else {
             return Ok(None);
         };
-        self.check_account_row(status.account_id, status.instrument_id, scope)?;
-        Ok(Some(status))
+        self.check_account_row(
+            order.account_id().unwrap_or(self.account_id),
+            order.instrument_id(),
+            scope,
+        )?;
+        Ok(order_to_status_report(&order, self.account_id))
     }
 
     pub async fn query_funding_history(
@@ -378,19 +441,6 @@ impl LiveNodeContext {
         });
         rows.sort_by_key(|r| r.ts_event);
         Ok(rows)
-    }
-
-    pub(super) fn query_order_from_cache(&self, id: &str) -> Option<OrderStatusReport> {
-        let cache = self.cache.borrow();
-        if let Some(o) = cache.order(&ClientOrderId::from(id)) {
-            return order_to_status_report(&o, self.account_id);
-        }
-        let vid = VenueOrderId::from(id);
-        cache
-            .orders(None, None, None, None, None)
-            .into_iter()
-            .find(|o| o.venue_order_id() == Some(vid))
-            .and_then(|o| order_to_status_report(&o, self.account_id))
     }
 
     pub(super) fn query_fills_from_cache(

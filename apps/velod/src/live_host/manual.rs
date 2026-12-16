@@ -61,65 +61,51 @@ fn with_manual_desk<T>(
 }
 
 impl LiveNodeContext {
-    pub(crate) async fn sizing_inputs(
+    fn sizing_inputs(
         &self,
         instrument: &InstrumentAny,
-        strategy: Option<StrategyId>,
-        refresh_balance: bool,
-        refresh_position: bool,
+        needs_balance: bool,
+        needs_position: bool,
     ) -> Result<SizingInputs, CommandError> {
-        let currency = instrument.quote_currency();
-        let balance = if self.live_execution_enabled && refresh_balance {
-            let state = self.query_account().await?;
-            Some(
-                state
-                    .balances
-                    .iter()
-                    .find(|b| b.currency == currency)
-                    .ok_or_else(|| {
-                        CommandError::new("invalid_snapshot", format!("Missing {currency} balance"))
-                    })?
-                    .free
-                    .as_decimal(),
-            )
-        } else {
-            self.cache
-                .borrow()
-                .account(&self.account_id)
-                .and_then(|a| a.balance_free(Some(currency)))
-                .map(|m| m.as_decimal())
-        };
-        let mut position = self
-            .cache
-            .borrow()
-            .positions_open(None, Some(&instrument.id()), strategy.as_ref(), None, None)
-            .into_iter()
-            .find(|p| !p.quantity.is_zero())
-            .map(|p| {
-                (
-                    if p.side == PositionSide::Short {
-                        OrderSide::Sell
-                    } else {
-                        OrderSide::Buy
-                    },
-                    p.quantity.as_decimal().abs(),
-                )
-            });
-        if self.live_execution_enabled && refresh_position {
-            let actual = self
-                .close_targets(Some(instrument))
-                .await?
-                .into_iter()
-                .next()
-                .map(|(_, s, q)| (s, q));
-            position = if strategy.is_some() {
-                position
-                    .zip(actual)
-                    .and_then(|((s, owned), (ns, net))| (s == ns).then_some((s, owned.min(net))))
-            } else {
-                actual
-            };
+        if needs_balance || needs_position {
+            self.require_current_account()?;
         }
+        let currency = instrument.quote_currency();
+        let cache = self.cache.borrow();
+        let balance = cache
+            .account(&self.account_id)
+            .and_then(|a| a.balance_free(Some(currency)))
+            .map(|m| m.as_decimal());
+        if self.live_execution_enabled && needs_balance && balance.is_none() {
+            return Err(CommandError::new(
+                "invalid_snapshot",
+                format!("Missing {currency} balance"),
+            ));
+        }
+        let positions = cache.positions_open_refs(
+            Some(&self.primary_venue),
+            Some(&instrument.id()),
+            None,
+            Some(&self.account_id),
+            None,
+        );
+        let net = if self.live_execution_enabled {
+            positions.iter().map(|p| p.signed_decimal_qty()).sum()
+        } else {
+            positions
+                .first()
+                .map_or(Decimal::ZERO, |p| p.signed_decimal_qty())
+        };
+        let position = (!net.is_zero()).then(|| {
+            (
+                if net.is_sign_negative() {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                },
+                net.abs(),
+            )
+        });
         Ok(SizingInputs { balance, position })
     }
 
@@ -383,11 +369,10 @@ impl LiveNodeContext {
             self.query_quote(&inst).await.ok()
         };
 
-        let sizing = tokio::select! {
-            biased;
-            () = wait_cancelled(&mut cancel), if needs_position => return Err(close_disconnected_error()),
-            inputs = self.sizing_inputs(&inst, None, percent && !reduce_only, needs_position) => inputs?,
-        };
+        if needs_position && is_cancelled(&cancel) {
+            return Err(close_disconnected_error());
+        }
+        let sizing = self.sizing_inputs(&inst, percent && !reduce_only, needs_position)?;
         let plan_ctx = PlanContext {
             trader_id: self.trader_id,
             strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
@@ -660,26 +645,29 @@ impl LiveNodeContext {
                 result.exchange = Some(ExchangeResult::Account(self.query_account_from_cache()?))
             }
             QueryTarget::Positions { .. } => {
-                let inst = self.resolve_opt_instrument(effective)?;
+                let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
+                let positions = self.query_positions_from_cache(id)?;
                 result.exchange = Some(if self.live_execution_enabled {
                     ExchangeResult::PositionDetails(
-                        self.query_venue_positions(inst.as_ref()).await?,
+                        positions
+                            .into_iter()
+                            .map(|p| self.cached_position_details(p))
+                            .collect(),
                     )
                 } else {
-                    ExchangeResult::Positions(
-                        self.query_positions_from_cache(inst.as_ref().map(Instrument::id)),
-                    )
+                    ExchangeResult::Positions(positions)
                 });
             }
             QueryTarget::Orders { .. } => {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::Orders(
-                    self.query_open_orders_from_cache(id),
+                    self.query_open_orders_from_cache(id)?,
                 ));
             }
             QueryTarget::Order { order_id } => {
+                let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::OrderStatus(
-                    self.query_order_status(order_id, None).await?,
+                    self.query_order_status(order_id, id)?,
                 ));
             }
             QueryTarget::Fills { .. } => {
@@ -1164,23 +1152,22 @@ impl LiveNodeContext {
         }
     }
 
-    async fn close_targets(
+    fn close_targets(
         &self,
         instrument: Option<&InstrumentAny>,
     ) -> Result<Vec<(InstrumentAny, OrderSide, Decimal)>, CommandError> {
-        let positions = if self.live_execution_enabled {
-            self.query_venue_positions(instrument)
-                .await?
-                .into_iter()
-                .map(|d| d.position)
-                .collect()
-        } else {
-            self.query_positions_from_cache(instrument.map(Instrument::id))
-        };
+        let positions = self.query_positions_from_cache(instrument.map(Instrument::id))?;
         let cache = self.cache.borrow();
         positions
             .into_iter()
             .filter(|p| !p.quantity.is_zero())
+            .filter(|p| {
+                !self.live_execution_enabled
+                    || matches!(
+                        cache.instrument(&p.instrument_id),
+                        Some(InstrumentAny::CryptoPerpetual(_))
+                    )
+            })
             .map(|p| {
                 let inst = cache.instrument(&p.instrument_id).ok_or_else(|| {
                     CommandError::new(
@@ -1285,18 +1272,10 @@ impl LiveNodeContext {
         if Instant::now() >= deadline {
             return Err(CommandError::new(
                 "close_deadline_exceeded",
-                "Close batch deadline expired before querying venue positions; no close orders were submitted",
+                "Close batch deadline expired before reading positions; no close orders were submitted",
             ));
         }
-        let open_positions = tokio::select! {
-            biased;
-            () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
-            targets = timeout_at(deadline, self.close_targets(instrument)) => match targets {
-                Ok(Ok(positions)) => positions,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => return Err(CommandError::new("close_deadline_exceeded", "Close batch deadline expired while querying venue positions; no close orders were submitted")),
-            },
-        };
+        let open_positions = self.close_targets(instrument)?;
 
         let mut items = Vec::with_capacity(open_positions.len());
         let mut targets = open_positions.into_iter();

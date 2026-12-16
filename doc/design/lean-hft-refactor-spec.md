@@ -159,7 +159,7 @@
 2. 并发冻结所有运行中策略（停止向策略派发新行情，拒收新开仓意图）。
 3. 从 `Cache` + 交易所一次 `openOrders` 获取当前挂单，经**高优撤单通道**发 `BatchCancelOrders`（每批最多 100 笔，并发发送）。
 4. 若 `force_close == true`：等待撤单确认（上限 3s）后，按 `Cache` / 交易所净持仓并发发送 `reduce_only` 市价保护单平仓，写 `AuditEvent::KillSwitch` 并返回简洁 `NukeReport`。
-5. 若执行中途进程崩溃，由 Hyperliquid 侧已激活的 **`scheduleCancel` DMS** 自动撤销全部挂单。
+5. 仅当显式启用且交易所已确认 **`scheduleCancel` DMS** 时，进程崩溃后由 Hyperliquid 在到期时自动撤销账户全部挂单。默认关闭时，挂单可能继续成交。
 
 ---
 
@@ -169,7 +169,7 @@
    - `NautilusWsMessage::Reconnected` 不再 inline `.await` `fetch_reconnect_reports`（避免阻塞 WS 读循环）。
    - 改为 `session_spawner.spawn` 一个带 `connection.generation` 检查的恢复任务：失败时按 `200ms → 400ms → 800ms → 1600ms → 3000ms` 指数退避重试，直到成功调用 `velo_gates.recovery.open(recovery_generation)` 或连接代次变化（新断连取消旧任务）。
 2. **接入 `scheduleCancel`（Dead-Man's Switch）与 `expiresAfter`**：
-   - `HyperliquidLiveConfig` 新增 `scheduled_cancel_timeout_secs: Option<u64>`，实盘模式默认 **`Some(30)`**（最小 15s，CLI `--dms-timeout-secs 0` 可显式关闭），直接透传给 `HyperliquidExecutionClientConfig::builder().maybe_scheduled_cancel_timeout_secs(...)`（`vendor/nautilus-hyperliquid/src/config.rs:290` 已有完整实现）。
+   - `HyperliquidLiveOptions.scheduled_cancel_timeout_secs` 只区分两种模式。默认 `off`（`None`，CLI 省略或设置 `--dms-timeout-secs 0`）不请求定时撤单。`required`（`Some(seconds)`，至少 15 秒）要求交易所确认，未确认或过期时禁止开仓，不自动降级。两种模式都保留账户对账和其他风控。
    - `vendor/nautilus-hyperliquid/src/websocket/client.rs:877-896` 中 `post_action_command` 开放 `expires_after: Option<u64>`（从订单 `params["velo_expires_after_ms"]` 或全局默认订单 TTL 透传，毫秒 Unix 时间戳）。
 3. **移除 `IntentPersistenceFence`**：
    - 删除 `vendor/nautilus-hyperliquid/src/velo.rs:590-780` 中的 `IntentPersistenceFence`、`IntentPersistenceWriter`、`PersistenceWatermark`，删除 `vendor/nautilus-hyperliquid/src/websocket/client.rs:926-950` 中的 `persistence_barriers` 等待循环。
@@ -271,7 +271,7 @@
 - **目标**：不破坏现有功能，先修 3 个致命实盘 Bug。
 - **修改清单**：
   1. `vendor/nautilus-hyperliquid/src/execution.rs:3995-4042`：将 `fetch_reconnect_reports` 迁至异步重试任务（指数退避 200ms→3s），保证断连恢复成功前持续重试、成功后打开 `recovery_gate`，且不阻塞 WS 读循环。
-  2. `crates/velo-venues/src/plugin.rs` & `crates/velo-venues/src/hyperliquid.rs:185-197` & `apps/velod/src/main.rs`：接入 `scheduled_cancel_timeout_secs`（实盘默认 `Some(30)`，`--dms-timeout-secs` 可配）；透传订单 `expires_after` 至 `vendor/nautilus-hyperliquid/src/websocket/client.rs:877-896`。
+  2. 在 `crates/velo-venues/src/hyperliquid.rs` 和 `apps/velod/src/main.rs` 接入 `scheduled_cancel_timeout_secs`（实盘默认 `None`，通过 `--dms-timeout-secs` 显式启用），透传订单 `expires_after` 至 `vendor/nautilus-hyperliquid/src/websocket/client.rs`。
   3. `apps/velod/src/live_host/strategy.rs:189-193`（及 L357、L667）：策略下单/改单/Batch 改为严格调用仅读内存 `Cache` 的 `cached_quote(instrument)`（缺失或超新鲜度预算直接返回 `quote_stale` / `quote_unavailable`，禁止调 `query_venue_quote` 发 HTTP）。
 - **新增测试**：
   - `vendor/nautilus-hyperliquid` 单测：模拟重连后前 2 次 `fetch_reconnect_reports` 返回 429/超时、第 3 次成功，验证 `recovery_gate` 自动恢复打开且期间 WS 私有流不被阻塞。
@@ -449,7 +449,7 @@
 3. **静态检查零警告**：`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace` 全绿。
 4. **实盘安全红线**：
    - `recovery_gate` 重连恢复失败自动指数退避重试，永不永久死锁；
-   - `scheduleCancel` DMS 在实盘模式默认开启；
+   - `scheduleCancel` DMS 在测试网和主网默认关闭，显式启用后必须确认才允许开仓。
    - 策略下单热路径 0 次磁盘等待、0 次隐式 HTTP REST 回退。
 5. **中高频核心能力红线**：
    - 撤单优先双队列 `ActionWriter`、`BatchModify`、`ModifyChain` 连续改价、Fire-and-Forget 异步下单全部实测通过；

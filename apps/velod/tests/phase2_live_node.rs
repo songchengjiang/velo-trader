@@ -2,7 +2,7 @@
 //! - LiveNode / Paper startup, manual limit/market/amend/cancel/close flow via typed `Command`
 //! - O(1) `RiskAdmissionGate` enforcement (notional, exposure, STP, daily loss/drawdown, cancel rate, per-strategy limits)
 //! - `query book` L2 snapshot and `risk set/status/clear`
-//! - `HyperliquidLiveOptions` DMS default-on (`Some(30)`) and live reconnect recovery gating.
+//! - `HyperliquidLiveOptions` DMS opt-in and live reconnect recovery gating.
 
 use std::time::Duration;
 
@@ -208,13 +208,10 @@ fn risk_gate_enforces_daily_loss_drawdown_auto_halt_and_per_strategy_limits() {
 }
 
 #[test]
-fn hyperliquid_live_options_default_dms_enabled_and_freshness_enforced() {
+fn hyperliquid_live_options_default_dms_off_and_freshness_enforced() {
     let opts = HyperliquidLiveOptions::default();
-    assert_eq!(
-        opts.scheduled_cancel_timeout_secs,
-        Some(DEFAULT_DMS_TIMEOUT_SECS)
-    );
-    assert_eq!(DEFAULT_DMS_TIMEOUT_SECS, 30);
+    assert_eq!(opts.scheduled_cancel_timeout_secs, None);
+    assert_eq!(DEFAULT_DMS_TIMEOUT_SECS, 0);
 
     let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
     let quote = QuoteTick::new(

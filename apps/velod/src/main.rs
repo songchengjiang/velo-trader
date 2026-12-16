@@ -48,6 +48,9 @@ const NODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Parser)]
 #[command(version, about = "Run the local Velo trading service")]
 struct Args {
+    /// Print the compiled transport policy as JSON and exit without starting a service.
+    #[arg(long, exclusive = true)]
+    build_info: bool,
     /// Select the isolated environment (paper, testnet, mainnet, or replay).
     #[arg(long, default_value_t)]
     environment: Environment,
@@ -87,7 +90,7 @@ struct Args {
     /// Clear the stored notional and exposure limits for the configured account at startup.
     #[arg(long, conflicts_with = "offline", conflicts_with_all = ["max_order_notional", "max_market_exposure", "max_account_exposure"])]
     clear_risk_limits: bool,
-    /// Account-wide Hyperliquid Dead-Man's Switch (`scheduleCancel`) timeout in seconds (default 30, minimum 15; pass 0 to disable).
+    /// Account-wide DMS is off by default (0). Set >=15 seconds to require confirmation before opening.
     #[arg(long, conflicts_with = "offline", value_parser = dms_timeout_secs_parser)]
     dms_timeout_secs: Option<u64>,
     /// Maximum daily loss auto-halt threshold in USDC.
@@ -381,6 +384,16 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
+    if args.build_info {
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "hyperliquid_loopback_only": velo_venues::HYPERLIQUID_LOOPBACK_ONLY,
+            })
+        );
+        return ExitCode::SUCCESS;
+    }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -422,11 +435,14 @@ fn run(args: Args) -> Result<(), RunError> {
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
     let live_exec = live_env.is_some() && !args.offline && args.live;
+    let dms_timeout_secs =
+        live_exec.then_some(args.dms_timeout_secs.unwrap_or(DEFAULT_DMS_TIMEOUT_SECS));
 
     let daemon_info = DaemonInfo {
         pid: std::process::id(),
         environment: args.environment,
         execute_enabled: live_exec,
+        dms_timeout_secs,
         offline: args.offline,
         book_feed: match args.book_feed {
             BookFeedMode::Snapshot => "l2Book",
@@ -564,6 +580,14 @@ fn run(args: Args) -> Result<(), RunError> {
             } else {
                 (None, None)
             };
+            if velo_venues::HYPERLIQUID_LOOPBACK_ONLY
+                && (testnet_http_url.is_none() || testnet_ws_url.is_none())
+            {
+                return Err(RunError::Execution(
+                    args.environment,
+                    "This CI build only accepts loopback exchange endpoints. For online use, rebuild velod without VELO_CI_LOOPBACK_ONLY.".into(),
+                ));
+            }
             let credentials = args
                 .live
                 .then(|| {
@@ -581,16 +605,6 @@ fn run(args: Args) -> Result<(), RunError> {
                 .then(|| AuditLog::for_environment(args.environment))
                 .transpose()
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-            // DMS defaults ON for live execution unless explicitly disabled with `--dms-timeout-secs 0`.
-            let scheduled_cancel_timeout_secs = if args.live {
-                match args.dms_timeout_secs {
-                    Some(0) => None,
-                    Some(s) => Some(s),
-                    None => Some(DEFAULT_DMS_TIMEOUT_SECS),
-                }
-            } else {
-                None
-            };
             let trader_id = TraderId::from(if args.environment == Environment::Mainnet {
                 "TRADER-MAINNET"
             } else {
@@ -611,7 +625,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     book_feed: args.book_feed,
                     base_url_http: testnet_http_url,
                     base_url_ws: testnet_ws_url,
-                    scheduled_cancel_timeout_secs,
+                    scheduled_cancel_timeout_secs: dms_timeout_secs.filter(|&s| s != 0),
                     default_order_ttl_ms: args.default_order_ttl_ms.filter(|&v| v > 0),
                     ..Default::default()
                 },
@@ -781,6 +795,24 @@ fn received_signal(event: Option<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_dms_defaults_off_and_rejects_short_timeouts() {
+        for env in ["testnet", "mainnet"] {
+            let base = ["velod", "--environment", env, "--live"];
+            let args = Args::try_parse_from(base).unwrap();
+            assert_eq!(args.dms_timeout_secs.unwrap_or(DEFAULT_DMS_TIMEOUT_SECS), 0);
+            for (value, expected) in [("0", 0), ("15", 15), ("30", 30)] {
+                let args =
+                    Args::try_parse_from(base.into_iter().chain(["--dms-timeout-secs", value]))
+                        .unwrap();
+                assert_eq!(args.dms_timeout_secs, Some(expected));
+            }
+            assert!(
+                Args::try_parse_from(base.into_iter().chain(["--dms-timeout-secs", "14"])).is_err()
+            );
+        }
+    }
 
     #[test]
     fn cli_parses_live_flag_ws_action_inflight_and_risk_rate_limits() {

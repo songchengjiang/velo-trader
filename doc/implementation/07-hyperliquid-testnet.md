@@ -4,6 +4,8 @@
 
 > 演进说明：原基于 `crates/engine-dylib` 动态库包装的接线方式已于 PR #4 退役；当前直接由 `apps/velod` + `crates/velo-venues` 集成锁定版 NautilusTrader `0.69.0`（`high-precision`）。
 
+当前在线测试请直接使用[当前版本在线验收](#当前版本在线验收)。下方旧版接线和交易语法记录仅供历史对照。
+
 ## 公开行情模拟
 
 `velod --environment testnet` 使用 NautilusTrader 0.69.0 的 Hyperliquid 适配器，通过测试网公开 HTTP API 加载市场目录和规格，并通过官方 WebSocket 订阅 BTC 永续的最优买卖报价。`process_ready` 表示本地命令端点已就绪，`market_data_ready` 表示已收到可用 BTC 报价。连接失败时服务输出 `market_data_unavailable` 并重试。WebSocket 适配器处理重连与重订阅，BTC 报价收到后保留 30 秒。其他品种在行情查询或市价委托需要报价时读取公共盘口，BTC 缓存报价不可用时也可读取该盘口。[测试网 WebSocket](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket) · [BBO 订阅规则](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
@@ -68,13 +70,15 @@ CLI 默认以未选品种的状态启动。这时可以运行 `query instruments
 
 `close` 先查询所选永续仓位，再使用有效报价提交只减仓 IOC 市价单。省略数量时按当前仓位数量提交。指定合约数量时须符合最小数量步长，且至多等于当前仓位。`close 25%` 按当前仓位的 25% 换算并向下取整到合约数量步长。百分比大于 0% 且不超过 100%，取整为零时提示修改参数。通过回执和 `query positions` 核对实际成交以及剩余仓位。
 
-`close all` 使用显式品种、会话默认品种或账户范围，依次按这些范围选择。账户范围只读取永续仓位，逐品种提交只减仓 IOC 并汇报回执。实盘的 `close`、`close all` 和 `query positions` 都向交易所查询当前仓位。查询失败或超时会报错，平仓命令不会按缓存数量发单。交易所返回空仓时，`close all` 不发单。
+`close all` 使用显式品种、会话默认品种或账户范围，依次按这些范围选择。账户范围只读取永续仓位，逐品种提交只减仓 IOC 并汇报回执。实盘的 `close`、`close all` 和 `query positions` 均从 Nautilus 的内存缓存读取账户净仓。同一合约下多个策略的持仓按方向相抵，净仓为零时不发平仓单。
+
+启动和重连时，Nautilus 对账并更新缓存，Velo 核对交易所持仓快照。运行中由私有交易事件更新余额、挂单和持仓。`query balance`、`query orders`、`query order <ID>` 和 `query positions` 仅读取引擎内存。单笔查单只覆盖引擎已知的订单。断线或对账尚未完成时，当前账户查询和依赖仓位的平仓请求返回 `recovery_in_progress`。
 
 实盘平仓收到受理回执后，最多再等一秒接收成交或撤销事件。只成交一部分、余量已撤的 IOC 会保留实际成交量，订单显示 `CANCELED` 并从挂单列表移除。`INCOMPLETE` 表示尚未确认请求数量全部成交，程序不会自动补单。`query orders` 显示本地订单状态，核对剩余仓位请使用 `query positions for BTC`（替换为目标品种）。结果未知时，结合 `query pending` 和交易所订单、成交记录核对后再决定是否重试。
 
 ### 仓位和账户操作
 
-- 未选品种时，`query positions` 显示账户的永续仓位与现货持有量。选中永续时，`query positions` 显示开仓均价、标记价、未实现盈亏、强平价、全仓或逐仓方式、杠杆和已用保证金。也可用 `query positions for BTC` 查询指定永续。交易所暂时没有提供的字段显示为 `-`。
+- 用 `query positions for BTC` 查询指定永续。持仓详情使用 Nautilus 缓存和 Portfolio 提供的价格、盈亏及保证金数据。引擎未提供的字段（如强平价、全仓或逐仓方式）显示为 `-`，不会为补齐字段额外请求交易所。
 - `query leverage` 查询所选永续当前杠杆和保证金方式，空仓也可用。`leverage 10` 沿用当前方式，`leverage 10 isolated` 同时指定逐仓。`margin cross` 和 `margin isolated` 切换方式并沿用当前杠杆。成功回执展示请求值与回读值。[更新杠杆](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage)
 - `margin add 50$` 和 `margin remove 50$` 适用于以 USDC 抵押的永续，金额最多精确到六位 USDC 小数。CLI 显示交易所确认的调整额及查询到的已用保证金。结果未知时，用 `query positions` 核对。[调整逐仓保证金](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-isolated-margin)
 - `query fills from <Unix毫秒> [to <Unix毫秒>]` 按时间查询成交。`for <symbol>` 可写在时间范围前或后，用来指定品种。`query funding from <Unix毫秒> [to <Unix毫秒>]` 查询所选永续的资金费。CLI 显示交易所响应范围内最近最多 50 条。无参数的 `query fills` 沿用近期成交，`query funding` 默认查最近 7 天。[成交查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#retrieve-a-users-fills-by-time) · [资金费查询](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
@@ -121,48 +125,50 @@ protect 50% sl 8% tp 15%
 2. **凭据分区与签名边界。** `CredentialsStore` 按 `(Venue, VenueEnvironment, AccountProfile)` 隔离 `.env`（测试网）与 `.env.mainnet`（主网），测试网与主网端点和签名域不可混用。客户单号由 `velo_venues::derive_cloid_hex` 确定性派生 16 字节十六进制编码。将确定拒单、限频、已受理、结果未知映射为不同事件；测试网请求在固定版本的序列化测试中验证 builder 字段省略。[API 钱包与 nonce](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets) · [上游 Builder 归属](https://nautilustrader.io/docs/latest/integrations/hyperliquid/#builder-code-attribution)
 3. **契约与集成测试。** `crates/velo-venues/tests/hyperliquid_phase1.rs` 与 `apps/velod/tests/phase2_live_node.rs` 覆盖合约规格解析、四道 `OrderGate`、共享 WS 窗口、异步持久化栅栏、全单型签发、重启对账与严格保守 TWAP 恢复。日志、崩溃报告、样本和命令行均排除私钥及可重放签名。
 
-## 两条验收路径
+## 当前版本在线验收
 
-离线回归包含在工作区测试中。在线验收使用 Node.js 22.13 或以上版本，从仓库根目录运行独立脚本。脚本通过实际 `velo` 与 `velod` 二进制执行命令，使用现有测试网凭据启动隔离 IPC 端点及订单日志。
+使用 Node.js 22.13 或以上和同一次构建的 `velo`、`velod`。脚本默认只读行情，不加载交易凭据。完整流程只在显式指定 `--execute` 后连接 Hyperliquid Testnet，拒绝主网交易。主网行情用 `--environment mainnet --read-only`。
 
 ```powershell
-cargo build --locked --workspace
-cargo test --locked --workspace
-node scripts/acceptance-hyperliquid-testnet.mjs --execute --bin-dir target/debug
+cargo build --locked -p velo-cli -p velod
+.\target\debug\velod.exe --build-info
+node --test scripts/acceptance-hyperliquid-smoke.test.mjs scripts/acceptance-hyperliquid-testnet.test.mjs
+node scripts/acceptance-hyperliquid-testnet.mjs --read-only
 ```
 
-并行开展验收时，可将同一次构建的 `velo`（`velo.exe`）、`velod`（`velod.exe`）与 `velo-runner`（`velo-runner.exe`）放到独立目录，并把该路径传给 `--bin-dir`（无需额外 `engine_dylib.dll`）。
+在线验收使用独立于 CI 的终端。只要编译时定义了 `VELO_CI_LOOPBACK_ONLY`（包括值为 `0`），适配器就只连接本机回环地址。仅在运行时清除变量不能改变已有二进制。在本机新终端中确认该变量未定义，按上面的命令重新构建，确认 `--build-info` 输出的 `hyperliquid_loopback_only` 为 `false`。在线脚本会在读取账户配置前检查实际使用的 `velod`。后续若要同时保留两种构建，可在 CI 测试终端使用独立的 `CARGO_TARGET_DIR`。
 
-在线验收先确认 BTC 永续空仓、无挂单、无活动或未确认 TWAP，并检查测试 USDC 余额。常规委托和保护单用例按委托价计算的开仓名义额各限于 30 USDC，TWAP 按提交前报价估算的名义额限于 125 USDC。只用专用测试账户，验收期间保持该账户的 BTC 订单和仓位由脚本独占管理。脚本按本次订单编号撤单，并以成交记录核对剩余仓位。只有本次订单的成交净额与仓位相符时才发送只减仓平仓单。缺少归属证据或清理失败时，脚本记录已知编号并返回失败。
+脚本以独立的 IPC 命名空间启动并管理 `velod`，调用 `velo` 时指定 `--no-autostart`。连接失败时会报告命令错误，CLI 不会另外拉起服务。若出现 `no usable metadata`，请先看同一条错误中合约元数据请求失败的具体原因。
 
-默认依次运行限价挂单及重启、原生 TWAP、开仓与原生保护联动。可用 `--case lifecycle`、`--case twap` 或 `--case protection` 复跑单个场景。保护单默认等待自然行情 180 秒，可用 `--protection-wait-seconds` 设置等待时长。观察到一腿成交及另一腿以 `siblingFilledCanceled` 联动取消才算通过。未观察到这两个终态时，脚本保留最后一次查询和清理结果并返回状态码 `2`。任何运行或核对失败返回 `1`，全部选定场景通过返回 `0`。[Hyperliquid 订单终态](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid)
+执行测试网交易前，准备独立账户，至少保留 30 测试 USDC 可用余额。运行期间不要使用其他客户端操作该账户。脚本检查永续仓位、挂单和 TWAP。行情过期或账户对账未就绪时不允许开仓。账户已有委托或持仓时退出，请勿为测试清空正在使用的账户。
 
-独立运行 `--case risk` 验收开仓风控。它使用隔离订单日志记录单笔和品种限额，核对被拒委托的日志及交易所订单历史，重启服务后确认 `halt` 和限额仍生效。暂停时按原单号查单和撤单，`resume` 后再验证一次委托和撤单。最后用最多 16 USDC 的 IOC 委托建立测试仓位，核对本次成交与仓位，再在暂停期间按实际持仓数量执行 `close`，确认 BTC 仓位、挂单和活动 TWAP 均为零。
+脚本和服务的 DMS 默认关闭（`off`），进程崩溃后挂单可能留在交易所。传入 `--dms-timeout-secs 30` 可强制开启（`required`，最小 15 秒）。此时必须收到交易所确认才允许开仓，过期后再次阻止开仓，不自动降级。每次验收的 `dms_config` 事件记录实际请求的模式，重启沿用该设置。
 
-用 `--case market --instrument <symbol>` 验收一个标准永续或 USDC 现货品种。用例在干净的品种状态下挂一笔最多 15 USDC 的 ALO 委托，交叉核对 OID 和 CLOID 后撤销。永续用例核对最终仓位、挂单和 TWAP，现货用例核对挂单和对应币种余额。
+测试账户在本机 `.env` 中配置 `HYPERLIQUID_TESTNET_PK` 和 `HYPERLIQUID_ACCOUNT_ADDRESS`。测试入口不支持 Vault。用 `--env-file <path>` 明确指定文件时仅使用该文件中的测试网配置。未指定时读取仓库根目录文件或进程环境变量。用 `--bin-dir <dir>` 指定二进制目录，默认使用 `CARGO_TARGET_DIR` 或本仓库 `target` 下的 `debug` 目录。
 
-脚本启动时打印脱敏证据文件 `target/hl-acceptance-*/acceptance.json`。证据包含源码修订、工作树状态、二进制 SHA-256、委托编号、场所状态和最终敞口，可在 Hyperliquid 测试网界面用相同编号核对。原始凭据只传给验收用的 `velod` 进程。订单日志留在隔离目录，用于核对丢失回执后的 CLOID。
+```powershell
+node scripts/acceptance-hyperliquid-testnet.mjs --execute --case all
+```
 
-可用已生成的证据独立查询 Hyperliquid 测试网公开接口，核对委托号、终态、数量以及当前 BTC 仓位和活动委托。该入口只使用公开账户地址。
+| 场景 | 检查内容 |
+| --- | --- |
+| `preflight` | 检查账户对账、连接与风控配置，执行 `query orders` 和 `query positions` 确认无挂单、无持仓，不提交买卖单。显式启用 DMS 时还会请求账户级定时撤单并检查确认结果。 |
+| `lifecycle` | 仅指定 `--execute` 时运行。BTC 永续只挂单买入，改单、重启、核对 OID 与 CLOID，按准确订单号撤单。挂单在撤销前仍可能成交。 |
+| `risk` | 在上述流程中额外验证单笔和品种超限拒单、手动暂停、重启后仍暂停、拒绝开仓、允许撤单和恢复。 |
+| `roundtrip` | 以限价 IOC 尝试买入 BTC 永续，核对场所回报、成交和持仓后暂停开仓，按实际数量只减仓平仓，再复查空仓。 |
+| `all` | 依次执行 `risk` 和 `roundtrip`。 |
+
+正常下单的目标名义额为 12 测试 USDC，按最小数量取整后须小于 15。单笔、品种、账户限额分别为 20、22、24 测试 USDC。风控用例会构造超过 20 的只挂单指令来验证拒单。若风控有缺陷，超限指令也可能到达场所。因此只能使用专用测试账户。
+
+每次验收单独设置数据目录和 IPC 命名空间。启动时直接传入 `velod --environment testnet --live`。不创建订单意图数据库，不做脚本状态恢复。重启后交叉检查 `query orders` 和交易所 `orderStatus`。只撤本次已确认编号的订单。回执丢失时不重发，不按价格或数量猜测订单归属。未确认清理完成时请先在测试网核对挂单和持仓，再考虑重试。
+
+脚本将结果和二进制摘要写入本次的 `target/hl-acceptance-*/acceptance.json`。成功退出码为 0，失败为非零。可以单独复核成功的交易记录，复核只查询公开账户数据。
 
 ```powershell
 node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json>
 ```
 
-| 路径 | 操作与通过条件 |
-| --- | --- |
-| 离线插件契约与架构集成 | `cargo test --locked -p velo-venues --test hyperliquid_phase1` 与 `cargo test --locked -p velod --test phase2_live_node` 通过，验证插件注册、四道 `OrderGate`、共享 WS 窗口、异步持久化栅栏与保守 TWAP 恢复 |
-| 离线领域转换与权限 | 最小正单位、负费用及整数系数超过 JS 安全整数但仍在模型范围内的值，用 NautilusTrader 类型精确回读。模型范围外的数值明确拒绝。测试网端点与其他环境凭据组合在发送前被拒 |
-| 离线异步语义 | 重放场所已受理但丢回执、成交先于委托确认、同一成交经流和查询重复到达、查询暂未找到。复用 06 的断言验证原单号、风险预占、计费与暂停条件 |
-| 在线前置 | 操作者预先选择独立测试账户，设测试名义额上限与超时，核对授权和模拟资产。须取得新鲜合约规则、盘口及期初仓位/挂单，隔离并记录本次生成的请求 ID |
-| 在线委托、重启、撤单 | 按当前最小约束选取预算内的限价和数量，用 post-only 下单；确认场所已收并按原客户单号查回，重启服务，再对该单撤余和验证终态。等待期间可能成交，应照实补记成交、费用和仓位；在预算内核对可用的只减仓路径，记录最终在场单和敞口 |
-| 独立在线只减仓 | 在专用测试账户中，核对可处置的实际单向仓位。初始为空时，使用操作者为此用例指定的测试名义额、价格边界和超时建立一笔可验证的仓位。按真实可减量、最小下单约束提交独立客户单号的 `reduce-only` 限价单，核对场所标志、成交、费用和净仓变化；从开仓到平仓的每一步都走 05/06。完成条件为场所证明仓位按预期减少且未反向，无未决挂单，最后余额和仓位一致。未得测试额度或缺少成交则记为未验证，保持对应能力关闭 |
-
-**随单保护单独验能力。** 使用 `--case protection` 核对原生 GTC 主单成交、两腿状态、保护成交和联动撤销。场所未在等待窗口内触发时，在在线证据中保留已验证的主单与子单状态。将纸面或模拟适配器已覆盖的部分成交、断线恢复和保护计算与测试网结果分开记录。
-
-在线请求如果已发送但终态未知，保留原请求号、单号和未决清单，先查单并恢复。测试网未出现部分成交时，把现场观察与离线乱序样本的通过结果分别列出。若运行以全成或拒单告终，记录该路径并将尚未观察到的撤单回路列为待验；仅在上次已核清时用新的独立用例补测。若产生仓位，只在操作者已授权的测试账户限额内处理剩余测试仓位。
-
-使用 CLI 显式选择测试网 profile、绑定系统凭据引用、查询会话与场所能力，分别通过实际终端发单、查单、撤单并检查重启后仓位与余额。主钱包如需签署 Agent 授权，由用户通过已有的钱包完成；Velo 只接收交易凭据的受控引用、签名地址与授权状态。交接锁定版本、真实端点、终端运行记录、最后对账结果和未覆盖能力。若缺少可用测试账户，可并行做已就绪的 08、09；测试网必测项列为待验证，补齐证据后进入 10 的完整 CLI 验收。
+当前脚本不再调用已移除的 `--connect`、`query pending`、`query twap` 或旧版订单日志。历史 TWAP、保护单、跨品种、主网高级场景不在本次自动验收范围内。此前的验收记录仅用于历史对照。
 
 ### 2026-12-06 测试网闭环结果
 

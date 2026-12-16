@@ -49,6 +49,9 @@ pub(crate) struct Options {
     pub(crate) workdir: Option<PathBuf>,
     #[arg(long, conflicts_with = "command")]
     pub(crate) stdin: bool,
+    /// Send a single command to an existing velod without launching a replacement.
+    #[arg(long, conflicts_with = "stdin")]
+    pub(crate) no_autostart: bool,
     #[arg(long)]
     pub(crate) json: bool,
     #[arg(
@@ -429,6 +432,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         &options.command,
     ) {
         Ok(Some(daemon::ControlCommand::Start(args))) => {
+            if options.no_autostart {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--no-autostart conflicts with start",
+                )
+                .into());
+            }
             return run_start(*args, options.json).await;
         }
         Ok(Some(daemon::ControlCommand::Stop(args))) => return daemon::run_stop(args).await,
@@ -475,7 +485,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     let cmd = parse_user_tokens(&options.command)?;
-    let _info = daemon::ensure_daemon_running(environment).await?;
+    if !options.no_autostart {
+        daemon::ensure_daemon_running(environment).await?;
+    }
     let mut client = SessionClient::for_environment(environment)?;
     if let Some((poll_cmd, label)) = strategy_watch::extract_watch_command(&cmd) {
         let mut interrupt = strategy_watch::interrupt()?;
