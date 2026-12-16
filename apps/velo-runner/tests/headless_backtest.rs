@@ -1242,6 +1242,7 @@ export default VeloStrategy({
         bar_types: bar_type_table,
         mark_funding: false,
         timer_ms: None,
+        role_gate: None,
     };
     assert!(subscriptions.quotes);
     assert!(subscriptions.trades);

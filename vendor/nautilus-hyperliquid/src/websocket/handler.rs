@@ -58,17 +58,17 @@ use super::{
     },
     order_guard::{GuardedPost, OrderDenial},
     parse::{
-        parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report, parse_ws_open_interest,
-        parse_ws_order_book_deltas, parse_ws_order_book_depth, parse_ws_order_status_report,
-        parse_ws_public_trade, parse_ws_quote_tick, parse_ws_trade_tick, parse_ws_twap_history_row,
-        parse_ws_twap_slice_fill,
+        parse_ws_asset_context, parse_ws_candle_update, parse_ws_fill_report,
+        parse_ws_open_interest, parse_ws_order_book_deltas, parse_ws_order_book_depth,
+        parse_ws_order_status_report, parse_ws_public_trade, parse_ws_quote_tick,
+        parse_ws_trade_tick, parse_ws_twap_history_row, parse_ws_twap_slice_fill,
     },
     post::PostRouter,
     rate_limits::WebSocketRateLimits,
     trades::TradeStreamUses,
 };
 use crate::{
-    common::{consts::HEARTBEAT_INTERVAL, parse::millis_to_nanos},
+    common::consts::HEARTBEAT_INTERVAL,
     data_types::{
         HyperliquidAllDexsAssetCtxs, HyperliquidAllMids, HyperliquidDexAssetCtx,
         HyperliquidImpactPrices,
@@ -76,7 +76,7 @@ use crate::{
 };
 
 const HEARTBEAT_MESSAGE: &str = r#"{"method":"ping"}"#;
-const CANDLE_COMPLETION_GRACE_MS: u64 = 2_000;
+const CANDLE_COMPLETION_GRACE_NS: u64 = 2_000_000_000;
 
 /// Commands sent from the outer client to the inner message handler.
 #[derive(Debug)]
@@ -249,7 +249,7 @@ pub(super) struct FeedHandler {
     signal: Arc<AtomicBool>,
     client: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-    raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, UnixNanos, Message)>,
     cmd_closed: bool,
     raw_closed: bool,
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
@@ -266,6 +266,7 @@ pub(super) struct FeedHandler {
     instruments: AHashMap<Ustr, InstrumentAny>,
     cloid_cache: CloidCache,
     candles: CandleStreams,
+    candle_epoch: u64,
     candle_expiry: Option<CandleExpiry>,
     asset_context_subs: AHashMap<Ustr, AHashSet<AssetContextDataType>>,
     trade_subs: AHashMap<Ustr, TradeStreamUses>,
@@ -292,7 +293,7 @@ impl FeedHandler {
     pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
-        raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, UnixNanos, Message)>,
         out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
         account_id: Option<AccountId>,
         subscriptions: SubscriptionState,
@@ -327,6 +328,7 @@ impl FeedHandler {
             instruments: AHashMap::new(),
             cloid_cache,
             candles: CandleStreams::default(),
+            candle_epoch: 0,
             candle_expiry: None,
             asset_context_subs: AHashMap::new(),
             trade_subs: AHashMap::new(),
@@ -578,7 +580,7 @@ impl FeedHandler {
                 }
 
                 raw_msg = self.raw_rx.recv(), if !self.raw_closed => {
-                    let Some(raw_msg) = raw_msg else {
+                    let Some((epoch, received, raw_msg)) = raw_msg else {
                         self.raw_closed = true;
                         continue;
                     };
@@ -590,6 +592,8 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
+                                self.candle_expiry = None;
+                                self.candles.discard_pending();
                                 log::info!("Received RECONNECTED sentinel");
                                 return Some(NautilusWsMessage::Reconnected);
                             }
@@ -635,8 +639,21 @@ impl FeedHandler {
 
                                     let ts_init = self.clock.get_time_ns();
 
+                                    // A raw frame can wait behind other work until a replacement
+                                    // socket is active. Never restamp it as new market data.
+                                    // Private executions and post replies must still drain.
+                                    if matches!(&msg, HyperliquidWsMessage::Bbo { .. }
+                                        | HyperliquidWsMessage::Trades { .. }
+                                        | HyperliquidWsMessage::Candle { .. }
+                                        | HyperliquidWsMessage::L2 { .. }
+                                        | HyperliquidWsMessage::L2Book { .. })
+                                        && self.client.as_ref().is_some_and(|client| client.connection_epoch() != epoch)
+                                    {
+                                        continue;
+                                    }
                                     if let HyperliquidWsMessage::Candle { data } = msg {
-                                        if let Some(bar) = self.candles.observe(data, &self.instruments, ts_init) {
+                                        self.candle_epoch = epoch;
+                                        if let Some(bar) = self.candles.observe(data, &self.instruments, received) {
                                             return Some(NautilusWsMessage::Candle(bar));
                                         }
                                         continue;
@@ -739,13 +756,17 @@ impl FeedHandler {
         };
 
         self.candle_expiry = None;
-        let ts_init = self.clock.get_time_ns();
-        self.candles.expire(
-            through,
-            &self.instruments,
-            ts_init,
-            &mut self.message_buffer,
-        );
+        // Expiry can run before the reconnect sentinel reaches the head of raw_rx.
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.connection_epoch() != self.candle_epoch)
+        {
+            self.candles.discard_pending();
+            return None;
+        }
+        self.candles
+            .expire(through, &self.instruments, &mut self.message_buffer);
         self.message_buffer.pop_front()
     }
 
@@ -1796,6 +1817,13 @@ struct CandleStreams {
 }
 
 impl CandleStreams {
+    fn discard_pending(&mut self) {
+        self.deadlines.clear();
+        for stream in self.streams.values_mut() {
+            stream.pending = None;
+        }
+    }
+
     fn register(&mut self, key: String, bar_type: BarType) {
         self.streams
             .entry(key)
@@ -1831,52 +1859,56 @@ impl CandleStreams {
         let stream = self.streams.get_mut(&key)?;
         let instrument = instruments.get(&data.s)?;
 
+        // Validate before touching the pending revision, its deadline, or
+        // the rollover path. An invalid successor confirms nothing.
+        let bar = match parse_ws_candle_update(&data, instrument, &stream.bar_type, ts_init) {
+            Ok(bar) => bar,
+            Err(e) => {
+                log::warn!("Invalid candle for {key}: {e}");
+                return None;
+            }
+        };
         if stream
             .last_emitted
-            .is_some_and(|close| data.close_time <= close)
+            .is_some_and(|close| bar.ts_event <= close)
         {
             return None;
         }
-
         if let Some(pending) = &mut stream.pending {
-            match data.close_time.cmp(&pending.data.close_time) {
+            match bar.ts_event.cmp(&pending.bar.ts_event) {
                 std::cmp::Ordering::Less => return None,
                 std::cmp::Ordering::Equal => {
-                    pending.data = data;
+                    pending.bar = bar;
                     return None;
                 }
+                // A successor cannot confirm a close ahead of the local clock.
+                std::cmp::Ordering::Greater if ts_init < pending.bar.ts_event => return None,
                 std::cmp::Ordering::Greater => {}
             }
         }
-
-        // Hyperliquid reports the interval's last millisecond inclusively
-        let Some(deadline) = data
-            .close_time
-            .checked_add(1 + CANDLE_COMPLETION_GRACE_MS)
-            .and_then(|millis| millis_to_nanos(millis).ok())
-        else {
-            log::warn!(
-                "Candle deadline is out of range for {key}: {}",
-                data.close_time
-            );
-            return None;
-        };
-
-        let previous = stream.pending.replace(PendingCandle { data, deadline });
+        let deadline = UnixNanos::from(
+            bar.ts_event
+                .as_u64()
+                .checked_add(CANDLE_COMPLETION_GRACE_NS)?,
+        );
+        let previous = stream.pending.replace(PendingCandle {
+            bar,
+            symbol: data.s,
+            deadline,
+        });
         if let Some(previous) = &previous {
             Self::remove_deadline(&mut self.deadlines, &key, previous.deadline);
         }
 
         self.deadlines.entry(deadline).or_default().insert(key);
 
-        previous.and_then(|pending| stream.emit(&pending.data, instrument, ts_init))
+        previous.map(|pending| stream.emit(pending))
     }
 
     fn expire(
         &mut self,
         through: UnixNanos,
         instruments: &AHashMap<Ustr, InstrumentAny>,
-        ts_init: UnixNanos,
         output: &mut VecDeque<NautilusWsMessage>,
     ) {
         while let Some(entry) = self.deadlines.first_entry()
@@ -1885,10 +1917,9 @@ impl CandleStreams {
             for key in entry.remove() {
                 if let Some(stream) = self.streams.get_mut(&key)
                     && let Some(pending) = stream.pending.take()
-                    && let Some(instrument) = instruments.get(&pending.data.s)
-                    && let Some(bar) = stream.emit(&pending.data, instrument, ts_init)
+                    && instruments.contains_key(&pending.symbol)
                 {
-                    output.push_back(NautilusWsMessage::Candle(bar));
+                    output.push_back(NautilusWsMessage::Candle(stream.emit(pending)));
                 }
             }
         }
@@ -1911,31 +1942,19 @@ impl CandleStreams {
 struct CandleStream {
     bar_type: BarType,
     pending: Option<PendingCandle>,
-    last_emitted: Option<u64>,
+    last_emitted: Option<UnixNanos>,
 }
 
 impl CandleStream {
-    fn emit(
-        &mut self,
-        data: &CandleData,
-        instrument: &InstrumentAny,
-        ts_init: UnixNanos,
-    ) -> Option<Bar> {
-        match parse_ws_candle(data, instrument, &self.bar_type, ts_init) {
-            Ok(bar) => {
-                self.last_emitted = Some(data.close_time);
-                Some(bar)
-            }
-            Err(e) => {
-                log::error!("Error parsing closed candle: {e}");
-                None
-            }
-        }
+    fn emit(&mut self, pending: PendingCandle) -> Bar {
+        self.last_emitted = Some(pending.bar.ts_event);
+        pending.bar
     }
 }
 
 struct PendingCandle {
-    data: CandleData,
+    bar: Bar,
+    symbol: Ustr,
     deadline: UnixNanos,
 }
 
@@ -2370,15 +2389,15 @@ pub(super) mod tests {
                     Symbol::new("BTC-PERP"),
                     *HYPERLIQUID_VENUE,
                 ))
-                .raw_symbol(Symbol::new("BTC-PERP"))
+                .raw_symbol(Symbol::new("BTC"))
                 .base_currency(Currency::from("BTC"))
                 .quote_currency(Currency::from("USDC"))
                 .settlement_currency(Currency::from("USDC"))
                 .is_inverse(false)
                 .price_precision(2)
-                .size_precision(3)
+                .size_precision(5)
                 .price_increment(Price::from("0.01"))
-                .size_increment(Quantity::from("0.001"))
+                .size_increment(Quantity::from("0.00001"))
                 .ts_event(UnixNanos::default())
                 .ts_init(UnixNanos::default())
                 .build()
@@ -2447,21 +2466,87 @@ pub(super) mod tests {
                 .is_none()
         );
         assert_eq!(candles.deadline(), Some(deadline));
-        candles.expire(before, &instruments, before, &mut output);
+        candles.expire(before, &instruments, &mut output);
         assert!(output.is_empty());
 
-        candles.expire(deadline, &instruments, emitted_at, &mut output);
+        candles.expire(deadline, &instruments, &mut output);
 
         let Some(NautilusWsMessage::Candle(bar)) = output.pop_front() else {
             panic!("expected a candle at its deadline");
         };
 
-        assert_eq!(bar, expected_candle("60704.0", "11.456", emitted_at));
+        assert_eq!(bar, expected_candle("60704.0", "11.456", before));
 
         assert!(candles.observe(latest, &instruments, emitted_at).is_none());
         assert_eq!(candles.deadline(), None);
-        candles.expire(emitted_at, &instruments, emitted_at, &mut output);
+        candles.expire(emitted_at, &instruments, &mut output);
         assert!(output.is_empty());
+    }
+
+    #[rstest]
+    fn candle_pending_revision_cannot_cross_a_reconnect_or_close_early() {
+        let (mut candles, instruments, first) = candle_stream();
+        let deadline = UnixNanos::from(CANDLE_DEADLINE_NS);
+        let received = UnixNanos::from(CANDLE_DEADLINE_NS - 3_000_000_000);
+        let mut output = VecDeque::new();
+        assert!(
+            candles
+                .observe(first.clone(), &instruments, received)
+                .is_none()
+        );
+        for (t, close_time) in [
+            (first.t + 60_000, first.close_time + 60_000),
+            (first.t + 1, first.close_time),
+            (first.t, first.close_time + 1),
+        ] {
+            let invalid = CandleData {
+                t,
+                close_time,
+                ..first
+            };
+            assert!(candles.observe(invalid, &instruments, received).is_none());
+            assert_eq!(candles.deadline(), Some(deadline));
+        }
+        candles.discard_pending();
+        candles.expire(deadline, &instruments, &mut output);
+        assert!(output.is_empty());
+        assert!(candles.observe(first, &instruments, deadline).is_none());
+        candles.expire(deadline, &instruments, &mut output);
+        assert_eq!(output.len(), 1);
+    }
+
+    #[rstest]
+    fn invalid_candle_cannot_revise_or_confirm_a_pending_bar() {
+        let (mut candles, instruments, first) = candle_stream();
+        let deadline = UnixNanos::from(CANDLE_DEADLINE_NS);
+        let received = UnixNanos::from(CANDLE_DEADLINE_NS - 5_000_000_000);
+        let after_close = UnixNanos::from(CANDLE_DEADLINE_NS - 1_000_000_000);
+        assert!(
+            candles
+                .observe(first.clone(), &instruments, received)
+                .is_none()
+        );
+        for offset in [0, 60_000] {
+            let bad = CandleData {
+                t: first.t + offset,
+                close_time: first.close_time + offset,
+                l: dec!(0),
+                c: dec!(0),
+                v: dec!(2),
+                ..first
+            };
+            assert!(candles.observe(bad, &instruments, after_close).is_none());
+            assert_eq!(candles.deadline(), Some(deadline));
+        }
+        let mut output = VecDeque::new();
+        candles.expire(deadline, &instruments, &mut output);
+        let Some(NautilusWsMessage::Candle(bar)) = output.pop_front() else {
+            panic!("expected the original close timer to fire");
+        };
+        assert_eq!(bar, expected_candle("60702.0", "23.64217", received));
+        assert_eq!(bar.ts_init, received);
+        assert!(output.is_empty());
+        assert_eq!(candles.deadline(), None);
     }
 
     #[rstest]
@@ -2481,20 +2566,21 @@ pub(super) mod tests {
         };
 
         let rollover_at = UnixNanos::from(1_795_656_900_500_000_000);
+        let received = UnixNanos::from(1_795_656_899_000_000_000);
         let mut output = VecDeque::new();
 
         assert!(
             candles
-                .observe(first.clone(), &instruments, rollover_at)
+                .observe(first.clone(), &instruments, received)
                 .is_none()
         );
         assert!(candles.observe(older, &instruments, rollover_at).is_none());
 
         let bar = candles.observe(next, &instruments, rollover_at).unwrap();
-        assert_eq!(bar, expected_candle("60702.0", "23.642", rollover_at));
+        assert_eq!(bar, expected_candle("60702.0", "23.64217", received));
         assert!(candles.observe(first, &instruments, rollover_at).is_none());
         let first_deadline = UnixNanos::from(CANDLE_DEADLINE_NS);
-        candles.expire(first_deadline, &instruments, first_deadline, &mut output);
+        candles.expire(first_deadline, &instruments, &mut output);
         assert!(output.is_empty());
         assert_eq!(
             candles.deadline(),
@@ -2520,7 +2606,7 @@ pub(super) mod tests {
 
         let mut output = VecDeque::new();
 
-        candles.expire(deadline, &instruments, deadline, &mut output);
+        candles.expire(deadline, &instruments, &mut output);
 
         assert_eq!(candles.deadline(), None);
         assert!(output.is_empty());
@@ -2540,18 +2626,18 @@ pub(super) mod tests {
         let mut output = VecDeque::new();
 
         assert!(candles.observe(invalid, &instruments, deadline).is_none());
-        candles.expire(deadline, &instruments, deadline, &mut output);
+        candles.expire(deadline, &instruments, &mut output);
         assert!(output.is_empty());
         assert_eq!(candles.deadline(), None);
 
         assert!(candles.observe(valid, &instruments, deadline).is_none());
-        candles.expire(deadline, &instruments, deadline, &mut output);
+        candles.expire(deadline, &instruments, &mut output);
 
         let Some(NautilusWsMessage::Candle(bar)) = output.pop_front() else {
             panic!("expected a valid revision to publish after the malformed candle");
         };
 
-        assert_eq!(bar, expected_candle("60702.0", "23.642", deadline));
+        assert_eq!(bar, expected_candle("60702.0", "23.64217", deadline));
         assert!(output.is_empty());
     }
 
@@ -2595,7 +2681,7 @@ pub(super) mod tests {
 
         assert!(candles.observe(minute, &instruments, deadline).is_none());
         assert!(candles.observe(five_min, &instruments, deadline).is_none());
-        candles.expire(deadline, &instruments, deadline, &mut output);
+        candles.expire(deadline, &instruments, &mut output);
 
         let mut bars: Vec<_> = output
             .into_iter()
@@ -2608,16 +2694,15 @@ pub(super) mod tests {
             })
             .collect();
 
-        bars.sort_by_key(|bar| bar.ts_event);
-        let one_min_bar = expected_candle("60702.0", "23.642", deadline);
+        bars.sort_by_key(|bar| bar.bar_type.spec().step);
+        let one_min_bar = expected_candle("60702.0", "23.64217", deadline);
 
         let five_min_bar = Bar {
             bar_type: five_min_type,
-            ts_event: UnixNanos::from(1_795_656_600_000_000_000),
             ..one_min_bar
         };
 
-        assert_eq!(bars, [five_min_bar, one_min_bar]);
+        assert_eq!(bars, [one_min_bar, five_min_bar]);
         assert_eq!(candles.deadline(), None);
     }
 
@@ -2646,9 +2731,19 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         revision["data"]["v"] = json!("11.456");
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(CANDLE_FRAME.into()),
+            ))
+            .unwrap();
+        raw_tx
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(revision.to_string().into()),
+            ))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2665,7 +2760,9 @@ pub(super) mod tests {
         );
 
         for frame in [RECONNECTED, CANDLE_FRAME, RECONNECTED] {
-            raw_tx.send(Message::Text(frame.into())).unwrap();
+            raw_tx
+                .send((0, handler.clock.get_time_ns(), Message::Text(frame.into())))
+                .unwrap();
         }
 
         for _ in 0..2 {
@@ -2698,7 +2795,11 @@ pub(super) mod tests {
         let mut revision: serde_json::Value = serde_json::from_str(CANDLE_FRAME).unwrap();
         revision["data"]["c"] = json!("60704.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(revision.to_string().into()),
+            ))
             .unwrap();
         handler.candle_expiry = Some(CandleExpiry {
             through: deadline,
@@ -2707,7 +2808,11 @@ pub(super) mod tests {
 
         revision["data"]["c"] = json!("60706.0");
         raw_tx
-            .send(Message::Text(revision.to_string().into()))
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(revision.to_string().into()),
+            ))
             .unwrap();
 
         let message = tokio::time::timeout(Duration::from_secs(1), handler.next())
@@ -2720,7 +2825,7 @@ pub(super) mod tests {
 
         assert_eq!(
             bar,
-            expected_candle("60704.0", "23.642", CANDLE_EXPIRED_CLOCK.get_time_ns())
+            expected_candle("60704.0", "23.64217", CANDLE_EXPIRED_CLOCK.get_time_ns())
         );
         assert_eq!(handler.raw_rx.len(), 1);
     }
@@ -2739,7 +2844,13 @@ pub(super) mod tests {
             .register(CANDLE_KEY.to_string(), candle_bar_type());
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         handler.raw_rx = raw_rx;
-        raw_tx.send(Message::Text(CANDLE_FRAME.into())).unwrap();
+        raw_tx
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(CANDLE_FRAME.into()),
+            ))
+            .unwrap();
 
         let wake_at = tokio::time::Instant::now() + Duration::from_secs(2);
 
@@ -2768,7 +2879,11 @@ pub(super) mod tests {
 
         assert_eq!(
             bar,
-            expected_candle("60702.0", "23.642", UnixNanos::from(CANDLE_DEADLINE_NS))
+            expected_candle(
+                "60702.0",
+                "23.64217",
+                UnixNanos::from(CANDLE_DEADLINE_NS - 2_000_000_000)
+            )
         );
 
         let next = handler.next();
@@ -2800,7 +2915,7 @@ pub(super) mod tests {
             Price::from("60663.0"),
             Price::from(close),
             Quantity::from(volume),
-            UnixNanos::from(1_795_656_840_000_000_000),
+            UnixNanos::from(1_795_656_900_000_000_000),
             ts_init,
         )
     }
@@ -3397,7 +3512,13 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
                 text.len(), e.classify(), e.line(), e.column(),
             ));
-            raw_tx.send(Message::Text(text.to_owned().into())).unwrap();
+            raw_tx
+                .send((
+                    0,
+                    handler.clock.get_time_ns(),
+                    Message::Text(text.to_owned().into()),
+                ))
+                .unwrap();
         }
 
         for case in fixtures["conversion"].as_array().unwrap() {
@@ -3408,11 +3529,17 @@ pub(super) mod tests {
                 "Error parsing WebSocket message: class={class}, client_id=937, payload_bytes={}, category=conversion",
                 text.len(),
             ));
-            raw_tx.send(Message::Text(text.into())).unwrap();
+            raw_tx
+                .send((0, handler.clock.get_time_ns(), Message::Text(text.into())))
+                .unwrap();
         }
 
         raw_tx
-            .send(Message::Text(nautilus_network::RECONNECTED.into()))
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(nautilus_network::RECONNECTED.into()),
+            ))
             .unwrap();
         drop(raw_tx);
         drop(cmd_tx);
@@ -3603,19 +3730,23 @@ pub(super) mod tests {
             1,
         );
         raw_tx
-            .send(Message::Text(
-                json!({
-                    "channel": "subscriptionResponse",
-                    "data": {
-                        "method": "unsubscribe",
-                        "subscription": {
-                            "type": "trades",
-                            "coin": "RELEASED",
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(
+                    json!({
+                        "channel": "subscriptionResponse",
+                        "data": {
+                            "method": "unsubscribe",
+                            "subscription": {
+                                "type": "trades",
+                                "coin": "RELEASED",
+                            },
                         },
-                    },
-                })
-                .to_string()
-                .into(),
+                    })
+                    .to_string()
+                    .into(),
+                ),
             ))
             .unwrap();
         drop(raw_tx);

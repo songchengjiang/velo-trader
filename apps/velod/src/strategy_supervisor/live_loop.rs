@@ -3,12 +3,14 @@ use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{data::BarType, identifiers::{InstrumentId, StrategyId}, instruments::{Instrument, InstrumentAny}};
 use tokio::{sync::{mpsc, oneshot, watch}, time::Instant};
 use velo_command::{
+    binding::RolePlan,
     strategy::{BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState, StrategyStatus},
     strategy_wire::{Session, StepBatch, WireRequest, WireTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_strategy_core::{bounded_message, publish_strategy_status, synthetic_order_denied},
     bridge::{BridgeLiveWaiters, BridgeMarketEvent, BridgeSubscriptions, BridgeTelemetry, MarketMailbox, VeloStrategyBridge},
+    role_gate::RoleGate,
     strategy_staging::StagedStrategy,
 };
 use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type};
@@ -53,47 +55,82 @@ pub(super) async fn supervise_async(
                 c.param_schema = param_schema; c.run_epoch = run_epoch;
             });
             let init = async {
-                if indicators.inputs.bar && bar_type.is_none() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Strategy bar indicator has no timeframe; pass `candle <interval>`"));
-                }
-                let mut indicator_bars = BTreeMap::new();
-                for tf in indicators.timeframes {
-                    let bt = parse_candle_bar_type(primary_id, &tf).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
-                    indicator_bars.insert(tf, bt);
-                }
-                let subscribed = StrategyMarketCallbacks {
-                    quote: callbacks.quote || indicators.inputs.quote,
-                    trade: callbacks.trade || indicators.inputs.trade,
-                    book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-                    bar: bar_type.is_some() && (callbacks.bar || indicators.inputs.bar),
-                    mark_funding: callbacks.mark_funding, timer_ms: callbacks.timer_ms,
-                };
-                if !subscribed.bar { status.send_modify(|c| c.candle_interval = None); }
-                let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
-                let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
+                let role_map: BTreeMap<String, InstrumentId> = roles.iter().cloned().collect();
+                let plan = RolePlan::compile(&indicators, &role_map)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let (session, bound_bar_type, indicator_bars, bar_type_table, live_subs, subscribed, mailbox_ids) =
+                    if let Some(plan) = plan {
+                        if bar_type.is_some() {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Role strategies declare bars per role, not via --candle"));
+                        }
+                        let ordered: Vec<InstrumentAny> = plan.session.instrument_table.iter().map(|id| {
+                            instruments.iter().find(|i| i.id() == *id).cloned()
+                                .ok_or_else(|| io::Error::other(format!("missing bound instrument {id}")))
+                        }).collect::<io::Result<_>>()?;
+                        let mut gate = RoleGate::new(plan, ordered.clone());
+                        gate.bind_generation(run_epoch, Arc::clone(&epoch_gate));
+                        if let SupervisorBackend::Live { .. } = &backend {
+                            let slot = backend.live_slot().map_err(|e| io::Error::other(e.message))?;
+                            if let Some(cg) = slot.ctx.connection_gate.clone() {
+                                gate.live_with_clock(move || { let s = cg.state(); (s.ready, s.generation, s.opened_ns) });
+                            } else {
+                                gate.live_with_clock(|| (true, 1, 0));
+                            }
+                        }
+                        let session = gate.plan.session.clone();
+                        let indicator_bars = gate.plan.bars.clone();
+                        let bar_type_table: Vec<BarType> = indicator_bars.values().copied().collect();
+                        let subs = gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
+                        let sub_flags = StrategyMarketCallbacks {
+                            quote: subs.quotes, trade: subs.trades, book_deltas: subs.book_deltas,
+                            bar: !bar_type_table.is_empty(), mark_funding: callbacks.mark_funding, timer_ms: callbacks.timer_ms,
+                        };
+                        let ids = session.instrument_table.clone();
+                        host.instruments = ordered;
+                        host.role_gate = Some(gate);
+                        status.send_modify(|c| c.candle_interval = None);
+                        (session, None, indicator_bars, bar_type_table, subs, sub_flags, ids)
+                    } else {
+                        if indicators.inputs.bar && bar_type.is_none() {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Strategy bar indicator has no timeframe; pass `candle <interval>`"));
+                        }
+                        let mut indicator_bars = BTreeMap::new();
+                        for tf in indicators.timeframes {
+                            let bt = parse_candle_bar_type(primary_id, &tf).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+                            indicator_bars.insert(tf, bt);
+                        }
+                        let subscribed = StrategyMarketCallbacks {
+                            quote: callbacks.quote || indicators.inputs.quote,
+                            trade: callbacks.trade || indicators.inputs.trade,
+                            book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                            bar: bar_type.is_some() && (callbacks.bar || indicators.inputs.bar),
+                            mark_funding: callbacks.mark_funding, timer_ms: callbacks.timer_ms,
+                        };
+                        if !subscribed.bar { status.send_modify(|c| c.candle_interval = None); }
+                        let bound_bar_type = subscribed.bar.then_some(bar_type).flatten();
+                        let bar_type_table = build_bar_type_table(bound_bar_type, &indicator_bars);
+                        let session_sub = StrategyMarketCallbacks { bar: !bar_type_table.is_empty(), ..subscribed };
+                        let session = Session::single(primary_id, session_sub);
+                        let subs = BridgeSubscriptions {
+                            instrument_id: primary_id, extra_instruments,
+                            quotes: subscribed.quote || subscribed.timer_ms.is_some(),
+                            trades: subscribed.trade, book_deltas: subscribed.book_deltas,
+                            bar_types: bar_type_table.clone(), mark_funding: subscribed.mark_funding,
+                            timer_ms: subscribed.timer_ms, role_gate: None,
+                        };
+                        (session, bound_bar_type, indicator_bars, bar_type_table, subs, subscribed, all_instrument_ids.clone())
+                    };
                 let all_bars = bar_type_table.clone();
-                let session_sub = StrategyMarketCallbacks { bar: !bar_type_table.is_empty(), ..subscribed };
-                let session = if roles.is_empty() && all_instrument_ids.len() == 1 {
-                    Session::single(primary_id, session_sub)
-                } else {
-                    Session::multi(roles.clone(), vec![session_sub; roles.len()])
-                };
                 let (startup_trades, startup_logs) = host.callback(WireRequest::Start {
                     session, bar_type: bound_bar_type, indicator_bars, bar_type_table, initial_params,
                 }).await?;
                 let (stream, exec_stream) = match &backend {
                     SupervisorBackend::Live { .. } => {
                         let slot = backend.live_slot().map_err(|e| io::Error::other(e.message))?;
-                        let mailbox = MarketMailbox::new(all_instrument_ids.clone());
+                        let mailbox = MarketMailbox::new(mailbox_ids);
                         let (exec_tx, exec_rx) = mpsc::unbounded_channel();
-                        let subs = BridgeSubscriptions {
-                            instrument_id: primary_id, extra_instruments,
-                            quotes: subscribed.quote || subscribed.timer_ms.is_some(),
-                            trades: subscribed.trade, book_deltas: subscribed.book_deltas,
-                            bar_types: all_bars, mark_funding: subscribed.mark_funding, timer_ms: subscribed.timer_ms,
-                        };
                         let bridge = VeloStrategyBridge::new_live(
-                            strategy_id, subs, Arc::clone(&mailbox), exec_tx,
+                            strategy_id, live_subs, Arc::clone(&mailbox), exec_tx,
                             BridgeLiveWaiters::new(), slot.ctx.risk_gate(), telemetry.clone(),
                         );
                         if check_run_epoch(run_epoch, &epoch_gate).is_err() { return Ok(None); }
@@ -270,12 +307,29 @@ impl LiveLoop<'_> {
             }
         }
         if drain_mailbox { self.feed.drain_if_mailbox(&mut batch); }
+        if let Some(gate) = &self.host.role_gate {
+            batch.gaps.extend(gate.reconnect());
+            batch.quotes.retain(|q| gate.accept_live(q.ts_init.as_u64()));
+            batch.trades.retain(|t| gate.accept_live(t.ts_init.as_u64()));
+            batch.book_deltas.retain(|d| gate.accept_live(d.ts_init.as_u64()));
+            batch.bars.retain(|b| gate.accept_live(b.ts_init.as_u64()));
+        }
         let (q_cnt, t_cnt, b_cnt, bar_cnt) = (
             batch.quotes.len() as u64, batch.trades.len() as u64,
             batch.book_deltas.len() as u64, batch.bars.len() as u64,
         );
         for q in &batch.quotes { self.host.last_quotes.insert(q.instrument_id, *q); }
+        let gate_events = self.host.role_gate.is_some().then(|| (
+            batch.gaps.clone(), batch.book_deltas.clone(), batch.quotes.clone(), batch.trades.clone(), batch.bars.clone(),
+        ));
         let (trades, step_logs) = self.host.callback(WireRequest::StepBatch(Box::new(batch))).await?;
+        if let (Some(gate), Some((gaps, books, quotes, trades_ev, bars))) = (&self.host.role_gate, gate_events) {
+            for gap in gaps { gate.gap(gap); }
+            for d in &books { gate.book(d); }
+            for q in &quotes { gate.quote(q); }
+            for t in &trades_ev { gate.trade(t); }
+            for b in &bars { gate.bar(b); }
+        }
         if q_cnt > 0 { self.counters.quotes_processed.fetch_add(q_cnt, Ordering::Relaxed); }
         if t_cnt > 0 { self.counters.trades_processed.fetch_add(t_cnt, Ordering::Relaxed); }
         if b_cnt > 0 { self.counters.book_updates_processed.fetch_add(b_cnt, Ordering::Relaxed); }

@@ -373,6 +373,7 @@ pub struct StrategyRuntime {
     invoke: Option<v8::Global<v8::Function>>,
     market_cache: Option<V8MarketCache>,
     runtime: GuardedJsRuntime,
+    declaration: StrategyIndicatorSubscriptions,
     native_declarations: BTreeMap<String, Value>,
     param_schema: BTreeMap<String, StrategyParamSpec>,
     params: BTreeMap<String, Value>,
@@ -471,7 +472,7 @@ impl StrategyRuntime {
                 let v1 = arr.get_index(scope, 1).ok_or("Missing strategy market callbacks")?;
                 let callbacks = serde_v8::from_v8(scope, v1).map_err(|e| e.to_string())?;
                 let v2 = arr.get_index(scope, 2).ok_or("Missing strategy indicator subscriptions")?;
-                let subscriptions = serde_v8::from_v8(scope, v2).map_err(|e| e.to_string())?;
+                let subscriptions: StrategyIndicatorSubscriptions = serde_v8::from_v8(scope, v2).map_err(|e| e.to_string())?;
                 let v3 = arr.get_index(scope, 3).ok_or("Missing native indicator declarations")?;
                 let native = v8::Local::<v8::String>::try_from(v3).map_err(|e| e.to_string())?.to_rust_string_lossy(scope);
                 let native_declarations = serde_json::from_str(&native).map_err(|e| e.to_string())?;
@@ -496,17 +497,19 @@ impl StrategyRuntime {
             Ok::<_, String>((invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params))
         }.await;
         if let Some(fault) = runtime.leave(guard_token) { return Err(fault.message().to_owned()); }
-        let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params) = init_result?;
-        let market_cache = { deno_core::scope!(scope, runtime.js()); V8MarketCache::new(scope)? };
-        runtime.exit();
-        Ok((
-            Self {
-                invoke: Some(invoke), market_cache: Some(market_cache), runtime,
-                native_declarations, param_schema, params, param_version: 1, started: false, execution_callbacks,
-            },
-            callbacks,
-            subscriptions,
-        ))
+            let (invoke, callbacks, subscriptions, native_declarations, execution_callbacks, param_schema, params) = init_result?;
+            IndicatorRegistry::validate_declarations(&native_declarations)?;
+            let market_cache = { deno_core::scope!(scope, runtime.js()); V8MarketCache::new(scope)? };
+            runtime.exit();
+            Ok((
+                Self {
+                    invoke: Some(invoke), market_cache: Some(market_cache), runtime,
+                    declaration: subscriptions.clone(),
+                    native_declarations, param_schema, params, param_version: 1, started: false, execution_callbacks,
+                },
+                callbacks,
+                subscriptions,
+            ))
     }
 
     #[must_use] pub fn guard_fault(&self) -> Option<GuardFault> { self.runtime.guard_fault() }
@@ -514,6 +517,26 @@ impl StrategyRuntime {
     #[must_use] pub fn param_schema(&self) -> &BTreeMap<String, StrategyParamSpec> { &self.param_schema }
     #[must_use] pub fn params(&self) -> &BTreeMap<String, Value> { &self.params }
     #[must_use] pub fn param_version(&self) -> u64 { self.param_version }
+
+    #[must_use] pub fn has_indicator_deps(&self) -> bool {
+        self.declaration.roles.iter().any(|r| r.depends_on.iter().any(|d| d.starts_with("indicator:")))
+    }
+
+    /// Returns sorted aliases of currently initialized native & custom indicators.
+    pub async fn warmed_indicators(&mut self) -> Vec<String> {
+        let mut warmed: Vec<String> = {
+            let state = self.runtime.js().op_state();
+            let state = state.borrow();
+            let ind = state.borrow::<NativeIndicators>();
+            ind.aliases.iter().filter(|&(_, &id)| ind.registry.is_warmed(id)).map(|(k, _)| k.clone()).collect()
+        };
+        if let Ok(custom) = self.invoke("__warmed", None).await {
+            warmed.extend(custom);
+        }
+        warmed.sort();
+        warmed.dedup();
+        warmed
+    }
 
     /// Updates the zero-latency local L2 order book cache read by `ctx.book()`.
     pub fn update_book_snapshot(&mut self, snapshot: BookSnapshot) {
@@ -546,8 +569,7 @@ impl StrategyRuntime {
         initial_params: BTreeMap<String, Value>, defer_start: bool,
     ) -> Result<Vec<String>, String> {
         if self.started { return Err("duplicate Start".into()); }
-        velo_command::strategy_wire::validate_bar_bindings(&session, bar_type, &indicator_bars, &bars).map_err(|e| e.to_string())?;
-        session.validate(&bars).map_err(|e| e.to_string())?;
+        session.validate_start(&self.declaration, bar_type, &indicator_bars, &bars)?;
         let resolved_params = if initial_params.is_empty() {
             self.params.clone()
         } else {
@@ -556,19 +578,13 @@ impl StrategyRuntime {
         let mut indicators = NativeIndicators::default();
         for (name, mut decl) in std::mem::take(&mut self.native_declarations) {
             let target = decl.as_object_mut().ok_or("invalid indicator")?.remove("instrument");
-            let instrument_id = session.resolve(target.as_ref().map(|v| v.as_str().ok_or("invalid indicator target")).transpose()?)?;
-            let input = decl["input"].as_str().ok_or("missing input")?;
-            session.index(instrument_id, |s| match input {
-                "bar" => s.bar, "quote" => s.quote, "book_deltas" => s.book_deltas, "trade" => s.trade, _ => false,
-            }).map_err(|e| e.to_string())?;
-            let indicator_bar = if input == "bar" {
-                match decl.get("timeframe").and_then(Value::as_str) {
-                    Some(tf) => indicator_bars.get(&format!("{instrument_id}/{tf}")).or_else(|| indicator_bars.get(tf)).copied(),
-                    None => bar_type,
-                }
-            } else {
-                None
-            };
+            let (instrument_id, indicator_bar) = session.indicator_source(
+                target.as_ref().map(|v| v.as_str().ok_or("invalid indicator target")).transpose()?,
+                decl["input"].as_str().ok_or("missing input")?,
+                decl.get("timeframe").and_then(Value::as_str),
+                bar_type,
+                &indicator_bars,
+            )?;
             let id = indicators.registry.add(decl, instrument_id, indicator_bar)
                 .map_err(|e| format!("Indicator '{name}': {e}"))?;
             if name.is_empty() || indicators.aliases.insert(name, id).is_some() {
@@ -981,6 +997,10 @@ import { defineStrategy } from "@velo/strategy-sdk";
 let lastBidCloid = "";
 
 export default defineStrategy({
+  roles: [
+    { name: "btc", permission: "trade", inputs: ["quote"] },
+    { name: "eth", permission: "trade", inputs: ["quote"] },
+  ],
   timer_ms: 250,
   on_quote(ctx, q) {
     if (typeof q.bid_price !== "number" || typeof q.ts_event !== "number") {
@@ -1154,5 +1174,99 @@ export default {
         assert_eq!(ver, 2);
         assert_eq!(params["spread"], serde_json::json!(12.0));
         assert_eq!(logs, vec!["updated:12"]);
+    }
+
+    #[tokio::test]
+    async fn form_b_roles_query_precedence_and_warmed_indicators() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let sol = InstrumentId::from("SOL-USD-PERP.HYPERLIQUID");
+        let source = r#"
+import { Indicators, VeloIndicator, VeloStrategy } from "@velo/strategy-sdk";
+
+const CustomSig = VeloIndicator({
+  input: "quote",
+  create: () => ({ update: () => ({ ok: 1 }) }),
+});
+
+export default VeloStrategy({
+  roles: [
+    { name: "leader", permission: "observe", inputs: ["quote"] },
+    { name: "BTC", permission: "trade", inputs: ["quote"], depends_on: ["indicator:fast", "indicator:custom_sig"] },
+  ],
+  indicators: {
+    fast: Indicators.ema({ period: 1, input: "quote", instrument: "leader" }),
+    custom_sig: CustomSig({ instrument: "leader" }),
+  },
+  on_start(ctx) {
+    if (!Object.isFrozen(ctx.roles) || ctx.roles.leader !== "BTC-USD-PERP.HYPERLIQUID" || ctx.roles.BTC !== "ETH-USD-PERP.HYPERLIQUID") {
+      throw new Error("bad ctx.roles");
+    }
+    ctx.query.positions("BTC");
+    ctx.query.fills("BTC");
+    try {
+      ctx.query.positions("SOL");
+      throw new Error("expected unknown_instrument for unbound SOL");
+    } catch (e) {
+      if (e.code !== "unknown_instrument") throw e;
+    }
+    try {
+      ctx.trade.market({ instrument: "leader", side: "BUY", amount: "0.01" });
+      throw new Error("expected unauthorized_instrument for observe role");
+    } catch (e) {
+      if (e.code !== "unauthorized_instrument") throw e;
+    }
+    ctx.trade.cancelAll({ all_owned: true });
+  },
+});
+"#;
+        struct ResolveChannel {
+            queries: Vec<StrategyQuery>,
+            trades: Vec<WireTradeAction>,
+            sol: InstrumentId,
+        }
+        impl StrategyHostChannel for ResolveChannel {
+            fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
+                if let StrategyQuery::ResolveMarket { ref instrument } = query {
+                    if instrument == "SOL" {
+                        return Ok(StrategyQueryResult::Ok { data: serde_json::json!(self.sol.to_string()) });
+                    }
+                    return Ok(StrategyQueryResult::Error {
+                        error: velo_command::protocol::CommandError::new("unknown_instrument", "not found"),
+                    });
+                }
+                self.queries.push(query);
+                Ok(StrategyQueryResult::Ok { data: serde_json::json!([]) })
+            }
+            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+                self.trades.push(action);
+                Ok(())
+            }
+        }
+        let chan = Rc::new(RefCell::new(ResolveChannel { queries: vec![], trades: vec![], sol }));
+        let (mut rt, _, subs) = StrategyRuntime::new(Path::new("form_b.ts"), source, Some(chan.clone()), None).await.unwrap();
+        assert_eq!(subs.roles.len(), 2);
+        assert!(rt.has_indicator_deps());
+        let plan = velo_command::binding::RolePlan::compile(
+            &subs,
+            &BTreeMap::from([("leader".into(), btc), ("BTC".into(), eth)]),
+        ).unwrap().unwrap();
+        let bar_table = plan.bars.values().copied().collect();
+        rt.start_session(plan.session, None, plan.bars, bar_table, BTreeMap::new()).await.unwrap();
+        assert!(rt.warmed_indicators().await.is_empty());
+
+        let q = QuoteTick::new(
+            btc, Price::from("50000"), Price::from("50001"), Quantity::from("1"), Quantity::from("1"),
+            1_000_000_000u64.into(), 1_000_000_000u64.into(),
+        );
+        rt.invoke_market(MarketEvent::Quote(&q)).await.unwrap();
+        assert_eq!(rt.warmed_indicators().await, vec!["custom_sig", "fast"]);
+
+        let ch = chan.borrow();
+        assert_eq!(ch.queries, vec![
+            StrategyQuery::Positions { instrument: Some(eth.to_string()) },
+            StrategyQuery::Fills { instrument: Some(eth.to_string()), from_ms: None, to_ms: None },
+        ]);
+        assert!(matches!(ch.trades.as_slice(), [a] if a.trade == StrategyTrade::CancelAllOwned {}));
     }
 }

@@ -24,8 +24,7 @@ pub struct Dataset {
     funding: FundingMode,
     catalog: Arc<Catalog>,
     pub instruments: Vec<InstrumentAny>,
-    pub bindings: Vec<(String, InstrumentId)>,
-    pub role_bindings: BTreeMap<String, Vec<(String, InstrumentId)>>,
+    pub bindings: Vec<(String, Targets)>,
     pub from: u64,
     pub to: u64,
     pub warmup_ms: u64,
@@ -43,7 +42,7 @@ impl Dataset {
     pub fn load_with_options(dir: &Path, run: Option<&RunFile>, verify_hash: bool) -> Result<Self> {
         let catalog = Arc::new(Catalog::load(&dir.join("catalog.json"))?);
         let catalog_hash = catalog.fingerprint()?;
-        let (mut bindings, mut role_bindings) = (Vec::new(), BTreeMap::new());
+        let mut bindings = Vec::new();
         let ids = if let Some(run) = run {
             let specs = run.specs().map_err(anyhow::Error::msg)?;
             let strategy = run.strategy.file_stem().and_then(|s| s.to_str())
@@ -56,16 +55,11 @@ impl Dataset {
             let normalized = normalize_bindings(inputs, &BTreeMap::from([(strategy, roles)]), |s| catalog.resolve(s).map_err(|e| e.to_string())).map_err(anyhow::Error::msg)?;
             let mut all_ids = BTreeSet::new();
             for b in normalized {
-                match b.targets {
-                    Targets::Single(id) => { all_ids.insert(id); bindings.push((b.binding_id, id)); }
-                    Targets::Roles(role_map) => {
-                        let pairs: Vec<(String, InstrumentId)> = role_map.into_iter().collect();
-                        let primary = pairs.first().map(|(_, id)| *id).ok_or_else(|| anyhow::anyhow!("empty role binding"))?;
-                        for (_, id) in &pairs { all_ids.insert(*id); }
-                        bindings.push((b.binding_id.clone(), primary));
-                        role_bindings.insert(b.binding_id, pairs);
-                    }
+                match &b.targets {
+                    Targets::Single(id) => { all_ids.insert(*id); }
+                    Targets::Roles(role_map) => { all_ids.extend(role_map.values().copied()); }
                 }
+                bindings.push((b.binding_id, b.targets));
             }
             all_ids
         } else {
@@ -91,8 +85,11 @@ impl Dataset {
             let sz = catalog.precision(id, data_from as i64, to as i64)?;
             instruments.push(HyperliquidL2ParquetDecoder::perpetual(id, sz)?.instrument().clone());
         }
-        Ok(Self { funding, catalog, instruments, bindings, role_bindings, from, to, warmup_ms, data_from, catalog_hash, required, verify_hash })
+        Ok(Self { funding, catalog, instruments, bindings, from, to, warmup_ms, data_from, catalog_hash, required, verify_hash })
     }
+
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<Catalog> { &self.catalog }
 
     pub fn decode_all_batches(&self, chunk_frames: usize) -> Result<(Vec<BacktestDataBatch>, Vec<BacktestDataBatch>)> {
         let merge = self.catalog.open_with_options(self.data_from.try_into()?, self.to.try_into()?, &self.required, self.verify_hash)?;
@@ -122,7 +119,7 @@ impl Dataset {
         let mut all_bars = BTreeSet::new();
         for id in sub.all_instruments() {
             let bars = self.bars(id)?;
-            ensure!(!sub.trades || self.catalog.streams(id)?.contains(&(Source::Trades, None)), "missing trades for {id}");
+            ensure!(!sub.wants_trades(id) || self.catalog.streams(id)?.contains(&(Source::Trades, None)), "missing trades for {id}");
             all_bars.extend(bars.into_values());
         }
         for bt in &sub.bar_types { ensure!(all_bars.contains(bt), "missing bars for {bt}"); }

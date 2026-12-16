@@ -47,7 +47,7 @@ const OP_STEP_BATCH: u8 = 0x01; const OP_QUERY_REPLY: u8 = 0x02; const OP_QUOTE:
 const OP_BOOK_DELTAS: u8 = 0x05; const OP_BAR: u8 = 0x06; const OP_TIMER_TICK: u8 = 0x07; const OP_MARK_FUNDING: u8 = 0x08;
 const OP_BOOK_SNAPSHOT: u8 = 0x09; const OP_EXECUTION: u8 = 0x0A; const OP_INPUT_GAP: u8 = 0x0B; const OP_WARMUP: u8 = 0x0C;
 const OP_START: u8 = 0x20; const OP_UPDATE_PARAMS: u8 = 0x21; const OP_STOP: u8 = 0x22; const OP_FINISH_STOP: u8 = 0x23;
-const OP_STEP_DONE: u8 = 0x10; const OP_QUERY: u8 = 0x11; const OP_READY: u8 = 0x30; const OP_PARAMS_UPDATED: u8 = 0x31; const OP_FAILED: u8 = 0x32;
+const OP_STEP_DONE: u8 = 0x10; const OP_QUERY: u8 = 0x11; const OP_WARMED: u8 = 0x12; const OP_READY: u8 = 0x30; const OP_PARAMS_UPDATED: u8 = 0x31; const OP_FAILED: u8 = 0x32;
 
 // Binary TradeAction tags (shared with V8 DataView encoder in bootstrap.js)
 pub const TRADE_TAG_MARKET: u8 = 1; pub const TRADE_TAG_LIMIT: u8 = 2; pub const TRADE_TAG_STOP: u8 = 3; pub const TRADE_TAG_TAKE: u8 = 4;
@@ -152,7 +152,7 @@ impl Session {
         let (mut names, mut ids) = (BTreeSet::new(), BTreeSet::new());
         if self.roles.is_empty() && n != 1
             || !self.roles.is_empty() && (self.roles.len() != n || self.roles.iter().any(|(name, idx)| {
-                name.is_empty() || name == "*" || name.trim() != name
+                !crate::binding::valid_role_name(name)
                     || self.instrument_table.iter().any(|id| id.to_string() == *name)
                     || !valid(idx) || !names.insert(name) || !ids.insert(idx)
             }))
@@ -164,6 +164,58 @@ impl Session {
             self.index(bt.instrument_id(), |s| s.bar)?;
         }
         Ok(())
+    }
+
+    pub fn validate_start(
+        &self,
+        declaration: &StrategyIndicatorSubscriptions,
+        main: Option<BarType>,
+        inputs: &BTreeMap<String, BarType>,
+        table: &[BarType],
+    ) -> Result<(), String> {
+        validate_bar_bindings(self, main, inputs, table).map_err(|e| e.to_string())?;
+        self.validate(table).map_err(|e| e.to_string())?;
+        if !declaration.roles.is_empty() || !self.roles.is_empty() {
+            let bindings = self.roles.iter().map(|(name, i)| (name.clone(), self.instrument_table[*i as usize])).collect();
+            let mut plan = crate::binding::RolePlan::compile(declaration, &bindings)?.ok_or("missing strategy binding")?;
+            plan.session.session_id = self.session_id;
+            // Preserve non-role runtime subscription flags (e.g. timer_ms / mark_funding) while matching role feeds strictly.
+            for (actual, expected) in self.subscriptions.iter().zip(plan.session.subscriptions.iter_mut()) {
+                expected.mark_funding = actual.mark_funding;
+                expected.timer_ms = actual.timer_ms;
+            }
+            if *self != plan.session || *inputs != plan.bars || main.is_some() {
+                return Err("Start does not match role declarations".into());
+            }
+        } else {
+            let r = declaration.inputs;
+            for (feed, on) in [("quote", r.quote), ("trade", r.trade), ("book_deltas", r.book_deltas), ("bar", r.bar)] {
+                if on { self.indicator_source(None, feed, None, main, inputs)?; }
+            }
+            for tf in &declaration.timeframes { self.indicator_source(None, "bar", Some(tf), main, inputs)?; }
+        }
+        for src in declaration.indicator_inputs.values().flatten() {
+            let (feed, tf) = src.input.strip_prefix("bar:").map_or((src.input.as_str(), None), |tf| ("bar", Some(tf)));
+            self.indicator_source(Some(&src.role), feed, tf, main, inputs)?;
+        }
+        Ok(())
+    }
+
+    pub fn indicator_source(
+        &self, target: Option<&str>, input: &str, timeframe: Option<&str>,
+        main: Option<BarType>, inputs: &BTreeMap<String, BarType>,
+    ) -> Result<(InstrumentId, Option<BarType>), String> {
+        let id = self.resolve(target)?;
+        let bar = if input == "bar" {
+            let bt = match timeframe {
+                Some(tf) => inputs.get(&format!("{id}/{tf}")).or_else(|| inputs.get(tf)).copied(),
+                None => main,
+            };
+            Some(bt.filter(|bt| bt.instrument_id() == id).ok_or("Strategy bar indicator has no timeframe for this instrument")?)
+        } else { None };
+        self.index(id, |s| match input { "bar" => s.bar, "quote" => s.quote, "book_deltas" => s.book_deltas, "trade" => s.trade, _ => false })
+            .map_err(|e| e.to_string())?;
+        Ok((id, bar))
     }
 
     fn raw_index(&self, id: InstrumentId) -> Result<usize, WireError> {
@@ -189,7 +241,7 @@ impl Session {
     pub fn resolve(&self, name: Option<&str>) -> Result<InstrumentId, String> {
         match name {
             None if self.roles.is_empty() => self.instrument_table.first().copied(),
-            Some(s) => self.roles.iter().find(|(r, _)| r == s)
+            Some(s) => self.roles.iter().find(|(r, _)| r == s && !crate::binding::is_canonical_instrument_id(s))
                 .and_then(|(_, i)| self.instrument_table.get(*i as usize)).copied()
                 .or_else(|| self.instrument_table.iter().copied().find(|id| id.to_string() == s)),
             _ => None,
@@ -233,7 +285,7 @@ impl WireContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum InputGap { Quote, Trade, BookDeltas, Bar(BarType) }
 
@@ -286,6 +338,7 @@ pub enum WireReply {
         param_schema: BTreeMap<String, StrategyParamSpec>, initial_params: BTreeMap<String, serde_json::Value>,
     },
     StepDone { trades: Vec<WireTradeAction>, logs: Vec<String> },
+    Warmed(Vec<String>),
     Query { id: u32, query: StrategyQuery },
     ParamsUpdated { version: u64, params: BTreeMap<String, serde_json::Value>, logs: Vec<String> },
     Failed { message: String },
@@ -781,6 +834,10 @@ pub fn encode_reply_frame(buf: &mut Vec<u8>, reply: &WireReply, context: &WireCo
             write_u16_vec(buf, logs, |b, line| write_str(b, line))?;
             (OP_STEP_DONE, FLAG_COMPACT)
         }
+        WireReply::Warmed(aliases) => {
+            write_u16_vec(buf, aliases, |b, a| write_str(b, a))?;
+            (OP_WARMED, FLAG_COMPACT)
+        }
         WireReply::Query { id, query } => { rmp_serde::encode::write_named(buf, &WireQueryPayload { id: *id, query: query.clone() })?; (OP_QUERY, FLAG_MSGPACK) }
         WireReply::Ready { callbacks, indicators, execution_callbacks, param_schema, initial_params } => {
             rmp_serde::encode::write_named(buf, &WireReadyPayload {
@@ -905,6 +962,7 @@ pub fn decode_reply_payload(msg_type: u8, flags: u8, payload: &[u8], context: &W
             if trade_n > 0 { let s = context.session()?; for _ in 0..trade_n { trades.push(read_trade_action(r, s)?); } }
             Ok(WireReply::StepDone { trades, logs: r.read_u16_vec(BinReader::read_str)? })
         }),
+        OP_WARMED => decode_compact(msg_type, flags, payload, |r| r.read_u16_vec(BinReader::read_str)).map(WireReply::Warmed),
         OP_QUERY => { let d: WireQueryPayload = decode_msgpack_frame(msg_type, flags, payload)?; Ok(WireReply::Query { id: d.id, query: d.query }) }
         OP_READY => {
             let d: WireReadyPayload = decode_msgpack_frame(msg_type, flags, payload)?;

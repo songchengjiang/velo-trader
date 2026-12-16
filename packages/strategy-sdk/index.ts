@@ -392,7 +392,7 @@ export interface StrategyQueryApi {
   positions(instrument?: string): unknown;
   orders(instrument?: string): unknown;
   order(id: string, instrument?: string): unknown;
-  fills(options?: { instrument?: string; from_ms?: number; to_ms?: number }): unknown;
+  fills(options?: { instrument?: string; from_ms?: number; to_ms?: number } | string): unknown;
   funding(options?: { instrument?: string; from_ms?: number; to_ms?: number }): unknown;
   leverage(instrument?: string): unknown;
   status(): unknown;
@@ -417,6 +417,8 @@ export interface StrategyContext<
   P extends Record<string, unknown> = Record<string, unknown>,
   I extends Record<string, IndicatorHandle<unknown>> = Record<string, IndicatorHandle<unknown>>,
 > {
+  /** Immutable role-to-canonical-instrument mapping (empty for role-free strategies). */
+  readonly roles: Readonly<Record<string, string>>;
   readonly log: (message: string) => void;
   readonly book: (instrument?: string, depth?: number) => BookSnapshot | null;
   readonly query: StrategyQueryApi;
@@ -426,10 +428,20 @@ export interface StrategyContext<
   readonly paramVersion: number;
 }
 
+/** A role owns a unique instrument. Bars are declared by fixed close interval (e.g. `"bar:1m"`). */
+export interface StrategyRole {
+  readonly name: string;
+  readonly permission: "observe" | "trade";
+  readonly inputs: readonly ("quote" | "trade" | "book_deltas" | `bar:${string}`)[];
+  /** Role name, `role/input`, or `indicator:alias`. */
+  readonly depends_on?: readonly string[];
+}
+
 export interface StrategyModule<
   P extends Record<string, unknown> = Record<string, unknown>,
   I extends Record<string, IndicatorHandle<unknown>> = Record<string, IndicatorHandle<unknown>>,
 > {
+  readonly roles?: readonly StrategyRole[];
   readonly params?: Record<string, StrategyParamSpec>;
   readonly indicators?: Record<string, unknown>;
   readonly timer_ms?: number;
@@ -461,6 +473,9 @@ export type IndicatorInput = "bar" | "quote" | "trade" | "book_deltas";
 export interface IndicatorDeclaration<Output = unknown> {
   readonly kind: string;
   readonly input?: IndicatorInput;
+  /** Bound role name (required for multi-role Form B strategies). */
+  readonly instrument?: string;
+  readonly timeframe?: string;
   readonly [key: string]: unknown;
   readonly _output?: Output;
 }

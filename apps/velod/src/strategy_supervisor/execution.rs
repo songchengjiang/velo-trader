@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::atomic::AtomicU64};
 
+use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
     data::QuoteTick,
     identifiers::{InstrumentId, StrategyId, TraderId},
@@ -13,7 +14,7 @@ use velo_command::{
         CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, RecoveryState,
         RecoveryStatus, RiskStatus,
     },
-    strategy::{BookSnapshot, StrategyQuery},
+    strategy::{BookSnapshot, StrategyQuery, StrategyTrade},
     strategy_wire::WireTradeAction,
 };
 use velo_engine_core::{
@@ -21,6 +22,7 @@ use velo_engine_core::{
         instrument_to_info, normalize_strategy_data, validate_order_id, validate_query_range,
     },
     bridge::{DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
+    role_gate::RoleGate,
 };
 use velod::order_planner::{OrderPlanner, PlanContext};
 
@@ -56,6 +58,24 @@ pub(super) async fn execute_strategy_query(
             "unauthorized_instrument",
             "Target outside the strategy binding",
         ));
+    }
+
+    if let StrategyQuery::ResolveMarket { instrument } = query {
+        let resolved = match backend {
+            SupervisorBackend::Live { .. } => backend.live_slot()?.ctx.resolve_instrument(&instrument).ok().map(|i| i.id()),
+            SupervisorBackend::Backtest { jobs, .. } => jobs.resolve_instrument(&instrument).ok().map(|i| i.id()),
+            SupervisorBackend::OfflinePaperFixture => instruments.iter().find(|i| {
+                let trimmed = instrument.trim();
+                i.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
+                    || i.id().to_string().eq_ignore_ascii_case(trimmed)
+                    || i.id().symbol.as_str().eq_ignore_ascii_case(trimmed)
+            }).map(Instrument::id),
+            SupervisorBackend::OfflineUnavailable(_) => None,
+        };
+        return match resolved.filter(|id| instruments.iter().any(|i| i.id() == *id)) {
+            Some(id) => Ok(Value::String(id.to_string())),
+            None => Err(error("unknown_instrument", format!("Unknown or unbound instrument '{instrument}'"))),
+        };
     }
 
     if let StrategyQuery::Book {
@@ -177,7 +197,7 @@ pub(super) async fn execute_strategy_query(
         ),
         StrategyQuery::Status => (QueryTarget::Status, None, false),
         StrategyQuery::Risk => (QueryTarget::Risk, None, false),
-        StrategyQuery::Book { .. } => unreachable!(),
+        StrategyQuery::Book { .. } | StrategyQuery::ResolveMarket { .. } => unreachable!(),
     };
 
     let cmd = Command::Query { target };
@@ -308,10 +328,12 @@ pub(super) fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -
 /// Never awaits venue ACKs or REST endpoints. Returns `Err((instrument_id, err))` ONLY on
 /// immediate local planning, authorization, epoch, or `RiskGate` rejection so the supervisor
 /// can synthesize an `OrderDenied` execution event back to the strategy.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn dispatch_strategy_trade_fire_and_forget(
     backend: &SupervisorBackend,
     strategy_id: StrategyId,
     instruments: &[InstrumentAny],
+    role_gate: Option<&RoleGate>,
     action: &WireTradeAction,
     last_quotes: &HashMap<InstrumentId, QuoteTick>,
     intent_epoch: u64,
@@ -324,6 +346,13 @@ pub(super) fn dispatch_strategy_trade_fire_and_forget(
     }
     let inst = resolve_query_instrument(instruments, action.trade.target())
         .map_err(|err| (target_id, err))?;
+    if !matches!(action.trade, StrategyTrade::CancelAllOwned {})
+        && let Some(gate) = role_gate
+    {
+        let now_ns = get_atomic_clock_realtime().get_time_ns().as_u64();
+        gate.check(inst.id(), action.trade.is_opening(), now_ns)
+            .map_err(|err| (inst.id(), err))?;
+    }
 
     match backend {
         SupervisorBackend::Live { environment, .. } => {

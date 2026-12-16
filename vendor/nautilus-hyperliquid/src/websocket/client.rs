@@ -54,8 +54,8 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     websocket::{
-        AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        AuthTracker, EpochMessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
+        WebSocketConfig,
     },
 };
 use parking_lot::Mutex;
@@ -411,7 +411,19 @@ impl HyperliquidWebSocketClient {
         // entries must not gate the venue subscribe for re-subscriptions
         self.book_streams.clear();
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        // Stamp the frame on the socket reader, before it can queue behind other
+        // work or wait for a candle's completion timer.
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let clock = nautilus_core::time::get_atomic_clock_realtime();
+        let message_handler: EpochMessageHandler = Arc::new(move |epoch, message| {
+            let received = clock.get_time_ns();
+            match tokio_tungstenite::tungstenite::Message::try_from(message) {
+                Ok(frame) => {
+                    let _ = raw_tx.send((epoch, received, frame));
+                }
+                Err(e) => log::debug!("Dropping invalid WebSocket frame: {e}"),
+            }
+        });
         let headers = create_standard_nautilus_headers();
 
         let cfg = WebSocketConfig {
@@ -455,9 +467,9 @@ impl HyperliquidWebSocketClient {
             }
             (None, None) => None,
         };
-        let client_result = WebSocketClient::builder()
+        let client_result = WebSocketClient::epoch_builder()
             .config(cfg)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)

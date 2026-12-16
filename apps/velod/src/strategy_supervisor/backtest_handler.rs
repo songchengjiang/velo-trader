@@ -4,13 +4,15 @@ use nautilus_model::{data::Data, identifiers::{InstrumentId, StrategyId}, instru
 use serde_json::Value;
 use tokio::{io::{ReadHalf, WriteHalf}, process::Child, sync::{mpsc, watch}, time::timeout};
 use velo_command::{
+    binding::RolePlan,
     ipc::LocalConnection,
     protocol::{CommandError, Environment},
     strategy::{StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus},
     strategy_wire::{AsyncWireReader, AsyncWireWriter, Session, StepBatch, WireError, WireReply, WireRequest, WireTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
-    backtest_strategy_core::{BacktestStrategyCore, answer_backtest_query_multi, bounded_message, rejections_to_order_denied},
+    backtest_strategy_core::{BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver, bounded_message, rejections_to_order_denied},
+    role_gate::RoleGate,
     strategy_staging::StagedStrategy,
 };
 use velod::bridge::{BacktestCommandRejection, BacktestStepHandler, BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BufferedStrategyCommand};
@@ -26,9 +28,9 @@ fn shutting_down_err() -> io::Error { io::Error::new(io::ErrorKind::Interrupted,
 
 async fn write_query_reply(
     writer: &mut AsyncWireWriter<WriteHalf<LocalConnection>>,
-    id: u32, instruments: &[InstrumentAny], query: StrategyQuery, cache: Option<&Cache>,
+    id: u32, instruments: &[InstrumentAny], resolver: Option<&MarketResolver>, query: StrategyQuery, cache: Option<&Cache>,
 ) -> io::Result<()> {
-    let result = match answer_backtest_query_multi(instruments, query, cache) {
+    let result = match answer_backtest_query_with_resolver(instruments, query, cache, resolver.map(AsRef::as_ref)) {
         Ok(data) => StrategyQueryResult::Ok { data },
         Err(error) => StrategyQueryResult::Error { error },
     };
@@ -43,13 +45,21 @@ async fn write_query_reply(
 }
 
 struct SubprocessWireConn { child: Child, reader: AsyncWireReader<ReadHalf<LocalConnection>>, writer: AsyncWireWriter<WriteHalf<LocalConnection>> }
-struct SubprocessWireHost { inner: Option<SubprocessWireConn>, runtime: Option<tokio::runtime::Runtime>, instruments: Vec<InstrumentAny> }
+struct SubprocessWireHost {
+    inner: Option<SubprocessWireConn>,
+    runtime: Option<tokio::runtime::Runtime>,
+    instruments: Vec<InstrumentAny>,
+    role_gate: Option<RoleGate>,
+    market_resolver: Option<MarketResolver>,
+}
+
+type WireParts<'a> = (&'a tokio::runtime::Runtime, &'a mut SubprocessWireConn, &'a [InstrumentAny], Option<&'a RoleGate>, Option<&'a MarketResolver>);
 
 impl SubprocessWireHost {
-    fn wire_parts(&mut self) -> io::Result<(&tokio::runtime::Runtime, &mut SubprocessWireConn, &[InstrumentAny])> {
+    fn wire_parts(&mut self) -> io::Result<WireParts<'_>> {
         let rt = self.runtime.as_ref().ok_or_else(|| io::Error::other("Strategy wire runtime is closed"))?;
         let conn = self.inner.as_mut().ok_or_else(|| io::Error::other("Strategy wire connection is closed"))?;
-        Ok((rt, conn, &self.instruments))
+        Ok((rt, conn, &self.instruments, self.role_gate.as_ref(), self.market_resolver.as_ref()))
     }
 
     fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>, cancel: Option<&StartupCancel>) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
@@ -59,7 +69,7 @@ impl SubprocessWireHost {
         }
         type ExchangeOutcome = Result<io::Result<(Vec<WireTradeAction>, Vec<String>)>, ()>;
         let outcome: ExchangeOutcome = {
-            let (rt, conn, instruments) = self.wire_parts()?;
+            let (rt, conn, instruments, role_gate, resolver) = self.wire_parts()?;
             let is_start = matches!(request, WireRequest::Start { .. });
             rt.block_on(async move {
                 let exchange = async {
@@ -71,7 +81,10 @@ impl SubprocessWireHost {
                         match reply {
                             WireReply::StepDone { trades, logs } => return Ok((trades, logs)),
                             WireReply::Failed { message } => return Err(io::Error::other(message)),
-                            WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, query, cache).await?,
+                            WireReply::Warmed(aliases) => {
+                                if let Some(gate) = role_gate { gate.warmed(aliases); }
+                            }
+                            WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, query, cache).await?,
                             WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
                                 return Err(io::Error::other("Unexpected control reply during callback"));
                             }
@@ -91,7 +104,7 @@ impl SubprocessWireHost {
     }
 
     fn exchange_update_params(&mut self, updates: BTreeMap<String, Value>, expected_version: Option<u64>, cache: Option<&Cache>) -> io::Result<Result<ParamUpdateResult, CommandError>> {
-        let (rt, conn, instruments) = self.wire_parts()?;
+        let (rt, conn, instruments, role_gate, resolver) = self.wire_parts()?;
         rt.block_on(async move {
             conn.writer.write_request(&WireRequest::UpdateParams { updates, expected_version }).await.map_err(io::Error::other)?;
             loop {
@@ -105,7 +118,10 @@ impl SubprocessWireHost {
                         }
                         return Ok(Err(classify_param_error(message)));
                     }
-                    WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, query, cache).await?,
+                    WireReply::Warmed(aliases) => {
+                        if let Some(gate) = role_gate { gate.warmed(aliases); }
+                    }
+                    WireReply::Query { id, query } => write_query_reply(&mut conn.writer, id, instruments, resolver, query, cache).await?,
                     _ => return Err(io::Error::other("Unexpected reply during replay param update")),
                 }
             }
@@ -166,7 +182,8 @@ impl SubprocessBacktestStepHandler {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn spawn_and_start_with_controls(
         executable: &Path, environment: Environment, staged: StagedStrategy, strategy_id: StrategyId,
-        instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>, pending_limit: usize,
+        instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>,
+        market_resolver: Option<MarketResolver>, pending_limit: usize,
         status_tx: watch::Sender<StrategyStatus>, paused: Arc<AtomicBool>,
         cancel: Option<Arc<StartupCancel>>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
@@ -182,7 +199,7 @@ impl SubprocessBacktestStepHandler {
             runtime.block_on(kill_child(&mut handshake.child));
             return Err(shutting_down_err());
         }
-        Self::finish_start_inner(staged, runtime, handshake, strategy_id, instruments, roles, status_tx, paused, cancel.as_deref(), control_rx)
+        Self::finish_start_inner(staged, runtime, handshake, strategy_id, instruments, roles, market_resolver, status_tx, paused, cancel.as_deref(), control_rx)
     }
 
     #[cfg(test)]
@@ -192,15 +209,15 @@ impl SubprocessBacktestStepHandler {
         strategy_id: StrategyId, instrument: InstrumentAny, status_tx: watch::Sender<StrategyStatus>,
         paused: Arc<AtomicBool>, cancel: Option<&StartupCancel>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
-        Self::finish_start_inner(staged, runtime, handshake, strategy_id, vec![instrument], Vec::new(), status_tx, paused, cancel, None)
+        Self::finish_start_inner(staged, runtime, handshake, strategy_id, vec![instrument], Vec::new(), None, status_tx, paused, cancel, None)
     }
 
     #[expect(clippy::too_many_arguments)]
     fn finish_start_inner(
         staged: StagedStrategy, runtime: tokio::runtime::Runtime, handshake: WireHostHandshake,
         strategy_id: StrategyId, instruments: Vec<InstrumentAny>, roles: Vec<(String, InstrumentId)>,
-        status_tx: watch::Sender<StrategyStatus>, paused: Arc<AtomicBool>,
-        cancel: Option<&StartupCancel>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
+        market_resolver: Option<MarketResolver>, status_tx: watch::Sender<StrategyStatus>,
+        paused: Arc<AtomicBool>, cancel: Option<&StartupCancel>, control_rx: Option<mpsc::UnboundedReceiver<ReplayHostControl>>,
     ) -> io::Result<(Self, BridgeSubscriptions)> {
         let primary_id = instruments[0].id();
         let extra_instruments: Vec<InstrumentId> = instruments.iter().skip(1).map(Instrument::id).collect();
@@ -209,52 +226,83 @@ impl SubprocessBacktestStepHandler {
         let (status_params, interval) = { let s = status_tx.borrow(); (s.params.clone(), s.candle_interval.clone()) };
         initial_params.extend(status_params);
 
-        let bar_type = interval
-            .map(|iv| velod::paper_sim::parse_candle_bar_type(primary_id, &iv).map_err(|e| io::Error::other(e.message)))
-            .transpose()?;
-        let mut indicator_bars = BTreeMap::new();
-        for period in &indicators.timeframes {
-            let bt = velod::paper_sim::parse_candle_bar_type(primary_id, period).map_err(|e| io::Error::other(e.message))?;
-            indicator_bars.insert(period.clone(), bt);
-        }
+        let role_map: BTreeMap<String, InstrumentId> = roles.into_iter().collect();
+        let plan = RolePlan::compile(&indicators, &role_map).map_err(io::Error::other)?;
 
-        let subscribed = StrategyMarketCallbacks {
-            quote: callbacks.quote || indicators.inputs.quote,
-            trade: callbacks.trade || indicators.inputs.trade,
-            book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-            bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
-            mark_funding: callbacks.mark_funding,
-            timer_ms: callbacks.timer_ms,
-        };
-        let bar_type_table = build_bar_type_table(bar_type, &indicator_bars);
-        let host = SubprocessWireHost {
-            inner: Some(SubprocessWireConn { child: handshake.child, reader: handshake.reader, writer: handshake.writer }),
-            runtime: Some(runtime),
-            instruments: instruments.clone(),
-        };
         status_tx.send_modify(|s| {
             s.param_version = 1;
             s.params = initial_params.clone();
             s.param_schema = handshake.param_schema;
         });
 
-        let session_sub = StrategyMarketCallbacks { bar: !bar_type_table.is_empty(), ..subscribed };
-        let session = if roles.is_empty() && instruments.len() == 1 {
-            Session::single(primary_id, session_sub)
-        } else {
-            let subs = vec![session_sub; roles.len()];
-            Session::multi(roles, subs)
+        let (session, bar_type, indicator_bars, bar_type_table, subscribed, subs, ordered_instruments, role_gate) =
+            if let Some(plan) = plan {
+                if interval.is_some() {
+                    return Err(io::Error::other("Role strategies declare bars per role, not via --candle"));
+                }
+                let ordered: Vec<InstrumentAny> = plan.session.instrument_table.iter().map(|id| {
+                    instruments.iter().find(|i| i.id() == *id).cloned()
+                        .ok_or_else(|| io::Error::other(format!("missing bound instrument {id}")))
+                }).collect::<io::Result<_>>()?;
+                let gate = RoleGate::new(plan, ordered.clone());
+                let session = gate.plan.session.clone();
+                let indicator_bars = gate.plan.bars.clone();
+                let bar_type_table: Vec<_> = indicator_bars.values().copied().collect();
+                let subs = gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
+                let subscribed = StrategyMarketCallbacks {
+                    quote: subs.quotes, trade: subs.trades, book_deltas: subs.book_deltas,
+                    bar: !bar_type_table.is_empty(), mark_funding: callbacks.mark_funding, timer_ms: callbacks.timer_ms,
+                };
+                (session, None, indicator_bars, bar_type_table, subscribed, subs, ordered, Some(gate))
+            } else {
+                let bar_type = interval
+                    .map(|iv| velod::paper_sim::parse_candle_bar_type(primary_id, &iv).map_err(|e| io::Error::other(e.message)))
+                    .transpose()?;
+                let mut indicator_bars = BTreeMap::new();
+                for period in &indicators.timeframes {
+                    let bt = velod::paper_sim::parse_candle_bar_type(primary_id, period).map_err(|e| io::Error::other(e.message))?;
+                    indicator_bars.insert(period.clone(), bt);
+                }
+                let subscribed = StrategyMarketCallbacks {
+                    quote: callbacks.quote || indicators.inputs.quote,
+                    trade: callbacks.trade || indicators.inputs.trade,
+                    book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                    bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
+                    mark_funding: callbacks.mark_funding,
+                    timer_ms: callbacks.timer_ms,
+                };
+                let bar_type_table = build_bar_type_table(bar_type, &indicator_bars);
+                let session_sub = StrategyMarketCallbacks { bar: !bar_type_table.is_empty(), ..subscribed };
+                let session = Session::single(primary_id, session_sub);
+                let subs = BridgeSubscriptions {
+                    instrument_id: primary_id, extra_instruments,
+                    quotes: subscribed.quote || execution_callbacks,
+                    trades: subscribed.trade, book_deltas: true,
+                    bar_types: bar_type_table.clone(), mark_funding: subscribed.mark_funding,
+                    timer_ms: subscribed.timer_ms, role_gate: None,
+                };
+                (session, bar_type, indicator_bars, bar_type_table, subscribed, subs, instruments, None)
+            };
+
+        let host = SubprocessWireHost {
+            inner: Some(SubprocessWireConn { child: handshake.child, reader: handshake.reader, writer: handshake.writer }),
+            runtime: Some(runtime),
+            instruments: ordered_instruments.clone(),
+            role_gate: role_gate.clone(),
+            market_resolver: market_resolver.clone(),
         };
+        let core = BacktestStrategyCore::new_multi(strategy_id, ordered_instruments)
+            .with_role_gate(role_gate)
+            .with_market_resolver(market_resolver);
 
         let mut handler = Self {
-            warming_up: false, _staged: staged, host,
-            core: BacktestStrategyCore::new_multi(strategy_id, instruments),
+            warming_up: false, _staged: staged, host, core,
             callbacks: subscribed, execution_callbacks, status_tx, paused,
             paused_exec_events: Vec::new(), paused_rejections: Vec::new(), control_rx, finished: false,
         };
         let (start_logs, start_cmds) = handler.run_callback(
-            WireRequest::Start { session, bar_type, indicator_bars, bar_type_table: bar_type_table.clone(), initial_params },
-            None, 0, cancel,
+            WireRequest::Start { session, bar_type, indicator_bars, bar_type_table, initial_params },
+            None, 0, cancel, None,
         )?;
         if cancel.is_some_and(StartupCancel::is_cancelled) {
             handler.host.abort_and_reap_child();
@@ -263,16 +311,19 @@ impl SubprocessBacktestStepHandler {
         handler.core.set_startup_commands(start_cmds);
         handler.core.publish_status(&handler.status_tx, start_logs, |s| s.candle_interval = None);
 
-        Ok((handler, BridgeSubscriptions {
-            instrument_id: primary_id, extra_instruments,
-            quotes: subscribed.quote || execution_callbacks,
-            trades: subscribed.trade, book_deltas: true,
-            bar_types: bar_type_table, mark_funding: subscribed.mark_funding, timer_ms: subscribed.timer_ms,
-        }))
+        Ok((handler, subs))
     }
 
-    fn run_callback(&mut self, request: WireRequest, cache: Option<&Cache>, ts_event_ns: u64, cancel: Option<&StartupCancel>) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
+    fn run_callback(
+        &mut self,
+        request: WireRequest,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        cancel: Option<&StartupCancel>,
+        after_step: Option<&dyn Fn(&RoleGate)>,
+    ) -> io::Result<(Vec<String>, Vec<BufferedStrategyCommand>)> {
         let (trades, mut logs) = self.host.exchange_frame(request, cache, cancel)?;
+        if let (Some(gate), Some(update)) = (self.core.role_gate(), after_step) { update(gate); }
         let (mut commands, denials) = self.core.plan_fire_and_forget_trades(trades, cache, ts_event_ns);
         if self.execution_callbacks && !denials.is_empty() {
             let batch = StepBatch { execution_events: denials, ..StepBatch::default() };
@@ -315,6 +366,15 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         }
         let (trades, _) = self.host.exchange_frame(request, None, None)?;
         if !trades.is_empty() { return Err(io::Error::other("unexpected trade during indicator warmup")); }
+        if let Some(gate) = self.core.role_gate() {
+            match data {
+                Data::BookDeltas(d) if self.callbacks.book_deltas => gate.book(d),
+                Data::Quote(q) if self.callbacks.quote => gate.quote(q),
+                Data::Trade(t) if self.callbacks.trade => gate.trade(t),
+                Data::Bar(b) if self.callbacks.bar => gate.bar(b),
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -354,7 +414,17 @@ impl BacktestStepHandler for SubprocessBacktestStepHandler {
         if self.callbacks.bar && let Some(b) = input.bar { batch.bars.push(b); bar_inc = 1; }
 
         if !batch.is_empty() {
-            match self.run_callback(WireRequest::StepBatch(Box::new(batch)), Some(cache), input.ts_event_ns, None) {
+            let gate_books = self.core.role_gate().is_some().then(|| batch.book_deltas.clone());
+            let gate_quotes = self.core.role_gate().is_some().then(|| batch.quotes.clone());
+            let gate_trades = self.core.role_gate().is_some().then(|| batch.trades.clone());
+            let gate_bars = self.core.role_gate().is_some().then(|| batch.bars.clone());
+            let update_gate = |gate: &RoleGate| {
+                if let Some(books) = &gate_books { for d in books { gate.book(d); } }
+                if let Some(quotes) = &gate_quotes { for q in quotes { gate.quote(q); } }
+                if let Some(trades) = &gate_trades { for t in trades { gate.trade(t); } }
+                if let Some(bars) = &gate_bars { for b in bars { gate.bar(b); } }
+            };
+            match self.run_callback(WireRequest::StepBatch(Box::new(batch)), Some(cache), input.ts_event_ns, None, Some(&update_gate)) {
                 Ok((logs, cmds)) => {
                     self.core.publish_status(&self.status_tx, logs, |s| {
                         s.book_updates_processed += book_inc;

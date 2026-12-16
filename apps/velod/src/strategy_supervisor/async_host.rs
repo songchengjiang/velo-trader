@@ -23,6 +23,7 @@ use velo_command::{
         AsyncWireReader, AsyncWireWriter, WireError, WireReply, WireRequest, WireTradeAction,
     },
 };
+use velo_engine_core::role_gate::RoleGate;
 
 use super::{
     CALLBACK_TIMEOUT, QUERY_BUDGET, STOP_CLEANUP_TIMEOUT,
@@ -45,6 +46,7 @@ pub(super) struct AsyncHost {
     pub(super) epoch_gate: Arc<AtomicU64>,
     pub(super) execution_callbacks: bool,
     pub(super) last_quotes: HashMap<InstrumentId, QuoteTick>,
+    pub(super) role_gate: Option<RoleGate>,
 }
 
 impl AsyncHost {
@@ -67,6 +69,7 @@ impl AsyncHost {
             epoch_gate,
             execution_callbacks: handshake.execution_callbacks,
             last_quotes: HashMap::new(),
+            role_gate: None,
         }
     }
 
@@ -136,6 +139,11 @@ impl AsyncHost {
                     .await
                     .map_err(callback_timed_out)??;
                 }
+                WireReply::Warmed(aliases) => {
+                    if let Some(gate) = &self.role_gate {
+                        gate.warmed(aliases);
+                    }
+                }
                 WireReply::Ready { .. } | WireReply::StepDone { .. } => {
                     return Err(io::Error::other("Invalid strategy param update response"));
                 }
@@ -190,6 +198,11 @@ impl AsyncHost {
                     )
                     .await
                     .map_err(callback_timed_out)??;
+                }
+                WireReply::Warmed(aliases) => {
+                    if let Some(gate) = &self.role_gate {
+                        gate.warmed(aliases);
+                    }
                 }
                 WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
                     return Err(io::Error::other("Invalid strategy callback response"));
@@ -253,6 +266,7 @@ impl AsyncHost {
                 &self.backend,
                 self.strategy_id,
                 &self.instruments,
+                self.role_gate.as_ref(),
                 action,
                 &self.last_quotes,
                 self.run_epoch,

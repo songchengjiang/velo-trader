@@ -79,6 +79,10 @@ pub struct StrategyMarketCallbacks {
 /// Additional market data required by declared indicators.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyIndicatorSubscriptions {
+    #[serde(default)]
+    pub roles: Vec<crate::binding::RoleSpec>,
+    #[serde(default)]
+    pub indicator_inputs: BTreeMap<String, Vec<crate::binding::IndicatorInput>>,
     /// The bar flag indicates an indicator that inherits the strategy's main period.
     pub inputs: StrategyMarketCallbacks,
     pub timeframes: Vec<String>,
@@ -196,6 +200,20 @@ impl StrategyTrade {
     pub fn creates_order(&self) -> bool {
         !matches!(self, Self::Cancel { .. } | Self::BatchCancel { .. } | Self::CancelAll { .. } | Self::CancelAllOwned {})
     }
+
+    pub fn is_opening(&self) -> bool {
+        match self {
+            Self::Market { reduce_only, .. } | Self::Limit { reduce_only, .. }
+            | Self::Stop { reduce_only, .. } | Self::Take { reduce_only, .. } => !*reduce_only,
+            Self::Batch { orders, .. } => orders.iter().any(|o| match o {
+                StrategyBatchOrder::Market { reduce_only, .. }
+                | StrategyBatchOrder::Limit { reduce_only, .. }
+                | StrategyBatchOrder::Stop { reduce_only, .. }
+                | StrategyBatchOrder::Take { reduce_only, .. } => !*reduce_only,
+            }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +230,8 @@ impl StrategyTimeInForce {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategyQuery {
+    /// Resolve a selector against the fixed binding and any active catalog.
+    ResolveMarket { instrument: String },
     Quote { instrument_id: InstrumentId },
     Book { instrument_id: InstrumentId, #[serde(default)] depth: Option<u16> },
     Instrument { instrument_id: InstrumentId },
@@ -427,6 +447,43 @@ pub fn validate_param_schema(raw: BTreeMap<String, StrategyParamSpec>) -> Result
         validated_schema.insert(name, spec);
     }
     Ok((validated_schema, defaults))
+}
+
+/// Coerces raw CLI `--param KEY=VALUE` strings against a strategy's declared parameter schema.
+pub fn coerce_cli_params(
+    schema: &BTreeMap<String, StrategyParamSpec>,
+    raw_params: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut coerced = BTreeMap::new();
+    for (key, raw) in raw_params {
+        let spec = schema.get(key).ok_or_else(|| format!("Unknown strategy parameter '{key}'"))?;
+        let value = match spec.param_type {
+            StrategyParamType::Number => {
+                if raw.trim() != raw || raw.is_empty() { return Err(format!("Parameter '{key}' must be a finite number, got {raw:?}")); }
+                let parsed = raw.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
+                let num = serde_json::Number::from_f64(if parsed == 0.0 { 0.0 } else { parsed })
+                    .ok_or_else(|| format!("Parameter '{key}' must be a finite number, got {raw:?}"))?;
+                Value::Number(num)
+            }
+            StrategyParamType::Integer => {
+                if raw.trim() != raw || raw.is_empty() { return Err(format!("Parameter '{key}' must be an integer, got {raw:?}")); }
+                Value::Number(raw.parse::<i64>().map_err(|_| format!("Parameter '{key}' must be an integer, got {raw:?}"))?.into())
+            }
+            StrategyParamType::Decimal => {
+                if raw.trim() != raw || raw.is_empty() || raw.starts_with('+') { return Err(format!("Parameter '{key}' must be a valid decimal string, got {raw:?}")); }
+                Decimal::from_str_exact(raw).map_err(|err| format!("Parameter '{key}' must be a valid decimal string, got {raw:?}: {err}"))?;
+                Value::String(raw.clone())
+            }
+            StrategyParamType::Boolean => match raw.as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => return Err(format!("Parameter '{key}' must be 'true' or 'false', got {raw:?}")),
+            },
+            StrategyParamType::String => Value::String(raw.clone()),
+        };
+        coerced.insert(key.clone(), value);
+    }
+    Ok(coerced)
 }
 
 /// Validates and canonicalizes a single parameter value against its declared spec.

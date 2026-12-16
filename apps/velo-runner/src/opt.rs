@@ -431,16 +431,26 @@ fn run_in_memory_window(ctx: &OptContext, decoded: &DecodedWindow, params: &BTre
 
     type InstSpec = (InstrumentAny, Option<Vec<(String, InstrumentAny)>>);
     let instances: Vec<InstSpec> = if let Some(ds) = &decoded.dataset {
-        ds.bindings.iter().map(|(bid, id)| {
-            let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
-            let roles = ds.role_bindings.get(bid).map(|pairs| {
-                pairs.iter().map(|(r, rid)| ds.instrument_by_id(*rid).map(|i| (r.clone(), i.clone())).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()
-            }).transpose()?;
-            Ok((primary, roles))
+        ds.bindings.iter().map(|(_, targets)| match targets {
+            velo_command::binding::Targets::Single(id) => {
+                let primary = ds.instrument_by_id(*id).map_err(|e| e.to_string())?.clone();
+                Ok((primary, None))
+            }
+            velo_command::binding::Targets::Roles(role_map) => {
+                let pairs: Vec<(String, InstrumentAny)> = role_map.iter()
+                    .map(|(r, rid)| ds.instrument_by_id(*rid).map(|i| (r.clone(), i.clone())).map_err(|e| e.to_string()))
+                    .collect::<Result<_, _>>()?;
+                let primary = pairs.first().map(|(_, i)| i.clone()).ok_or_else(|| "empty role binding".to_owned())?;
+                Ok((primary, Some(pairs)))
+            }
         }).collect::<Result<Vec<_>, String>>()?
     } else {
         vec![(decoded.source.instruments[0].clone(), None)]
     };
+    let catalog_resolver: Option<velo_engine_core::backtest_strategy_core::MarketResolver> = decoded.dataset.as_ref().map(|ds| {
+        let cat = Arc::clone(ds.catalog());
+        Arc::new(move |s: &str| cat.lookup(s)) as _
+    });
 
     let (mut mounted, mut status_receivers) = (Vec::with_capacity(instances.len()), Vec::with_capacity(instances.len()));
     for (idx, (instrument, role_bindings)) in instances.into_iter().enumerate() {
@@ -460,7 +470,7 @@ fn run_in_memory_window(ctx: &OptContext, decoded: &DecodedWindow, params: &BTre
         let factory = match role_bindings {
             Some(roles) => InProcessBacktestStepHandlerFactory::new_multi(Arc::clone(&ctx.staged), strategy_id, roles, None, BTreeMap::new(), guard_config, status_tx),
             None => InProcessBacktestStepHandlerFactory::new(Arc::clone(&ctx.staged), strategy_id, instrument, None, BTreeMap::new(), guard_config, status_tx),
-        }.with_raw_params(params.clone()).with_catalog_start(decoded.dataset.as_ref().map(|ds| ds.from)).with_catalog_bars(bars);
+        }.with_raw_params(params.clone()).with_catalog_start(decoded.dataset.as_ref().map(|ds| ds.from)).with_catalog_bars(bars).with_market_resolver(catalog_resolver.clone());
         mounted.push(MountedBacktestStrategy { strategy_id, handler: MountedHandler::Factory(Box::new(factory)), telemetry: BridgeTelemetry::default() });
     }
 
@@ -487,7 +497,13 @@ fn run_in_memory_window(ctx: &OptContext, decoded: &DecodedWindow, params: &BTre
     if summary.frames == 0 { return Err("window contained zero market frames".to_owned()); }
     let mut metrics = build_window_metrics(&summary, snapshot.return_stats.as_ref(), ctx.balance, decoded.window)?;
     if let Some(ds) = &decoded.dataset {
-        let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, sym), s)| serde_json::json!({"binding_id": id, "instrument": sym, "strategy": s.name, "strategy_hash": s.version, "params": s.params})).collect();
+        let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, targets), s)| {
+            let inst_val = match targets {
+                velo_command::binding::Targets::Single(inst) => serde_json::json!(inst),
+                velo_command::binding::Targets::Roles(roles) => serde_json::json!(roles),
+            };
+            serde_json::json!({"binding_id": id, "instrument": inst_val, "strategy": s.name, "strategy_hash": s.version, "params": s.params})
+        }).collect();
         metrics.manifest = Some(serde_json::json!({
             "version": 1, "catalog_sha256": ds.catalog_hash, "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
             "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "clock": "event/visible-ms", "seed": ctx.seed,

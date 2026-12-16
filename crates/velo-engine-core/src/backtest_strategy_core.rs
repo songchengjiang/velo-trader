@@ -1,7 +1,7 @@
 //! Transport-agnostic backtest/replay strategy order state machine, query evaluation,
 //! and status log buffering shared across `velod` (`replay`) and `velo-runner` (`backtest`).
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, fmt, sync::Arc};
 
 use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, UnixNanos};
@@ -30,6 +30,7 @@ use crate::{
     backtest_host::validate_historical_instrument,
     bridge::{BacktestCommandRejection, BufferedStrategyCommand, DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot},
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
+    role_gate::RoleGate,
 };
 
 pub const MAX_LOGS: usize = 16;
@@ -54,14 +55,28 @@ pub fn publish_strategy_status(
     status.send_modify(|current| { current.recent_logs = recent.iter().cloned().collect(); update(current); });
 }
 
+pub type MarketResolverFn = dyn Fn(&str) -> Option<InstrumentId> + Send + Sync;
+pub type MarketResolver = Arc<MarketResolverFn>;
+
 /// Transport-agnostic backtest/replay strategy state machine shared across `velod` and `velo-runner`.
-#[derive(Debug)]
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
     instrument: InstrumentAny,
     instruments: Vec<InstrumentAny>,
+    role_gate: Option<RoleGate>,
+    market_resolver: Option<MarketResolver>,
     recent_logs: VecDeque<String>,
     pending_startup_commands: Vec<BufferedStrategyCommand>,
+}
+
+impl fmt::Debug for BacktestStrategyCore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BacktestStrategyCore")
+            .field("strategy_id", &self.strategy_id)
+            .field("instruments", &self.instruments.len())
+            .field("role_gate", &self.role_gate)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BacktestStrategyCore {
@@ -71,8 +86,23 @@ impl BacktestStrategyCore {
     #[must_use]
     pub fn new_multi(strategy_id: StrategyId, instruments: Vec<InstrumentAny>) -> Self {
         let instrument = instruments.first().cloned().expect("strategy must bind at least one instrument");
-        Self { strategy_id, instrument, instruments, recent_logs: VecDeque::new(), pending_startup_commands: Vec::new() }
+        Self {
+            strategy_id, instrument, instruments, role_gate: None, market_resolver: None,
+            recent_logs: VecDeque::new(), pending_startup_commands: Vec::new(),
+        }
     }
+
+    #[must_use]
+    pub fn with_role_gate(mut self, gate: Option<RoleGate>) -> Self { self.role_gate = gate; self }
+
+    #[must_use]
+    pub fn with_market_resolver(mut self, resolver: Option<MarketResolver>) -> Self { self.market_resolver = resolver; self }
+
+    #[must_use]
+    pub fn role_gate(&self) -> Option<&RoleGate> { self.role_gate.as_ref() }
+
+    #[must_use]
+    pub fn market_resolver(&self) -> Option<&MarketResolver> { self.market_resolver.as_ref() }
 
     pub fn instrument_for(&self, id: InstrumentId) -> Option<&InstrumentAny> {
         self.instruments.iter().find(|inst| inst.id() == id)
@@ -90,15 +120,44 @@ impl BacktestStrategyCore {
     ) -> (Vec<BufferedStrategyCommand>, Vec<StrategyExecutionEvent>) {
         let (mut commands, mut denials) = (Vec::new(), Vec::new());
         for action in actions {
+            if matches!(action.trade, StrategyTrade::CancelAllOwned {}) {
+                commands.push(BufferedStrategyCommand::CancelAllOwnedOrders);
+                continue;
+            }
             let target_id = action.trade.target().unwrap_or_else(|| self.instrument.id());
-            match self.resolve_trade_instrument(&action.trade)
-                .and_then(|inst| plan_backtest_trades(self.strategy_id, inst, action.trade, cache, ts_event_ns))
-            {
+            let planned = self.resolve_trade_instrument(&action.trade).and_then(|inst| {
+                let opening = action.trade.is_opening();
+                if let Some(gate) = &self.role_gate {
+                    gate.check(inst.id(), opening, ts_event_ns)?;
+                }
+                let cmds = plan_backtest_trades(self.strategy_id, inst, action.trade, cache, ts_event_ns)?;
+                let Some(gate) = &self.role_gate else { return Ok(cmds); };
+                let mut out = Vec::with_capacity(cmds.len());
+                for cmd in cmds {
+                    match &cmd {
+                        BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                            let lease = gate.lease(inst.id(), !order.is_reduce_only(), ts_event_ns)?;
+                            out.push(BufferedStrategyCommand::Leased { lease, command: Box::new(cmd) });
+                        }
+                        BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
+                            let lease = gate.lease(inst.id(), orders.iter().any(|o| !o.is_reduce_only()), ts_event_ns)?;
+                            out.push(BufferedStrategyCommand::Leased { lease, command: Box::new(cmd) });
+                        }
+                        _ => out.push(cmd),
+                    }
+                }
+                Ok(out)
+            });
+            match planned {
                 Ok(mut planned) => commands.append(&mut planned),
                 Err(err) => denials.push(synthetic_order_denied(self.strategy_id, target_id, &action.cloid, &err, ts_event_ns)),
             }
         }
         (commands, denials)
+    }
+
+    pub fn answer_query(&self, query: StrategyQuery, cache: Option<&Cache>) -> Result<Value, CommandError> {
+        answer_backtest_query_with_resolver(&self.instruments, query, cache, self.market_resolver.as_deref())
     }
 
     #[must_use]
@@ -131,10 +190,10 @@ pub fn synthetic_order_denied(
 
 #[must_use]
 pub fn rejections_to_order_denied(
-    strategy_id: StrategyId, instrument_id: InstrumentId, rejections: &[BacktestCommandRejection], ts_ns: u64,
+    strategy_id: StrategyId, _instrument_id: InstrumentId, rejections: &[BacktestCommandRejection], ts_ns: u64,
 ) -> Vec<StrategyExecutionEvent> {
     rejections.iter().flat_map(|rej| {
-        rej.client_order_ids.iter().map(move |cid| synthetic_order_denied(strategy_id, instrument_id, cid.as_str(), &rej.error, ts_ns))
+        rej.client_order_ids.iter().map(move |cid| synthetic_order_denied(strategy_id, rej.instrument_id, cid.as_str(), &rej.error, ts_ns))
     }).collect()
 }
 
@@ -182,6 +241,7 @@ pub fn plan_backtest_trades(
         PlannedStrategyTrade::Cancel { client_order_id } => Ok(vec![make_cancel(client_order_id)?]),
         PlannedStrategyTrade::BatchCancel { client_order_ids } => client_order_ids.into_iter().map(make_cancel).collect(),
         PlannedStrategyTrade::CancelAll => Ok(vec![BufferedStrategyCommand::CancelAllOrders { instrument_id: inst_id }]),
+        PlannedStrategyTrade::CancelAllOwned => Ok(vec![BufferedStrategyCommand::CancelAllOwnedOrders]),
         PlannedStrategyTrade::Amend { client_order_id, price, remaining_quantity, .. } => {
             Ok(vec![make_modify(client_order_id, price, remaining_quantity)?])
         }
@@ -230,6 +290,22 @@ pub fn answer_backtest_query(
 pub fn answer_backtest_query_multi(
     instruments: &[InstrumentAny], query: StrategyQuery, cache: Option<&Cache>,
 ) -> Result<Value, CommandError> {
+    answer_backtest_query_with_resolver(instruments, query, cache, None)
+}
+
+pub fn answer_backtest_query_with_resolver(
+    instruments: &[InstrumentAny],
+    query: StrategyQuery,
+    cache: Option<&Cache>,
+    resolver: Option<&MarketResolverFn>,
+) -> Result<Value, CommandError> {
+    if let StrategyQuery::ResolveMarket { instrument } = query {
+        let resolved = resolver.and_then(|f| f(&instrument))
+            .filter(|id| instruments.iter().any(|i| i.id() == *id))
+            .or_else(|| instruments.iter().find(|i| validate_historical_instrument(i, &instrument).is_ok()).map(Instrument::id))
+            .ok_or_else(|| CommandError::new("unknown_instrument", format!("Unknown or unbound instrument '{instrument}'")))?;
+        return Ok(Value::String(resolved.to_string()));
+    }
     let primary = instruments.first().ok_or_else(|| CommandError::new("unknown_instrument", "No bound instrument"))?;
     let instrument = match query.instrument_id() {
         Some(id) => instruments.iter().find(|i| i.id() == id)

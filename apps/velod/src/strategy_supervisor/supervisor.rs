@@ -57,7 +57,11 @@ impl VeloStrategySupervisor {
             StratCmd::List => self.status_list(None).await,
             StratCmd::Status { target, .. } => self.status_list(target.as_deref()).await,
             StratCmd::Start { name, symbol, bind, candle, params, .. } => {
-                self.start_target(name, symbol.as_deref().or(session_instrument), bind, params, candle.as_deref(), workdir).await.map(|s| vec![s])
+                if symbol.is_some() && !bind.is_empty() {
+                    return Err(error("invalid_binding", "Cannot combine --symbol with --bind"));
+                }
+                let explicit = if bind.is_empty() { symbol.as_deref().or(session_instrument) } else { None };
+                self.start_target(name, explicit, bind, params, candle.as_deref(), workdir).await.map(|s| vec![s])
             }
             StratCmd::Pause { target } => self.control(target, ControlAction::Pause).await,
             StratCmd::Resume { target } => self.control(target, ControlAction::Resume).await,
@@ -180,7 +184,7 @@ impl VeloStrategySupervisor {
         let (mut seen_roles, mut seen_ids, mut resolved) = (BTreeSet::new(), BTreeSet::new(), Vec::with_capacity(bind.len()));
         for b in bind {
             let role = b.role.trim();
-            if role.is_empty() || role == "*" { return Err(error("invalid_binding", "invalid role name")); }
+            if !velo_command::binding::valid_role_name(role) { return Err(error("invalid_binding", "invalid role name")); }
             if !seen_roles.insert(role.to_owned()) { return Err(error("invalid_binding", "duplicate role name")); }
             let inst = self.resolve_instrument(&b.symbol)?;
             if !seen_ids.insert(inst.id()) { return Err(error("invalid_binding", "duplicate role target")); }
@@ -189,12 +193,29 @@ impl VeloStrategySupervisor {
         Ok(resolved)
     }
 
-    fn validate_launch(&self, params: &[ParamAssignment], probe: &mut WireHostHandshake, instruments: &[InstrumentAny], bar: Option<BarType>) -> Result<(), CommandError> {
+    fn validate_launch(&self, params: &[ParamAssignment], probe: &mut WireHostHandshake, instruments: &[InstrumentAny], roles: &[(String, InstrumentId)], bar: Option<BarType>) -> Result<(), CommandError> {
         let id = instruments[0].id();
         if !params.is_empty() {
             let updates = coerce_params(params, &probe.param_schema);
             probe.initial_params = validate_param_updates(&probe.param_schema, &probe.initial_params, &updates)
                 .map_err(|e| error("invalid_strategy_parameters", e))?;
+        }
+        let role_map: BTreeMap<String, InstrumentId> = roles.iter().cloned().collect();
+        let plan = velo_command::binding::RolePlan::compile(&probe.indicators, &role_map)
+            .map_err(|e| error("invalid_binding", e))?;
+        if let Some(plan) = plan {
+            if bar.is_some() {
+                return Err(error("invalid_binding", "Role strategies declare bars per role, not via --candle"));
+            }
+            if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
+                let ordered: Vec<InstrumentAny> = plan.session.instrument_table.iter().map(|iid| {
+                    instruments.iter().find(|i| i.id() == *iid).cloned()
+                        .ok_or_else(|| error("unknown_instrument", format!("Missing instrument {iid}")))
+                }).collect::<Result<_, _>>()?;
+                let gate = velo_engine_core::role_gate::RoleGate::new(plan, ordered);
+                jobs.check_subscription(&gate.bridge_subscriptions(probe.callbacks.mark_funding, probe.callbacks.timer_ms))?;
+            }
+            return Ok(());
         }
         if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
             let mut bars: Vec<_> = bar.into_iter().collect();
@@ -206,6 +227,7 @@ impl VeloStrategySupervisor {
                 instrument_id: id, extra_instruments: instruments.iter().skip(1).map(Instrument::id).collect(),
                 quotes: true, book_deltas: true, trades: probe.callbacks.trade || probe.indicators.inputs.trade,
                 bar_types: bars, mark_funding: probe.callbacks.mark_funding, timer_ms: probe.callbacks.timer_ms,
+                role_gate: None,
             })?;
         }
         Ok(())
@@ -243,13 +265,14 @@ impl VeloStrategySupervisor {
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
         let mut pre_handshake = if !params.is_empty()
+            || !roles.is_empty()
             || matches!(&self.backend, SupervisorBackend::Backtest { jobs, .. } if jobs.has_catalog())
         {
             let mut probe = spawn_and_handshake(
                 &host_bin, self.backend.environment(), staged.source.path(),
                 staged.indicators.as_ref().map(|d| d.path()), self.backend.pending_trade_limit(), None,
             ).await.map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, bar_type) {
+            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type) {
                 kill_child(&mut probe.child).await;
                 return Err(e);
             }
@@ -295,13 +318,14 @@ impl VeloStrategySupervisor {
                 if let Some(mut probe) = pre_handshake { kill_child(&mut probe.child).await; }
                 let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
                 let (pending_limit, environment) = (self.backend.pending_trade_limit(), self.backend.environment());
+                let market_resolver = jobs.market_resolver();
                 let (replay_ctrl_tx, replay_ctrl_rx) = mpsc::unbounded_channel();
                 self.start_replay_run_with_controls(
                     jobs, started, initial, candle_interval, resolved_workdir, strategy_id, Some(replay_ctrl_tx),
                     move |status_tx, paused, cancel| {
                         let (handler, subs) = SubprocessBacktestStepHandler::spawn_and_start_with_controls(
                             &host_bin, environment, staged, strategy_id, instruments, roles,
-                            pending_limit, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
+                            market_resolver, pending_limit, status_tx, paused, Some(cancel), Some(replay_ctrl_rx),
                         )?;
                         Ok((Box::new(handler), subs))
                     },

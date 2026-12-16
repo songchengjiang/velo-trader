@@ -187,6 +187,7 @@ async fn replay_stop_reply_cannot_restore_a_job_after_input_changes() {
                         bar_types: vec![],
                         mark_funding: false,
                         timer_ms: None,
+                        role_gate: None,
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,
@@ -385,6 +386,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_in_flight_dsl_commands_withou
                         bar_types: vec![],
                         mark_funding: false,
                         timer_ms: None,
+                        role_gate: None,
                     },
                     handler: Box::new(ReplayStopFixture {
                         instrument,

@@ -357,12 +357,7 @@ fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
         "strat start alpha --bind a=ETH,b=ETH-USD-PERP.HYPERLIQUID",
         "invalid_binding",
     );
-    let (_, multi_start) = daemon.cli("strat start alpha --bind a=ETH,b=BTC -p qty=0.01");
-    let multi_run_id = multi_start["result"]["exchange"]["data"][0]["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    daemon.cli(&format!("strat stop {multi_run_id}"));
+    daemon.cli_error("strat start alpha --bind a=ETH,b=BTC", "invalid_binding");
     daemon.cli("strat start alpha --symbol ETH -p qty=0.02");
     daemon.cli("strat start alpha --symbol BTC -p qty=0.02");
     daemon.cli_error(
@@ -421,6 +416,295 @@ fn btc_eth_paper_two_runs_one_account() {
         if positions.len() == 2 {
             assert_ne!(positions[0]["instrument_id"], positions[1]["instrument_id"]);
             assert_eq!(positions[0]["account_id"], positions[1]["account_id"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{ev}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    daemon.stop();
+}
+
+const PAIR: &str = r#"
+export default {
+  roles: [
+    { name: "leader", permission: "observe", inputs: ["quote", "bar:1m"] },
+    { name: "target", permission: "trade", inputs: ["quote"], depends_on: ["leader/bar:1m"] }
+  ],
+  params: { qty: { type: "decimal", default: "0.01", min: "0.001", max: "0.05" } },
+  on_bar(ctx, b) {
+    ctx.log("signal:" + b.bar_type);
+    ctx.trade.market({ instrument: "target", side: "BUY", amount: ctx.params.qty });
+  }
+};
+"#;
+
+#[test]
+fn form_b_bar_signal_targets_only_eth_in_backtest_opt_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    dataset(root, &["BTC", "ETH"]);
+    let file = root.join("pair.ts");
+    fs::write(&file, PAIR).unwrap();
+    let manifest = root.join("pair.json");
+    fs::write(
+        &manifest,
+        json!({"version":1,"data_dir":".","strategy":"pair.ts","bind":"target=ETH,leader=BTC","from":59000,"to":62000})
+            .to_string(),
+    )
+    .unwrap();
+    let mut shorthand = [
+        "--data-dir",
+        root.to_str().unwrap(),
+        "--strategy",
+        file.to_str().unwrap(),
+        "--from",
+        "59000",
+        "--to",
+        "62000",
+        "--bind",
+        "leader=BTC,target=ETH",
+    ];
+    let manifest_args = ["--manifest", manifest.to_str().unwrap()];
+    let a = run_headless_backtest_json(&shorthand);
+    let b = run_headless_backtest_json(&manifest_args);
+    assert_eq!(a["summary"]["fill_count"], 1, "{a}");
+    assert_eq!(a["manifest"], b["manifest"]);
+    assert_eq!(a["ledger"], b["ledger"]);
+    let fill = a["ledger"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e.get("fill").is_some())
+        .unwrap();
+    assert_eq!(fill["instrument"], "ETH-USD-PERP.HYPERLIQUID");
+    assert_eq!(fill["time_ns"], 60500000000u64);
+
+    let opt = |args: &[&str], jobs: &str| {
+        let out = background_command(velo_cli_bin())
+            .args(["bt", "opt"])
+            .args(args)
+            .args(["--param", "qty=0.01,0.02", "--jobs", jobs, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["completed_trials"], 2, "{v}");
+        v["trials"].clone()
+    };
+    assert_eq!(opt(&shorthand, "1"), opt(&manifest_args, "2"));
+
+    shorthand[9] = "leader=ETH,target=BTC";
+    let swapped = run_headless_backtest_json(&shorthand);
+    assert_ne!(
+        a["manifest"]["bindings"][0]["binding_id"],
+        swapped["manifest"]["bindings"][0]["binding_id"]
+    );
+
+    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root), &[]);
+    daemon.cli(&format!("replay load '{}'", manifest.display()));
+    daemon.cli_error("strat start pair --symbol BTC --bind leader=BTC,target=ETH", "invalid_binding");
+    daemon.cli("strat start pair --bind leader=BTC,target=ETH -p qty=0.02");
+    daemon.cli("replay start");
+    let finished = daemon.event("replay_finished");
+    assert_eq!(finished["summary"]["fills_count"], 1, "{finished}");
+    let (_, ev) = daemon.cli("query positions");
+    let positions = ev["result"]["exchange"]["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
+    daemon.stop();
+}
+
+#[test]
+fn form_b_dependency_rejects_one_leg_without_masking_or_atomic_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    dataset(root, &["BTC", "ETH"]);
+    fs::write(
+        root.join("legs.ts"),
+        r#"
+        let sent = false;
+        export default {
+            roles: [
+                { name: "leader", permission: "trade", inputs: ["bar:1m", "quote"] },
+                { name: "target", permission: "trade", inputs: ["quote"], depends_on: ["leader/bar:1m"] }
+            ],
+            on_quote(ctx, q) {
+                if (sent || !q.instrument_id.startsWith("ETH")) return;
+                sent = true;
+                for (const instrument of ["target", "leader"]) {
+                    ctx.trade.market({ instrument, side: "BUY", amount: "0.01" });
+                }
+            },
+            on_order_event(ctx, ev) {
+                if (ev.type === "OrderDenied") {
+                    ctx.log("denied:" + ev.instrument_id + ":" + ev.reason);
+                } else if (ev.type === "OrderFilled") {
+                    ctx.log("ok:" + ev.instrument_id);
+                }
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let a = run_headless_backtest_json(&[
+        "--data-dir",
+        root.to_str().unwrap(),
+        "--strategy",
+        root.join("legs.ts").to_str().unwrap(),
+        "--bind",
+        "leader=BTC,target=ETH",
+        "--from",
+        "59000",
+        "--to",
+        "62000",
+    ]);
+    let logs = a["strategies"][0]["recent_logs"].to_string();
+    assert!(logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:stale_dependency"), "{a}");
+    assert!(logs.contains("ok:BTC-USD-PERP.HYPERLIQUID"), "{a}");
+    assert_eq!(a["summary"]["fill_count"], 1, "{a}");
+}
+
+#[test]
+fn form_b_query_role_precedence_and_indicator_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    dataset(root, &["BTC", "ETH"]);
+    fs::write(
+        root.join("ind.ts"),
+        r#"
+        import { Indicators } from "@velo/strategy-sdk";
+        let checked = false, attemptedEarly = false, attemptedWarm = false;
+        export default {
+            roles: [
+                { name: "leader", permission: "observe", inputs: ["quote", "bar:1m"] },
+                { name: "BTC", permission: "trade", inputs: ["quote"], depends_on: ["indicator:fast"] }
+            ],
+            indicators: {
+                fast: Indicators.ema({ period: 3, input: "quote", instrument: "leader" })
+            },
+            on_quote(ctx, q) {
+                if (q.instrument_id !== ctx.roles.BTC) return;
+                if (!checked) {
+                    checked = true;
+                    ctx.log("role_btc:" + ctx.roles.BTC);
+                    const pos = ctx.query.positions("BTC");
+                    const fills = ctx.query.fills("BTC");
+                    ctx.log("qlen:" + pos.length + ":" + fills.length);
+                    try {
+                        ctx.query.positions("SOL");
+                        ctx.log("unexpected_sol");
+                    } catch (e) {
+                        ctx.log("unbound:" + e.code);
+                    }
+                }
+                if (!attemptedEarly && !ctx.indicators.fast.read()) {
+                    attemptedEarly = true;
+                    ctx.trade.market({ instrument: "BTC", side: "BUY", amount: "0.01" });
+                } else if (!attemptedWarm && ctx.indicators.fast.read()) {
+                    attemptedWarm = true;
+                    ctx.trade.market({ instrument: "BTC", side: "BUY", amount: "0.01" });
+                }
+            },
+            on_order_event(ctx, ev) {
+                if (ev.type === "OrderDenied") {
+                    ctx.log("denied:" + ev.instrument_id + ":" + ev.reason);
+                } else if (ev.type === "OrderFilled") {
+                    ctx.log("filled:" + ev.instrument_id);
+                }
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let a = run_headless_backtest_json(&[
+        "--data-dir",
+        root.to_str().unwrap(),
+        "--strategy",
+        root.join("ind.ts").to_str().unwrap(),
+        "--bind",
+        "leader=BTC,BTC=ETH",
+        "--from",
+        "59000",
+        "--to",
+        "62000",
+    ]);
+    let logs = a["strategies"][0]["recent_logs"].to_string();
+    assert!(logs.contains("role_btc:ETH-USD-PERP.HYPERLIQUID"), "{a}");
+    assert!(logs.contains("qlen:0:0"), "{a}");
+    assert!(logs.contains("unbound:unknown_instrument"), "{a}");
+    assert!(logs.contains("denied:ETH-USD-PERP.HYPERLIQUID:cold_indicator"), "{a}");
+    assert!(logs.contains("filled:ETH-USD-PERP.HYPERLIQUID"), "{a}");
+    assert_eq!(a["summary"]["fill_count"], 1, "{a}");
+}
+
+#[test]
+fn form_b_paper_all_owned_excludes_manual_and_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("sibling.ts"),
+        r#"export default {
+            on_start(ctx) { ctx.trade.limit({ side: "BUY", amount: "0.01", price: "2600", tif: "gtc" }); }
+        };"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("owner.ts"),
+        r#"
+        let accepted = 0, cleared = false;
+        const seen = new Set(), sent = new Set();
+        export default {
+            roles: [
+                { name: "a", permission: "trade", inputs: ["quote"] },
+                { name: "b", permission: "trade", inputs: ["quote"] }
+            ],
+            on_quote(ctx, q) {
+                seen.add(q.instrument_id);
+                if (seen.size !== 2) return;
+                for (const [instrument, price] of [["a", "48000"], ["b", "2800"]]) {
+                    if (sent.has(instrument)) continue;
+                    sent.add(instrument);
+                    ctx.trade.limit({ instrument, side: "BUY", amount: "0.01", price, tif: "gtc" });
+                }
+            },
+            on_order_event(ctx, ev) {
+                if (ev.type === "OrderAccepted") {
+                    accepted++;
+                    if (accepted === 2 && !cleared) {
+                        cleared = true;
+                        ctx.trade.cancelAll({ all_owned: true });
+                        ctx.log("cancel_sent");
+                    }
+                } else if (ev.type === "OrderDenied" && ev.reason.includes("stale_dependency")) {
+                    if (ev.instrument_id.startsWith("BTC")) sent.delete("a");
+                    if (ev.instrument_id.startsWith("ETH")) sent.delete("b");
+                }
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let daemon = E2eDaemon::spawn(
+        Environment::Paper,
+        &["--offline"],
+        Some(dir.path()),
+        &[("VELO_PAPER_SIM", "1")],
+    );
+    daemon.cli("limit buy 0.01 2700 --tif gtc --symbol ETH");
+    daemon.cli("strat start sibling --symbol ETH");
+    let (_, ev) = daemon.cli("strat start owner --bind a=BTC,b=ETH");
+    let run = ev["result"]["exchange"]["data"][0]["run_id"]
+        .as_str()
+        .unwrap();
+    daemon.strategy_until(run, |s| s["recent_logs"].to_string().contains("cancel_sent"));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, ev) = daemon.cli("query orders");
+        let orders = ev["result"]["exchange"]["data"].as_array().unwrap();
+        if orders.len() == 2
+            && orders.iter().all(|o| o["instrument_id"] == "ETH-USD-PERP.HYPERLIQUID")
+            && ev.to_string().contains("2600")
+            && ev.to_string().contains("2700")
+        {
             break;
         }
         assert!(Instant::now() < deadline, "{ev}");

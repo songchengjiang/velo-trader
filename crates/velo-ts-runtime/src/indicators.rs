@@ -147,26 +147,30 @@ impl IndicatorRegistry {
         matches!(input,Input::BookDeltas(d) if !snapshot(d) && !self.last_book.contains_key(&d.instrument_id))
     }
 
-    pub(crate) fn add(
-        &mut self,
+    pub(crate) fn validate_declarations(
+        declarations: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        if declarations.len() > MAX_INDICATORS {
+            return Err(format!("Strategy cannot register more than {MAX_INDICATORS} native indicators"));
+        }
+        for (alias, declaration) in declarations {
+            let mut config = declaration.clone();
+            config.as_object_mut().ok_or("invalid indicator")?.remove("instrument");
+            Self::construct(config, InstrumentId::from("PREFLIGHT.SIM"))
+                .map_err(|e| format!("Indicator '{alias}': {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn construct(
         config: Value,
         instrument: InstrumentId,
-        bar_type: Option<BarType>,
-    ) -> Result<u32, String> {
-        if self.slots.len() == MAX_INDICATORS {
-            return Err(format!(
-                "Strategy cannot register more than {MAX_INDICATORS} native indicators"
-            ));
-        }
+    ) -> Result<(InputKind, Box<dyn RegisteredIndicator>), String> {
         let mut options = catalog::Options::new(config)?;
         let kind: String = options.required("kind")?;
         let input: InputKind = options.required("input")?;
         let timeframe: Option<String> = options.optional("timeframe")?;
-        if input == InputKind::Bar {
-            if !bar_type.is_some_and(|bar_type| bar_type.instrument_id() == instrument) {
-                return Err("Bar indicator requires a bar type for the strategy instrument".into());
-            }
-        } else if timeframe.is_some() || bar_type.is_some() {
+        if input != InputKind::Bar && timeframe.is_some() {
             return Err("Only bar indicators accept a timeframe".into());
         }
         // Several upstream checked constructors are crate-private. Their public constructors
@@ -183,7 +187,28 @@ impl IndicatorRegistry {
             format!("Invalid {kind} indicator: {detail}")
         })??;
         options.finish()?;
+        Ok((input, indicator))
+    }
 
+    pub(crate) fn add(
+        &mut self,
+        config: Value,
+        instrument: InstrumentId,
+        bar_type: Option<BarType>,
+    ) -> Result<u32, String> {
+        if self.slots.len() == MAX_INDICATORS {
+            return Err(format!(
+                "Strategy cannot register more than {MAX_INDICATORS} native indicators"
+            ));
+        }
+        let (input, indicator) = Self::construct(config, instrument)?;
+        if input == InputKind::Bar {
+            if !bar_type.is_some_and(|bt| bt.instrument_id() == instrument) {
+                return Err("Bar indicator requires a bar type for the strategy instrument".into());
+            }
+        } else if bar_type.is_some() {
+            return Err("Only bar indicators accept a timeframe".into());
+        }
         let id = self.slots.len() as u32;
         self.slots.push(Slot {
             indicator,
@@ -192,6 +217,10 @@ impl IndicatorRegistry {
             bar_type,
         });
         Ok(id)
+    }
+
+    pub(crate) fn is_warmed(&self, id: u32) -> bool {
+        self.slots.get(id as usize).is_some_and(|s| s.indicator.snapshot().ok().flatten().is_some())
     }
 
     pub(crate) fn get(&self, id: u32) -> Result<Option<Value>, String> {

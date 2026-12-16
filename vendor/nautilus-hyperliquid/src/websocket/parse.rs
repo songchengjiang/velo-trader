@@ -42,7 +42,7 @@ use crate::{
         converters::hyperliquid_time_in_force_to_nautilus,
         enums::{HyperliquidFillDirection, HyperliquidOrderStatus, HyperliquidTimeInForce},
         parse::{
-            is_conditional_order_data, make_fill_trade_id, millis_to_nanos,
+            candle_to_bar, is_conditional_order_data, make_fill_trade_id, millis_to_nanos,
             parse_trigger_order_type,
         },
     },
@@ -50,7 +50,7 @@ use crate::{
         HyperliquidOpenInterest, HyperliquidPublicTrade, HyperliquidTwapHistory,
         HyperliquidTwapSliceFill,
     },
-    http::parse::UNFILLED_REMAINDER_CANCELED_REASON,
+    http::{models::HyperliquidCandle, parse::UNFILLED_REMAINDER_CANCELED_REASON},
 };
 
 fn parse_price(
@@ -303,22 +303,38 @@ pub fn parse_ws_quote_tick(
     .context("failed to construct QuoteTick from Hyperliquid BBO message")
 }
 
-/// Parses a WebSocket candle message into a [`Bar`].
+/// Parses a WebSocket candle which was already closed at receipt.
 pub fn parse_ws_candle(
     candle: &CandleData,
     instrument: &InstrumentAny,
     bar_type: &BarType,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Bar> {
-    let open = parse_price(candle.o, instrument, "candle.o")?;
-    let high = parse_price(candle.h, instrument, "candle.h")?;
-    let low = parse_price(candle.l, instrument, "candle.l")?;
-    let close = parse_price(candle.c, instrument, "candle.c")?;
-    let volume = parse_quantity(candle.v, instrument, "candle.v")?;
+    let bar = parse_ws_candle_update(candle, instrument, bar_type, ts_init)?;
+    anyhow::ensure!(bar.ts_event <= ts_init, "candle is still open");
+    Ok(bar)
+}
 
-    let ts_event = millis_to_nanos(candle.t)?;
-
-    Bar::new_checked(*bar_type, open, high, low, close, volume, ts_event, ts_init)
+/// The stream may buffer this revision until the close is confirmed.
+pub(super) fn parse_ws_candle_update(
+    candle: &CandleData,
+    instrument: &InstrumentAny,
+    bar_type: &BarType,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Bar> {
+    let row = HyperliquidCandle {
+        coin: candle.s,
+        interval: candle.i,
+        timestamp: candle.t,
+        end_timestamp: candle.close_time,
+        open: candle.o,
+        high: candle.h,
+        low: candle.l,
+        close: candle.c,
+        volume: candle.v,
+        num_trades: Some(candle.n.into()),
+    };
+    candle_to_bar(&row, *bar_type, instrument, Some(ts_init))
 }
 
 /// Parses a WebSocket order update message into an [`OrderStatusReport`].
@@ -701,7 +717,7 @@ mod tests {
         InstrumentAny::CryptoPerpetual(
             CryptoPerpetual::builder()
                 .instrument_id(instrument_id)
-                .raw_symbol(Symbol::new("BTC-PERP"))
+                .raw_symbol(Symbol::new("BTC"))
                 .base_currency(Currency::from("BTC"))
                 .quote_currency(Currency::from("USDC"))
                 .settlement_currency(Currency::from("USDC"))
@@ -718,12 +734,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_ws_candle_preserves_open_event_and_receipt_initialization_timestamps() {
+    fn test_parse_ws_candle_uses_validated_close_and_receipt_timestamps() {
         let instrument = create_test_instrument();
         let bar_type = BarType::from("BTC-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
-        let candle = CandleData {
-            t: 1_700_000_000_000,
-            close_time: 1_700_000_059_999,
+        let mut candle = CandleData {
+            t: 1_699_999_980_000,
+            close_time: 1_700_000_039_999,
             s: Ustr::from("BTC"),
             i: Ustr::from("1m"),
             o: dec!(100.0),
@@ -737,8 +753,17 @@ mod tests {
 
         let bar = parse_ws_candle(&candle, &instrument, &bar_type, receipt_timestamp).unwrap();
 
-        assert_eq!(bar.ts_event, millis_to_nanos(candle.t).unwrap());
+        assert_eq!(
+            bar.ts_event,
+            millis_to_nanos(candle.close_time + 1).unwrap()
+        );
         assert_eq!(bar.ts_init, receipt_timestamp);
+        let before = millis_to_nanos(candle.close_time).unwrap();
+        assert!(parse_ws_candle(&candle, &instrument, &bar_type, before).is_err());
+        candle.close_time += 1;
+        assert!(parse_ws_candle(&candle, &instrument, &bar_type, receipt_timestamp).is_err());
+        candle.t += 1;
+        assert!(parse_ws_candle(&candle, &instrument, &bar_type, receipt_timestamp).is_err());
     }
 
     #[rstest]

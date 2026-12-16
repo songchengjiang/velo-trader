@@ -1,0 +1,481 @@
+//! Per-instance visible market progress, shared by admission and dispatch.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_model::{
+    data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{BookAction, RecordFlag},
+    identifiers::InstrumentId,
+    instruments::InstrumentAny,
+};
+use velo_command::{
+    binding::{Feed, RolePlan},
+    protocol::CommandError,
+    strategy_wire::InputGap,
+};
+
+use crate::bridge::BridgeSubscriptions;
+
+#[derive(Debug, Default)]
+struct Progress {
+    visible: HashMap<Feed, u64>,
+    gaps: HashMap<Feed, u64>,
+    positions: HashMap<InstrumentId, u64>,
+    stopped: bool,
+    queued: HashMap<Feed, VecDeque<Option<u64>>>,
+    books: HashMap<InstrumentId, u64>,
+    bars: HashMap<BarType, u64>,
+    ready: BTreeSet<String>,
+    connection: u64,
+    dropped: HashSet<Feed>,
+}
+
+type ConnectionReader = Arc<dyn Fn() -> (bool, u64, u64) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RoleGate {
+    pub plan: Arc<RolePlan>,
+    pub instruments: Arc<Vec<InstrumentAny>>,
+    progress: Arc<Mutex<Progress>>,
+    generation: Option<(u64, Arc<AtomicU64>)>,
+    connection: Option<ConnectionReader>,
+    realtime: bool,
+}
+
+impl fmt::Debug for RoleGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoleGate").field("plan", &self.plan).finish_non_exhaustive()
+    }
+}
+
+impl RoleGate {
+    #[must_use]
+    pub fn new(plan: RolePlan, instruments: Vec<InstrumentAny>) -> Self {
+        Self {
+            plan: Arc::new(plan),
+            instruments: Arc::new(instruments),
+            progress: Default::default(),
+            generation: None,
+            connection: None,
+            realtime: false,
+        }
+    }
+
+    /// Read readiness, connection generation, and local open time on each check.
+    pub fn live_with_clock(&mut self, read: impl Fn() -> (bool, u64, u64) + Send + Sync + 'static) {
+        self.progress.lock().unwrap().connection = read().1;
+        self.connection = Some(Arc::new(read));
+        self.realtime = true;
+    }
+
+    pub fn bind_generation(&mut self, epoch: u64, current: Arc<AtomicU64>) {
+        self.generation = Some((epoch, current));
+    }
+
+    #[must_use]
+    pub fn bridge_subscriptions(&self, mark_funding: bool, timer_ms: Option<u64>) -> BridgeSubscriptions {
+        BridgeSubscriptions::from_role_gate(self.clone(), mark_funding, timer_ms)
+    }
+
+    fn feeds(&self) -> Vec<Feed> {
+        let mut feeds = Vec::new();
+        for (&id, s) in self.plan.session.instrument_table.iter().zip(&self.plan.session.subscriptions) {
+            if s.quote { feeds.push((id, InputGap::Quote)); }
+            if s.trade { feeds.push((id, InputGap::Trade)); }
+            if s.book_deltas { feeds.push((id, InputGap::BookDeltas)); }
+        }
+        feeds.extend(self.plan.bars.values().copied().map(|bt| (bt.instrument_id(), InputGap::Bar(bt))));
+        feeds
+    }
+
+    pub fn reconnect(&self) -> Vec<Feed> {
+        let Some(read) = &self.connection else { return Vec::new() };
+        let (_, generation, _) = read();
+        let mut p = self.progress.lock().unwrap();
+        if generation == p.connection { return Vec::new(); }
+        p.connection = generation;
+        p.visible.clear();
+        p.ready.clear();
+        p.bars.clear();
+        p.books.clear();
+        self.feeds()
+    }
+
+    pub fn dropped(&self, feed: Feed) {
+        let mut p = self.progress.lock().unwrap();
+        *p.gaps.entry(feed).or_default() += 1;
+        p.dropped.insert(feed);
+    }
+
+    fn ttl(source: InputGap) -> u64 {
+        match source {
+            InputGap::Bar(bt) => period(bt),
+            InputGap::Trade => 30_000_000_000,
+            InputGap::Quote | InputGap::BookDeltas => 5_000_000_000,
+        }
+    }
+
+    fn healthy(p: &Progress, feed: &Feed, now: u64) -> bool {
+        !p.dropped.contains(feed)
+            && p.queued.get(feed).is_none_or(VecDeque::is_empty)
+            && p.visible.get(feed).is_some_and(|ts| now.checked_sub(*ts).is_some_and(|age| age < Self::ttl(feed.1)))
+    }
+
+    fn feed_warning(p: &Progress, feed: &Feed, now: u64) -> String {
+        format!(
+            "Missing, stale or pending {} {:?} (visible_ns={:?}, now_ns={now}, pending={}, dropped={})",
+            feed.0, feed.1, p.visible.get(feed),
+            p.queued.get(feed).map_or(0, VecDeque::len), p.dropped.contains(feed),
+        )
+    }
+
+    #[must_use]
+    pub fn feed_warnings(&self) -> Vec<String> {
+        let now = if self.realtime {
+            get_atomic_clock_realtime().get_time_ns().as_u64()
+        } else {
+            self.visible_clock()
+        };
+        let p = self.progress.lock().unwrap();
+        self.feeds().into_iter()
+            .filter(|feed| !Self::healthy(&p, feed, now))
+            .map(|feed| Self::feed_warning(&p, &feed, now))
+            .collect()
+    }
+
+    pub fn accept_live(&self, ts_init: u64) -> bool {
+        let Some(read) = &self.connection else { return true };
+        let p = self.progress.lock().unwrap();
+        let (ready, generation, opened_ns) = read();
+        ready && generation == p.connection && ts_init >= opened_ns
+    }
+
+    fn connected(&self, p: &Progress) -> bool {
+        self.connection.as_ref().is_none_or(|read| {
+            let (ready, generation, _) = read();
+            ready && generation == p.connection
+        })
+    }
+
+    pub fn gap(&self, feed: Feed) {
+        let mut p = self.progress.lock().unwrap();
+        p.visible.remove(&feed);
+        *p.gaps.entry(feed).or_default() += 1;
+        p.dropped.remove(&feed);
+        match feed.1 {
+            InputGap::BookDeltas => { p.books.remove(&feed.0); }
+            InputGap::Bar(bt) => { p.bars.remove(&bt); }
+            _ => {}
+        }
+    }
+
+    pub fn warmed(&self, aliases: Vec<String>) {
+        let mut p = self.progress.lock().unwrap();
+        if self.connected(&p) { p.ready = aliases.into_iter().collect(); }
+    }
+
+    pub fn quote(&self, q: &QuoteTick) {
+        let valid = q.bid_price.as_f64() > 0.0 && q.ask_price > q.bid_price && !q.bid_size.is_zero() && !q.ask_size.is_zero();
+        self.update((q.instrument_id, InputGap::Quote), q.ts_event.as_u64(), |_| valid);
+    }
+
+    pub fn trade(&self, t: &TradeTick) {
+        self.update((t.instrument_id, InputGap::Trade), t.ts_event.as_u64(), |_| true);
+    }
+
+    pub fn book(&self, d: &OrderBookDeltas) {
+        self.update((d.instrument_id, InputGap::BookDeltas), d.ts_event.as_u64(), |p| {
+            let snapshot = RecordFlag::F_SNAPSHOT.matches(d.flags)
+                || d.deltas.first().is_some_and(|l| l.action == BookAction::Clear);
+            if !snapshot {
+                let Some(mut seq) = p.books.remove(&d.instrument_id) else { return false };
+                for l in &d.deltas {
+                    if !(seq..=seq.saturating_add(1)).contains(&l.sequence) { return false; }
+                    seq = l.sequence;
+                }
+            }
+            p.books.insert(d.instrument_id, d.sequence);
+            true
+        });
+    }
+
+    pub fn bar(&self, b: &Bar) {
+        let ts = b.ts_event.as_u64();
+        let closed = if self.realtime {
+            b.ts_event <= get_atomic_clock_realtime().get_time_ns()
+        } else {
+            b.ts_event <= b.ts_init
+        };
+        self.update((b.instrument_id(), InputGap::Bar(b.bar_type)), ts, |p| {
+            closed && p.bars.insert(b.bar_type, ts).is_none_or(|prev| prev.checked_add(period(b.bar_type)) == Some(ts))
+        });
+    }
+
+    fn update(&self, feed: Feed, ts: u64, valid: impl FnOnce(&mut Progress) -> bool) {
+        let mut p = self.progress.lock().unwrap();
+        let queued = p.queued.get_mut(&feed).and_then(VecDeque::pop_front);
+        if !self.connected(&p) || queued.is_some_and(|epoch| epoch != Some(p.connection)) {
+            return;
+        }
+        if valid(&mut p) && p.visible.get(&feed).is_none_or(|v| *v <= ts) {
+            p.visible.insert(feed, ts);
+        } else {
+            p.visible.remove(&feed);
+        }
+    }
+
+    #[must_use]
+    pub fn visible_clock(&self) -> u64 {
+        self.progress.lock().unwrap().visible.values().copied().max().unwrap_or(0)
+    }
+
+    pub(crate) fn position_changed(&self, id: InstrumentId) {
+        if self.plan.required.contains_key(&id) {
+            *self.progress.lock().unwrap().positions.entry(id).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.progress.lock().unwrap().stopped = true;
+    }
+
+    pub fn check(&self, id: InstrumentId, opening: bool, now: u64) -> Result<(), CommandError> {
+        let p = self.progress.lock().unwrap();
+        self.check_locked(&p, id, opening, now)
+    }
+
+    /// Pin the original inputs' earliest expiry so newer ticks cannot extend an old decision.
+    pub fn lease(&self, id: InstrumentId, opening: bool, now: u64) -> Result<DispatchLease, CommandError> {
+        let p = self.progress.lock().unwrap();
+        self.check_locked(&p, id, opening, now)?;
+        let (mut expires, mut gaps) = (None, Vec::new());
+        if opening {
+            for feed in &self.plan.required[&id].feeds {
+                let end = p.visible[feed].saturating_add(Self::ttl(feed.1));
+                expires = Some(end.min(expires.unwrap_or(u64::MAX)));
+                gaps.push((*feed, p.gaps.get(feed).copied().unwrap_or_default()));
+            }
+        }
+        Ok(DispatchLease {
+            gate: self.clone(),
+            id,
+            expires,
+            gaps,
+            connection: p.connection,
+            position: (!opening).then(|| p.positions.get(&id).copied().unwrap_or_default()),
+        })
+    }
+
+    fn check_locked(&self, p: &Progress, id: InstrumentId, opening: bool, now: u64) -> Result<(), CommandError> {
+        if p.stopped || self.generation.as_ref().is_some_and(|(e, g)| g.load(Ordering::Acquire) != *e) {
+            return Err(CommandError::new("stale_run_epoch", "Strategy generation is frozen"));
+        }
+        let required = self.plan.required.get(&id).ok_or_else(|| {
+            CommandError::new("unauthorized_instrument", "Target is outside the trading binding")
+        })?;
+        if !opening { return Ok(()); }
+        if !self.connected(p) {
+            return Err(CommandError::new("feed_disconnected", "Waiting for market recovery"));
+        }
+        for feed in &required.feeds {
+            if !Self::healthy(p, feed, now) {
+                return Err(CommandError::new("stale_dependency", Self::feed_warning(p, feed, now)));
+            }
+        }
+        if !required.indicators.is_subset(&p.ready) {
+            return Err(CommandError::new("cold_indicator", "Required indicator is not warmed up"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DispatchLease {
+    gate: RoleGate,
+    id: InstrumentId,
+    pub expires: Option<u64>,
+    gaps: Vec<(Feed, u64)>,
+    connection: u64,
+    position: Option<u64>,
+}
+
+impl DispatchLease {
+    #[must_use]
+    pub fn valid(&self, now: u64) -> bool {
+        let p = self.gate.progress.lock().unwrap();
+        self.gate.check_locked(&p, self.id, self.position.is_none(), now).is_ok()
+            && self.expires.is_none_or(|expiry| now < expiry)
+            && self.gaps.iter().all(|(feed, version)| p.gaps.get(feed).copied().unwrap_or_default() == *version)
+            && match self.position {
+                Some(version) => p.positions.get(&self.id).copied().unwrap_or_default() == version,
+                None => p.connection == self.connection,
+            }
+    }
+}
+
+fn period(bt: BarType) -> u64 {
+    bt.spec().timedelta().as_nanos() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nautilus_model::types::{Price, Quantity};
+    use velo_command::{
+        binding::{IndicatorInput, RoleSpec},
+        strategy::StrategyIndicatorSubscriptions,
+    };
+
+    use super::*;
+
+    const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
+    const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
+    const SOL: &str = "SOL-USD-PERP.HYPERLIQUID";
+
+    fn make_gate() -> RoleGate {
+        let roles: Vec<RoleSpec> = serde_json::from_str(r#"[
+            {"name":"leader","permission":"observe","inputs":["quote","bar:1m"]},
+            {"name":"target","permission":"trade","inputs":["quote"],"depends_on":["indicator:signal"]},
+            {"name":"unrelated","permission":"observe","inputs":["trade"]},
+            {"name":"other","permission":"trade","inputs":["quote"]}
+        ]"#).unwrap();
+        let decl = StrategyIndicatorSubscriptions {
+            roles,
+            indicator_inputs: BTreeMap::from([(
+                "signal".into(),
+                vec![IndicatorInput { role: "leader".into(), input: "bar:1m".into() }],
+            )]),
+            ..Default::default()
+        };
+        let map = BTreeMap::from([
+            ("leader".into(), BTC.into()),
+            ("target".into(), ETH.into()),
+            ("unrelated".into(), "DOGE-USD-PERP.HYPERLIQUID".into()),
+            ("other".into(), SOL.into()),
+        ]);
+        RoleGate::new(RolePlan::compile(&decl, &map).unwrap().unwrap(), vec![])
+    }
+
+    fn quote(id: &str, ts: u64) -> QuoteTick {
+        QuoteTick::new(id.into(), Price::from("9"), Price::from("10"), Quantity::from("1"), Quantity::from("1"), ts.into(), ts.into())
+    }
+
+    fn bar(ts: u64) -> Bar {
+        let bt: BarType = "BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL".into();
+        let p = Price::from("10");
+        Bar::new(bt, p, p, p, p, Quantity::from("1"), ts.into(), ts.into())
+    }
+
+    #[test]
+    fn bar_freshness_uses_exclusive_close_in_live_and_historical_modes() {
+        let close = 60_000_000_000;
+        let next = close * 2;
+        let target = InstrumentId::from(ETH);
+        for (live, receipt) in [(true, close - 1), (true, next - 1), (false, next - 1)] {
+            let mut gate = make_gate();
+            if live { gate.live_with_clock(|| (true, 1, 0)); }
+            let mut signal = bar(close);
+            signal.ts_init = receipt.into();
+            gate.bar(&signal);
+            gate.warmed(vec!["signal".into()]);
+            gate.quote(&quote(ETH, next - 1));
+            let lease = gate.lease(target, true, next - 1).unwrap();
+            assert_eq!(lease.expires, Some(next));
+            assert!(lease.valid(next - 1));
+            gate.quote(&quote(ETH, next));
+            assert!(!lease.valid(next));
+            assert_eq!(gate.check(target, true, next).unwrap_err().code, "stale_dependency");
+        }
+        let historical = make_gate();
+        let mut early = bar(close);
+        early.ts_init = (close - 1).into();
+        historical.bar(&early);
+        assert_eq!(historical.visible_clock(), 0);
+    }
+
+    #[test]
+    fn writer_leases_pin_expiry_and_revoke_independently() {
+        let mut gate = make_gate();
+        let epoch = Arc::new(AtomicU64::new(1));
+        gate.bind_generation(1, epoch.clone());
+        let id = InstrumentId::from(ETH);
+        let now = 119_000_000_000;
+        gate.quote(&quote(ETH, now));
+        gate.bar(&bar(60_000_000_000));
+        gate.warmed(vec!["signal".into()]);
+        let lease = gate.lease(id, true, now).unwrap();
+        assert_eq!(lease.expires, Some(120_000_000_000));
+        assert!(lease.valid(now));
+        gate.warmed(vec![]);
+        assert!(!lease.valid(now));
+        gate.warmed(vec!["signal".into()]);
+        gate.bar(&bar(120_000_000_000));
+        assert!(!lease.valid(120_000_000_000));
+        let now = 120_000_000_000;
+        let after = gate.lease(id, true, now).unwrap();
+        gate.gap((id, InputGap::Quote));
+        gate.quote(&quote(ETH, now));
+        assert!(!after.valid(now));
+        let reduce = gate.lease(id, false, now).unwrap();
+        gate.position_changed(SOL.into());
+        assert!(reduce.valid(now));
+        gate.position_changed(id);
+        assert!(!reduce.valid(now));
+        let latest = gate.lease(id, false, now).unwrap();
+        epoch.store(2, Ordering::Release);
+        assert!(!latest.valid(now));
+    }
+
+    #[test]
+    fn target_and_dependency_are_checked_independently() {
+        let mut g = make_gate();
+        let epoch = Arc::new(AtomicU64::new(1));
+        g.bind_generation(1, epoch.clone());
+        let minute = 60_000_000_000;
+        let now = minute + 20_000_000_000;
+        let target = InstrumentId::from(ETH);
+        g.quote(&quote(BTC, now));
+        g.quote(&quote(ETH, now));
+        g.quote(&quote(SOL, now));
+        assert!(g.check(target, true, now).is_err());
+        assert!(g.check(target, false, now).is_ok());
+        assert!(g.check(BTC.into(), false, now).is_err());
+        assert!(g.check(SOL.into(), true, now).is_ok());
+        g.bar(&bar(minute));
+        assert_eq!(g.check(target, true, now).unwrap_err().code, "cold_indicator");
+        g.warmed(vec!["signal".into()]);
+        assert!(g.check(target, true, now).is_ok());
+        g.quote(&quote(ETH, minute * 2));
+        g.quote(&quote(BTC, minute * 2));
+        assert!(g.check(target, true, minute * 2).is_err());
+        g.bar(&bar(3 * minute));
+        g.quote(&quote(ETH, 3 * minute));
+        assert!(g.check(target, true, 3 * minute).is_err());
+        g.bar(&bar(4 * minute));
+        g.quote(&quote(ETH, 4 * minute));
+        assert!(g.check(target, true, 4 * minute).is_ok());
+        g.gap((BTC.into(), InputGap::Bar(bar(minute).bar_type)));
+        assert!(g.check(target, true, 4 * minute).is_err());
+        assert!(g.check(target, false, 4 * minute).is_ok());
+        g.bar(&bar(4 * minute));
+        assert!(g.check(target, true, 4 * minute).is_ok());
+        let link = Arc::new(AtomicU64::new(0));
+        let state = link.clone();
+        g.live_with_clock(move || (true, state.load(Ordering::Acquire), 0));
+        link.store(1, Ordering::Release);
+        assert_eq!(g.check(target, true, 4 * minute).unwrap_err().code, "feed_disconnected");
+        assert!(!g.reconnect().is_empty());
+        assert!(g.check(target, true, 4 * minute).is_err());
+        epoch.store(2, Ordering::Release);
+        assert_eq!(g.check(target, true, 4 * minute).unwrap_err().code, "stale_run_epoch");
+    }
+}

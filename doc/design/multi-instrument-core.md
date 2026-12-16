@@ -108,12 +108,37 @@ The previous dataset, job state and bindings remain available on failure.
 Use `velo --environment replay --stdin` to read a session from a pipe.
 It continues after command errors and returns a failing status at EOF if
 any command failed. A new strategy requires its own explicit market.
-For one role-free instance, `--bind BTC` is equivalent to `for BTC`
-in the DSL and `--symbols BTC` in the backtest and optimizer.
-The CLI parses and validates `--bind leader=BTC,target=ETH` separately
-from single-symbol launches. Form A supports independent single-symbol
-instances. A multi-role launch fails before starting or replacing a run
-until the multi-role runtime is available.
+For one role-free (Form A) instance, `--bind BTC` is equivalent to `--symbols BTC` in Backtest and Opt, while Replay/Paper/Live use `--symbol BTC`.
+Multi-instrument strategies (Form B) declare an explicit `roles` list and bind every role via `--bind leader=BTC,target=ETH` across Backtest, Opt, Replay, Paper, and Live.
+
+## Multi-role strategies (Form B)
+
+A Form B strategy declares `roles`:
+
+```ts
+export default VeloStrategy({
+  roles: [
+    { name: "leader", permission: "observe", inputs: ["bar:1m"] },
+    { name: "target", permission: "trade", inputs: ["quote"], depends_on: ["leader/bar:1m"] },
+  ],
+  indicators: {
+    fast: Indicators.ema({ period: 5, input: "bar", instrument: "leader", timeframe: "1m" }),
+  },
+  on_bar(ctx, bar) {
+    ctx.trade.market({ instrument: "target", side: "BUY", amount: ctx.params.qty });
+  },
+});
+```
+
+- Each role owns one unique canonical instrument; role names cannot collide with canonical IDs (`*-USD-PERP.HYPERLIQUID`).
+- `permission` is `"observe"` (read-only) or `"trade"` (tradable; automatically subscribes the target's two-sided quote).
+- `inputs` declares per-role market feeds (`"quote"`, `"trade"`, `"book_deltas"`, `"bar:<tf>"`). Fixed bar intervals use exclusive close timestamps (`ts_event = T + 1 ms`) consistently across Historical Catalog and Hyperliquid Live WS/REST.
+- `depends_on` (allowed on `trade` roles only) lists `role`, `role/input`, or `indicator:<alias>`. Opening orders check target quote freshness, declared book deltas, and every dependency via `RoleGate` (`Quote`/`BookDeltas` TTL = 5s, `Trade` = 30s, `Bar` = interval period); independent legs fail independently (`stale_dependency`, `cold_indicator`, `unauthorized_instrument`, `feed_disconnected`) via Fire-and-Forget `OrderDenied` without rolling back sibling legs. Reductions (`reduce_only`) and cancels remain allowed.
+- `ctx.roles` exposes a frozen `{ [role]: canonicalInstrumentId }` map. Synchronous queries resolve role names before canonical IDs and catalog/venue aliases (restricted to bound markets; unbound targets throw `unknown_instrument`). `ctx.query.fills("ETH")` accepts a string shorthand.
+- `ctx.trade.cancelAll({ instrument })` cancels open orders for one tradable role; `ctx.trade.cancelAll({ all_owned: true })` cancels all open orders owned by that strategy instance across all bound markets without touching manual desk or sibling strategy orders.
+- Launch syntax:
+  - Backtest/Opt: `velo bt run --data-dir ./data --strategy ./pair.ts --bind leader=BTC,target=ETH ...` (or `--manifest pair.json` with `"bind": "leader=BTC,target=ETH"`).
+  - Replay/Paper/Live: `strat start pair --bind leader=BTC,target=ETH -p qty=0.02` (`--symbol` and `--bind` cannot be combined; `--candle` cannot be combined with Form B roles).
 
 The bridge pairs each historical book with its quote using the canonical
 instrument and source frame sequence. A decision visible at time D can
