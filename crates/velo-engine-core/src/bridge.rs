@@ -1,5 +1,5 @@
 //! Unified Nautilus [`Strategy`] + [`DataActor`] bridge (`VeloStrategyBridge`) shared
-//! isomorphically across Live, Paper, Backtest, and Replay.
+//! isomorphically across Live, Paper, and Backtest.
 
 use std::{
     cell::RefCell,
@@ -565,12 +565,6 @@ pub trait BacktestStepHandler: 'static {
         self.on_finish_with_context(trailing_exec_events, trailing_rejections);
         Vec::new()
     }
-    fn poll_controls(&mut self, _cache: &Cache, _ts_ns: u64) -> BacktestStepOutput {
-        BacktestStepOutput::default()
-    }
-    fn is_paused(&self) -> bool {
-        false
-    }
 }
 
 pub trait BacktestStepHandlerFactory: Send + 'static {
@@ -649,6 +643,7 @@ pub enum BridgeMode {
         startup_decision: Option<UnixNanos>,
         startup_orders: Box<HashMap<InstrumentId, (u64, Vec<BufferedStrategyCommand>)>>,
         delays: DispatchDelays,
+        latency_wakeup_seq: u64,
         next_timer_ns: Option<u64>,
         next_frame_buffer: VecDeque<ScheduledCommand>,
         pending_deltas: Box<HashMap<(InstrumentId, u64), Box<OrderBookDeltas>>>,
@@ -760,6 +755,7 @@ impl VeloStrategyBridge {
                 startup_decision: Some(UnixNanos::default()),
                 startup_orders: Box::default(),
                 delays,
+                latency_wakeup_seq: 0,
                 next_timer_ns: None,
                 next_frame_buffer: VecDeque::new(),
                 pending_deltas: Box::default(),
@@ -1221,11 +1217,6 @@ impl VeloStrategyBridge {
         }
     }
 
-    #[must_use]
-    pub fn is_backtest_paused(&self) -> bool {
-        matches!(&self.mode, BridgeMode::Backtest { handler, faulted, .. } if *faulted || handler.is_paused())
-    }
-
     fn drain_committed_startup_commands(&mut self) {
         let (decision, commands) = match &mut self.mode {
             BridgeMode::Backtest {
@@ -1318,7 +1309,7 @@ impl VeloStrategyBridge {
     fn flush_backtest_next_frame_buffer(&mut self, deltas: &OrderBookDeltas) {
         let current_ts_ns = deltas.ts_init.as_u64();
         self.drain_committed_startup_commands();
-        if self.is_backtest_paused() {
+        if matches!(&self.mode, BridgeMode::Backtest { faulted: true, .. }) {
             return;
         }
         self.admit_startup_orders(deltas);
@@ -1699,6 +1690,57 @@ impl VeloStrategyBridge {
                 self.push_backtest_rejection(cmd_inst, cmd_cids, err);
                 continue;
             }
+            let direct_exchange_latency_ns = match inner {
+                BufferedStrategyCommand::ModifyOrder { .. }
+                | BufferedStrategyCommand::BatchModify { .. }
+                    if delays.update_ns > 0 =>
+                {
+                    Some(delays.update_ns)
+                }
+                BufferedStrategyCommand::CancelOrder { .. }
+                | BufferedStrategyCommand::CancelAllOrders { .. }
+                | BufferedStrategyCommand::CancelAllOwnedOrders
+                    if delays.cancel_ns > 0 =>
+                {
+                    Some(delays.cancel_ns)
+                }
+                _ => None,
+            };
+            if let Some(exchange_latency_ns) = direct_exchange_latency_ns {
+                let (lease, raw_cmd) = match cmd {
+                    BufferedStrategyCommand::Leased { lease, command } => (Some(lease), *command),
+                    other => (None, other),
+                };
+                if lease.is_some_and(|l| !l.valid(frame_ts_ns)) {
+                    match &raw_cmd {
+                        BufferedStrategyCommand::ModifyOrder {
+                            client_order_id, ..
+                        } => self.risk_gate.withdraw_queued_amend(client_order_id),
+                        BufferedStrategyCommand::BatchModify { updates, .. } => {
+                            for u in updates {
+                                self.risk_gate.withdraw_queued_amend(&u.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !cmd_cids.is_empty() {
+                        self.push_backtest_rejection(
+                            cmd_inst,
+                            cmd_cids,
+                            CommandError::new(
+                                "stale_dependency",
+                                "Input lease expired before dispatch",
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                let dispatched = self.dispatch_resting_backtest_command(raw_cmd);
+                if dispatched {
+                    self.schedule_latency_wakeup(frame_ts_ns.saturating_add(exchange_latency_ns));
+                }
+                continue;
+            }
             if let BridgeMode::Backtest {
                 next_frame_buffer, ..
             } = &mut self.mode
@@ -1718,6 +1760,124 @@ impl VeloStrategyBridge {
                     .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    fn dispatch_resting_backtest_command(&mut self, cmd: BufferedStrategyCommand) -> bool {
+        match cmd {
+            BufferedStrategyCommand::CancelOrder {
+                instrument_id,
+                client_order_id,
+                receipt,
+            } => receipt
+                .get_or_init(|| {
+                    self.dispatch_backtest_action(
+                        instrument_id,
+                        client_order_id,
+                        |e| matches!(e, OrderEventAny::PendingCancel(_)),
+                        |b| {
+                            Strategy::cancel_order(b, client_order_id, None, None)
+                                .map_err(|e| CommandError::new("cancel_failed", e.to_string()))
+                        },
+                    )
+                })
+                .is_ok(),
+            BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
+                if self.subscriptions.contains_instrument(instrument_id) {
+                    if let Err(err) = self.cancel_all_strategy_orders(instrument_id, None) {
+                        eprintln!(
+                            "velod bridge: backtest cancel_all_orders {instrument_id} failed: {err}"
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            BufferedStrategyCommand::CancelAllOwnedOrders => {
+                if let Err(err) = self.cancel_all_owned_strategy_orders(None) {
+                    eprintln!("velod bridge: backtest cancel_all_owned_orders failed: {err}");
+                    false
+                } else {
+                    true
+                }
+            }
+            BufferedStrategyCommand::BatchModify {
+                instrument_id,
+                updates,
+            } => {
+                let ids: Vec<_> = updates.iter().map(|u| u.0).collect();
+                if let Err(err) = self.modify_strategy_orders_ff(instrument_id, updates, None, None)
+                {
+                    for cid in &ids {
+                        self.risk_gate.withdraw_queued_amend(cid);
+                    }
+                    self.push_backtest_rejection(
+                        instrument_id,
+                        ids,
+                        CommandError::new("amend_failed", err.to_string()),
+                    );
+                    false
+                } else {
+                    true
+                }
+            }
+            BufferedStrategyCommand::ModifyOrder {
+                instrument_id,
+                client_order_id,
+                receipt,
+                quantity,
+                price,
+                trigger_price,
+            } => {
+                let ok = receipt
+                    .get_or_init(|| {
+                        self.dispatch_backtest_action(
+                            instrument_id,
+                            client_order_id,
+                            |e| matches!(e, OrderEventAny::PendingUpdate(_)),
+                            |b| {
+                                Strategy::modify_order(
+                                    b,
+                                    client_order_id,
+                                    quantity,
+                                    price,
+                                    trigger_price,
+                                    None,
+                                    None,
+                                )
+                                .map_err(|e| CommandError::new("amend_failed", e.to_string()))
+                            },
+                        )
+                    })
+                    .is_ok();
+                if !ok {
+                    self.risk_gate.withdraw_queued_amend(&client_order_id);
+                }
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    fn schedule_latency_wakeup(&mut self, due_ns: u64) {
+        let seq = if let BridgeMode::Backtest {
+            latency_wakeup_seq, ..
+        } = &mut self.mode
+        {
+            *latency_wakeup_seq = latency_wakeup_seq.saturating_add(1);
+            *latency_wakeup_seq
+        } else {
+            return;
+        };
+        let name = format!("velo-latency-wakeup-{}-{seq}", self.strategy_id);
+        let _ = self.core.clock_rc().borrow_mut().set_time_alert_ns(
+            &name,
+            UnixNanos::from(due_ns),
+            Some(nautilus_common::timer::TimeEventCallback::from(|_| {})),
+            Some(true),
+        );
     }
 
     fn release_buffered_backtest_reservations(&mut self) {
@@ -1774,26 +1934,6 @@ impl VeloStrategyBridge {
             }
             *faulted = true;
         }
-    }
-
-    pub fn poll_backtest_controls(&mut self, ts_ns: u64) {
-        self.drain_committed_startup_commands();
-        let cache_rc = self.core.cache_rc();
-        let output = match &mut self.mode {
-            BridgeMode::Backtest {
-                handler,
-                faulted: false,
-                ..
-            } => handler.poll_controls(&cache_rc.borrow(), ts_ns),
-            _ => return,
-        };
-        if !output.commands.is_empty() || output.faulted.is_some() {
-            self.enqueue_backtest_output(ts_ns, output);
-        }
-    }
-
-    pub fn detach_backtest(&mut self) {
-        self.finish_unstarted_backtest();
     }
 
     fn maybe_backtest_timer(&mut self, ts_ns: u64) -> Option<u64> {
@@ -1976,24 +2116,26 @@ fn startup_quote(cache: &Cache, frame: &OrderBookDeltas) -> Option<QuoteTick> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DispatchDelays {
     submit_ns: u64,
-    other_ns: u64,
+    update_ns: u64,
+    cancel_ns: u64,
 }
 impl DispatchDelays {
     pub(crate) fn new(submit_ms: u64, other_ms: u64) -> Self {
         Self {
             submit_ns: submit_ms.saturating_mul(1_000_000),
-            other_ns: other_ms.saturating_mul(1_000_000),
+            update_ns: other_ms.saturating_mul(1_000_000),
+            cancel_ns: other_ms.saturating_mul(1_000_000),
+        }
+    }
+    pub(crate) fn with_exchange_latencies(submit_ms: u64, update_ms: u64, cancel_ms: u64) -> Self {
+        Self {
+            submit_ns: submit_ms.saturating_mul(1_000_000),
+            update_ns: update_ms.saturating_mul(1_000_000),
+            cancel_ns: cancel_ms.saturating_mul(1_000_000),
         }
     }
     pub(crate) fn eligible(self, now: u64, submit: bool) -> u64 {
-        eligible_at(
-            now,
-            if submit {
-                self.submit_ns
-            } else {
-                self.other_ns
-            },
-        )
+        eligible_at(now, if submit { self.submit_ns } else { 0 })
     }
 }
 

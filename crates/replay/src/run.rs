@@ -18,8 +18,7 @@ use velo_command::{
 };
 use velo_engine_core::{
     backtest_host::{
-        BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
-        funding::FundingPlan,
+        BacktestDataBatch, BacktestDataSource, BacktestDataStream, funding::FundingPlan,
     },
     bridge::BridgeSubscriptions,
 };
@@ -323,22 +322,14 @@ struct Stream {
     lookahead: Option<crate::MarketEvent>,
 }
 
-impl BacktestDataStream for Stream {
-    fn next_warmup_batch(&mut self) -> Result<Option<BacktestDataBatch>> {
-        if self.lookahead.is_none() {
-            self.lookahead = self.merge.next_event()?;
-        }
-        if self
-            .lookahead
-            .as_ref()
-            .is_none_or(|e| e.visible_ms as u64 >= self.from)
-        {
-            return Ok(None);
-        }
-        self.next_batch()
-    }
+struct StreamDecodedFrame {
+    time_ms: u64,
+    data: Vec<Data>,
+    quote_frames: Vec<(InstrumentId, u64)>,
+}
 
-    fn next_decoded_frame(&mut self) -> Result<Option<BacktestDecodedFrame>> {
+impl Stream {
+    fn next_stream_frame(&mut self) -> Result<Option<StreamDecodedFrame>> {
         if self.pending.is_empty() {
             let Some(first) = self
                 .lookahead
@@ -373,11 +364,27 @@ impl BacktestDataStream for Stream {
             Payload::Trade(t) => vec![Data::Trade(t)],
             Payload::Bar(b) => vec![Data::Bar(b)],
         };
-        Ok(Some(BacktestDecodedFrame {
+        Ok(Some(StreamDecodedFrame {
             time_ms: event.visible_ms as u64,
             data,
             quote_frames,
         }))
+    }
+}
+
+impl BacktestDataStream for Stream {
+    fn next_warmup_batch(&mut self) -> Result<Option<BacktestDataBatch>> {
+        if self.lookahead.is_none() {
+            self.lookahead = self.merge.next_event()?;
+        }
+        if self
+            .lookahead
+            .as_ref()
+            .is_none_or(|e| e.visible_ms as u64 >= self.from)
+        {
+            return Ok(None);
+        }
+        self.next_batch()
     }
 
     fn next_batch(&mut self) -> Result<Option<BacktestDataBatch>> {
@@ -399,7 +406,7 @@ impl BacktestDataStream for Stream {
             {
                 break;
             }
-            let Some(f) = self.next_decoded_frame()? else {
+            let Some(f) = self.next_stream_frame()? else {
                 break;
             };
             if batch.frames == 0 {

@@ -185,10 +185,10 @@ impl LiveNodeContext {
                     .await?;
                 return Ok(result);
             }
-            Command::Strat { .. } | Command::Replay { .. } => {
+            Command::Strat { .. } => {
                 return Err(CommandError::new(
                     "unsupported_command",
-                    "Strategy and replay commands must be dispatched through the daemon router",
+                    "Strategy commands must be dispatched through the daemon router",
                 ));
             }
             _ => {}

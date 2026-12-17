@@ -11,7 +11,7 @@ use velo_command::{
         CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo, ExchangeResult,
         FundingPayment, InstrumentInfo, InstrumentPage, LimitResult, MarginSettings,
         MarketEstimate, MarketProduct, NukeReport, OrderBatchOutcome, OrderBatchResult,
-        PositionDetails, RecoveryStatus, ReplayStatus, RiskStatus,
+        PositionDetails, RecoveryStatus, RiskStatus,
     },
     strategy::StrategyStatus,
 };
@@ -124,7 +124,6 @@ fn write_exchange(out: &mut impl Write, ex: &ExchangeResult) -> io::Result<()> {
         ExchangeResult::RecoveryStatus(r) => write_recovery_status(out, r),
         ExchangeResult::RiskStatus(r) => write_risk_status(out, r),
         ExchangeResult::Nuke(r) => write_nuke_report(out, r),
-        ExchangeResult::ReplayStatus(r) => write_replay_status(out, r),
         ExchangeResult::StrategyRuns(r) => write_strategy_runs(out, r),
     }
 }
@@ -437,16 +436,6 @@ fn write_nuke_report(out: &mut impl Write, r: &NukeReport) -> io::Result<()> {
     for reason in &r.failure_reasons {
         writeln!(out, "  error: {reason}")?;
     }
-    Ok(())
-}
-
-fn write_replay_status(out: &mut impl Write, r: &ReplayStatus) -> io::Result<()> {
-    writeln!(
-        out,
-        "replay | state={:?} | job_id={:?} | frames={} | time_ms={:?}",
-        r.state, r.job_id, r.frames, r.time_ms
-    )?;
-    opt_ln!(out, "error", &r.error);
     Ok(())
 }
 

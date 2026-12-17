@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use velo_command::{
     manifest::{FundingMode, RunFile},
-    protocol::{BacktestSummary, ReplayState},
+    protocol::{BacktestRunState, BacktestSummary},
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
@@ -1009,7 +1009,7 @@ fn run_in_memory_window(
         .into_iter()
         .map(|rx| rx.borrow().clone())
         .collect();
-    if final_status.state != ReplayState::Completed
+    if final_status.state != BacktestRunState::Completed
         || strategies.iter().any(|s| s.state == StrategyState::Faulted)
     {
         let fault = strategies

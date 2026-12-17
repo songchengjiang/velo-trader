@@ -37,7 +37,6 @@ const RESERVED_NAMES: &[&str] = &[
     "query",
     "strat",
     "risk",
-    "replay",
     "halt",
     "resume",
     "nuke",

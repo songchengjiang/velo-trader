@@ -68,9 +68,6 @@ pub(super) async fn execute_strategy_query(
                 .resolve_instrument(&instrument)
                 .ok()
                 .map(|i| i.id()),
-            SupervisorBackend::Backtest { jobs, .. } => {
-                jobs.resolve_instrument(&instrument).ok().map(|i| i.id())
-            }
             SupervisorBackend::OfflinePaperFixture => instruments
                 .iter()
                 .find(|i| {
@@ -119,12 +116,6 @@ pub(super) async fn execute_strategy_query(
                     asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
                     ts_ms: q.ts_event.as_u64() / 1_000_000,
                 }
-            }
-            SupervisorBackend::Backtest { .. } => {
-                return Err(error(
-                    "unsupported_in_mode",
-                    "Book queries in replay are answered locally from BacktestEngine cache",
-                ));
             }
             SupervisorBackend::OfflineUnavailable(env) => {
                 return Err(crate::command::unconfigured_account(
@@ -281,9 +272,6 @@ pub(super) async fn execute_strategy_query(
             slot.ctx
                 .execute_manual_command(&cmd, instrument.as_deref())
                 .await?
-        }
-        SupervisorBackend::Backtest { jobs, .. } => {
-            jobs.execute_command(&cmd, instrument.as_deref()).await?
         }
         SupervisorBackend::OfflinePaperFixture => {
             let bound = resolve_query_instrument(instruments, None)?;
@@ -454,13 +442,6 @@ pub(super) fn dispatch_strategy_trade_fire_and_forget(
             .map(|_| ())
             .map_err(|err| (inst.id(), err))
         }
-        SupervisorBackend::Backtest { .. } => Err((
-            inst.id(),
-            error(
-                "unsupported_in_mode",
-                "Use SubprocessBacktestStepHandler for historical strategy trade execution",
-            ),
-        )),
         SupervisorBackend::OfflineUnavailable(env) => Err((
             inst.id(),
             crate::command::unconfigured_account(*env, "trade"),

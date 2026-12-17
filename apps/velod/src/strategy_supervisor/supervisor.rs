@@ -1,6 +1,5 @@
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
-    backtest_handler::SubprocessBacktestStepHandler,
     live_loop::supervise_async,
     process::{WireHostHandshake, kill_child, spawn_and_handshake, strategy_host_executable},
     registry::{
@@ -13,7 +12,7 @@ use super::{
 use futures_util::future::join_all;
 use nautilus_model::{
     data::BarType,
-    identifiers::{InstrumentId, StrategyId},
+    identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
 };
 use serde_json::Value;
@@ -23,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, atomic::AtomicU64},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
@@ -59,21 +58,11 @@ impl VeloStrategySupervisor {
     }
 
     pub async fn shutdown(&self) {
-        let (entries, pending_replays) = {
+        let entries = {
             let mut runs = self.runs.lock().await;
             runs.closing = true;
-            (
-                std::mem::take(&mut runs.entries),
-                std::mem::take(&mut runs.pending_replay_starts),
-            )
+            std::mem::take(&mut runs.entries)
         };
-        let pending_done: Vec<_> = pending_replays
-            .into_values()
-            .map(|p| {
-                p.cancel.cancel();
-                p.done
-            })
-            .collect();
         let mut supervisors = Vec::new();
         for mut run in entries {
             if let Some(tx) = run.shutdown.take() {
@@ -93,13 +82,6 @@ impl VeloStrategySupervisor {
             for s in supervisors {
                 s.abort();
             }
-        }
-        if !pending_done.is_empty() {
-            let _ = timeout(
-                CALLBACK_TIMEOUT + Duration::from_secs(1),
-                join_all(pending_done),
-            )
-            .await;
         }
     }
 
@@ -157,12 +139,6 @@ impl VeloStrategySupervisor {
                 let matched = target.is_none_or(|t| matches_target(&r.status.borrow(), t));
                 matched.then(|| r.status_snapshot())
             })
-            .chain(runs.stopped.iter().filter_map(|r| {
-                let s = r.historical_status.as_ref()?;
-                target
-                    .is_none_or(|t| t == s.run_id || matches_target(s, t))
-                    .then(|| s.clone())
-            }))
             .collect();
         Ok(summarize_runs(statuses))
     }
@@ -311,9 +287,6 @@ impl VeloStrategySupervisor {
             return self.resolve_instrument(symbol);
         }
         let id = bound.ok_or_else(instrument_required)?;
-        if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
-            return jobs.resolve_bound(id);
-        }
         self.resolve_instrument(&id.to_string())
     }
 
@@ -344,7 +317,6 @@ impl VeloStrategySupervisor {
             SupervisorBackend::Live { .. } => {
                 self.backend.live_slot()?.ctx.resolve_instrument(selector)
             }
-            SupervisorBackend::Backtest { jobs, .. } => jobs.resolve_instrument(selector),
         }
     }
 
@@ -378,11 +350,9 @@ impl VeloStrategySupervisor {
         &self,
         params: &[ParamAssignment],
         probe: &mut WireHostHandshake,
-        instruments: &[InstrumentAny],
         roles: &[(String, InstrumentId)],
         bar: Option<BarType>,
     ) -> Result<(), CommandError> {
-        let id = instruments[0].id();
         if !params.is_empty() {
             let updates = coerce_params(params, &probe.param_schema);
             probe.initial_params =
@@ -392,60 +362,11 @@ impl VeloStrategySupervisor {
         let role_map: BTreeMap<String, InstrumentId> = roles.iter().cloned().collect();
         let plan = velo_command::binding::RolePlan::compile(&probe.indicators, &role_map)
             .map_err(|e| error("invalid_binding", e))?;
-        if let Some(plan) = plan {
-            if bar.is_some() {
-                return Err(error(
-                    "invalid_binding",
-                    "Role strategies declare bars per role, not via --candle",
-                ));
-            }
-            if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
-                let ordered: Vec<InstrumentAny> = plan
-                    .session
-                    .instrument_table
-                    .iter()
-                    .map(|iid| {
-                        instruments
-                            .iter()
-                            .find(|i| i.id() == *iid)
-                            .cloned()
-                            .ok_or_else(|| {
-                                error("unknown_instrument", format!("Missing instrument {iid}"))
-                            })
-                    })
-                    .collect::<Result<_, _>>()?;
-                let gate = velo_engine_core::role_gate::RoleGate::new(plan, ordered);
-                jobs.check_subscription(
-                    &gate.bridge_subscriptions(
-                        probe.callbacks.mark_funding,
-                        probe.callbacks.timer_ms,
-                    ),
-                )?;
-            }
-            return Ok(());
-        }
-        if let SupervisorBackend::Backtest { jobs, .. } = &self.backend {
-            let mut bars: Vec<_> = bar.into_iter().collect();
-            for tf in &probe.indicators.timeframes {
-                bars.push(parse_candle_bar_type(id, tf)?);
-            }
-            if (probe.indicators.inputs.bar || probe.callbacks.bar) && bar.is_none() {
-                return Err(error(
-                    "strategy_load_failed",
-                    "Specify candle <interval> for bar callbacks",
-                ));
-            }
-            jobs.check_subscription(&velod::bridge::BridgeSubscriptions {
-                instrument_id: id,
-                extra_instruments: instruments.iter().skip(1).map(Instrument::id).collect(),
-                quotes: true,
-                book_deltas: true,
-                trades: probe.callbacks.trade || probe.indicators.inputs.trade,
-                bar_types: bars,
-                mark_funding: probe.callbacks.mark_funding,
-                timer_ms: probe.callbacks.timer_ms,
-                role_gate: None,
-            })?;
+        if plan.is_some() && bar.is_some() {
+            return Err(error(
+                "invalid_binding",
+                "Role strategies declare bars per role, not via --candle",
+            ));
         }
         Ok(())
     }
@@ -460,14 +381,6 @@ impl VeloStrategySupervisor {
         params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instruments[0].id();
-        if matches!(&self.backend, SupervisorBackend::Backtest { jobs, .. } if !jobs.has_catalog())
-            && candle_interval.is_some()
-        {
-            return Err(error(
-                "unsupported_replay_market",
-                "Historical L2 backtest/replay has no candle input",
-            ));
-        }
         let bar_type = candle_interval
             .map(|iv| parse_candle_bar_type(instrument_id, iv))
             .transpose()?;
@@ -498,68 +411,24 @@ impl VeloStrategySupervisor {
         let host_bin = strategy_host_executable(&daemon)?;
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
-        let needs_probe = !params.is_empty()
-            || !roles.is_empty()
-            || matches!(&self.backend, SupervisorBackend::Backtest { jobs, .. } if jobs.has_catalog());
-        let is_backtest = matches!(&self.backend, SupervisorBackend::Backtest { .. });
-        let (mut pre_handshake, mut pre_backtest): (
-            Option<WireHostHandshake>,
-            Option<(tokio::runtime::Runtime, WireHostHandshake)>,
-        ) = if needs_probe && is_backtest {
-            let (bin, env, src, inds, limit) = (
-                host_bin.clone(),
-                self.backend.environment(),
-                staged.source.path().to_path_buf(),
-                staged.indicators.as_ref().map(|d| d.path().to_path_buf()),
-                self.backend.pending_trade_limit(),
-            );
-            let (rt, mut probe) = tokio::task::spawn_blocking(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let h = rt.block_on(spawn_and_handshake(
-                    &bin,
-                    env,
-                    &src,
-                    inds.as_deref(),
-                    limit,
-                    None,
-                ))?;
-                Ok::<_, io::Error>((rt, h))
-            })
-            .await
-            .map_err(|e| error("strategy_load_failed", e.to_string()))?
-            .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    drop(probe.reader);
-                    drop(probe.writer);
-                    rt.block_on(kill_child(&mut probe.child));
-                })
-                .await;
-                return Err(e);
-            }
-            (None, Some((rt, probe)))
-        } else if needs_probe {
+        let needs_probe = !params.is_empty() || !roles.is_empty();
+        let mut pre_handshake: Option<WireHostHandshake> = if needs_probe {
             let mut probe = spawn_and_handshake(
                 &host_bin,
                 self.backend.environment(),
                 staged.source.path(),
                 staged.indicators.as_ref().map(|d| d.path()),
                 self.backend.pending_trade_limit(),
-                None,
             )
             .await
             .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)
-            {
+            if let Err(e) = self.validate_launch(params, &mut probe, &roles, bar_type) {
                 kill_child(&mut probe.child).await;
                 return Err(e);
             }
-            (Some(probe), None)
+            Some(probe)
         } else {
-            (None, None)
+            None
         };
 
         let started_res = {
@@ -586,21 +455,10 @@ impl VeloStrategySupervisor {
                 if let Some(mut probe) = pre_handshake.take() {
                     kill_child(&mut probe.child).await;
                 }
-                if let Some((rt, mut probe)) = pre_backtest.take() {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        drop(probe.reader);
-                        drop(probe.writer);
-                        rt.block_on(kill_child(&mut probe.child));
-                    })
-                    .await;
-                }
                 return Err(err);
             }
         };
 
-        let probed_ref = pre_handshake
-            .as_ref()
-            .or_else(|| pre_backtest.as_ref().map(|(_, h)| h));
         let initial = StrategyStatus {
             name: name.to_owned(),
             instrument_id: Some(instrument_id),
@@ -618,56 +476,18 @@ impl VeloStrategySupervisor {
             recent_logs: Vec::new(),
             last_error: None,
             param_version: 1,
-            params: probed_ref
+            params: pre_handshake
+                .as_ref()
                 .map(|h| h.initial_params.clone())
                 .unwrap_or_default(),
-            param_schema: probed_ref
+            param_schema: pre_handshake
+                .as_ref()
                 .map(|h| h.param_schema.clone())
                 .unwrap_or_default(),
             run_epoch,
         };
 
         match &self.backend {
-            SupervisorBackend::Backtest { jobs, .. } => {
-                let strategy_id = StrategyId::from(format!("VELO-STRAT-{run_id}").as_str());
-                let (pending_limit, environment) = (
-                    self.backend.pending_trade_limit(),
-                    self.backend.environment(),
-                );
-                let market_resolver = jobs.market_resolver();
-                let risk_gate = Some(jobs.risk_gate());
-                let (replay_ctrl_tx, replay_ctrl_rx) = mpsc::unbounded_channel();
-                self.start_replay_run_with_controls(
-                    jobs,
-                    started,
-                    initial,
-                    candle_interval,
-                    resolved_workdir,
-                    strategy_id,
-                    Some(replay_ctrl_tx),
-                    move |status_tx, paused, cancel| {
-                        let (handler, subs) =
-                            SubprocessBacktestStepHandler::spawn_and_start_with_controls(
-                                &host_bin,
-                                environment,
-                                staged,
-                                strategy_id,
-                                instruments,
-                                roles,
-                                market_resolver,
-                                risk_gate,
-                                pending_limit,
-                                pre_backtest,
-                                status_tx,
-                                paused,
-                                Some(cancel),
-                                Some(replay_ctrl_rx),
-                            )?;
-                        Ok((Box::new(handler), subs))
-                    },
-                )
-                .await
-            }
             SupervisorBackend::Live { .. } | SupervisorBackend::OfflinePaperFixture => {
                 let (status_tx, status_rx) = watch::channel(initial.clone());
                 let ((commands, cmd_rx), (shutdown_tx, shutdown_rx)) =
@@ -804,7 +624,7 @@ async fn finish_run(
             });
             let final_status = status.borrow().clone();
             if let Some(runs) = runs.upgrade() {
-                runs.lock().await.record_stop(started, &final_status, false);
+                runs.lock().await.record_stop(started, &final_status);
             }
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(final_status));
@@ -833,12 +653,6 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
             participant: self.participant_name().to_owned(),
             ..Default::default()
         };
-        let pending_replays = std::mem::take(&mut self.runs.lock().await.pending_replay_starts);
-        for (_, pending) in pending_replays {
-            pending.cancel.cancel();
-            summary.canceled_pending_count += 1;
-            let _ = timeout(CALLBACK_TIMEOUT, pending.done).await;
-        }
         match self
             .handle(&StratCmd::Stop { target: "*".into() }, None, None)
             .await

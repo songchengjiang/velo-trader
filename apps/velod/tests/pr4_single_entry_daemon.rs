@@ -73,35 +73,15 @@ fn query_daemon_info(environment: Environment, namespace: &str) -> Option<Daemon
 }
 
 #[test]
-fn auto_start_replay_and_paper_multi_client_sharing_and_stop_restart() {
+fn auto_start_paper_multi_client_sharing_and_stop_restart() {
     let data_dir = tempfile::tempdir().unwrap();
     let ns = next_namespace("share");
 
-    // 1. Auto-start replay via `replay status`.
-    let out = run_velo(
-        &ns,
-        data_dir.path(),
-        &["--environment", "replay", "replay", "status"],
-    );
-    assert!(
-        out.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let info1 = query_daemon_info(Environment::Replay, &ns).expect("replay daemon running");
+    // 1. Removed `--environment replay` is rejected explicitly.
+    let removed = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
+    assert!(!removed.status.success());
 
-    // 2. Second client attaches to the exact same singleton PID.
-    let status = run_velo(&ns, data_dir.path(), &["status", "--environment", "replay"]);
-    assert!(status.status.success());
-    assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("pid={}", info1.pid)));
-
-    // 3. `velo stop` stops replay cleanly.
-    let stop = run_velo(&ns, data_dir.path(), &["stop", "--environment", "replay"]);
-    assert!(stop.status.success(), "{stop:?}");
-    assert!(query_daemon_info(Environment::Replay, &ns).is_none());
-
-    // 4. Paper start + risk set shared across independent CLI calls + stop.
+    // 2. Paper start + multi-client sharing of singleton PID + risk state + stop/restart.
     let start_paper = run_velo(
         &ns,
         data_dir.path(),
@@ -112,6 +92,13 @@ fn auto_start_replay_and_paper_multi_client_sharing_and_stop_restart() {
         "stderr={}",
         String::from_utf8_lossy(&start_paper.stderr)
     );
+    let info1 = query_daemon_info(Environment::Paper, &ns).expect("paper daemon running");
+
+    // Second client attaches to the exact same singleton PID.
+    let status = run_velo(&ns, data_dir.path(), &["status", "--environment", "paper"]);
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("pid={}", info1.pid)));
+
     let halt = run_velo(&ns, data_dir.path(), &["--environment", "paper", "halt"]);
     assert!(halt.status.success(), "{halt:?}");
     let risk = run_velo(
@@ -124,6 +111,17 @@ fn auto_start_replay_and_paper_multi_client_sharing_and_stop_restart() {
 
     let stop_paper = run_velo(&ns, data_dir.path(), &["stop"]);
     assert!(stop_paper.status.success());
+    assert!(query_daemon_info(Environment::Paper, &ns).is_none());
+
+    // Restart succeeds cleanly after stop.
+    let restart = run_velo(
+        &ns,
+        data_dir.path(),
+        &["start", "--environment", "paper", "--offline", "-d"],
+    );
+    assert!(restart.status.success(), "{restart:?}");
+    assert!(query_daemon_info(Environment::Paper, &ns).is_some());
+    assert!(run_velo(&ns, data_dir.path(), &["stop"]).status.success());
     assert!(query_daemon_info(Environment::Paper, &ns).is_none());
 }
 

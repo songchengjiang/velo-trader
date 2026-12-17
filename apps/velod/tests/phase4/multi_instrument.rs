@@ -290,107 +290,6 @@ fn quote_trade_and_delayed_bar_decisions_wait_for_their_own_eligible_book() {
 }
 
 #[test]
-fn btc_eth_replay_load_is_atomic_and_preserves_window_isolation() {
-    use std::io::Write;
-    let root = tempfile::tempdir().unwrap();
-    dataset(root.path(), &["BTC", "ETH"]);
-    let single = tempfile::tempdir().unwrap();
-    dataset(single.path(), &["BTC"]);
-    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root.path()), &[]);
-    let load = format!("replay load '{}'", root.path().display());
-    daemon.cli(&load);
-    let session = || {
-        daemon
-            .cli_command(&["--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let mut first = session();
-    let mut second = session();
-    let send = |cli: &mut Child, expr: &str, event: &str| {
-        writeln!(cli.stdin.as_mut().unwrap(), "{expr}").unwrap();
-        daemon.event(event)
-    };
-    send(&mut first, "use ETH", "command_result");
-    send(&mut second, "use BTC", "command_result");
-    daemon.cli_error("replay load 'missing.json'", "invalid_replay_input");
-    for (window, symbol) in [(&mut first, "ETH"), (&mut second, "BTC")] {
-        let result = send(window, "query instrument", "command_result");
-        assert_eq!(
-            result["result"]["exchange"]["data"]["symbol"], symbol,
-            "{result}"
-        );
-    }
-    daemon.cli(&format!("replay load '{}'", single.path().display()));
-    assert_eq!(
-        send(&mut first, "buy 0.01", "command_error")["error"]["code"],
-        "unknown_instrument"
-    );
-    assert_eq!(
-        send(&mut second, "query instrument", "command_result")["result"]["exchange"]["data"]["symbol"],
-        "BTC"
-    );
-    assert_eq!(
-        send(
-            &mut second,
-            "use --clear\nquery instrument",
-            "command_error"
-        )["error"]["code"],
-        "instrument_required"
-    );
-    for mut window in [first, second] {
-        drop(window.stdin.take());
-        assert_eq!(window.wait().unwrap().code(), Some(1));
-    }
-    daemon.cli_error("buy 0.01 --symbol ETH", "unknown_instrument");
-    daemon.cli(&format!(
-        "replay load '{}'",
-        root.path().join("run.json").display()
-    ));
-    let (_, empty) = daemon.cli("strat status");
-    assert_eq!(empty["result"]["exchange"]["data"], json!([]));
-    daemon.cli_error("strat start alpha --bind a=ETH,b=SOL", "unknown_instrument");
-    daemon.cli_error(
-        "strat start alpha --bind a=ETH,b=ETH-USD-PERP.HYPERLIQUID",
-        "invalid_binding",
-    );
-    daemon.cli_error("strat start alpha --bind a=ETH,b=BTC", "invalid_binding");
-    daemon.cli("strat start alpha --symbol ETH -p qty=0.02");
-    daemon.cli("strat start alpha --symbol BTC -p qty=0.02");
-    daemon.cli_error(
-        &format!("replay load '{}'", single.path().display()),
-        "invalid_replay_input",
-    );
-    daemon.cli("use ETH");
-    daemon.cli("replay start");
-    daemon.cli_error(&load, "replay_already_running");
-    let finished = daemon.event("replay_finished");
-    assert_eq!(finished["summary"]["fills_count"], 2, "{finished}");
-    let (_, all) = daemon.cli("query positions");
-    assert_eq!(
-        all["result"]["exchange"]["data"].as_array().unwrap().len(),
-        2
-    );
-    for asset in ["BTC", "ETH"] {
-        let (_, one) = daemon.cli(&format!("query positions --symbol {asset}"));
-        let p = &one["result"]["exchange"]["data"];
-        assert_eq!(p.as_array().unwrap().len(), 1);
-        assert_eq!(
-            p[0]["instrument_id"],
-            format!("{asset}-USD-PERP.HYPERLIQUID")
-        );
-        assert_eq!(
-            p[0]["quantity"].as_str().unwrap().parse::<f64>().unwrap(),
-            0.02
-        );
-    }
-    daemon.stop();
-}
-
-#[test]
 fn btc_eth_paper_two_runs_one_account() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("alpha.ts"), SOURCE).unwrap();
@@ -439,7 +338,7 @@ export default {
 "#;
 
 #[test]
-fn form_b_bar_signal_targets_only_eth_in_backtest_opt_and_replay() {
+fn form_b_bar_signal_targets_only_eth_in_backtest_and_opt() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     dataset(root, &["BTC", "ETH"]);
@@ -503,22 +402,6 @@ fn form_b_bar_signal_targets_only_eth_in_backtest_opt_and_replay() {
         a["manifest"]["bindings"][0]["binding_id"],
         swapped["manifest"]["bindings"][0]["binding_id"]
     );
-
-    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root), &[]);
-    daemon.cli(&format!("replay load '{}'", manifest.display()));
-    daemon.cli_error(
-        "strat start pair --symbol BTC --bind leader=BTC,target=ETH",
-        "invalid_binding",
-    );
-    daemon.cli("strat start pair --bind leader=BTC,target=ETH -p qty=0.02");
-    daemon.cli("replay start");
-    let finished = daemon.event("replay_finished");
-    assert_eq!(finished["summary"]["fills_count"], 1, "{finished}");
-    let (_, ev) = daemon.cli("query positions");
-    let positions = ev["result"]["exchange"]["data"].as_array().unwrap();
-    assert_eq!(positions.len(), 1);
-    assert_eq!(positions[0]["instrument_id"], "ETH-USD-PERP.HYPERLIQUID");
-    daemon.stop();
 }
 
 #[test]

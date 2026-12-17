@@ -49,7 +49,7 @@ use tokio::{
 };
 use velo_command::{
     ipc::{Endpoint, LocalConnection, LocalListener},
-    protocol::{Environment, ReplayState},
+    protocol::{BacktestRunState, Environment},
     strategy::{
         SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyExecutionEvent,
         StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus,
@@ -654,7 +654,7 @@ export default {
     assert!(
         matches!(
             final_status.state,
-            ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed
+            BacktestRunState::Completed | BacktestRunState::Stopped | BacktestRunState::Failed
         ),
         "{final_status:?}"
     );
@@ -1123,7 +1123,7 @@ export default VeloStrategy({
 
     let (child, reader, writer, callbacks) = runtime.block_on(async {
         let ep_ns = format!("sub-allcb-{}", std::process::id());
-        let endpoint = Endpoint::with_namespace(Environment::Replay, &ep_ns).unwrap();
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &ep_ns).unwrap();
         let token = [0x5Au8; WIRE_TOKEN_BYTES];
         let mut listener = LocalListener::bind(&endpoint).unwrap();
 

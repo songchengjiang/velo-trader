@@ -1,5 +1,5 @@
-//! Unified Nautilus [`BacktestEngine`] host powering both `--environment backtest`
-//! (full-speed streaming batch) and `--environment replay` (paced streaming with interactive controls).
+//! Unified Nautilus [`BacktestEngine`] host powering headless full-speed streaming backtests
+//! and parameter optimization (`velo bt run` / `velo bt opt` / `velo-runner`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -10,11 +10,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use nautilus_backtest::{
-    config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
+    config::BacktestEngineConfig,
     engine::BacktestEngine,
     modules::{
         AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
@@ -23,73 +22,43 @@ use nautilus_backtest::{
 };
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
+    cache::Cache,
     msgbus::{self, TypedHandler},
 };
-use nautilus_core::{DurationNanos, UUID4, UnixNanos};
-use nautilus_execution::models::{
-    fee::{FeeModelHandle, MakerTakerFeeModel},
-    fill::{DefaultFillModel, FillModelHandle},
-    latency::{LatencyModelHandle, StaticLatencyModel},
-};
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::Account,
     data::{Data, HasTsInit, QuoteTick},
-    enums::{AccountType, BookType, LiquiditySide, OmsType, OrderSide, OrderStatus, PositionSide},
+    enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{AccountState, OrderEventAny, OrderFilled},
-    identifiers::{
-        AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
-    },
+    identifiers::{AccountId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Money},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use tokio::sync::{mpsc, oneshot, watch};
-use ustr::Ustr;
-use velo_command::{
-    command::{Command, QueryTarget},
-    protocol::{
-        AmendResult, BacktestSummary, BookLevel, BookSnapshotResult, CancelBatchItem,
-        CancelBatchResult, CancelBatchStatus, CancelResult, CloseBatchItem, CloseBatchOutcome,
-        CloseBatchResult, CommandError, CommandResult, ExchangeResult, ReplayState, ReplayStatus,
-    },
-};
+use tokio::sync::watch;
+use velo_command::protocol::{BacktestRunState, BacktestSummary, CommandError};
 
 pub mod funding;
-use funding::{FundingClock, FundingPlan};
+use funding::{FundingPlan, FundingSettlementCore, MissingFundingPolicy};
+use velo_venues_core::{
+    InsertLatencyMode, SimulatedVenueConfig, StaticModuleFactory, build_simulated_venue_config,
+};
 
 use crate::{
-    backtest_strategy_core::{order_to_status_report, order_to_status_report_at},
+    backtest_strategy_core::order_to_status_report_at,
     bridge::{
         BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
-    manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
-    order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
-    risk_gate::{OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks},
+    risk_gate::RiskAdmissionGate,
 };
 
-/// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
-#[derive(Clone, Debug)]
-pub struct SimulatedVenueSpec {
-    pub venue: Venue,
-    pub oms_type: OmsType,
-    pub account_type: AccountType,
-    pub book_type: BookType,
-    pub starting_balances: Vec<Money>,
-    pub base_currency: Option<Currency>,
-    pub default_leverage: Decimal,
-    pub maker_fee: Decimal,
-    pub taker_fee: Decimal,
-    pub prob_fill_on_limit: f64,
-    pub prob_slippage: f64,
-    pub random_seed: Option<u64>,
-    pub latency_insert_ms: u64,
-    pub latency_update_ms: u64,
-    pub latency_cancel_ms: u64,
-    pub trade_execution: bool,
-}
+/// Venue-agnostic simulated exchange specification shared canonically with `velo-venues-core`
+/// and Paper trading (`LiveSimulatedPaperClient`).
+pub type SimulatedVenueSpec = SimulatedVenueConfig;
 
 pub type SubscriptionValidator =
     Arc<dyn Fn(&BridgeSubscriptions) -> anyhow::Result<()> + Send + Sync>;
@@ -127,9 +96,6 @@ impl BacktestDataStream for InMemoryDataStream {
             self.batch_idx += 1;
         }
         Ok(out)
-    }
-    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
-        Ok(None)
     }
 }
 
@@ -181,19 +147,11 @@ pub struct BacktestDataBatch {
     pub frames: u64,
 }
 
-#[derive(Clone, Debug)]
-pub struct BacktestDecodedFrame {
-    pub time_ms: u64,
-    pub data: Vec<Data>,
-    pub quote_frames: Vec<(InstrumentId, u64)>,
-}
-
 pub trait BacktestDataStream {
     fn next_warmup_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
         Ok(None)
     }
     fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>>;
-    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>>;
 }
 
 pub trait BacktestDataSource: Send + 'static {
@@ -224,7 +182,7 @@ pub trait BacktestDataSource: Send + 'static {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct BacktestRunStatus {
-    pub state: ReplayState,
+    pub state: BacktestRunState,
     pub job_id: Option<u64>,
     pub frames: u64,
     pub time_ms: Option<u64>,
@@ -238,7 +196,6 @@ pub struct BacktestRunStatus {
 #[derive(Clone, Debug)]
 pub enum BacktestRunMode {
     Batch { chunk_frames: usize },
-    Replay { speed: Decimal },
 }
 
 pub enum MountedHandler {
@@ -480,53 +437,6 @@ pub struct BacktestSnapshot {
     pub return_stats: Option<BacktestReturnStats>,
 }
 
-#[allow(clippy::large_enum_variant)]
-pub enum BacktestControl {
-    Pause {
-        reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
-    },
-    Resume {
-        reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
-    },
-    SetSpeed {
-        speed: Decimal,
-        reply: oneshot::Sender<Result<ReplayStatus, CommandError>>,
-    },
-    Stop {
-        reply: oneshot::Sender<Result<BacktestRunStatus, CommandError>>,
-    },
-    AttachStrategy {
-        strategy: MountedBacktestStrategy,
-        reply: oneshot::Sender<Result<(), CommandError>>,
-    },
-    PollStrategyControls {
-        strategy_id: StrategyId,
-        reply: oneshot::Sender<Result<(), CommandError>>,
-    },
-    PauseStrategy {
-        strategy_id: StrategyId,
-        reply: oneshot::Sender<Result<(), CommandError>>,
-    },
-    ResumeStrategy {
-        strategy_id: StrategyId,
-        reply: oneshot::Sender<Result<(), CommandError>>,
-    },
-    DetachStrategy {
-        strategy_id: StrategyId,
-        reply: oneshot::Sender<Result<(), CommandError>>,
-    },
-    ManualCommand {
-        command: Command,
-        instrument: Option<String>,
-        reply: oneshot::Sender<Result<CommandResult, CommandError>>,
-    },
-    Query {
-        target: QueryTarget,
-        instrument: Option<InstrumentId>,
-        reply: oneshot::Sender<Result<CommandResult, CommandError>>,
-    },
-}
-
 const NO_TIME_MS: u64 = u64::MAX;
 
 struct BacktestAtomicProgress {
@@ -561,7 +471,6 @@ pub struct BacktestHostHandle {
     status_rx: watch::Receiver<BacktestRunStatus>,
     progress: Arc<BacktestAtomicProgress>,
     snapshot: Arc<Mutex<BacktestSnapshot>>,
-    control_tx: mpsc::UnboundedSender<BacktestControl>,
     stop_flag: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -610,7 +519,7 @@ impl BacktestHostHandle {
         cfg.risk_gate
             .begin_simulation(cfg.initial_balance.as_decimal(), cfg.from_ms);
         let (status_tx, status_rx) = watch::channel(BacktestRunStatus {
-            state: ReplayState::Running,
+            state: BacktestRunState::Running,
             job_id: Some(cfg.job_id),
             configured_initial_balance: Some(cfg.initial_balance),
             job_initial_balance: Some(cfg.initial_balance),
@@ -625,7 +534,6 @@ impl BacktestHostHandle {
             },
             ..BacktestSnapshot::default()
         }));
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (snap_c, prog_c, stop_c, job_id) = (
             Arc::clone(&snapshot),
             Arc::clone(&progress),
@@ -644,7 +552,6 @@ impl BacktestHostHandle {
                         &status_tx,
                         &prog_c,
                         &snap_c,
-                        control_rx,
                         &stop_c,
                         return_bucket_ms,
                     )
@@ -658,7 +565,7 @@ impl BacktestHostHandle {
                     Err(anyhow::anyhow!("Backtest worker panicked: {detail}"))
                 }) {
                     status_tx.send_modify(|s| {
-                        s.state = ReplayState::Failed;
+                        s.state = BacktestRunState::Failed;
                         s.error = Some(err.to_string());
                     });
                 }
@@ -668,7 +575,6 @@ impl BacktestHostHandle {
             status_rx,
             progress,
             snapshot,
-            control_tx,
             stop_flag,
             join: Some(join),
         })
@@ -686,10 +592,6 @@ impl BacktestHostHandle {
     pub fn snapshot(&self) -> BacktestSnapshot {
         self.snapshot.lock().unwrap().clone()
     }
-    #[must_use]
-    pub fn replay_status(&self) -> ReplayStatus {
-        to_replay_status(&self.backtest_status())
-    }
     pub fn request_stop_nonblocking(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
     }
@@ -705,102 +607,6 @@ impl BacktestHostHandle {
         s
     }
 
-    async fn call_control<T>(
-        &self,
-        build: impl FnOnce(oneshot::Sender<Result<T, CommandError>>) -> BacktestControl,
-    ) -> Result<T, CommandError> {
-        let (tx, rx) = oneshot::channel();
-        self.control_tx
-            .send(build(tx))
-            .map_err(|_| CommandError::new("replay_not_active", "Replay engine is not active"))?;
-        rx.await
-            .map_err(|_| CommandError::new("replay_not_active", "Replay engine closed"))?
-    }
-
-    pub async fn pause(&self) -> Result<ReplayStatus, CommandError> {
-        self.call_control(|reply| BacktestControl::Pause { reply })
-            .await
-    }
-    pub async fn resume(&self) -> Result<ReplayStatus, CommandError> {
-        self.call_control(|reply| BacktestControl::Resume { reply })
-            .await
-    }
-    pub async fn set_speed(&self, speed: Decimal) -> Result<ReplayStatus, CommandError> {
-        self.call_control(|reply| BacktestControl::SetSpeed { speed, reply })
-            .await
-    }
-
-    pub async fn stop(&self) -> Result<BacktestRunStatus, CommandError> {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        if self
-            .control_tx
-            .send(BacktestControl::Stop { reply: tx })
-            .is_ok()
-            && let Ok(res) = rx.await
-        {
-            return res;
-        }
-        Ok(self.backtest_status())
-    }
-
-    pub async fn attach_strategy(
-        &self,
-        strategy: MountedBacktestStrategy,
-    ) -> Result<(), CommandError> {
-        self.call_control(|reply| BacktestControl::AttachStrategy { strategy, reply })
-            .await
-    }
-    pub fn enqueue_detach_strategy(&self, strategy_id: StrategyId) {
-        let (reply, _) = oneshot::channel();
-        let _ = self
-            .control_tx
-            .send(BacktestControl::DetachStrategy { strategy_id, reply });
-    }
-    pub async fn poll_strategy_controls(
-        &self,
-        strategy_id: StrategyId,
-    ) -> Result<(), CommandError> {
-        self.call_control(|reply| BacktestControl::PollStrategyControls { strategy_id, reply })
-            .await
-    }
-    pub async fn detach_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
-        self.call_control(|reply| BacktestControl::DetachStrategy { strategy_id, reply })
-            .await
-    }
-    pub async fn pause_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
-        self.call_control(|reply| BacktestControl::PauseStrategy { strategy_id, reply })
-            .await
-    }
-    pub async fn resume_strategy(&self, strategy_id: StrategyId) -> Result<(), CommandError> {
-        self.call_control(|reply| BacktestControl::ResumeStrategy { strategy_id, reply })
-            .await
-    }
-    pub async fn execute_manual_command(
-        &self,
-        command: Command,
-        instrument: Option<String>,
-    ) -> Result<CommandResult, CommandError> {
-        self.call_control(|reply| BacktestControl::ManualCommand {
-            command,
-            instrument,
-            reply,
-        })
-        .await
-    }
-    /// Reads Nautilus `Cache` directly on the engine thread at a frame boundary (zero per-frame snapshots).
-    pub async fn query_live_cache(
-        &self,
-        target: QueryTarget,
-        instrument: Option<InstrumentId>,
-    ) -> Result<CommandResult, CommandError> {
-        self.call_control(|reply| BacktestControl::Query {
-            target,
-            instrument,
-            reply,
-        })
-        .await
-    }
     pub fn wait_blocking(&mut self) -> BacktestRunStatus {
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -893,9 +699,49 @@ fn build_mounted_handler(
 }
 
 fn run_chunk(engine: &mut BacktestEngine, data: Vec<Data>) -> anyhow::Result<()> {
-    engine.add_data(data, None, false, true)?;
+    // 搂0 #7 / 搂3.4 #3: single funding settlement owner 鈥?route any FundingRate updates directly
+    // to strategy market-data notifications and never feed them into BacktestEngine::add_data
+    // where Nautilus native funding auto-settlement would double-charge.
+    let mut filtered = Vec::with_capacity(data.len());
+    for item in data {
+        if let Data::FundingRate(update) = item {
+            let topic = msgbus::switchboard::get_funding_rate_topic(update.instrument_id);
+            msgbus::publish_funding_rate(topic, &update);
+        } else {
+            filtered.push(item);
+        }
+    }
+    if filtered.is_empty() {
+        return Ok(());
+    }
+    engine.add_data(filtered, None, false, true)?;
     engine.run(None, None, None, true)?;
     engine.clear_data();
+    Ok(())
+}
+
+fn arm_funding_timers(
+    engine: &mut BacktestEngine,
+    funding: &FundingSettlementCore,
+    from_ms: u64,
+    to_ms: u64,
+) -> anyhow::Result<()> {
+    let mut clock = engine.kernel().clock.borrow_mut();
+    for (period_ms, event_ms) in funding.scheduled_events(from_ms, to_ms) {
+        if event_ms == 0 {
+            continue;
+        }
+        // Fire 1ns before the millisecond event boundary so funding settles strictly before
+        // same-timestamp matching, quotes, and percentage order admission.
+        let alert_ts = UnixNanos::from(event_ms.saturating_mul(1_000_000).saturating_sub(1));
+        let name = format!("velo-funding-{period_ms}-{event_ms}");
+        clock.set_time_alert_ns(
+            &name,
+            alert_ts,
+            Some(nautilus_common::timer::TimeEventCallback::from(|_| {})),
+            Some(true),
+        )?;
+    }
     Ok(())
 }
 
@@ -907,7 +753,6 @@ fn run_engine_thread(
     status_tx: &watch::Sender<BacktestRunStatus>,
     progress: &Arc<BacktestAtomicProgress>,
     snapshot: &Arc<Mutex<BacktestSnapshot>>,
-    mut control_rx: mpsc::UnboundedReceiver<BacktestControl>,
     stop_flag: &Arc<AtomicBool>,
     return_bucket_ms: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -919,37 +764,29 @@ fn run_engine_thread(
             .bypass_logging(true)
             .build(),
     )?;
-    let venue = sim_cfg.venue;
-    let fill_model = FillModelHandle::new(DefaultFillModel::new(
-        sim_cfg.prob_fill_on_limit,
-        sim_cfg.prob_slippage,
-        sim_cfg.random_seed,
-    )?);
-    // Retain new orders up to their simulated send time: a fault or manual withdrawal
-    // must still release the reservation. Nautilus cannot recall a delayed submit.
-    // Amendments/cancels of resting orders use only the exchange latency model.
-    let explicit = sim_cfg.latency_insert_ms != 0
-        || sim_cfg.latency_update_ms != 0
-        || sim_cfg.latency_cancel_ms != 0;
-    let delays = if explicit {
-        crate::bridge::DispatchDelays::new(sim_cfg.latency_insert_ms, 0)
-    } else {
-        crate::bridge::DispatchDelays::new(cfg.latency_ms, cfg.latency_ms)
-    };
-    let latency_model =
-        (sim_cfg.latency_update_ms > 0 || sim_cfg.latency_cancel_ms > 0).then(|| {
-            LatencyModelHandle::new(StaticLatencyModel::new(
-                DurationNanos::ZERO,
-                DurationNanos::ZERO,
-                DurationNanos::new(sim_cfg.latency_update_ms.saturating_mul(1_000_000)),
-                DurationNanos::new(sim_cfg.latency_cancel_ms.saturating_mul(1_000_000)),
-            ))
-        });
-    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
-        sim_cfg.maker_fee,
-        sim_cfg.taker_fee,
-    ));
-    let funding = FundingClock::new(&engine, &cfg, source.as_ref())?;
+    let effective_cfg = sim_cfg.with_resolved_legacy_latency(cfg.latency_ms);
+    let venue = effective_cfg.venue;
+    // 搂0 #6 / 搂3.4 #2: Single net-latency accounting.
+    // Opening submissions are timed in VeloStrategyBridge's pre-reservation/admission buffer
+    // (fault/halt/lease revocable) with SimulatedExchange insert latency = 0.
+    // Resting order amends and cancels are timed exclusively by Nautilus StaticLatencyModel.
+    let delays = crate::bridge::DispatchDelays::with_exchange_latencies(
+        effective_cfg.latency_insert_ms,
+        effective_cfg.latency_update_ms,
+        effective_cfg.latency_cancel_ms,
+    );
+    let instrument = source.instrument().clone();
+    let instruments = source.instruments();
+    let funding_plan = source.funding()?;
+    let funding_instruments: Vec<InstrumentId> = instruments.iter().map(Instrument::id).collect();
+    let funding = FundingSettlementCore::new(
+        venue,
+        funding_plan,
+        funding_instruments,
+        cfg.from_ms,
+        cfg.to_ms,
+        MissingFundingPolicy::FailClosed,
+    );
     let ledger = Rc::clone(&funding.journal);
     let bindings: BTreeMap<_, _> = cfg
         .strategies
@@ -966,39 +803,21 @@ fn run_engine_thread(
         funding,
         &cfg,
     ));
-    engine.add_venue(
-        NautilusSimulatedVenueConfig::builder()
-            .venue(sim_cfg.venue)
-            .oms_type(sim_cfg.oms_type)
-            .account_type(sim_cfg.account_type)
-            .book_type(sim_cfg.book_type)
-            .starting_balances(sim_cfg.starting_balances)
-            .maybe_base_currency(sim_cfg.base_currency)
-            .default_leverage(sim_cfg.default_leverage)
-            .bar_execution(false)
-            .trade_execution(sim_cfg.trade_execution)
-            .fill_model(fill_model)
-            .maybe_latency_model(latency_model)
-            .fee_model(fee_model)
-            .modules(vec![SimulationModuleHandle::from_rc(equity.clone())])
-            .build()?,
+    let module_factory =
+        StaticModuleFactory::new(vec![SimulationModuleHandle::from_rc(equity.clone())]);
+    let nautilus_venue_cfg = build_simulated_venue_config(
+        &effective_cfg,
+        InsertLatencyMode::BufferedPreReservation,
+        &module_factory,
     )?;
+    engine.add_venue(nautilus_venue_cfg)?;
 
-    let instrument = source.instrument().clone();
-    let instruments = source.instruments();
     for inst in &instruments {
         engine.add_instrument(inst)?;
     }
+    arm_funding_timers(&mut engine, &equity.funding, cfg.from_ms, cfg.to_ms)?;
 
     let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
-    let control_time = Rc::new(Cell::new(window_open));
-    engine.add_strategy(
-        VeloManualDesk::new(ManualDeskWaiters::new(), cfg.risk_gate.clone()).with_replay(
-            instruments.iter().map(Instrument::id),
-            delays,
-            Rc::clone(&control_time),
-        ),
-    )?;
 
     // Pre-mount all strategies BEFORE feeding any data -> ZERO missed frames (including Frame 0).
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
@@ -1047,7 +866,6 @@ fn run_engine_thread(
 
     let chunk_size = match &cfg.mode {
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
-        BacktestRunMode::Replay { .. } => 1,
     };
     if source.record_ledger() {
         let events = ledger.clone();
@@ -1099,7 +917,7 @@ fn run_engine_thread(
         };
 
     let (mut total_frames, mut first_time_ms, mut last_time_ms) = (0u64, None, None);
-    let (mut stopped_reply, mut was_stopped, mut ran_any_chunk) = (None, false, false);
+    let (mut was_stopped, mut ran_any_chunk) = (false, false);
     let mut run_error: Option<anyhow::Error> = None;
 
     // Indicator-only pre-roll before active trading window.
@@ -1127,362 +945,60 @@ fn run_engine_thread(
         run_error = Some(err);
     }
 
-    match &cfg.mode {
-        _ if run_error.is_some() || was_stopped => {}
-        BacktestRunMode::Batch { .. } => {
-            loop {
-                let batch = match batcher.next_batch() {
-                    Ok(Some(b)) => b,
-                    Ok(None) => break,
-                    Err(err) => {
-                        run_error = Some(err);
-                        break;
-                    }
-                };
-                if stop_flag.load(Ordering::Acquire) {
-                    was_stopped = true;
-                    break;
-                }
-                while let Ok(ctrl) = control_rx.try_recv() {
-                    match ctrl {
-                        BacktestControl::Stop { reply } => {
-                            was_stopped = true;
-                            stopped_reply = Some(reply);
-                        }
-                        BacktestControl::Pause { reply } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Backtest batch mode does not support pause; use stop",
-                            )));
-                        }
-                        BacktestControl::Resume { reply } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Backtest batch mode does not support resume",
-                            )));
-                        }
-                        BacktestControl::SetSpeed { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Backtest batch mode does not support speed control",
-                            )));
-                        }
-                        BacktestControl::AttachStrategy { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new("backtest_already_running", "Mount strategies with `strat start` before running `backtest start`")));
-                        }
-                        BacktestControl::ManualCommand { reply, .. }
-                        | BacktestControl::Query { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Interactive commands are only supported in replay mode",
-                            )));
-                        }
-                        BacktestControl::PollStrategyControls { reply, .. }
-                        | BacktestControl::PauseStrategy { reply, .. }
-                        | BacktestControl::ResumeStrategy { reply, .. }
-                        | BacktestControl::DetachStrategy { reply, .. } => {
-                            let _ = reply.send(Err(CommandError::new(
-                                "unsupported_in_backtest",
-                                "Interactive strategy controls are only supported in replay mode",
-                            )));
-                        }
-                    }
-                }
-                if was_stopped {
-                    break;
-                }
-                if total_frames == 0
-                    && let Err(err) = open_trading_window(&mounted_strategy_ids, window_open)
-                {
-                    run_error = Some(err);
-                    break;
-                }
-                stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
-                if let Err(err) = run_chunk(&mut engine, batch.data) {
-                    run_error = Some(err);
-                    break;
-                }
-                ran_any_chunk = true;
-                first_time_ms.get_or_insert(batch.first_time_ms);
-                last_time_ms = Some(batch.last_time_ms);
-                total_frames += batch.frames;
-                progress.set(total_frames, last_time_ms);
-            }
-        }
-        BacktestRunMode::Replay { speed } => {
-            let mut speed_f64 = speed.to_f64().filter(|v| *v > 0.0).unwrap_or(1.0);
-            let poll = Duration::from_millis(5);
-            let mut pace_wall_start = Instant::now();
-            let mut pace_sim_start_ms = cfg.from_ms;
-            let (mut paused_at, mut paused_total) = (None::<Instant>, Duration::ZERO);
-            let mut pending_frame = match batcher.next_decoded_frame() {
-                Ok(frame) => frame,
+    if run_error.is_none() && !was_stopped {
+        loop {
+            let batch = match batcher.next_batch() {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
                 Err(err) => {
                     run_error = Some(err);
-                    None
+                    break;
                 }
             };
-            if pending_frame.is_some()
+            if stop_flag.load(Ordering::Acquire) {
+                was_stopped = true;
+                break;
+            }
+            if total_frames == 0
                 && let Err(err) = open_trading_window(&mounted_strategy_ids, window_open)
             {
                 run_error = Some(err);
+                break;
             }
-            while run_error.is_none() {
-                if stop_flag.load(Ordering::Acquire) {
-                    was_stopped = true;
-                    break;
-                }
-                while let Ok(ctrl) = control_rx.try_recv() {
-                    match ctrl {
-                        BacktestControl::Pause { reply } => {
-                            if paused_at.is_some() {
-                                let _ = reply.send(Err(CommandError::new(
-                                    "replay_already_paused",
-                                    "Replay is already paused",
-                                )));
-                            } else {
-                                paused_at = Some(Instant::now());
-                                status_tx.send_modify(|s| {
-                                    s.state = ReplayState::Paused;
-                                    s.frames = total_frames;
-                                    s.time_ms = last_time_ms;
-                                });
-                                let _ = reply.send(Ok(to_replay_status(&status_tx.borrow())));
-                            }
-                        }
-                        BacktestControl::Resume { reply } => {
-                            if let Some(since) = paused_at.take() {
-                                paused_total += since.elapsed();
-                                status_tx.send_modify(|s| {
-                                    s.state = ReplayState::Running;
-                                    s.frames = total_frames;
-                                    s.time_ms = last_time_ms;
-                                });
-                                let _ = reply.send(Ok(to_replay_status(&status_tx.borrow())));
-                            } else {
-                                let _ = reply.send(Err(CommandError::new(
-                                    "replay_not_paused",
-                                    "Pause the replay before resuming it",
-                                )));
-                            }
-                        }
-                        BacktestControl::SetSpeed { speed: next, reply } => {
-                            let Some(next_f64) =
-                                next.to_f64().filter(|v| v.is_finite() && *v > 0.0)
-                            else {
-                                let _ = reply.send(Err(CommandError::new(
-                                    "invalid_argument",
-                                    "Replay speed must be strictly positive",
-                                )));
-                                continue;
-                            };
-                            let now = Instant::now();
-                            pace_sim_start_ms = last_time_ms.unwrap_or(cfg.from_ms);
-                            pace_wall_start = now;
-                            paused_total = Duration::ZERO;
-                            if paused_at.is_some() {
-                                paused_at = Some(now);
-                            }
-                            speed_f64 = next_f64;
-                            let _ = reply.send(Ok(to_replay_status(&status_tx.borrow())));
-                        }
-                        BacktestControl::Stop { reply } => {
-                            was_stopped = true;
-                            stopped_reply = Some(reply);
-                        }
-                        BacktestControl::AttachStrategy { strategy, reply } => {
-                            let (id, telemetry) =
-                                (strategy.strategy_id, strategy.telemetry.clone());
-                            let res = build_mounted_handler(strategy.handler, &engine, stop_flag)
-                                .map_err(|e| {
-                                    CommandError::new("strategy_attach_failed", e.to_string())
-                                })
-                                .and_then(|(h, subs)| {
-                                    let mut bridge = VeloStrategyBridge::new_backtest_with_delays(
-                                        id,
-                                        subs,
-                                        h,
-                                        delays,
-                                        cfg.risk_gate.clone(),
-                                        telemetry.clone(),
-                                    );
-                                    if let Err(err) = bridge.start_handler_at(control_time.get()) {
-                                        bridge.finish_unstarted_backtest();
-                                        return Err(CommandError::new(
-                                            "strategy_attach_failed",
-                                            err.to_string(),
-                                        ));
-                                    }
-                                    engine.add_strategy(bridge).map_err(|e| {
-                                        CommandError::new("strategy_attach_failed", e.to_string())
-                                    })
-                                });
-                            if res.is_ok() {
-                                telemetries.push(telemetry);
-                                mounted_strategy_ids.push(id);
-                                if ran_any_chunk
-                                    && let Some(mut actor) =
-                                        try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
-                                {
-                                    use nautilus_common::component::Component;
-                                    let _ = actor.start();
-                                }
-                            }
-                            let _ = reply.send(res);
-                        }
-                        BacktestControl::PollStrategyControls { strategy_id, reply } => {
-                            let res = if let Some(mut b) =
-                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
-                            {
-                                b.poll_backtest_controls(control_time.get().as_u64());
-                                Ok(())
-                            } else {
-                                Err(CommandError::new(
-                                    "strategy_not_found",
-                                    "Replay strategy bridge is not active",
-                                ))
-                            };
-                            let _ = reply.send(res);
-                        }
-                        BacktestControl::PauseStrategy { reply, .. }
-                        | BacktestControl::ResumeStrategy { reply, .. } => {
-                            let _ = reply.send(Ok(()));
-                        }
-                        BacktestControl::DetachStrategy { strategy_id, reply } => {
-                            let detached = if let Some(mut b) =
-                                try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
-                            {
-                                b.detach_backtest();
-                                true
-                            } else {
-                                false
-                            };
-                            if detached && ran_any_chunk {
-                                settle_replay_at_current_ts(&mut engine);
-                            }
-                            mounted_strategy_ids.retain(|id| *id != strategy_id);
-                            let _ = reply.send(Ok(()));
-                        }
-                        BacktestControl::Query {
-                            target,
-                            instrument: filter_id,
-                            reply,
-                        } => {
-                            let _ = reply.send(query_engine_cache(
-                                &engine,
-                                venue,
-                                &instrument,
-                                &target,
-                                filter_id,
-                            ));
-                        }
-                        BacktestControl::ManualCommand {
-                            command,
-                            instrument: inst_q,
-                            reply,
-                        } => {
-                            let is_global = matches!(
-                                command,
-                                Command::Halt
-                                    | Command::Resume
-                                    | Command::CancelAll { symbol: None }
-                                    | Command::Close {
-                                        all: true,
-                                        symbol: None,
-                                        ..
-                                    }
-                                    | Command::Nuke { symbol: None, .. }
-                            );
-                            let selected = if is_global {
-                                None
-                            } else {
-                                command
-                                    .explicit_symbol()
-                                    .or(inst_q.as_deref())
-                                    .and_then(|q| {
-                                        instruments
-                                            .iter()
-                                            .find(|i| validate_historical_instrument(i, q).is_ok())
-                                    })
-                            };
-                            if selected.is_none() && !is_global {
-                                let _ = reply.send(Err(CommandError::new(
-                                    "instrument_required",
-                                    "Select a valid replay instrument",
-                                )));
-                                continue;
-                            }
-                            let _ = reply.send(execute_backtest_manual_command(
-                                &mut engine,
-                                venue,
-                                &instruments,
-                                selected,
-                                &instrument,
-                                &cfg.risk_gate,
-                                control_time.get(),
-                                &command,
-                                if is_global { None } else { inst_q.as_deref() },
-                            ));
-                        }
-                    }
-                }
-                if was_stopped {
-                    break;
-                }
-                if paused_at.is_some() {
-                    std::thread::sleep(poll);
-                    continue;
-                }
-                let Some(frame) = pending_frame.take() else {
-                    break;
-                };
-                let target_secs =
-                    frame.time_ms.saturating_sub(pace_sim_start_ms) as f64 / 1_000.0 / speed_f64;
-                let remaining = target_secs
-                    - pace_wall_start
-                        .elapsed()
-                        .saturating_sub(paused_total)
-                        .as_secs_f64();
-                if remaining > 0.0 {
-                    pending_frame = Some(frame);
-                    std::thread::sleep(Duration::from_secs_f64(remaining.min(poll.as_secs_f64())));
-                    continue;
-                }
-                stage_quote_frames(&mounted_strategy_ids, &frame.quote_frames);
-                if let Err(err) = run_chunk(&mut engine, frame.data) {
-                    run_error = Some(err);
-                    break;
-                }
-                ran_any_chunk = true;
-                first_time_ms.get_or_insert(frame.time_ms);
-                last_time_ms = Some(frame.time_ms);
-                total_frames += 1;
-                control_time.set(engine.kernel().clock.borrow().timestamp_ns());
-                progress.set(total_frames, last_time_ms);
-                status_tx.send_modify(|s| {
-                    s.frames = total_frames;
-                    s.time_ms = last_time_ms;
-                });
-                pending_frame = match batcher.next_decoded_frame() {
-                    Ok(next) => next,
-                    Err(err) => {
-                        run_error = Some(err);
-                        break;
-                    }
-                };
+            stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
+            if let Err(err) = run_chunk(&mut engine, batch.data) {
+                run_error = Some(err);
+                break;
             }
+            ran_any_chunk = true;
+            first_time_ms.get_or_insert(batch.first_time_ms);
+            last_time_ms = Some(batch.last_time_ms);
+            total_frames += batch.frames;
+            progress.set(total_frames, last_time_ms);
         }
     }
 
-    if ran_any_chunk
-        && !was_stopped
-        && run_error.is_none()
-        && let Err(err) = equity.funding.advance(&equity, cfg.to_ms.saturating_sub(1))
-    {
-        run_error = Some(err);
-    }
     if ran_any_chunk {
-        if let Err(err) = engine.end()
+        let mut ended = false;
+        if !was_stopped && run_error.is_none() {
+            let cur_ts = engine.kernel().clock.borrow().timestamp_ns();
+            let eof_ms = cfg.to_ms.saturating_sub(1);
+            let eof_ts = UnixNanos::from(eof_ms.saturating_mul(1_000_000));
+            if eof_ts > cur_ts {
+                let arm_res = engine.kernel().clock.borrow_mut().set_time_alert_ns(
+                    "velo-funding-eof",
+                    eof_ts,
+                    Some(nautilus_common::timer::TimeEventCallback::from(|_| {})),
+                    Some(true),
+                );
+                match arm_res.and_then(|()| engine.run(Some(cur_ts), Some(eof_ts), None, false)) {
+                    Ok(()) => ended = true,
+                    Err(err) => run_error = Some(err),
+                }
+            }
+        }
+        if !ended
+            && let Err(err) = engine.end()
             && run_error.is_none()
         {
             run_error = Some(err);
@@ -1517,11 +1033,11 @@ fn run_engine_thread(
     *snapshot.lock().unwrap() = final_snap;
 
     let final_state = if run_error.is_some() {
-        ReplayState::Failed
+        BacktestRunState::Failed
     } else if was_stopped {
-        ReplayState::Stopped
+        BacktestRunState::Stopped
     } else {
-        ReplayState::Completed
+        BacktestRunState::Completed
     };
     let error_text = run_error.as_ref().map(ToString::to_string);
     status_tx.send_modify(|s| {
@@ -1533,25 +1049,10 @@ fn run_engine_thread(
             s.error = Some(err);
         }
     });
-    if let Some(reply) = stopped_reply {
-        let _ = reply.send(Ok(status_tx.borrow().clone()));
-    }
     engine.dispose();
     match run_error {
         Some(err) => Err(err),
         None => Ok(()),
-    }
-}
-
-fn to_replay_status(s: &BacktestRunStatus) -> ReplayStatus {
-    ReplayStatus {
-        state: s.state,
-        job_id: s.job_id,
-        frames: s.frames,
-        time_ms: s.time_ms,
-        error: s.error.clone(),
-        configured_initial_balance: s.configured_initial_balance,
-        job_initial_balance: s.job_initial_balance,
     }
 }
 
@@ -1573,7 +1074,8 @@ fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
 }
 
 struct PortfolioSampler {
-    funding: FundingClock,
+    cache: Rc<RefCell<Cache>>,
+    funding: FundingSettlementCore,
     from_ms: u64,
     pending_ts: Cell<Option<UnixNanos>>,
     current_equity: Box<dyn Fn() -> Option<Decimal>>,
@@ -1591,13 +1093,12 @@ impl PortfolioSampler {
         initial_equity: Decimal,
         return_bucket_ms: Option<u64>,
         from_ms: u64,
-        funding: FundingClock,
+        funding: FundingSettlementCore,
         cfg: &BacktestRunConfig,
     ) -> Self {
-        // Batch configurations are fixed. Interactive Replay can enable limits mid-run.
-        let mark_exposure = matches!(cfg.mode, BacktestRunMode::Replay { .. })
-            || cfg.risk_gate.has_exposure_limits();
-        let (cache, portfolio, currency) = (
+        let mark_exposure = cfg.risk_gate.has_exposure_limits();
+        let (cache_for_sampler, cache, portfolio, currency) = (
+            engine.kernel().cache.clone(),
             engine.kernel().cache.clone(),
             engine.kernel().portfolio.clone(),
             Currency::USDC(),
@@ -1617,6 +1118,7 @@ impl PortfolioSampler {
             Some(balance + unreal)
         };
         Self {
+            cache: cache_for_sampler,
             funding,
             from_ms,
             pending_ts: Cell::new(None),
@@ -1662,7 +1164,15 @@ impl SimulationModule for PortfolioSampler {
         if next.as_millis() < self.from_ms {
             return Ok(());
         }
-        self.funding.advance(self, next.as_millis())?;
+        let (marks, rates) = {
+            let cache = self.cache.borrow();
+            self.funding
+                .check_unproven_exposure(&cache, next.as_millis())?;
+            self.funding
+                .collect_mark_funding_through(&cache, next.as_millis())
+        };
+        self.funding.flush_pending_notifications();
+        FundingSettlementCore::publish_mark_funding_notifications(&marks, &rates);
         self.begin_timestamp(next);
         if !self.mark_exposure {
             return Ok(());
@@ -1677,17 +1187,27 @@ impl SimulationModule for PortfolioSampler {
         }
         Ok(())
     }
-    fn process(&self, _: UnixNanos, _: &ExchangeContext) -> anyhow::Result<SimulationModuleResult> {
-        Ok(SimulationModuleResult::NotReady)
+    fn process(
+        &self,
+        ts_now: UnixNanos,
+        ctx: &ExchangeContext,
+    ) -> anyhow::Result<SimulationModuleResult> {
+        let through_ms = ts_now.as_u64().saturating_add(1) / 1_000_000;
+        if through_ms < self.from_ms {
+            return Ok(SimulationModuleResult::NotReady);
+        }
+        self.funding
+            .process_due_group(ctx.cache, ts_now, |event_ts| self.begin_timestamp(event_ts))
     }
-    fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-        Ok(())
+    fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+        self.funding.acknowledge_outcomes(outcomes)
     }
     fn log_diagnostics(&self) -> anyhow::Result<()> {
         Ok(())
     }
     fn reset(&self) -> anyhow::Result<()> {
         self.pending_ts.set(None);
+        self.funding.reset();
         Ok(())
     }
 }
@@ -1899,159 +1419,6 @@ fn capture_snapshot(
     }
 }
 
-/// Answers a live Replay CLI query directly from Nautilus `Cache` on the engine thread.
-fn query_engine_cache(
-    engine: &BacktestEngine,
-    venue: Venue,
-    default_instrument: &InstrumentAny,
-    target: &QueryTarget,
-    filter_id: Option<InstrumentId>,
-) -> Result<CommandResult, CommandError> {
-    let kernel = engine.kernel();
-    let cache = kernel.cache.borrow();
-    let ts_now = kernel.clock.borrow().timestamp_ns();
-    let target_id = filter_id.unwrap_or_else(|| default_instrument.id());
-    let default_account_id = cache
-        .account_for_venue(&venue)
-        .map(|a| a.id())
-        .unwrap_or_else(|| AccountId::from(format!("{venue}-001").as_str()));
-    let mut result = CommandResult {
-        command: Command::Query {
-            target: target.clone(),
-        },
-        limit: None,
-        quote: None,
-        market_estimate: None,
-        exchange: None,
-    };
-    let no_quote = || {
-        CommandError::new(
-            "market_data_unavailable",
-            "No historical quote has been processed yet",
-        )
-    };
-
-    match target {
-        QueryTarget::Quote { .. } => {
-            result.quote = Some(cache.quote(&target_id).copied().ok_or_else(no_quote)?);
-        }
-        QueryTarget::Book { depth, .. } => {
-            let max_depth = (*depth).clamp(1, 50);
-            if let Some(book) = cache.order_book(&target_id) {
-                let prec = cache.instrument(&target_id).map_or(
-                    default_instrument.size_precision(),
-                    Instrument::size_precision,
-                );
-                let to_lvl = |price, sz| BookLevel {
-                    price,
-                    size: Quantity::from_decimal_dp(sz, prec)
-                        .unwrap_or_else(|_| Quantity::zero(prec)),
-                };
-                let bids: Vec<_> = book
-                    .bids(Some(max_depth))
-                    .map(|l| to_lvl(l.price.value, l.size_decimal()))
-                    .collect();
-                let asks: Vec<_> = book
-                    .asks(Some(max_depth))
-                    .map(|l| to_lvl(l.price.value, l.size_decimal()))
-                    .collect();
-                if !bids.is_empty() || !asks.is_empty() {
-                    result.exchange = Some(ExchangeResult::Book(BookSnapshotResult {
-                        instrument: target_id,
-                        bids,
-                        asks,
-                        ts_event: book.ts_last.as_u64(),
-                    }));
-                    return Ok(result);
-                }
-            }
-            let q = cache.quote(&target_id).copied().ok_or_else(no_quote)?;
-            result.exchange = Some(ExchangeResult::Book(BookSnapshotResult {
-                instrument: q.instrument_id,
-                bids: vec![BookLevel {
-                    price: q.bid_price,
-                    size: q.bid_size,
-                }],
-                asks: vec![BookLevel {
-                    price: q.ask_price,
-                    size: q.ask_size,
-                }],
-                ts_event: q.ts_event.as_u64(),
-            }));
-        }
-        QueryTarget::Balance => {
-            let acc = cache.account_for_venue(&venue);
-            let acc = acc.as_deref().ok_or_else(|| {
-                CommandError::new(
-                    "account_not_configured",
-                    "Start a replay job to initialize the simulated account",
-                )
-            })?;
-            result.exchange = Some(ExchangeResult::Account(account_state_at(acc, ts_now)));
-        }
-        QueryTarget::Positions { .. } => {
-            let positions = cache
-                .positions_open(None, filter_id.as_ref(), None, None, None)
-                .into_iter()
-                .map(|p| {
-                    PositionStatusReport::new(
-                        p.account_id,
-                        p.instrument_id,
-                        p.side,
-                        p.quantity,
-                        ts_now,
-                        ts_now,
-                        None,
-                        Some(p.id),
-                        Some(p.avg_px_open),
-                    )
-                })
-                .collect();
-            result.exchange = Some(ExchangeResult::Positions(positions));
-        }
-        QueryTarget::Orders { .. } => {
-            let mut open: Vec<_> = cache
-                .orders_open(None, filter_id.as_ref(), None, None, None)
-                .into_iter()
-                .filter_map(|o| order_to_status_report(&o, default_account_id))
-                .collect();
-            open.sort_by_key(|o| (o.ts_accepted, o.client_order_id));
-            result.exchange = Some(ExchangeResult::Orders(open));
-        }
-        QueryTarget::Order { order_id } => {
-            let found = cache
-                .order(&ClientOrderId::from(order_id.as_str()))
-                .or_else(|| {
-                    let vid = VenueOrderId::new_checked(order_id.as_str()).ok()?;
-                    cache.order(cache.client_order_id(&vid)?)
-                })
-                .filter(|o| filter_id.is_none_or(|id| o.instrument_id() == id))
-                .and_then(|o| order_to_status_report(&o, default_account_id));
-            result.exchange = Some(ExchangeResult::OrderStatus(found));
-        }
-        QueryTarget::Fills { .. } => {
-            let mut fills = Vec::new();
-            for order in cache.orders(None, filter_id.as_ref(), None, None, None) {
-                for ev in order.events() {
-                    if let OrderEventAny::Filled(f) = ev {
-                        fills.push(fill_to_report(f));
-                    }
-                }
-            }
-            fills.sort_by_key(|f| (f.ts_event, f.trade_id));
-            fills.reverse();
-            result.exchange = Some(ExchangeResult::Fills(fills));
-        }
-        _ => {
-            return Err(CommandError::new(
-                "unsupported_query",
-                "Unsupported live replay cache query",
-            ));
-        }
-    }
-    Ok(result)
-}
-
 pub fn validate_historical_instrument(
     instrument: &InstrumentAny,
     query: &str,
@@ -2080,478 +1447,16 @@ pub fn validate_historical_instrument(
     ))
 }
 
-fn settle_replay_at_current_ts(engine: &mut BacktestEngine) {
-    let ts_now = engine.kernel().clock.borrow().timestamp_ns();
-    let ok = engine
-        .kernel()
-        .clock
-        .borrow_mut()
-        .set_time_alert_ns(
-            "velo-algo-replay-settle",
-            ts_now,
-            Some(nautilus_common::timer::TimeEventCallback::from(|_| {})),
-            Some(true),
-        )
-        .is_ok();
-    if ok {
-        let _ = engine.run(Some(ts_now), Some(ts_now), None, true);
-    }
-}
-
-fn queued_replay_cancels(order_ids: impl IntoIterator<Item = String>) -> CancelBatchResult {
-    let items: Vec<_> = order_ids
-        .into_iter()
-        .map(|order_id| CancelBatchItem {
-            order_id,
-            status: CancelBatchStatus::Unknown,
-            message: Some("Replay cancel queued for the next eligible book".into()),
-        })
-        .collect();
-    CancelBatchResult {
-        canceled: 0,
-        rejected: 0,
-        unknown: items.len(),
-        not_sent: 0,
-        omitted: 0,
-        items,
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn execute_backtest_manual_command(
-    engine: &mut BacktestEngine,
-    venue: Venue,
-    instruments: &[InstrumentAny],
-    selected: Option<&InstrumentAny>,
-    default_instrument: &InstrumentAny,
-    risk_gate: &RiskAdmissionGate,
-    decision: UnixNanos,
-    command: &Command,
-    instrument_query: Option<&str>,
-) -> Result<CommandResult, CommandError> {
-    let instrument = selected.unwrap_or(default_instrument);
-    if let Some(query) = command.explicit_symbol().or(instrument_query) {
-        validate_historical_instrument(instrument, query)?;
-    }
-    let mut result = CommandResult {
-        command: command.clone(),
-        limit: None,
-        quote: None,
-        market_estimate: None,
-        exchange: None,
-    };
-    let get_desk = || {
-        try_get_actor_unchecked::<VeloManualDesk>(&Ustr::from(MANUAL_DESK_STRATEGY_ID)).ok_or_else(
-            || {
-                CommandError::new(
-                    "internal",
-                    "VeloManualDesk is not registered in BacktestEngine",
-                )
-            },
-        )
-    };
-    let find_order = |engine: &BacktestEngine, order_id: &str| {
-        let cache = engine.kernel().cache.borrow();
-        cache
-            .order(&ClientOrderId::from(order_id))
-            .or_else(|| {
-                let vid = VenueOrderId::new_checked(order_id).ok()?;
-                cache.order(cache.client_order_id(&vid)?)
-            })
-            .map(|o| (*o).clone())
-    };
-    let account = AccountId::from(format!("{venue}-001").as_str());
-
-    match command {
-        Command::Halt => {
-            result.exchange = Some(ExchangeResult::RiskStatus(
-                risk_gate.set_paused(true, Some(&engine.kernel().risk_engine))?,
-            ));
-            return Ok(result);
-        }
-        Command::Resume => {
-            result.exchange = Some(ExchangeResult::RiskStatus(
-                risk_gate.set_paused(false, Some(&engine.kernel().risk_engine))?,
-            ));
-            return Ok(result);
-        }
-        Command::Amend {
-            order_id,
-            price,
-            amount,
-            ..
-        } => {
-            if price.is_none() && amount.is_none() {
-                return Err(CommandError::new(
-                    "invalid_input",
-                    "Amend requires --price and/or --amount",
-                ));
-            }
-            let order = find_order(engine, order_id).ok_or_else(|| {
-                CommandError::new("order_not_found", format!("Order {order_id} not found"))
-            })?;
-            if selected.is_some() && order.instrument_id() != instrument.id() {
-                return Err(CommandError::new(
-                    "instrument_mismatch",
-                    "Different order instrument",
-                ));
-            }
-            if order.is_closed() {
-                return Err(CommandError::new(
-                    "amend_failed",
-                    format!("Order {order_id} is already {}", order.status()),
-                ));
-            }
-            let ord_inst = instruments
-                .iter()
-                .find(|i| i.id() == order.instrument_id())
-                .unwrap_or(instrument);
-            let new_price = price
-                .map(|p| {
-                    Price::from_decimal_dp(p, ord_inst.price_precision())
-                        .map_err(|e| CommandError::new("invalid_price", e.to_string()))
-                })
-                .transpose()?;
-            let ref_px = new_price
-                .or_else(|| order.price())
-                .or_else(|| order.trigger_price())
-                .map(|p| p.as_decimal());
-            let new_rem = amount
-                .map(|a| match a {
-                    velo_command::command::Amount::Base(v) => Ok(v),
-                    velo_command::command::Amount::QuoteUsd(usd) => ref_px
-                        .filter(|p| *p > Decimal::ZERO)
-                        .map(|px| usd / px)
-                        .ok_or_else(|| {
-                            CommandError::new(
-                                "invalid_amount",
-                                "Cannot convert USD amount without a positive order price",
-                            )
-                        }),
-                    velo_command::command::Amount::Percent(_) => Err(CommandError::new(
-                        "invalid_amount",
-                        "Percentage amounts are not supported for amend; specify base or USD",
-                    )),
-                })
-                .transpose()?;
-            let remaining = new_rem
-                .map(|v| {
-                    Quantity::from_decimal_dp(v, ord_inst.size_precision())
-                        .map_err(|e| CommandError::new("invalid_amount", e.to_string()))
-                })
-                .transpose()?;
-            let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
-            let quote = engine
-                .kernel()
-                .cache
-                .borrow()
-                .quote(&ord_inst.id())
-                .copied();
-            let book = Some(OrderBookFreshness::healthy(quote, decision.as_u64()));
-            risk_gate.admit_amend(
-                &order.client_order_id(),
-                plan.price,
-                Some(plan.remaining.as_decimal()),
-                book.as_ref(),
-            )?;
-            drop(
-                get_desk()
-                    .and_then(|mut desk| {
-                        desk.modify_manual_order(&order, Some(plan.total), plan.price, None, None)
-                            .map_err(|e| CommandError::new("amend_failed", e.to_string()))
-                    })
-                    .inspect_err(|_| risk_gate.withdraw_amend(&order.client_order_id()))?,
-            );
-            result.exchange = Some(ExchangeResult::Amend(AmendResult {
-                order_id: order_id.clone(),
-                cloid: order.client_order_id().to_string(),
-                limit_price: new_price
-                    .or_else(|| order.price())
-                    .unwrap_or_else(|| Price::zero(ord_inst.price_precision())),
-                quantity: remaining.map(|_| plan.total),
-            }));
-            return Ok(result);
-        }
-        Command::Cancel { order_id, .. } => {
-            risk_gate.admit_cancel(1)?;
-            let order = find_order(engine, order_id);
-            let mut desk = get_desk()?;
-            if let Some(order) = order {
-                if selected.is_some() && order.instrument_id() != instrument.id() {
-                    return Err(CommandError::new(
-                        "instrument_mismatch",
-                        "Different order instrument",
-                    ));
-                }
-                if !order.is_closed() {
-                    drop(
-                        desk.cancel_manual_order(&order, None)
-                            .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?,
-                    );
-                    result.exchange = Some(ExchangeResult::CancelBatch(queued_replay_cancels([
-                        order_id.to_string(),
-                    ])));
-                    return Ok(result);
-                }
-                if order.status() != OrderStatus::Canceled {
-                    return Err(CommandError::new(
-                        "cancel_failed",
-                        format!("Order {order_id} is already {}", order.status()),
-                    ));
-                }
-            } else if desk
-                .withdraw_replay_manual_orders(instrument.id(), |id| {
-                    id == ClientOrderId::from(order_id.as_str())
-                })
-                .is_empty()
-            {
-                return Err(CommandError::new(
-                    "order_not_found",
-                    format!("Order {order_id} not found"),
-                ));
-            }
-            result.exchange = Some(ExchangeResult::Cancel(CancelResult {
-                order_id: order_id.to_string(),
-            }));
-            return Ok(result);
-        }
-        Command::CancelAll { .. } | Command::Nuke { .. } => {
-            let emergency = matches!(command, Command::Nuke { .. });
-            if emergency && !risk_gate.is_paused() {
-                return Err(CommandError::new(
-                    "nuke_not_latched",
-                    "Halt before emergency cancellation",
-                ));
-            }
-            if emergency {
-                risk_gate.sync_to_risk_engine(&engine.kernel().risk_engine);
-            }
-            let scope_ids: Vec<InstrumentId> = match selected {
-                Some(inst) => vec![inst.id()],
-                None => instruments.iter().map(Instrument::id).collect(),
-            };
-            let mut open_by_inst: Vec<(InstrumentId, Vec<String>)> = Vec::new();
-            let mut total_open = 0usize;
-            {
-                let cache = engine.kernel().cache.borrow();
-                for &id in &scope_ids {
-                    let ids: Vec<String> = cache
-                        .orders_open(None, Some(&id), None, None, None)
-                        .into_iter()
-                        .map(|o| o.client_order_id().to_string())
-                        .collect();
-                    total_open += ids.len();
-                    if !ids.is_empty() {
-                        open_by_inst.push((id, ids));
-                    }
-                }
-            }
-            if total_open > 0 && !emergency {
-                risk_gate.admit_cancel(total_open)?;
-            }
-            let mut batch =
-                queued_replay_cancels(open_by_inst.iter().flat_map(|(_, ids)| ids.iter().cloned()));
-            let mut desk = get_desk()?;
-            let mut withdrawn_all = Vec::new();
-            for &id in &scope_ids {
-                withdrawn_all.extend(desk.withdraw_replay_manual_orders(id, |_| true));
-            }
-            for (id, _) in &open_by_inst {
-                desk.cancel_all_manual_orders(*id, None)
-                    .map_err(|e| CommandError::new("cancel_failed", e.to_string()))?;
-            }
-            batch.canceled = withdrawn_all.len();
-            batch
-                .items
-                .extend(withdrawn_all.into_iter().map(|cid| CancelBatchItem {
-                    order_id: cid.to_string(),
-                    status: CancelBatchStatus::Canceled,
-                    message: None,
-                }));
-            result.exchange = Some(ExchangeResult::CancelBatch(batch));
-            return Ok(result);
-        }
-        Command::Close {
-            all: true, ttl_ms, ..
-        } => {
-            let targets: Vec<(InstrumentAny, OrderSide, Decimal)> = {
-                let cache = engine.kernel().cache.borrow();
-                let filter_id = selected.map(Instrument::id);
-                cache
-                    .positions_open(None, filter_id.as_ref(), None, None, None)
-                    .into_iter()
-                    .filter(|p| !p.quantity.is_zero())
-                    .filter_map(|p| {
-                        let inst = instruments
-                            .iter()
-                            .find(|i| i.id() == p.instrument_id)?
-                            .clone();
-                        let side = match p.side {
-                            PositionSide::Short => OrderSide::Sell,
-                            _ => OrderSide::Buy,
-                        };
-                        Some((inst, side, p.quantity.as_decimal().abs()))
-                    })
-                    .collect()
-            };
-            let mut items = Vec::with_capacity(targets.len());
-            for (inst, pos_side, qty) in targets {
-                let inst_id = inst.id();
-                let quote = engine.kernel().cache.borrow().quote(&inst_id).copied();
-                let close_cmd = Command::Close {
-                    amount: None,
-                    symbol: Some(inst_id.to_string()),
-                    all: false,
-                    ttl_ms: *ttl_ms,
-                };
-                let outcome = match OrderPlanner::plan_command(
-                    &close_cmd,
-                    &PlanContext {
-                        trader_id: engine.trader_id(),
-                        strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                        instrument: &inst,
-                        quote,
-                        mark_price: None,
-                        available_quote_balance: None,
-                        open_position_qty: Some((pos_side, qty)),
-                        ts_init: decision,
-                    },
-                ) {
-                    Ok(PlannedSubmission::Single {
-                        order,
-                        params,
-                        risk,
-                    }) => match risk_gate.admit(&risk) {
-                        Ok(()) => {
-                            let report = order_to_status_report(&order, account);
-                            match get_desk().and_then(|mut d| {
-                                d.submit_manual_order(order, None, None, params)
-                                    .map_err(|e| {
-                                        CommandError::new("order_submit_failed", e.to_string())
-                                    })
-                            }) {
-                                Ok(_rx) => report.map_or_else(
-                                    || {
-                                        CloseBatchOutcome::Unknown(CommandError::new(
-                                            "order_outcome_unknown",
-                                            "Missing close report",
-                                        ))
-                                    },
-                                    CloseBatchOutcome::Submitted,
-                                ),
-                                Err(err) => {
-                                    for r in &risk {
-                                        risk_gate.release(&r.client_order_id);
-                                    }
-                                    CloseBatchOutcome::Failed(err)
-                                }
-                            }
-                        }
-                        Err(err) => CloseBatchOutcome::Failed(err),
-                    },
-                    Ok(PlannedSubmission::List { .. }) => CloseBatchOutcome::Failed(
-                        CommandError::new("close_failed", "Unexpected list plan for close"),
-                    ),
-                    Err(err) => CloseBatchOutcome::Failed(err),
-                };
-                items.push(CloseBatchItem {
-                    instrument: inst_id,
-                    outcome,
-                });
-            }
-            result.exchange = Some(ExchangeResult::CloseBatch(CloseBatchResult::from_items(
-                items,
-            )));
-            return Ok(result);
-        }
-        _ => {}
-    }
-
-    let (quote, avail_balance, open_pos) = {
-        let cache = engine.kernel().cache.borrow();
-        let quote = cache.quote(&instrument.id()).copied();
-        let avail = cache
-            .account_for_venue(&venue)
-            .and_then(|acc| acc.balance_free(Some(instrument.quote_currency())))
-            .map(|m| m.as_decimal());
-        let pos = cache
-            .positions_open(None, Some(&instrument.id()), None, None, None)
-            .into_iter()
-            .find(|p| !p.quantity.is_zero())
-            .map(|p| {
-                (
-                    match p.side {
-                        PositionSide::Short => OrderSide::Sell,
-                        _ => OrderSide::Buy,
-                    },
-                    p.quantity.as_decimal().abs(),
-                )
-            });
-        (quote, avail, pos)
-    };
-    let planned = OrderPlanner::plan_command(
-        command,
-        &PlanContext {
-            trader_id: engine.trader_id(),
-            strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-            instrument,
-            quote,
-            mark_price: None,
-            available_quote_balance: avail_balance,
-            open_position_qty: open_pos,
-            ts_init: decision,
-        },
-    )?;
-    let book = Some(OrderBookFreshness::healthy(quote, decision.as_u64()));
-    match planned {
-        PlannedSubmission::Single {
-            order,
-            params,
-            risk,
-        } => {
-            let checks = extract_opening_price_checks(
-                std::slice::from_ref(&order),
-                params.as_ref(),
-                instrument,
-                quote,
-            );
-            risk_gate.admit_with_price_guard(&risk, &checks, book.as_ref(), 1)?;
-            let report = order_to_status_report(&order, account);
-            drop(
-                get_desk()?
-                    .submit_manual_order(order, None, None, params)
-                    .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?,
-            );
-            result.exchange = report.map(ExchangeResult::Order);
-        }
-        PlannedSubmission::List {
-            orders,
-            params,
-            risk,
-        } => {
-            let checks = extract_opening_price_checks(&orders, params.as_ref(), instrument, quote);
-            risk_gate.admit_with_price_guard(&risk, &checks, book.as_ref(), orders.len())?;
-            let reports = orders
-                .iter()
-                .filter_map(|o| order_to_status_report(o, account))
-                .collect();
-            let _ = get_desk()?
-                .submit_manual_order_list(orders, None, None, params)
-                .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))?;
-            result.exchange = Some(ExchangeResult::Orders(reports));
-        }
-    }
-    Ok(result)
-}
-
 /// Default streaming chunk size exported for `backtest` jobs (matches `velo_replay::DEFAULT_CHUNK_FRAMES`).
 pub const BACKTEST_CHUNK_FRAMES: usize = 2_048;
 
 #[cfg(test)]
 mod return_stats_tests {
     use super::*;
+    use nautilus_model::enums::{AccountType, BookType, OmsType};
+    use std::time::{Duration, Instant};
 
-    mod replay;
+    mod host;
 
     #[test]
     fn welford_return_stats_matches_exact_sample_sharpe() {
@@ -2724,10 +1629,6 @@ mod return_stats_tests {
         fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
             Ok(None)
         }
-
-        fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
-            Ok(None)
-        }
     }
 
     struct SpyDataSource {
@@ -2814,7 +1715,11 @@ mod return_stats_tests {
             latency_insert_ms: 0,
             latency_update_ms: 0,
             latency_cancel_ms: 0,
+            use_message_queue: true,
+            bar_execution: false,
             trade_execution: false,
+            liquidity_consumption: true,
+            queue_position: false,
         }
     }
 
@@ -3024,7 +1929,7 @@ mod return_stats_tests {
             let s = handle.backtest_status();
             if matches!(
                 s.state,
-                ReplayState::Completed | ReplayState::Failed | ReplayState::Stopped
+                BacktestRunState::Completed | BacktestRunState::Failed | BacktestRunState::Stopped
             ) {
                 break s;
             }
@@ -3035,7 +1940,7 @@ mod return_stats_tests {
             std::thread::sleep(Duration::from_millis(10));
         };
 
-        assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+        assert_eq!(status.state, BacktestRunState::Completed, "{status:?}");
         assert!(
             opened.load(Ordering::SeqCst),
             "consistent config must open backtest stream on engine thread"

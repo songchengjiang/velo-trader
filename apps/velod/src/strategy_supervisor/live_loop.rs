@@ -81,7 +81,6 @@ pub(super) async fn supervise_async(
                         staged.source.path(),
                         staged.indicators.as_ref().map(|d| d.path()),
                         backend.pending_trade_limit(),
-                        None,
                     )
                     .await?
                 }

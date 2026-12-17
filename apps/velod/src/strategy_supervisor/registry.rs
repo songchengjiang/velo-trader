@@ -1,8 +1,5 @@
 use super::{CONTROL_TIMEOUT, MAX_FINISHED_RUNS};
-use crate::{
-    local::{LiveBackendSlot, SharedLiveState},
-    replay_manager::ReplayJobManager,
-};
+use crate::local::{LiveBackendSlot, SharedLiveState};
 use nautilus_model::identifiers::InstrumentId;
 use serde_json::Value;
 use std::{
@@ -11,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -37,10 +34,6 @@ pub enum SupervisorBackend {
         environment: Environment,
         state: SharedLiveState,
     },
-    Backtest {
-        environment: Environment,
-        jobs: Arc<ReplayJobManager>,
-    },
     OfflinePaperFixture,
     OfflineUnavailable(Environment),
 }
@@ -48,7 +41,7 @@ pub enum SupervisorBackend {
 impl SupervisorBackend {
     pub(super) fn environment(&self) -> Environment {
         match self {
-            Self::Live { environment, .. } | Self::Backtest { environment, .. } => *environment,
+            Self::Live { environment, .. } => *environment,
             Self::OfflinePaperFixture => Environment::Paper,
             Self::OfflineUnavailable(env) => *env,
         }
@@ -62,66 +55,7 @@ impl SupervisorBackend {
     pub(super) fn pending_trade_limit(&self) -> usize {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
-            Environment::Paper | Environment::Replay => SIMULATED_PENDING_TRADES,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct StartupCancel {
-    cancelled: AtomicBool,
-    notify: tokio::sync::Notify,
-}
-impl StartupCancel {
-    pub(super) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-    pub(super) async fn cancelled(&self) {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_cancelled() {
-            notified.await;
-        }
-    }
-}
-
-pub(super) struct PendingReplayStart {
-    pub(super) cancel: Arc<StartupCancel>,
-    pub(super) done: oneshot::Receiver<()>,
-}
-pub(super) struct NotifyOnDrop(pub(super) Option<oneshot::Sender<()>>);
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-pub(super) struct CancelOnDrop {
-    cancel: Arc<StartupCancel>,
-    armed: bool,
-}
-impl CancelOnDrop {
-    pub(super) fn new(cancel: Arc<StartupCancel>) -> Self {
-        Self {
-            cancel,
-            armed: true,
-        }
-    }
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancel.cancel();
+            Environment::Paper => SIMULATED_PENDING_TRADES,
         }
     }
 }
@@ -131,7 +65,6 @@ pub(super) struct RunRegistry {
     pub(super) entries: VecDeque<ManagedRun>,
     pub(super) stopped: VecDeque<StoppedRun>,
     pub(super) finished: VecDeque<u128>,
-    pub(super) pending_replay_starts: BTreeMap<u128, PendingReplayStart>,
     pub(super) instrument_epochs: BTreeMap<InstrumentId, u64>,
     pub(super) last_started: u128,
     pub(super) closing: bool,
@@ -141,12 +74,7 @@ impl RunRegistry {
     pub(super) fn current_epoch(&self, instrument_id: InstrumentId) -> u64 {
         *self.instrument_epochs.get(&instrument_id).unwrap_or(&1)
     }
-    pub(super) fn record_stop(
-        &mut self,
-        started: u128,
-        status: &StrategyStatus,
-        keep_status: bool,
-    ) {
+    pub(super) fn record_stop(&mut self, started: u128, status: &StrategyStatus) {
         let Some(idx) = self.entries.iter().position(|r| r.started == started) else {
             return;
         };
@@ -158,7 +86,6 @@ impl RunRegistry {
             instrument_id: status.instrument_id,
             candle_interval: run.candle_interval,
             workdir: run.workdir,
-            historical_status: keep_status.then(|| status.clone()),
         });
         self.record_finish(started);
     }
@@ -180,7 +107,6 @@ pub(super) struct StoppedRun {
     pub(super) instrument_id: Option<InstrumentId>,
     pub(super) candle_interval: Option<String>,
     pub(super) workdir: Option<PathBuf>,
-    pub(super) historical_status: Option<StrategyStatus>,
 }
 
 #[derive(Default)]
@@ -242,23 +168,6 @@ pub(super) enum Control {
 }
 
 pub(super) type ControlReply = oneshot::Sender<Result<StrategyStatus, CommandError>>;
-pub(super) type SharedReply<T> =
-    Arc<std::sync::Mutex<Option<oneshot::Sender<Result<T, CommandError>>>>>;
-pub(super) fn send_shared_reply<T>(slot: &SharedReply<T>, value: Result<T, CommandError>) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(tx) = guard.take()
-    {
-        let _ = tx.send(value);
-    }
-}
-
-pub(super) enum ReplayHostControl {
-    UpdateParams {
-        updates: BTreeMap<String, Value>,
-        expected_version: Option<u64>,
-        reply: SharedReply<StrategyStatus>,
-    },
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum ControlAction {

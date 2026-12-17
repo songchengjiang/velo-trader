@@ -1,7 +1,4 @@
-use super::{
-    CALLBACK_TIMEOUT, HOST_CONNECT_TIMEOUT, HOST_START_TIMEOUT,
-    registry::{StartupCancel, error},
-};
+use super::{CALLBACK_TIMEOUT, HOST_CONNECT_TIMEOUT, HOST_START_TIMEOUT, registry::error};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -10,10 +7,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -128,15 +122,6 @@ pub(super) struct WireHostHandshake {
     pub(super) initial_params: BTreeMap<String, Value>,
 }
 
-fn shutdown_err() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "The service is shutting down")
-}
-async fn wait_cancel(cancel: Option<&StartupCancel>) {
-    match cancel {
-        Some(c) => c.cancelled().await,
-        None => std::future::pending().await,
-    }
-}
 async fn fail_child<T>(child: &mut Child, err: io::Error) -> io::Result<T> {
     kill_child(child).await;
     Err(err)
@@ -148,11 +133,7 @@ pub(super) async fn spawn_and_handshake(
     source_path: &Path,
     indicators_path: Option<&Path>,
     pending_trade_limit: usize,
-    cancel: Option<Arc<StartupCancel>>,
 ) -> io::Result<WireHostHandshake> {
-    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-        return Err(shutdown_err());
-    }
     let endpoint = next_strategy_endpoint(environment)?;
     let token = generate_wire_token();
     let listener = LocalListener::bind(&endpoint)?;
@@ -165,14 +146,13 @@ pub(super) async fn spawn_and_handshake(
         &token,
     )
     .spawn()?;
-    complete_host_handshake(child, listener, token, cancel).await
+    complete_host_handshake(child, listener, token).await
 }
 
 pub(super) async fn complete_host_handshake(
     mut child: Child,
     mut listener: LocalListener,
     token: [u8; WIRE_TOKEN_BYTES],
-    cancel: Option<Arc<StartupCancel>>,
 ) -> io::Result<WireHostHandshake> {
     let conn = {
         let accept_and_auth = async {
@@ -199,7 +179,6 @@ pub(super) async fn complete_host_handshake(
                 Err(_) => return fail_child(&mut child, io::Error::new(io::ErrorKind::TimedOut, "Strategy host connection handshake timed out")).await,
             },
             exit = child.wait() => return Err(io::Error::other(format!("Strategy host exited during startup ({})", exit?))),
-            _ = wait_cancel(cancel.as_deref()) => return fail_child(&mut child, shutdown_err()).await,
         }
     };
 
@@ -225,7 +204,6 @@ pub(super) async fn complete_host_handshake(
                 }
                 return Err(io::Error::other(format!("Strategy host exited during startup ({})", exit?)));
             }
-            _ = wait_cancel(cancel.as_deref()) => return fail_child(&mut child, shutdown_err()).await,
         }
     };
 

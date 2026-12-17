@@ -158,16 +158,13 @@ fn add_paper_exec_client(
     let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
         starting_balances: vec![initial_balance],
         default_leverage: Decimal::ONE,
-        book_type: BookType::L1_MBP,
+        book_type: BookType::L2_MBP,
         ..Default::default()
     })?;
     builder.add_simulated_exec_client(
         Some(venue.as_str().to_owned()),
         Box::new(VeloPaperExecClientFactory),
-        Box::new(VeloPaperExecConfig {
-            account_id,
-            sim_venue,
-        }),
+        Box::new(VeloPaperExecConfig::new(account_id, sim_venue)),
     )
 }
 

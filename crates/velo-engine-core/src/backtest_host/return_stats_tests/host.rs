@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::{
     backtest_strategy_core::plan_backtest_trade,
@@ -10,18 +10,25 @@ use nautilus_common::cache::Cache;
 use nautilus_model::{
     data::{BookOrder, OrderBookDelta, OrderBookDeltas},
     enums::BookAction,
+    identifiers::ClientOrderId,
     types::{Price, Quantity},
 };
-use velo_command::{command::Command, strategy::StrategyTrade};
+use velo_command::strategy::StrategyTrade;
 
 const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
 const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
+
+struct TestFrame {
+    time_ms: u64,
+    data: Vec<Data>,
+    quote_frames: Vec<(InstrumentId, u64)>,
+}
 
 struct Books {
     panic_on_batch: bool,
     funding: FundingPlan,
     instruments: Vec<InstrumentAny>,
-    frames: VecDeque<BacktestDecodedFrame>,
+    frames: VecDeque<TestFrame>,
     warmup_before: u64,
     chunk: usize,
 }
@@ -65,7 +72,7 @@ impl Books {
                         level(OrderSide::Sell, ask, 0x80),
                     ],
                 );
-                frames.push_back(BacktestDecodedFrame {
+                frames.push_back(TestFrame {
                     time_ms,
                     quote_frames: vec![(id, sequence)],
                     data: vec![
@@ -124,10 +131,6 @@ impl BacktestDataStream for Books {
         Ok(None)
     }
 
-    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
-        Ok(self.frames.pop_front())
-    }
-
     fn next_batch(&mut self) -> anyhow::Result<Option<BacktestDataBatch>> {
         if self.panic_on_batch {
             panic!("simulated stream panic");
@@ -152,86 +155,6 @@ impl BacktestDataStream for Books {
         Ok(Some(batch))
     }
 }
-
-async fn pause_after(host: &BacktestHostHandle, count: u64) {
-    let mut status = host.subscribe_status();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        status.wait_for(|s| s.frames >= count),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(host.pause().await.unwrap().frames, count);
-}
-
-async fn submit(host: &BacktestHostHandle, expr: &str, market: &str) -> ClientOrderId {
-    let receipt = host
-        .execute_manual_command(Command::parse_repl(expr).unwrap(), Some(market.to_owned()))
-        .await
-        .unwrap();
-    let Some(ExchangeResult::Order(order)) = receipt.exchange else {
-        panic!("{receipt:?}")
-    };
-    assert_eq!(order.order_status, OrderStatus::Initialized);
-    order.client_order_id.unwrap()
-}
-
-async fn command(host: &BacktestHostHandle, expr: &str) -> Result<ExchangeResult, CommandError> {
-    Ok(host
-        .execute_manual_command(Command::parse_repl(expr).unwrap(), Some(BTC.to_owned()))
-        .await?
-        .exchange
-        .unwrap())
-}
-
-#[test]
-fn paused_multi_limit_cancel_releases_budget_atomically() {
-    run_test(async {
-        let (mut host, gate) = paused_replay().await;
-        let first = submit(&host, "limit buy 0.0100 89", BTC).await;
-        let second = submit(&host, "limit buy 0.0100 90", BTC).await;
-        command(&host, &format!("cancel {first}")).await.unwrap();
-        assert!(!budget_available(&gate, BTC));
-        cancel_batch(&host, "cancel-all", &[second], &[]).await;
-        assert!(budget_available(&gate, BTC));
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        assert!(host.snapshot().orders.is_empty());
-        assert!(host.snapshot().fills.is_empty());
-    });
-}
-
-async fn cancel_batch(
-    host: &BacktestHostHandle,
-    expr: &str,
-    canceled: &[ClientOrderId],
-    pending: &[ClientOrderId],
-) {
-    let receipt = command(host, expr).await.unwrap();
-    let ExchangeResult::CancelBatch(report) = receipt else {
-        panic!("expected cancellation statuses for {expr}, got {receipt:?}")
-    };
-    assert_eq!(report.canceled, canceled.len());
-    assert_eq!(report.unknown, pending.len());
-    assert_eq!(report.items.len(), canceled.len() + pending.len());
-    assert_eq!(report.rejected + report.not_sent + report.omitted, 0);
-    for (status, expected) in [
-        (CancelBatchStatus::Canceled, canceled),
-        (CancelBatchStatus::Unknown, pending),
-    ] {
-        assert_eq!(
-            report
-                .items
-                .iter()
-                .filter(|item| item.status == status)
-                .map(|item| item.order_id.clone())
-                .collect::<HashSet<_>>(),
-            expected.iter().map(ToString::to_string).collect()
-        );
-    }
-}
-
 fn budget_available(gate: &RiskAdmissionGate, market: &str) -> bool {
     let probe = ProposedRiskOrder {
         client_order_id: ClientOrderId::from("TEST-BUDGET"),
@@ -255,326 +178,6 @@ fn budget_available(gate: &RiskAdmissionGate, market: &str) -> bool {
         }
     }
 }
-
-fn reserve_dummy(gate: &RiskAdmissionGate, cid: ClientOrderId, market: &str) {
-    gate.admit(&[ProposedRiskOrder {
-        client_order_id: cid,
-        instrument_id: InstrumentId::from(market),
-        strategy_id: None,
-        side: OrderSide::Buy,
-        price: Price::from("1.00"),
-        quantity: Decimal::ONE,
-        reduce_only: false,
-        notional: Some(Decimal::ONE),
-        is_resting_limit: false,
-    }])
-    .unwrap();
-}
-
-async fn paused_replay() -> (BacktestHostHandle, RiskAdmissionGate) {
-    let venue = Venue::from("HYPERLIQUID");
-    let balance = Money::new(10_000.0, Currency::USDC());
-    let mut cfg = test_run_config(venue, balance);
-    cfg.mode = BacktestRunMode::Replay {
-        speed: Decimal::new(2, 1),
-    };
-    cfg.risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
-        max_market_exposure: Some(Decimal::from(10)),
-        ..velo_storage::PersistedRiskConfig::default()
-    })
-    .unwrap();
-    cfg.latency_ms = 100;
-    let gate = cfg.risk_gate.clone();
-    let host = BacktestHostHandle::spawn(
-        test_simulated_venue_spec(venue, balance),
-        Books::timed(
-            &[BTC, ETH],
-            [
-                (1, [100.0; 2]),
-                (151, [100.0; 2]),
-                (226, [80.0, 100.0]),
-                (301, [80.0, 100.0]),
-                (376, [80.0, 100.0]),
-            ],
-        ),
-        cfg,
-    )
-    .unwrap();
-    pause_after(&host, 2).await;
-    (host, gate)
-}
-
-fn run_test(future: impl std::future::Future<Output = ()>) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap()
-        .block_on(future);
-}
-
-#[test]
-fn manual_latency_starts_at_window_open_then_tracks_active_replay_time() {
-    run_test(async {
-        let venue = Venue::from("HYPERLIQUID");
-        let balance = Money::new(10_000.0, Currency::USDC());
-        let mut cfg = test_run_config(venue, balance);
-        cfg.from_ms = 1000;
-        cfg.to_ms = 2000;
-        cfg.latency_ms = 500;
-        cfg.mode = BacktestRunMode::Replay {
-            speed: Decimal::new(5, 1),
-        };
-        let mut books = Books::timed(
-            &[BTC],
-            [100, 1300, 1500, 1800].into_iter().map(|t| (t, [100.; 2])),
-        );
-        books.warmup_before = cfg.from_ms;
-        let mut host =
-            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
-                .unwrap();
-        assert_eq!(host.pause().await.unwrap().frames, 0);
-        let first = submit(&host, "buy 0.0100", BTC).await;
-        host.resume().await.unwrap();
-        pause_after(&host, 1).await;
-        assert!(host.snapshot().fills.is_empty(), "too early at 1300 ms");
-        let second = submit(&host, "buy 0.0100", BTC).await;
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        let snap = host.snapshot();
-        assert_eq!(snap.orders.len(), 2);
-        assert_eq!(snap.fills.len(), 2);
-        for (i, cid, decision, fill) in [(0, first, 1000, 1500), (1, second, 1300, 1800)] {
-            assert_eq!(snap.orders[i].client_order_id, Some(cid));
-            assert_eq!(snap.orders[i].ts_accepted.as_millis(), decision);
-            assert_eq!(snap.fills[i].client_order_id, Some(cid));
-            assert_eq!(snap.fills[i].ts_event.as_millis(), fill);
-        }
-    });
-}
-
-#[test]
-fn paused_single_cancel_releases_once_and_never_dispatches() {
-    run_test(async {
-        let (mut host, gate) = paused_replay().await;
-        let cid = submit(&host, "buy 0.0100", BTC).await;
-        assert!(!budget_available(&gate, BTC));
-        assert!(
-            command(&host, &format!("cancel {cid} --symbol ETH"))
-                .await
-                .is_err()
-        );
-        assert!(!budget_available(&gate, BTC));
-        let cmd = format!("cancel {cid}");
-        let ExchangeResult::Cancel(receipt) = command(&host, &cmd).await.unwrap() else {
-            panic!()
-        };
-        assert_eq!(receipt.order_id, cid.to_string());
-        assert!(budget_available(&gate, BTC));
-
-        // Reuse the CID to catch an accidental second release on retry or stop.
-        reserve_dummy(&gate, cid, BTC);
-        assert_eq!(
-            command(&host, &cmd).await.unwrap_err().code,
-            "order_not_found"
-        );
-        cancel_batch(&host, "cancel-all", &[], &[]).await;
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        assert!(host.snapshot().orders.is_empty());
-        assert!(host.snapshot().fills.is_empty());
-        assert!(!budget_available(&gate, BTC));
-        gate.release(&cid);
-        assert!(budget_available(&gate, BTC));
-    });
-}
-
-async fn live_order_status(host: &BacktestHostHandle, cid: ClientOrderId) -> OrderStatus {
-    let res = host
-        .query_live_cache(
-            velo_command::command::QueryTarget::Order {
-                order_id: cid.to_string(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let Some(ExchangeResult::OrderStatus(Some(order))) = res.exchange else {
-        panic!("expected live order status for {cid}");
-    };
-    order.order_status
-}
-
-async fn live_open_orders(host: &BacktestHostHandle) -> Vec<OrderStatusReport> {
-    let res = host
-        .query_live_cache(
-            velo_command::command::QueryTarget::Orders { symbol: None },
-            None,
-        )
-        .await
-        .unwrap();
-    let Some(ExchangeResult::Orders(orders)) = res.exchange else {
-        panic!("expected live open orders");
-    };
-    orders
-}
-
-async fn live_fills(host: &BacktestHostHandle) -> Vec<FillReport> {
-    let res = host
-        .query_live_cache(
-            velo_command::command::QueryTarget::Fills { symbol: None },
-            None,
-        )
-        .await
-        .unwrap();
-    let Some(ExchangeResult::Fills(fills)) = res.exchange else {
-        panic!("expected live fills");
-    };
-    fills
-}
-
-#[test]
-fn paused_single_resting_cancel_can_lose_to_a_fill_before_the_deadline() {
-    run_test(async {
-        let (mut host, cid) = queue_resting_cancel(90).await;
-        host.resume().await.unwrap();
-        pause_after(&host, 6).await; // 226 ms, before the cancel is eligible at 251 ms.
-        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Filled);
-        assert_eq!(
-            command(&host, &format!("cancel {cid}"))
-                .await
-                .unwrap_err()
-                .code,
-            "cancel_failed"
-        );
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        let snapshot = host.snapshot();
-        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Filled);
-        assert_eq!(snapshot.fills.len(), 1);
-        assert_eq!(snapshot.fills[0].client_order_id, Some(cid));
-    });
-}
-
-#[test]
-fn paused_single_resting_cancel_waits_for_an_eligible_book() {
-    run_test(async {
-        let (mut host, cid) = queue_resting_cancel(70).await;
-        host.resume().await.unwrap();
-        pause_after(&host, 6).await; // 226 ms, still inside the 100 ms latency window.
-        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Accepted);
-        host.resume().await.unwrap();
-        pause_after(&host, 8).await; // 301 ms, first book after the 251 ms deadline.
-        assert_eq!(live_order_status(&host, cid).await, OrderStatus::Canceled);
-        let ExchangeResult::Cancel(confirmed) =
-            command(&host, &format!("cancel {cid}")).await.unwrap()
-        else {
-            panic!("expected an acknowledged cancellation")
-        };
-        assert_eq!(confirmed.order_id, cid.to_string());
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        let snapshot = host.snapshot();
-        assert_eq!(snapshot.orders[0].client_order_id, Some(cid));
-        assert_eq!(snapshot.orders[0].order_status, OrderStatus::Canceled);
-        assert!(snapshot.fills.is_empty());
-    });
-}
-
-async fn queue_resting_cancel(limit: u64) -> (BacktestHostHandle, ClientOrderId) {
-    let (host, _) = paused_replay().await;
-    let cid = submit(&host, &format!("limit buy 0.0100 {limit}"), BTC).await;
-    host.resume().await.unwrap();
-    pause_after(&host, 4).await; // 151 ms
-    let resting = live_open_orders(&host).await;
-    assert_eq!(resting[0].client_order_id, Some(cid));
-    assert_eq!(resting[0].order_status, OrderStatus::Accepted);
-    cancel_batch(&host, &format!("cancel {cid}"), &[], &[cid]).await;
-    assert_eq!(live_order_status(&host, cid).await, OrderStatus::Accepted);
-    assert!(live_fills(&host).await.is_empty());
-    (host, cid)
-}
-
-#[test]
-fn paused_bulk_cancel_is_scoped_and_combines_resting_and_unsent_orders() {
-    run_test(async {
-        let (mut host, gate) = paused_replay().await;
-        let eth = submit(&host, "buy 0.0100", ETH).await;
-        let crossing = submit(&host, "limit buy 0.0100 90", BTC).await;
-        let resting = submit(&host, "limit buy 0.0100 70", BTC).await;
-        let first = submit(&host, "buy 0.0100", BTC).await;
-        let ExchangeResult::Cancel(single) =
-            command(&host, &format!("cancel {first}")).await.unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(single.order_id, first.to_string());
-        cancel_batch(&host, "cancel-all --symbol ETH", &[eth], &[]).await;
-        assert!(budget_available(&gate, ETH));
-        assert!(!budget_available(&gate, BTC));
-        reserve_dummy(&gate, eth, ETH);
-        cancel_batch(&host, "cancel-all --symbol ETH", &[], &[]).await;
-        host.resume().await.unwrap();
-        pause_after(&host, 4).await;
-        assert!(!budget_available(&gate, BTC));
-        let a = submit(&host, "buy 0.0100", BTC).await;
-        let b = submit(&host, "sell 0.0100", BTC).await;
-        assert!(!budget_available(&gate, BTC));
-        cancel_batch(&host, "cancel-all", &[a, b], &[crossing, resting]).await;
-        let status = |snapshot: &BacktestSnapshot, cid| {
-            snapshot
-                .orders
-                .iter()
-                .find(|o| o.client_order_id == Some(cid))
-                .unwrap()
-                .order_status
-        };
-        let open = live_open_orders(&host).await;
-        assert_eq!(open.len(), 2);
-        assert_eq!(
-            live_order_status(&host, crossing).await,
-            OrderStatus::Accepted
-        );
-        assert_eq!(
-            live_order_status(&host, resting).await,
-            OrderStatus::Accepted
-        );
-        assert!(live_fills(&host).await.is_empty());
-        reserve_dummy(&gate, a, BTC);
-        assert_eq!(
-            command(&host, &format!("cancel {a}"))
-                .await
-                .unwrap_err()
-                .code,
-            "order_not_found"
-        );
-        // The 226 ms book crosses 90 before the cancel is eligible at 251 ms.
-        host.resume().await.unwrap();
-        pause_after(&host, 6).await;
-        assert_eq!(
-            live_order_status(&host, crossing).await,
-            OrderStatus::Filled
-        );
-        assert_eq!(
-            live_order_status(&host, resting).await,
-            OrderStatus::Accepted
-        );
-
-        // Only the 70 limit remains for the cancel at the 301 ms book.
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        let snapshot = host.snapshot();
-        assert_eq!(snapshot.fills.len(), 1);
-        assert_eq!(snapshot.fills[0].client_order_id, Some(crossing));
-        assert_eq!(snapshot.orders.len(), 2);
-        assert_eq!(status(&snapshot, crossing), OrderStatus::Filled);
-        assert_eq!(status(&snapshot, resting), OrderStatus::Canceled);
-        gate.release(&a);
-        assert!(!budget_available(&gate, ETH));
-        gate.release(&eth);
-        assert!(budget_available(&gate, ETH));
-    });
-}
-
 struct BuyOnce(StrategyId, InstrumentAny);
 
 #[test]
@@ -626,7 +229,7 @@ fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
         Some(100),
     )
     .unwrap();
-    assert_eq!(host.wait_blocking().state, ReplayState::Completed);
+    assert_eq!(host.wait_blocking().state, BacktestRunState::Completed);
     let snap = host.snapshot();
     assert_eq!(snap.summary.start_time_ms, Some(100));
     assert_eq!(snap.summary.frames, 2);
@@ -699,7 +302,7 @@ fn run_pair(markets: &[&str], chunk_frames: usize, closes: &[[f64; 2]]) -> Backt
     )
     .unwrap();
     let status = host.wait_blocking();
-    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    assert_eq!(status.state, BacktestRunState::Completed, "{status:?}");
     let snapshot = host.snapshot();
     assert_eq!(snapshot.positions.len(), 2);
     assert_eq!(snapshot.fills.len(), 2);
@@ -809,7 +412,7 @@ fn same_market_bindings_only_charge_the_actual_net_and_keep_residual() {
         }
         let mut host = BacktestHostHandle::spawn(spec, books, cfg).unwrap();
         let status = host.wait_blocking();
-        assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+        assert_eq!(status.state, BacktestRunState::Completed, "{status:?}");
         let snap = host.snapshot();
         assert_eq!(snap.fills.len(), 2, "{:?}", snap.ledger);
         let s = snap.summary;
@@ -951,8 +554,11 @@ fn review_missing_both_funding_inputs_must_fail_if_open_at_delayed_settlement() 
         );
         results.push((status.state, snap.summary.funding_cashflow));
     }
-    assert_eq!(results[0], (ReplayState::Completed, Decimal::new(-12, 2)));
-    assert_eq!(results[1], (ReplayState::Failed, Decimal::ZERO));
+    assert_eq!(
+        results[0],
+        (BacktestRunState::Completed, Decimal::new(-12, 2))
+    );
+    assert_eq!(results[1], (BacktestRunState::Failed, Decimal::ZERO));
 }
 
 #[test]
@@ -1026,47 +632,11 @@ fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
     assert_eq!(
         results,
         [
-            (ReplayState::Completed, Decimal::new(-12, 2)),
-            (ReplayState::Completed, Decimal::ZERO),
-            (ReplayState::Failed, Decimal::ZERO),
+            (BacktestRunState::Completed, Decimal::new(-12, 2)),
+            (BacktestRunState::Completed, Decimal::ZERO),
+            (BacktestRunState::Failed, Decimal::ZERO),
         ]
     );
-}
-
-#[test]
-fn emergency_cancels_bypass_exhausted_budget_and_wait_for_simulated_time() {
-    run_test(async {
-        let (mut host, gate) = paused_replay().await;
-        let a = submit(&host, "limit buy 0.0100 65", BTC).await;
-        let b = submit(&host, "limit buy 0.0100 70", BTC).await;
-        host.resume().await.unwrap();
-        pause_after(&host, 4).await;
-        gate.configure(
-            crate::risk_gate::RiskLimitUpdate {
-                max_cancel_rate: Some("1/00:00:10".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-        gate.admit_cancel(1).unwrap();
-        assert_eq!(
-            command(&host, "cancel-all").await.unwrap_err().code,
-            "cancel_rate_limited"
-        );
-        command(&host, "halt").await.unwrap();
-        cancel_batch(&host, "nuke", &[], &[a, b]).await;
-        assert!(gate.admit_cancel(1).is_err());
-        assert_eq!(live_open_orders(&host).await.len(), 2);
-        host.resume().await.unwrap();
-        assert_eq!(host.wait_blocking().state, ReplayState::Completed);
-        assert!(
-            host.snapshot()
-                .orders
-                .iter()
-                .all(|o| o.order_status == OrderStatus::Canceled)
-        );
-    });
 }
 
 #[test]
@@ -1157,7 +727,7 @@ fn auto_halt_blocks_delayed_strategy_open() {
     )
     .unwrap();
     let status = host.wait_blocking();
-    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    assert_eq!(status.state, BacktestRunState::Completed, "{status:?}");
     let snap = host.snapshot();
     assert!(
         gate.is_paused(),
@@ -1195,7 +765,373 @@ fn panicked_stream_has_failed_terminal_state() {
     let status = host.wait_blocking();
     assert_eq!(
         status.state,
-        ReplayState::Failed,
+        BacktestRunState::Failed,
         "status after worker panic: {status:?}"
+    );
+}
+
+#[test]
+fn backtest_resting_cancel_uses_static_latency_and_settles_across_instruments() {
+    use crate::bridge::{BacktestActionReceipt, BufferedStrategyCommand};
+
+    struct RestingCancelStrategy {
+        sid: StrategyId,
+        inst: InstrumentAny,
+        limit_px: &'static str,
+        cid: Option<ClientOrderId>,
+        canceled: bool,
+    }
+
+    impl BacktestStepHandler for RestingCancelStrategy {
+        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+            unreachable!()
+        }
+
+        fn on_step_with_cache(
+            &mut self,
+            step: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            let Some(q) = step.quote else {
+                return BacktestStepOutput::default();
+            };
+            if q.instrument_id != self.inst.id() {
+                return BacktestStepOutput::default();
+            }
+            if step.ts_event_ns == 1_000_000 && self.cid.is_none() {
+                let trade = StrategyTrade::Limit {
+                    instrument_id: self.inst.id(),
+                    side: OrderSide::Buy,
+                    amount: "0.0100".into(),
+                    price: self.limit_px.into(),
+                    tif: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: Some("REST-CXL-1".into()),
+                };
+                self.cid = Some(ClientOrderId::from("REST-CXL-1"));
+                return BacktestStepOutput {
+                    commands: vec![
+                        plan_backtest_trade(
+                            self.sid,
+                            &self.inst,
+                            trade,
+                            Some(cache),
+                            step.ts_event_ns,
+                        )
+                        .unwrap(),
+                    ],
+                    faulted: None,
+                };
+            }
+            // At 151ms the limit order is resting; issue cancel with cancel_latency=100ms (due 251ms).
+            if step.ts_event_ns == 151_000_000 && !self.canceled {
+                self.canceled = true;
+                return BacktestStepOutput {
+                    commands: vec![BufferedStrategyCommand::CancelOrder {
+                        receipt: BacktestActionReceipt::default(),
+                        instrument_id: self.inst.id(),
+                        client_order_id: self.cid.unwrap(),
+                    }],
+                    faulted: None,
+                };
+            }
+            BacktestStepOutput::default()
+        }
+    }
+
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+
+    // Case 1: Limit @ 90 loses to fill at 226ms (before cancel matures at 251ms).
+    {
+        let mut cfg = test_run_config(venue, balance);
+        cfg.latency_ms = 100;
+        let books = Books::timed(
+            &[BTC, ETH],
+            [
+                (1, [100.0; 2]),
+                (151, [100.0; 2]),
+                (226, [80.0, 100.0]),
+                (301, [80.0, 100.0]),
+            ],
+        );
+        let sid = StrategyId::from("BT-CXL-RACE");
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id: sid,
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions::single(
+                    InstrumentId::from(BTC),
+                    true,
+                    false,
+                    false,
+                    vec![],
+                ),
+                handler: Box::new(RestingCancelStrategy {
+                    sid,
+                    inst: books.instrument().clone(),
+                    limit_px: "90",
+                    cid: None,
+                    canceled: false,
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+        });
+        let mut host =
+            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
+                .unwrap();
+        assert_eq!(host.wait_blocking().state, BacktestRunState::Completed);
+        let snap = host.snapshot();
+        assert_eq!(snap.orders.len(), 1);
+        assert_eq!(snap.orders[0].order_status, OrderStatus::Filled);
+        assert_eq!(snap.fills.len(), 1);
+        assert_eq!(snap.fills[0].ts_event.as_millis(), 226);
+    }
+
+    // Case 2: Limit @ 70 uncrossed; ZERO BTC ticks after 151ms, ONLY ETH ticks at 301ms.
+    // Cancel MUST settle at exact maturity deadline 251ms (StaticLatencyModel + wakeup alert).
+    {
+        let mut cfg = test_run_config(venue, balance);
+        cfg.latency_ms = 100;
+        let mut books = Books::timed(
+            &[BTC, ETH],
+            [(1, [100.0; 2]), (151, [100.0; 2]), (301, [80.0, 100.0])],
+        );
+        // Remove BTC's 301ms frame so ONLY ETH receives a market update at 301ms!
+        let btc_id = InstrumentId::from(BTC);
+        books
+            .frames
+            .retain(|f| !(f.time_ms == 301 && f.quote_frames.iter().any(|(id, _)| *id == btc_id)));
+        let sid = StrategyId::from("BT-CXL-SPARSE");
+        cfg.strategies.push(MountedBacktestStrategy {
+            strategy_id: sid,
+            handler: MountedHandler::Ready {
+                subscriptions: BridgeSubscriptions::single(btc_id, true, false, false, vec![]),
+                handler: Box::new(RestingCancelStrategy {
+                    sid,
+                    inst: books.instrument().clone(),
+                    limit_px: "70",
+                    cid: None,
+                    canceled: false,
+                }),
+            },
+            telemetry: BridgeTelemetry::default(),
+        });
+        let mut host =
+            BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg)
+                .unwrap();
+        assert_eq!(host.wait_blocking().state, BacktestRunState::Completed);
+        let snap = host.snapshot();
+        assert_eq!(snap.orders.len(), 1);
+        assert_eq!(snap.orders[0].order_status, OrderStatus::Canceled);
+        assert!(snap.fills.is_empty());
+        let cancel_ev = snap
+            .ledger
+            .iter()
+            .find(|e| e["event"] == "Canceled")
+            .expect("canceled ledger event");
+        assert_eq!(
+            cancel_ev["time_ns"].as_u64(),
+            Some(251_000_000),
+            "resting cancel must settle at exact 151ms + 100ms = 251ms: {cancel_ev}"
+        );
+    }
+}
+
+#[test]
+fn backtest_faulted_strategy_releases_pre_reservation_while_healthy_peer_fills() {
+    struct FaultAfterSubmit(StrategyId, InstrumentAny);
+    impl BacktestStepHandler for FaultAfterSubmit {
+        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+            unreachable!()
+        }
+        fn on_step_with_cache(
+            &mut self,
+            step: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            if step.ts_event_ns == 1_000_000 {
+                let trade = StrategyTrade::Market {
+                    instrument_id: self.1.id(),
+                    side: OrderSide::Buy,
+                    amount: "0.0900".into(), // ~$9 notional under $10 max_market_exposure!
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: Some("FAULTY-OPEN-1".into()),
+                };
+                return BacktestStepOutput {
+                    commands: vec![
+                        plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns)
+                            .unwrap(),
+                    ],
+                    faulted: None,
+                };
+            }
+            if step.ts_event_ns == 50_000_000 {
+                return BacktestStepOutput {
+                    commands: vec![],
+                    faulted: Some("simulated strategy fault before insert latency".into()),
+                };
+            }
+            BacktestStepOutput::default()
+        }
+    }
+
+    struct HealthyPeerBuy(StrategyId, InstrumentAny);
+    impl BacktestStepHandler for HealthyPeerBuy {
+        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
+            unreachable!()
+        }
+        fn on_step_with_cache(
+            &mut self,
+            step: BacktestStepInput,
+            cache: &Cache,
+        ) -> BacktestStepOutput {
+            // Submits at 60ms AFTER FaultAfterSubmit faulted & released its $9 reservation!
+            if step.ts_event_ns == 60_000_000 {
+                let trade = StrategyTrade::Market {
+                    instrument_id: self.1.id(),
+                    side: OrderSide::Buy,
+                    amount: "0.0900".into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: Some("PEER-OPEN-1".into()),
+                };
+                return BacktestStepOutput {
+                    commands: vec![
+                        plan_backtest_trade(self.0, &self.1, trade, Some(cache), step.ts_event_ns)
+                            .unwrap(),
+                    ],
+                    faulted: None,
+                };
+            }
+            BacktestStepOutput::default()
+        }
+    }
+
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut cfg = test_run_config(venue, balance);
+    cfg.latency_ms = 100;
+    cfg.risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+        max_market_exposure: Some(Decimal::from(10)),
+        ..velo_storage::PersistedRiskConfig::default()
+    })
+    .unwrap();
+    let books = Books::timed(
+        &[BTC],
+        [
+            (1, [100.0; 2]),
+            (50, [100.0; 2]),
+            (60, [100.0; 2]),
+            (110, [100.0; 2]),
+            (170, [100.0; 2]),
+        ],
+    );
+    let inst = books.instrument().clone();
+    let btc_id = inst.id();
+    let s_fault = StrategyId::from("FAULT-S1");
+    let s_peer = StrategyId::from("PEER-S2");
+    cfg.strategies.push(MountedBacktestStrategy {
+        strategy_id: s_fault,
+        handler: MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions::single(btc_id, true, false, false, vec![]),
+            handler: Box::new(FaultAfterSubmit(s_fault, inst.clone())),
+        },
+        telemetry: BridgeTelemetry::default(),
+    });
+    cfg.strategies.push(MountedBacktestStrategy {
+        strategy_id: s_peer,
+        handler: MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions::single(btc_id, true, false, false, vec![]),
+            handler: Box::new(HealthyPeerBuy(s_peer, inst)),
+        },
+        telemetry: BridgeTelemetry::default(),
+    });
+    let mut host =
+        BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg).unwrap();
+    assert_eq!(host.wait_blocking().state, BacktestRunState::Completed);
+    let snap = host.snapshot();
+    // Faulted strategy has ZERO fills (never reached SimulatedExchange), while healthy peer filled!
+    assert_eq!(snap.fills.len(), 1, "{:?}", snap.fills);
+    assert_eq!(
+        snap.fills[0].client_order_id,
+        Some(ClientOrderId::from("PEER-OPEN-1"))
+    );
+    assert_eq!(snap.fills[0].ts_event.as_millis(), 170);
+}
+
+#[test]
+fn backtest_single_funding_owner_ignores_data_funding_rate_and_never_double_charges() {
+    use funding::{HOUR_MS, Settlement};
+    use nautilus_model::data::FundingRateUpdate;
+
+    let venue = Venue::from("HYPERLIQUID");
+    let balance = Money::new(10_000.0, Currency::USDC());
+    let mut books = Books::timed(
+        &[BTC],
+        [
+            (1, [100.0; 2]),
+            (451, [100.0; 2]),
+            (HOUR_MS + 6, [100.0; 2]),
+            (HOUR_MS + 10, [100.0; 2]),
+        ],
+    );
+    let inst = books.instrument().clone();
+    let id = inst.id();
+    // Inject a Data::FundingRate directly into the historical data batch to prove run_chunk
+    // keeps it strictly notification-only and NEVER triggers Nautilus native double-charging.
+    let funding_ts = UnixNanos::from((HOUR_MS + 6) * 1_000_000);
+    books.frames[2]
+        .data
+        .push(Data::FundingRate(FundingRateUpdate::new(
+            id,
+            Decimal::new(1, 3),
+            Some(60),
+            None,
+            funding_ts,
+            funding_ts,
+        )));
+    books
+        .funding
+        .insert(
+            id,
+            Settlement {
+                event_ms: HOUR_MS + 6,
+                oracle_price: Some(Decimal::from(120)),
+                hourly_rate: Some(Decimal::new(1, 3)),
+                evidence: serde_json::json!({"synthetic": true}),
+            },
+        )
+        .unwrap();
+    let mut cfg = test_run_config(venue, balance);
+    cfg.to_ms = HOUR_MS + 20;
+    let sid = StrategyId::from("FUNDING-SINGLE-OWNER");
+    cfg.strategies.push(MountedBacktestStrategy {
+        strategy_id: sid,
+        handler: MountedHandler::Ready {
+            subscriptions: BridgeSubscriptions::single(id, true, false, false, vec![]),
+            handler: Box::new(BuyOnce(sid, inst)),
+        },
+        telemetry: BridgeTelemetry::default(),
+    });
+    let mut host =
+        BacktestHostHandle::spawn(test_simulated_venue_spec(venue, balance), books, cfg).unwrap();
+    assert_eq!(host.wait_blocking().state, BacktestRunState::Completed);
+    let snap = host.snapshot();
+    // Charged EXACTLY ONCE: -1.0 * 120 * 0.001 = -0.12 USDC (never -0.24!).
+    assert_eq!(snap.summary.funding_cashflow, Decimal::new(-12, 2));
+    let fee = Decimal::new(1001, 1) * Decimal::new(5, 4);
+    assert_eq!(
+        snap.summary.final_balance.unwrap().as_decimal(),
+        balance.as_decimal() - fee + Decimal::new(-12, 2)
     );
 }

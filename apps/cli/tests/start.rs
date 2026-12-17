@@ -100,15 +100,19 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
         ),
         (
             &["--environment", "replay"],
-            "velo start --environment replay",
+            "interactive replay environment has been removed",
         ),
         (
             &["start", "--live"],
             "--live requires --environment testnet or mainnet",
         ),
         (
-            &["start", "--environment", "replay", "--live"],
+            &["start", "--environment", "paper", "--live"],
             "--live requires --environment testnet or mainnet",
+        ),
+        (
+            &["start", "--environment", "replay", "--live"],
+            "interactive replay environment has been removed",
         ),
         (
             &["start", "--environment", "testnet", "--offline", "--live"],

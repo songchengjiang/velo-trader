@@ -1,5 +1,5 @@
 //! Local IPC v8.0 command dispatcher running on the single-threaded `tokio::task::LocalSet`
-//! alongside Nautilus `LiveNode` (or `ReplayJobManager` for historical modes).
+//! alongside Nautilus `LiveNode`.
 //!
 //! Supports persistent multi-request connections so the CLI REPL reuses a single `LocalConnection`
 //! with zero per-command reconnect overhead.
@@ -23,7 +23,6 @@ use velo_command::{
 use velod::live_host::{LiveNodeContext, instrument_to_info};
 
 use crate::{
-    replay_manager::ReplayJobManager,
     reporting::{Report, Reports},
     strategy_supervisor::{SupervisorBackend, VeloStrategySupervisor},
 };
@@ -70,10 +69,16 @@ fn register_supervisor_emergency_participant(
 /// Active engine backend attached to the IPC listener.
 #[derive(Clone)]
 pub enum LocalBackend {
-    Live { state: SharedLiveState },
-    Historical(Arc<ReplayJobManager>),
+    Live {
+        state: SharedLiveState,
+    },
     OfflinePaperFixture,
     OfflineUnavailable,
+    #[cfg(test)]
+    BlockingTest {
+        entered: mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+    },
 }
 
 pub async fn run(
@@ -113,12 +118,10 @@ pub async fn run_with_node_exit(
             environment,
             state: Rc::clone(state),
         },
-        LocalBackend::Historical(jobs) => SupervisorBackend::Backtest {
-            environment,
-            jobs: Arc::clone(jobs),
-        },
         LocalBackend::OfflinePaperFixture => SupervisorBackend::OfflinePaperFixture,
         LocalBackend::OfflineUnavailable => SupervisorBackend::OfflineUnavailable(environment),
+        #[cfg(test)]
+        LocalBackend::BlockingTest { .. } => SupervisorBackend::OfflinePaperFixture,
     };
     let supervisor = Rc::new(VeloStrategySupervisor::new(supervisor_backend));
     if let LocalBackend::Live { state } = &backend {
@@ -183,9 +186,6 @@ pub async fn run_with_node_exit(
     };
 
     drop(accepting);
-    if let LocalBackend::Historical(jobs) = &backend {
-        jobs.shutdown_nonblocking();
-    }
     supervisor.shutdown().await;
     let _drained = connection_permits
         .acquire_many(total_connection_slots as u32)
@@ -277,7 +277,7 @@ async fn serve(
 
 fn effective_daemon_info(base: &RefCell<DaemonInfo>, backend: &LocalBackend) -> DaemonInfo {
     let mut info = base.borrow().clone();
-    if matches!(info.environment, Environment::Paper | Environment::Replay) {
+    if info.environment == Environment::Paper {
         info.execute_enabled = false;
         info.ws_action_inflight = None;
     }
@@ -322,26 +322,7 @@ async fn dispatch_request(
         exchange: None,
     };
 
-    // 1. Replay control commands
-    if let Command::Replay { cmd } = &command {
-        let LocalBackend::Historical(jobs) = backend else {
-            return Err(CommandError::new(
-                "replay_environment_required",
-                "Connect to velod --environment replay to use replay commands",
-            ));
-        };
-        if environment != Environment::Replay {
-            return Err(CommandError::new(
-                "replay_environment_required",
-                "Connect to velod --environment replay to use replay commands",
-            ));
-        }
-        let status = jobs.handle_replay(cmd).await?;
-        result.exchange = Some(ExchangeResult::ReplayStatus(status));
-        return Ok((false, result));
-    }
-
-    // 2. Strategy lifecycle & hot params
+    // Strategy lifecycle & hot params
     if let Command::Strat { cmd } = &command {
         let runs = supervisor
             .handle(
@@ -361,29 +342,14 @@ async fn dispatch_request(
     let explicit_or_session = explicit_or_session.as_deref();
 
     match backend {
-        LocalBackend::Historical(jobs) => {
-            let res = if let Command::Nuke { force, symbol } = &command {
-                let frozen =
-                    velod::nuke_manager::EmergencyStopParticipant::freeze_and_cancel_pending(
-                        supervisor.as_ref(),
-                    )
-                    .await;
-                let report = jobs
-                    .execute_nuke(*force, symbol.as_deref(), vec![frozen.into()])
-                    .await?;
-                let mut r = result;
-                r.exchange = Some(ExchangeResult::Nuke(report));
-                r
-            } else {
-                jobs.execute_command(&command, request.instrument.as_deref())
-                    .await?
-            };
-            let simulated = command.creates_order()
-                || matches!(
-                    command,
-                    Command::Cancel { .. } | Command::CancelAll { .. } | Command::Amend { .. }
-                );
-            Ok((simulated, res))
+        #[cfg(test)]
+        LocalBackend::BlockingTest { entered, release } => {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = entered.send(());
+            notified.await;
+            Ok((false, result))
         }
         LocalBackend::Live { state } => {
             let slot = state.borrow().clone();

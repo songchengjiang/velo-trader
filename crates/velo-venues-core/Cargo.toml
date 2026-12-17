@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+nautilus-backtest.workspace = true
 nautilus-core.workspace = true
+nautilus-execution = { workspace = true, features = ["simulation"] }
 nautilus-model.workspace = true
 parquet.workspace = true
 rust_decimal.workspace = true

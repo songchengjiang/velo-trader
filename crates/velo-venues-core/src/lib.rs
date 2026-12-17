@@ -13,8 +13,9 @@ pub use models::{
     VenueOpenOrder, VenuePositionDetails, VenuePositionSnapshot,
 };
 pub use simulation::{
-    InvalidSimulatedVenue, SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
-    build_hyperliquid_simulated_venue,
+    InsertLatencyMode, InvalidSimulatedVenue, NoopModuleFactory, SimExecutionParams,
+    SimulatedVenueConfig, SimulatedVenueOptions, SimulationModuleFactory, StaticModuleFactory,
+    build_hyperliquid_simulated_venue, build_simulated_venue_config,
 };
 
 const HYPERLIQUID: &str = "HYPERLIQUID";

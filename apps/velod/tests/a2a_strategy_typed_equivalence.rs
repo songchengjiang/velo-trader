@@ -2,15 +2,14 @@
 //!
 //! Verifies that removing TS strategy DSL formatting/re-parsing (`trade_expression` round-trip)
 //! produces equivalent order plans, exact decimal quantization, identical validation rejection
-//! codes, and identical `RiskAdmissionGate` outcomes across all 4 modes:
+//! codes, and identical `RiskAdmissionGate` outcomes across all 3 modes:
 //! - Live (loopback mock Hyperliquid HTTP + WS server)
 //! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
-//! - Replay (`velod --environment replay` + `velo-runner` subprocess)
 //! - Backtest (`velo-runner run` in-process V8 `BacktestEngine`)
 //!
 //! Also verifies that live-only operations (`ctx.trade.twap`, `ctx.trade.cancelTwap`,
 //! `ctx.query.funding`, `ctx.query.leverage`, `ctx.query.twap`) fail closed with explicit
-//! structured error codes across Paper, Replay, and Backtest without panicking.
+//! structured error codes across Paper and Backtest without panicking.
 
 use std::{
     fs,
@@ -1103,7 +1102,7 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
 }
 
 #[test]
-fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
+fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     let max_order_notional = Some(Decimal::from(2_500));
     let max_market_exposure = Some(Decimal::from(3_000));
 
@@ -1747,7 +1746,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     assert_eq!(paper_risk, expected_risk, "Paper risk outcomes");
     assert_eq!(hist_risk_codes, expected_risk, "Historical risk outcomes");
 
-    // ---- End-to-End Mode 3 (Replay subprocess) vs Mode 4 (Backtest in-process V8) ----
+    // ---- End-to-End Mode 3: Headless Backtest (`velo-runner run`) ----
     let dir = TempDir::new().unwrap();
     let strat_dir = dir.path().join("strategies");
     fs::create_dir_all(&strat_dir).unwrap();
@@ -1823,7 +1822,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Mode 4: Headless Backtest (`velo-runner run`)
+    // Mode 3: Headless Backtest (`velo-runner run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),
@@ -1840,46 +1839,6 @@ export default VeloStrategy({
     ]);
     assert_eq!(bt_json["status"], "completed", "backtest json: {bt_json}");
     let bt_logs = bt_json["strategies"][0]["recent_logs"].clone();
-
-    // Mode 3: Replay (`velod --environment replay`)
-    let replay_daemon = E2eDaemon::spawn(
-        Environment::Replay,
-        &[
-            "--max-order-notional",
-            "2500",
-            "--max-market-exposure",
-            "3000",
-        ],
-        Some(dir.path()),
-        &[],
-    );
-    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
-    replay_daemon.cli(&format!(
-        "replay load \"{quoted_pq}\" --from 1000 --to 3000 --speed 10000"
-    ));
-    replay_daemon.cli("strat start a2a_equiv --symbol btc");
-    replay_daemon.cli("replay start");
-
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let status = replay_daemon.cli("replay status");
-        if status["result"]["exchange"]["data"]["state"] == "completed" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "replay did not complete: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let replay_strat = replay_daemon.cli("strat status a2a_equiv");
-    let replay_logs = replay_strat["result"]["exchange"]["data"][0]["recent_logs"].clone();
-    replay_daemon.stop();
-
-    assert_eq!(
-        replay_logs, bt_logs,
-        "Replay and Backtest logs must be 100% identical!\nreplay={replay_logs}\nbacktest={bt_logs}"
-    );
     let log_strings: Vec<&str> = bt_logs
         .as_array()
         .unwrap()
@@ -1919,7 +1878,7 @@ export default VeloStrategy({
 }
 
 #[test]
-fn structured_unsupported_live_only_operations_fail_closed_across_paper_replay_backtest() {
+fn structured_unsupported_live_only_operations_fail_closed_across_paper_and_backtest() {
     let dir = TempDir::new().unwrap();
     let strat_dir = dir.path().join("strategies");
     fs::create_dir_all(&strat_dir).unwrap();
@@ -1988,42 +1947,7 @@ export default VeloStrategy({
         );
     }
 
-    // 2. Replay (`velod --environment replay`)
-    let replay_daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
-    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
-    replay_daemon.cli(&format!(
-        "replay load \"{quoted_pq}\" --from 1000 --to 2000 --speed 10000"
-    ));
-    replay_daemon.cli("strat start live_only_ops --symbol btc");
-    replay_daemon.cli("replay start");
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let status = replay_daemon.cli("replay status");
-        if status["result"]["exchange"]["data"]["state"] == "completed" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "replay did not complete: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let replay_strat = replay_daemon.cli("strat status live_only_ops");
-    let replay_logs: Vec<String> = replay_strat["result"]["exchange"]["data"][0]["recent_logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-        .collect();
-    replay_daemon.stop();
-    for entry in expected_entries {
-        assert!(
-            replay_logs.iter().any(|l| l == entry),
-            "replay missing {entry}: {replay_logs:?}"
-        );
-    }
-
-    // 3. Paper (`velod --environment paper --offline`)
+    // 2. Paper (`velod --environment paper --offline`)
     let paper_daemon = E2eDaemon::spawn(Environment::Paper, &["--offline"], Some(dir.path()), &[]);
     paper_daemon.cli("strat start live_only_ops --symbol btc");
     let deadline = Instant::now() + WAIT;

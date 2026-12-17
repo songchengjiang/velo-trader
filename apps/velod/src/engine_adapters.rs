@@ -5,14 +5,12 @@ use std::{path::Path, sync::Arc};
 use nautilus_model::{enums::BookType, instruments::InstrumentAny, types::Money};
 use velo_engine_core::{
     backtest_host::{
-        BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
-        BacktestHostHandle, BacktestRunConfig, SimulatedVenueSpec,
+        BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestHostHandle,
+        BacktestRunConfig, SimulatedVenueSpec,
     },
     risk_gate::OpeningGate,
 };
-use velo_replay::{
-    HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
-};
+use velo_replay::{HistoricalDataDecoder, ReplayReader, StreamingDataBatcher};
 use velo_venues::{HyperliquidAdapter, OrderGate};
 use velo_venues_core::{SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions};
 
@@ -44,27 +42,10 @@ impl OpeningGate for VenueOpeningGate {
 /// Converts a [`SimulatedVenueConfig`] into a [`SimulatedVenueSpec`].
 #[must_use]
 pub fn simulated_venue_spec_from_venue_cfg(cfg: SimulatedVenueConfig) -> SimulatedVenueSpec {
-    SimulatedVenueSpec {
-        venue: cfg.venue,
-        oms_type: cfg.oms_type,
-        account_type: cfg.account_type,
-        book_type: cfg.book_type,
-        starting_balances: cfg.starting_balances,
-        base_currency: cfg.base_currency,
-        default_leverage: cfg.default_leverage,
-        maker_fee: cfg.maker_fee,
-        taker_fee: cfg.taker_fee,
-        prob_fill_on_limit: cfg.prob_fill_on_limit,
-        prob_slippage: cfg.prob_slippage,
-        random_seed: cfg.random_seed,
-        latency_insert_ms: cfg.latency_insert_ms,
-        latency_update_ms: cfg.latency_update_ms,
-        latency_cancel_ms: cfg.latency_cancel_ms,
-        trade_execution: cfg.trade_execution,
-    }
+    cfg
 }
 
-/// Builds a Hyperliquid [`SimulatedVenueSpec`] for Paper / Replay / Backtest.
+/// Builds a Hyperliquid [`SimulatedVenueSpec`] for Paper / Backtest.
 pub fn simulated_venue_spec_for_hyperliquid(
     initial_balance: Money,
 ) -> anyhow::Result<SimulatedVenueSpec> {
@@ -120,17 +101,6 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
             last_time_ms: batch.last_time_ms,
             frames: batch.frames,
         }))
-    }
-
-    fn next_decoded_frame(&mut self) -> anyhow::Result<Option<BacktestDecodedFrame>> {
-        Ok(self
-            .batcher
-            .next_decoded_frame()?
-            .map(|frame| BacktestDecodedFrame {
-                time_ms: frame.time_ms,
-                quote_frames: vec![(frame.quote.instrument_id, frame.sequence)],
-                data: frame_to_nautilus_data(frame),
-            }))
     }
 }
 

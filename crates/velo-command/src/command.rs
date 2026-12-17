@@ -1,8 +1,8 @@
-//! Typed `clap`-backed command schema shared across CLI, REPL, IPC v8.0, Paper, Replay, and Live.
+//! Typed `clap`-backed command schema shared across CLI, REPL, IPC v8.0, Paper, and Live.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use nautilus_model::enums::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -407,58 +407,6 @@ pub enum RiskCmd {
     ResetDrawdown,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
-pub struct ReplayLoadArgs {
-    pub path: PathBuf,
-    #[arg(long)]
-    pub from: Option<u64>,
-    #[arg(long)]
-    pub to: Option<u64>,
-    #[arg(long, value_parser = parse_positive_decimal)]
-    pub speed: Option<Decimal>,
-    #[arg(long)]
-    pub latency_ms: Option<u64>,
-    #[arg(long)]
-    pub cancel_latency_ms: Option<u64>,
-    #[arg(long, value_parser = parse_positive_decimal)]
-    pub balance: Option<Decimal>,
-    #[arg(long, value_parser = parse_positive_decimal)]
-    pub leverage: Option<Decimal>,
-    #[arg(long)]
-    pub maker_fee: Option<Decimal>,
-    #[arg(long)]
-    pub taker_fee: Option<Decimal>,
-    #[arg(long)]
-    pub prob_fill_on_limit: Option<Decimal>,
-    #[arg(long)]
-    pub prob_slippage: Option<Decimal>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ReplayCmd {
-    /// Load a historical Parquet file or catalog directory for replay.
-    #[command(alias = "input")]
-    Load(Box<ReplayLoadArgs>),
-    /// Start replaying loaded market data.
-    Start,
-    /// Pause the active replay.
-    Pause,
-    /// Resume a paused replay.
-    Resume,
-    /// Adjust replay playback speed multiplier.
-    Speed {
-        #[arg(value_parser = parse_positive_decimal)]
-        speed: Decimal,
-    },
-    /// Seek replay to a timestamp in Unix milliseconds.
-    Seek { ts_ms: u64 },
-    /// Stop the active replay job.
-    Stop,
-    /// Show replay job status.
-    Status,
-}
-
 /// Top-level typed trading & control command shared across CLI, REPL, IPC v8.0, and all modes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -626,11 +574,6 @@ pub enum Command {
         #[command(subcommand)]
         cmd: RiskCmd,
     },
-    /// Control historical market replay.
-    Replay {
-        #[command(subcommand)]
-        cmd: ReplayCmd,
-    },
     /// Halt all new opening orders (allows reduce-only exits and cancels).
     Halt,
     /// Resume opening orders after a halt.
@@ -767,11 +710,7 @@ impl Command {
                 cmd: StratCmd::Start { symbol, .. },
             } => symbol.as_deref(),
             Self::Query { target } => target.symbol(),
-            Self::Strat { .. }
-            | Self::Risk { .. }
-            | Self::Replay { .. }
-            | Self::Halt
-            | Self::Resume => None,
+            Self::Strat { .. } | Self::Risk { .. } | Self::Halt | Self::Resume => None,
         }
     }
 
@@ -879,16 +818,16 @@ mod tests {
     #[test]
     fn split_repl_args_handles_quotes_and_rejects_unterminated() {
         assert_eq!(
-            split_repl_args(r#"replay load "C:\data\my dir\book.parquet" --from 1000 --to 2000"#)
+            split_repl_args(r#"strat start "C:\data\my dir\mm.ts" --symbol BTC --candle 1m"#)
                 .unwrap(),
             vec![
-                "replay",
-                "load",
-                r"C:\data\my dir\book.parquet",
-                "--from",
-                "1000",
-                "--to",
-                "2000"
+                "strat",
+                "start",
+                r"C:\data\my dir\mm.ts",
+                "--symbol",
+                "BTC",
+                "--candle",
+                "1m"
             ]
         );
         assert_eq!(
@@ -903,7 +842,7 @@ mod tests {
                 "note=hi \"there\""
             ]
         );
-        assert!(split_repl_args("replay load \"unterminated").is_err());
+        assert!(split_repl_args("strat start \"unterminated").is_err());
     }
 
     #[test]
@@ -937,9 +876,6 @@ mod tests {
             "strat status --watch",
             "risk set --max-daily-loss 500 --max-drawdown-pct 5 --max-open-orders 20 --max-cancel-rate 50/00:00:01",
             "risk clear",
-            "replay load ./book.parquet --from 1000 --to 2000 --speed 10 --latency-ms 5",
-            "replay speed 25",
-            "replay seek 1500",
             "halt",
             "resume",
             "nuke --force",
