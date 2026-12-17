@@ -97,7 +97,7 @@ strat stop <run-id>
 
 ## Hyperliquid 测试网 / 主网实盘
 
-配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_TESTNET_VAULT`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_VAULT`）。默认只读，加 `--live` 启用交易。
+配置 `.env`（测试网 `HYPERLIQUID_TESTNET_PK` / `HYPERLIQUID_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_TESTNET_VAULT`）或 `.env.mainnet`（主网 `HYPERLIQUID_PK` / `HYPERLIQUID_MAINNET_ACCOUNT_ADDRESS`，可选 `HYPERLIQUID_VAULT`）。默认只读，加 `--live` 启用交易。Paper 模式加 `--mainnet-data` 可使用主网只读公共行情。
 
 测试网和主网的账户级定时撤单（DMS）默认关闭。省略 `--dms-timeout-secs` 或设为 `0` 时，进程退出或断线后挂单可能继续成交。设置至少 15 秒（例如 `--dms-timeout-secs 30`）会强制启用 DMS，未确认或过期时禁止开仓。已启用的 DMS 到期会撤销同一账户的全部挂单，包括其他客户端的挂单。通过 `velo status` 查看运行中的配置，修改配置需重启服务。
 
@@ -107,13 +107,42 @@ strat stop <run-id>
 ./target/debug/velo start --environment testnet --live
 ```
 
-支持手工止盈止损挂单（`limit` / `market` 加 `--sl` / `--tp` 或独立 `stop` / `take`）、日内亏损/峰值回撤水位线重置（`risk reset-drawdown`），以及紧急 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --force`（撤单后市价只减仓平仓并回报残留仓位）。Paper 模式加 `--mainnet-data` 可直连主网只读公共盘口。
+### 启动和断线重连后的账户检查
+
+`velo start` 最多等待 25 秒让服务就绪。若出现 `Daemon probe timed out`，后台进程可能仍在启动。用 `./target/debug/velo status --environment mainnet` 检查主网服务，测试网则把 `mainnet` 换成 `testnet`。确认服务已运行且模式和配置符合预期后，重复原来的 `start` 命令即可接入，无需先停止服务。
+
+在已启用交易的交互终端中，用 `query status` 查看连接和对账状态，用 `query risk` 检查当前是否暂停开仓。
+
+| 终端输出 | 含义与处理 |
+| --- | --- |
+| `state=WaitingForReconciliation` | 即使 `execution_connected=true`，开仓仍受限。查看 `last_error`，检查账户对账进度和 DMS 状态。 |
+| `recovery_in_progress` | 账户数据尚未核实。等待后台重试后再查余额、挂单和持仓，不能把查询失败当作空仓。 |
+| `state=Ready` 且 `paused=true` | 对账已完成，开仓仍暂停。若执行过 `nuke`，先检查 `last_nuke` 并按[紧急停止](#紧急停止)中的步骤复核。 |
+
+对账期间若收到更新的账户报告，余额、保证金和权益等数据一致时会保留较新的报告。即使权益未变，只要默认 DEX 的 WebSocket 持仓与账户快照冲突，服务也会继续阻止开仓并重试。
+
+### 止盈止损、杠杆与风控
+
+- `limit` 和 `market` 可带 `--sl` 或 `--tp`。独立的 `stop` 和 `take` 都需要先用 `use BTC` 选择品种，或在命令中指定 `-s BTC`。
+- `leverage` 省略 `--mode` 时沿用当前保证金模式，读取失败则中止修改。成功回执中的 `observed` 是交易所回读值。若缺少该值或与请求不符，先查询对应品种的实际设置，例如 `query leverage -s BTC`。
+- 用 `risk set` 修改其他风控参数不会重置下单或撤单额度。调整速率时保留剩余额度，并按新上限封顶。`risk reset-drawdown` 将日内亏损和峰值回撤的计算基准重置为当前权益。
 
 ### 紧急停止
 
 `nuke` 暂停整个账户的新开仓、冻结全部策略，并撤销普通委托、触发单和原生 TWAP。已有仓位会保留。`nuke --force` 在确认撤单并重新核对仓位后，按原归属提交只减仓平仓单。`-s BTC` 只限定撤单和平仓范围，其他品种同样会暂停开仓。
 
-用 `query status` 查看任务状态。`canceling` 表示还在等待撤单确认。`halted_for_manual_review` 时应保持暂停，用 `query orders`、`query twap` 和 `query positions` 复核。TWAP 终止后仍可能出现迟到成交，无法确认归属的仓位需要人工处理。核实后再 `resume`，已冻结的策略不会自动重启。`nuke` 的暂停只在当前会话生效，需要跨重启保持暂停时另行执行 `halt`。
+用 `query status` 查看 `last_nuke`。终端中的 `Canceling` 表示仍在等待撤单确认，此时 `resume` 会返回 `nuke_in_progress`。账户对账尚未完成时，`resume` 会返回 `reconciliation_required`。`CompletedLatched` 记录上次任务完成时的状态，当前是否暂停以 `latched` 或 `query risk` 中的 `paused` 为准。
+
+**出现 `HaltedForManualReview` 或 `Unverified` 时，请保持暂停。** 即使 `reported_residuals=0`，也不能据此确认空仓。等待账户恢复后，在交互终端清除当前品种筛选，再复核整个账户。
+
+```text
+use --clear
+query orders
+query twap
+query positions
+```
+
+TWAP 终止后仍可能出现迟到成交，无法确认归属的仓位需要人工处理。核实后再用 `resume` 恢复开仓，已冻结的策略不会自动重启。`nuke` 的暂停只在当前服务进程内生效，需要跨重启保持暂停时另行执行 `halt`。
 
 ### 原生 TWAP
 
@@ -126,7 +155,9 @@ strat stop <run-id>
 ./target/debug/velo --environment testnet twap cancel <TWAP_ID> -s BTC
 ```
 
-时长为 5 至 10080 分钟。可传固定数量，或用 `$` 金额按提交时买入卖一价、卖出买一价换算并向下取整，取整后至少 100 美元。永续合约可加 `--reduce-only`。交易所负责切片，实际成交金额随行情变化。暂停开仓、退出 CLI 或关闭服务后，已受理的计划仍可能继续成交。撤销后用 `query twap` 和 `query positions` 核实终态与持仓。普通 `cancel-all` 针对常规委托，紧急 `nuke` 同时检查范围内的原生计划。
+时长为 5 至 10080 分钟。可传固定数量，或用 `$` 金额按提交时买入卖一价、卖出买一价换算并向下取整，取整后至少 100 美元。永续合约可加 `--reduce-only`。交易所负责切片，实际成交金额随行情变化。
+
+暂停开仓、退出 CLI 或关闭服务后，已受理的计划仍可能继续成交。若 `query status` 显示 `native_unconfirmed`，先用 `query twap` 和 `query positions` 核实计划与持仓，避免重复提交。普通 `cancel-all` 针对常规委托，紧急 `nuke` 同时检查范围内的原生计划。撤销后也要复核计划终态与实际持仓。
 
 ## 性能基准与验证
 

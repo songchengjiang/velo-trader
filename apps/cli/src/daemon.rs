@@ -10,7 +10,7 @@ use std::{
 };
 
 use clap::{Parser, error::ErrorKind};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use velo_command::{
     data_dir::{
         DEFAULT_LOG_ROTATE_BYTES, current_ipc_namespace, daemon_log_path_in, ensure_private_dir,
@@ -30,7 +30,7 @@ pub const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(35);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 const MAX_BACKOFF: Duration = Duration::from_millis(100);
-const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_DMS_TIMEOUT_SECS: u64 = 15;
 const MAX_LOG_TAIL_BYTES: usize = 4096;
@@ -622,33 +622,41 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
     }
 }
 
-pub async fn query_daemon_info(
+async fn query_daemon_info(
     endpoint: &Endpoint,
-    timeout_dur: Duration,
+    deadline: Instant,
 ) -> io::Result<Option<DaemonInfo>> {
-    if !endpoint_in_use(endpoint).await? {
-        return Ok(None);
-    }
-    let mut stream = timeout(timeout_dur, connect(endpoint))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon connect timed out"))??;
-    let req = IpcRequest::Control(ControlRequest::DaemonInfo);
-    timeout(timeout_dur, write_frame(&mut stream, &req))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon probe write timed out"))?
-        .map_err(io::Error::other)?;
-    match timeout(timeout_dur, read_frame::<_, Reply>(&mut stream)).await {
-        Ok(Ok(Some(Reply::DaemonInfo { info }))) => Ok(Some(info)),
-        Ok(Err(e)) => Err(io::Error::other(e)),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Missing or invalid DaemonInfo",
-        )),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Daemon probe timed out",
-        )),
-    }
+    timeout_at(deadline, async {
+        // velod binds before initial reconciliation. On Windows the first client
+        // can occupy the only pipe instance until velod starts accepting.
+        let mut stream = loop {
+            if !endpoint_in_use(endpoint).await? {
+                return Ok(None);
+            }
+            if let Ok(result) = timeout(PROBE_CONNECT_TIMEOUT, connect(endpoint)).await {
+                break result?;
+            }
+        };
+        // Keep the original connection while the node becomes ready.
+        let req = IpcRequest::Control(ControlRequest::DaemonInfo);
+        write_frame(&mut stream, &req).await.map_err(frame_to_io)?;
+        match read_frame::<_, Reply>(&mut stream)
+            .await
+            .map_err(frame_to_io)?
+        {
+            Some(Reply::DaemonInfo { info }) => Ok(Some(info)),
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "velod closed the connection before sending DaemonInfo",
+            )),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid DaemonInfo reply",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon probe timed out"))?
 }
 
 pub async fn ensure_daemon_running(environment: Environment) -> io::Result<DaemonInfo> {
@@ -662,16 +670,20 @@ pub async fn ensure_daemon_started(spec: &StartArgs) -> io::Result<DaemonInfo> {
 
 async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Result<DaemonInfo> {
     let endpoint = Endpoint::for_environment(spec.environment)?;
-    if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-        if strict {
-            check_daemon_compatibility(spec, &info)?;
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    let probe = || async {
+        let info = query_daemon_info(&endpoint, deadline).await?;
+        if strict && let Some(info) = &info {
+            check_daemon_compatibility(spec, info)?;
         }
+        Ok::<_, io::Error>(info)
+    };
+    if let Some(info) = probe().await? {
         return Ok(info);
     }
 
     let data_dir = velo_data_dir()?;
     let namespace = current_ipc_namespace()?;
-    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     let mut backoff = INITIAL_BACKOFF;
 
     let _lock = loop {
@@ -680,10 +692,7 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
         {
             break lock;
         }
-        if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-            if strict {
-                check_daemon_compatibility(spec, &info)?;
-            }
+        if let Some(info) = probe().await? {
             return Ok(info);
         }
         if Instant::now() >= deadline {
@@ -699,22 +708,34 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
 
-    if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-        if strict {
-            check_daemon_compatibility(spec, &info)?;
-        }
+    if let Some(info) = probe().await? {
         return Ok(info);
     }
 
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Daemon startup deadline elapsed",
+        ));
+    }
     let (mut child, log_path, log_start_offset) =
         spawn_detached_velod(spec, &data_dir, namespace.as_deref())?;
     backoff = INITIAL_BACKOFF;
     loop {
-        if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-            if strict {
-                check_daemon_compatibility(spec, &info)?;
-            }
-            return Ok(info);
+        match probe().await {
+            Ok(Some(info)) => return Ok(info),
+            // A failed startup can close the pipe before the child exits.
+            // Preserve its exit status, log tail and startup timeout cleanup.
+            Ok(None) => {}
+            Err(e)
+                if is_reconnectable(&e)
+                    || matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::ConnectionRefused
+                    ) => {}
+            Err(e) => return Err(e),
         }
         if let Some(status) = child.try_wait()? {
             let tail = read_log_tail(&log_path, log_start_offset);
@@ -841,7 +862,7 @@ pub async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
 pub async fn run_status(args: StatusArgs, json: bool) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
     let mut stdout = io::stdout().lock();
-    match query_daemon_info(&endpoint, CONTROL_TIMEOUT).await? {
+    match query_daemon_info(&endpoint, Instant::now() + CONTROL_TIMEOUT).await? {
         Some(info) if json => writeln!(stdout, "{}", serde_json::to_string(&info)?)?,
         Some(info) => output::write_daemon_status(&mut stdout, &info)?,
         None if json => writeln!(
@@ -1016,6 +1037,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bound_but_silent_daemon_is_a_timeout_not_an_absent_daemon() {
+        let endpoint = Endpoint::with_namespace(
+            Environment::Paper,
+            &format!("cli-silent-{}", std::process::id()),
+        )
+        .unwrap();
+        let _listener = LocalListener::bind(&endpoint).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let err = timeout(
+            Duration::from_secs(2),
+            query_daemon_info(&endpoint, deadline),
+        )
+        .await
+        .expect("probe must respect the shared deadline")
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+    }
 
     #[test]
     fn live_dms_is_off_by_default_and_must_match_on_attach() {

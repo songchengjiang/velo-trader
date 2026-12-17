@@ -181,6 +181,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         .map(resolve_workdir)
         .transpose()?;
     if options.stdin {
+        daemon::ensure_daemon_running(environment).await?;
         return run_session(
             environment,
             options.instrument,
@@ -268,7 +269,6 @@ async fn run_session(
     interactive: bool,
     json: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let _info = daemon::ensure_daemon_running(environment).await?;
     let mut client = SessionClient::for_environment(environment)?;
     let mut selected = initial_instrument;
     let mut input = SessionInput::start()?;

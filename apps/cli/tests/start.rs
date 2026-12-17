@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use tokio::task::JoinHandle;
@@ -46,6 +47,7 @@ impl Cli {
         command
             .current_dir(self.root.path())
             .env("VELO_CI_LOOPBACK_ONLY", "1")
+            .env("VELO_DAEMON_BIN", self.root.path().join("no-daemon"))
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env("VELO_DATA_DIR", self.root.path().join("data"))
             .env("VELO_ALIASES_FILE", self.root.path().join("aliases.json"));
@@ -175,6 +177,7 @@ fn mock_daemon(
     cli: &Cli,
     environment: Environment,
     execute_enabled: bool,
+    probe_delay: Duration,
 ) -> (JoinHandle<()>, Arc<AtomicUsize>) {
     let endpoint = Endpoint::with_namespace(environment, &cli.namespace).unwrap();
     let mut listener = LocalListener::bind(&endpoint).unwrap();
@@ -208,6 +211,9 @@ fn mock_daemon(
                     let reply = match req {
                         IpcRequest::Backtest(_) => panic!("unexpected backtest job"),
                         IpcRequest::Control(ControlRequest::DaemonInfo) => {
+                            if !probe_delay.is_zero() {
+                                tokio::time::sleep(probe_delay).await;
+                            }
                             Reply::DaemonInfo { info: info.clone() }
                         }
                         IpcRequest::Control(ControlRequest::Shutdown) => {
@@ -236,9 +242,21 @@ fn mock_daemon(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn start_waits_for_cold_daemon_on_the_original_connection() {
+    let cli = Cli::new("cold");
+    let (server, connections) =
+        mock_daemon(&cli, Environment::Testnet, true, Duration::from_millis(900));
+    let out = cli.start(Environment::Testnet, &["-d", "--live"]).await;
+    server.abort();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mode=live | pid=3000"));
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn start_attaches_to_compatible_daemon_and_rejects_readonly_when_live_requested() {
     let cli = Cli::new("attach");
-    let (server, _conns) = mock_daemon(&cli, Environment::Testnet, false);
+    let (server, _conns) = mock_daemon(&cli, Environment::Testnet, false, Duration::ZERO);
 
     // Compatible read-only attach succeeds.
     let ok = cli.start(Environment::Testnet, &["-d"]).await;
