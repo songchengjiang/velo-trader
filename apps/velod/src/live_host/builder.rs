@@ -247,6 +247,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         paper_funding_unsettled: None,
         reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
         clock: kernel.clock(),
+        state_version: Default::default(),
         execution_revision: Rc::default(),
         last_reconcile_error: Rc::new(RefCell::new(None)),
         nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),

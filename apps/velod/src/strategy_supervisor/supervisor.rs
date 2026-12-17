@@ -1,7 +1,7 @@
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
+    driver::{ReadyStrategy, spawn_strategy},
     live_loop::supervise_async,
-    process::{WireHostHandshake, kill_child, spawn_and_handshake, strategy_host_executable},
     registry::{
         Control, ControlAction, ControlReply, ManagedRun, RunCounters, RunRegistry,
         SupervisorBackend, apply_bridge_drops, apply_run_counters, error, instrument_required,
@@ -18,7 +18,7 @@ use nautilus_model::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, io,
+    io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, atomic::AtomicU64},
@@ -355,7 +355,7 @@ impl VeloStrategySupervisor {
     fn validate_launch(
         &self,
         params: &[ParamAssignment],
-        probe: &mut WireHostHandshake,
+        probe: &mut ReadyStrategy,
         _instruments: &[InstrumentAny],
         roles: &[(String, InstrumentId)],
         bar: Option<BarType>,
@@ -416,27 +416,17 @@ impl VeloStrategySupervisor {
         .await
         .map_err(|e| error("strategy_load_failed", e.to_string()))??;
 
-        let daemon =
-            env::current_exe().map_err(|e| error("strategy_host_unavailable", e.to_string()))?;
-        let host_bin = strategy_host_executable(&daemon)?;
         let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
 
-        let mut pre_handshake = if !params.is_empty() || !roles.is_empty() {
-            let mut probe = spawn_and_handshake(
-                &host_bin,
-                self.backend.environment(),
+        let pre_handshake = if !params.is_empty() || !roles.is_empty() {
+            let mut probe = spawn_strategy(
                 staged.source.path(),
                 staged.indicators.as_ref().map(|d| d.path()),
                 self.backend.pending_trade_limit(),
-                None,
             )
             .await
             .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            if let Err(e) = self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)
-            {
-                kill_child(&mut probe.child).await;
-                return Err(e);
-            }
+            self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)?;
             Some(probe)
         } else {
             None
@@ -463,9 +453,6 @@ impl VeloStrategySupervisor {
         let (started, run_id) = match started_res {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(mut probe) = pre_handshake.take() {
-                    kill_child(&mut probe.child).await;
-                }
                 return Err(err);
             }
         };
@@ -513,7 +500,6 @@ impl VeloStrategySupervisor {
 
                 let supervisor = tokio::task::spawn_local(async move {
                     let outcome = supervise_async(
-                        host_bin,
                         staged,
                         instruments,
                         roles,

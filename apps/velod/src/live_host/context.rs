@@ -22,6 +22,9 @@ use crate::{
 use super::LiveNodeContext;
 
 impl LiveNodeContext {
+    pub fn state_version(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.state_version.clone()
+    }
     /// Persists global pause state (off-thread via `spawn_blocking`) and syncs Nautilus `RiskEngine`.
     pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
         let gate = self.risk_gate.clone();

@@ -82,6 +82,7 @@ fn subscribe_order_audit_and_equity(
     let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn);
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
     let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
+        ctx_fill.state_version.fetch_add(1, Ordering::AcqRel);
         ctx_fill
             .execution_revision
             .set(ctx_fill.execution_revision.get().wrapping_add(1));
@@ -230,6 +231,7 @@ fn subscribe_order_audit_and_equity(
     });
     let account_handler = TypedHandler::from(move |state: &AccountState| {
         if state.account_id == acct_id {
+            ctx_acct.state_version.fetch_add(1, Ordering::AcqRel);
             let (c, st) = (ctx_acct.clone(), state.clone());
             tokio::task::spawn_local(async move {
                 c.update_risk_equity(Some(&st), st.ts_event.as_millis());

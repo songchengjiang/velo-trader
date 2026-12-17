@@ -164,6 +164,69 @@ pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
 pub const DEFAULT_MAILBOX_BAR_CAPACITY: usize = 4_096;
 pub const DEFAULT_BOOK_SNAPSHOT_DEPTH: usize = 20;
 
+/// A single arrival-ordered ingress for execution and market events. Overflow
+/// invalidates the running instance on the producer before any new action.
+#[derive(Debug)]
+struct StrictOrdered {
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    revision: Arc<AtomicU64>,
+    paused: AtomicBool,
+    queue: Mutex<VecDeque<(std::time::Instant, u64, StepBatch)>>,
+    last_version: AtomicU64,
+    execution_callbacks: bool,
+}
+impl StrictOrdered {
+    fn revoke(&self) {
+        let _ = self.epoch.compare_exchange(
+            self.generation,
+            self.generation.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    fn expired(queue: &VecDeque<(std::time::Instant, u64, StepBatch)>) -> bool {
+        queue
+            .front()
+            .is_some_and(|(queued, _, _)| queued.elapsed() >= std::time::Duration::from_secs(1))
+    }
+    fn push(&self, batch: StepBatch) -> bool {
+        if self.paused.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        if queue.len() >= 4096
+            || Self::expired(&queue)
+            || batch.book_deltas.iter().any(|d| d.deltas.len() > 8192)
+        {
+            self.revoke();
+            return true;
+        }
+        if self.epoch.load(Ordering::Acquire) != self.generation {
+            return true;
+        }
+        queue.push_back((
+            std::time::Instant::now(),
+            self.revision.load(Ordering::Acquire),
+            batch,
+        ));
+        false
+    }
+    fn drain(&self, batch: &mut StepBatch) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if Self::expired(&queue) {
+            self.revoke();
+            queue.clear();
+            return false;
+        }
+        let Some((_, version, frame)) = queue.pop_front() else {
+            return false;
+        };
+        self.last_version.store(version, Ordering::Release);
+        *batch = frame;
+        true
+    }
+}
 #[derive(Debug)]
 struct MailboxInner {
     latest_quotes: Vec<Option<QuoteTick>>,
@@ -179,6 +242,7 @@ struct MailboxInner {
 /// slots in O(1) under a single lock, while ordered trades and bars use bounded FIFO queues.
 #[derive(Debug)]
 pub struct MarketMailbox {
+    ordered: Option<StrictOrdered>,
     instruments: Vec<InstrumentId>,
     inner: Mutex<MailboxInner>,
     trade_capacity: usize,
@@ -191,6 +255,56 @@ pub struct MarketMailbox {
 }
 
 impl MarketMailbox {
+    pub fn strict_ordered(
+        instruments: Vec<InstrumentId>,
+        epoch: Arc<AtomicU64>,
+        generation: u64,
+        revision: Arc<AtomicU64>,
+        execution_callbacks: bool,
+    ) -> Arc<Self> {
+        let mut mailbox = Self::new(instruments);
+        Arc::get_mut(&mut mailbox).unwrap().ordered = Some(StrictOrdered {
+            epoch,
+            generation,
+            revision,
+            execution_callbacks,
+            paused: AtomicBool::new(false),
+            queue: Mutex::default(),
+            last_version: AtomicU64::new(0),
+        });
+        mailbox
+    }
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(ordered) = &self.ordered {
+            ordered.paused.store(paused, Ordering::Release);
+            if paused {
+                ordered.queue.lock().unwrap().clear();
+            }
+        }
+    }
+    pub fn depth(&self) -> usize {
+        self.ordered
+            .as_ref()
+            .map_or(0, |q| q.queue.lock().unwrap().len())
+    }
+    pub fn frame_version(&self) -> Option<u64> {
+        self.ordered
+            .as_ref()
+            .map(|q| q.last_version.load(Ordering::Acquire))
+    }
+    fn enqueue(&self, batch: StepBatch) -> bool {
+        let dropped = self.ordered.as_ref().unwrap().push(batch);
+        self.notify.notify_one();
+        dropped
+    }
+    fn push_execution(&self, event: StrategyExecutionEvent) {
+        if self.ordered.as_ref().is_some_and(|q| q.execution_callbacks) {
+            self.enqueue(StepBatch {
+                execution_events: vec![event],
+                ..Default::default()
+            });
+        }
+    }
     #[must_use]
     pub fn new(instruments: Vec<InstrumentId>) -> Arc<Self> {
         Self::with_capacities(
@@ -208,6 +322,7 @@ impl MarketMailbox {
     ) -> Arc<Self> {
         let n = instruments.len().max(1);
         Arc::new(Self {
+            ordered: None,
             instruments,
             inner: Mutex::new(MailboxInner {
                 latest_quotes: vec![None; n],
@@ -236,6 +351,22 @@ impl MarketMailbox {
         let Some(idx) = self.index(quote.instrument_id) else {
             return false;
         };
+        if self.ordered.is_some() {
+            let snap = self.inner.lock().unwrap().latest_book_snapshots[idx]
+                .take()
+                .unwrap_or_else(|| BookSnapshot {
+                    instrument_id: quote.instrument_id,
+                    bids: vec![(quote.bid_price.as_f64(), quote.bid_size.as_f64())],
+                    asks: vec![(quote.ask_price.as_f64(), quote.ask_size.as_f64())],
+                    ts_ms: quote.ts_event.as_millis(),
+                });
+            self.enqueue(StepBatch {
+                quotes: vec![quote],
+                book_snapshots: vec![snap],
+                ..Default::default()
+            });
+            return false;
+        }
         let conflated = self.inner.lock().unwrap().latest_quotes[idx]
             .replace(quote)
             .is_some();
@@ -250,6 +381,14 @@ impl MarketMailbox {
         let Some(idx) = self.index(deltas.instrument_id) else {
             return Ok(false);
         };
+        if self.ordered.is_some() {
+            let snapshot = self.inner.lock().unwrap().latest_book_snapshots[idx].take();
+            return Ok(self.enqueue(StepBatch {
+                book_deltas: vec![deltas],
+                book_snapshots: snapshot.into_iter().collect(),
+                ..Default::default()
+            }));
+        }
         let mut inner = self.inner.lock().unwrap();
         let slot = &mut inner.latest_books[idx];
         // Only a full reset supersedes earlier changes. Bound the accumulated
@@ -297,12 +436,25 @@ impl MarketMailbox {
 
     pub fn push_mark_funding(&self, ev: MarkFundingEvent) {
         if let Some(idx) = self.index(ev.instrument_id) {
+            if self.ordered.is_some() {
+                self.enqueue(StepBatch {
+                    mark_funding: vec![ev],
+                    ..Default::default()
+                });
+                return;
+            }
             self.inner.lock().unwrap().latest_mark_funding[idx] = Some(ev);
             self.notify.notify_one();
         }
     }
 
     pub fn push_trade(&self, trade: TradeTick) -> bool {
+        if self.ordered.is_some() {
+            return self.enqueue(StepBatch {
+                trades: vec![trade],
+                ..Default::default()
+            });
+        }
         let dropped = {
             let mut inner = self.inner.lock().unwrap();
             let full = inner.trades.len() >= self.trade_capacity;
@@ -321,6 +473,12 @@ impl MarketMailbox {
     }
 
     pub fn push_bar(&self, bar: Bar) -> bool {
+        if self.ordered.is_some() {
+            return self.enqueue(StepBatch {
+                bars: vec![bar],
+                ..Default::default()
+            });
+        }
         let dropped = {
             let mut inner = self.inner.lock().unwrap();
             if inner.bars.len() >= self.bar_capacity {
@@ -341,6 +499,9 @@ impl MarketMailbox {
     }
 
     pub fn drain_into_batch(&self, batch: &mut StepBatch) -> bool {
+        if let Some(q) = &self.ordered {
+            return q.drain(batch);
+        }
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let mut any = false;
@@ -396,6 +557,7 @@ impl MarketMailbox {
 
     /// Clears ephemeral quote/book/trade slots on resume while preserving closed bar continuity.
     pub fn clear(&self) {
+        self.set_paused(false);
         let mut inner = self.inner.lock().unwrap();
         inner.latest_quotes.iter_mut().for_each(|s| *s = None);
         inner.latest_books.iter_mut().for_each(|s| *s = None);
@@ -641,7 +803,7 @@ pub struct ScheduledCommand {
 pub enum BridgeMode {
     Live {
         mailbox: Arc<MarketMailbox>,
-        exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
+        exec_tx: Option<mpsc::UnboundedSender<StrategyExecutionEvent>>,
         waiters: BridgeLiveWaiters,
     },
     Backtest {
@@ -689,7 +851,7 @@ impl VeloStrategyBridge {
         strategy_id: StrategyId,
         subscriptions: BridgeSubscriptions,
         mailbox: Arc<MarketMailbox>,
-        exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
+        exec_tx: impl Into<Option<mpsc::UnboundedSender<StrategyExecutionEvent>>>,
         waiters: BridgeLiveWaiters,
         risk_gate: VeloRiskGuard,
         telemetry: BridgeTelemetry,
@@ -707,7 +869,7 @@ impl VeloStrategyBridge {
             started: false,
             mode: BridgeMode::Live {
                 mailbox,
-                exec_tx,
+                exec_tx: exec_tx.into(),
                 waiters,
             },
             risk_gate,
@@ -1190,8 +1352,14 @@ impl VeloStrategyBridge {
             .execution_events_seen
             .fetch_add(1, Ordering::Relaxed);
         match &mut self.mode {
-            BridgeMode::Live { exec_tx, .. } => {
-                let _ = exec_tx.send(event);
+            BridgeMode::Live {
+                mailbox, exec_tx, ..
+            } => {
+                if let Some(tx) = exec_tx {
+                    let _ = tx.send(event);
+                } else {
+                    mailbox.push_execution(event);
+                }
             }
             BridgeMode::Backtest {
                 pending_exec_events,

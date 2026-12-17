@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -52,29 +52,16 @@ impl SupervisorBackend {
             _ => Err(error("internal", "Expected live supervisor backend")),
         }
     }
+    pub(super) fn state_version(&self) -> u64 {
+        match self {
+            Self::Live { state, .. } => state.borrow().ctx.state_version().load(Ordering::Acquire),
+            _ => 0,
+        }
+    }
     pub(super) fn pending_trade_limit(&self) -> usize {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
             Environment::Paper => SIMULATED_PENDING_TRADES,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct StartupCancel {
-    cancelled: AtomicBool,
-    notify: tokio::sync::Notify,
-}
-impl StartupCancel {
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-    pub(super) async fn cancelled(&self) {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_cancelled() {
-            notified.await;
         }
     }
 }

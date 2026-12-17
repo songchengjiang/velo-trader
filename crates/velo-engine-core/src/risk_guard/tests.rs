@@ -1,4 +1,3 @@
-
 use super::*;
 use nautilus_core::UnixNanos;
 use nautilus_model::types::Quantity;

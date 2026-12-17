@@ -1,7 +1,7 @@
 use super::{
     FIXTURE_INTERVAL,
     async_host::AsyncHost,
-    process::{WireHostHandshake, spawn_and_handshake},
+    driver::{ReadyStrategy, spawn_strategy},
     registry::{
         Control, ControlAction, ControlReply, RunCounters, SupervisorBackend, apply_bridge_drops,
         apply_run_counters, check_run_epoch, error, stop_outcome,
@@ -16,7 +16,6 @@ use nautilus_model::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -48,7 +47,6 @@ use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type};
 
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn supervise_async(
-    executable: PathBuf,
     staged: StagedStrategy,
     instruments: Vec<InstrumentAny>,
     roles: Vec<(String, InstrumentId)>,
@@ -59,7 +57,7 @@ pub(super) async fn supervise_async(
     epoch_gate: Arc<AtomicU64>,
     telemetry: BridgeTelemetry,
     counters: Arc<RunCounters>,
-    pre_handshake: Option<WireHostHandshake>,
+    pre_handshake: Option<ReadyStrategy>,
     status: &watch::Sender<StrategyStatus>,
     mut commands: mpsc::Receiver<Control>,
     mut stopping: oneshot::Receiver<()>,
@@ -75,13 +73,10 @@ pub(super) async fn supervise_async(
             let handshake = match pre_handshake {
                 Some(h) => h,
                 None => {
-                    spawn_and_handshake(
-                        &executable,
-                        backend.environment(),
+                    spawn_strategy(
                         staged.source.path(),
                         staged.indicators.as_ref().map(|d| d.path()),
                         backend.pending_trade_limit(),
-                        None,
                     )
                     .await?
                 }
@@ -245,18 +240,23 @@ pub(super) async fn supervise_async(
                         initial_params,
                     })
                     .await?;
-                let (stream, exec_stream) = match &backend {
+                let stream = match &backend {
                     SupervisorBackend::Live { .. } => {
                         let slot = backend
                             .live_slot()
                             .map_err(|e| io::Error::other(e.message))?;
-                        let mailbox = MarketMailbox::new(mailbox_ids);
-                        let (exec_tx, exec_rx) = mpsc::unbounded_channel();
+                        let mailbox = MarketMailbox::strict_ordered(
+                            mailbox_ids,
+                            epoch_gate.clone(),
+                            run_epoch,
+                            slot.ctx.state_version(),
+                            host.execution_callbacks,
+                        );
                         let bridge = VeloStrategyBridge::new_live(
                             strategy_id,
                             live_subs,
                             Arc::clone(&mailbox),
-                            exec_tx,
+                            None,
                             BridgeLiveWaiters::new(),
                             slot.ctx.risk_gate(),
                             telemetry.clone(),
@@ -268,10 +268,7 @@ pub(super) async fn supervise_async(
                             .attach_strategy(bridge)
                             .map_err(|e| io::Error::other(e.message))?;
                         attached = true;
-                        (
-                            MarketFeedStream::Mailbox { mailbox },
-                            host.execution_callbacks.then_some(exec_rx),
-                        )
+                        MarketFeedStream::Mailbox { mailbox }
                     }
                     SupervisorBackend::OfflinePaperFixture => {
                         let events: VecDeque<_> =
@@ -288,21 +285,17 @@ pub(super) async fn supervise_async(
                             + (subscribed.trade as usize)
                             + (subscribed.book_deltas as usize)
                             + all_bars.len();
-                        (
-                            MarketFeedStream::Fixture {
-                                events,
-                                group_size: group_size.max(1),
-                                in_group: 0,
-                                next_due: Instant::now(),
-                            },
-                            None,
-                        )
+                        MarketFeedStream::Fixture {
+                            events,
+                            group_size: group_size.max(1),
+                            in_group: 0,
+                            next_due: Instant::now(),
+                        }
                     }
                     _ => return Err(io::Error::other("Invalid backend for async supervisor")),
                 };
                 Ok::<_, io::Error>(Some((
                     stream,
-                    exec_stream,
                     startup_trades,
                     startup_logs,
                     subscribed.timer_ms,
@@ -310,16 +303,13 @@ pub(super) async fn supervise_async(
             }
             .await;
             match init {
-                Ok(Some((stream, exec_stream, trades, logs, timer_ms))) => {
-                    Ok(StartupOutcome::Ready(
-                        Box::new(host),
-                        stream,
-                        exec_stream,
-                        trades,
-                        logs,
-                        timer_ms,
-                    ))
-                }
+                Ok(Some((stream, trades, logs, timer_ms))) => Ok(StartupOutcome::Ready(
+                    Box::new(host),
+                    stream,
+                    trades,
+                    logs,
+                    timer_ms,
+                )),
                 Ok(None) => {
                     let _ = host.terminate().await;
                     Ok(StartupOutcome::Stop(None))
@@ -348,8 +338,8 @@ pub(super) async fn supervise_async(
         }
     };
 
-    let (host, feed, exec_rx, startup_trades, startup_logs, timer_ms) = match startup {
-        StartupOutcome::Ready(h, f, e, t, l, ms) => (*h, f, e, t, l, ms),
+    let (host, feed, startup_trades, startup_logs, timer_ms) = match startup {
+        StartupOutcome::Ready(h, f, t, l, ms) => (*h, f, t, l, ms),
         StartupOutcome::Stop(reply) => {
             detach_live(&backend, attached, strategy_id);
             return stop_outcome(reply, Ok(()));
@@ -359,8 +349,6 @@ pub(super) async fn supervise_async(
         host,
         strategy_id,
         feed,
-        exec_rx,
-        frozen: false,
         telemetry,
         counters,
         status,
@@ -386,6 +374,7 @@ pub(super) async fn supervise_async(
     let loop_result: io::Result<Option<ControlReply>> = async {
         loop {
             let running = lp.status.borrow().state == StrategyState::Running;
+check_run_epoch(run_epoch,&epoch_gate).map_err(|_|io::Error::other("Strategy input overflow, stale frame or revoked generation"))?;
             let has_denials = running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
             tokio::select! {
                 biased;
@@ -394,28 +383,30 @@ pub(super) async fn supervise_async(
                     let Some(control) = control else { return Ok(None) };
                     if let Some(stop_reply) = lp.handle_control(control).await? { return Ok(Some(stop_reply)); }
                 }
-                exit = lp.host.child.wait() => return Err(io::Error::other(format!("Strategy host exited unexpectedly ({})", exit?))),
-                _ = std::future::ready(()), if has_denials => lp.flush_batch(StepBatch::default(), None, true).await?,
-                exec_ev = recv_exec(&mut lp.exec_rx), if lp.exec_rx.is_some() => {
-                    let Some(ev) = exec_ev else { lp.exec_rx = None; continue; };
-                    if running && can_deliver_exec(&lp.host, lp.frozen, &ev) { lp.flush_batch(StepBatch::default(), Some(ev), true).await?; }
-                }
+exit=&mut lp.host.driver.exit => return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})"))),
+                _ = std::future::ready(()), if has_denials => lp.flush_batch(StepBatch::default(), false).await?,
                 _ = tick_timer(&mut timer), if running && timer.is_some() => {
                     let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-                    lp.flush_batch(StepBatch { timer_now_ms: Some(now_ms), ..StepBatch::default() }, None, true).await?;
+                    lp.flush_batch(StepBatch { timer_now_ms: Some(now_ms), ..StepBatch::default() }, false).await?;
                 }
                 ready = lp.feed.wait_and_drain(), if running => {
                     let Some(batch) = ready else { return Ok(None); };
-                    if !batch.is_empty() { lp.flush_batch(batch, None, false).await?; }
+check_run_epoch(run_epoch,&epoch_gate).map_err(|_|io::Error::other("Strategy mailbox expired"))?;
+                    if !batch.is_empty() { lp.flush_batch(batch, true).await?; }
                 }
             }
         }
     }.await;
 
-    lp.frozen = true;
     let reply = match loop_result {
         Ok(r) => r,
         Err(e) => {
+            let _ = epoch_gate.compare_exchange(
+                run_epoch,
+                run_epoch.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             if attached && let Ok(slot) = backend.live_slot() {
                 slot.ctx.cancel_strategy_orders_on_fault(strategy_id);
             }
@@ -437,8 +428,6 @@ struct LiveLoop<'a> {
     host: AsyncHost,
     strategy_id: StrategyId,
     feed: MarketFeedStream,
-    exec_rx: Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
-    frozen: bool,
     telemetry: BridgeTelemetry,
     counters: Arc<RunCounters>,
     status: &'a watch::Sender<StrategyStatus>,
@@ -456,16 +445,16 @@ impl LiveLoop<'_> {
                 }
                 let next = match action {
                     ControlAction::Pause if state == StrategyState::Running => {
-                        self.frozen = true;
+                        if let MarketFeedStream::Mailbox { mailbox } = &self.feed {
+                            mailbox.set_paused(true);
+                        }
                         StrategyState::Paused
                     }
                     ControlAction::Resume if state == StrategyState::Paused => {
-                        self.frozen = false;
                         self.feed.on_resume();
                         StrategyState::Running
                     }
                     ControlAction::Stop => {
-                        self.frozen = true;
                         return Ok(Some(reply));
                     }
                     _ => {
@@ -497,6 +486,17 @@ impl LiveLoop<'_> {
                         "Parameters can only be updated while running or paused",
                     )));
                     return Ok(None);
+                }
+                // Parameters take effect after the previously queued frames only.
+                if let MarketFeedStream::Mailbox { mailbox } = &self.feed {
+                    let mailbox = mailbox.clone();
+                    for _ in 0..mailbox.depth() {
+                        let mut batch = StepBatch::default();
+                        if !mailbox.drain_into_batch(&mut batch) {
+                            return Err(io::Error::other("Expired strategy frame"));
+                        }
+                        self.flush_batch(batch, true).await?;
+                    }
                 }
                 match self.host.update_params(updates, expected_version).await {
                     Ok(Ok((version, params, param_logs))) => {
@@ -543,28 +543,17 @@ impl LiveLoop<'_> {
         }
     }
 
-    async fn flush_batch(
-        &mut self,
-        mut batch: StepBatch,
-        first_exec: Option<StrategyExecutionEvent>,
-        drain_mailbox: bool,
-    ) -> io::Result<()> {
+    async fn flush_batch(&mut self, mut batch: StepBatch, from_feed: bool) -> io::Result<()> {
+        batch
+            .execution_events
+            .retain(|ev| self.host.should_deliver_exec_event(ev));
+        let state_version = match &self.feed {
+            MarketFeedStream::Mailbox { mailbox } if from_feed => mailbox.frame_version(),
+            _ => None,
+        };
         batch
             .execution_events
             .extend(self.pending_denials.drain(..));
-        if let Some(ev) = first_exec {
-            batch.execution_events.push(ev);
-        }
-        if let Some(rx) = self.exec_rx.as_mut() {
-            while let Ok(ev) = rx.try_recv() {
-                if can_deliver_exec(&self.host, self.frozen, &ev) {
-                    batch.execution_events.push(ev);
-                }
-            }
-        }
-        if drain_mailbox {
-            self.feed.drain_if_mailbox(&mut batch);
-        }
         if let Some(gate) = &self.host.role_gate {
             let reconn = gate.reconnect();
             let drop_ephemeral = !reconn.is_empty() || !gate.is_live_connected();
@@ -593,7 +582,7 @@ impl LiveLoop<'_> {
         for q in &batch.quotes {
             self.host.last_quotes.insert(q.instrument_id, *q);
         }
-        let (trades, step_logs) = self.host.callback_step_batch(&batch).await?;
+        let (trades, step_logs) = self.host.callback_step_batch(&batch, state_version).await?;
         if let Some(gate) = &self.host.role_gate {
             for &gap in &batch.gaps {
                 gate.gap(gap);
@@ -641,16 +630,6 @@ impl LiveLoop<'_> {
     }
 }
 
-fn can_deliver_exec(host: &AsyncHost, frozen: bool, ev: &StrategyExecutionEvent) -> bool {
-    !frozen
-        && check_run_epoch(host.run_epoch, &host.epoch_gate).is_ok()
-        && host.should_deliver_exec_event(ev)
-}
-async fn recv_exec(
-    rx: &mut Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
-) -> Option<StrategyExecutionEvent> {
-    rx.as_mut().unwrap().recv().await
-}
 async fn tick_timer(timer: &mut Option<tokio::time::Interval>) {
     timer.as_mut().unwrap().tick().await;
 }
@@ -664,7 +643,6 @@ enum StartupOutcome {
     Ready(
         Box<AsyncHost>,
         MarketFeedStream,
-        Option<mpsc::UnboundedReceiver<StrategyExecutionEvent>>,
         Vec<WireTradeAction>,
         Vec<String>,
         Option<u64>,
@@ -689,11 +667,6 @@ impl MarketFeedStream {
         match self {
             Self::Mailbox { mailbox } => mailbox.clear(),
             Self::Fixture { next_due, .. } => *next_due = Instant::now(),
-        }
-    }
-    fn drain_if_mailbox(&self, batch: &mut StepBatch) {
-        if let Self::Mailbox { mailbox } = self {
-            let _ = mailbox.drain_into_batch(batch);
         }
     }
     async fn wait_and_drain(&mut self) -> Option<StepBatch> {

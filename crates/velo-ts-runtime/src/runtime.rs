@@ -650,6 +650,7 @@ impl StrategyRuntime {
         let heap_limit_bytes = guard_config
             .as_ref()
             .map_or(DEFAULT_HEAP_LIMIT_BYTES, |c| c.heap_limit_bytes);
+        crate::init_platform();
         let raw_runtime = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(StrategyLoader { sdk, indicators })),
             extensions: vec![strategy_ops::init()],

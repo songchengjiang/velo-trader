@@ -31,6 +31,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "signal", "macros", "sync", "time", "process"] }
 ustr.workspace = true
 velo-command.workspace = true
+velo-ts-runtime.workspace = true
 velo-engine-core.workspace = true
 velo-replay.workspace = true
 velo-storage.workspace = true

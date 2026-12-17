@@ -10,26 +10,18 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use serde_json::Value;
-use tokio::{
-    io::{ReadHalf, WriteHalf},
-    process::Child,
-    time::{Instant, timeout, timeout_at},
-};
+use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::{
-    ipc::LocalConnection,
     protocol::CommandError,
     strategy::{StrategyExecutionEvent, StrategyQueryResult},
-    strategy_wire::{
-        AsyncWireReader, AsyncWireWriter, StepBatch, WireError, WireReply, WireRequest,
-        WireTradeAction,
-    },
+    strategy_wire::{Session, StepBatch, WireReply, WireRequest, WireTradeAction},
 };
 use velo_engine_core::role_gate::RoleGate;
 
 use super::{
     CALLBACK_TIMEOUT, QUERY_BUDGET, STOP_CLEANUP_TIMEOUT,
+    driver::{ReadyStrategy, ThreadIsolatedDriver},
     execution::{dispatch_strategy_trade_fire_and_forget, execute_strategy_query},
-    process::WireHostHandshake,
     registry::{
         SupervisorBackend, callback_timed_out, classify_param_error, error, is_fatal_guard_fault,
         query_timed_out,
@@ -37,9 +29,8 @@ use super::{
 };
 
 pub(super) struct AsyncHost {
-    pub(super) child: Child,
-    reader: AsyncWireReader<ReadHalf<LocalConnection>>,
-    writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+    pub(super) driver: ThreadIsolatedDriver,
+    session: Option<Session>,
     strategy_id: StrategyId,
     pub(super) instruments: Vec<InstrumentAny>,
     backend: SupervisorBackend,
@@ -52,7 +43,7 @@ pub(super) struct AsyncHost {
 
 impl AsyncHost {
     pub(super) fn from_handshake(
-        handshake: WireHostHandshake,
+        handshake: ReadyStrategy,
         strategy_id: StrategyId,
         instruments: Vec<InstrumentAny>,
         backend: SupervisorBackend,
@@ -60,9 +51,8 @@ impl AsyncHost {
         epoch_gate: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            child: handshake.child,
-            reader: handshake.reader,
-            writer: handshake.writer,
+            driver: handshake.driver,
+            session: None,
             strategy_id,
             instruments,
             backend,
@@ -95,11 +85,9 @@ impl AsyncHost {
         .await
         .map_err(callback_timed_out)??;
         loop {
-            let reply = timeout_at(deadline, self.reader.read_reply())
+            let reply = timeout_at(deadline, self.driver.receive())
                 .await
-                .map_err(callback_timed_out)?
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during parameter update"))?;
+                .map_err(callback_timed_out)??;
             match reply {
                 WireReply::ParamsUpdated {
                     version,
@@ -107,9 +95,7 @@ impl AsyncHost {
                     logs,
                 } => return Ok(Ok((version, params, logs))),
                 WireReply::Failed { message } => {
-                    if is_fatal_guard_fault(&message)
-                        || matches!(self.child.try_wait(), Ok(Some(_)))
-                    {
+                    if is_fatal_guard_fault(&message) || self.driver.exit.try_recv().is_ok() {
                         return Err(io::Error::other(message));
                     }
                     return Ok(Err(classify_param_error(message)));
@@ -157,25 +143,23 @@ impl AsyncHost {
         request: WireRequest,
     ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
         let deadline = Instant::now() + CALLBACK_TIMEOUT;
-        let is_start = matches!(request, WireRequest::Start { .. });
         timeout_at(deadline, self.send_callback(request))
             .await
             .map_err(callback_timed_out)??;
-        if is_start {
-            self.reader.sync_context(self.writer.context());
-        }
         self.await_callback_reply(deadline).await
     }
 
     pub(super) async fn callback_step_batch(
         &mut self,
         batch: &StepBatch,
+        state_version: Option<u64>,
     ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
         let deadline = Instant::now() + CALLBACK_TIMEOUT;
-        timeout_at(deadline, self.writer.write_step_batch_ref(batch))
-            .await
-            .map_err(callback_timed_out)?
-            .map_err(io::Error::other)?;
+        self.send_frame(
+            WireRequest::StepBatch(Box::new(batch.clone())),
+            state_version,
+        )
+        .await?;
         self.await_callback_reply(deadline).await
     }
 
@@ -185,11 +169,9 @@ impl AsyncHost {
     ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
         let mut query_budget = QUERY_BUDGET;
         loop {
-            let reply = timeout_at(deadline, self.reader.read_reply())
+            let reply = timeout_at(deadline, self.driver.receive())
                 .await
-                .map_err(callback_timed_out)?
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("Strategy host exited during callback"))?;
+                .map_err(callback_timed_out)??;
             match reply {
                 WireReply::StepDone { trades, logs } => return Ok((trades, logs)),
                 WireReply::Failed { message } => return Err(io::Error::other(message)),
@@ -232,28 +214,42 @@ impl AsyncHost {
     }
 
     async fn send_callback(&mut self, frame: WireRequest) -> io::Result<()> {
-        match self.writer.write_request(&frame).await {
-            Ok(()) => Ok(()),
-            Err(failure @ WireError::FrameTooLarge { .. }) => {
-                let next = match frame {
-                    WireRequest::QueryResult { id, .. } => WireRequest::QueryResult {
-                        id,
-                        result: StrategyQueryResult::Error {
-                            error: error(
-                                "response_too_large",
-                                "The strategy query result exceeds the IPC frame size limit",
-                            ),
-                        },
-                    },
-                    _ => return Err(io::Error::other(failure)),
-                };
-                self.writer
-                    .write_request(&next)
-                    .await
-                    .map_err(io::Error::other)
-            }
-            Err(failure) => Err(io::Error::other(failure)),
+        self.send_frame(frame, None).await
+    }
+    async fn send_frame(
+        &mut self,
+        frame: WireRequest,
+        state_version: Option<u64>,
+    ) -> io::Result<()> {
+        if let WireRequest::Start { session, .. } = &frame {
+            self.session = Some(session.clone());
         }
+        let version = state_version.unwrap_or_else(|| self.backend.state_version());
+        let frame = match frame {
+            WireRequest::QueryResult { id, .. } if self.driver.version() != version => {
+                WireRequest::QueryResult {
+                    id,
+                    result: StrategyQueryResult::Error {
+                        error: error(
+                            "state_version_unavailable",
+                            "Strategy snapshot has advanced",
+                        ),
+                    },
+                }
+            }
+            other => other,
+        };
+        if let Err(e) = self.driver.send(frame, self.run_epoch, version) {
+            let _ = self.epoch_gate.compare_exchange(
+                self.run_epoch,
+                self.run_epoch.wrapping_add(1),
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+            self.driver.cancel();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Dispatches Fire-and-Forget trade actions emitted by a callback synchronously.
@@ -263,7 +259,7 @@ impl AsyncHost {
         actions: &[WireTradeAction],
     ) -> Vec<(String, InstrumentId, CommandError)> {
         let mut denials = Vec::new();
-        let session = self.writer.context().session().ok();
+        let session = self.session.as_ref();
         for action in actions {
             let target_id = action
                 .trade
@@ -315,17 +311,8 @@ impl AsyncHost {
     }
 
     pub(super) async fn terminate(&mut self) -> io::Result<()> {
-        if self.child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        timeout(CALLBACK_TIMEOUT, self.child.kill())
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Strategy host termination timed out",
-                )
-            })?
+        self.driver.cancel();
+        Ok(())
     }
 
     async fn graceful_stop(&mut self, logs: &mut Vec<String>) -> io::Result<()> {
@@ -334,19 +321,11 @@ impl AsyncHost {
         let denials = self.dispatch_trades(&stop_trades);
         let (_, finish_logs) = self.callback(WireRequest::FinishStop).await?;
         logs.extend(finish_logs);
-        let exit = timeout(CALLBACK_TIMEOUT, self.child.wait())
+        timeout(CALLBACK_TIMEOUT, &mut self.driver.exit)
             .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Strategy host did not exit after stopping",
-                )
-            })??;
-        if !exit.success() {
-            return Err(io::Error::other(format!(
-                "Strategy host exited unexpectedly ({exit})"
-            )));
-        }
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Strategy thread did not exit"))?
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
         if let Some((_, _, first_err)) = denials.into_iter().next() {
             return Err(io::Error::other(format!(
                 "Strategy stop cancellation failed: {}",

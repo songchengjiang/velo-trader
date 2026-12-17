@@ -2,15 +2,15 @@
 //!
 //! - **Live & Online Paper**: dynamically attaches/detaches [`VeloStrategyBridge`] (`BridgeMode::Live`)
 //!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`, using a lock-free
-//!   [`MarketMailbox`] (`ConflatedMailbox`) + binary `strategy_wire` v3 `StepBatch`/`StepDone` +
+//!   [`MarketMailbox`] (`ConflatedMailbox`) + bounded strategy thread `StepBatch`/`StepDone` +
 //!   Fire-and-Forget trade dispatch.
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`).
 
 mod async_host;
+mod driver;
 mod execution;
 mod live_loop;
-mod process;
 mod registry;
 mod supervisor;
 
@@ -22,7 +22,6 @@ use std::time::Duration;
 pub use registry::SupervisorBackend;
 pub use supervisor::VeloStrategySupervisor;
 
-const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_BUDGET: Duration = Duration::from_secs(5);

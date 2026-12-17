@@ -106,6 +106,7 @@ pub struct LiveNodeContext {
     paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+    state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
     execution_revision: Rc<std::cell::Cell<u64>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
