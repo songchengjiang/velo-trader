@@ -15,10 +15,11 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             SDDL_REVISION_1,
         },
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenUser,
     },
     System::{
-        Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
+        Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, WaitNamedPipeW},
         Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         },
@@ -33,18 +34,21 @@ pub struct LocalListener {
     pipe: NamedPipeServer,
     name: String,
     owner_sid: String,
+    container: Option<String>,
 }
 
 impl LocalListener {
     /// Reserves the environment's first pipe instance for the current user.
     pub fn bind(endpoint: &Endpoint) -> io::Result<Self> {
         let owner_sid = current_sid()?;
-        let name = pipe_name(endpoint, &owner_sid);
-        let pipe = create_pipe(&name, &owner_sid, true)?;
+        let container = app_container_sid()?;
+        let name = pipe_name(endpoint, &owner_sid, container.is_some());
+        let pipe = create_pipe(&name, &owner_sid, container.as_deref(), true)?;
         Ok(Self {
             pipe,
             name,
             owner_sid,
+            container,
         })
     }
 
@@ -55,7 +59,26 @@ impl LocalListener {
             }
             self.pipe.disconnect()?;
         }
-        let next = match create_pipe(&self.name, &self.owner_sid, false) {
+        if self.container.is_some() {
+            let mut pid = 0;
+            // SAFETY: the connected server owns the handle and pid is writable.
+            let ok = unsafe { GetNamedPipeClientProcessId(self.pipe.as_raw_handle(), &mut pid) };
+            let check = if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                verify_user(pid, &self.owner_sid)
+            };
+            if let Err(err) = check {
+                let _ = self.pipe.disconnect();
+                return Err(err);
+            }
+        }
+        let next = match create_pipe(
+            &self.name,
+            &self.owner_sid,
+            self.container.as_deref(),
+            false,
+        ) {
             Ok(next) => next,
             Err(err) => {
                 let _ = self.pipe.disconnect();
@@ -76,7 +99,7 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
     let owner_sid = current_sid()?;
     let (name, deadline) = (
-        pipe_name(endpoint, &owner_sid),
+        pipe_name(endpoint, &owner_sid, app_container_sid()?.is_some()),
         Instant::now() + Duration::from_secs(2),
     );
     loop {
@@ -95,7 +118,11 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
 
 /// Checks whether a listener is currently bound to `endpoint` without consuming a pipe instance.
 pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
-    let name = to_wide_nul(&pipe_name(endpoint, &current_sid()?));
+    let name = to_wide_nul(&pipe_name(
+        endpoint,
+        &current_sid()?,
+        app_container_sid()?.is_some(),
+    ));
     // SAFETY: `name` is a valid nul-terminated UTF-16 pipe path; 1ms avoids blocking on busy pipes.
     if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
         return Ok(true);
@@ -111,7 +138,7 @@ pub async fn endpoint_in_use(endpoint: &Endpoint) -> io::Result<bool> {
 pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
     let owner_sid = current_sid()?;
     let (name, deadline) = (
-        pipe_name(endpoint, &owner_sid),
+        pipe_name(endpoint, &owner_sid, app_container_sid()?.is_some()),
         std::time::Instant::now() + Duration::from_secs(2),
     );
     loop {
@@ -132,17 +159,31 @@ pub fn connect_sync(endpoint: &Endpoint) -> io::Result<SyncLocalClient> {
     }
 }
 
-fn pipe_name(endpoint: &Endpoint, owner_sid: &str) -> String {
+fn pipe_name(endpoint: &Endpoint, owner_sid: &str, container: bool) -> String {
     let mut digest = Sha256::new();
     digest.update(owner_sid.as_bytes());
     digest.update([0]);
     digest.update(endpoint.name().as_bytes());
-    format!(r"\\.\pipe\velo-{:x}", digest.finalize())
+    let prefix = if container {
+        r"\\.\pipe\LOCAL"
+    } else {
+        r"\\.\pipe"
+    };
+    format!(r"{prefix}\velo-{:x}", digest.finalize())
 }
 
-fn create_pipe(name: &str, owner_sid: &str, first: bool) -> io::Result<NamedPipeServer> {
+fn create_pipe(
+    name: &str,
+    owner_sid: &str,
+    container: Option<&str>,
+    first: bool,
+) -> io::Result<NamedPipeServer> {
+    // An AppContainer token also needs the package SID for the second access check.
+    let package = container
+        .map(|sid| format!("(A;;GA;;;{sid})"))
+        .unwrap_or_default();
     let (sddl, mut descriptor) = (
-        to_wide_nul(&format!("D:P(A;;GA;;;{owner_sid})")),
+        to_wide_nul(&format!("D:P(A;;GA;;;{owner_sid}){package}")),
         null_mut(),
     );
     // SAFETY: sddl is a nul-terminated UTF-16 string and descriptor is an out pointer.
@@ -186,7 +227,11 @@ fn verify_server(connection: &impl AsRawHandle, expected_sid: &str) -> io::Resul
     if unsafe { GetNamedPipeServerProcessId(connection.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: OpenProcess accepts the numeric PID returned by GetNamedPipeServerProcessId.
+    verify_user(pid, expected_sid)
+}
+
+fn verify_user(pid: u32, expected_sid: &str) -> io::Result<()> {
+    // SAFETY: OpenProcess accepts the numeric PID returned by the pipe API.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return Err(io::Error::last_os_error());
@@ -202,6 +247,31 @@ fn verify_server(connection: &impl AsRawHandle, expected_sid: &str) -> io::Resul
 }
 
 fn process_sid(process: HANDLE) -> io::Result<String> {
+    let buffer = token_info(process, TokenUser, size_of::<TOKEN_USER>())?;
+    // SAFETY: the successful token query wrote a TOKEN_USER into aligned storage.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+fn app_container_sid() -> io::Result<Option<String>> {
+    // SAFETY: GetCurrentProcess returns a valid pseudo handle.
+    let buffer = token_info(
+        unsafe { GetCurrentProcess() },
+        TokenAppContainerSid,
+        size_of::<TOKEN_APPCONTAINER_INFORMATION>(),
+    )?;
+    // SAFETY: the matching token query initialized the aligned buffer.
+    let info = unsafe { &*buffer.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>() };
+    (!info.TokenAppContainer.is_null())
+        .then(|| sid_string(info.TokenAppContainer))
+        .transpose()
+}
+
+fn token_info(
+    process: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    min: usize,
+) -> io::Result<Vec<usize>> {
     let mut token = null_mut();
     // SAFETY: process is a valid process handle and token is an out pointer.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
@@ -209,16 +279,16 @@ fn process_sid(process: HANDLE) -> io::Result<String> {
     }
     let (token, mut length) = (OwnedHandle(token), 0);
     // SAFETY: a null buffer with length zero requests the size of the information.
-    unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut length) };
-    if length < size_of::<TOKEN_USER>() as u32 {
+    unsafe { GetTokenInformation(token.0, class, null_mut(), 0, &mut length) };
+    if length < min as u32 {
         return Err(io::Error::last_os_error());
     }
     let mut buffer = vec![0_usize; (length as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: buffer is aligned for TOKEN_USER and has at least length writable bytes.
+    // SAFETY: buffer is pointer-aligned and has at least length writable bytes.
     if unsafe {
         GetTokenInformation(
             token.0,
-            TokenUser,
+            class,
             buffer.as_mut_ptr().cast(),
             length,
             &mut length,
@@ -227,13 +297,13 @@ fn process_sid(process: HANDLE) -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the preceding successful call initialized TOKEN_USER and its SID in buffer.
-    let (user, mut sid) = (
-        unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() },
-        null_mut(),
-    );
-    // SAFETY: the token buffer remains valid and sid is an out pointer.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid) } == 0 {
+    Ok(buffer)
+}
+
+fn sid_string(raw: *mut c_void) -> io::Result<String> {
+    let mut sid = null_mut();
+    // SAFETY: raw comes from a live token information buffer and sid is an out pointer.
+    if unsafe { ConvertSidToStringSidW(raw, &mut sid) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let block = LocalBlock(sid.cast());
@@ -260,5 +330,49 @@ struct LocalBlock(*mut c_void);
 impl Drop for LocalBlock {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn current_user_pipe_creation_open_identity_and_successor() {
+        let endpoint = Endpoint::from_raw_name(format!("probe-{}", std::process::id())).unwrap();
+        let sid = current_sid().expect("read process user");
+        let container = app_container_sid().unwrap();
+        let name = pipe_name(&endpoint, &sid, container.is_some());
+        let mut listener = LocalListener::bind(&endpoint).expect("create first local pipe");
+        assert!(
+            LocalListener::bind(&endpoint).is_err(),
+            "duplicated first instance"
+        );
+        assert!(
+            endpoint_in_use(&endpoint)
+                .await
+                .expect("probe listening pipe")
+        );
+        for round in 0..2u8 {
+            let mut client = ClientOptions::new().open(&name).expect("open local pipe");
+            verify_server(&client, &sid).expect("verify server user");
+            assert_eq!(
+                verify_server(&client, "S-1-0-0").unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let mut server = listener.accept().await.expect("create successor pipe");
+            client.write_u8(round).await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), round);
+        }
+        drop(listener);
+        // Tokio releases outstanding overlapped handles on later IOCP turns.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint_in_use(&endpoint).await.unwrap() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("last pipe instance still open");
     }
 }
