@@ -203,7 +203,7 @@ impl LiveNodeContext {
         RecoveryStatus {
             state,
             pending_count: 0,
-            native_unconfirmed_count: 0,
+            native_unconfirmed_count: self.twaps.borrow().unconfirmed_count(),
             orphan_open_order_count: 0,
             account_configured: self.connection_gate.is_some(),
             funding_unsettled: self

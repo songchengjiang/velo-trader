@@ -40,6 +40,10 @@ pub(crate) fn evaluate_command(
 ) -> Result<CommandResult, CommandError> {
     let canonical = result.command.clone().canonicalize();
     match &canonical {
+        Command::Twap { .. }
+        | Command::Query {
+            target: QueryTarget::Twap { .. },
+        } => return Err(unconfigured_account(environment, "use native TWAP")),
         Command::Limit {
             amount,
             price,

@@ -61,7 +61,7 @@ fn with_manual_desk<T>(
 }
 
 impl LiveNodeContext {
-    fn sizing_inputs(
+    pub(super) fn sizing_inputs(
         &self,
         instrument: &InstrumentAny,
         needs_balance: bool,
@@ -148,7 +148,7 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Command::Resume => {
-                if self.is_nuke_in_progress() {
+                if self.nuke_state.blocks_resume() {
                     return Err(CommandError::new(
                         "nuke_in_progress",
                         "Cannot resume opening orders while an emergency nuke task is in progress.",
@@ -197,6 +197,20 @@ impl LiveNodeContext {
         self.require_running()?;
 
         match command {
+            Command::Twap { cmd } => {
+                let symbol = command
+                    .explicit_symbol()
+                    .or(instrument_query)
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            "instrument_required",
+                            "Select a TWAP instrument with -s or use",
+                        )
+                    })?;
+                let instrument = self.resolve_instrument(symbol)?;
+                result.exchange = Some(self.execute_twap(cmd, &instrument).await?);
+                return Ok(result);
+            }
             Command::Cancel { order_id, symbol } => {
                 self.risk_gate.admit_cancel(1)?;
                 let expected = self
@@ -648,6 +662,12 @@ impl LiveNodeContext {
                 let id = self.resolve_opt_instrument(effective)?.map(|i| i.id());
                 result.exchange = Some(ExchangeResult::Fills(
                     self.query_fills(id, None, None).await?,
+                ));
+            }
+            QueryTarget::Twap { twap_id, .. } => {
+                let scope = self.resolve_opt_instrument(effective)?;
+                result.exchange = Some(ExchangeResult::TwapHistory(
+                    self.query_twaps(scope.as_ref(), *twap_id).await?,
                 ));
             }
             QueryTarget::Leverage { .. } => {

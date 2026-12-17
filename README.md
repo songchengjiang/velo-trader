@@ -109,6 +109,25 @@ strat stop <run-id>
 
 支持手工止盈止损挂单（`limit` / `market` 加 `--sl` / `--tp` 或独立 `stop` / `take`）、日内亏损/峰值回撤水位线重置（`risk reset-drawdown`），以及紧急 `nuke`（一键熔断风控、冻结全部策略并批量撤单）或 `nuke --force`（撤单后市价只减仓平仓并回报残留仓位）。Paper 模式加 `--mainnet-data` 可直连主网只读公共盘口。
 
+### 紧急停止
+
+`nuke` 暂停整个账户的新开仓、冻结全部策略，并撤销普通委托、触发单和原生 TWAP。已有仓位会保留。`nuke --force` 在确认撤单并重新核对仓位后，按原归属提交只减仓平仓单。`-s BTC` 只限定撤单和平仓范围，其他品种同样会暂停开仓。
+
+用 `query status` 查看任务状态。`canceling` 表示还在等待撤单确认。`halted_for_manual_review` 时应保持暂停，用 `query orders`、`query twap` 和 `query positions` 复核。TWAP 终止后仍可能出现迟到成交，无法确认归属的仓位需要人工处理。核实后再 `resume`，已冻结的策略不会自动重启。`nuke` 的暂停只在当前会话生效，需要跨重启保持暂停时另行执行 `halt`。
+
+### 原生 TWAP
+
+连接已启用交易的 Hyperliquid 测试网服务后，用 `twap buy` 或 `twap sell` 提交计划。下面的买入命令会实际下测试网订单。查询和撤销请使用回执中的计划编号。
+
+```sh
+./target/debug/velo --environment testnet twap buy '108$' --minutes 5 --randomize -s BTC
+./target/debug/velo --environment testnet query twap -s BTC
+./target/debug/velo --environment testnet query twap <TWAP_ID> -s BTC
+./target/debug/velo --environment testnet twap cancel <TWAP_ID> -s BTC
+```
+
+时长为 5 至 10080 分钟。可传固定数量，或用 `$` 金额按提交时买入卖一价、卖出买一价换算并向下取整，取整后至少 100 美元。永续合约可加 `--reduce-only`。交易所负责切片，实际成交金额随行情变化。暂停开仓、退出 CLI 或关闭服务后，已受理的计划仍可能继续成交。撤销后用 `query twap` 和 `query positions` 核实终态与持仓。普通 `cancel-all` 针对常规委托，紧急 `nuke` 同时检查范围内的原生计划。
+
 ## 性能基准与验证
 
 [架构复核与回归记录](doc/implementation/nautilus-compliance-audit.md)列出了本地通过的用例、尚待验证的场景和规模指标。使用 `python scripts/production_loc.py HEAD --worktree` 可以分别统计提交和当前工作区的生产 Rust 行数。

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readMarket, runTestnet } from "./acceptance-hyperliquid-smoke.mjs";
+import { runTwapTestnet } from "./acceptance-hyperliquid-twap.mjs";
 import { networks, requireOnlineBuild, runMode, Session } from "./acceptance-hyperliquid-testnet.mjs";
 
 const instrument = "BTC-USD-PERP.HYPERLIQUID";
@@ -143,12 +144,31 @@ test("startup diagnostics include the metadata cause only for a failed bootstrap
 test("mainnet cannot activate execution, public quote path needs no wallet", async () => {
   assert.equal(runMode({ environment: "mainnet" }), "read-only");
   assert.throws(() => runMode({ environment: "mainnet", execute: true, case: "all" }), /never sends/);
+  assert.throws(() => runMode({ environment: "mainnet", execute: true, case: "twap" }), /never sends/);
+  assert.throws(() => runMode({ environment: "testnet", case: "twap" }), /requires --execute/);
+  assert.equal(runMode({ environment: "testnet", execute: true, case: "twap" }), "twap");
   assert.throws(() => runMode({ environment: "testnet", execute: true, "read-only": true }), /either/);
   const main = new Session(".", ".", {}, networks.mainnet);
   await assert.rejects(main.start(["--live"]), /Testnet execution only/);
   const f = fixture();
   assert.equal((await readMarket(f.session)).ask, 80001);
   assert.deepEqual(f.commands, ["query instrument"]);
+});
+
+test("TWAP refuses existing plans, positions and ordinary orders before starting a daemon", async () => {
+  for (const [override, error] of [
+    [{ twapHistory: [{ twapId: 1, time: 1, status: { status: "activated" } }] }, /Unrelated active TWAP/],
+    [{ clearinghouseState: { assetPositions: [{ position: { coin: "BTC", szi: "0.01" } }] } }, /flat testnet account/],
+    [{ frontendOpenOrders: [{ oid: 1 }] }, /Unexpected open orders/],
+  ]) {
+    let starts = 0;
+    const venue = {
+      get: async (type) => override[type] ?? (type === "clearinghouseState" ? { assetPositions: [] } : []),
+    };
+    const session = { network: networks.testnet, start: async () => { starts++; } };
+    await assert.rejects(runTwapTestnet({ session, venue }), error);
+    assert.equal(starts, 0);
+  }
 });
 
 test("all checks replacement ID, restart, risk denial, IOC and halted reduction", async () => {

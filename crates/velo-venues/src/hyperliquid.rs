@@ -1,5 +1,9 @@
 //! Direct Hyperliquid adapter bridging `vendor/nautilus-hyperliquid` into `velod`.
 
+mod twap;
+
+pub use twap::{VenueTwap, VenueTwapRequest};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Debug,
@@ -716,13 +720,40 @@ impl HyperliquidAdapter {
         &self,
         instruments: &[InstrumentAny],
     ) -> VenueResult<Vec<VenueOpenOrder>> {
+        self.query_scoped_open_orders(instruments, None).await
+    }
+
+    pub async fn query_scoped_open_orders(
+        &self,
+        instruments: &[InstrumentAny],
+        scope: Option<InstrumentId>,
+    ) -> VenueResult<Vec<VenueOpenOrder>> {
         let handle = self.require_exec_handle()?;
-        let dexes = self.cached_perp_dexs(instruments).await?;
+        // One REST request per builder DEX exhausts the shared budget before an
+        // emergency sweep can finish. Use the same reader as account recovery.
+        // Only actual snapshots count. Backfill every missing DEX over REST.
+        let (mut snapshots, gaps) = if let Some(id) = scope {
+            let inst = instruments
+                .iter()
+                .find(|i| i.id() == id)
+                .ok_or_else(|| invalid_snapshot(format!("Missing instrument {id}")))?;
+            let dex = perp_dex_from_coin(inst.raw_symbol().as_str());
+            (BTreeMap::new(), vec![dex])
+        } else {
+            let dexes = self.refresh_perp_dexs(instruments).await?;
+            let names: Vec<_> = dexes.iter().filter_map(Option::as_deref).collect();
+            let (rows, states) = handle
+                .ws_client
+                .account_snapshots(&handle.account_address, &names)
+                .await;
+            let missing = missing_order_snapshots(dexes, states.into_keys(), &rows);
+            (rows, missing)
+        };
         let by_coin: HashMap<ustr::Ustr, &InstrumentAny> = instruments
             .iter()
             .map(|i| (i.raw_symbol().inner(), i))
             .collect();
-        let results = run_bounded_concurrent(dexes, MAX_DEX_QUERY_CONCURRENCY, |dex| {
+        let results = run_bounded_concurrent(gaps, MAX_DEX_QUERY_CONCURRENCY, |dex| {
             let handle = handle.clone();
             async move {
                 let label = dex.clone().unwrap_or_else(|| "default".to_owned());
@@ -739,9 +770,12 @@ impl HyperliquidAdapter {
             }
         })
         .await;
-        let (mut seen, mut all_orders) = (HashMap::new(), Vec::new());
         for res in results {
             let (dex, payload) = res?;
+            snapshots.insert(dex, payload);
+        }
+        let (mut seen, mut all_orders) = (HashMap::new(), Vec::new());
+        for (dex, payload) in snapshots {
             all_orders.extend(parse_frontend_open_orders(
                 payload,
                 &by_coin,
@@ -749,6 +783,7 @@ impl HyperliquidAdapter {
                 &mut seen,
             )?);
         }
+        all_orders.retain(|order| scope.is_none_or(|id| order.instrument_id == id));
         Ok(all_orders)
     }
 
@@ -928,6 +963,21 @@ fn parse_valid_clearinghouse_state(raw_state: Value) -> Result<ClearinghouseStat
         return Err("clearinghouseState response missing assetPositions array".to_owned());
     }
     serde_json::from_value(raw_state).map_err(|e| format!("Malformed clearinghouseState: {e}"))
+}
+
+fn missing_order_snapshots(
+    directory: Vec<Option<String>>,
+    clearinghouses: impl Iterator<Item = Option<String>>,
+    snapshots: &BTreeMap<Option<String>, Value>,
+) -> Vec<Option<String>> {
+    directory
+        .into_iter()
+        .chain(clearinghouses)
+        .chain([None])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|dex| !snapshots.contains_key(dex))
+        .collect()
 }
 
 fn parse_frontend_open_orders(
@@ -1591,6 +1641,20 @@ mod tests {
                 "spotClearinghouseState:",
                 "userAbstraction:"
             ]
+        );
+    }
+
+    #[test]
+    fn emergency_order_snapshot_backfills_default_missing_and_new_dexes() {
+        let named = |name: &str| Some(name.to_owned());
+        let snapshots = BTreeMap::from([(named("received"), json!([]))]);
+        assert_eq!(
+            missing_order_snapshots(
+                vec![None, named("received"), named("missing")],
+                [None, named("received"), named("new")].into_iter(),
+                &snapshots,
+            ),
+            vec![None, named("missing"), named("new")]
         );
     }
 

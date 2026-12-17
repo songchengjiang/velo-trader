@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use nautilus_model::enums::OrderSide;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,63 @@ fn parse_slippage_bps(input: &str) -> Result<u32, String> {
     Ok(v)
 }
 
+pub const TWAP_MIN_MINUTES: u32 = 5;
+pub const TWAP_MAX_MINUTES: u32 = 10_080;
+
+fn parse_twap_minutes(input: &str) -> Result<u32, String> {
+    let minutes = parse_positive_u32(input)?;
+    if !(TWAP_MIN_MINUTES..=TWAP_MAX_MINUTES).contains(&minutes) {
+        return Err(format!(
+            "TWAP duration must be {TWAP_MIN_MINUTES} to {TWAP_MAX_MINUTES} minutes"
+        ));
+    }
+    Ok(minutes)
+}
+
+fn parse_twap_amount(input: &str) -> Result<Amount, String> {
+    match input.parse()? {
+        Amount::Percent(_) => {
+            Err("TWAP requires a base quantity or a USD amount ending in $".into())
+        }
+        amount => Ok(amount),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+pub struct TwapArgs {
+    /// Total base quantity or USD amount (e.g. 108$) converted to a fixed quantity at submission.
+    #[arg(value_parser = parse_twap_amount)]
+    pub amount: Amount,
+    /// Duration in whole minutes (5 to 10080).
+    #[arg(long, value_parser = parse_twap_minutes)]
+    pub minutes: u32,
+    /// Let Hyperliquid randomize slice sizes.
+    #[arg(long)]
+    pub randomize: bool,
+    /// Only reduce an existing position.
+    #[arg(long)]
+    pub reduce_only: bool,
+    /// Instrument (defaults to the selected instrument).
+    #[arg(long, short = 's')]
+    pub symbol: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Subcommand)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TwapCmd {
+    /// Schedule a native TWAP buy.
+    Buy(TwapArgs),
+    /// Schedule a native TWAP sell.
+    Sell(TwapArgs),
+    /// Stop future slices of a native TWAP. Existing fills remain in the position.
+    Cancel {
+        #[arg(value_parser = parse_pos_uint::<u64>)]
+        twap_id: u64,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
+}
+
 /// Strategy parameter `KEY=VALUE` assignment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParamAssignment {
@@ -283,6 +340,13 @@ pub enum QueryTarget {
     },
     /// Look up one order by venue ID or client order ID.
     Order { order_id: String },
+    /// Show recent native TWAP history, optionally filtered by TWAP ID and symbol.
+    Twap {
+        #[arg(value_parser = parse_pos_uint::<u64>)]
+        twap_id: Option<u64>,
+        #[arg(long, short = 's')]
+        symbol: Option<String>,
+    },
     /// Show recent fills.
     Fills {
         #[arg(long, short = 's')]
@@ -315,6 +379,7 @@ impl QueryTarget {
             } => symbol.as_deref().or(positional.as_deref()),
             Self::Positions { symbol }
             | Self::Orders { symbol }
+            | Self::Twap { symbol, .. }
             | Self::Fills { symbol }
             | Self::Funding { symbol }
             | Self::Leverage { symbol } => symbol.as_deref(),
@@ -454,6 +519,14 @@ pub enum Command {
         symbol: Option<String>,
         #[arg(long)]
         ttl_ms: Option<u64>,
+    },
+    /// Place or cancel a native Hyperliquid TWAP.
+    #[command(
+        after_help = "The exchange schedules slices. Use the TWAP ID to check status or stop future slices.\n\n  twap buy 108$ --minutes 5 -s BTC\n  twap sell 0.01 --minutes 30 --randomize --reduce-only -s BTC\n  query twap [TWAP_ID] [-s SYMBOL]\n  twap cancel <TWAP_ID> -s BTC"
+    )]
+    Twap {
+        #[command(subcommand)]
+        cmd: TwapCmd,
     },
     /// Shorthand for `market buy <AMOUNT>`.
     Buy {
@@ -651,27 +724,47 @@ impl Command {
 
     /// Parses pre-split argv tokens (without leading binary name) into a canonical [`Command`].
     pub fn parse_tokens<S: AsRef<str>>(tokens: &[S]) -> Result<Self, CommandError> {
-        let iter = std::iter::once("velo").chain(tokens.iter().map(AsRef::as_ref));
-        CommandCli::try_parse_from(iter)
+        let mut args: Vec<_> = tokens.iter().map(AsRef::as_ref).collect();
+        // Accept the original native TWAP grammar used by testnet scripts.
+        // Only translate flags directly after the duration, never symbol values.
+        match args.as_slice() {
+            ["cancel", "twap", ..] => args.swap(0, 1),
+            ["twap", "buy" | "sell", _, "over", _, ..] => {
+                args[3] = "--minutes";
+                for flag in &mut args[5..] {
+                    *flag = match *flag {
+                        "randomize" => "--randomize",
+                        "reduce" => "--reduce-only",
+                        _ => break,
+                    };
+                }
+            }
+            _ => {}
+        }
+        CommandCli::try_parse_from(std::iter::once("velo").chain(args))
             .map(|cli| cli.command.canonicalize())
             .map_err(|err| CommandError::new("invalid_command", err.to_string()))
     }
 
-    /// Renders top-level or subcommand `clap` help text.
+    /// Renders top-level or nested `clap` help, e.g. `twap buy`.
     pub fn render_help(topic: Option<&str>) -> Result<String, CommandError> {
-        let mut cmd = CommandCli::command();
-        match topic {
-            Some(topic) => cmd
-                .find_subcommand_mut(topic)
-                .map(|sub| sub.render_help().to_string())
-                .ok_or_else(|| {
+        let mut root = CommandCli::command();
+        root.build();
+        let mut cmd = &mut root;
+        if let Some(topic) = topic {
+            for name in topic.split_ascii_whitespace() {
+                if !cmd.has_subcommands() {
+                    break;
+                }
+                cmd = cmd.find_subcommand_mut(name).ok_or_else(|| {
                     CommandError::new(
                         "unknown_command",
                         format!("Unknown command {topic:?}. Type `help` to list commands."),
                     )
-                }),
-            None => Ok(cmd.render_help().to_string()),
+                })?;
+            }
         }
+        Ok(cmd.render_help().to_string())
     }
 
     /// Returns `true` if this command submits one or more new orders.
@@ -681,6 +774,9 @@ impl Command {
             self,
             Self::Limit { .. }
                 | Self::Market { .. }
+                | Self::Twap {
+                    cmd: TwapCmd::Buy(_) | TwapCmd::Sell(_),
+                }
                 | Self::Buy { .. }
                 | Self::Sell { .. }
                 | Self::Stop { .. }
@@ -709,6 +805,10 @@ impl Command {
             | Self::Strat {
                 cmd: StratCmd::Start { symbol, .. },
             } => symbol.as_deref(),
+            Self::Twap { cmd } => match cmd {
+                TwapCmd::Buy(args) | TwapCmd::Sell(args) => args.symbol.as_deref(),
+                TwapCmd::Cancel { symbol, .. } => symbol.as_deref(),
+            },
             Self::Query { target } => target.symbol(),
             Self::Strat { .. } | Self::Risk { .. } | Self::Halt | Self::Resume => None,
         }
@@ -720,6 +820,7 @@ impl Command {
         match self {
             Self::Limit { .. }
             | Self::Market { .. }
+            | Self::Twap { .. }
             | Self::Buy { .. }
             | Self::Sell { .. }
             | Self::Stop { .. }
@@ -852,6 +953,11 @@ mod tests {
             "use --clear",
             "limit buy 0.01 49500 -t alo --post-only -s BTC --ttl-ms 250",
             "market sell 500$ --slippage-bps 25 --reduce-only -s ETH",
+            "twap buy 108$ --minutes 5 -s BTC",
+            "twap sell 0.01 --minutes 10080 --randomize --reduce-only -s BTC",
+            "twap cancel 42 -s BTC",
+            "query twap",
+            "query twap 42 -s BTC",
             "buy 0.05 -s BTC",
             "sell 25% --reduce-only",
             "stop sell 48000 -a 0.01 --limit 47900 --reduce-only",
@@ -893,5 +999,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn twap_parses_native_actions_and_legacy_syntax() {
+        let buy = Command::parse_repl("twap buy 108$ --minutes 5 -s BTC").unwrap();
+        assert_eq!(
+            buy,
+            Command::Twap {
+                cmd: TwapCmd::Buy(TwapArgs {
+                    amount: Amount::QuoteUsd(Decimal::from(108)),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                    symbol: Some("BTC".into()),
+                }),
+            }
+        );
+        assert!(buy.creates_order() && buy.requires_symbol());
+        assert_eq!(buy.explicit_symbol(), Some("BTC"));
+        let sell = Command::parse_repl("twap sell 1 over 10 randomize reduce").unwrap();
+        assert_eq!(
+            sell,
+            Command::parse_repl("twap sell 1 --minutes 10 --randomize --reduce-only").unwrap()
+        );
+        assert!(sell.creates_order() && sell.requires_symbol());
+        assert_eq!(sell.explicit_symbol(), None);
+
+        let cancel = Command::parse_repl("cancel twap 42 -s ETH").unwrap();
+        assert_eq!(
+            cancel,
+            Command::parse_repl("twap cancel 42 -s ETH").unwrap()
+        );
+        assert!(!cancel.creates_order() && cancel.requires_symbol());
+        assert_eq!(cancel.explicit_symbol(), Some("ETH"));
+        assert!(matches!(
+            Command::parse_repl("cancel 42 -s ETH").unwrap(),
+            Command::Cancel { .. }
+        ));
+        let query = Command::parse_repl("query twap 42 -s BTC").unwrap();
+        assert!(!query.creates_order() && !query.requires_symbol());
+        assert_eq!(query.explicit_symbol(), Some("BTC"));
+        assert!(matches!(
+            query,
+            Command::Query {
+                target: QueryTarget::Twap {
+                    twap_id: Some(42),
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn twap_rejects_invalid_parameters_before_dispatch() {
+        for line in [
+            "twap buy 1",
+            "twap buy 1 --minutes 4",
+            "twap sell 1 over 10081",
+            "twap buy 1 --minutes 5.5",
+            "twap buy 1 into 10",
+            "twap buy 0 --minutes 5",
+            "twap sell 50% over 5 reduce",
+            "twap cancel 0",
+            "cancel twap abc",
+            "query twap 0",
+        ] {
+            assert!(Command::parse_repl(line).is_err(), "{line}");
+        }
     }
 }

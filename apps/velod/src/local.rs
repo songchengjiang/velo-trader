@@ -529,6 +529,7 @@ fn requires_explicit_instrument(command: &Command) -> bool {
         Command::Close { all, .. } => !all,
         Command::Cancel { .. }
         | Command::Amend { .. }
+        | Command::Twap { .. }
         | Command::Market { .. }
         | Command::Buy { .. }
         | Command::Sell { .. }

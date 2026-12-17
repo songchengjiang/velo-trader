@@ -8,7 +8,7 @@ pub use credentials::{AccountProfile, CredentialsStore, VenueCredentials, VenueE
 pub use error::{VenueError, VenueResult};
 pub use hyperliquid::{
     DEFAULT_DMS_TIMEOUT_SECS, HyperliquidAdapter, HyperliquidLiveOptions,
-    HyperliquidLiveRegistration, MIN_DMS_TIMEOUT_SECS,
+    HyperliquidLiveRegistration, MIN_DMS_TIMEOUT_SECS, VenueTwap, VenueTwapRequest,
 };
 pub use nautilus_hyperliquid::{
     common::parse::derive_market_order_limit_price,

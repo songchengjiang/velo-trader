@@ -136,7 +136,7 @@ async fn spawn_mock_http(state: Arc<MockState>) -> (SocketAddr, tokio::task::Joi
                         "spotClearinghouseState" => json!({ "balances": [] }),
                         "userAbstraction" => json!("disabled"),
                         "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                        | "historicalOrders" => json!([]),
+                        | "historicalOrders" | "twapHistory" => json!([]),
                         _ => json!({}),
                     }
                 };

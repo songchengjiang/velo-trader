@@ -248,6 +248,11 @@ impl LiveNodeContext {
         let collection_start = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
         let revision = self.execution_revision.get();
         let private = gates.private_revision();
+        // A plan's terminal event must precede the position snapshot that releases its hold.
+        let twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
+        let initial = initial.filter(|(_, snapshot)| {
+            !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
+        });
         let current = || {
             let state = gates.connection.state();
             let recovered = gates.recovery.state();
@@ -391,6 +396,7 @@ impl LiveNodeContext {
         gates.set_latest_equity_usdc(snapshot.equity);
         self.risk_gate
             .on_equity_at(snapshot.equity, snapshot.account.ts_event.as_millis());
+        self.apply_twap_snapshot(twaps);
         gates.confirm_account_snapshot(generation);
         Ok(())
     }

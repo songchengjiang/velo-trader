@@ -1,5 +1,5 @@
 use crate::{
-    command::{Command, MarginMode},
+    command::{Command, MarginMode, Side},
     strategy::StrategyStatus,
 };
 use nautilus_model::{
@@ -303,8 +303,44 @@ pub enum ExchangeResult {
     PositionDetails(Vec<PositionDetails>),
     MarginSettings(MarginSettings),
     MarginSettingsChange(MarginSettingsChange),
+    TwapPlaced(TwapPlaced),
+    TwapCancel(TwapCancel),
+    TwapHistory(Vec<TwapHistoryEntry>),
     Account(AccountState),
     OrderStatus(Option<OrderStatusReport>),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TwapPlaced {
+    pub twap_id: u64,
+    pub instrument: InstrumentId,
+    pub side: Side,
+    pub size: Decimal,
+    pub minutes: u32,
+    pub randomize: bool,
+    pub reduce_only: bool,
+}
+
+/// The venue acknowledged cancellation. Final executed size comes from history.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TwapCancel {
+    pub twap_id: u64,
+    pub instrument: InstrumentId,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TwapHistoryEntry {
+    pub twap_id: u64,
+    pub coin: String,
+    pub side: Side,
+    pub size: Decimal,
+    pub executed_size: Decimal,
+    pub executed_notional: Decimal,
+    pub minutes: u32,
+    pub randomize: bool,
+    pub reduce_only: bool,
+    pub status: String,
+    pub ts_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

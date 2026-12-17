@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify, parseArgs, parseEnv, stripVTControlCharacters } from "node:util";
 import { readMarket, runTestnet } from "./acceptance-hyperliquid-smoke.mjs";
+import { runTwapTestnet } from "./acceptance-hyperliquid-twap.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exec = promisify(execFile);
@@ -30,7 +31,7 @@ export const networks = {
 const credentialKeys = Object.values(networks).flatMap((network) => network.credentials);
 const market = "BTC-USD-PERP.HYPERLIQUID";
 const closedStatuses = /filled$|cancell?ed$|rejected$/i;
-const twapTerminal = /^(terminated|finished|error|cancell?ed)$/i;
+const twapTerminal = /^(terminated|finished|error|stopped|cancell?ed)$/i;
 const identifier = (value) => {
   const text = String(value ?? "");
   return /^(?:[1-9][0-9]*|0x[0-9a-f]{32})$/i.test(text) ? text : null;
@@ -293,8 +294,8 @@ export function runMode(options) {
   if (options.execute) {
     assert.equal(options.environment, "testnet", "This runner never sends mainnet orders");
     const scenario = options.case ?? "lifecycle";
-    assert(["preflight", "all", "lifecycle", "risk", "roundtrip"].includes(scenario),
-      "Expected --case preflight, lifecycle, risk, roundtrip or all");
+    assert(["preflight", "all", "lifecycle", "risk", "roundtrip", "twap"].includes(scenario),
+      "Expected --case preflight, lifecycle, risk, roundtrip, twap or all");
     return scenario;
   }
   assert(!options.case, "--case requires --execute on testnet");
@@ -394,10 +395,11 @@ async function main() {
       const user = env.HYPERLIQUID_ACCOUNT_ADDRESS;
       assert(/^0x[a-fA-F0-9]{40}$/.test(user), "Invalid testnet account address");
       const venue = {
-        get: (type) => venueInfo(network, JSON.stringify({ type, user }), env),
+        get: (type, params = {}) => venueInfo(network, JSON.stringify({ type, user, ...params }), env),
         order: (id) => queryVenueOrderStatus({ network, user, expectedCoin: "BTC", id, env }),
       };
-      await runTestnet({ session, venue, scenario, emit, guard, dmsTimeout: args["dms-timeout-secs"] });
+      const run = scenario === "twap" ? runTwapTestnet : runTestnet;
+      await run({ session, venue, scenario, emit, guard, dmsTimeout: args["dms-timeout-secs"] });
     } else {
       await session.start();
       emit("public_quote", await readMarket(session));
@@ -786,6 +788,7 @@ async function verifyEvidence() {
   const orderStatus = (id) => queryVenueOrderStatus({ network, user, expectedCoin: coin, id });
 
   const checks = [];
+  let sliceFills;
   const appendOrd = async (role, id, status, quantity) => {
     const row = await orderStatus(id);
     const observed = row?.status ?? "unknown";
@@ -809,7 +812,7 @@ async function verifyEvidence() {
     if (item.stage === "lifecycle" && item.oid && ["passed", "canceled"].includes(item.status)) {
       await appendOrd("limit", item.oid, item.venueStatus ?? "canceled", item.quantity);
     }
-    if (["risk", "advanced", "position", "roundtrip"].includes(item.stage) && item.status === "passed") {
+    if (["risk", "advanced", "position", "roundtrip", "twap_close"].includes(item.stage) && item.status === "passed") {
       for (const order of item.orders ?? []) {
         const row = await orderStatus(order.oid);
         const observed = row?.status ?? "unknown";
@@ -827,9 +830,25 @@ async function verifyEvidence() {
     if (item.stage === "twap" && item.twapId && (item.status === "passed" || twapTerminal.test(item.status))) {
       const seen = (await directTwaps()).find((row) => identifier(row.twap_id) === item.twapId);
       const observed = seen?.status ?? "unknown";
+      let executed = numeric(seen?.executed);
+      if (item.slices) {
+        sliceFills ??= await get("userTwapSliceFills");
+        const fills = sliceFills.filter(r => identifier(r.twapId) === item.twapId).map(r => r.fill);
+        const identities = rows => rows.map(f => [f.oid, f.tid, f.sz, f.px, f.time].join("/")).sort();
+        assert.deepEqual(identities(fills), identities(item.slices), "TWAP slice fills do not match evidence");
+        assert(fills.every(f => f.coin === coin && f.side === item.side));
+        const sliceTotal = Number(fills.reduce((sum, f) => sum + numeric(f.sz), 0).toFixed(9));
+        assert.equal(sliceTotal, numeric(item.executed));
+        assert(sliceTotal <= numeric(seen?.size));
+        if (item.historyExecuted != null) assert.equal(executed, numeric(item.historyExecuted));
+        executed = Math.max(executed, sliceTotal);
+      }
       checks.push({ role: "twap", id: item.twapId, expected: item.venueStatus ?? "terminated",
-        observed, quantity: seen?.size ?? null,
-        matches: /terminat|cancel/i.test(observed) && numeric(seen?.size) === numeric(item.quantity) });
+        observed, quantity: seen?.size ?? null, executed, historyExecuted: seen?.executed, fills: item.slices?.length,
+        matches: observed === (item.venueStatus ?? "terminated") && twapTerminal.test(observed)
+          && numeric(seen?.size) === numeric(item.quantity)
+          && (item.executed == null || (executed === numeric(item.executed)
+            && seen.side === item.side && seen.reduceOnly === item.reduceOnly)) });
     }
     if (item.stage === "position" && item.status === "passed" && item.twap?.twapId) {
       const { twapId, venueStatus, quantity } = item.twap;
@@ -853,7 +872,7 @@ async function verifyEvidence() {
     const history = await get("twapHistory");
     return latestTwaps(history.filter((row) => row.state.coin === coin).map((row) => ({
       twap_id: row.twapId, status: row.status.status, size: row.state.sz, ts_ms: row.time,
-      reduceOnly: row.state.reduceOnly,
+      executed: row.state.executedSz, side: row.state.side, reduceOnly: row.state.reduceOnly,
     })));
   }
   const open = (await get("openOrders")).filter((row) => row.coin === coin).length;
@@ -884,13 +903,14 @@ if (isMainModule) {
     console.log([
       "Hyperliquid BTC perpetual acceptance. Default: public quotes only, no wallet.",
       "  node scripts/acceptance-hyperliquid-testnet.mjs --read-only [--environment testnet|mainnet]",
-      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--case preflight|lifecycle|risk|roundtrip|all]",
+      "  node scripts/acceptance-hyperliquid-testnet.mjs --execute [--case preflight|lifecycle|risk|roundtrip|twap|all]",
       "  node scripts/acceptance-hyperliquid-testnet.mjs --verify-evidence <acceptance.json>",
       "Options: --bin-dir <directory> --env-file <file>",
       "--execute uses a dedicated, flat testnet account. The default lifecycle places a post-only order.",
     "preflight checks recovery, open orders and positions without submitting orders. If enabled, DMS applies to the whole account.",
       "Testnet DMS is off by default (0). Set --dms-timeout-secs >=15 to require venue confirmation.",
       "roundtrip and all also request a BTC IOC fill and a reduce-only close. No mainnet execution.",
+      "twap is separate from all. It executes native 5-minute BTC plans on testnet with a 125 USDC admission limit.",
     ].join("\n"));
   } else {
     try {

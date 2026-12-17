@@ -11,7 +11,7 @@ use velo_command::{
         CloseBatchResult, CommandResult, DaemonExecutionMode, DaemonInfo, ExchangeResult,
         FundingPayment, InstrumentInfo, InstrumentPage, LimitResult, MarginSettings,
         MarketEstimate, MarketProduct, NukeReport, OrderBatchOutcome, OrderBatchResult,
-        PositionDetails, RecoveryStatus, RiskStatus,
+        PositionDetails, RecoveryStatus, RiskStatus, TwapHistoryEntry,
     },
     strategy::StrategyStatus,
 };
@@ -101,6 +101,19 @@ fn write_exchange(out: &mut impl Write, ex: &ExchangeResult) -> io::Result<()> {
         ExchangeResult::Orders(o) => write_orders(out, o),
         ExchangeResult::Order(o) | ExchangeResult::OrderStatus(Some(o)) => write_order(out, o),
         ExchangeResult::OrderStatus(None) => writeln!(out, "Order not found."),
+        ExchangeResult::TwapPlaced(t) => writeln!(
+            out,
+            "accepted twap_id={} | {} {} qty={} | minutes={} randomize={} reduce_only={}",
+            t.twap_id, t.instrument, t.side, t.size, t.minutes, t.randomize, t.reduce_only
+        ),
+        ExchangeResult::TwapCancel(t) => {
+            writeln!(
+                out,
+                "cancel acknowledged twap_id={} | {}",
+                t.twap_id, t.instrument
+            )
+        }
+        ExchangeResult::TwapHistory(rows) => write_twap_history(out, rows),
         ExchangeResult::OrderBatch(b) => write_order_batch(out, b),
         ExchangeResult::Amend(a) => writeln!(
             out,
@@ -263,6 +276,30 @@ fn write_orders(out: &mut impl Write, orders: &[OrderStatusReport]) -> io::Resul
     Ok(())
 }
 
+fn write_twap_history(out: &mut impl Write, rows: &[TwapHistoryEntry]) -> io::Result<()> {
+    if rows.is_empty() {
+        return writeln!(out, "No matching TWAP history.");
+    }
+    for t in rows {
+        writeln!(
+            out,
+            "  twap_id={} | {} {} | {} | filled={}/{} notional={} | minutes={} randomize={} reduce_only={} | ts_ms={}",
+            t.twap_id,
+            t.coin,
+            t.side,
+            t.status,
+            t.executed_size,
+            t.size,
+            t.executed_notional,
+            t.minutes,
+            t.randomize,
+            t.reduce_only,
+            t.ts_ms
+        )?;
+    }
+    Ok(())
+}
+
 fn write_order_batch(out: &mut impl Write, b: &OrderBatchResult) -> io::Result<()> {
     writeln!(
         out,
@@ -368,6 +405,13 @@ fn write_recovery_status(out: &mut impl Write, r: &RecoveryStatus) -> io::Result
         r.state, r.account_configured, r.execution_connected
     )?;
     opt_ln!(out, "last_error", &r.last_error);
+    if r.native_unconfirmed_count > 0 {
+        writeln!(
+            out,
+            "  native_unconfirmed={} | check query twap and query positions before retrying",
+            r.native_unconfirmed_count
+        )?;
+    }
     if r.funding_unsettled {
         writeln!(out, "  funding=unsettled (no settlement source)")?;
     }
@@ -423,18 +467,43 @@ fn write_risk_status(out: &mut impl Write, r: &RiskStatus) -> io::Result<()> {
 }
 
 fn write_nuke_report(out: &mut impl Write, r: &NukeReport) -> io::Result<()> {
+    let canceled = r
+        .canceled_orders
+        .iter()
+        .filter(|o| o.status == "canceled")
+        .count();
+    let closed = r
+        .close_attempts
+        .iter()
+        .filter(|a| a.status == "filled" && a.filled_qty == a.requested_qty)
+        .count();
     writeln!(
         out,
-        "nuke {} | state={:?} | latched={} | canceled={} | closed={} | residuals={}",
+        "nuke {} | state={:?} | latched={} | canceled={}/{} | closed={}/{} | reported_residuals={}",
         r.task_id,
         r.state,
         r.latched,
+        canceled,
         r.canceled_orders.len(),
+        closed,
         r.close_attempts.len(),
         r.residual_positions.len()
     )?;
     for p in &r.frozen_participants {
         writeln!(out, "  frozen {}: {} runs", p.participant, p.frozen_count)?;
+    }
+    for p in &r.residual_positions {
+        writeln!(
+            out,
+            "  residual {} {} qty={} unattributed={}",
+            p.instrument, p.side, p.quantity, p.unattributed
+        )?;
+    }
+    if r.verified_at_ms.is_none() {
+        writeln!(
+            out,
+            "  Unverified. Check query status, query orders, query twap and query positions before resuming."
+        )?;
     }
     for reason in &r.failure_reasons {
         writeln!(out, "  error: {reason}")?;
@@ -470,4 +539,77 @@ fn write_strategy_runs(out: &mut impl Write, runs: &[StrategyStatus]) -> io::Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::identifiers::InstrumentId;
+    use rust_decimal::Decimal;
+    use velo_command::{
+        command::Side,
+        protocol::{TwapCancel, TwapPlaced},
+    };
+
+    use super::*;
+
+    #[test]
+    fn nuke_does_not_count_unconfirmed_actions_as_successes() {
+        let report: NukeReport = serde_json::from_value(serde_json::json!({
+            "task_id":"t", "account_id":"a", "state":"halted_for_manual_review",
+            "force_close_all":true, "latched":true, "created_at_ms":1, "updated_at_ms":2,
+            "scope":{"kind":"all"},
+            "canceled_orders":[{"instrument":"BTC","side":"buy","quantity":"1","filled_qty":"0","status":"cancel_sent"}],
+            "close_attempts":[{"instrument":"BTC","action_id":"c","side":"buy","requested_qty":"1","filled_qty":"0","status":"failed"}],
+            "residual_positions":[{"instrument":"BTC","side":"buy","quantity":"1","unattributed":true}]
+        })).unwrap();
+        let mut out = Vec::new();
+        write_nuke_report(&mut out, &report).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("canceled=0/1 | closed=0/1"));
+        assert!(out.contains("residual BTC buy qty=1 unattributed=true"));
+        assert!(out.contains("Unverified"));
+    }
+
+    #[test]
+    fn twap_output_distinguishes_acknowledgments_from_execution() {
+        let render = |reply| {
+            let mut text = Vec::new();
+            write_exchange(&mut text, &reply).unwrap();
+            String::from_utf8(text).unwrap()
+        };
+        let instrument = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let placed = render(ExchangeResult::TwapPlaced(TwapPlaced {
+            twap_id: 42,
+            instrument,
+            side: Side::Sell,
+            size: Decimal::ONE,
+            minutes: 5,
+            randomize: false,
+            reduce_only: true,
+        }));
+        assert!(placed.contains("accepted twap_id=42"));
+        assert!(placed.contains("sell qty=1"));
+        assert!(placed.contains("reduce_only=true"));
+        let canceled = render(ExchangeResult::TwapCancel(TwapCancel {
+            twap_id: 42,
+            instrument,
+        }));
+        assert!(canceled.contains("cancel acknowledged twap_id=42"));
+        let history = render(ExchangeResult::TwapHistory(vec![TwapHistoryEntry {
+            twap_id: 42,
+            coin: "BTC".into(),
+            side: Side::Sell,
+            size: Decimal::ONE,
+            executed_size: Decimal::new(25, 2),
+            executed_notional: Decimal::from(10000),
+            minutes: 5,
+            randomize: false,
+            reduce_only: true,
+            status: "terminated".into(),
+            ts_ms: 1000,
+        }]));
+        assert!(history.contains("twap_id=42 | BTC sell | terminated | filled=0.25/1"));
+        assert!(history.contains("notional=10000"));
+        assert!(render(ExchangeResult::TwapHistory(vec![])).contains("No matching TWAP"));
+    }
 }

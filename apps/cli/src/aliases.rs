@@ -27,6 +27,7 @@ const RESERVED_NAMES: &[&str] = &[
     "use",
     "limit",
     "market",
+    "twap",
     "buy",
     "sell",
     "cancel",
@@ -358,6 +359,7 @@ mod tests {
         let store = AliasStore { path: path.clone() };
         for definition in [
             "buy buy 20% --symbol etc",
+            "twap query orders",
             "quick buy",
             "quick another-alias",
         ] {

@@ -1,7 +1,7 @@
 //! Session-scoped emergency kill switch.
 //!
 //! Synchronously latches `RiskGate` + `opening_gate`, freezes strategy participants, batch-cancels
-//! all cached + venue open orders, optionally submits `reduce_only` closes, and appends an audit record.
+//! all cached + venue open orders and native TWAPs, optionally submits `reduce_only` closes, and records the result.
 
 use std::{
     cell::{Cell, RefCell},
@@ -38,6 +38,7 @@ use velo_engine_core::{
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
 use velo_storage::{AuditEvent, AuditRecord};
+use velo_venues::{HyperliquidAdapter, VenueTwap};
 
 use crate::live_host::LiveNodeContext;
 
@@ -66,6 +67,7 @@ impl AccountGeneration {
     }
 }
 
+const UNCONFIRMED_TWAP: &str = "TWAP submission in flight or outcome unknown";
 const STALE_ACCOUNT: &str = "account_generation changed or awaiting reconciliation";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -120,6 +122,15 @@ impl NukeManagerState {
     }
     pub(crate) fn is_in_progress(&self) -> bool {
         self.in_progress.get()
+    }
+    pub(crate) fn blocks_resume(&self) -> bool {
+        // The sweep may return before a late ACK. Keep its cancellation handler latched.
+        self.is_in_progress()
+            || self
+                .latest_report
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.latched && r.state == NukeTaskState::Canceling)
     }
     pub(crate) fn defer_removal(&self, id: StrategyId) -> bool {
         if let Some(ids) = self.deferred_removals.borrow_mut().as_mut() {
@@ -230,6 +241,11 @@ impl NukeManagerState {
             return;
         }
         let scope = report.instrument_scope.as_deref().map(InstrumentId::from);
+        if ctx.twap_in_flight() {
+            report.failure_reasons.push(UNCONFIRMED_TWAP.into());
+            report.state = NukeTaskState::HaltedForManualReview;
+            return;
+        }
         if !report.force_close_all
             && report.failure_reasons.is_empty()
             && !report
@@ -382,6 +398,239 @@ impl CancelSweep {
         }
         unresolved
     }
+
+    async fn dispatch_venue(
+        &mut self,
+        ctx: &LiveNodeContext,
+        adapter: &HyperliquidAdapter,
+        instruments: &[InstrumentAny],
+        scope: Option<InstrumentId>,
+        confirmation_deadline: Instant,
+        failure_reasons: &mut Vec<String>,
+    ) {
+        // Reading every DEX can take longer than a cancel ACK. Keep the
+        // original deadline for orders already sent, even during discovery.
+        let read = timeout_at(
+            Instant::now() + VENUE_QUERY_TIMEOUT,
+            adapter.query_scoped_open_orders(instruments, scope),
+        );
+        tokio::pin!(read);
+        let result = tokio::select! {
+            result = &mut read => result,
+            () = tokio::time::sleep_until(confirmation_deadline) => {
+                if self.dispatch(ctx, scope) {
+                    failure_reasons.push("cancel confirmation timed out".into());
+                }
+                read.await
+            }
+        };
+        match result {
+            Ok(Ok(venue_orders)) => {
+                let cancel_deadline = Instant::now() + CANCEL_CONFIRM_WAIT;
+                let inst_map: HashMap<_, _> = instruments.iter().map(|i| (i.id(), i)).collect();
+                if venue_orders.iter().any(|o| {
+                    scope.is_none_or(|id| o.instrument_id == id)
+                        && !inst_map.contains_key(&o.instrument_id)
+                }) {
+                    failure_reasons.push("unresolved instrument in open orders".into());
+                }
+                let futs: Vec<_> = venue_orders
+                    .into_iter()
+                    .filter(|o| {
+                        scope.is_none_or(|id| o.instrument_id == id)
+                            && self.seen_venue_ids.insert((
+                                o.instrument_id,
+                                VenueOrderId::from(o.venue_order_id.as_str()),
+                            ))
+                    })
+                    .filter_map(|o| {
+                        inst_map
+                            .get(&o.instrument_id)
+                            .copied()
+                            .map(|inst| (o, inst))
+                    })
+                    .map(|(o, inst)| async move {
+                        (
+                            o.clone(),
+                            timeout_at(
+                                cancel_deadline,
+                                adapter.cancel_venue_order(inst, &o.venue_order_id),
+                            )
+                            .await,
+                        )
+                    })
+                    .collect();
+                for (o, res) in join_all(futs).await {
+                    let (status, msg) = match res {
+                        Ok(Ok(())) => ("canceled".to_owned(), None),
+                        Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())),
+                        Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())),
+                    };
+                    if let Some(m) = &msg {
+                        failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id));
+                    }
+                    self.orders.push(NukeOrderSummary {
+                        instrument: o.instrument_id.to_string(),
+                        client_order_id: None,
+                        venue_order_id: Some(o.venue_order_id),
+                        cloid: o.cloid,
+                        side: format!("{:?}", o.side).to_lowercase(),
+                        quantity: o.quantity,
+                        filled_qty: o.filled_qty,
+                        status,
+                        message: msg,
+                    });
+                }
+            }
+            Ok(Err(e)) => failure_reasons.push(format!("venue_open_orders_failed: {e}")),
+            Err(_) => failure_reasons.push("venue_open_orders_timeout".to_owned()),
+        }
+    }
+}
+
+// TWAPs are scheduled at the venue and absent from the open-order snapshot.
+// A terminal event stops future scheduling. A slice may still be settling.
+fn confirmed_twap<'a>(plan: &VenueTwap, history: &'a [VenueTwap]) -> Option<&'a VenueTwap> {
+    history.iter().find(|row| {
+        row.twap_id == plan.twap_id
+            && row.coin == plan.coin
+            && row.side == plan.side
+            && row.quantity == plan.quantity
+            && row.reduce_only == plan.reduce_only
+            && row.started_at_ms == plan.started_at_ms
+            && row.updated_at_ms >= plan.updated_at_ms
+            && row.executed_quantity >= plan.executed_quantity
+            && !row.is_active()
+    })
+}
+
+fn missing_twap(
+    tracked: impl IntoIterator<Item = u64>,
+    history: &[VenueTwap],
+    coin: Option<&str>,
+) -> Option<u64> {
+    let visible: HashSet<_> = history
+        .iter()
+        .filter(|row| coin.is_none_or(|c| c == row.coin))
+        .map(|row| row.twap_id)
+        .collect();
+    tracked.into_iter().find(|id| !visible.contains(id))
+}
+
+async fn cancel_twaps(
+    ctx: &LiveNodeContext,
+    adapter: &HyperliquidAdapter,
+    instruments: &[InstrumentAny],
+    scope: Option<InstrumentId>,
+    tracked: Vec<u64>,
+    deadline: Instant,
+    orders: &mut Vec<NukeOrderSummary>,
+) -> Result<(), String> {
+    let scoped_coin = scope
+        .map(|id| {
+            instruments
+                .iter()
+                .find(|i| i.id() == id)
+                .map(Instrument::raw_symbol)
+                .ok_or_else(|| format!("missing TWAP instrument {id}"))
+        })
+        .transpose()?;
+    let in_scope = |row: &VenueTwap| scoped_coin.is_none_or(|coin| coin.as_str() == row.coin);
+    let history = async |with_fills: bool| {
+        timeout_at(deadline, async {
+            if with_fills {
+                adapter.query_twap_progress().await
+            } else {
+                adapter.query_twap_history().await
+            }
+        })
+        .await
+        .map_err(|_| "TWAP history timed out".to_owned())?
+        .map_err(|e| format!("TWAP history unavailable: {e}"))
+    };
+    let initial = history(false).await?;
+    // A successful submission can precede its first history row. Preserve
+    // locally known IDs from both sides of the read, even during recovery.
+    let missing = missing_twap(
+        tracked.into_iter().chain(ctx.tracked_twap_ids(scope)),
+        &initial,
+        scoped_coin.as_ref().map(|c| c.as_str()),
+    );
+    let mut targets = Vec::new();
+    let mut unresolved = None;
+    for row in initial.iter().filter(|t| in_scope(t) && t.is_active()) {
+        let mut matches = instruments
+            .iter()
+            .filter(|i| i.raw_symbol().as_str() == row.coin);
+        if let Some(inst) = matches.next()
+            && matches.next().is_none()
+        {
+            targets.push((row, inst));
+        } else {
+            unresolved = Some(format!(
+                "unresolved market for TWAP {} on {}",
+                row.twap_id, row.coin
+            ));
+        }
+    }
+    if !targets.is_empty() {
+        let requests = targets
+            .iter()
+            .map(|(t, inst)| timeout_at(deadline, adapter.cancel_twap(inst, t.twap_id)));
+        for ((t, inst), result) in targets.iter().zip(join_all(requests).await) {
+            let message = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("TWAP cancellation timed out".to_owned()),
+            };
+            orders.push(NukeOrderSummary {
+                instrument: inst.id().to_string(),
+                client_order_id: None,
+                venue_order_id: Some(format!("twap:{}", t.twap_id)),
+                cloid: None,
+                side: format!("{:?}", t.side).to_ascii_lowercase(),
+                quantity: t.quantity,
+                filled_qty: t.executed_quantity,
+                status: "unconfirmed".into(),
+                message,
+            });
+        }
+        loop {
+            let latest = history(true).await?;
+            let mut pending = None;
+            for ((plan, _), summary) in targets.iter().zip(orders.iter_mut()) {
+                if let Some(row) = confirmed_twap(plan, &latest) {
+                    summary.filled_qty = row.executed_quantity;
+                    summary.status = match row.status.as_str() {
+                        "terminated" => "canceled".into(),
+                        _ => row.status.clone(),
+                    };
+                    summary.message = None;
+                } else {
+                    pending = Some(plan.twap_id);
+                }
+            }
+            let Some(id) = pending else {
+                if let Some(row) = latest.iter().find(|r| in_scope(r) && r.is_active()) {
+                    return Err(format!(
+                        "TWAP {} still active after cancellation",
+                        row.twap_id
+                    ));
+                }
+                break;
+            };
+            let pause = Duration::from_millis(200);
+            if Instant::now() + pause >= deadline {
+                return Err(format!("unconfirmed cancellation of TWAP {id}"));
+            }
+            sleep(pause).await;
+        }
+    }
+    // Still attempt all visible cancels before reporting a missing plan.
+    if let Some(id) = missing {
+        return Err(format!("TWAP {id} not found in scoped venue history"));
+    }
+    unresolved.map_or(Ok(()), Err)
 }
 
 async fn run_kill_switch_inner(
@@ -399,6 +648,9 @@ async fn run_kill_switch_inner(
     ctx.risk_gate
         .set_paused_in_memory(true, Some(&ctx.risk_engine));
 
+    // A pending submission can become visible only after the venue sweep.
+    let twap_pending = ctx.cancel_pending_twap(scope);
+    let tracked_twaps = ctx.tracked_twap_ids(scope);
     let participants = ctx.nuke_state.live_participants();
     let frozen_participants: Vec<NukeParticipantSummary> = join_all(
         participants
@@ -415,7 +667,7 @@ async fn run_kill_switch_inner(
         );
     }
     let mut sweep = CancelSweep::default();
-    // Venue reads and cancellation requests share the same confirmation budget.
+    // Local cancellations and native TWAP cancellations start immediately.
     let cancel_deadline = Instant::now()
         + if force_close {
             CANCEL_CONFIRM_WAIT
@@ -437,66 +689,31 @@ async fn run_kill_switch_inner(
                     .collect(),
             }
         };
-        match timeout_at(cancel_deadline, adapter.query_open_orders(&instruments)).await {
-            Ok(Ok(venue_orders)) => {
-                let inst_map: HashMap<_, _> =
-                    instruments.into_iter().map(|i| (i.id(), i)).collect();
-                if venue_orders.iter().any(|o| {
-                    scope.is_none_or(|id| o.instrument_id == id)
-                        && !inst_map.contains_key(&o.instrument_id)
-                }) {
-                    failure_reasons.push("unresolved instrument in open orders".into());
-                }
-                let futs: Vec<_> = venue_orders
-                    .into_iter()
-                    .filter(|o| {
-                        scope.is_none_or(|id| o.instrument_id == id)
-                            && sweep.seen_venue_ids.insert((
-                                o.instrument_id,
-                                VenueOrderId::from(o.venue_order_id.as_str()),
-                            ))
-                    })
-                    .filter_map(|o| {
-                        inst_map
-                            .get(&o.instrument_id)
-                            .cloned()
-                            .map(|inst| (o, inst, Arc::clone(adapter)))
-                    })
-                    .map(|(o, inst, ad)| async move {
-                        (
-                            o.clone(),
-                            timeout_at(
-                                cancel_deadline,
-                                ad.cancel_venue_order(&inst, &o.venue_order_id),
-                            )
-                            .await,
-                        )
-                    })
-                    .collect();
-                for (o, res) in join_all(futs).await {
-                    let (status, msg) = match res {
-                        Ok(Ok(())) => ("canceled".to_owned(), None),
-                        Ok(Err(e)) => ("failed".to_owned(), Some(e.to_string())),
-                        Err(_) => ("timeout".to_owned(), Some("cancel timed out".to_owned())),
-                    };
-                    if let Some(m) = &msg {
-                        failure_reasons.push(format!("cancel {} failed: {m}", o.venue_order_id));
-                    }
-                    sweep.orders.push(NukeOrderSummary {
-                        instrument: o.instrument_id.to_string(),
-                        client_order_id: None,
-                        venue_order_id: Some(o.venue_order_id),
-                        cloid: o.cloid,
-                        side: format!("{:?}", o.side).to_lowercase(),
-                        quantity: o.quantity,
-                        filled_qty: o.filled_qty,
-                        status,
-                        message: msg,
-                    });
-                }
-            }
-            Ok(Err(e)) => failure_reasons.push(format!("venue_open_orders_failed: {e}")),
-            Err(_) => failure_reasons.push("venue_open_orders_timeout".to_owned()),
+        let mut twap_orders = Vec::new();
+        // Start both sweeps immediately. A slow history read must not delay
+        // cancellation of the other orders, or vice versa.
+        let ((), twap_result) = tokio::join!(
+            sweep.dispatch_venue(
+                ctx,
+                adapter,
+                &instruments,
+                scope,
+                cancel_deadline,
+                &mut failure_reasons
+            ),
+            cancel_twaps(
+                ctx,
+                adapter,
+                &instruments,
+                scope,
+                tracked_twaps,
+                cancel_deadline,
+                &mut twap_orders
+            )
+        );
+        sweep.orders.extend(twap_orders);
+        if let Err(reason) = twap_result {
+            failure_reasons.push(reason);
         }
     }
 
@@ -511,12 +728,20 @@ async fn run_kill_switch_inner(
     let unresolved = loop {
         let pending = sweep.dispatch(ctx, scope);
         if !pending || Instant::now() >= deadline {
-            break pending || (force_close && Instant::now() >= deadline);
+            break pending;
         }
         sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())))
             .await;
     };
-    if unresolved && force_close {
+    if twap_pending || ctx.twap_in_flight() {
+        failure_reasons.push(UNCONFIRMED_TWAP.into());
+    }
+    if unresolved
+        && force_close
+        && !failure_reasons
+            .iter()
+            .any(|r| r == "cancel confirmation timed out")
+    {
         failure_reasons.push("cancel confirmation timed out".into());
     }
     if force_close && failure_reasons.is_empty() {
@@ -525,16 +750,13 @@ async fn run_kill_switch_inner(
             ctx,
             scope,
             generation,
-            cancel_deadline,
+            Instant::now() + VENUE_QUERY_TIMEOUT,
             &mut failure_reasons,
             &mut residual_positions,
         )
         .await;
         if sweep.dispatch(ctx, scope) {
             failure_reasons.push("new order during position verification".into());
-        }
-        if Instant::now() >= cancel_deadline {
-            failure_reasons.push("cancel confirmation timed out".into());
         }
         for (idx, target) in targets.into_iter().enumerate() {
             if !failure_reasons.is_empty() || !generation.current(ctx) {
@@ -642,7 +864,9 @@ async fn run_kill_switch_inner(
         }
     }
 
-    if force_close && failure_reasons.is_empty() {
+    // A fresh empty pre-close snapshot already proves flatness. Re-read
+    // after any close, including a close on just one of several markets.
+    if force_close && !close_attempts.is_empty() && failure_reasons.is_empty() {
         for target in collect_close_targets(
             ctx,
             scope,
@@ -661,6 +885,9 @@ async fn run_kill_switch_inner(
     ctx.nuke_state.finish_removals(ctx, &mut failure_reasons);
     if !generation.current(ctx) && !failure_reasons.iter().any(|e| e == STALE_ACCOUNT) {
         failure_reasons.push(STALE_ACCOUNT.into());
+    }
+    if ctx.twap_in_flight() && !failure_reasons.iter().any(|r| r == UNCONFIRMED_TWAP) {
+        failure_reasons.push(UNCONFIRMED_TWAP.into());
     }
     let mut canceled_orders = sweep.orders;
     let cache = ctx.cache.borrow();
@@ -957,4 +1184,68 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nuke_requires_a_matching_terminal_twap_and_preserves_late_fills() {
+        let active = VenueTwap {
+            twap_id: 17,
+            coin: "BTC".into(),
+            side: OrderSide::Buy,
+            quantity: Decimal::ONE,
+            executed_quantity: Decimal::new(1, 1),
+            executed_notional: Decimal::from(10),
+            reduce_only: false,
+            minutes: 5,
+            randomize: false,
+            started_at_ms: 1_100,
+            updated_at_ms: 2_000,
+            status: "activated".into(),
+        };
+        let terminal = VenueTwap {
+            executed_quantity: Decimal::new(2, 1),
+            executed_notional: Decimal::from(20),
+            status: "terminated".into(),
+            ..active.clone()
+        };
+        assert!(confirmed_twap(&active, &[]).is_none());
+        let history = std::slice::from_ref(&terminal);
+        assert_eq!(missing_twap([17], &[], None), Some(17));
+        assert_eq!(missing_twap([17], history, Some("ETH")), Some(17));
+        assert_eq!(missing_twap([17], history, Some("BTC")), None);
+        assert_eq!(missing_twap([17, 18], history, None), Some(18));
+        let unrelated = [
+            active.clone(),
+            VenueTwap {
+                twap_id: 18,
+                ..terminal.clone()
+            },
+            VenueTwap {
+                coin: "ETH".into(),
+                ..terminal.clone()
+            },
+            VenueTwap {
+                updated_at_ms: 1_000,
+                ..terminal.clone()
+            },
+            VenueTwap {
+                executed_quantity: Decimal::ZERO,
+                ..terminal.clone()
+            },
+            VenueTwap {
+                status: "unknown".into(),
+                ..terminal.clone()
+            },
+        ];
+        assert!(confirmed_twap(&active, &unrelated).is_none());
+        // Activation and termination events may occur in the same second.
+        assert_eq!(
+            confirmed_twap(&active, std::slice::from_ref(&terminal)),
+            Some(&terminal)
+        );
+    }
 }

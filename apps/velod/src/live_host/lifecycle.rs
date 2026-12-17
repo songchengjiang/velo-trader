@@ -397,7 +397,12 @@ fn spawn_ready_watcher(
             }
         }
         if ready_ctx.live_execution_enabled && ready_ctx.adapter.is_some() {
-            tokio::select! { biased; () = wait_watcher_cancel(&mut cancel_rx) => {} () = monitor_live_account(&ready_ctx, changes) => {} }
+            tokio::select! {
+                biased;
+                () = wait_watcher_cancel(&mut cancel_rx) => {}
+                () = monitor_live_account(&ready_ctx, changes) => {}
+                () = ready_ctx.monitor_twaps() => {}
+            }
         } else {
             wait_watcher_cancel(&mut cancel_rx).await;
         }

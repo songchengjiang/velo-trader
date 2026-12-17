@@ -45,6 +45,21 @@ pub enum AuditEvent {
         to_ns: u64,
         state_version: u64,
     },
+    NativeTwap {
+        instrument_id: String,
+        action: String,
+        twap_id: Option<u64>,
+        attempt_id: Option<String>,
+        side: String,
+        qty: String,
+        minutes: u32,
+        randomize: bool,
+        reduce_only: bool,
+    },
+    NativeTwapCancel {
+        instrument_id: String,
+        twap_id: u64,
+    },
     OrderSubmitted {
         client_order_id: String,
         instrument_id: String,

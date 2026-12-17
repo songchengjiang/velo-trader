@@ -445,9 +445,14 @@ fn handle_local_command(line: &str, workdir: Option<&Path>, json: bool) -> io::R
         return Ok(true);
     }
     let tokens = split_repl_args(line).unwrap_or_default();
-    if tokens.first().map(String::as_str) == Some("help") {
-        let topic = tokens.get(1).map(String::as_str);
-        let text = Command::render_help(topic)
+    let help = match tokens.as_slice() {
+        [first, path @ ..] if first == "help" => Some(path),
+        [path @ .., last] if matches!(last.as_str(), "-h" | "--help") => Some(path),
+        _ => None,
+    };
+    if let Some(path) = help {
+        let topic = (!path.is_empty()).then(|| path.join(" "));
+        let text = Command::render_help(topic.as_deref())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
         writeln!(out, "{text}")?;
         if topic.is_none() {

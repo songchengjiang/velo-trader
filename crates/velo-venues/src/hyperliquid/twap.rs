@@ -1,0 +1,456 @@
+//! Exchange-scheduled TWAPs share the execution client's gates and action writer.
+
+use std::{cmp::Reverse, collections::HashMap};
+
+use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_hyperliquid::{
+    common::enums::HyperliquidInfoRequestType,
+    http::{
+        models::{HyperliquidExchangeAction, HyperliquidExchangeTwapRequest},
+        query::{InfoRequest, InfoRequestParams, OpenOrdersParams},
+    },
+    velo::HyperliquidExecutionHandle,
+    websocket::{
+        OrderGuard,
+        messages::{WsTwapHistoryData, WsTwapSliceFillData},
+        parse::parse_ws_twap_history_row,
+    },
+};
+use nautilus_model::{
+    enums::OrderSide,
+    instruments::{Instrument, InstrumentAny},
+    types::Quantity,
+};
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+use super::{HyperliquidAdapter, invalid_snapshot, map_transport_error, post_action_response};
+use crate::{VenueError, VenueResult};
+
+const SUBMIT_UNKNOWN: &str =
+    "No definitive TWAP submission result. Check 'query twap' before retrying.";
+const CANCEL_UNKNOWN: &str =
+    "No definitive TWAP cancellation result. Check 'query twap' before retrying.";
+
+#[derive(Clone, Copy, Debug)]
+pub struct VenueTwapRequest {
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub reduce_only: bool,
+    pub minutes: u32,
+    pub randomize: bool,
+}
+
+/// Latest account history event for an exchange-scheduled TWAP, including unmapped coins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VenueTwap {
+    pub twap_id: u64,
+    pub coin: String,
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub executed_quantity: Decimal,
+    pub executed_notional: Decimal,
+    pub reduce_only: bool,
+    pub minutes: u32,
+    pub randomize: bool,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub status: String,
+}
+
+impl VenueTwap {
+    /// Unknown or newly introduced venue states must continue to reserve exposure.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "terminated" | "finished" | "stopped" | "error"
+        )
+    }
+}
+
+impl HyperliquidAdapter {
+    pub async fn submit_twap(
+        &self,
+        instrument: &InstrumentAny,
+        request: VenueTwapRequest,
+        guard: OrderGuard,
+    ) -> VenueResult<u64> {
+        if instrument.id().venue != self.venue()
+            || !matches!(
+                instrument,
+                InstrumentAny::CryptoPerpetual(_) | InstrumentAny::CurrencyPair(_)
+            )
+            || (request.reduce_only && !matches!(instrument, InstrumentAny::CryptoPerpetual(_)))
+        {
+            return Err(VenueError::invalid_input(
+                "unsupported_market",
+                "TWAP requires a Hyperliquid perpetual or spot market. Reduce-only requires a perpetual.",
+            ));
+        }
+        if !(5..=10_080).contains(&request.minutes) {
+            return Err(VenueError::invalid_input(
+                "invalid_order",
+                "TWAP duration must be 5 to 10080 whole minutes",
+            ));
+        }
+        let qty = Quantity::from_decimal_dp(request.quantity, instrument.size_precision())
+            .and_then(|q| instrument.try_normalize_qty(q))
+            .map_err(|e| VenueError::invalid_input("invalid_order", e.to_string()))?;
+        if !qty.is_positive() || qty.as_decimal() != request.quantity {
+            return Err(VenueError::invalid_input(
+                "invalid_order",
+                "TWAP quantity must be positive and on the instrument's size grid",
+            ));
+        }
+        let handle = self.require_exec_handle()?;
+        let action = HyperliquidExchangeAction::TwapPlace {
+            twap: HyperliquidExchangeTwapRequest {
+                asset: Self::asset_index(&handle, instrument)?,
+                is_buy: request.side == OrderSide::Buy,
+                size: request.quantity.normalize(),
+                reduce_only: request.reduce_only,
+                minutes: request.minutes,
+                randomize: request.randomize,
+            },
+        };
+        let response = post_action_response(
+            handle
+                .post_extension_action_with_pre_send_guard(&action, Some(guard))
+                .await,
+            "twapOrder",
+            "twap_order_rejected",
+            "twap_order_outcome_unknown",
+            SUBMIT_UNKNOWN,
+        )?;
+        submitted_id(&response["data"]["status"])
+    }
+
+    /// A cancellation acknowledgement does not establish final executed quantity.
+    pub async fn cancel_twap(&self, instrument: &InstrumentAny, twap_id: u64) -> VenueResult<()> {
+        if twap_id == 0 || instrument.id().venue != self.venue() {
+            return Err(VenueError::invalid_input(
+                "invalid_order",
+                "Expected a Hyperliquid instrument and positive TWAP ID",
+            ));
+        }
+        let handle = self.require_exec_handle()?;
+        let action = HyperliquidExchangeAction::TwapCancel {
+            asset: Self::asset_index(&handle, instrument)?,
+            twap_id,
+        };
+        let response = post_action_response(
+            handle.post_extension_action(&action).await,
+            "twapCancel",
+            "twap_cancel_rejected",
+            "twap_cancel_outcome_unknown",
+            CANCEL_UNKNOWN,
+        )?;
+        let status = &response["data"]["status"];
+        if status == "success" {
+            return Ok(());
+        }
+        if let Some(reason) = status["error"].as_str().filter(|s| !s.is_empty()) {
+            return Err(VenueError::rejected("twap_cancel_rejected", reason));
+        }
+        Err(VenueError::outcome_unknown(
+            "twap_cancel_outcome_unknown",
+            CANCEL_UNKNOWN,
+        ))
+    }
+
+    /// Account-wide, including HIP-3 markets. Return one row per plan, newest first.
+    pub async fn query_twap_history(&self) -> VenueResult<Vec<VenueTwap>> {
+        query_history(&self.require_exec_handle()?).await
+    }
+
+    /// A slice can fill even after the terminal history event. Both sources
+    /// overlap, and recent slices alone may omit earlier executions.
+    pub async fn query_twap_progress(&self) -> VenueResult<Vec<VenueTwap>> {
+        let handle = self.require_exec_handle()?;
+        let mut history = query_history(&handle).await?;
+        if history.iter().any(|t| t.executed_quantity < t.quantity) {
+            let response =
+                query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;
+            update_progress(&mut history, response)?;
+        }
+        Ok(history)
+    }
+}
+
+async fn query_history(handle: &HyperliquidExecutionHandle) -> VenueResult<Vec<VenueTwap>> {
+    let response = query_account(handle, HyperliquidInfoRequestType::TwapHistory).await?;
+    latest_twaps(response, &handle.account_address)
+}
+
+async fn query_account(
+    handle: &HyperliquidExecutionHandle,
+    request_type: HyperliquidInfoRequestType,
+) -> VenueResult<Value> {
+    let request = InfoRequest {
+        request_type,
+        params: InfoRequestParams::OpenOrders(OpenOrdersParams {
+            user: handle.account_address.clone(),
+            dex: None,
+        }),
+    };
+    handle
+        .send_info_request_raw(&request)
+        .await
+        .map_err(map_transport_error)
+}
+
+fn submitted_id(status: &Value) -> VenueResult<u64> {
+    if let Some(reason) = status["error"].as_str().filter(|s| !s.is_empty())
+        && status.get("running").is_none()
+    {
+        return Err(VenueError::rejected("twap_order_rejected", reason));
+    }
+    if status.get("error").is_none()
+        && let Some(id) = status["running"]["twapId"].as_u64().filter(|&id| id > 0)
+    {
+        return Ok(id);
+    }
+    Err(VenueError::outcome_unknown(
+        "twap_order_outcome_unknown",
+        SUBMIT_UNKNOWN,
+    ))
+}
+
+fn latest_twaps(response: Value, user: &str) -> VenueResult<Vec<VenueTwap>> {
+    let rows: Vec<WsTwapHistoryData> = serde_json::from_value(response)
+        .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP history"))?;
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let mut latest = HashMap::<u64, VenueTwap>::new();
+    for row in rows {
+        if !row.state.user.eq_ignore_ascii_case(user) {
+            return Err(invalid_snapshot("TWAP history for a different account"));
+        }
+        let id = row
+            .twap_id
+            .filter(|&id| id > 0)
+            .ok_or_else(|| invalid_snapshot("Missing or invalid TWAP ID"))?;
+        // Hyperliquid reports event time in seconds and state.timestamp in milliseconds.
+        let event = parse_ws_twap_history_row(&row, user, true, None, now)
+            .map_err(|_| invalid_snapshot("Invalid TWAP timestamp"))?;
+        if event.coin.is_empty()
+            || event.size <= Decimal::ZERO
+            || event.executed_size < Decimal::ZERO
+            || event.executed_size > event.size
+            || event.executed_notional < Decimal::ZERO
+        {
+            return Err(invalid_snapshot("Invalid TWAP market or quantities"));
+        }
+        let next = VenueTwap {
+            twap_id: id,
+            coin: event.coin,
+            side: event.side,
+            quantity: event.size,
+            executed_quantity: event.executed_size,
+            executed_notional: event.executed_notional,
+            reduce_only: event.reduce_only,
+            minutes: event.minutes,
+            randomize: event.randomize,
+            started_at_ms: event.state_timestamp.as_millis(),
+            updated_at_ms: event.ts_event.as_millis(),
+            status: event.status.to_string(),
+        };
+        if let Some(prev) = latest.get(&id) {
+            if prev.coin != next.coin
+                || prev.side != next.side
+                || prev.quantity != next.quantity
+                || prev.reduce_only != next.reduce_only
+            {
+                return Err(invalid_snapshot("Conflicting TWAP history for the same ID"));
+            }
+            // An immediate cancellation can land in the same second as activation.
+            let key = |t: &VenueTwap| (t.updated_at_ms, !t.is_active(), t.executed_quantity);
+            if key(prev) >= key(&next) {
+                continue;
+            }
+        }
+        latest.insert(id, next);
+    }
+    let mut result: Vec<_> = latest.into_values().collect();
+    result.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
+    Ok(result)
+}
+
+fn update_progress(history: &mut [VenueTwap], response: Value) -> VenueResult<()> {
+    let fills: Vec<WsTwapSliceFillData> = serde_json::from_value(response)
+        .map_err(|_| invalid_snapshot("Malformed Hyperliquid TWAP slice fills"))?;
+    let mut seen = HashMap::new();
+    let mut by_plan = HashMap::<_, Vec<_>>::new();
+    for slice in &fills {
+        by_plan.entry(slice.twap_id).or_default().push(slice);
+    }
+    for plan in history.iter_mut() {
+        let Some(slices) = by_plan.get(&plan.twap_id) else {
+            continue;
+        };
+        let (mut quantity, mut notional, mut last) = (Decimal::ZERO, Decimal::ZERO, 0);
+        for slice in slices {
+            let fill = &slice.fill;
+            if fill.coin.as_str() != plan.coin
+                || OrderSide::from(fill.side) != plan.side
+                || fill.sz <= Decimal::ZERO
+                || fill.px <= Decimal::ZERO
+            {
+                return Err(invalid_snapshot("Invalid or mismatched TWAP slice fill"));
+            }
+            // Match the adapter's numeric fill identity. Split fills can share a tid.
+            let key = (
+                slice.twap_id,
+                fill.hash.as_str(),
+                fill.oid,
+                fill.px,
+                fill.sz,
+                fill.time,
+                fill.start_position,
+            );
+            if let Some(previous) = seen.insert(key, fill.tid) {
+                if previous != fill.tid {
+                    return Err(invalid_snapshot("Conflicting duplicate TWAP slice fill"));
+                }
+                continue;
+            }
+            quantity = quantity
+                .checked_add(fill.sz)
+                .filter(|&q| q <= plan.quantity)
+                .ok_or_else(|| invalid_snapshot("TWAP fills exceed order quantity"))?;
+            notional = fill
+                .px
+                .checked_mul(fill.sz)
+                .and_then(|n| notional.checked_add(n))
+                .ok_or_else(|| invalid_snapshot("TWAP fill notional overflow"))?;
+            last = last.max(fill.time);
+        }
+        // The two snapshots overlap. Never add slice totals to reported execution.
+        if quantity > plan.executed_quantity {
+            plan.executed_quantity = quantity;
+            plan.executed_notional = notional;
+            plan.updated_at_ms = plan.updated_at_ms.max(last);
+        }
+    }
+    history.sort_unstable_by_key(|t| Reverse((t.updated_at_ms, t.twap_id)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn event(id: u64, status: &str) -> Value {
+        json!({
+            "twapId": id, "time": 1_700_000_000_u64, "status": {"status": status},
+            "state": {
+                "coin": "dex:ABC", "user": "0xabc", "side": "A", "sz": "0.01",
+                "executedSz": "0.0", "executedNtl": "0.0", "minutes": 5,
+                "reduceOnly": true, "randomize": false, "timestamp": 1_700_000_000_123_u64
+            }
+        })
+    }
+
+    #[test]
+    fn twap_history_prefers_terminal_on_same_second_and_preserves_unknown_markets() {
+        let start = event(7, "activated");
+        let mut stop = event(7, "terminated");
+        stop["state"]["executedSz"] = json!("0.001");
+        stop["state"]["executedNtl"] = json!("43.25");
+        let mut pending = event(8, "newVenueState");
+        pending["time"] = json!(1_700_000_001_u64);
+        for pair in [[&start, &stop], [&stop, &start]] {
+            let rows = latest_twaps(json!([pair[0], pending, pair[1]]), "0xAbC").unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].twap_id, 8);
+            assert!(rows[0].is_active());
+            let finished = &rows[1];
+            assert!(!finished.is_active());
+            assert_eq!(finished.coin, "dex:ABC");
+            assert_eq!(finished.side, OrderSide::Sell);
+            assert_eq!(finished.started_at_ms, 1_700_000_000_123);
+            assert_eq!(finished.updated_at_ms, 1_700_000_000_000);
+            assert_eq!(finished.executed_quantity, Decimal::new(1, 3));
+            assert_eq!(finished.executed_notional, Decimal::new(4325, 2));
+        }
+    }
+
+    #[test]
+    fn twap_history_fails_closed_on_wrong_account_missing_id_or_inconsistent_rows() {
+        let start = event(5, "activated");
+        assert!(latest_twaps(json!([start]), "0xdef").is_err());
+        let mut missing = start.clone();
+        missing["twapId"] = Value::Null;
+        assert!(latest_twaps(json!([missing]), "0xabc").is_err());
+        let mut wrong_market = event(5, "finished");
+        wrong_market["state"]["coin"] = json!("BTC");
+        assert!(latest_twaps(json!([start, wrong_market]), "0xabc").is_err());
+    }
+
+    #[test]
+    fn twap_progress_counts_late_fills_once_without_reopening_a_terminated_plan() {
+        let mut history = latest_twaps(
+            json!([event(4, "activated"), event(5, "terminated")]),
+            "0xabc",
+        )
+        .unwrap();
+        let slice = |id, tid| {
+            json!({
+                "twapId":id, "fill":{
+                    "coin":"dex:ABC","px":"43000","sz":"0.001","side":"A",
+                    "time":1_700_000_001_100_u64,"startPosition":"0.01","dir":"Close Long",
+                    "closedPnl":"0","hash":"0xabc","oid":900,"crossed":true,"fee":"0.02",
+                    "tid":tid,"feeToken":"USDC"
+                }
+            })
+        };
+        let mut split = slice(4, 1);
+        split["fill"]["startPosition"] = json!("0.009");
+        let mut late = slice(5, 3);
+        late["fill"]["time"] = json!(1_700_000_001_050_u64);
+        update_progress(
+            &mut history,
+            json!([slice(4, 1), split, slice(4, 1), late, late]),
+        )
+        .unwrap();
+        assert_eq!(history[0].twap_id, 4);
+        assert_eq!(history[0].executed_quantity, Decimal::new(2, 3));
+        assert_eq!(history[0].executed_notional, Decimal::new(86, 0));
+        assert_eq!(history[0].updated_at_ms, 1_700_000_001_100);
+        assert!(!history[1].is_active());
+        assert_eq!(history[1].status, "terminated");
+        assert_eq!(history[1].executed_quantity, Decimal::new(1, 3));
+        assert_eq!(history[1].executed_notional, Decimal::from(43));
+        assert_eq!(history[1].updated_at_ms, 1_700_000_001_050);
+        let expected = history.clone();
+        update_progress(&mut history, json!([slice(4, 2)])).unwrap();
+        assert_eq!(history, expected);
+        let mut bad = slice(4, 1);
+        bad["fill"]["coin"] = json!("ETH");
+        assert!(update_progress(&mut history, json!([bad])).is_err());
+    }
+
+    #[test]
+    fn twap_submission_distinguishes_explicit_rejection_from_ambiguous_receipt() {
+        assert_eq!(submitted_id(&json!({"running":{"twapId":7}})).unwrap(), 7);
+        assert_eq!(
+            submitted_id(&json!({"error":"too small"}))
+                .unwrap_err()
+                .code(),
+            "twap_order_rejected"
+        );
+        for status in [
+            json!({"running":{"twapId":7},"error":"unexpected"}),
+            json!({"running":{"twapId":0}}),
+            json!({"running":{}}),
+            Value::Null,
+        ] {
+            assert_eq!(
+                submitted_id(&status).unwrap_err().code(),
+                "twap_order_outcome_unknown"
+            );
+        }
+    }
+}

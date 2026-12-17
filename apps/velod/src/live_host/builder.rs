@@ -248,6 +248,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         paper_manual_quotes: args.paper_manual_quotes,
         paper_funding_unsettled: None,
         reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+        twaps: Rc::default(),
         clock: kernel.clock(),
         execution_revision: Rc::default(),
         last_reconcile_error: Rc::new(RefCell::new(None)),

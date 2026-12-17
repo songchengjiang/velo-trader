@@ -10,6 +10,7 @@ mod reconciliation;
 mod strategy;
 #[cfg(test)]
 mod tests;
+mod twap;
 
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -107,6 +108,7 @@ pub struct LiveNodeContext {
     paper_manual_quotes: bool,
     paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
+    twaps: Rc<RefCell<twap::TwapBook>>,
     clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
     state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
     execution_revision: Rc<std::cell::Cell<u64>>,

@@ -72,6 +72,27 @@ impl Cli {
 }
 
 #[test]
+fn twap_help_is_available_without_a_daemon() {
+    let cli = Cli::new("twap-help");
+    for (args, expected) in [
+        (&["help", "twap"][..], "query twap"),
+        (&["twap", "buy", "--help"], "--minutes"),
+        (&["twap", "buy", "108$", "--help"], "--randomize"),
+        (&["help", "twap", "sell"], "--reduce-only"),
+        (&["twap", "cancel", "-h"], "TWAP_ID"),
+        (&["query", "twap", "--help"], "TWAP_ID"),
+    ] {
+        let output = cli.run(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(expected),
+            "{output:?}"
+        );
+    }
+    assert!(!cli.root.path().join("data").exists());
+}
+
+#[test]
 fn managed_command_never_launches_a_replacement_daemon() {
     let cli = Cli::new("managed-command");
     let output = cli.run(&["--no-autostart", "--environment", "testnet", "query status"]);

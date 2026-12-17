@@ -1943,6 +1943,26 @@ impl VeloRiskGuard {
         }
     }
 
+    /// Restore a venue-scheduled order which has no ordinary order in Cache.
+    /// Existing exposure must count even when the current limits would reject a new order.
+    pub fn restore_native_reservation(&self, order: &ProposedRiskOrder) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.ledger.reserve.insert_open_order(
+            order.client_order_id,
+            OpenOrderEntry {
+                instrument_id: order.instrument_id,
+                strategy_id: None,
+                side: order.side,
+                price: order.price,
+                remaining_qty: order.quantity,
+                notional: effective_notional(order),
+                reduce_only: order.reduce_only,
+                is_resting_limit: false,
+            },
+        );
+        self.publish_change();
+    }
+
     /// An order created on another client has no local pre-trade reservation.
     /// Never overwrite an existing (possibly amended) reservation on an ACK.
     pub fn observe_accepted_order(&self, order: &OrderAny) -> Result<(), String> {

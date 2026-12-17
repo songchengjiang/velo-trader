@@ -314,6 +314,30 @@ async fn spawn_mock_info_server(frontend_orders_payload: Option<Value>) -> Strin
                         }),
                         "spotClearinghouseState" => json!({"balances": []}),
                         "frontendOpenOrders" => frontend_orders,
+                        "twapHistory" => {
+                            assert_eq!(
+                                parsed,
+                                json!({"type":"twapHistory", "user":TEST_ACCOUNT_ADDR})
+                            );
+                            json!([{
+                                "twapId":42, "time":1_700_000_000_u64, "status":{"status":"activated"},
+                                "state":{"user":TEST_ACCOUNT_ADDR, "coin":"BTC", "side":"A", "sz":"0.012",
+                                    "executedSz":"0.0", "executedNtl":"0.0", "reduceOnly":true,
+                                    "minutes":5, "randomize":true, "timestamp":1_700_000_000_123_u64}
+                            }])
+                        }
+                        "userTwapSliceFills" => {
+                            assert_eq!(
+                                parsed,
+                                json!({"type":"userTwapSliceFills", "user":TEST_ACCOUNT_ADDR})
+                            );
+                            json!([{"twapId":42, "fill":{
+                                "coin":"BTC","px":"50000","sz":"0.003","side":"A",
+                                "time":1_700_000_002_123_u64,"startPosition":"0.012","dir":"Close Long",
+                                "closedPnl":"0","hash":"0xabc","oid":900,"crossed":true,"fee":"0.02",
+                                "tid":700,"feeToken":"USDC"
+                            }}])
+                        }
                         "activeAssetData" => json!({
                             "user": TEST_ACCOUNT_ADDR,
                             "coin": "BTC",
@@ -657,6 +681,114 @@ async fn opening_lease_cannot_survive_a_reconciled_connection_change() {
     timeout(Duration::from_secs(1), single.invalidated())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn native_twap_honors_pre_send_guard_and_cancels_during_recovery() {
+    use velo_venues::{OrderDenial, OrderGate, OrderGuard, VenueTwapRequest};
+
+    let http_url = spawn_mock_info_server(None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let post = next_ws_post(&mut socket).await;
+        assert_eq!(
+            post["request"]["payload"]["action"],
+            json!({"type":"twapOrder", "twap":{"a":0,"b":false,"s":"0.012","r":true,"m":5,"t":true}})
+        );
+        send_post_ok(
+            &mut socket,
+            &post["id"],
+            json!({
+                "type":"twapOrder", "data":{"status":{"running":{"twapId":42}}}
+            }),
+        )
+        .await;
+        let cancel = next_ws_post(&mut socket).await;
+        assert_eq!(
+            cancel["request"]["payload"]["action"],
+            json!({"type":"twapCancel","a":0,"t":42})
+        );
+        send_post_ok(
+            &mut socket,
+            &cancel["id"],
+            json!({
+                "type":"twapCancel", "data":{"status":"success"}
+            }),
+        )
+        .await;
+        let _ = timeout(Duration::from_secs(2), socket.next()).await;
+    });
+
+    let mut h = build_connected_harness(ws_url, http_url, 8, 5, true, None).await;
+    let btc = btc_perp_instrument();
+    let params = VenueTwapRequest {
+        side: OrderSide::Sell,
+        quantity: "0.012".parse().unwrap(),
+        reduce_only: true,
+        minutes: 5,
+        randomize: true,
+    };
+    h.gates.opening.close();
+    let gate = OrderGate::new(OrderDenial::QuoteStale);
+    gate.open(gate.state().generation);
+    let expired = OrderGuard::acquire([gate.clone()]).unwrap();
+    gate.close();
+    let err = h
+        .adapter
+        .submit_twap(&btc, params, expired)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "risk_price_guard");
+
+    for invalid in [
+        VenueTwapRequest {
+            minutes: 4,
+            ..params
+        },
+        VenueTwapRequest {
+            minutes: 10_081,
+            ..params
+        },
+        VenueTwapRequest {
+            quantity: "0.0121".parse().unwrap(),
+            ..params
+        },
+    ] {
+        let guard = h.gates.acquire_order_guard(false).unwrap();
+        assert_eq!(
+            h.adapter
+                .submit_twap(&btc, invalid, guard)
+                .await
+                .unwrap_err()
+                .code(),
+            "invalid_order"
+        );
+    }
+    let guard = h.gates.acquire_order_guard(false).unwrap();
+    let id = h.adapter.submit_twap(&btc, params, guard).await.unwrap();
+    assert_eq!(id, 42);
+    let rows = h.adapter.query_twap_history().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].twap_id, id);
+    assert!(rows[0].is_active() && rows[0].randomize && rows[0].reduce_only);
+    assert!(rows[0].executed_quantity.is_zero());
+    let progress = h.adapter.query_twap_progress().await.unwrap();
+    assert_eq!(
+        progress[0].executed_quantity,
+        rust_decimal::Decimal::new(3, 3)
+    );
+    assert_eq!(
+        progress[0].executed_notional,
+        rust_decimal::Decimal::new(150, 0)
+    );
+    h.gates.mark_recovering();
+    h.adapter.cancel_twap(&btc, id).await.unwrap();
+    h.client.disconnect().await.unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -1225,6 +1357,14 @@ async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
             }),
         )
         .await;
+        let cancel = next_ws_post(&mut socket).await;
+        seen_tx.send(cancel.clone()).await.unwrap();
+        send_post_ok(
+            &mut socket,
+            &cancel["id"],
+            json!({"type": "cancel", "data": {"statuses": ["success"]}}),
+        )
+        .await;
         let _ = timeout(Duration::from_secs(2), socket.next()).await;
     });
 
@@ -1385,6 +1525,32 @@ async fn submit_order_list_native_normal_tpsl_sends_atomic_wire_grouping() {
         "SL child must be reduce-only: {orders:?}"
     );
     assert_eq!(orders[2]["t"]["trigger"]["tpsl"], "sl", "{orders:?}");
+
+    h.client
+        .cancel_order(CancelOrder::new(
+            tid,
+            None,
+            sid,
+            btc.id(),
+            cid_entry,
+            Some(VenueOrderId::from("801")),
+            UUID4::new(),
+            UnixNanos::from(2),
+            None,
+            None,
+        ))
+        .unwrap();
+    let cancel = timeout(Duration::from_secs(3), seen_rx.recv())
+        .await
+        .expect("timed out waiting for parent cancellation")
+        .unwrap();
+    let action = &cancel["request"]["payload"]["action"];
+    assert_eq!(action["type"], "cancelByCloid", "{cancel}");
+    assert_eq!(action["cancels"][0]["cloid"], orders[0]["c"], "{cancel}");
+    assert!(
+        action.get("f").is_none(),
+        "resting normalTpsl parents require a regular cancel: {action}"
+    );
 
     h.client.disconnect().await.unwrap();
     server.await.unwrap();

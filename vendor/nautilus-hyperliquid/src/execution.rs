@@ -2519,14 +2519,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let instrument_id = cmd.instrument_id;
         let venue_order_id = cmd.venue_order_id;
         let symbol = cmd.instrument_id.symbol.inner();
-        let fast = can_fast_cancel_order(
-            self.core
-                .cache()
-                .order(&client_order_id)
-                .as_ref()
-                .map(|order| order.order_type()),
-        )
-        .then_some(true);
+        let fast = self
+            .core
+            .cache()
+            .order(&client_order_id)
+            .as_deref()
+            .is_some_and(can_fast_cancel_order)
+            .then_some(true);
         let entry = CancelEntry {
             command_id: cmd.command_id,
             strategy_id,
@@ -2674,7 +2673,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 client_order_id: o.client_order_id(),
                 venue_order_id: o.venue_order_id(),
                 symbol,
-                fast: can_fast_cancel_order(Some(o.order_type())),
+                fast: can_fast_cancel_order(o),
             })
             .collect();
 
@@ -2787,12 +2786,10 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 client_order_id: c.client_order_id,
                 venue_order_id: c.venue_order_id,
                 symbol: c.instrument_id.symbol.inner(),
-                fast: can_fast_cancel_order(
-                    cache
-                        .order(&c.client_order_id)
-                        .as_ref()
-                        .map(|order| order.order_type()),
-                ),
+                fast: cache
+                    .order(&c.client_order_id)
+                    .as_deref()
+                    .is_some_and(can_fast_cancel_order),
             })
             .collect();
 
@@ -5943,8 +5940,15 @@ pub fn validate_order_for_hyperliquid(order: &OrderAny) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn can_fast_cancel_order(order_type: Option<OrderType>) -> bool {
-    matches!(order_type, Some(OrderType::Market | OrderType::Limit))
+fn can_fast_cancel_order(order: &OrderAny) -> bool {
+    // Hyperliquid rejects fast cancels for resting normalTpsl parents. Recovered
+    // orders can look like standalone limits when the venue omits their links.
+    let init = order.init_event();
+    matches!(init.order_type, OrderType::Market | OrderType::Limit)
+        && !init.reconciliation
+        && init.contingency_type.is_none()
+        && init.linked_order_ids.is_none()
+        && init.parent_order_id.is_none()
 }
 
 fn cancel_status_count_mismatch_reason(
@@ -6145,7 +6149,7 @@ fn spawn_active_sibling_cancel(
             asset: sibling.request.asset,
             cloid,
         }],
-        fast: can_fast_cancel_order(Some(sibling.order.order_type())).then_some(true),
+        fast: can_fast_cancel_order(&sibling.order).then_some(true),
     };
     let emitter = emitter.clone();
     let ws_client = ws_client.clone();
@@ -7762,15 +7766,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case::market(Some(OrderType::Market), true)]
-    #[case::limit(Some(OrderType::Limit), true)]
-    #[case::stop_market(Some(OrderType::StopMarket), false)]
-    #[case::unknown(None, false)]
-    fn test_can_fast_cancel_order_only_allows_plain_order_types(
-        #[case] order_type: Option<OrderType>,
+    #[case::limit(limit_order("L", false, None, None, None), true)]
+    #[case::stop(stop_order("S", true, None, None, None), false)]
+    #[case::parent(
+        limit_order("P", false, Some(ContingencyType::Oto), Some(vec!["TP", "SL"]), None),
+        false,
+    )]
+    #[case::child(limit_order("TP", true, None, None, Some("P")), false)]
+    #[case::linked(limit_order("L", false, None, Some(vec!["SL"]), None), false)]
+    fn test_can_fast_cancel_order(#[case] order: OrderAny, #[case] expected: bool) {
+        assert_eq!(can_fast_cancel_order(&order), expected);
+    }
+
+    #[rstest]
+    #[case::market(OrderType::Market, false, true)]
+    #[case::reconciled_limit(OrderType::Limit, true, false)]
+    fn test_fast_cancel_without_links(
+        #[case] order_type: OrderType,
+        #[case] reconciliation: bool,
         #[case] expected: bool,
     ) {
-        assert_eq!(can_fast_cancel_order(order_type), expected);
+        let mut init = limit_order("P", false, None, None, None)
+            .init_event()
+            .clone();
+        init.reconciliation = reconciliation;
+        init.order_type = order_type;
+        if order_type == OrderType::Market {
+            init.price = None;
+            init.time_in_force = TimeInForce::Ioc;
+        }
+        let order = OrderAny::from_events(vec![OrderEventAny::Initialized(init)]).unwrap();
+        assert_eq!(can_fast_cancel_order(&order), expected);
     }
 
     #[rstest]

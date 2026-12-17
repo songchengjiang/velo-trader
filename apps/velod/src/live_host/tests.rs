@@ -704,6 +704,16 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             );
             assert_eq!(report.state, NukeTaskState::Canceling);
             assert_eq!(report.canceled_orders[0].status, "awaiting_ack");
+            let assert_resume_blocked = async || {
+                let err = ctx
+                    .execute_manual_command(&Command::Resume, None)
+                    .await
+                    .expect_err("resume must not disable late cancellation");
+                assert_eq!(err.code, "nuke_in_progress");
+                assert!(ctx.risk_gate.is_paused());
+                assert!(ctx.latest_nuke_report().unwrap().latched);
+            };
+            assert_resume_blocked().await;
             let now = get_atomic_clock_realtime().get_time_ns();
             let ack = nautilus_model::events::OrderAccepted::new(
                 ctx.trader_id,
@@ -730,6 +740,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
                 Some("707")
             );
             assert!(latest.verified_at_ms.is_none());
+            assert_resume_blocked().await;
             let canceled = nautilus_model::events::OrderCanceled::new(
                 ctx.trader_id,
                 strategy_id,
@@ -752,6 +763,11 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             assert_eq!(done.state, NukeTaskState::CompletedLatched);
             assert!(done.verified_at_ms.is_some());
             assert_eq!(done.canceled_orders[0].status, "canceled");
+            ctx.execute_manual_command(&Command::Resume, None)
+                .await
+                .unwrap();
+            assert!(!ctx.risk_gate.is_paused());
+            assert!(!ctx.latest_nuke_report().unwrap().latched);
             Ok(())
         })
         .await
