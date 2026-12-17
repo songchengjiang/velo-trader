@@ -108,6 +108,24 @@ fn subscribe_order_audit_and_equity(
                 }));
             }
             OrderEventAny::Accepted(e) => {
+                if ctx_fill.live_execution_enabled
+                    && e.account_id == acct_id
+                    && e.instrument_id.venue == ctx_fill.primary_venue
+                    && let Some(adapter) = ctx_fill.adapter.as_ref()
+                {
+                    let result = cache
+                        .borrow()
+                        .order(&e.client_order_id)
+                        .ok_or_else(|| format!("Missing accepted order {}", e.client_order_id))
+                        .and_then(|order| risk.observe_accepted_order(&order));
+                    if let Err(reason) = result {
+                        risk.set_reconcile_blocking(true);
+                        *ctx_fill.last_reconcile_error.borrow_mut() = Some(reason);
+                        if let Some(handle) = adapter.execution_handle() {
+                            handle.gates.account_activity.notify_one();
+                        }
+                    }
+                }
                 ctx_fill.nuke_state.cancel_late_ack(
                     &ctx_fill,
                     e.strategy_id,
@@ -389,7 +407,11 @@ async fn monitor_live_account(
         return;
     };
     let mut backoff = Duration::from_millis(200);
+    let Some(handle) = ctx.adapter.as_ref().and_then(|a| a.execution_handle()) else {
+        return;
+    };
     let (mut pending_reconnect_sync, mut retry_at) = (false, Instant::now());
+    let mut verify_at = None;
     while ctx.is_running() {
         tokio::select! {
             biased;
@@ -402,9 +424,24 @@ async fn monitor_live_account(
                     retry_at = Instant::now();
                 }
             }
+            () = handle.gates.account_activity.notified(), if !pending_reconnect_sync && verify_at.is_none() => {
+                // Allow private fills and account messages to arrive in either order.
+                verify_at = Some(Instant::now() + Duration::from_millis(200));
+            }
+            () = tokio::time::sleep_until(verify_at.unwrap_or_else(Instant::now)), if verify_at.is_some() => {
+                verify_at = None;
+                if !pending_reconnect_sync && gate.state().ready
+                    && (ctx.risk_gate.reconcile_blocking() || handle.gates.take_position_discrepancy(&ctx.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
+                    ctx.risk_gate.set_reconcile_blocking(true);
+                    ctx.risk_gate.sync_to_risk_engine(&ctx.risk_engine);
+                    pending_reconnect_sync = true;
+                    backoff = Duration::from_millis(200);
+                    retry_at = Instant::now();
+                }
+            }
             () = tokio::time::sleep_until(retry_at), if pending_reconnect_sync && gate.state().ready => {
                 if !ctx.is_running() { break; }
-                if ctx.is_nuke_in_progress() || ctx.reconcile_account_recovery().await.is_err() {
+                if ctx.is_nuke_in_progress() || ctx.reconcile_account_recovery_if_needed().await.is_err() {
                     retry_at = Instant::now() + backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(3));
                 } else {

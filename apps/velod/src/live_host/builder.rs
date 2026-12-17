@@ -241,6 +241,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         live_execution_enabled: args.live_execution_enabled,
         paper_manual_quotes: args.paper_manual_quotes,
         reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
+        clock: kernel.clock(),
         execution_revision: Rc::default(),
         last_reconcile_error: Rc::new(RefCell::new(None)),
         nuke_state: Rc::new(crate::nuke_manager::NukeManagerState::new()),

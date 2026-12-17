@@ -3317,7 +3317,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 connection.ready,
                 "Disconnected before startup reconciliation"
             );
-            let (mass, _, _) = self
+            let revision = self.velo_gates.private_revision();
+            let snapshot = self
                 .http_client
                 .current_execution_snapshot(&account_address, &self.ws_client, self.core.client_id)
                 .await?;
@@ -3326,8 +3327,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 current.ready && current.generation == connection.generation,
                 "Connection changed during startup reconciliation"
             );
+            let mass = snapshot.mass.clone();
             self.velo_gates
-                .record_startup_snapshot(connection.generation, &mass);
+                .record_startup_snapshot(connection.generation, revision, snapshot);
             return Ok(Some(mass));
         }
 
@@ -4179,8 +4181,8 @@ impl HyperliquidExecutionClient {
                 match event {
                     Some(msg) => match msg {
                         NautilusWsMessage::ExecutionReports(reports) => {
-                            if source == ReportSource::Account && !reports.is_empty() {
-                                velo_gates.account_activity.notify_one();
+                            if !reports.is_empty() {
+                                velo_gates.note_execution();
                             }
                             for mut report in reports {
                                 let (instrument_id, oid) = match &report {
@@ -4403,6 +4405,9 @@ impl HyperliquidExecutionClient {
                         }
                         NautilusWsMessage::ClearinghouseState(data) => {
                             let state = data.clearinghouse_state;
+                            if data.dex.as_deref().is_none_or(str::is_empty) {
+                                velo_gates.note_positions(&state);
+                            }
                             emit_account_state(
                                 &emitter,
                                 &velo_gates,

@@ -6,15 +6,18 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus};
+use nautilus_model::{
+    data::MarkPriceUpdate, identifiers::ClientId, reports::ExecutionMassStatus, types::Price,
+};
 
 use super::{
     AHashSet, ClearinghouseState, HYPERLIQUID_VENUE, HyperliquidHttpClient,
-    HyperliquidOrderStatusEnum, HyperliquidProductType, Instrument, SpotClearinghouseState,
-    WsBasicOrderData, parse_order_status_report_from_basic, perp_dex_from_activity_coin,
+    HyperliquidOrderStatusEnum, HyperliquidProductType, Instrument, WsBasicOrderData,
+    parse_order_status_report_from_basic, perp_dex_from_activity_coin,
 };
 use crate::{
-    http::parse::parse_asset_position_status_report, websocket::client::HyperliquidWebSocketClient,
+    http::parse::parse_asset_position_status_report, velo::AccountSnapshot,
+    websocket::client::HyperliquidWebSocketClient,
 };
 
 impl HyperliquidHttpClient {
@@ -25,11 +28,7 @@ impl HyperliquidHttpClient {
         user: &str,
         ws: &HyperliquidWebSocketClient,
         client_id: ClientId,
-    ) -> anyhow::Result<(
-        ExecutionMassStatus,
-        ClearinghouseState,
-        SpotClearinghouseState,
-    )> {
+    ) -> anyhow::Result<AccountSnapshot> {
         let account = self.account_id.context("Account ID not set")?;
         let ts = self.clock.get_time_ns();
         let (directory, default_orders, spot) = tokio::try_join!(
@@ -139,6 +138,7 @@ impl HyperliquidHttpClient {
         }
 
         let mut positions = Vec::new();
+        let mut marks = Vec::new();
         let mut instruments = AHashSet::new();
         let mut default_state = None;
         for (dex, raw) in states {
@@ -163,6 +163,18 @@ impl HyperliquidHttpClient {
                 positions.push(parse_asset_position_status_report(
                     row, &inst, account, ts, ts,
                 )?);
+                // Use the value and size from the same response, never the entry
+                // price or an extra REST request per position.
+                let p = &row.position;
+                if !p.szi.is_zero() {
+                    let px = p
+                        .position_value
+                        .checked_div(p.szi.abs())
+                        .context("Invalid position value")?;
+                    let price = Price::from_decimal_dp(px, inst.price_precision())?;
+                    ensure!(price.raw() > 0, "Missing mark for {coin}");
+                    marks.push(MarkPriceUpdate::new(inst.id(), price, ts, ts));
+                }
             }
             if dex.is_none() {
                 default_state = Some(state);
@@ -181,10 +193,20 @@ impl HyperliquidHttpClient {
         mass.set_report_window(Some(ts), true);
         mass.add_order_reports(reports);
         mass.add_position_reports(positions);
-        Ok((
+        let mode = self.info_user_abstraction(user).await?;
+        let (balances, equity) = Self::account_from_snapshot(
+            account,
+            ts,
+            &default_state.context("Missing default clearinghouse")?,
+            &spot,
+            mode,
+        )?;
+        ensure!(!balances.balances.is_empty(), "Missing account balances");
+        Ok(AccountSnapshot {
             mass,
-            default_state.context("Missing default clearinghouse")?,
-            spot,
-        ))
+            account: balances,
+            equity: equity.context("Missing account equity")?,
+            marks,
+        })
     }
 }

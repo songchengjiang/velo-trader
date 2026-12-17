@@ -182,6 +182,7 @@ pub struct HyperliquidWebSocketClient {
     rate_limits: Arc<WebSocketRateLimits>,
     client_id: u64,
     connection_permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+    account_reader: Arc<tokio::sync::Mutex<Option<snapshots::AccountReader>>>,
     post_timeout: Duration,
     task_handle: Arc<SharedTaskSlot<()>>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
@@ -225,6 +226,7 @@ impl Clone for HyperliquidWebSocketClient {
             rate_limits: Arc::clone(&self.rate_limits),
             client_id: self.client_id,
             connection_permit: Arc::clone(&self.connection_permit),
+            account_reader: Arc::clone(&self.account_reader),
             post_timeout: self.post_timeout,
             task_handle: Arc::clone(&self.task_handle),
             connect_lock: Arc::clone(&self.connect_lock),
@@ -307,6 +309,7 @@ impl HyperliquidWebSocketClient {
             rate_limits,
             client_id: NEXT_WEBSOCKET_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             connection_permit: Arc::new(Mutex::new(None)),
+            account_reader: Arc::default(),
             post_timeout: HTTP_TIMEOUT,
             cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
             out_rx: None,
@@ -789,6 +792,10 @@ impl HyperliquidWebSocketClient {
             control.deregister();
         }
         self.signal.store(true, Ordering::Relaxed);
+        // A read in progress owns the socket until it finishes or is canceled.
+        if let Ok(mut reader) = self.account_reader.try_lock() {
+            reader.take();
+        }
 
         if let Err(e) = self.cmd_tx.read().await.send(HandlerCommand::Disconnect) {
             log::debug!(

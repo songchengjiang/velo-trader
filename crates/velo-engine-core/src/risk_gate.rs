@@ -78,6 +78,43 @@ pub struct OpenOrderSnapshot {
     pub is_resting_limit: bool,
 }
 
+impl OpenOrderSnapshot {
+    fn from_order(o: &OrderAny) -> Option<Self> {
+        let remaining_qty = o.leaves_qty().as_decimal().abs();
+        if remaining_qty.is_zero() || o.is_closed() {
+            return None;
+        }
+        Some(Self {
+            client_order_id: o.client_order_id(),
+            instrument_id: o.instrument_id(),
+            strategy_id: Some(o.strategy_id()),
+            side: o.order_side(),
+            price: o
+                .price()
+                .or_else(|| o.trigger_price())
+                .unwrap_or_else(|| Price::from("0")),
+            remaining_qty,
+            reduce_only: o.is_reduce_only(),
+            is_resting_limit: o.price().is_some()
+                && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
+        })
+    }
+
+    fn entry(&self) -> OpenOrderEntry {
+        let remaining_qty = self.remaining_qty.abs();
+        OpenOrderEntry {
+            instrument_id: self.instrument_id,
+            strategy_id: self.strategy_id,
+            side: self.side,
+            price: self.price,
+            remaining_qty,
+            notional: remaining_qty * self.price.as_decimal(),
+            reduce_only: self.reduce_only,
+            is_resting_limit: self.is_resting_limit,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpeningPriceCheck {
     pub instrument_id: InstrumentId,
@@ -1846,21 +1883,36 @@ impl RiskAdmissionGate {
                 inner.publish_amend(&o.client_order_id);
                 continue;
             }
-            inner.ledger.insert_open_order(
-                o.client_order_id,
-                OpenOrderEntry {
-                    instrument_id: o.instrument_id,
-                    strategy_id: o.strategy_id,
-                    side: o.side,
-                    price: o.price,
-                    remaining_qty: rem,
-                    notional: rem * o.price.as_decimal(),
-                    reduce_only: o.reduce_only,
-                    is_resting_limit: o.is_resting_limit,
-                },
-            );
+            inner.ledger.insert_open_order(o.client_order_id, o.entry());
         }
     }
+
+    /// An order created on another client has no local pre-trade reservation.
+    /// Never overwrite an existing (possibly amended) reservation on an ACK.
+    pub fn observe_accepted_order(&self, order: &OrderAny) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner
+            .ledger
+            .open_order_notional
+            .contains_key(&order.client_order_id())
+        {
+            return Ok(());
+        }
+        if let Some(mut row) = OpenOrderSnapshot::from_order(order) {
+            row.strategy_id = None;
+            if !row.reduce_only && row.price.raw() <= 0 {
+                return Err(format!(
+                    "Missing price for external order {}",
+                    row.client_order_id
+                ));
+            }
+            inner
+                .ledger
+                .insert_open_order(row.client_order_id, row.entry());
+        }
+        Ok(())
+    }
+
     pub fn sync_from_cache(&self, cache: &Cache) {
         self.sync_cached_exposure(cache, None, None)
             .expect("unscoped cache sync has no live account preconditions");
@@ -1916,27 +1968,7 @@ impl RiskAdmissionGate {
         let open_orders: Vec<_> = cache
             .orders_open_refs(venue, None, None, account, None)
             .into_iter()
-            .filter_map(|o| {
-                let remaining_qty = o.leaves_qty().as_decimal().abs();
-                if remaining_qty.is_zero() {
-                    return None;
-                }
-                let price = o
-                    .price()
-                    .or_else(|| o.trigger_price())
-                    .unwrap_or_else(|| Price::from("0"));
-                Some(OpenOrderSnapshot {
-                    client_order_id: o.client_order_id(),
-                    instrument_id: o.instrument_id(),
-                    strategy_id: Some(o.strategy_id()),
-                    side: o.order_side(),
-                    price,
-                    remaining_qty,
-                    reduce_only: o.is_reduce_only(),
-                    is_resting_limit: o.price().is_some()
-                        && !matches!(o.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok),
-                })
-            })
+            .filter_map(|order| OpenOrderSnapshot::from_order(&order))
             .collect();
         if account.is_some() {
             if positions

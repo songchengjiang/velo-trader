@@ -1397,6 +1397,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_rounds_reuse_one_connection_and_drain_old_data_before_resubscribe() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = build_test_adapter(
+            "http://127.0.0.1:1/info",
+            &format!("ws://{}/ws", ws.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+            for round in 1..=2 {
+                for method in ["subscribe", "unsubscribe"] {
+                    for _ in 0..2 {
+                        let msg = socket.next().await.unwrap().unwrap();
+                        let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                        assert_eq!(req["method"], method);
+                        let sub = &req["subscription"];
+                        let user = &sub["user"];
+                        let frame = if method == "unsubscribe" {
+                            // A late order update is not a new subscription snapshot.
+                            let late = json!({"channel":"openOrders","data":{
+                                "user":user,"dex":"d0","orders":[{"oid":999}]}});
+                            socket.send(Message::text(late.to_string())).await.unwrap();
+                            json!({"channel":"subscriptionResponse","data":req})
+                        } else if sub["type"] == "openOrders" {
+                            json!({"channel":"openOrders","data":{
+                                "user":user,"dex":"d0","orders":[{"oid":round}]}})
+                        } else {
+                            json!({"channel":"allDexsClearinghouseState","data":{
+                                "user":user,"clearinghouseStates":[["",{"time":round}]]}})
+                        };
+                        socket.send(Message::text(frame.to_string())).await.unwrap();
+                    }
+                }
+            }
+        });
+        let handle = adapter.execution_handle().unwrap();
+        for round in 1..=2 {
+            let client = handle.ws_client.clone();
+            let (orders, states) = timeout(
+                Duration::from_secs(3),
+                client.account_snapshots(&handle.account_address, &["d0"]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(orders[&Some("d0".to_string())][0]["oid"], round);
+            assert_eq!(states[&None]["time"], round);
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn recovery_queries_only_account_snapshots_and_backfills_only_missing_dexes() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -1460,13 +1513,13 @@ mod tests {
                 assert_eq!(user, &handle.account_address);
                 let frame = match sub["type"].as_str().unwrap() {
                     "allDexsClearinghouseState" => {
-                        let mut states = vec![
-                            json!(["",{"assetPositions":[{"type":"oneWay","position":{
-                                "coin":"BTC","szi":"0.01","entryPx":"100","positionValue":"1","marginUsed":"1",
-                                "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":1},
-                                "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
-                            }}]}]),
-                        ];
+                        let mut states = vec![json!(["",{"crossMarginSummary":{
+                            "accountValue":"100","totalRawUsd":"100","totalMarginUsed":"1","totalNtlPos":"1"
+                        },"withdrawable":"99","assetPositions":[{"type":"oneWay","position":{
+                            "coin":"BTC","szi":"0.01","entryPx":"100","positionValue":"1","marginUsed":"1",
+                            "unrealizedPnl":"0","returnOnEquity":"0","leverage":{"type":"cross","value":1},
+                            "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                        }}]}])];
                         states.extend(
                             (0..NAMED)
                                 .filter(|&i| i != 2)
@@ -1496,13 +1549,19 @@ mod tests {
             socket.close(None).await.unwrap();
         });
         let handle = adapter.execution_handle().unwrap();
-        let (mass, _, _) = timeout(
+        let snapshot = timeout(
             Duration::from_secs(10),
             handle.reconnect_snapshot(nautilus_model::identifiers::ClientId::from("HYPERLIQUID")),
         )
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(snapshot.marks.len(), 1);
+        assert_eq!(snapshot.marks[0].value.as_decimal(), Decimal::from(100));
+        assert_eq!(snapshot.equity, Decimal::from(100));
+        assert_eq!(snapshot.account.balances.len(), 1);
+        assert_eq!(snapshot.account.ts_event, snapshot.mass.ts_init);
+        let mass = snapshot.mass;
         assert_eq!(mass.order_reports().len(), 1);
         assert_eq!(
             mass.order_reports()

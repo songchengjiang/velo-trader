@@ -301,7 +301,10 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 struct MockLiveState {
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
+    missing_order: AtomicUsize,
+    status_reads: AtomicUsize,
     history_reads: AtomicUsize,
+    current_qty: std::sync::Mutex<Option<&'static str>>,
 }
 
 async fn spawn_minimal_mock_http(
@@ -414,11 +417,11 @@ async fn spawn_minimal_mock_http(
                         "spotMetaAndAssetCtxs" => json!([{ "universe": [], "tokens": [] }, []]),
                         "perpDexs" => json!([null]),
                         "clearinghouseState" => json!({
-                            "assetPositions": match btc_position {
+                            "assetPositions": match *state.current_qty.lock().unwrap() {
                                 None | Some("0") => json!([]),
                                 Some(qty) => json!([{"type":"oneWay", "position":{
                                     "coin":"BTC", "szi":qty, "entryPx":"50000",
-                                    "positionValue": if qty == "0.001" { "50" } else { "100" },
+                                    "positionValue": if qty.trim_start_matches('-') == "0.001" { "50" } else { "100" },
                                     "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
                                     "leverage":{"type":"cross","value":5},
                                     "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
@@ -472,6 +475,24 @@ async fn spawn_minimal_mock_http(
                             "time":1700000001000u64,"startPosition":"0.001","dir":"Close Long",
                             "closedPnl":"0","hash":"0xabc","crossed":true,"fee":"0.01","feeToken":"USDC"
                         }]),
+                        "orderStatus" => {
+                            assert_eq!(req_json["oid"], 43);
+                            state.status_reads.fetch_add(1, Ordering::Relaxed);
+                            if state.missing_order.load(Ordering::Acquire) == 2 {
+                                json!({"status":"order","order":{
+                                    "order":{"coin":"BTC","side":"B","limitPx":"49000","sz":"0.001",
+                                        "oid":43,"timestamp":1700000002000u64,"origSz":"0.002","tif":"Gtc","orderType":"Limit"},
+                                    "status":"canceled","statusTimestamp":1700000003000u64
+                                }})
+                            } else {
+                                json!({"status":"unknownOid"})
+                            }
+                        }
+                        "frontendOpenOrders"
+                            if state.missing_order.load(Ordering::Acquire) != 0 =>
+                        {
+                            json!([])
+                        }
                         "frontendOpenOrders" if partial_order || btc_position == Some("0.002") => {
                             json!([{
                                 "coin":"BTC","side":"B","limitPx":"49000","sz":"0.001",
@@ -957,7 +978,10 @@ async fn mock_live_host(
     let state = Arc::new(MockLiveState {
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),
+        missing_order: AtomicUsize::new(0),
+        status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
+        current_qty: std::sync::Mutex::new(btc_position),
     });
     let (http_addr, http_task) =
         spawn_minimal_mock_http(btc_position, partial_order, state.clone()).await;
@@ -1043,6 +1067,16 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                     assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("43")));
                     assert_eq!(order.leaves_qty().as_decimal(), Decimal::new(1, 3));
                     assert_eq!(!order.filled_qty().is_zero(), partial);
+                    // The same native order can be discovered by a private ACK
+                    // before the next recovery. Reserve leaves only, exactly once.
+                    let observer = RiskAdmissionGate::in_memory();
+                    observer.observe_accepted_order(order).unwrap();
+                    observer.observe_accepted_order(order).unwrap();
+                    assert_eq!(observer.status().open_orders_count, 1);
+                    assert_eq!(observer.status().total_open_notional, Decimal::from(49));
+                    observer.on_order_canceled(&order.client_order_id());
+                    assert_eq!(observer.status().open_orders_count, 0);
+                    assert_eq!(observer.status().total_open_notional, Decimal::ZERO);
                 }
                 assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
                 assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
@@ -1089,10 +1123,133 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             .await
             .expect("reconnect did not release account reads");
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 2);
+            let (first, second) = tokio::join!(
+                ctx.reconcile_account_recovery(),
+                ctx.reconcile_account_recovery()
+            );
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 3);
             assert_eq!(
                 ctx.risk_gate.status().total_open_notional,
                 Decimal::from(49)
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_pause() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(5), async {
+                while !gates.recovery.state().ready {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            ctx.risk_gate
+                .set_paused_in_memory(true, Some(&ctx.risk_engine));
+            gates.mark_disconnected();
+            state.missing_order.store(1, Ordering::Release);
+            gates.mark_connected();
+            gates.mark_recovery_ready();
+            timeout(Duration::from_secs(5), async {
+                while !ctx
+                    .recovery_status()
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("terminal status for 43"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("missing order must be checked individually");
+            assert_eq!(
+                ctx.risk_gate.status().total_open_notional,
+                Decimal::from(49)
+            );
+            assert!(ctx.query_positions_from_cache(None).is_err());
+            state.missing_order.store(2, Ordering::Release);
+            let ready = timeout(Duration::from_secs(6), async {
+                while ctx.query_positions_from_cache(None).is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(ready.is_ok(), "{:?}", ctx.recovery_status().last_error);
+            assert_eq!(ctx.risk_gate.status().open_orders_count, 0);
+            assert_eq!(ctx.risk_gate.status().total_open_notional, Decimal::ZERO);
+            assert!(ctx.risk_gate.is_paused());
+            assert!(!gates.opening.state().ready);
+            assert!(state.status_reads.load(Ordering::Relaxed) >= 2);
+            assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(5), async {
+                while !gates.recovery.state().ready {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            for qty in ["0.002", "-0.001", "0", "0", "0.001", "0.001"] {
+                gates.mark_disconnected();
+                *state.current_qty.lock().unwrap() = Some(qty);
+                assert!(ctx.query_positions_from_cache(None).is_err());
+                gates.mark_connected();
+                gates.mark_recovery_ready();
+                let ready = timeout(Duration::from_secs(6), async {
+                    while ctx.query_positions_from_cache(None).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(
+                    ready.is_ok(),
+                    "{qty} failed: {:?}",
+                    ctx.recovery_status().last_error
+                );
+                let net: Decimal = ctx
+                    .query_positions_from_cache(Some(id))
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.signed_decimal_qty)
+                    .sum();
+                assert_eq!(net, Decimal::from_str_exact(qty).unwrap());
+                assert_eq!(
+                    ctx.risk_gate.status().total_open_notional,
+                    Decimal::from(49)
+                );
+                assert_eq!(ctx.risk_gate.status().open_orders_count, 1);
+            }
+            assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 7);
+            assert_eq!(state.history_reads.load(Ordering::Relaxed), 0);
             Ok(())
         })
         .await

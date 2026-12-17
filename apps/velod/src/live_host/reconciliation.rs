@@ -2,13 +2,16 @@ use std::time::Duration;
 
 use nautilus_core::Params;
 use nautilus_execution::reconciliation::create_incremental_inferred_fill;
+use nautilus_live::execution::manager::ExecutionManager;
 use nautilus_model::{
     data::QuoteTick,
+    enums::PositionSide,
     events::OrderEventAny,
     identifiers::ClientId,
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
-    reports::OrderStatusReport,
+    reports::{ExecutionMassStatus, OrderStatusReport, PositionStatusReport},
+    types::Quantity,
 };
 use tokio::time::{Instant, timeout};
 use velo_command::protocol::CommandError;
@@ -60,7 +63,25 @@ impl LiveNodeContext {
     }
 
     pub async fn reconcile_account_recovery(&self) -> Result<(), String> {
-        let _guard = self.reconcile_lock.lock().await;
+        let Ok(_guard) = self.reconcile_lock.try_lock() else {
+            // A concurrent trigger shares the current attempt, including its
+            // failure. Only the recovery loop owns the retry/backoff budget.
+            let _completed = self.reconcile_lock.lock().await;
+            if let Some(error) = self.last_reconcile_error.borrow().clone() {
+                return Err(error);
+            }
+            if self.live_execution_enabled
+                && self.adapter.is_some()
+                && (self.risk_gate.reconcile_blocking()
+                    || self
+                        .opening_gate
+                        .as_ref()
+                        .is_some_and(|gate| !gate.account_snapshot_current()))
+            {
+                return Err("Account recovery has not completed on this connection".into());
+            }
+            return Ok(());
+        };
         self.run_account_recovery_locked().await
     }
 
@@ -87,25 +108,25 @@ impl LiveNodeContext {
 
     // Hyperliquid reports resting partials as open. Their cumulative fills are
     // already in the venue net position, so project only onto the native order.
-    fn project_startup_partial(&self, report: &OrderStatusReport) -> Result<(), String> {
+    fn project_resting_partial(&self, report: &OrderStatusReport) -> Result<(), String> {
         let oid = report.venue_order_id;
         let event = {
             let cache = self.cache.borrow();
             let order = cache
                 .client_order_id(&oid)
                 .and_then(|id| cache.order(id))
-                .ok_or_else(|| format!("Missing startup order {oid}"))?;
+                .ok_or_else(|| format!("Missing resting order {oid}"))?;
             if order.account_id() != Some(self.account_id)
                 || order.instrument_id() != report.instrument_id
             {
-                return Err(format!("Unexpected startup order {oid}"));
+                return Err(format!("Unexpected resting order {oid}"));
             }
             if order.filled_qty() >= report.filled_qty {
                 return Ok(());
             }
             let instrument = cache
                 .instrument(&report.instrument_id)
-                .ok_or_else(|| format!("Missing instrument for startup order {oid}"))?;
+                .ok_or_else(|| format!("Missing instrument for resting order {oid}"))?;
             create_incremental_inferred_fill(
                 &order,
                 report,
@@ -127,8 +148,77 @@ impl LiveNodeContext {
             .order(&fill.client_order_id)
             .is_none_or(|o| o.filled_qty() != report.filled_qty)
         {
-            return Err(format!("Unresolved startup order {oid}"));
+            return Err(format!("Unresolved resting order {oid}"));
         }
+        Ok(())
+    }
+
+    // The live node owns its manager while run() borrows the node. Use the same
+    // native reconciliation routine against the existing cache and engine, with
+    // no independent event loop, order store, or connection.
+    fn apply_current_snapshot(&self, mass: &mut ExecutionMassStatus) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            mass.reports_complete()
+                && mass.lookback_start() == Some(mass.ts_init)
+                && mass.venue == self.primary_venue
+                && mass.account_id == self.account_id,
+            "Incomplete or foreign account snapshot"
+        );
+        let positions = mass.position_reports();
+        let mut flat = std::collections::HashMap::new();
+        {
+            let cache = self.cache.borrow();
+            for p in cache.positions_open_refs(
+                Some(&self.primary_venue),
+                None,
+                None,
+                Some(&self.account_id),
+                None,
+            ) {
+                if !positions.contains_key(&p.instrument_id)
+                    && matches!(
+                        cache.instrument(&p.instrument_id),
+                        Some(InstrumentAny::CryptoPerpetual(_))
+                    )
+                {
+                    flat.entry(p.instrument_id).or_insert_with(|| {
+                        PositionStatusReport::new(
+                            self.account_id,
+                            p.instrument_id,
+                            PositionSide::Flat,
+                            Quantity::zero(p.quantity.precision),
+                            mass.ts_init,
+                            mass.ts_init,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
+                }
+            }
+        }
+        mass.add_position_reports(flat.into_values().collect());
+        let mut manager =
+            ExecutionManager::new(self.clock.clone(), self.cache.clone(), Default::default())?;
+        let result = manager.reconcile_execution_mass_status(mass, &self.exec_engine);
+        let engine = self.exec_engine.borrow();
+        let client = engine
+            .get_client(&mass.client_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown execution client"))?;
+        for order in result.external_orders {
+            client.register_external_order(
+                order.client_order_id,
+                order.venue_order_id,
+                order.instrument_id,
+                order.strategy_id,
+                order.ts_init,
+            );
+        }
+        anyhow::ensure!(
+            result.unresolved_positions.is_empty(),
+            "{}",
+            result.unresolved_positions.join("; ")
+        );
         Ok(())
     }
 
@@ -147,55 +237,137 @@ impl LiveNodeContext {
             return Err("Execution disconnected before account reconciliation".into());
         }
         let generation = connection.generation;
+        let recovery = gates.recovery.state();
+        let (starting, initial) = gates.take_startup_snapshot(generation);
+        // The first private stream is opened by the host after this function.
+        if !starting && !recovery.ready {
+            return Err("Waiting for private stream recovery".into());
+        }
+        let revision = self.execution_revision.get();
+        let private = gates.private_revision();
         let current = || {
             let state = gates.connection.state();
-            state.ready && state.generation == generation
-        };
-
-        // LiveNode has already applied the startup mass status before entering Running.
-        // A new connection first replays missed executions via the private stream.
-        if let Some(partials) = gates.startup_partials(generation) {
-            for report in partials {
-                self.project_startup_partial(&report)?;
-            }
-        } else if !gates.opening.account_snapshot_current() {
-            let recovery = gates.recovery.state();
-            if !recovery.ready {
-                return Err("Waiting for private stream recovery".into());
-            }
-            let revision = self.execution_revision.get();
-            let (mass, account, equity) = timeout(
-                VENUE_QUERY_TIMEOUT,
-                handle.reconnect_snapshot(ClientId::from(self.primary_venue.as_str())),
-            )
-            .await
-            .map_err(|_| "Reconnect snapshot timed out")?
-            .map_err(|e| format!("Reconnect snapshot failed: {e:#}"))?;
             let recovered = gates.recovery.state();
-            if !current()
-                || !recovered.ready
-                || recovered.generation != recovery.generation
-                || self.execution_revision.get() != revision
-            {
-                return Err("Execution changed during reconnect, retrying".into());
+            state.ready
+                && state.generation == generation
+                && recovered.generation == recovery.generation
+                && recovered.ready == recovery.ready
+                && gates.private_revision() == private
+        };
+        let (mut snapshot, startup) = match initial {
+            Some((source, snapshot)) if source == private => (snapshot, true),
+            _ => {
+                let collected = timeout(VENUE_QUERY_TIMEOUT, async {
+                    let mut snapshot = handle
+                        .reconnect_snapshot(ClientId::from(self.primary_venue.as_str()))
+                        .await?;
+                    let open = snapshot.mass.order_reports();
+                    let missing = {
+                        let cache = self.cache.borrow();
+                        cache
+                            .orders_open_refs(
+                                Some(&self.primary_venue),
+                                None,
+                                None,
+                                Some(&self.account_id),
+                                None,
+                            )
+                            .into_iter()
+                            .filter_map(|o| {
+                                o.venue_order_id()
+                                    .filter(|id| !open.contains_key(id))
+                                    .map(|id| {
+                                        (id, o.instrument_id(), o.client_order_id(), o.order_side())
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    // A missing order is not proof of cancellation. Resolve only
+                    // discrepancies and leave the reservation intact on failure.
+                    let mut terminals = Vec::new();
+                    for (oid, instrument, cid, side) in missing {
+                        let mut report = handle
+                            .http_client
+                            .request_order_status_by_key(&handle.account_address, oid.as_str())
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("Waiting for terminal status for {oid}")
+                            })?;
+                        anyhow::ensure!(
+                            report.account_id == self.account_id
+                                && report.venue_order_id == oid
+                                && report.instrument_id == instrument
+                                && report.order_side == Some(side)
+                                && report.order_status.is_closed(),
+                            "Unconfirmed order {oid}"
+                        );
+                        report.client_order_id = Some(cid);
+                        terminals.push(report);
+                    }
+                    snapshot.mass.add_order_reports(terminals);
+                    Ok::<_, anyhow::Error>(snapshot)
+                })
+                .await
+                .map_err(|_| "Account snapshot timed out")?
+                .map_err(|e| format!("Account snapshot failed: {e:#}"))?;
+                (collected, false)
             }
-            if mass.venue != self.primary_venue
-                || mass.account_id != self.account_id
-                || account.account_id != self.account_id
-                || account.balances.is_empty()
-            {
-                return Err("Invalid reconnect account snapshot".into());
-            }
-            self.exec_engine
-                .borrow_mut()
-                .reconcile_execution_mass_status(&mass);
-            handle
-                .check_reconnect_cache(&self.cache.borrow(), &mass)
+        };
+        let mass = &mut snapshot.mass;
+        if !current() || self.execution_revision.get() != revision {
+            return Err("Execution changed during account recovery, retrying".into());
+        }
+        if mass.venue != self.primary_venue
+            || mass.account_id != self.account_id
+            || snapshot.account.account_id != self.account_id
+            || snapshot.account.balances.is_empty()
+            || !mass.reports_complete()
+            || mass.lookback_start() != Some(mass.ts_init)
+        {
+            return Err("Invalid current account snapshot".into());
+        }
+        if !startup {
+            self.apply_current_snapshot(mass)
                 .map_err(|e| e.to_string())?;
-            self.portfolio.borrow_mut().update_account(&account);
-            if let Some(equity) = equity {
-                gates.set_latest_equity_usdc(equity);
+        }
+        for row in mass
+            .order_reports()
+            .into_values()
+            .filter(|r| !r.filled_qty.is_zero() && !r.order_status.is_closed())
+        {
+            self.project_resting_partial(&row)?;
+        }
+        handle
+            .check_reconnect_cache(&self.cache.borrow(), mass)
+            .map_err(|e| e.to_string())?;
+        if !current() {
+            return Err("Private stream changed during account verification".into());
+        }
+        {
+            let mut cache = self.cache.borrow_mut();
+            for mark in snapshot.marks {
+                if cache
+                    .mark_price(&mark.instrument_id)
+                    .is_none_or(|m| m.ts_init <= mark.ts_init)
+                {
+                    cache.add_mark_price(mark).map_err(|e| e.to_string())?;
+                }
             }
+        }
+        let newer = self
+            .cache
+            .borrow()
+            .account(&self.account_id)
+            .and_then(|a| {
+                a.last_event()
+                    .map(|s| s.ts_event > snapshot.account.ts_event)
+            })
+            .unwrap_or(false);
+        if !newer {
+            self.portfolio
+                .borrow_mut()
+                .update_account(&snapshot.account);
+            gates.set_latest_equity_usdc(snapshot.equity);
         }
         {
             let cache = self.cache.borrow();
@@ -211,10 +383,10 @@ impl LiveNodeContext {
                 &self.account_id,
             )?;
         }
-        self.update_risk_equity(None);
         if !current() {
             return Err("Connection changed during risk initialization".into());
         }
+        self.update_risk_equity(None);
         gates.confirm_account_snapshot(generation);
         Ok(())
     }
