@@ -367,21 +367,6 @@ async fn execute_one_command(
     workdir: Option<&Path>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    if let Command::Use { clear: true, .. } = cmd {
-        *selected = None;
-        let mut out = io::stdout().lock();
-        if json {
-            writeln!(
-                out,
-                "{}",
-                serde_json::json!({ "command": cmd, "cleared": true })
-            )?;
-        } else {
-            writeln!(out, "velo: ok | instrument cleared")?;
-        }
-        out.flush()?;
-        return Ok(());
-    }
     let req = Request {
         command: cmd.clone(),
         instrument: selected.clone(),
@@ -391,6 +376,21 @@ async fn execute_one_command(
         .send_command(&req, command_timeout(environment, cmd), is_idempotent(cmd))
         .await?
     {
+        Reply::CommandResult { .. } if matches!(cmd, Command::Use { clear: true, .. }) => {
+            *selected = None;
+            let mut out = io::stdout().lock();
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({ "command": cmd, "cleared": true })
+                )?;
+            } else {
+                writeln!(out, "velo: ok | instrument cleared")?;
+            }
+            out.flush()?;
+            Ok(())
+        }
         Reply::CommandResult { simulated, result } => {
             if let Command::Use { clear: false, .. } = cmd
                 && let Some(ExchangeResult::Instrument(info)) = &result.exchange

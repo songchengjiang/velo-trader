@@ -8,9 +8,10 @@ use std::{
 };
 
 use nautilus_common::actor::{DataActor, DataActorNative};
-use nautilus_core::{Params, UUID4};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    enums::{OrderStatus, OrderType, TimeInForce},
+    data::{MarkPriceUpdate, OrderBookDeltas, QuoteTick},
+    enums::{BookType, OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
@@ -212,12 +213,25 @@ impl ManualDeskWaiters {
     }
 }
 
+/// The actual values live in the data engine's cache.
+pub enum ManualMarketUpdate {
+    Quote(UnixNanos),
+    Book(UnixNanos),
+    Mark(UnixNanos),
+}
+
+struct ManualStream {
+    depth: bool,
+    updated: Box<dyn Fn(ManualMarketUpdate)>,
+}
+
 /// Permanent Nautilus [`Strategy`] handling manual CLI trading commands.
 pub struct VeloManualDesk {
     core: StrategyCore,
     waiters: ManualDeskWaiters,
     risk_gate: VeloRiskGuard,
     paper_quote_instruments: HashSet<InstrumentId>,
+    manual_streams: HashMap<InstrumentId, ManualStream>,
 }
 
 impl fmt::Debug for VeloManualDesk {
@@ -242,6 +256,7 @@ impl VeloManualDesk {
             waiters,
             risk_gate,
             paper_quote_instruments: HashSet::new(),
+            manual_streams: HashMap::new(),
         }
     }
 
@@ -259,8 +274,45 @@ impl VeloManualDesk {
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
-        if self.paper_quote_instruments.insert(instrument_id) {
+        if self.paper_quote_instruments.insert(instrument_id)
+            && !self.manual_streams.contains_key(&instrument_id)
+        {
             self.subscribe_quotes(instrument_id, None, None);
+        }
+    }
+
+    pub fn start_manual_stream(
+        &mut self,
+        id: InstrumentId,
+        depth: bool,
+        updated: impl Fn(ManualMarketUpdate) + 'static,
+    ) {
+        self.manual_streams.insert(
+            id,
+            ManualStream {
+                depth,
+                updated: Box::new(updated),
+            },
+        );
+        if !self.paper_quote_instruments.contains(&id) {
+            self.subscribe_quotes(id, None, None);
+        }
+        self.subscribe_mark_prices(id, None, None);
+        if depth {
+            self.subscribe_book_deltas(id, BookType::L2_MBP, None, None, true, None);
+        }
+    }
+
+    pub fn stop_manual_stream(&mut self, id: InstrumentId) {
+        let Some(stream) = self.manual_streams.remove(&id) else {
+            return;
+        };
+        if !self.paper_quote_instruments.contains(&id) {
+            self.unsubscribe_quotes(id, None, None);
+        }
+        self.unsubscribe_mark_prices(id, None, None);
+        if stream.depth {
+            self.unsubscribe_book_deltas(id, None, None);
         }
     }
 
@@ -359,7 +411,31 @@ impl VeloManualDesk {
 }
 
 impl DataActor for VeloManualDesk {
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        if let Some(stream) = self.manual_streams.get(&quote.instrument_id) {
+            (stream.updated)(ManualMarketUpdate::Quote(quote.ts_init));
+        }
+        Ok(())
+    }
+
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        if let Some(stream) = self.manual_streams.get(&deltas.instrument_id) {
+            (stream.updated)(ManualMarketUpdate::Book(deltas.ts_init));
+        }
+        Ok(())
+    }
+
+    fn on_mark_price(&mut self, mark: &MarkPriceUpdate) -> anyhow::Result<()> {
+        if let Some(stream) = self.manual_streams.get(&mark.instrument_id) {
+            (stream.updated)(ManualMarketUpdate::Mark(mark.ts_init));
+        }
+        Ok(())
+    }
+
     fn on_stop(&mut self) -> anyhow::Result<()> {
+        for id in self.manual_streams.keys().copied().collect::<Vec<_>>() {
+            self.stop_manual_stream(id);
+        }
         for id in std::mem::take(&mut self.paper_quote_instruments) {
             self.unsubscribe_quotes(id, None, None);
         }

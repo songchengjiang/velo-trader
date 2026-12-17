@@ -5,6 +5,7 @@ mod context;
 mod fault_orders;
 mod lifecycle;
 mod manual;
+mod market;
 mod queries;
 mod reconciliation;
 mod strategy;
@@ -41,6 +42,7 @@ use crate::{
 };
 
 pub use lifecycle::HostedLiveNode;
+pub use market::ManualMarket;
 pub(crate) use reconciliation::compute_effective_reconcile_grace;
 pub use velo_command::protocol::{DEFAULT_ORDER_RATE_LIMIT, validate_order_rate_limit};
 pub use velo_engine_core::backtest_strategy_core::{instrument_to_info, order_to_status_report};
@@ -106,6 +108,7 @@ pub struct LiveNodeContext {
     pub market_gate: Option<OrderGate>,
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
+    manual_markets: market::ManualMarkets,
     paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     twaps: Rc<RefCell<twap::TwapBook>>,

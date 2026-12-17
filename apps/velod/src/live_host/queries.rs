@@ -62,12 +62,13 @@ impl LiveNodeContext {
             .ok_or_else(|| {
                 CommandError::new(
                     "quote_unavailable",
-                    format!(
-                        "No cached quote available for {}; refusing strategy REST fallback",
-                        instrument.id()
-                    ),
+                    format!("No cached quote available for {}", instrument.id()),
                 )
             })?;
+        self.check_cached_quote(quote)
+    }
+
+    pub(super) fn check_cached_quote(&self, quote: QuoteTick) -> Result<QuoteTick, CommandError> {
         if let Some(budget) = self.risk_gate.price_freshness_budget()
             && !quote_is_fresh(
                 &quote,
@@ -77,10 +78,7 @@ impl LiveNodeContext {
         {
             return Err(CommandError::new(
                 "quote_stale",
-                format!(
-                    "Cached quote for {} is stale; refusing strategy REST fallback",
-                    instrument.id()
-                ),
+                format!("Cached quote for {} is stale", quote.instrument_id),
             ));
         }
         Ok(quote)
@@ -101,7 +99,14 @@ impl LiveNodeContext {
             return Ok(quote);
         }
         let quote = self.query_venue_quote(instrument).await?;
-        let _ = self.cache.borrow_mut().add_quote(quote);
+        let mut cache = self.cache.borrow_mut();
+        // An order's REST fallback can finish after a newer stream update.
+        if let Some(newer) = cache.quote(&instrument.id())
+            && newer.ts_event > quote.ts_event
+        {
+            return Ok(*newer);
+        }
+        let _ = cache.add_quote(quote);
         Ok(quote)
     }
 
@@ -282,9 +287,15 @@ impl LiveNodeContext {
         position: PositionStatusReport,
     ) -> PositionDetails {
         let id = position.instrument_id;
+        let mark_ready = self
+            .manual_market(id)
+            .is_none_or(|market| market.mark_ready());
         let (mark_price, margin_used, leverage, has_account) = {
             let cache = self.cache.borrow();
-            let mark = cache.mark_price(&id).map(|m| m.value);
+            let mark = cache
+                .mark_price(&id)
+                .filter(|_| mark_ready)
+                .map(|m| m.value);
             let account = cache.account(&self.account_id);
             match account.as_deref() {
                 Some(AccountAny::Margin(a)) => (
@@ -296,7 +307,7 @@ impl LiveNodeContext {
                 _ => (mark, None, None, account.is_some()),
             }
         };
-        let unrealized_pnl = if has_account {
+        let unrealized_pnl = if has_account && mark_ready {
             self.portfolio.borrow_mut().unrealized_pnl_for_account(
                 &id,
                 mark_price,

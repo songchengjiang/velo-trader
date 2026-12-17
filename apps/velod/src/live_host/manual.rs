@@ -50,7 +50,7 @@ pub(crate) struct SizingInputs {
     pub position: Option<(OrderSide, Decimal)>,
 }
 
-fn with_manual_desk<T>(
+pub(super) fn with_manual_desk<T>(
     f: impl FnOnce(&mut VeloManualDesk) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&Ustr::from(MANUAL_DESK_STRATEGY_ID))
@@ -627,16 +627,13 @@ impl LiveNodeContext {
                 result.exchange = Some(ExchangeResult::RiskStatus(self.risk_gate.status()))
             }
             QueryTarget::Quote { .. } => {
-                result.quote = Some(
-                    self.query_quote(&self.resolve_instrument(effective.unwrap_or("BTC"))?)
-                        .await?,
-                )
+                let inst = self.resolve_instrument(effective.unwrap_or("BTC"))?;
+                result.quote = Some(self.manual_quote(&inst).await?);
             }
             QueryTarget::Book { depth, .. } => {
                 let inst = self.resolve_instrument(effective.unwrap_or("BTC"))?;
-                result.exchange = Some(ExchangeResult::Book(
-                    self.query_book_from_cache(&inst, *depth)?,
-                ));
+                result.exchange =
+                    Some(ExchangeResult::Book(self.manual_book(&inst, *depth).await?));
             }
             QueryTarget::Balance => {
                 result.exchange = Some(ExchangeResult::Account(self.query_account_from_cache()?))

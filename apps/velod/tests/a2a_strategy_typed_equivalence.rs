@@ -296,6 +296,9 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 
 struct MockLiveState {
     settlement: tokio::sync::watch::Sender<Value>,
+    btc_ask: tokio::sync::watch::Sender<(u64, bool)>,
+    btc_mark: tokio::sync::watch::Sender<u64>,
+    book_reads: AtomicUsize,
     charge_taker: std::sync::atomic::AtomicBool,
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
@@ -351,6 +354,9 @@ async fn spawn_minimal_mock_http(
                 let req_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
                 let req_type = req_json.get("type").and_then(Value::as_str).unwrap_or("");
                 match req_type {
+                    "l2Book" => {
+                        state.book_reads.fetch_add(1, Ordering::Relaxed);
+                    }
                     "frontendOpenOrders" | "openOrders" => {
                         state.order_snapshots.fetch_add(1, Ordering::Relaxed);
                     }
@@ -531,6 +537,9 @@ async fn spawn_minimal_mock_ws(
                     return;
                 };
                 let mut settlement = state.settlement.subscribe();
+                let mut asks = state.btc_ask.subscribe();
+                let mut marks = state.btc_mark.subscribe();
+                let mut btc_streams = std::collections::HashSet::<String>::new();
                 let mut resting_order = None;
                 let mut account_user = None;
                 loop {
@@ -539,6 +548,35 @@ async fn spawn_minimal_mock_ws(
                             Some(Ok(msg)) => msg,
                             _ => break,
                         },
+                        Ok(()) = asks.changed(), if btc_streams.contains("bbo") && btc_streams.contains("l2Book") => {
+                            let (ask, send_bbo) = *asks.borrow_and_update();
+                            let time = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+                            let level = |px: u64| json!({"px":px.to_string(),"sz":"0.50000","n":1});
+                            let bbo = json!({"channel":"bbo","data":{
+                                "coin":"BTC","time":time,"bbo":[level(ask - 1),level(ask)]
+                            }});
+                            let book = json!({"channel":"l2Book","data":{
+                                "coin":"BTC","time":time,"levels":[
+                                    [level(ask - 1),level(ask - 2)],[level(ask),level(ask + 1)]
+                                ]
+                            }});
+                            if send_bbo {
+                                ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
+                            }
+                            ws.send(Message::Text(book.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                        Ok(()) = marks.changed(), if btc_streams.contains("activeAssetCtx") => {
+                            let px = marks.borrow_and_update().to_string();
+                            let frame = json!({"channel":"activeAssetCtx","data":{
+                                "coin":"BTC","ctx":{
+                                    "dayNtlVlm":"500000","prevDayPx":"50000","markPx":px,
+                                    "midPx":px,"funding":"0","openInterest":"1000","oraclePx":px
+                                }
+                            }});
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            continue;
+                        }
                         Ok(()) = settlement.changed(), if account_user.is_some() => {
                             let frame = json!({
                                 "channel":"clearinghouseState",
@@ -576,14 +614,23 @@ async fn spawn_minimal_mock_ws(
                                 .send(Message::Text(json!({"channel": "pong"}).to_string().into()))
                                 .await;
                         }
-                        "subscribe" => {
+                        "subscribe" | "unsubscribe" => {
                             let sub = val.get("subscription").cloned().unwrap_or(Value::Null);
                             let sub_type = sub.get("type").and_then(Value::as_str).unwrap_or("");
                             let ack = json!({
                                 "channel": "subscriptionResponse",
-                                "data": { "method": "subscribe", "subscription": sub }
+                                "data": { "method": val["method"], "subscription": sub }
                             });
                             let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                            if val["method"] == "unsubscribe" {
+                                if sub["coin"] == "BTC" {
+                                    btc_streams.remove(sub_type);
+                                }
+                                continue;
+                            }
+                            if sub["coin"] == "BTC" {
+                                btc_streams.insert(sub_type.to_owned());
+                            }
                             if sub_type == "clearinghouseState" {
                                 account_user = sub.get("user").cloned();
                             }
@@ -1032,6 +1079,9 @@ async fn mock_live_host(
 ) {
     let state = Arc::new(MockLiveState {
         settlement: tokio::sync::watch::channel(Value::Null).0,
+        btc_ask: tokio::sync::watch::channel((50_000, true)).0,
+        btc_mark: tokio::sync::watch::channel(50_000).0,
+        book_reads: AtomicUsize::new(0),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),
@@ -1086,6 +1136,165 @@ async fn mock_live_host(
     })
     .unwrap();
     (host, dir, http_task, ws_task, state)
+}
+
+#[test]
+fn live_manual_market_queries_follow_websocket_cache_without_http() {
+    use velo_command::{command::Command, protocol::ExchangeResult};
+
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            timeout(Duration::from_secs(4), async {
+                while ctx.query_positions_from_cache(None).is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let btc = ctx.resolve_instrument("BTC").unwrap().id();
+            let first = ctx.subscribe_manual_market(btc).unwrap();
+            let second = ctx.subscribe_manual_market(btc).unwrap();
+            drop(first);
+            let quote = Command::parse_repl("query quote -s BTC").unwrap();
+            let book = Command::parse_repl("query book --depth 2").unwrap();
+            let positions = Command::parse_repl("query positions -s BTC").unwrap();
+            for (ask, mark, pnl) in [(50_001, 51_000, 1), (50_004, 49_000, -1)] {
+                state.btc_ask.send_replace((ask, true));
+                state.btc_mark.send_replace(mark);
+                timeout(Duration::from_secs(3), async {
+                    loop {
+                        let ready = {
+                            let cache = ctx.cache.borrow();
+                            cache
+                                .quote(&btc)
+                                .is_some_and(|q| q.ask_price.as_decimal() == Decimal::from(ask))
+                                && cache
+                                    .order_book(&btc)
+                                    .and_then(|b| b.best_ask_price())
+                                    .is_some_and(|px| px.as_decimal() == Decimal::from(ask))
+                                && cache
+                                    .mark_price(&btc)
+                                    .is_some_and(|m| m.value.as_decimal() == Decimal::from(mark))
+                        };
+                        if ready {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("missing BTC quote, book or mark update");
+
+                // Mark and PnL must update independently of the quote command.
+                let pos = ctx.execute_manual_command(&positions, None).await.unwrap();
+                let Some(ExchangeResult::PositionDetails(rows)) = pos.exchange else {
+                    panic!("expected position details")
+                };
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].mark_price.unwrap().as_decimal(),
+                    Decimal::from(mark)
+                );
+                assert_eq!(
+                    rows[0].unrealized_pnl.unwrap().as_decimal(),
+                    Decimal::from(pnl)
+                );
+                let q = ctx
+                    .execute_manual_command(&quote, None)
+                    .await
+                    .unwrap()
+                    .quote
+                    .unwrap();
+                assert_eq!(q.ask_price.as_decimal(), Decimal::from(ask));
+                let result = ctx
+                    .execute_manual_command(&book, Some("BTC"))
+                    .await
+                    .unwrap();
+                let Some(ExchangeResult::Book(depth)) = result.exchange else {
+                    panic!("expected order book")
+                };
+                assert_eq!(depth.asks.len(), 2);
+                assert_eq!(depth.asks[1].price.as_decimal(), Decimal::from(ask + 1));
+            }
+            // Simulate the market connection changing with the previous ticks
+            // still in cache. A mark may precede BBO, or BBO may stay silent.
+            let gate = ctx.adapter.as_ref().unwrap().market_gate().unwrap();
+            gate.close();
+            gate.open(gate.state().generation);
+            assert!(
+                timeout(
+                    Duration::from_millis(50),
+                    ctx.execute_manual_command(&quote, None)
+                )
+                .await
+                .is_err()
+            );
+            let pos = ctx.execute_manual_command(&positions, None).await.unwrap();
+            let Some(ExchangeResult::PositionDetails(rows)) = pos.exchange else {
+                panic!("expected positions")
+            };
+            assert!(rows[0].mark_price.is_none() && rows[0].unrealized_pnl.is_none());
+            state.btc_mark.send_replace(52_000);
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let pos = ctx.execute_manual_command(&positions, None).await.unwrap();
+                    let Some(ExchangeResult::PositionDetails(rows)) = pos.exchange else {
+                        panic!("expected positions")
+                    };
+                    if let Some(mark) = rows[0].mark_price {
+                        assert_eq!(mark.as_decimal(), Decimal::from(52_000));
+                        assert_eq!(
+                            rows[0].unrealized_pnl.unwrap().as_decimal(),
+                            Decimal::from(2)
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("mark must not depend on a prior BBO");
+            state.btc_ask.send_replace((50_012, false));
+            let top = ctx
+                .execute_manual_command(&quote, None)
+                .await
+                .unwrap()
+                .quote
+                .unwrap();
+            assert_eq!(top.ask_price.as_decimal(), Decimal::from(50_012));
+            assert_eq!(top.bid_price.as_decimal(), Decimal::from(50_011));
+            assert_eq!(
+                top.ts_event,
+                ctx.cache.borrow().order_book(&btc).unwrap().ts_last
+            );
+            assert_eq!(state.book_reads.load(Ordering::Relaxed), 0);
+            drop(second);
+            timeout(Duration::from_secs(3), async {
+                while ctx.data_engine.borrow().subscribed_quotes().contains(&btc)
+                    || ctx
+                        .data_engine
+                        .borrow()
+                        .subscribed_mark_prices()
+                        .contains(&btc)
+                    || ctx
+                        .data_engine
+                        .borrow()
+                        .subscribed_book_deltas()
+                        .contains(&btc)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("last manual client must release BBO, marks and L2");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]

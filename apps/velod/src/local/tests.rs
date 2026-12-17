@@ -34,6 +34,7 @@ async fn trigger_orders_require_an_explicit_or_selected_instrument() {
                 Environment::Paper,
                 &LocalBackend::OfflinePaperFixture,
                 &supervisor,
+                &mut None,
             )
             .await;
             if selected.is_none() && suffix.is_empty() {
@@ -214,8 +215,11 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     assert_eq!(effective.max_market_exposure, Some(Decimal::from(10_000)));
 }
 
-#[test]
-fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
+fn with_readonly_host<F, Fut>(test: F)
+where
+    F: FnOnce(LiveNodeContext) -> Fut,
+    Fut: Future<Output = ()>,
+{
     use nautilus_model::identifiers::{AccountId, TraderId};
 
     let _live_node_guard = velod::live_host::LIVE_NODE_TEST_LOCK
@@ -245,7 +249,73 @@ fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
             .wait_until_ready(&ctx, Duration::from_secs(5))
             .await
             .unwrap();
+        test(ctx).await;
+        hosted.stop_and_dispose().await.unwrap();
+    });
+}
 
+#[test]
+fn use_shares_streams_across_sessions_and_releases_them_on_switch_clear_and_disconnect() {
+    with_readonly_host(|ctx| async move {
+        let environment = Environment::Testnet;
+        let state = new_shared_live_state(ctx.clone(), false, None);
+        let backend = LocalBackend::Live {
+            state: state.clone(),
+        };
+        let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
+            environment,
+            state,
+        }));
+        let send =
+            async |selection: &mut Option<Rc<ManualMarket>>, expr: &str, symbol: Option<&str>| {
+                let IpcRequest::Command(mut request) = command_request(expr) else {
+                    unreachable!()
+                };
+                request.instrument = symbol.map(str::to_owned);
+                dispatch_request(request, environment, &backend, &supervisor, selection).await
+            };
+        let (mut first, mut second) = (None, None);
+        send(&mut first, "use BTC", None).await.unwrap();
+        let btc = Rc::downgrade(first.as_ref().unwrap());
+        send(&mut first, "use btc", Some("BTC")).await.unwrap();
+        send(&mut second, "use BTC", None).await.unwrap();
+        assert_eq!(btc.strong_count(), 2);
+        assert_eq!(
+            send(&mut first, "use missing", Some("BTC"))
+                .await
+                .unwrap_err()
+                .code,
+            "unknown_instrument"
+        );
+        assert_eq!(btc.strong_count(), 2);
+        send(&mut first, "use ETH", Some("BTC")).await.unwrap();
+        let eth = Rc::downgrade(first.as_ref().unwrap());
+        assert_eq!(btc.strong_count(), 1);
+        for (expr, symbol) in [("query instrument BTC", "BTC"), ("query instrument", "ETH")] {
+            let (_, result) = send(&mut first, expr, None).await.unwrap();
+            let Some(ExchangeResult::Instrument(info)) = result.exchange else {
+                panic!("{expr}")
+            };
+            assert_eq!(info.symbol, symbol);
+        }
+        send(&mut second, "use --clear", Some("BTC")).await.unwrap();
+        assert!(second.is_none());
+        assert!(btc.upgrade().is_none());
+        // A CLI reconnect includes its current selection in the next request.
+        send(&mut second, "query instrument", Some("ETH"))
+            .await
+            .unwrap();
+        assert_eq!(eth.strong_count(), 2);
+        drop(first);
+        assert_eq!(eth.strong_count(), 1);
+        drop(second);
+        assert!(eth.upgrade().is_none());
+    });
+}
+
+#[test]
+fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
+    with_readonly_host(|ctx| async move {
         for (expr, selected, expected) in [
             ("query instrument BTC", None, Ok("BTC")),
             ("query instrument btc", None, Ok("BTC")),
@@ -286,6 +356,5 @@ fn readonly_instrument_query_prefers_its_symbol_to_session_selection() {
                 Err(code) => assert_eq!(reply.unwrap_err().code, code, "{expr}"),
             }
         }
-        hosted.stop_and_dispose().await.unwrap();
     });
 }

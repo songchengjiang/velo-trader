@@ -14,8 +14,8 @@ use velo_command::{
     command::{Command, QueryTarget},
     ipc::{Endpoint, LocalListener, read_frame, write_frame},
     protocol::{
-        CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult, IpcRequest, Reply,
-        RiskStatus,
+        CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
+        IpcRequest, Reply, Request, RiskStatus,
     },
 };
 
@@ -173,11 +173,25 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
     }
 }
 
+fn risk_reply(request: Request, simulated: bool) -> Reply {
+    Reply::CommandResult {
+        simulated,
+        result: CommandResult {
+            command: request.command,
+            limit: None,
+            quote: None,
+            market_estimate: None,
+            exchange: Some(ExchangeResult::RiskStatus(RiskStatus::default())),
+        },
+    }
+}
+
 fn mock_daemon(
     cli: &Cli,
     environment: Environment,
     execute_enabled: bool,
     probe_delay: Duration,
+    on_command: impl FnMut(Request, bool) -> Reply + Clone + Send + 'static,
 ) -> (JoinHandle<()>, Arc<AtomicUsize>) {
     let endpoint = Endpoint::with_namespace(environment, &cli.namespace).unwrap();
     let mut listener = LocalListener::bind(&endpoint).unwrap();
@@ -206,6 +220,7 @@ fn mock_daemon(
         while let Ok(mut stream) = listener.accept().await {
             conn_srv.fetch_add(1, Ordering::SeqCst);
             let info = info.clone();
+            let mut on_command = on_command.clone();
             tokio::spawn(async move {
                 while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
                     let reply = match req {
@@ -220,16 +235,7 @@ fn mock_daemon(
                             let _ = write_frame(&mut stream, &Reply::ShutdownAck).await;
                             break;
                         }
-                        IpcRequest::Command(r) => Reply::CommandResult {
-                            simulated: !info.execute_enabled,
-                            result: CommandResult {
-                                command: r.command,
-                                limit: None,
-                                quote: None,
-                                market_estimate: None,
-                                exchange: Some(ExchangeResult::RiskStatus(RiskStatus::default())),
-                            },
-                        },
+                        IpcRequest::Command(r) => on_command(r, !info.execute_enabled),
                     };
                     if write_frame(&mut stream, &reply).await.is_err() {
                         break;
@@ -244,8 +250,13 @@ fn mock_daemon(
 #[tokio::test(flavor = "current_thread")]
 async fn start_waits_for_cold_daemon_on_the_original_connection() {
     let cli = Cli::new("cold");
-    let (server, connections) =
-        mock_daemon(&cli, Environment::Testnet, true, Duration::from_millis(900));
+    let (server, connections) = mock_daemon(
+        &cli,
+        Environment::Testnet,
+        true,
+        Duration::from_millis(900),
+        risk_reply,
+    );
     let out = cli.start(Environment::Testnet, &["-d", "--live"]).await;
     server.abort();
     assert!(out.status.success(), "{out:?}");
@@ -256,7 +267,13 @@ async fn start_waits_for_cold_daemon_on_the_original_connection() {
 #[tokio::test(flavor = "current_thread")]
 async fn start_attaches_to_compatible_daemon_and_rejects_readonly_when_live_requested() {
     let cli = Cli::new("attach");
-    let (server, _conns) = mock_daemon(&cli, Environment::Testnet, false, Duration::ZERO);
+    let (server, _conns) = mock_daemon(
+        &cli,
+        Environment::Testnet,
+        false,
+        Duration::ZERO,
+        risk_reply,
+    );
 
     // Compatible read-only attach succeeds.
     let ok = cli.start(Environment::Testnet, &["-d"]).await;
@@ -307,6 +324,74 @@ async fn start_attaches_to_compatible_daemon_and_rejects_readonly_when_live_requ
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn use_clear_keeps_selection_until_the_daemon_acknowledges_it() {
+    use std::io::Write;
+
+    let cli = Cli::new("clear");
+    let (tx, requests) = std::sync::mpsc::channel();
+    let mut reject_first_clear = true;
+    let (server, _) = mock_daemon(
+        &cli,
+        Environment::Testnet,
+        false,
+        Duration::ZERO,
+        move |request, simulated| {
+            let clear = matches!(request.command, Command::Use { clear: true, .. });
+            tx.send((clear, request.instrument.clone())).unwrap();
+            if clear && std::mem::take(&mut reject_first_clear) {
+                return Reply::CommandError {
+                    error: CommandError::new("too_many_requests", "retry later"),
+                };
+            }
+            risk_reply(request, simulated)
+        },
+    );
+    let mut child = cli
+        .command()
+        .args([
+            "--environment",
+            "testnet",
+            "--stdin",
+            "--instrument",
+            "BTC",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"use --clear\nquery risk\nuse --clear\nquery risk\nexit\n")
+        .unwrap();
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    server.abort();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("too_many_requests"));
+    assert_eq!(
+        requests.try_iter().collect::<Vec<_>>(),
+        [
+            (true, Some("BTC".into())),
+            (false, Some("BTC".into())),
+            (true, Some("BTC".into())),
+            (false, None)
+        ]
+    );
+    let results: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[1]["cleared"], true);
 }
 
 #[test]

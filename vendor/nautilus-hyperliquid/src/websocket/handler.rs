@@ -592,6 +592,9 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.compact_books.clear();
+                                // The new feed must publish its first mark even if the price
+                                // is unchanged from the previous connection.
+                                self.asset_context_caches.mark_price.clear();
                                 self.candle_expiry = None;
                                 self.candles.discard_pending();
                                 log::info!("Received RECONNECTED sentinel");
@@ -4058,6 +4061,30 @@ pub(super) mod tests {
 
         assert_eq!(first.len(), 1);
         assert!(second.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reconnect_allows_first_unchanged_mark_to_be_published_again() {
+        let mut handler = compact_handler();
+        handler
+            .asset_context_caches
+            .mark_price
+            .insert(Ustr::from("BTC"), dec!(50000));
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        raw_tx
+            .send((
+                0,
+                handler.clock.get_time_ns(),
+                Message::Text(RECONNECTED.into()),
+            ))
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), handler.next())
+            .await
+            .unwrap();
+        assert!(matches!(next, Some(NautilusWsMessage::Reconnected)));
+        assert!(handler.asset_context_caches.mark_price.is_empty());
     }
 
     #[rstest]

@@ -20,7 +20,7 @@ use velo_command::{
     },
 };
 
-use velod::live_host::{LiveNodeContext, instrument_to_info};
+use velod::live_host::{LiveNodeContext, ManualMarket, instrument_to_info};
 
 use crate::{
     reporting::{Report, Reports},
@@ -197,6 +197,8 @@ async fn serve(
     ipc_shutdown_tx: watch::Sender<bool>,
     mut stop_accepting: watch::Receiver<()>,
 ) {
+    // Drop the session's subscription on every exit, including EOF and write failure.
+    let mut selected = None;
     loop {
         let next = tokio::select! {
             biased;
@@ -260,7 +262,9 @@ async fn serve(
             continue;
         };
 
-        let reply = match dispatch_request(request, environment, backend, supervisor).await {
+        let reply = match dispatch_request(request, environment, backend, supervisor, &mut selected)
+            .await
+        {
             Ok((simulated, result)) => Reply::CommandResult { simulated, result },
             Err(error) => Reply::CommandError { error },
         };
@@ -313,6 +317,7 @@ async fn dispatch_request(
     environment: Environment,
     backend: &LocalBackend,
     supervisor: &Rc<VeloStrategySupervisor>,
+    selected: &mut Option<Rc<ManualMarket>>,
 ) -> Result<(bool, CommandResult), CommandError> {
     let command = request.command.canonicalize();
     let mut result = CommandResult {
@@ -322,6 +327,29 @@ async fn dispatch_request(
         market_estimate: None,
         exchange: None,
     };
+
+    if let LocalBackend::Live { state } = backend {
+        let ctx = &state.borrow().ctx;
+        if let Command::Use { symbol, clear } = &command {
+            if *clear {
+                *selected = None;
+            } else if let Some(symbol) = symbol {
+                let inst = ctx.resolve_instrument(symbol)?;
+                // Acquire first so an invalid selection cannot disturb the active one.
+                *selected = Some(ctx.subscribe_manual_market(inst.id())?);
+                result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(&inst)));
+            }
+            return Ok((environment == Environment::Paper, result));
+        }
+        // --instrument and reconnected CLI sessions carry their selection on the request.
+        // Subscription recovery must never block unrelated commands such as a cancel.
+        if selected.is_none()
+            && let Some(symbol) = request.instrument.as_deref()
+            && let Ok(inst) = ctx.resolve_instrument(symbol)
+        {
+            *selected = ctx.subscribe_manual_market(inst.id()).ok();
+        }
+    }
 
     // 2. Strategy lifecycle & hot params
     if let Command::Strat { cmd } = &command {
@@ -336,11 +364,18 @@ async fn dispatch_request(
         return Ok((environment == Environment::Paper, result));
     }
 
-    let explicit_or_session: Option<String> = command
+    let query_selection =
+        if matches!(command, Command::Query { .. }) && request.instrument.is_none() {
+            selected
+                .as_ref()
+                .map(|market| market.instrument_id.to_string())
+        } else {
+            None
+        };
+    let explicit_or_session = command
         .explicit_symbol()
-        .map(str::to_owned)
-        .or_else(|| request.instrument.clone());
-    let explicit_or_session = explicit_or_session.as_deref();
+        .or(request.instrument.as_deref())
+        .or(query_selection.as_deref());
 
     match backend {
         LocalBackend::Live { state } => {
@@ -368,7 +403,7 @@ async fn dispatch_request(
 
 async fn dispatch_readonly_live(
     ctx: &LiveNodeContext,
-    mut result: CommandResult,
+    result: CommandResult,
     environment: Environment,
     instrument_query: Option<&str>,
 ) -> Result<(bool, CommandResult), CommandError> {
@@ -380,25 +415,15 @@ async fn dispatch_readonly_live(
             Ok((false, res))
         }
         Command::Query { target } => match target {
-            QueryTarget::Quote { .. } => {
+            QueryTarget::Quote { .. } | QueryTarget::Book { .. } => {
                 let selected = target
                     .symbol()
                     .or(instrument_query)
                     .ok_or_else(instrument_required)?;
-                let inst = ctx.resolve_instrument(selected)?;
-                result.quote = Some(ctx.query_venue_quote(&inst).await?);
-                Ok((false, result))
-            }
-            QueryTarget::Book { depth, .. } => {
-                let selected = target
-                    .symbol()
-                    .or(instrument_query)
-                    .ok_or_else(instrument_required)?;
-                let inst = ctx.resolve_instrument(selected)?;
-                result.exchange = Some(ExchangeResult::Book(
-                    ctx.query_book_from_cache(&inst, *depth)?,
-                ));
-                Ok((false, result))
+                let res = ctx
+                    .execute_manual_command(&result.command, Some(selected))
+                    .await?;
+                Ok((false, res))
             }
             QueryTarget::Instrument { .. } | QueryTarget::Instruments { .. } => {
                 let res = ctx
