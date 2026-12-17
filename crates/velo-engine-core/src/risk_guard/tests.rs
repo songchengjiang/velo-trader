@@ -361,6 +361,91 @@ fn dispatch_rechecks_strategy_halt_but_allows_exits() {
 }
 
 #[test]
+fn risk_updates_preserve_exhausted_submit_and_cancel_budgets() {
+    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+        max_order_submit_rate: Some("1/00:00:10".into()),
+        max_cancel_rate: Some("1/00:00:10".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    gate.begin_simulation(100.into(), 0);
+    let order = prop(
+        "A",
+        "BTC-USD-PERP.HYPERLIQUID",
+        None,
+        OrderSide::Buy,
+        "10",
+        "1",
+        false,
+    );
+    let submit = || gate.admit(std::slice::from_ref(&order));
+    submit().unwrap();
+    gate.release(&order.client_order_id);
+    gate.admit_cancel(1).unwrap();
+    gate.configure(
+        RiskLimitUpdate {
+            max_open_orders: Some(3),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.set_paused(true, None).unwrap();
+    gate.set_paused(false, None).unwrap();
+    let errors = [submit(), gate.admit_cancel(1)].map(|r| r.err().map(|e| e.code));
+    assert_eq!(
+        errors,
+        [
+            Some("order_denied".into()),
+            Some("cancel_rate_limited".into())
+        ]
+    );
+    gate.advance_simulation(10_000_000_000);
+    submit().unwrap();
+    gate.admit_cancel(1).unwrap();
+}
+
+#[test]
+fn changed_rate_preserves_partial_credit_and_refills_at_new_rate() {
+    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+        max_cancel_rate: Some("1/00:00:10".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    gate.begin_simulation(100.into(), 0);
+    gate.admit_cancel(1).unwrap();
+    gate.advance_simulation(5_000_000_000);
+    gate.configure(
+        RiskLimitUpdate {
+            max_cancel_rate: Some("2/00:00:04".into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    // Half a token earned under the old rate, half more after one second.
+    assert!(gate.admit_cancel(1).is_err());
+    gate.advance_simulation(6_000_000_000);
+    gate.admit_cancel(1).unwrap();
+    assert!(gate.admit_cancel(1).is_err());
+    gate.advance_simulation(10_000_000_000);
+    gate.configure(
+        RiskLimitUpdate {
+            max_cancel_rate: Some("1/00:00:10".into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.admit_cancel(1).unwrap();
+    assert!(gate.admit_cancel(1).is_err());
+    gate.set_paused(true, None).unwrap();
+    let status = gate.clear_limits(None).unwrap();
+    assert!(status.paused && status.max_cancel_rate.is_none());
+    gate.admit_cancel(10).unwrap();
+}
+
+#[test]
 fn replay_rate_refill_uses_event_time() {
     let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
         max_order_submit_rate: Some("1/00:00:10".to_owned()),

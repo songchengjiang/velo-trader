@@ -61,6 +61,25 @@ fn with_manual_desk<T>(
 }
 
 impl LiveNodeContext {
+    async fn venue_margin_settings(
+        &self,
+        instrument: &InstrumentAny,
+    ) -> Result<MarginSettings, CommandError> {
+        let data = venue_query(
+            self.require_adapter()?.query_active_asset_data(instrument),
+            "exchange_query_timeout",
+            "Leverage query timed out",
+        )
+        .await?;
+        Ok(MarginSettings {
+            leverage: data.leverage,
+            mode: match data.mode {
+                velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
+                velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
+            },
+        })
+    }
+
     pub(super) fn sizing_inputs(
         &self,
         instrument: &InstrumentAny,
@@ -271,19 +290,8 @@ impl LiveNodeContext {
                 let adapter = self.require_adapter()?;
                 let resolved_mode = match mode {
                     Some(m) => *m,
-                    None => match venue_query(
-                        adapter.query_active_asset_data(&inst),
-                        "exchange_query_timeout",
-                        "Leverage query timed out",
-                    )
-                    .await
-                    {
-                        Ok(data) => match data.mode {
-                            velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
-                            velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
-                        },
-                        Err(_) => MarginMode::Cross,
-                    },
+                    // A failed lookup must never turn an isolated position into cross margin.
+                    None => self.venue_margin_settings(&inst).await?.mode,
                 };
                 adapter
                     .set_leverage(&inst, lev, resolved_mode == MarginMode::Cross)
@@ -295,7 +303,8 @@ impl LiveNodeContext {
                             leverage: *leverage,
                             mode: resolved_mode,
                         },
-                        observed: None,
+                        // The write was acknowledged even if the independent read fails.
+                        observed: self.venue_margin_settings(&inst).await.ok(),
                     }));
                 return Ok(result);
             }
@@ -672,19 +681,9 @@ impl LiveNodeContext {
             }
             QueryTarget::Leverage { .. } => {
                 let inst = self.resolve_instrument(effective.unwrap_or("BTC"))?;
-                let data = venue_query(
-                    self.require_adapter()?.query_active_asset_data(&inst),
-                    "exchange_query_timeout",
-                    "Leverage query timed out",
-                )
-                .await?;
-                result.exchange = Some(ExchangeResult::MarginSettings(MarginSettings {
-                    leverage: data.leverage,
-                    mode: match data.mode {
-                        velo_venues::VenueMarginMode::Cross => MarginMode::Cross,
-                        velo_venues::VenueMarginMode::Isolated => MarginMode::Isolated,
-                    },
-                }));
+                result.exchange = Some(ExchangeResult::MarginSettings(
+                    self.venue_margin_settings(&inst).await?,
+                ));
             }
             QueryTarget::Funding { .. } => {
                 let inst = self.resolve_opt_instrument(effective)?;

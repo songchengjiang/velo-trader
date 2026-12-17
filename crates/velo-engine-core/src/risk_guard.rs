@@ -584,7 +584,7 @@ impl TokenBucketLimiter {
         })
     }
 
-    fn try_consume(&mut self, cost: usize, simulated_ns: Option<u64>) -> bool {
+    fn refill(&mut self, simulated_ns: Option<u64>) {
         let elapsed = match simulated_ns {
             Some(now) => {
                 let prev = self.last_simulated_ns.replace(now).unwrap_or(now);
@@ -598,6 +598,23 @@ impl TokenBucketLimiter {
             }
         };
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+    }
+
+    fn reconfigure(current: &mut Option<Self>, next: Option<Self>, simulated_ns: Option<u64>) {
+        if let (Some(active), Some(limit)) = (current.as_mut(), &next) {
+            // Settle elapsed time at the old rate. Raising the limit changes
+            // future refill only, and lowering it caps the remaining balance.
+            active.refill(simulated_ns);
+            active.capacity = limit.capacity;
+            active.refill_per_sec = limit.refill_per_sec;
+            active.tokens = active.tokens.min(active.capacity);
+        } else {
+            *current = next;
+        }
+    }
+
+    fn try_consume(&mut self, cost: usize, simulated_ns: Option<u64>) -> bool {
+        self.refill(simulated_ns);
         let needed = cost.max(1) as f64;
         if self.tokens + 1e-9 >= needed {
             self.tokens = (self.tokens - needed).max(0.0);
@@ -847,8 +864,10 @@ impl VeloRiskGuard {
             inner.config = candidate;
             self.publish_change();
             if let Some((sub, can)) = limiters {
-                inner.submit_limiter = sub;
-                inner.cancel_limiter = can;
+                // Orders may have consumed tokens while persistence was in progress.
+                let now = self.signals.simulated_time();
+                TokenBucketLimiter::reconfigure(&mut inner.submit_limiter, sub, now);
+                TokenBucketLimiter::reconfigure(&mut inner.cancel_limiter, can, now);
             }
             if sync_gates {
                 inner.sync_gates();

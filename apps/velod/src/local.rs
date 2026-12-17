@@ -535,6 +535,7 @@ fn requires_explicit_instrument(command: &Command) -> bool {
         | Command::Sell { .. }
         | Command::Limit { .. }
         | Command::Stop { .. }
+        | Command::Take { .. }
         | Command::Leverage { .. } => true,
         Command::Query { target } => {
             matches!(target, QueryTarget::Quote { .. } | QueryTarget::Book { .. })

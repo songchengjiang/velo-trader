@@ -17,6 +17,34 @@ fn command_request(expression: impl AsRef<str>) -> IpcRequest {
     })
 }
 
+#[tokio::test]
+async fn trigger_orders_require_an_explicit_or_selected_instrument() {
+    let supervisor = Rc::new(VeloStrategySupervisor::new(
+        SupervisorBackend::OfflinePaperFixture,
+    ));
+    for kind in ["stop", "take"] {
+        for (suffix, selected) in [("", None), (" -s BTC", None), ("", Some("BTC"))] {
+            let expr = format!("{kind} sell 50000 --amount 0.001{suffix}");
+            let IpcRequest::Command(mut request) = command_request(&expr) else {
+                unreachable!()
+            };
+            request.instrument = selected.map(str::to_owned);
+            let reply = dispatch_request(
+                request,
+                Environment::Paper,
+                &LocalBackend::OfflinePaperFixture,
+                &supervisor,
+            )
+            .await;
+            if selected.is_none() && suffix.is_empty() {
+                assert_eq!(reply.unwrap_err().code, "instrument_required", "{expr}");
+            } else {
+                reply.unwrap();
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn daemon_info_and_shutdown_succeed_under_32_occupied_command_permits_without_starvation() {
     LocalSet::new()
