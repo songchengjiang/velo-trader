@@ -1,5 +1,5 @@
 > [!NOTE]
-> **Archived Pre-Refactor Design Document**: This document predates the Lean HFT refactor. See [doc/design/README.md](README.md) and [doc/design/lean-hft-refactor-spec.md](lean-hft-refactor-spec.md) for the current architecture.
+> **Archived Pre-Refactor Design Document**: This document predates the Nautilus-Native HFT TS Engine architecture. See [doc/design/README.md](README.md) and [doc/design/nautilus-native-hft-ts-engine-spec.md](nautilus-native-hft-ts-engine-spec.md) for the current architecture.
 
 # 行情、策略与回测详细设计
 

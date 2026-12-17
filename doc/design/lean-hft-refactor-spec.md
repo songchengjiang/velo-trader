@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Prior Design Document**: This specification has been superseded by the approved Nautilus-Native HFT TS Engine architecture. See [doc/design/README.md](README.md) and [doc/design/nautilus-native-hft-ts-engine-spec.md](nautilus-native-hft-ts-engine-spec.md) for the current authoritative specification.
+
 # Velo Trader 精简与中高频化重构执行规格书（AI Hand-Off Spec）
 
 > **本文档定位**：这是一份**可直接交给编码 AI 独立执行的零歧义工程规格书**。执行 AI 无需依赖任何额外对话上下文，只需严格遵守本文档的**架构红线、接口契约、逐 Phase 文件清单与验收命令**即可无偏差落地。

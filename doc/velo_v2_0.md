@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Legacy Product/Architecture Document**: This v2.0 document predates both the Lean HFT refactor and the approved Nautilus-Native HFT TS Engine architecture. See [doc/design/README.md](design/README.md) and [doc/design/nautilus-native-hft-ts-engine-spec.md](design/nautilus-native-hft-ts-engine-spec.md) for the current authoritative architecture specification.
+
 # Velo 量化交易终端技术架构设计文档（v2.0）
 
 | 文档属性 | 内容 |
