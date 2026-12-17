@@ -1,0 +1,427 @@
+{
+  "date": "2026-12-17",
+  "platform": "Windows x64",
+  "rust": "1.100.1",
+  "code": "889ae010090b54d9060c7b4b6ff0bf6f8b15c005",
+  "baseline_code": "0163b2a",
+  "scope": "Local processes only. No live accounts. CPU exclusivity not established.",
+  "production_rust_loc": {
+    "0163b2a": 44959,
+    "ba1f6ee": 45021,
+    "5362c42": 41726,
+    "0bc6018": 41794,
+    "69932e7": 41066,
+    "889ae01": 41301
+  },
+  "checks": {
+    "fmt": "pass",
+    "clippy_workspace_all_targets_deny_warnings": "pass",
+    "workspace_offline": {
+      "passed": 313,
+      "failed": 0,
+      "ignored": 7
+    },
+    "vendor_high_precision_lib": {
+      "passed": 1341,
+      "failed": 0,
+      "ignored": 5
+    },
+    "cargo_metadata_bins": [
+      "velo",
+      "velod"
+    ],
+    "direct_rmp_serde": false,
+    "dependency_trees_passed": [
+      "velo-cli",
+      "velod",
+      "velo-engine-core",
+      "velo-venues-core",
+      "velo-command",
+      "velo-replay",
+      "velo-backtest",
+      "velo-ts-runtime"
+    ],
+    "bash_selftest": "not run, MSYS initialization failed with 0xC0000022"
+  },
+  "content": {
+    "grid_strat.ts": {
+      "bytes": 352,
+      "sha256": "c74aee14614f3eaf6c41f6cf85eb9357e7304aec8d02b4126afc87fd5bee1c14"
+    },
+    "opt_30k.parquet": {
+      "bytes": 2251289,
+      "sha256": "13552768fa99c9c48863f0cb9ec1659eb87bd2e0d82e874de16a0ab8267cdc6d"
+    },
+    "base.exe": {
+      "bytes": 71640576,
+      "sha256": "2548abb5ed7bbe566b684ec4773b22732e17be31b006ffb80c85b2045950e19c"
+    },
+    "base-micro.exe": {
+      "bytes": 54955008,
+      "sha256": "50580e6c3835027b4453849a6acbf19621d026231334314127e1248081a48a6b"
+    },
+    "velo.exe": {
+      "bytes": 4489728,
+      "sha256": "a8eaab4d9b23bf45140895f433d08a96a9f2a939c0b3f810b42d8a4f3103b7e0"
+    },
+    "velod.exe": {
+      "bytes": 107181056,
+      "sha256": "cb4f6d7a2137e9f6256933114b2b67ab2ed5ac56397f36fb9a9d53ebd4b60739"
+    }
+  },
+  "quick_jobs": {
+    "clients": 3,
+    "jobs": 150,
+    "passed_before": 137,
+    "passed_after": 150,
+    "mode": "alternate bt run --help and bt opt --param qty=0.01 --help"
+  },
+  "job_memory": {
+    "scope": "50 serial 20-trial opt jobs in one explicitly started backtest daemon. RSS samples collected on job completion. Offline workspace suite running concurrently.",
+    "startup_to_status_ms": 50.37,
+    "rss_before_first_bytes": 11628544,
+    "rss_one_second_after_last_bytes": 85504000,
+    "digest": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+    "workers": 10,
+    "rss_post_job_bytes": [
+      80379904,
+      79724544,
+      79626240,
+      81444864,
+      81870848,
+      80896000,
+      82157568,
+      82067456,
+      84144128,
+      85209088,
+      115281920,
+      86106112,
+      115023872,
+      117014528,
+      118423552,
+      114475008,
+      83750912,
+      117170176,
+      116064256,
+      118894592,
+      118992896,
+      120045568,
+      86159360,
+      116224000,
+      118972416,
+      119373824,
+      120954880,
+      87285760,
+      116137984,
+      119431168,
+      120479744,
+      120807424,
+      88395776,
+      116920320,
+      119463936,
+      120991744,
+      122355712,
+      89718784,
+      86224896,
+      117673984,
+      120348672,
+      120967168,
+      89018368,
+      119234560,
+      122040320,
+      122781696,
+      122376192,
+      89227264,
+      119341056,
+      85504000
+    ],
+    "elapsed_ms": [
+      586.89,
+      473.41,
+      474.59,
+      477.49,
+      484.55,
+      469.67,
+      473.33,
+      479.65,
+      465.6,
+      469.93,
+      472.89,
+      476.94,
+      536.21,
+      528.57,
+      539.84,
+      527.3,
+      484.84,
+      470.56,
+      471.77,
+      474.85,
+      513.69,
+      478.95,
+      472.02,
+      483.49,
+      479.36,
+      490.44,
+      518.4,
+      474.99,
+      472.55,
+      472.61,
+      474.6,
+      481.12,
+      487.0,
+      474.89,
+      470.06,
+      480.51,
+      532.08,
+      496.29,
+      508.18,
+      465.68,
+      512.4,
+      484.35,
+      476.46,
+      473.61,
+      472.93,
+      475.35,
+      471.97,
+      469.68,
+      475.88,
+      515.21
+    ]
+  },
+  "release_slo": [
+    "test bench_100k_l2_catalog_backtest_speedup_4x ... [SLO 100k L2 Catalog Backtest] baseline=2274.3 ms | optimized=510.4 ms | speedup=4.46x",
+    "test bench_admit_with_price_guard_and_position_p99_under_1us ... [SLO VeloRiskGuard::admit_with_price_guard()] samples=50000 p50=0.500 us | p99=0.600 us | p99.9=1.200 us | max=61.800 us",
+    "test bench_in_process_opt_20_trials_speedup_10x ... serial baseline: archived runner",
+    "Opt jobs=10, first=630.9 ms, warm median=510.1 ms (5 runs), warm speedup=10.38x",
+    "[SLO velo bt opt (20 trials)] baseline=5292.7 ms | optimized=630.9 ms | speedup=8.39x",
+    "FAILED",
+    "test bench_risk_gate_admit_p99_under_1us ... [SLO VeloRiskGuard::admit()] samples=50000 p50=0.200 us | p99=0.200 us | p99.9=0.300 us | max=19.700 us",
+    "test bench_ts_v8_step_batch_to_step_done_order_slo ... [SLO TS/V8 direct quote -> limit] samples=5000 p50=1.7 us | p99=5.2 us | p99.9=53.1 us | max=158.5 us",
+    "[SLO TS/V8 isolated quote -> limit] samples=5000 p50=11.3 us | p99=34.1 us | p99.9=68.3 us | max=95.5 us",
+    "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 11.76s"
+  ],
+  "release_paired": [
+    {
+      "pair": 0,
+      "warmup": true,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "candidate": {
+        "jobs_1_ms": 2648.8,
+        "jobs_1_workers": 1,
+        "native_ms": 480.398,
+        "native_workers": 10,
+        "jobs_4_ms": 766.048,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 477.5,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      },
+      "base": {
+        "jobs_1_ms": 2718.421,
+        "jobs_1_workers": 1,
+        "native_ms": 619.98,
+        "native_workers": 12,
+        "jobs_4_ms": 884.001,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 541.3,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      }
+    },
+    {
+      "pair": 1,
+      "warmup": false,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "base": {
+        "native_ms": 630.322,
+        "native_workers": 12,
+        "jobs_4_ms": 853.228,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 512.4,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      },
+      "candidate": {
+        "native_ms": 627.445,
+        "native_workers": 10,
+        "jobs_4_ms": 757.753,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 485.4,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      }
+    },
+    {
+      "pair": 2,
+      "warmup": false,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "candidate": {
+        "native_ms": 476.244,
+        "native_workers": 10,
+        "jobs_4_ms": 731.113,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 497.6,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      },
+      "base": {
+        "native_ms": 640.813,
+        "native_workers": 12,
+        "jobs_4_ms": 909.193,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 494.6,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      }
+    },
+    {
+      "pair": 3,
+      "warmup": false,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "base": {
+        "native_ms": 597.317,
+        "native_workers": 12,
+        "jobs_4_ms": 833.543,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 483.1,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      },
+      "candidate": {
+        "native_ms": 467.646,
+        "native_workers": 10,
+        "jobs_4_ms": 705.49,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 482.6,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      }
+    },
+    {
+      "pair": 4,
+      "warmup": false,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "candidate": {
+        "native_ms": 469.708,
+        "native_workers": 10,
+        "jobs_4_ms": 762.591,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 475.4,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      },
+      "base": {
+        "native_ms": 611.269,
+        "native_workers": 12,
+        "jobs_4_ms": 873.581,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 506.9,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      }
+    },
+    {
+      "pair": 5,
+      "warmup": false,
+      "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+      "base": {
+        "native_ms": 609.202,
+        "native_workers": 12,
+        "jobs_4_ms": 842.561,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 485.4,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.3
+      },
+      "candidate": {
+        "native_ms": 480.936,
+        "native_workers": 10,
+        "jobs_4_ms": 734.511,
+        "jobs_4_workers": 4,
+        "micro_exit": 0,
+        "l2_ms": 488.7,
+        "risk_p50_us": 0.2,
+        "risk_p99_us": 0.2
+      }
+    },
+    {
+      "metric": "native_ms",
+      "base": 611.269,
+      "candidate": 476.244,
+      "time_ratio": 0.7829109166489485,
+      "ci95": [
+        0.7431871700480484,
+        0.9954356662150458
+      ],
+      "base_per_sec": 32.7188193741217,
+      "candidate_per_sec": 41.99527973055828,
+      "throughput_ci95": [
+        1.0045852624532827,
+        1.3455560594989122
+      ]
+    },
+    {
+      "metric": "jobs_4_ms",
+      "base": 853.228,
+      "candidate": 734.511,
+      "time_ratio": 0.871760026870458,
+      "ci95": [
+        0.8041339957522771,
+        0.8881014218942652
+      ],
+      "base_per_sec": 23.440393423563222,
+      "candidate_per_sec": 27.228999974132453,
+      "throughput_ci95": [
+        1.1259975216198417,
+        1.243573838790994
+      ]
+    },
+    {
+      "metric": "l2_ms",
+      "base": 494.6,
+      "candidate": 485.4,
+      "time_ratio": 0.9989650175947009,
+      "ci95": [
+        0.9378575655947918,
+        1.0067985166872682
+      ],
+      "base_per_sec": 202183.5826930853,
+      "candidate_per_sec": 206015.65718994645,
+      "throughput_ci95": [
+        0.9932473910374463,
+        1.066259991586033
+      ]
+    },
+    {
+      "metric": "risk_p50_us",
+      "base": 0.2,
+      "candidate": 0.2,
+      "time_ratio": 1.0,
+      "ci95": [
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "metric": "risk_p99_us",
+      "base": 0.3,
+      "candidate": 0.2,
+      "time_ratio": 1.0,
+      "ci95": [
+        0.6666666666666667,
+        1.0
+      ]
+    }
+  ]
+}
