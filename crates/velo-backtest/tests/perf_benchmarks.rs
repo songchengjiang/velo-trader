@@ -66,13 +66,13 @@ fn percentile_us(sorted_ns: &[u64], pct: f64) -> f64 {
 
 #[test]
 #[ignore]
-fn bench_risk_gate_admit_p99_under_2us() {
+fn bench_risk_gate_admit_p99_under_1us() {
     bench_admission::<false>();
 }
 
 #[test]
 #[ignore]
-fn bench_admit_with_price_guard_and_position_p99_under_2us() {
+fn bench_admit_with_price_guard_and_position_p99_under_1us() {
     bench_admission::<true>();
 }
 
@@ -163,16 +163,48 @@ fn bench_admission<const MARKED: bool>() {
     } else {
         "admit"
     };
-    println!("[SLO RiskGate::{method}()] samples={SAMPLES} p50={p50:.3} us | p99={p99:.3} us");
-    assert!(
-        p99 < 2.0,
-        "RiskGate::admit() p99={p99:.3} us violated < 2.0 us SLO"
+    let p999 = percentile_us(&samples_ns, 99.9);
+    let max = percentile_us(&samples_ns, 100.0);
+    println!(
+        "[SLO VeloRiskGuard::{method}()] samples={SAMPLES} p50={p50:.3} us | p99={p99:.3} us | p99.9={p999:.3} us | max={max:.3} us"
     );
+    assert!(
+        p99 < 1.0,
+        "VeloRiskGuard::admit() p99={p99:.3} us violated < 1.0 us SLO"
+    );
+}
+
+#[derive(Default)]
+struct CapturedOrders(Vec<velo_command::strategy_step::StrategyTradeAction>);
+
+impl velo_ts_runtime::StrategyHostChannel for CapturedOrders {
+    fn query(
+        &mut self,
+        _: velo_command::strategy::StrategyQuery,
+    ) -> std::io::Result<velo_command::strategy::StrategyQueryResult> {
+        panic!("unexpected cold query in quote benchmark")
+    }
+    fn push_trade(
+        &mut self,
+        order: velo_command::strategy_step::StrategyTradeAction,
+    ) -> std::io::Result<()> {
+        self.0.push(order);
+        Ok(())
+    }
+}
+
+#[test]
+fn same_quotes_emit_identical_direct_and_thread_orders() {
+    compare_quote_drivers(0, 64, false);
 }
 
 #[test]
 #[ignore]
 fn bench_ts_v8_step_batch_to_step_done_order_slo() {
+    compare_quote_drivers(500, 5_000, true);
+}
+
+fn compare_quote_drivers(warmup: usize, samples: usize, measure: bool) {
     let dir = tempfile::tempdir().unwrap();
     let strategy_path = dir.path().join("bench_mm_v3.ts");
     fs::write(
@@ -188,67 +220,118 @@ export default {
     )
     .unwrap();
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+        .unwrap()
+        .block_on(run_quote_drivers(&strategy_path, warmup, samples, measure));
+}
+
+async fn run_quote_drivers(
+    strategy_path: &std::path::Path,
+    warmup: usize,
+    samples: usize,
+    measure: bool,
+) {
+    use std::{cell::RefCell, rc::Rc};
+    let inst = btc_instrument_id();
+    let session = Session::all(inst);
+    let frame = |i: usize| StepBatch {
+        quotes: vec![sample_quote(inst, i as u64)],
+        ..Default::default()
+    };
+    let orders = Rc::new(RefCell::new(CapturedOrders::default()));
+    let mut direct_ns = Vec::with_capacity(samples);
+    {
+        let (mut core, _, _) = velo_ts_runtime::TsStrategyCore::new(
+            strategy_path,
+            &fs::read_to_string(strategy_path).unwrap(),
+            Some(orders.clone()),
+            None,
+        )
+        .await
         .unwrap();
-    rt.block_on(async {
-let mut driver=velo_ts_runtime::driver::spawn_strategy(&strategy_path,None,128).await.unwrap().driver;
-
-        let inst = btc_instrument_id();
-driver.send(StepRequest::Start{session:Session::all(inst),bar_type:None,indicator_bars:BTreeMap::new(),bar_type_table:vec![],initial_params:BTreeMap::new()},1,0).unwrap();
-assert!(matches!(driver.receive().await.unwrap(),StepReply::StepDone{..}));
-
-        const WARMUP: usize = 500;
-        const SAMPLES: usize = 5_000;
-
-        for i in 0..WARMUP {
-            let batch = StepBatch {
-                quotes: vec![sample_quote(inst, i as u64)],
-                ..StepBatch::default()
-            };
-driver.send(StepRequest::StepBatch(Box::new(batch)),1,0).unwrap();let rep=driver.receive().await.unwrap();
-            assert!(matches!(rep, StepReply::StepDone { ref trades, .. } if trades.len() == 1));
-        }
-
-        let mut lat_ns = Vec::with_capacity(SAMPLES);
-        for i in 0..SAMPLES {
-            let batch = StepBatch {
-                quotes: vec![sample_quote(inst, (WARMUP + i) as u64)],
-                ..StepBatch::default()
-            };
-            let t0 = Instant::now();
-driver.send(StepRequest::StepBatch(Box::new(batch)),1,0).unwrap();let rep=driver.receive().await.unwrap();
-            let dt = t0.elapsed().as_nanos() as u64;
-            match rep {
-                StepReply::StepDone { trades, .. } => {
-                    assert_eq!(trades.len(), 1);
-                    assert!(matches!(trades[0].trade, StrategyTrade::Limit { .. }));
-                }
-                other => panic!("unexpected reply: {other:?}"),
+        core.start_session(
+            session.clone(),
+            None,
+            BTreeMap::new(),
+            vec![],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        for i in 0..(warmup + samples) {
+            let batch = frame(i);
+            let start = Instant::now();
+            core.process_step_batch(&batch, false).await.unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(orders.borrow().0.len(), i + 1);
+            if i >= warmup {
+                direct_ns.push(elapsed.as_nanos() as u64);
             }
-            lat_ns.push(dt);
         }
-
-        lat_ns.sort_unstable();
-        let p50 = percentile_us(&lat_ns, 50.0);
-        let p95 = percentile_us(&lat_ns, 95.0);
-        let p99 = percentile_us(&lat_ns, 99.0);
-        println!(
-            "[SLO TS/V8 StepBatch->StepDone(order)] samples={SAMPLES} p50={p50:.1} us | p95={p95:.1} us | p99={p99:.1} us"
-        );
-        assert!(
-            p50 < 150.0,
-            "StepBatch->StepDone(order) p50={p50:.1} us violated < 150 us SLO"
-        );
-        assert!(
-            p99 < 500.0,
-            "StepBatch->StepDone(order) p99={p99:.1} us violated < 500 us SLO"
-        );
-
-for r in [StepRequest::Stop,StepRequest::FinishStop]{driver.send(r,1,0).unwrap();let _=driver.receive().await.unwrap();}
-driver.exit.await.unwrap().unwrap();
-    });
+    }
+    let mut driver = velo_ts_runtime::driver::spawn_strategy(strategy_path, None, 128)
+        .await
+        .unwrap()
+        .driver;
+    driver
+        .send(
+            StepRequest::Start {
+                session,
+                bar_type: None,
+                indicator_bars: BTreeMap::new(),
+                bar_type_table: vec![],
+                initial_params: BTreeMap::new(),
+            },
+            1,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(
+        driver.receive().await.unwrap(),
+        StepReply::StepDone { .. }
+    ));
+    let mut isolated_ns = Vec::with_capacity(samples);
+    for i in 0..(warmup + samples) {
+        let batch = frame(i);
+        let start = Instant::now();
+        driver
+            .send(StepRequest::StepBatch(Box::new(batch)), 1, 0)
+            .unwrap();
+        let reply = driver.receive().await.unwrap();
+        let elapsed = start.elapsed();
+        let StepReply::StepDone { trades, .. } = reply else {
+            panic!("unexpected reply {reply:?}")
+        };
+        assert_eq!(trades.len(), 1);
+        assert!(matches!(trades[0].trade, StrategyTrade::Limit { .. }));
+        assert_eq!(trades[0], orders.borrow().0[i], "order {i}");
+        if i >= warmup {
+            isolated_ns.push(elapsed.as_nanos() as u64);
+        }
+    }
+    for request in [StepRequest::Stop, StepRequest::FinishStop] {
+        driver.send(request, 1, 0).unwrap();
+        let _ = driver.receive().await.unwrap();
+    }
+    driver.exit.await.unwrap().unwrap();
+    if measure {
+        for (name, mut ns, limit50, limit99) in [
+            ("direct", direct_ns, 25.0, 80.0),
+            ("isolated", isolated_ns, 40.0, 120.0),
+        ] {
+            ns.sort_unstable();
+            let [p50, p99, p999, max] = [50.0, 99.0, 99.9, 100.0].map(|p| percentile_us(&ns, p));
+            println!(
+                "[SLO TS/V8 {name} quote -> limit] samples={samples} p50={p50:.1} us | p99={p99:.1} us | p99.9={p999:.1} us | max={max:.1} us"
+            );
+            assert!(
+                p50 < limit50 && p99 < limit99,
+                "{name} exceeded p50/p99 limit {limit50}/{limit99} us"
+            );
+        }
+    }
 }
 
 fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, t0_ms: i64) {
@@ -313,7 +396,7 @@ fn write_l2_levels_parquet(path: &std::path::Path, frames: usize, depth: usize, 
 
 #[test]
 #[ignore]
-fn bench_100k_l2_catalog_backtest_speedup_3x() {
+fn bench_100k_l2_catalog_backtest_speedup_4x() {
     use nautilus_model::{
         identifiers::{InstrumentId, TraderId},
         types::{Currency, Money},
@@ -474,8 +557,8 @@ fn bench_100k_l2_catalog_backtest_speedup_3x() {
         "[SLO 100k L2 Catalog Backtest] baseline={baseline_ms:.1} ms | optimized={opt_ms:.1} ms | speedup={speedup:.2}x"
     );
     assert!(
-        speedup >= 3.0,
-        "100k L2 Catalog backtest speedup={speedup:.2}x violated >= 3.0x SLO"
+        speedup >= 4.0,
+        "100k L2 Catalog backtest speedup={speedup:.2}x violated >= 4.0x SLO"
     );
 }
 
@@ -518,10 +601,22 @@ export default VeloStrategy({
         fs::copy(&pq_path, dir.join("opt_30k.parquet")).unwrap();
         fs::copy(&strat_path, dir.join("grid_strat.ts")).unwrap();
     }
-    // Baseline: old per-process CLI opt pattern (20 separate `velo bt run` subprocesses).
+    // Use the actual archived runner when available. The fallback measures serial C/S only.
+    let baseline = std::env::var_os("VELO_BENCH_BASE_RUNNER");
+    println!(
+        "serial baseline: {}",
+        if baseline.is_some() {
+            "archived runner"
+        } else {
+            "current CLI"
+        }
+    );
     let base_t0 = Instant::now();
     for trial in 1..=TRIALS {
-        let out = bt_command()
+        let mut command = baseline
+            .as_ref()
+            .map_or_else(bt_command, std::process::Command::new);
+        let out = command
             .args([
                 "run",
                 "--funding-catalog",
@@ -550,38 +645,56 @@ export default VeloStrategy({
     }
     let baseline_ms = base_t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Optimized Phase 5 path: single-process shared-memory `velo bt opt` (decode once, N-thread fan-out).
-    let opt_t0 = Instant::now();
-    let out = bt_command()
-        .args([
-            "opt",
-            "--funding-catalog",
-            funding_catalog.to_str().unwrap(),
-            "--parquet",
-            pq_path.to_str().unwrap(),
-            "--from",
-            &T0.to_string(),
-            "--to",
-            &T1.to_string(),
-            "--strategy",
-            strat_path.to_str().unwrap(),
-            "--param",
-            &format!("bias=1..{TRIALS}:1"),
-            "--return-bucket-ms",
-            "1000",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    let opt_ms = opt_t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        out.status.success(),
-        "in-process opt failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let run = || {
+        let opt_t0 = Instant::now();
+        let out = bt_command()
+            .args([
+                "opt",
+                "--funding-catalog",
+                funding_catalog.to_str().unwrap(),
+                "--parquet",
+                pq_path.to_str().unwrap(),
+                "--from",
+                &T0.to_string(),
+                "--to",
+                &T1.to_string(),
+                "--strategy",
+                strat_path.to_str().unwrap(),
+                "--param",
+                &format!("bias=1..{TRIALS}:1"),
+                "--return-bucket-ms",
+                "1000",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let opt_ms = opt_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            out.status.success(),
+            "in-process opt failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["completed_trials"], TRIALS);
+        (opt_ms, report)
+    };
+    let (opt_ms, first) = run();
+    let mut warm = Vec::new();
+    for _ in 0..5 {
+        let (ms, report) = run();
+        for key in ["windows", "trials", "top_trials"] {
+            assert_eq!(first[key], report[key], "warm {key}");
+        }
+        warm.push(ms);
+    }
+    warm.sort_by(f64::total_cmp);
+    let hot_ms = warm[2];
+    println!(
+        "Opt jobs={}, first={opt_ms:.1} ms, warm median={hot_ms:.1} ms (5 runs), warm speedup={:.2}x",
+        first["jobs"],
+        baseline_ms / hot_ms
     );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["completed_trials"], TRIALS);
 
     let speedup = baseline_ms / opt_ms;
     println!(
@@ -590,5 +703,65 @@ export default VeloStrategy({
     assert!(
         speedup >= 10.0,
         "velo bt opt 20-trial speedup={speedup:.2}x violated >= 10.0x SLO"
+    );
+}
+
+#[test]
+fn opt_revalidates_replaced_parquet_with_unchanged_size_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.parquet");
+    let from = 1_704_083_260_000i64;
+    write_l2_levels_parquet(&path, 64, 20, from);
+    let strategy = dir.path().join("idle.ts");
+    fs::write(
+        &strategy,
+        r#"import { VeloStrategy } from "@velo/strategy-sdk";
+export default VeloStrategy({
+ params: { bias: {type:"integer",default:1,min:1,max:2} }, on_quote() {}
+});"#,
+    )
+    .unwrap();
+    let catalog =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replay/tests/fixtures/short-funding");
+    let run = || {
+        bt_command()
+            .arg("opt")
+            .arg("--funding-catalog")
+            .arg(&catalog)
+            .arg("--parquet")
+            .arg(&path)
+            .arg("--strategy")
+            .arg(&strategy)
+            .args([
+                "--param",
+                "bias=1..2:1",
+                "--from",
+                &from.to_string(),
+                "--to",
+                &(from + 640).to_string(),
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let a = run();
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut buf = fs::read(&path).unwrap();
+    *buf.last_mut().unwrap() ^= 1;
+    fs::write(&path, buf).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+    let b = run();
+    assert!(!b.status.success());
+    assert!(
+        String::from_utf8_lossy(&b.stderr).contains("history.parquet"),
+        "{}",
+        String::from_utf8_lossy(&b.stderr)
     );
 }
