@@ -375,6 +375,21 @@ pub(super) async fn supervise_async(
         MarketFeedStream::Mailbox { mailbox } => Some(mailbox.clone()),
         MarketFeedStream::Fixture { .. } => None,
     };
+    // Poll the timer alongside the callback future, including while the
+    // strategy worker is busy. The fixture has no ordered ingress.
+    let mut ordered_timer = ingress.as_ref().and_then(|_| timer.take());
+    let publish_timers = async {
+        if let (Some(mailbox), Some(interval)) = (&ingress, &mut ordered_timer) {
+            loop {
+                interval.tick().await;
+                let now = get_atomic_clock_realtime().get_time_ns().as_millis();
+                if mailbox.push_timer(now) {
+                    return;
+                }
+            }
+        }
+        std::future::pending::<()>().await
+    };
     let callbacks = async {
         loop {
             let running = lp.status.borrow().state == StrategyState::Running;
@@ -417,7 +432,7 @@ pub(super) async fn supervise_async(
         }
     };
     let overload = async {
-        match ingress {
+        match &ingress {
             Some(mailbox) => mailbox.wait_for_overload().await,
             None => std::future::pending::<()>().await,
         }
@@ -425,6 +440,7 @@ pub(super) async fn supervise_async(
     let loop_result: io::Result<Option<ControlReply>> = tokio::select! {
         biased;
         _ = overload => Err(io::Error::other("Strategy mailbox overflow or expired frame")),
+        _ = publish_timers => Err(io::Error::other("Strategy timer delivery failed")),
         outcome = callbacks => outcome,
     };
 

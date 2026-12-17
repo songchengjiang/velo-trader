@@ -104,12 +104,21 @@ fn ordered_ingress_preserves_quotes_versions_and_fences_before_delivery() {
     for seq in 42..44 {
         version.store(seq, Ordering::Release);
         assert!(!inbox.push_quote(quote));
+        if seq == 42 {
+            assert!(!inbox.push_timer(1000));
+        }
     }
     for seq in 42..44 {
         let mut batch = velo_command::strategy_step::StepBatch::default();
         assert!(inbox.drain_into_batch(&mut batch));
         assert_eq!(inbox.frame_version(), Some(seq));
         assert_eq!(batch.quotes, vec![quote]);
+        if seq == 42 {
+            assert!(inbox.drain_into_batch(&mut batch));
+            assert_eq!(inbox.frame_version(), Some(42));
+            assert_eq!(batch.timer_now_ms, Some(1000));
+            assert!(batch.quotes.is_empty());
+        }
     }
     for _ in 0..4097 {
         inbox.push_quote(quote);

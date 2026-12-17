@@ -356,6 +356,16 @@ impl MarketMailbox {
         self.notify.notify_one();
         dropped
     }
+    /// Timers must not jump ahead of an earlier quote while the worker is busy.
+    /// The return value follows push_quote: true indicates a failed delivery.
+    pub fn push_timer(&self, now_ms: u64) -> bool {
+        self.ordered.is_none()
+            || self.enqueue(StepBatch {
+                timer_now_ms: Some(now_ms),
+                ..StepBatch::default()
+            })
+    }
+
     fn push_execution(&self, event: StrategyExecutionEvent) {
         if self.ordered.as_ref().is_some_and(|q| q.execution_callbacks) {
             self.enqueue(StepBatch {
