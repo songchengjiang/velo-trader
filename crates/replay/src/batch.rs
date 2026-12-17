@@ -71,7 +71,11 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
     /// emits `Data::Deltas` strictly BEFORE `Data::Quote` (required by the two-phase frame
     /// boundary protocol).
     pub fn next_batch(&mut self) -> Result<Option<DataBatch>, ReplayError> {
-        let mut data = Vec::with_capacity(self.chunk_frames * 2);
+        let mut bytes = self.chunk_frames.saturating_mul(2 * size_of::<Data>());
+        self.reader.control.admit(bytes)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.chunk_frames.saturating_mul(2))
+            .map_err(crate::catalog::invalid)?;
         let mut frames = 0u64;
         let mut first_time_ms = 0u64;
         let mut last_time_ms = 0u64;
@@ -94,6 +98,13 @@ impl<D: HistoricalDataDecoder> StreamingDataBatcher<D> {
             frames += 1;
 
             // Strict ordering invariant: BookDeltas BEFORE QuoteTick on every single frame!
+            bytes = bytes
+                .saturating_add(size_of_val(&decoded.deltas))
+                .saturating_add(
+                    decoded.deltas.deltas.capacity()
+                        * size_of::<nautilus_model::data::OrderBookDelta>(),
+                );
+            self.reader.control.admit(bytes)?;
             data.push(Data::BookDeltas(Box::new(decoded.deltas)));
             data.push(Data::Quote(decoded.quote));
         }

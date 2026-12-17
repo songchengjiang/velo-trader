@@ -40,6 +40,7 @@ pub struct ReplayBacktestSource<D> {
     decoder: D,
     funding: bool,
     settlements: Option<FundingPlan>,
+    control: Option<velo_replay::reader::DecodeControl>,
 }
 
 impl<D: HistoricalDataDecoder + 'static> ReplayBacktestSource<D> {
@@ -49,7 +50,12 @@ impl<D: HistoricalDataDecoder + 'static> ReplayBacktestSource<D> {
             decoder,
             funding: true,
             settlements: None,
+            control: None,
         }
+    }
+    pub(crate) fn with_control(mut self, control: velo_replay::reader::DecodeControl) -> Self {
+        self.control = Some(control);
+        self
     }
     #[must_use]
     pub const fn with_funding(mut self, enabled: bool) -> Self {
@@ -121,7 +127,8 @@ impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSo
         to_ms: u64,
         chunk_frames: usize,
     ) -> anyhow::Result<Box<dyn BacktestDataStream>> {
-        let reader = ReplayReader::open(parquet_path, from_ms, to_ms)?;
+        let reader = ReplayReader::open(parquet_path, from_ms, to_ms)?
+            .with_control(self.control.unwrap_or_default());
         let batcher = StreamingDataBatcher::new_incremental(reader, self.decoder, chunk_frames);
         Ok(Box::new(ReplayBacktestStream { batcher }))
     }

@@ -22,9 +22,13 @@ use velo_command::{
         StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
         StrategyState, StrategyStatus, coerce_cli_params,
     },
-    strategy_step::{Session, StrategyTradeAction, build_bar_type_table},
+    strategy_step::{
+        Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
+        build_bar_type_table,
+    },
 };
 use velo_engine_core::{
+    StrategyStepOutcome, TsExecutionDriver,
     backtest_strategy_core::{
         BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver, bounded_message,
         rejections_to_order_denied,
@@ -42,13 +46,18 @@ use velo_ts_runtime::{
     read_source,
 };
 
-type EmittedTrades = Rc<RefCell<Vec<StrategyTradeAction>>>;
+#[derive(Default)]
+struct EmittedTrades {
+    actions: Vec<StrategyTradeAction>,
+    bytes: velo_ts_runtime::channel::ActionBudget,
+}
+type SharedTrades = Rc<RefCell<EmittedTrades>>;
 
 struct InProcessChannel {
     cache_rc: Rc<RefCell<Cache>>,
     instruments: Vec<InstrumentAny>,
     market_resolver: Option<MarketResolver>,
-    emitted_trades: EmittedTrades,
+    emitted_trades: SharedTrades,
 }
 
 impl StrategyHostChannel for InProcessChannel {
@@ -67,13 +76,20 @@ impl StrategyHostChannel for InProcessChannel {
         )
     }
 
+    fn charge_action(&mut self, bytes: usize) -> io::Result<()> {
+        self.emitted_trades.borrow_mut().bytes.charge(bytes)
+    }
     fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
         if let Some(target) = action.trade.target()
             && !self.instruments.iter().any(|inst| inst.id() == target)
         {
             return Err(io::Error::other("unauthorized instrument"));
         }
-        self.emitted_trades.borrow_mut().push(action);
+        let mut trades = self.emitted_trades.borrow_mut();
+        if trades.actions.len() >= velo_command::strategy::SIMULATED_PENDING_TRADES {
+            return Err(io::Error::other("Strategy pending trade limit exceeded"));
+        }
+        trades.actions.push(action);
         Ok(())
     }
 }
@@ -199,7 +215,7 @@ impl SyncDirectDriverFactory {
             ));
         }
         let tokio_rt = tokio::runtime::Builder::new_current_thread().build()?;
-        let emitted_trades: EmittedTrades = Rc::new(RefCell::new(Vec::new()));
+        let emitted_trades = SharedTrades::default();
         let shared_channel: SharedChannel = Rc::new(RefCell::new(InProcessChannel {
             cache_rc: Rc::clone(&cache_rc),
             instruments: self.instruments.clone(),
@@ -365,7 +381,12 @@ impl SyncDirectDriverFactory {
             _staged: self.staged,
             runtime,
             emitted_trades,
-            tokio_rt,
+            tokio_rt: Rc::new(tokio_rt),
+            stamp: StepStamp {
+                run_id: session.session_id,
+                generation: 1,
+                ..StepStamp::default()
+            },
             core,
             callbacks: subscribed,
             execution_callbacks,
@@ -435,8 +456,9 @@ pub struct SyncDirectDriver {
     deferred_start_ns: Option<u64>,
     _staged: Arc<StagedStrategy>,
     runtime: TsStrategyCore,
-    emitted_trades: EmittedTrades,
-    tokio_rt: tokio::runtime::Runtime,
+    emitted_trades: SharedTrades,
+    tokio_rt: Rc<tokio::runtime::Runtime>,
+    stamp: StepStamp,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
     execution_callbacks: bool,
@@ -446,7 +468,9 @@ pub struct SyncDirectDriver {
 
 impl SyncDirectDriver {
     fn drain_emitted_trades(&self) -> Vec<StrategyTradeAction> {
-        std::mem::take(&mut *self.emitted_trades.borrow_mut())
+        let mut pending = self.emitted_trades.borrow_mut();
+        pending.bytes.reset();
+        std::mem::take(&mut pending.actions)
     }
 
     fn sync_warmed(&mut self) {
@@ -465,6 +489,16 @@ impl SyncDirectDriver {
         logs: &mut Vec<String>,
     ) -> io::Result<Vec<BufferedStrategyCommand>> {
         let actions = self.drain_emitted_trades();
+        self.plan_actions(actions, cache, ts_event_ns, logs)
+    }
+
+    fn plan_actions(
+        &mut self,
+        actions: Vec<StrategyTradeAction>,
+        cache: Option<&Cache>,
+        ts_event_ns: u64,
+        logs: &mut Vec<String>,
+    ) -> io::Result<Vec<BufferedStrategyCommand>> {
         if actions.is_empty() {
             return Ok(Vec::new());
         }
@@ -478,14 +512,14 @@ impl SyncDirectDriver {
                         .block_on(self.runtime.invoke_execution(denial))
                         .map_err(io::Error::other)?,
                 );
-            }
-            let follow_up = self.drain_emitted_trades();
-            if !follow_up.is_empty() {
-                commands.extend(
-                    self.core
-                        .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns)
-                        .0,
-                );
+                let follow_up = self.drain_emitted_trades();
+                if !follow_up.is_empty() {
+                    commands.extend(
+                        self.core
+                            .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns)
+                            .0,
+                    );
+                }
             }
         }
         Ok(commands)
@@ -514,20 +548,6 @@ impl SyncDirectDriver {
         Ok((logs, commands))
     }
 
-    fn apply_step_logs(
-        &mut self,
-        res: Result<Vec<String>, String>,
-        cache: &Cache,
-        ts_ns: u64,
-        all_commands: &mut Vec<BufferedStrategyCommand>,
-        step_logs: &mut Vec<String>,
-    ) -> Result<(), io::Error> {
-        let mut logs = res.map_err(io::Error::other)?;
-        all_commands.extend(self.plan_emitted(Some(cache), ts_ns, &mut logs)?);
-        step_logs.extend(logs);
-        Ok(())
-    }
-
     fn fault_step(
         &mut self,
         commands: Vec<BufferedStrategyCommand>,
@@ -543,6 +563,43 @@ impl SyncDirectDriver {
             commands,
             faulted: Some(msg),
         }
+    }
+}
+
+impl TsExecutionDriver for SyncDirectDriver {
+    async fn step(&mut self, frame: StrategyStepEnvelope) -> io::Result<StrategyStepOutcome> {
+        let stamp = frame.stamp;
+        if !stamp.follows(self.stamp) || stamp.param_version != self.runtime.param_version() {
+            return Err(io::Error::other("Stale backtest strategy frame"));
+        }
+        self.stamp = stamp;
+        let logs = self
+            .runtime
+            .process_step_batch(&frame.request, false)
+            .await
+            .map_err(io::Error::other)?;
+        if let Some(gate) = self.core.role_gate() {
+            for d in &frame.request.book_deltas {
+                gate.book(d);
+            }
+            for t in &frame.request.trades {
+                gate.trade(t);
+            }
+            for q in &frame.request.quotes {
+                gate.quote(q);
+            }
+            for b in &frame.request.bars {
+                gate.bar(b);
+            }
+            if self.runtime.has_indicator_deps() {
+                gate.warmed(self.runtime.warmed_indicators().await);
+            }
+        }
+        Ok(StrategyStepOutcome {
+            stamp,
+            actions: self.drain_emitted_trades(),
+            logs,
+        })
     }
 }
 
@@ -599,118 +656,102 @@ impl BacktestStepHandler for SyncDirectDriver {
             return BacktestStepOutput::default();
         }
         let mut all_commands = self.core.take_startup_commands();
-        let mut step_logs = Vec::new();
-        let (mut book_inc, mut quote_inc, mut trade_inc, mut bar_inc) = (0u64, 0u64, 0u64, 0u64);
         let ts = input.ts_event_ns;
-
-        if let Some(snapshot) = input.book_snapshot {
-            self.runtime.update_book_snapshot(snapshot);
-        }
+        let mut step_logs = Vec::new();
+        let mut events = input.execution_events;
         if self.execution_callbacks {
-            let denials = rejections_to_order_denied(
+            events.extend(rejections_to_order_denied(
                 self.core.strategy_id(),
                 self.core.instrument().id(),
                 &input.rejected_commands,
                 ts,
-            );
-            for ev in input.execution_events.iter().chain(denials.iter()) {
-                let res = self.tokio_rt.block_on(self.runtime.invoke_execution(ev));
-                if let Err(e) =
-                    self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-                {
-                    return self.fault_step(all_commands, e);
-                }
-            }
+            ));
+        } else {
+            events.clear();
         }
-        if self.callbacks.mark_funding
-            && let Some(ev) = input.mark_funding.as_ref()
-        {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_mark_funding(ev));
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
+        let cb = self.callbacks;
+        let (mut book_inc, mut quote_inc, mut trade_inc, mut bar_inc) = (0, 0, 0, 0);
+        // One engine dispatch can carry older receipts, a book/quote pair
+        // and a timer. Plan each callback before any later gate or indicator
+        // update can authorize its actions. All share the same cache borrow.
+        let rt = self.tokio_rt.clone();
+        let result = (|| -> io::Result<()> {
+            let mut deliver = |request: StepBatch| -> io::Result<()> {
+                let seq = self.stamp.seq + 1;
+                let stamp = StepStamp {
+                    seq,
+                    ts_ns: request.event_time_ns().unwrap_or(ts),
+                    param_version: self.runtime.param_version(),
+                    state_version: seq,
+                    ..self.stamp
+                };
+                let outcome = rt.block_on(self.step(StrategyStepEnvelope { stamp, request }))?;
+                step_logs.extend(outcome.logs);
+                all_commands.extend(self.plan_actions(
+                    outcome.actions,
+                    Some(cache),
+                    ts,
+                    &mut step_logs,
+                )?);
+                Ok(())
+            };
+            for event in events {
+                deliver(StepBatch {
+                    execution_events: vec![event],
+                    ..Default::default()
+                })?;
             }
-        }
-        if self.callbacks.book_deltas
-            && let Some(d) = input.book_deltas.as_deref()
-        {
-            let res = self
-                .tokio_rt
-                .block_on(self.runtime.invoke_market(MarketEvent::BookDeltas(d)));
-            if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() {
-                    gate.book(d);
-                }
-                self.sync_warmed();
+            if let Some(event) = input.mark_funding.filter(|_| cb.mark_funding) {
+                deliver(StepBatch {
+                    mark_funding: vec![event],
+                    ..Default::default()
+                })?;
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
+            let mut snapshot: Vec<_> = input.book_snapshot.into_iter().collect();
+            if let Some(book) = input.book_deltas.filter(|_| cb.book_deltas) {
+                deliver(StepBatch {
+                    book_deltas: vec![*book],
+                    book_snapshots: snapshot.clone(),
+                    ..Default::default()
+                })?;
+                book_inc = 1;
             }
-            book_inc += 1;
-        }
-        if self.callbacks.trade
-            && let Some(t) = input.trade.as_ref()
-        {
-            let res = self
-                .tokio_rt
-                .block_on(self.runtime.invoke_market(MarketEvent::Trade(t)));
-            if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() {
-                    gate.trade(t);
-                }
-                self.sync_warmed();
+            if let Some(trade) = input.trade.filter(|_| cb.trade) {
+                deliver(StepBatch {
+                    trades: vec![trade],
+                    book_snapshots: std::mem::take(&mut snapshot),
+                    ..Default::default()
+                })?;
+                trade_inc = 1;
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
+            if let Some(quote) = input.quote.filter(|_| cb.quote) {
+                deliver(StepBatch {
+                    quotes: vec![quote],
+                    book_snapshots: std::mem::take(&mut snapshot),
+                    ..Default::default()
+                })?;
+                quote_inc = 1;
             }
-            trade_inc += 1;
-        }
-        if self.callbacks.quote
-            && let Some(q) = input.quote.as_ref()
-        {
-            let res = self
-                .tokio_rt
-                .block_on(self.runtime.invoke_market(MarketEvent::Quote(q)));
-            if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() {
-                    gate.quote(q);
-                }
-                self.sync_warmed();
+            if let Some(bar) = input.bar.filter(|_| cb.bar) {
+                deliver(StepBatch {
+                    bars: vec![bar],
+                    book_snapshots: std::mem::take(&mut snapshot),
+                    ..Default::default()
+                })?;
+                bar_inc = 1;
             }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
+            let timer_now_ms = input.timer_now_ms.filter(|_| cb.timer_ms.is_some());
+            if timer_now_ms.is_some() || (book_inc == 0 && !snapshot.is_empty()) {
+                deliver(StepBatch {
+                    timer_now_ms,
+                    book_snapshots: snapshot,
+                    ..Default::default()
+                })?;
             }
-            quote_inc += 1;
-        }
-        if self.callbacks.bar
-            && let Some(b) = input.bar.as_ref()
-        {
-            let res = self
-                .tokio_rt
-                .block_on(self.runtime.invoke_market(MarketEvent::Bar(b)));
-            if res.is_ok() {
-                if let Some(gate) = self.core.role_gate() {
-                    gate.bar(b);
-                }
-                self.sync_warmed();
-            }
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
-            }
-            bar_inc += 1;
-        }
-        if self.callbacks.timer_ms.is_some()
-            && let Some(now_ms) = input.timer_now_ms
-        {
-            let res = self.tokio_rt.block_on(self.runtime.invoke_timer(now_ms));
-            if let Err(e) = self.apply_step_logs(res, cache, ts, &mut all_commands, &mut step_logs)
-            {
-                return self.fault_step(all_commands, e);
-            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            return self.fault_step(all_commands, e);
         }
         if !step_logs.is_empty() || book_inc > 0 || quote_inc > 0 || trade_inc > 0 || bar_inc > 0 {
             self.core.publish_status(&self.status_tx, step_logs, |s| {

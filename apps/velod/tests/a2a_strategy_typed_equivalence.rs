@@ -295,6 +295,7 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 }
 
 struct MockLiveState {
+    settlement: tokio::sync::watch::Sender<Value>,
     charge_taker: std::sync::atomic::AtomicBool,
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
@@ -528,7 +529,25 @@ async fn spawn_minimal_mock_ws(
                 let Ok(mut ws) = accept_async(stream).await else {
                     return;
                 };
-                while let Some(Ok(msg)) = ws.next().await {
+                let mut settlement = state.settlement.subscribe();
+                let mut resting_order = None;
+                let mut account_user = None;
+                loop {
+                    let msg = tokio::select! {
+                        msg = ws.next() => match msg {
+                            Some(Ok(msg)) => msg,
+                            _ => break,
+                        },
+                        Ok(()) = settlement.changed(), if account_user.is_some() => {
+                            let frame = json!({
+                                "channel":"clearinghouseState",
+                                "data":{"user":account_user, "dex":"",
+                                        "clearinghouseState":settlement.borrow_and_update().clone()}
+                            });
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                    };
                     let Message::Text(text) = msg else {
                         if let Message::Ping(p) = msg {
                             let _ = ws.send(Message::Pong(p)).await;
@@ -552,6 +571,9 @@ async fn spawn_minimal_mock_ws(
                                 "data": { "method": "subscribe", "subscription": sub }
                             });
                             let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                            if sub_type == "clearinghouseState" {
+                                account_user = sub.get("user").cloned();
+                            }
                             if sub_type == "allDexsClearinghouseState" {
                                 let user = sub
                                     .get("user")
@@ -595,6 +617,16 @@ async fn spawn_minimal_mock_ws(
                             let mut updates = Vec::new();
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
+                                "modify" | "cancel" | "cancelByCloid"
+                                    if state.charge_taker.load(Ordering::Acquire) =>
+                                {
+                                    settlement_parity::order_action(
+                                        &state,
+                                        &action,
+                                        &mut resting_order,
+                                        &mut updates,
+                                    )
+                                }
                                 "order" => {
                                     let orders = action
                                         .get("orders")
@@ -708,6 +740,9 @@ async fn spawn_minimal_mock_ws(
                                         });
                                         if let Some(ref c) = cloid {
                                             order_obj["cloid"] = json!(c);
+                                        }
+                                        if state.charge_taker.load(Ordering::Acquire) {
+                                            resting_order = Some(order_obj.clone());
                                         }
                                         updates.push(json!({
                                             "order": order_obj,
@@ -983,6 +1018,7 @@ async fn mock_live_host(
     Arc<MockLiveState>,
 ) {
     let state = Arc::new(MockLiveState {
+        settlement: tokio::sync::watch::channel(Value::Null).0,
         charge_taker: std::sync::atomic::AtomicBool::new(false),
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),

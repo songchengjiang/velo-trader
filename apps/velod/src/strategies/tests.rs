@@ -154,3 +154,5 @@ async fn expired_mailbox_revokes_even_without_new_input_or_a_worker_reply() {
     assert_eq!(epoch.load(Ordering::Acquire), 14);
     assert!(check_run_epoch(13, &epoch).is_err());
 }
+
+mod emergency;

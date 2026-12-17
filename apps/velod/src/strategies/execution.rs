@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::atomic::AtomicU64};
+use std::{collections::HashMap, sync::atomic::AtomicU64, time::Duration};
 
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
@@ -9,13 +9,11 @@ use nautilus_model::{
 };
 use serde_json::Value;
 use velo_command::{
-    command::{Command, QueryTarget},
     protocol::{
-        CommandError, CommandResult, Environment, ExchangeResult, InstrumentPage, RecoveryState,
-        RecoveryStatus, RiskStatus,
+        CommandError, Environment, InstrumentPage, RecoveryState, RecoveryStatus, RiskStatus,
     },
-    strategy::{BookSnapshot, StrategyQuery, StrategyTrade},
-    strategy_step::StrategyTradeAction,
+    strategy::{StrategyQuery, StrategyTrade},
+    strategy_step::{Session, StrategyMarketSnapshot, StrategyTradeAction},
 };
 use velo_engine_core::{
     backtest_strategy_core::{
@@ -45,325 +43,176 @@ fn resolve_query_instrument(
     }
 }
 
-pub(super) async fn execute_strategy_query(
+/// Capture only bound markets before on_start. Subsequent frames advance the
+/// worker's local view. No query can see a newer tick from the host cache.
+pub(super) fn initial_market(
     backend: &SupervisorBackend,
     instruments: &[InstrumentAny],
-    query: StrategyQuery,
-) -> Result<Value, CommandError> {
-    if !instruments
-        .iter()
-        .any(|inst| query.check_target(inst.id()).is_ok())
-    {
-        return Err(error(
-            "unauthorized_instrument",
-            "Target outside the strategy binding",
-        ));
-    }
-
-    if let StrategyQuery::ResolveMarket { instrument } = query {
-        let resolved = match backend {
-            SupervisorBackend::Live { .. } => backend
-                .live_slot()?
-                .ctx
-                .resolve_instrument(&instrument)
-                .ok()
-                .map(|i| i.id()),
-            SupervisorBackend::OfflinePaperFixture => instruments
-                .iter()
-                .find(|i| {
-                    let trimmed = instrument.trim();
-                    i.raw_symbol().as_str().eq_ignore_ascii_case(trimmed)
-                        || i.id().to_string().eq_ignore_ascii_case(trimmed)
-                        || i.id().symbol.as_str().eq_ignore_ascii_case(trimmed)
-                })
-                .map(Instrument::id),
-            SupervisorBackend::OfflineUnavailable(_) => None,
-        };
-        return match resolved.filter(|id| instruments.iter().any(|i| i.id() == *id)) {
-            Some(id) => Ok(Value::String(id.to_string())),
-            None => Err(error(
-                "unknown_instrument",
-                format!("Unknown or unbound instrument '{instrument}'"),
-            )),
-        };
-    }
-
-    if let StrategyQuery::Book {
-        instrument_id,
-        depth,
-    } = query
-    {
-        let inst = resolve_query_instrument(instruments, Some(instrument_id))?;
-        let d = depth.map_or(DEFAULT_BOOK_SNAPSHOT_DEPTH, usize::from);
-        let snap = match backend {
-            SupervisorBackend::Live { .. } => {
-                let slot = backend.live_slot()?;
-                let cache = slot.ctx.cache.borrow();
-                capture_book_snapshot(&cache, inst.id(), d, cache.quote(&inst.id())).unwrap_or(
-                    BookSnapshot {
-                        instrument_id: inst.id(),
-                        bids: Vec::new(),
-                        asks: Vec::new(),
-                        ts_ms: 0,
-                    },
-                )
-            }
-            SupervisorBackend::OfflinePaperFixture => {
-                let q = offline_paper_fixture_default_quote(inst.id());
-                BookSnapshot {
-                    instrument_id: inst.id(),
-                    bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
-                    asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
-                    ts_ms: q.ts_event.as_u64() / 1_000_000,
-                }
-            }
-            SupervisorBackend::OfflineUnavailable(env) => {
-                return Err(crate::command::unconfigured_account(
-                    *env,
-                    "query the order book",
-                ));
-            }
-        };
-        return serde_json::to_value(snap)
-            .map_err(|e| error("strategy_query_serialization_failed", e.to_string()));
-    }
-
-    let (start_ms, end_ms) = match &query {
-        StrategyQuery::Fills { from_ms, to_ms, .. }
-        | StrategyQuery::Funding { from_ms, to_ms, .. } => (*from_ms, *to_ms),
-        _ => (None, None),
+    session: &Session,
+) -> Result<StrategyMarketSnapshot, CommandError> {
+    let mut market = StrategyMarketSnapshot {
+        instruments: instruments.iter().map(instrument_to_info).collect(),
+        ..Default::default()
     };
-    validate_query_range(start_ms, end_ms)?;
-
-    let ser_err =
-        |e: serde_json::Error| error("strategy_query_serialization_failed", e.to_string());
-
-    // Fast cache-first / range-preserving Live & Paper strategy queries:
-    // avoids REST HTTP on hot path, unifies flat PositionStatusReport shape across all 4 modes,
-    // and honors `from_ms`/`to_ms` on fills & funding.
-    if let SupervisorBackend::Live { environment, .. } = backend {
-        let slot = backend.live_slot()?;
-        let direct: Option<Value> = match &query {
-            StrategyQuery::Balance { .. } => {
-                if let Ok(state) = slot.ctx.query_account_from_cache() {
-                    Some(serde_json::to_value(state).map_err(ser_err)?)
-                } else {
-                    None
-                }
-            }
-            StrategyQuery::Positions { instrument } => {
-                let id = instrument
-                    .as_deref()
-                    .map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id()))
-                    .transpose()?;
-                Some(
-                    serde_json::to_value(slot.ctx.query_positions_from_cache(id)?)
-                        .map_err(ser_err)?,
-                )
-            }
-            StrategyQuery::Fills { instrument, .. } => {
-                let id = instrument
-                    .as_deref()
-                    .map(|s| slot.ctx.resolve_instrument(s).map(|i| i.id()))
-                    .transpose()?;
-                Some(
-                    serde_json::to_value(slot.ctx.query_fills(id, start_ms, end_ms).await?)
-                        .map_err(ser_err)?,
-                )
-            }
-            StrategyQuery::Funding { instrument_id, .. } if *environment != Environment::Paper => {
-                let inst = slot.ctx.resolve_instrument(&instrument_id.to_string())?;
-                Some(
-                    serde_json::to_value(
-                        slot.ctx
-                            .query_funding_history(Some(&inst), start_ms, end_ms)
-                            .await?,
-                    )
-                    .map_err(ser_err)?,
-                )
-            }
-            _ => None,
-        };
-        if let Some(mut data) = direct {
-            normalize_strategy_data(&mut data, None);
-            return Ok(data);
-        }
-    }
-
-    let (target, instrument, is_live_only) = match query {
-        StrategyQuery::Quote { instrument_id } => (
-            QueryTarget::Quote {
-                symbol: Some(instrument_id.to_string()),
-                positional: None,
-            },
-            Some(instrument_id.to_string()),
-            false,
-        ),
-        StrategyQuery::Instrument { instrument_id } => (
-            QueryTarget::Instrument {
-                symbol: Some(instrument_id.to_string()),
-                positional: None,
-            },
-            Some(instrument_id.to_string()),
-            false,
-        ),
-        StrategyQuery::Instruments { page } => (
-            QueryTarget::Instruments {
-                page: page.unwrap_or(1),
-            },
-            None,
-            false,
-        ),
-        StrategyQuery::Balance { instrument } => (QueryTarget::Balance, instrument, false),
-        StrategyQuery::Positions { instrument } => (
-            QueryTarget::Positions {
-                symbol: instrument.clone(),
-            },
-            instrument,
-            false,
-        ),
-        StrategyQuery::Orders { instrument } => (
-            QueryTarget::Orders {
-                symbol: instrument.clone(),
-            },
-            instrument,
-            false,
-        ),
-        StrategyQuery::Order { id, instrument } => {
-            validate_order_id(&id)?;
-            (QueryTarget::Order { order_id: id }, instrument, false)
-        }
-        StrategyQuery::Fills { instrument, .. } => (
-            QueryTarget::Fills {
-                symbol: instrument.clone(),
-            },
-            instrument,
-            false,
-        ),
-        StrategyQuery::Funding { instrument_id, .. } => (
-            QueryTarget::Funding {
-                symbol: Some(instrument_id.to_string()),
-            },
-            Some(instrument_id.to_string()),
-            true,
-        ),
-        StrategyQuery::Leverage { instrument_id } => (
-            QueryTarget::Leverage {
-                symbol: Some(instrument_id.to_string()),
-            },
-            Some(instrument_id.to_string()),
-            true,
-        ),
-        StrategyQuery::Status => (QueryTarget::Status, None, false),
-        StrategyQuery::Risk => (QueryTarget::Risk, None, false),
-        StrategyQuery::Book { .. } | StrategyQuery::ResolveMarket { .. } => unreachable!(),
-    };
-
-    let cmd = Command::Query { target };
-    let result = match backend {
-        SupervisorBackend::Live { environment, .. } => {
-            if *environment == Environment::Paper && is_live_only {
-                return Err(error(
-                    "unsupported_query",
-                    "Query is only supported in live mode and is unavailable in paper mode",
-                ));
-            }
+    match backend {
+        SupervisorBackend::Live { .. } => {
             let slot = backend.live_slot()?;
-            slot.ctx
-                .execute_manual_command(&cmd, instrument.as_deref())
-                .await?
+            let ctx = &slot.ctx;
+            market.freshness = ctx.risk_gate.price_freshness_budget();
+            let connection = ctx.market_gate.as_ref().map(|g| g.state());
+            if connection.is_some_and(|s| !s.ready) {
+                return Ok(market);
+            }
+            let cache = ctx.cache.borrow();
+            for (&id, sub) in session.instrument_table.iter().zip(&session.subscriptions) {
+                let wants_quote = session.roles.is_empty() || sub.quote;
+                if !wants_quote && !sub.book_deltas {
+                    continue;
+                }
+                let quote = cache.quote(&id).filter(|q| {
+                    wants_quote && connection.is_none_or(|s| q.ts_init.as_u64() >= s.opened_ns)
+                });
+                market.quotes.extend(quote.copied());
+                let book = capture_book_snapshot(&cache, id, DEFAULT_BOOK_SNAPSHOT_DEPTH, quote);
+                market.books.extend(
+                    book.filter(|b| connection.is_none_or(|s| b.ts_ms >= s.opened_ns / 1_000_000)),
+                );
+            }
         }
         SupervisorBackend::OfflinePaperFixture => {
-            let bound = resolve_query_instrument(instruments, None)?;
-            evaluate_offline_paper_query(&cmd, bound)?
+            market.quotes.extend(
+                session
+                    .instrument_table
+                    .iter()
+                    .zip(&session.subscriptions)
+                    .filter_map(|(id, sub)| (session.roles.is_empty() || sub.quote).then_some(id))
+                    .copied()
+                    .map(offline_paper_fixture_default_quote),
+            );
         }
         SupervisorBackend::OfflineUnavailable(env) => {
             return Err(crate::command::unconfigured_account(
                 *env,
-                "query the account",
-            ));
-        }
-    };
-
-    let mut data = if let Some(exchange) = result.exchange {
-        serde_json::to_value(exchange)
-            .map_err(ser_err)?
-            .as_object_mut()
-            .and_then(|v| v.remove("data"))
-            .ok_or_else(|| {
-                error(
-                    "strategy_query_serialization_failed",
-                    "Query payload is missing",
-                )
-            })?
-    } else if let Some(quote) = result.quote {
-        serde_json::to_value(quote).map_err(ser_err)?
-    } else {
-        return Err(crate::command::unconfigured_account(
-            backend.environment(),
-            "query the account",
-        ));
-    };
-    normalize_strategy_data(&mut data, None);
-    Ok(data)
-}
-
-fn evaluate_offline_paper_query(
-    cmd: &Command,
-    bound: &InstrumentAny,
-) -> Result<CommandResult, CommandError> {
-    let mut result = CommandResult {
-        command: cmd.clone(),
-        limit: None,
-        quote: None,
-        market_estimate: None,
-        exchange: None,
-    };
-    let Command::Query { target } = cmd else {
-        return Err(error("unsupported_query", "Expected query command"));
-    };
-    match target {
-        QueryTarget::Instrument { .. } => {
-            result.exchange = Some(ExchangeResult::Instrument(instrument_to_info(bound)));
-        }
-        QueryTarget::Instruments { .. } => {
-            result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
-                page: 1,
-                page_size: 50,
-                total: 1,
-                instruments: vec![instrument_to_info(bound)],
-            }));
-        }
-        QueryTarget::Status => {
-            result.exchange = Some(ExchangeResult::RecoveryStatus(RecoveryStatus {
-                state: RecoveryState::Disabled,
-                pending_count: 0,
-                native_unconfirmed_count: 0,
-                orphan_open_order_count: 0,
-                account_configured: false,
-                funding_unsettled: false,
-                execution_connected: false,
-                last_error: None,
-                nuke_task: None,
-            }));
-        }
-        QueryTarget::Risk => {
-            result.exchange = Some(ExchangeResult::RiskStatus(RiskStatus::default()));
-        }
-        QueryTarget::Funding { .. } | QueryTarget::Leverage { .. } => {
-            return Err(error(
-                "unsupported_query",
-                "Query is only supported in live mode and is unavailable in paper mode",
-            ));
-        }
-        _ => {
-            return Err(crate::command::unconfigured_account(
-                Environment::Paper,
-                "query the account",
+                "start the strategy",
             ));
         }
     }
-    Ok(result)
+    Ok(market)
+}
+
+/// Cold strategy queries only read a current local projection. Deliberately
+/// synchronous so adding an exchange request requires changing this contract.
+pub(super) fn execute_strategy_query(
+    backend: &SupervisorBackend,
+    instruments: &[InstrumentAny],
+    query: StrategyQuery,
+    remaining: Duration,
+) -> Result<Value, CommandError> {
+    let scope = |name: Option<&str>| {
+        name.map(|name| {
+            instruments
+                .iter()
+                .map(Instrument::id)
+                .find(|id| id.to_string() == name)
+                .ok_or_else(|| error("unknown_instrument", "Instrument outside the data binding"))
+        })
+        .transpose()
+    };
+
+    match &query {
+        StrategyQuery::Funding { from_ms, to_ms, .. }
+        | StrategyQuery::Fills { from_ms, to_ms, .. } => validate_query_range(*from_ms, *to_ms)?,
+        StrategyQuery::Order { id, .. } => validate_order_id(id)?,
+        _ => {}
+    }
+    let mut data = match query {
+        StrategyQuery::Quote { .. }
+        | StrategyQuery::Book { .. }
+        | StrategyQuery::Instrument { .. }
+        | StrategyQuery::ResolveMarket { .. } => {
+            return Err(error(
+                "state_version_unavailable",
+                "Market queries require the strategy's local frame",
+            ));
+        }
+        StrategyQuery::Funding { .. } | StrategyQuery::Leverage { .. } => {
+            return Err(error(
+                "unsupported_query",
+                "No local funding payment or leverage snapshot is available",
+            ));
+        }
+        _ => match backend {
+            SupervisorBackend::Live { .. } => {
+                let ctx = backend.live_slot()?.ctx;
+                match query {
+                    StrategyQuery::Instruments { page } => {
+                        serde_json::to_value(ctx.query_instruments_from_cache(page.unwrap_or(1)))
+                    }
+                    StrategyQuery::Balance { instrument } => {
+                        scope(instrument.as_deref())?;
+                        serde_json::to_value(ctx.query_account_from_cache()?)
+                    }
+                    StrategyQuery::Positions { instrument } => serde_json::to_value(
+                        ctx.query_positions_from_cache(scope(instrument.as_deref())?)?,
+                    ),
+                    StrategyQuery::Orders { instrument } => serde_json::to_value(
+                        ctx.query_open_orders_from_cache(scope(instrument.as_deref())?)?,
+                    ),
+                    StrategyQuery::Order { id, instrument } => serde_json::to_value(
+                        ctx.query_order_status(&id, scope(instrument.as_deref())?)?,
+                    ),
+                    StrategyQuery::Fills {
+                        instrument,
+                        from_ms,
+                        to_ms,
+                    } => serde_json::to_value(ctx.query_fills_from_cache(
+                        scope(instrument.as_deref())?,
+                        from_ms,
+                        to_ms,
+                        Some(remaining),
+                    )?),
+                    StrategyQuery::Status => serde_json::to_value(ctx.recovery_status()),
+                    StrategyQuery::Risk => serde_json::to_value(ctx.risk_gate.status()),
+                    _ => unreachable!(),
+                }
+            }
+            SupervisorBackend::OfflinePaperFixture => match query {
+                StrategyQuery::Instruments { .. } => serde_json::to_value(InstrumentPage {
+                    page: 1,
+                    page_size: 50,
+                    total: instruments.len() as u32,
+                    instruments: instruments.iter().map(instrument_to_info).collect(),
+                }),
+                StrategyQuery::Status => serde_json::to_value(RecoveryStatus {
+                    state: RecoveryState::Disabled,
+                    pending_count: 0,
+                    native_unconfirmed_count: 0,
+                    orphan_open_order_count: 0,
+                    account_configured: false,
+                    funding_unsettled: false,
+                    execution_connected: false,
+                    last_error: None,
+                    nuke_task: None,
+                }),
+                StrategyQuery::Risk => serde_json::to_value(RiskStatus::default()),
+                _ => {
+                    return Err(crate::command::unconfigured_account(
+                        Environment::Paper,
+                        "query the account",
+                    ));
+                }
+            },
+            SupervisorBackend::OfflineUnavailable(env) => {
+                return Err(crate::command::unconfigured_account(
+                    *env,
+                    "query the account",
+                ));
+            }
+        },
+    }
+    .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
+    normalize_strategy_data(&mut data, None);
+    Ok(data)
 }
 
 pub(super) fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -> QuoteTick {
@@ -447,5 +296,108 @@ pub(super) fn dispatch_strategy_trade_fire_and_forget(
             inst.id(),
             crate::command::unconfigured_account(*env, "trade"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::new_shared_live_state;
+    use nautilus_model::{identifiers::Venue, types::Money};
+    use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+    #[test]
+    fn live_strategy_queries_do_not_require_an_adapter_and_reject_stale_accounts() {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let venue = Venue::from("HYPERLIQUID");
+        let mut host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-LOCAL"),
+            venue,
+            Money::from("1000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = &mut host.ctx;
+        ctx.live_execution_enabled = true;
+        assert!(ctx.adapter.is_none());
+        let backend = SupervisorBackend::Live {
+            environment: Environment::Testnet,
+            state: new_shared_live_state(ctx.clone(), true, None),
+        };
+        let instruments = [velo_replay::default_decoder_for_venue(venue)
+            .unwrap()
+            .instrument()
+            .clone()];
+        let id = instruments[0].id();
+        ctx.cache
+            .borrow_mut()
+            .add_instrument(instruments[0].clone())
+            .unwrap();
+        let quote = offline_paper_fixture_default_quote(id);
+        ctx.cache.borrow_mut().add_quote(quote).unwrap();
+        let seed = initial_market(&backend, &instruments, &Session::all(id)).unwrap();
+        assert_eq!(seed.instruments[0].instrument, id);
+        assert_eq!(seed.quotes, [quote]);
+        assert_eq!(seed.books[0].instrument_id, id);
+        let gate = velo_venues::OrderGate::new(velo_venues::OrderDenial::Disconnected);
+        gate.open(gate.state().generation);
+        if let SupervisorBackend::Live { state, .. } = &backend {
+            state.borrow_mut().ctx.market_gate = Some(gate);
+        }
+        let reopened = initial_market(&backend, &instruments, &Session::all(id)).unwrap();
+        assert!(reopened.quotes.is_empty() && reopened.books.is_empty());
+        assert_eq!(reopened.instruments, seed.instruments);
+        let run = |q| execute_strategy_query(&backend, &instruments, q, Duration::from_secs(1));
+        let fills = StrategyQuery::Fills {
+            instrument: Some(id.to_string()),
+            from_ms: Some(1),
+            to_ms: Some(2),
+        };
+        assert_eq!(run(fills.clone()).unwrap(), serde_json::json!([]));
+        assert_eq!(
+            execute_strategy_query(&backend, &instruments, fills.clone(), Duration::ZERO)
+                .unwrap_err()
+                .code,
+            "strategy_query_timeout"
+        );
+        for q in [
+            StrategyQuery::Funding {
+                instrument_id: id,
+                from_ms: None,
+                to_ms: None,
+            },
+            StrategyQuery::Leverage { instrument_id: id },
+        ] {
+            assert_eq!(run(q).unwrap_err().code, "unsupported_query");
+        }
+        assert_eq!(
+            run(StrategyQuery::Fills {
+                instrument: None,
+                from_ms: Some(2),
+                to_ms: Some(1)
+            })
+            .unwrap_err()
+            .code,
+            "invalid_argument"
+        );
+        ctx.risk_gate.set_reconcile_blocking(true);
+        for q in [
+            fills,
+            StrategyQuery::Balance { instrument: None },
+            StrategyQuery::Orders { instrument: None },
+            StrategyQuery::Positions { instrument: None },
+        ] {
+            assert_eq!(run(q).unwrap_err().code, "recovery_in_progress");
+        }
     }
 }

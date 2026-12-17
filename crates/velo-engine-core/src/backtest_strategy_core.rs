@@ -866,36 +866,4 @@ pub fn validate_query_range(
     Err(CommandError::new("invalid_argument", message))
 }
 
-/// Stringifies JavaScript-unsafe integer fields in-place before delivering JSON payloads to V8.
-pub fn normalize_strategy_data(value: &mut Value, field: Option<&str>) {
-    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-    match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|i| normalize_strategy_data(i, None)),
-        Value::Object(fields) => fields
-            .iter_mut()
-            .for_each(|(k, v)| normalize_strategy_data(v, Some(k))),
-        Value::Number(n)
-            if matches!(
-                field,
-                Some(
-                    "ts_event"
-                        | "ts_init"
-                        | "ts_last"
-                        | "ts_accepted"
-                        | "ts_triggered"
-                        | "expire_time"
-                        | "oid"
-                        | "twap_id"
-                        | "order_id"
-                )
-            ) || n.as_u64().is_some_and(|v| v > MAX_SAFE_INTEGER)
-                || n.as_i64()
-                    .is_some_and(|v| v.unsigned_abs() > MAX_SAFE_INTEGER) =>
-        {
-            *value = Value::String(n.to_string());
-        }
-        _ => {}
-    }
-}
+pub use velo_command::strategy::normalize_strategy_data;

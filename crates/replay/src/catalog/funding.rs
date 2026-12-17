@@ -92,9 +92,10 @@ impl Catalog {
             path.starts_with(&self.root),
             "funding source outside catalog"
         );
-        let bytes = std::fs::read(path)?;
+        let bytes = self.control.read_metadata(&path)?;
+        let hash = self.control.digest(&bytes)?;
         ensure!(
-            format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(sha),
+            format!("{hash:x}").eq_ignore_ascii_case(sha),
             "funding source hash mismatch"
         );
         Ok(bytes)
@@ -167,6 +168,7 @@ impl Catalog {
         let mut outside = Vec::new();
         let mut prior = BTreeMap::<Source, &Shard>::new();
         for s in &self.entry(id)?.shards {
+            self.control.check()?;
             if !matches!(s.source, Source::Funding | Source::SettlementOracle)
                 || s.from >= horizon.end as i64
                 || s.to <= horizon.start as i64
@@ -188,6 +190,7 @@ impl Catalog {
                 for rate in serde_json::from_slice::<Vec<Rate>>(&bytes)
                     .context("invalid fundingHistory response")?
                 {
+                    self.control.check()?;
                     ensure!(
                         rate.coin == coin && coverage.contains(&rate.time),
                         "fundingHistory coin or ms timestamp mismatch for {id}"
@@ -206,6 +209,7 @@ impl Catalog {
                 for row in serde_json::from_slice::<Vec<Index>>(&bytes)
                     .context("invalid funding settlement table")?
                 {
+                    self.control.check()?;
                     let period = row.period_ms;
                     ensure!(
                         period == row.event_ms / HOUR_MS * HOUR_MS
@@ -224,6 +228,7 @@ impl Catalog {
             }
         }
         for (period, pair) in periods {
+            self.control.check()?;
             let time = pair
                 .rate
                 .as_ref()

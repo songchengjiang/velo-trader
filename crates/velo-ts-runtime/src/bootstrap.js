@@ -554,6 +554,10 @@
     }
 
     const indicators = prepareIndicators(strategy.indicators, strategyRoles);
+    if (strategy.conflate_quotes !== undefined && typeof strategy.conflate_quotes !== "boolean") {
+      throw new ErrorType("Strategy conflate_quotes must be a boolean");
+    }
+    indicators.subscriptions.conflate_quotes = strategy.conflate_quotes === true;
     const paramSpecs = prepareParams(strategy.params);
     let mainBarType;
 

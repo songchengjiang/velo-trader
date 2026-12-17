@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io,
     path::{Component, Path, PathBuf},
     str::FromStr,
 };
@@ -80,6 +79,7 @@ pub struct RequiredSource {
 
 #[derive(Debug)]
 pub struct Catalog {
+    pub(crate) control: crate::reader::DecodeControl,
     root: PathBuf,
     aliases: BTreeMap<String, InstrumentId>,
     entries: BTreeMap<InstrumentId, Entry>,
@@ -119,18 +119,28 @@ impl Catalog {
     }
 
     pub fn load(path: &Path) -> Result<Self, ReplayError> {
+        Self::load_controlled(path, Default::default())
+    }
+
+    pub fn load_controlled(
+        path: &Path,
+        control: crate::reader::DecodeControl,
+    ) -> Result<Self, ReplayError> {
+        control.check()?;
         let path = path.canonicalize()?;
         let root = path
             .parent()
             .ok_or_else(|| invalid("catalog directory"))?
             .to_path_buf();
-        let raw: CatalogFile = serde_json::from_reader(File::open(path)?).map_err(invalid)?;
+        let raw: CatalogFile =
+            serde_json::from_slice(&control.read_metadata(&path)?).map_err(invalid)?;
         if raw.version != 1 || raw.instruments.is_empty() {
             return Err(invalid("expected catalog v1 instruments"));
         }
         let (mut aliases, mut entries, mut paths) =
             (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         for mut e in raw.instruments {
+            control.check()?;
             let id = Self::canonical_id(&e.instrument_id)
                 .ok_or_else(|| invalid("noncanonical perpetual"))?;
             if entries.contains_key(&id) {
@@ -157,6 +167,7 @@ impl Catalog {
                 }
             }
             for s in &e.shards {
+                control.check()?;
                 range(s.from, s.to)?;
                 if s.time_unit != "ms"
                     || s.sha256.len() != 64
@@ -189,6 +200,7 @@ impl Catalog {
             return Err(invalid("ambiguous instrument or alias"));
         }
         Ok(Self {
+            control,
             root,
             aliases,
             entries,
@@ -200,9 +212,12 @@ impl Catalog {
     }
 
     pub(crate) fn fingerprint(&self) -> Result<String, ReplayError> {
-        let bytes =
-            serde_json::to_vec(&(1, self.entries.values().collect::<Vec<_>>())).map_err(invalid)?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        self.control.check()?;
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &(1, self.entries.values().collect::<Vec<_>>()))
+            .map_err(invalid)?;
+        self.control.check()?;
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     fn entry(&self, id: InstrumentId) -> Result<&Entry, ReplayError> {
@@ -297,6 +312,7 @@ impl Catalog {
             Vec::with_capacity(required.len()),
         );
         for req in required {
+            self.control.check()?;
             let id = self.resolve(&req.instrument)?;
             let key = (req.source, id, req.interval_ms);
             if matches!(req.source, Source::Funding | Source::SettlementOracle)
@@ -347,7 +363,7 @@ impl Catalog {
                 }
                 if verify_hash {
                     let mut hash = Sha256::new();
-                    io::copy(&mut File::open(&s.path)?, &mut hash)?;
+                    self.control.copy(File::open(&s.path)?, &mut hash)?;
                     if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&s.sha256) {
                         return Err(invalid("shard hash mismatch"));
                     }
@@ -363,6 +379,7 @@ impl Catalog {
                 e.specs.clone(),
                 shards,
                 &req.points_ms,
+                self.control.clone(),
             )?);
         }
         Ok(streams)

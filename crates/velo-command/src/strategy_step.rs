@@ -375,7 +375,44 @@ pub struct StepBatch {
     pub gaps: Vec<(InstrumentId, InputGap)>,
 }
 
+/// Identity of one callback boundary. Run IDs are the per-run session IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepStamp {
+    pub run_id: u64,
+    pub generation: u64,
+    pub seq: u64,
+    pub ts_ns: u64,
+    pub param_version: u64,
+    pub state_version: u64,
+}
+
+impl StepStamp {
+    pub fn follows(self, previous: Self) -> bool {
+        previous.seq.checked_add(1) == Some(self.seq)
+            && ((previous.seq == 0 && previous.run_id == 0)
+                || (self.run_id == previous.run_id && self.generation == previous.generation))
+    }
+}
+
+#[derive(Debug)]
+pub struct StrategyStepEnvelope<T = StepBatch> {
+    pub stamp: StepStamp,
+    pub request: T,
+}
+
 impl StepBatch {
+    pub fn event_time_ns(&self) -> Option<u64> {
+        self.execution_events
+            .first()
+            .map(StrategyExecutionEvent::ts_event_ns)
+            .or_else(|| self.mark_funding.first().map(|e| e.ts_event_ns))
+            .or_else(|| self.book_deltas.first().map(|d| d.ts_event.as_u64()))
+            .or_else(|| self.trades.first().map(|t| t.ts_event.as_u64()))
+            .or_else(|| self.quotes.first().map(|q| q.ts_event.as_u64()))
+            .or_else(|| self.bars.first().map(|b| b.ts_event.as_u64()))
+            .or_else(|| self.timer_now_ms.map(|ms| ms.saturating_mul(1_000_000)))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.execution_events.is_empty()
             && self.timer_now_ms.is_none()
@@ -395,6 +432,16 @@ pub struct StrategyTradeAction {
     pub trade: StrategyTrade,
 }
 
+/// Initial market view owned by one strategy worker. Subsequent changes arrive
+/// exclusively in the same ordered frames as the corresponding callbacks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StrategyMarketSnapshot {
+    pub instruments: Vec<crate::protocol::InstrumentInfo>,
+    pub quotes: Vec<QuoteTick>,
+    pub books: Vec<BookSnapshot>,
+    pub freshness: Option<std::time::Duration>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepRequest {
     StepBatch(Box<StepBatch>),
@@ -402,21 +449,10 @@ pub enum StepRequest {
         id: u32,
         result: StrategyQueryResult,
     },
-    Quote(QuoteTick),
-    TradeTick(TradeTick),
-    BookDeltas(Box<OrderBookDeltas>),
-    Bar(Bar),
-    TimerTick(u64),
-    MarkFunding(MarkFundingEvent),
-    BookSnapshot(BookSnapshot),
-    Execution(Box<StrategyExecutionEvent>),
-    InputGap {
-        instrument_id: InstrumentId,
-        source: InputGap,
-    },
     Warmup(bool),
     Start {
         session: Session,
+        market: Box<StrategyMarketSnapshot>,
         bar_type: Option<BarType>,
         indicator_bars: BTreeMap<String, BarType>,
         bar_type_table: Vec<BarType>,

@@ -6,14 +6,15 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
+    rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -71,14 +72,64 @@ pub(super) struct RunRegistry {
     pub(super) entries: VecDeque<ManagedRun>,
     pub(super) stopped: VecDeque<StoppedRun>,
     pub(super) finished: VecDeque<u128>,
-    pub(super) instrument_epochs: BTreeMap<InstrumentId, u64>,
-    pub(super) last_started: u128,
+    // Includes starts still staging files or probing the module. Failed or
+    // abandoned launches drop their strong reference without async cleanup.
+    interrupts: Vec<Weak<RunInterrupt>>,
+    last_started: u128,
+    generation: u64,
     pub(super) closing: bool,
 }
 
+pub(super) struct RunInterrupt {
+    pub(super) started: u128,
+    pub(super) id: String,
+    pub(super) generation: u64,
+    pub(super) gate: Arc<AtomicU64>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) wake: Notify,
+}
+
 impl RunRegistry {
-    pub(super) fn current_epoch(&self, instrument_id: InstrumentId) -> u64 {
-        *self.instrument_epochs.get(&instrument_id).unwrap_or(&1)
+    pub(super) fn register(&mut self) -> Result<Rc<RunInterrupt>, CommandError> {
+        if self.closing {
+            return Err(error(
+                "strategy_control_unavailable",
+                "The service is shutting down",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| error("strategy_clock_failed", e.to_string()))?;
+        let started = now.as_nanos().max(self.last_started.saturating_add(1));
+        self.last_started = started;
+        self.generation = self.generation.wrapping_add(1);
+        let run = Rc::new(RunInterrupt {
+            started,
+            id: format!("{}-{started}", std::process::id()),
+            generation: self.generation,
+            gate: Arc::new(AtomicU64::new(self.generation)),
+            stop: Arc::default(),
+            wake: Notify::new(),
+        });
+        self.interrupts.retain(|weak| weak.strong_count() > 0);
+        self.interrupts.push(Rc::downgrade(&run));
+        Ok(run)
+    }
+
+    pub(super) fn freeze(&mut self) -> Vec<String> {
+        self.interrupts
+            .drain(..)
+            .filter_map(|weak| {
+                let run = weak.upgrade()?;
+                // Fence even an already-completed callback before waking either
+                // side. No data/control queue capacity or worker response needed.
+                run.gate
+                    .store(run.generation.wrapping_add(1), Ordering::Release);
+                run.stop.store(true, Ordering::Release);
+                run.wake.notify_one();
+                Some(run.id.clone())
+            })
+            .collect()
     }
     pub(super) fn record_stop(
         &mut self,

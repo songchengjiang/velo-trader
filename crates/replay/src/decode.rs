@@ -27,6 +27,7 @@ enum Cursor {
 }
 pub(crate) type Key = (Source, InstrumentId, Option<i64>);
 pub(crate) struct SourceStream {
+    control: crate::reader::DecodeControl,
     pub key: Key,
     from: i64,
     to: i64,
@@ -72,6 +73,7 @@ impl SourceStream {
         specs: Vec<Spec>,
         shards: Vec<Shard>,
         points: &[i64],
+        control: crate::reader::DecodeControl,
     ) -> Result<Self, ReplayError> {
         let next_close = key.2.map(|ms| {
             let anchor = bar_anchor(ms);
@@ -79,6 +81,7 @@ impl SourceStream {
             start + (anchor - start).rem_euclid(ms)
         });
         Ok(Self {
+            control,
             key,
             from,
             to,
@@ -97,6 +100,7 @@ impl SourceStream {
     pub fn advance(&mut self) -> Result<Option<MarketEvent>, ReplayError> {
         let (source, id, interval) = self.key;
         loop {
+            self.control.check()?;
             if self.active.is_none() {
                 let Some(s) = self.shards.pop_front() else {
                     if !self.points.is_empty()
@@ -108,7 +112,10 @@ impl SourceStream {
                     return Ok(None);
                 };
                 let cursor = if source == Source::L2Book {
-                    Cursor::Book(Box::new(ReplayReader::shard(&s, self.from, self.to)?))
+                    Cursor::Book(Box::new(
+                        ReplayReader::shard(&s, self.from, self.to)?
+                            .with_control(self.control.clone()),
+                    ))
                 } else {
                     Cursor::Other(Box::new(Rows::open(&s.path, source, self.from, self.to)?))
                 };

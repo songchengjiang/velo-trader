@@ -1248,3 +1248,30 @@ fn simulated_prices_wait_for_joint_portfolio_valuation() {
     gate.on_equity_at(103.into(), 2);
     assert_eq!(gate.status().peak_equity, Some(103.into()));
 }
+
+#[test]
+fn strategy_state_version_tracks_revaluation_and_risk_controls() {
+    let gate = VeloRiskGuard::in_memory();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let version = gate.clone().state_version();
+    let read = || version.load(Ordering::Acquire);
+    gate.sync_from_snapshot(&[(id, 1.into(), 100.into())], &[]);
+    gate.on_equity_at(100.into(), 0);
+    let initial = read();
+    gate.on_quote(&test_book(id, "101", "103").quote.unwrap());
+    assert!(read() > initial);
+    let quote = read();
+    gate.on_mark(id, 80.into(), 2_000_000_000);
+    assert!(read() > quote);
+    let mark = read();
+    gate.on_mark(id, 200.into(), 1_000_000_000);
+    assert_eq!(read(), mark, "stale mark cannot advance the visible state");
+    gate.set_paused_in_memory(true, None);
+    assert!(read() > mark);
+    let paused = read();
+    gate.clear_limits(None).unwrap();
+    assert!(read() > paused);
+    let visible = read();
+    let _ = gate.status();
+    assert_eq!(read(), visible);
+}

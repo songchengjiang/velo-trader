@@ -29,8 +29,8 @@ use velo_command::{
         AmendResult, CANCEL_BATCH_CONFIRM_TIMEOUT, CLOSE_UNSUBMITTED_DEADLINE_CODE,
         CLOSE_UNSUBMITTED_DISCONNECTED_CODE, CancelBatchItem, CancelBatchResult, CancelBatchStatus,
         CancelResult, CloseBatchItem, CloseBatchOutcome, CloseBatchResult, CommandError,
-        CommandResult, ExchangeResult, FundingPayment, InstrumentInfo, InstrumentPage,
-        MarginSettings, MarginSettingsChange, RiskStatus,
+        CommandResult, ExchangeResult, FundingPayment, MarginSettings, MarginSettingsChange,
+        RiskStatus,
     },
 };
 use velo_engine_core::risk_guard::RiskLimitUpdate;
@@ -593,27 +593,9 @@ impl LiveNodeContext {
                 )));
             }
             QueryTarget::Instruments { page } => {
-                let mut all: Vec<InstrumentInfo> = self
-                    .cache
-                    .borrow()
-                    .instruments(&self.primary_venue, None)
-                    .into_iter()
-                    .map(instrument_to_info)
-                    .collect();
-                all.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-                let (per_page, total) = (50_u32, all.len());
-                let requested = (*page).clamp(1, total.div_ceil(per_page as usize).max(1) as u32);
-                let start = ((requested - 1) * per_page) as usize;
-                result.exchange = Some(ExchangeResult::Instruments(InstrumentPage {
-                    page: requested,
-                    page_size: per_page,
-                    total: total as u32,
-                    instruments: all
-                        .into_iter()
-                        .skip(start)
-                        .take(per_page as usize)
-                        .collect(),
-                }));
+                result.exchange = Some(ExchangeResult::Instruments(
+                    self.query_instruments_from_cache(*page),
+                ));
             }
             QueryTarget::Status => {
                 result.exchange = Some(ExchangeResult::RecoveryStatus(self.recovery_status()))

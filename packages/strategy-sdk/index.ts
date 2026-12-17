@@ -436,16 +436,26 @@ export interface StrategyTradeApi {
 }
 
 export interface StrategyQueryApi {
+  /** Reads the latest quote visible in this callback. Missing or stale live quotes throw. */
   quote(instrument?: string): unknown;
+  /** In live and paper, reads the same local depth as ctx.book and throws if unavailable. */
   book(instrument?: string, depth?: number): BookSnapshot;
+  /** Reads immutable metadata for a bound market, role or unambiguous symbol alias. */
   instrument(instrument?: string): unknown;
   instruments(page?: number): unknown;
   balance(instrument?: string): unknown;
   positions(instrument?: string): unknown;
   orders(instrument?: string): unknown;
   order(id: string, instrument?: string): unknown;
+  /** Account fills observed in this node's cache within the inclusive interval.
+   * A restart can truncate this history. No exchange history request is made.
+   * Live/Paper reject scans above 16,384 orders and events, results above
+   * 512 fills, and scans exceeding 10 ms or the remaining query budget. */
   fills(options?: { instrument?: string; from_ms?: number; to_ms?: number } | string): unknown;
+  /** Throws unsupported_query when no local funding payment history is available.
+   * on_mark_funding reports rate updates only. */
   funding(options?: { instrument?: string; from_ms?: number; to_ms?: number }): unknown;
+  /** Throws unsupported_query when no local leverage settings are available. */
   leverage(instrument?: string): unknown;
   status(): unknown;
   risk(): unknown;
@@ -497,6 +507,8 @@ export interface StrategyModule<
   readonly params?: Record<string, StrategyParamSpec>;
   readonly indicators?: Record<string, unknown>;
   readonly timer_ms?: number;
+  /** Live/Paper only. Allow adjacent quotes for one market to merge with an audit record. Defaults to false. */
+  readonly conflate_quotes?: boolean;
   on_start?(ctx: StrategyContext<P, I>): void;
   on_param_change?(ctx: StrategyContext<P, I>, next: Readonly<P>, version: number): void;
   on_quote?(ctx: StrategyContext<P, I>, tick: QuoteTick): void;

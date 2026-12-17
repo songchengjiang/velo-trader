@@ -1,6 +1,6 @@
 use super::{
     CALLBACK_TIMEOUT, CONTROL_TIMEOUT,
-    driver::{ReadyStrategy, spawn_strategy},
+    driver::{ReadyStrategy, spawn_strategy_for_run},
     live_loop::supervise_async,
     registry::{
         Control, ControlAction, ControlReply, ManagedRun, RunCounters, RunRegistry,
@@ -17,15 +17,15 @@ use nautilus_model::{
 };
 use serde_json::Value;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, atomic::AtomicU64},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
 };
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 use velo_command::{
@@ -46,20 +46,20 @@ use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type};
 /// Unified Nautilus-native TS strategy supervisor.
 pub struct VeloStrategySupervisor {
     pub(super) backend: SupervisorBackend,
-    pub(super) runs: Rc<Mutex<RunRegistry>>,
+    pub(super) runs: Rc<RefCell<RunRegistry>>,
 }
 
 impl VeloStrategySupervisor {
     pub fn new(backend: SupervisorBackend) -> Self {
         Self {
             backend,
-            runs: Rc::new(Mutex::new(RunRegistry::default())),
+            runs: Rc::default(),
         }
     }
 
     pub async fn shutdown(&self) {
         let entries = {
-            let mut runs = self.runs.lock().await;
+            let mut runs = self.runs.borrow_mut();
             runs.closing = true;
             std::mem::take(&mut runs.entries)
         };
@@ -126,7 +126,7 @@ impl VeloStrategySupervisor {
     }
 
     async fn status_list(&self, target: Option<&str>) -> Result<Vec<StrategyStatus>, CommandError> {
-        let runs = self.runs.lock().await;
+        let runs = self.runs.borrow();
         if let Some(t) = target
             && let Some(r) = runs.entries.iter().find(|r| r.status.borrow().run_id == t)
         {
@@ -157,7 +157,7 @@ impl VeloStrategySupervisor {
         expected_version: Option<u64>,
     ) -> Result<StrategyStatus, CommandError> {
         let (tx, schema) = {
-            let runs = self.runs.lock().await;
+            let runs = self.runs.borrow();
             let run = select_run(&runs.entries, target)?;
             let s = run.status.borrow();
             if !matches!(s.state, StrategyState::Running | StrategyState::Paused) {
@@ -199,7 +199,7 @@ impl VeloStrategySupervisor {
     ) -> Result<StrategyStatus, CommandError> {
         let resolved_bind = self.resolve_bindings(bind)?;
         let previous = {
-            let runs = self.runs.lock().await;
+            let runs = self.runs.borrow();
             runs.entries
                 .iter()
                 .find_map(|r| {
@@ -402,66 +402,66 @@ impl VeloStrategySupervisor {
             ));
         }
 
-        let strategy_name = name.to_owned();
-        let (staged, hash, resolved_workdir) = tokio::task::spawn_blocking(move || {
-            let wd = workdir.as_deref().map(resolve_start_workdir).transpose()?;
-            let (staged, hash) = stage_source(&strategy_name, wd.as_deref()).map_err(|e| {
-                error(
-                    "strategy_load_failed",
-                    format!("Could not load {strategy_name}.ts: {e}"),
-                )
-            })?;
-            Ok::<_, CommandError>((staged, hash, wd))
-        })
-        .await
-        .map_err(|e| error("strategy_load_failed", e.to_string()))??;
-
-        let run_epoch = self.runs.lock().await.current_epoch(instrument_id);
-
-        let pre_handshake = if !params.is_empty() || !roles.is_empty() {
-            let mut probe = spawn_strategy(
-                staged.source.path(),
-                staged.indicators.as_ref().map(|d| d.path()),
-                self.backend.pending_trade_limit(),
-            )
+        if let SupervisorBackend::Live { .. } = self.backend
+            && self.backend.live_slot()?.ctx.is_nuke_in_progress()
+        {
+            return Err(error(
+                "nuke_in_progress",
+                "Cannot start strategies during emergency cancellation",
+            ));
+        }
+        let run = self.runs.borrow_mut().register()?;
+        let (run_epoch, started) = (run.generation, run.started);
+        let prepare = async {
+            let strategy_name = name.to_owned();
+            let (staged, hash, resolved_workdir) = tokio::task::spawn_blocking(move || {
+                let wd = workdir.as_deref().map(resolve_start_workdir).transpose()?;
+                let (staged, hash) = stage_source(&strategy_name, wd.as_deref()).map_err(|e| {
+                    error(
+                        "strategy_load_failed",
+                        format!("Could not load {strategy_name}.ts: {e}"),
+                    )
+                })?;
+                Ok::<_, CommandError>((staged, hash, wd))
+            })
             .await
-            .map_err(|e| error("strategy_load_failed", e.to_string()))?;
-            self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)?;
-            Some(probe)
-        } else {
-            None
-        };
+            .map_err(|e| error("strategy_load_failed", e.to_string()))??;
 
-        let started_res = {
-            let mut runs = self.runs.lock().await;
-            if runs.closing {
-                Err(error(
-                    "strategy_control_unavailable",
-                    "The service is shutting down",
-                ))
+            let pre_handshake = if !params.is_empty() || !roles.is_empty() {
+                let mut probe = spawn_strategy_for_run(
+                    staged.source.path(),
+                    staged.indicators.as_ref().map(|d| d.path()),
+                    self.backend.pending_trade_limit(),
+                    &run.id,
+                    run.stop.clone(),
+                )
+                .await
+                .map_err(|e| error("strategy_load_failed", e.to_string()))?;
+                self.validate_launch(params, &mut probe, &instruments, &roles, bar_type)?;
+                Some(probe)
             } else {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|dur| {
-                        runs.last_started = dur.as_nanos().max(runs.last_started.saturating_add(1));
-                        let started = runs.last_started;
-                        (started, format!("{}-{started}", std::process::id()))
-                    })
-                    .map_err(|e| error("strategy_clock_failed", e.to_string()))
-            }
+                None
+            };
+
+            Ok::<_, CommandError>((staged, hash, resolved_workdir, pre_handshake))
         };
-        let (started, run_id) = match started_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                return Err(err);
-            }
+        let (staged, hash, resolved_workdir, pre_handshake) = tokio::select! {
+            biased;
+            _ = run.wake.notified() => return Err(error("strategy_start_cancelled", "Emergency cancellation interrupted strategy launch")),
+            prepared = prepare => prepared?,
         };
+        if self.runs.borrow().closing {
+            return Err(error(
+                "strategy_control_unavailable",
+                "The service is shutting down",
+            ));
+        }
 
         let probed_ref = pre_handshake.as_ref();
         let initial = StrategyStatus {
             name: name.to_owned(),
             instrument_id: Some(instrument_id),
-            run_id: run_id.clone(),
+            run_id: run.id.clone(),
             version: hash,
             state: StrategyState::Starting,
             quotes_processed: 0,
@@ -489,11 +489,7 @@ impl VeloStrategySupervisor {
                 let (status_tx, status_rx) = watch::channel(initial.clone());
                 let ((commands, cmd_rx), (shutdown_tx, shutdown_rx)) =
                     (mpsc::channel(8), oneshot::channel());
-                let (backend, runs_weak, epoch_gate) = (
-                    self.backend.clone(),
-                    Rc::downgrade(&self.runs),
-                    Arc::new(AtomicU64::new(run_epoch)),
-                );
+                let (backend, runs_weak) = (self.backend.clone(), Rc::downgrade(&self.runs));
                 let (telemetry, counters) =
                     (BridgeTelemetry::default(), Arc::new(RunCounters::default()));
                 let (sup_telemetry, sup_counters) = (telemetry.clone(), Arc::clone(&counters));
@@ -505,9 +501,7 @@ impl VeloStrategySupervisor {
                         roles,
                         bar_type,
                         backend,
-                        run_id,
-                        run_epoch,
-                        epoch_gate,
+                        &run,
                         sup_telemetry.clone(),
                         Arc::clone(&sup_counters),
                         pre_handshake,
@@ -520,10 +514,10 @@ impl VeloStrategySupervisor {
                         apply_bridge_drops(c, &sup_telemetry);
                         apply_run_counters(c, &sup_counters);
                     });
-                    finish_run(runs_weak, started, status_tx, outcome).await;
+                    finish_run(runs_weak, started, status_tx, outcome);
                 });
 
-                self.runs.lock().await.entries.push_front(ManagedRun {
+                self.runs.borrow_mut().entries.push_front(ManagedRun {
                     started,
                     candle_interval: candle_interval.map(str::to_owned),
                     workdir: resolved_workdir,
@@ -548,7 +542,7 @@ impl VeloStrategySupervisor {
         action: ControlAction,
     ) -> Result<Vec<StrategyStatus>, CommandError> {
         let targets: Vec<_> = {
-            let runs = self.runs.lock().await;
+            let runs = self.runs.borrow();
             if target == "*" {
                 runs.entries
                     .iter()
@@ -606,8 +600,8 @@ impl VeloStrategySupervisor {
     }
 }
 
-async fn finish_run(
-    runs: std::rc::Weak<Mutex<RunRegistry>>,
+fn finish_run(
+    runs: std::rc::Weak<RefCell<RunRegistry>>,
     started: u128,
     status: watch::Sender<StrategyStatus>,
     outcome: io::Result<Option<ControlReply>>,
@@ -620,7 +614,7 @@ async fn finish_run(
             });
             let final_status = status.borrow().clone();
             if let Some(runs) = runs.upgrade() {
-                runs.lock().await.record_stop(started, &final_status, false);
+                runs.borrow_mut().record_stop(started, &final_status, false);
             }
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(final_status));
@@ -632,7 +626,7 @@ async fn finish_run(
                 c.last_error = Some(bounded_message(&failure.to_string()));
             });
             if let Some(runs) = runs.upgrade() {
-                runs.lock().await.record_finish(started);
+                runs.borrow_mut().record_finish(started);
             }
         }
     }
@@ -645,24 +639,13 @@ impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
     }
 
     async fn freeze_and_cancel_pending(&self) -> velod::nuke_manager::EmergencyFreezeSummary {
-        let mut summary = velod::nuke_manager::EmergencyFreezeSummary {
+        let frozen_ids = self.runs.borrow_mut().freeze();
+        velod::nuke_manager::EmergencyFreezeSummary {
             participant: self.participant_name().to_owned(),
+            frozen_count: frozen_ids.len(),
+            frozen_ids,
             ..Default::default()
-        };
-        match self
-            .handle(&StratCmd::Stop { target: "*".into() }, None, None)
-            .await
-        {
-            Ok(runs) => {
-                for run in runs {
-                    summary.frozen_count += 1;
-                    summary.frozen_ids.push(run.run_id);
-                }
-            }
-            Err(err) if err.code == "strategy_not_found" => {}
-            Err(err) => summary.errors.push(err.to_string()),
         }
-        summary
     }
 }
 

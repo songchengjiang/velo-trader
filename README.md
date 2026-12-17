@@ -37,6 +37,10 @@ exit
 
 示例策略位于 `examples/strategies/`（含多品种做市示例 `multi_mm.ts`、`order_preview.ts`、`sma_crossover.ts`、`observe_btc.ts`）。
 
+Live 和 Paper 中，`ctx.query.quote()`、`ctx.query.instrument()`、`ctx.query.book()` 和 `ctx.book()` 只读取当前策略线程已收到的行情和绑定信息。缺少新鲜行情时，策略需等待下一次更新。账户查询限时读取本节点缓存，可见版本已变化时返回 `state_version_unavailable`。策略查询不会向交易所补拉历史。成交查询最多扫描 16,384 条订单与事件并返回 512 条成交，超限报错。资金费支付历史和杠杆设置缺少本地快照时返回 `unsupported_query`。
+
+策略默认按顺序接收事件。显式声明 `conflate_quotes: true` 后，Live 和 Paper 可以合并同一标的、同一行情连接代次和同一状态版本的相邻报价。每次合并都先将边界送入审计队列。审计队列满时保留两条报价，策略输入队列满或过期时封禁该实例。L2 增量、执行回报、定时器和改参不会被合并。回测与寻优始终按原始顺序处理。
+
 ```sh
 ./target/debug/velo start --environment paper --workdir examples --instrument BTC
 ```
@@ -84,6 +88,8 @@ strat stop <run-id>
 
 `velo bt run` 和 `velo bt opt` 会在本机自动启动 `velod --environment backtest`。服务仅处理历史作业，默认空闲 300 秒后退出。CLI 接收并校验分块结果，成功后原子替换 `--export-trades` 指定的 CSV。回测服务不加载交易凭据。按 Ctrl+C 可请求取消当前作业。
 
+同一回测服务中的作业共享 CPU 和内存预算。启动时按可用内存的一半设置预算，最多 8 GiB，无法探测时按 512 MiB 计算。缓存最多占预算的四分之一且不超过 512 MiB。窗口被移出缓存后，仍在使用它的作业会继续占用预算。解码、并行引擎与 V8、参数网格、交易记录和结果输出都需要预留内存。自动并发会根据剩余预算下调，预留失败时作业报错。预算按估算值控制任务准入，进程实际内存还受原生库和分配器影响。
+
 ```sh
 ./target/debug/velo status --environment backtest
 ./target/debug/velo stop --environment backtest
@@ -105,7 +111,7 @@ strat stop <run-id>
 
 ## 性能基准与验证
 
-[本轮验收记录](doc/implementation/lean-hft-validation.md)列出了本地通过的用例、待验证的跨进程行为和未达标的指标。策略线协议更新后须同时更新守护进程和策略宿主。旧布局在握手阶段被拒绝。
+[架构复核与回归记录](doc/implementation/nautilus-compliance-audit.md)列出了本地通过的用例、尚待验证的场景和规模指标。使用 `python scripts/production_loc.py HEAD --worktree` 可以分别统计提交和当前工作区的生产 Rust 行数。
 
 回测和寻优使用 `--latency-ms` 作为默认发单延迟，`--submit-latency-ms` 可覆盖它。未指定撤单延迟时继承发单延迟，未指定改单延迟时继承撤单延迟。显式传入 `0` 表示该动作无附加延迟。发单缓冲已经计时的订单不会在模拟交易所重复计时。
 

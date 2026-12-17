@@ -97,6 +97,7 @@ pub struct LiveNodeContext {
     pub manual_waiters: ManualDeskWaiters,
     pub risk_gate: VeloRiskGuard,
     pub audit_log: velo_storage::AuditLog,
+    pub quote_audit: Rc<tokio::sync::OnceCell<velo_storage::AuditLog>>,
     pub adapter: Option<Arc<HyperliquidAdapter>>,
     pub connection_gate: Option<OrderGate>,
     pub recovery_gate: Option<OrderGate>,

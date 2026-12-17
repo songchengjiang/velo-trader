@@ -278,6 +278,7 @@ async fn run_quote_drivers(
     driver
         .send(
             StepRequest::Start {
+                market: Box::default(),
                 session,
                 bar_type: None,
                 indicator_bars: BTreeMap::new(),

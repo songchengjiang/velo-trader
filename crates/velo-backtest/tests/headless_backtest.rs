@@ -52,7 +52,7 @@ use velo_command::{
         SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks,
         StrategyQueryResult, StrategyState, StrategyStatus,
     },
-    strategy_step::{StepReply, StepRequest, build_bar_type_table},
+    strategy_step::{StepBatch, StepReply, StepRequest, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_host::{
@@ -1011,21 +1011,39 @@ fn thread_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
             if self.callbacks.quote
                 && let Some(quote) = input.quote
             {
-                let logs = self.exchange_frame(StepRequest::Quote(quote), Some(cache));
+                let logs = self.exchange_frame(
+                    StepRequest::StepBatch(Box::new(StepBatch {
+                        quotes: vec![quote],
+                        ..Default::default()
+                    })),
+                    Some(cache),
+                );
                 self.logs.extend(logs);
                 self.quotes_processed += 1;
             }
             if self.callbacks.trade
                 && let Some(trade) = input.trade
             {
-                let logs = self.exchange_frame(StepRequest::TradeTick(trade), Some(cache));
+                let logs = self.exchange_frame(
+                    StepRequest::StepBatch(Box::new(StepBatch {
+                        trades: vec![trade],
+                        ..Default::default()
+                    })),
+                    Some(cache),
+                );
                 self.logs.extend(logs);
                 self.trades_processed += 1;
             }
             if self.callbacks.bar
                 && let Some(bar) = input.bar
             {
-                let logs = self.exchange_frame(StepRequest::Bar(bar), Some(cache));
+                let logs = self.exchange_frame(
+                    StepRequest::StepBatch(Box::new(StepBatch {
+                        bars: vec![bar],
+                        ..Default::default()
+                    })),
+                    Some(cache),
+                );
                 self.logs.extend(logs);
                 self.bars_processed += 1;
             }
@@ -1150,6 +1168,7 @@ export default VeloStrategy({
     let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
     let start_logs = handler.exchange_frame(
         StepRequest::Start {
+            market: Box::default(),
             session: velo_command::strategy_step::Session::all(inst_id),
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
@@ -1364,6 +1383,71 @@ fn book_frame(inst_id: nautilus_model::identifiers::InstrumentId, ts: u64, seq: 
         inst_id,
         vec![clear, bid, ask],
     )))
+}
+
+#[test]
+fn quote_and_timer_in_one_engine_dispatch_have_independent_action_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("callbacks.ts");
+    fs::write(
+        &path,
+        r#"
+    function orders(ctx, n) {
+        for (let i = 0; i < n; ++i)
+            ctx.trade.limit({side:"BUY", price:"49000", amount:"0.001"});
+        ctx.log("sent " + n);
+    }
+    export default {
+        timer_ms: 10,
+        on_quote(ctx) { orders(ctx, 5); },
+        on_timer(ctx) { orders(ctx, 4); }
+    };
+    "#,
+    )
+    .unwrap();
+    let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+    let instrument = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let id = instrument.id();
+    let (tx, rx) = initial_status("callbacks", "probe", id, hash);
+    let factory = Box::new(SyncDirectDriverFactory::new(
+        staged,
+        StrategyId::from("VELO-CALLBACK-101"),
+        instrument,
+        None,
+        BTreeMap::new(),
+        RuntimeGuardConfig::default(),
+        tx,
+    ));
+    let (mut handler, _) = factory.build_on_engine_thread(Default::default()).unwrap();
+    let ts = 10_000_000u64;
+    let size = Quantity::from("1.00000");
+    let input = BacktestStepInput {
+        ts_event_ns: ts,
+        execution_events: vec![],
+        rejected_commands: vec![],
+        book_deltas: None,
+        book_snapshot: None,
+        trade: None,
+        bar: None,
+        mark_funding: None,
+        quote: Some(QuoteTick::new(
+            id,
+            Price::from("50000.0"),
+            Price::from("50001.0"),
+            size,
+            size,
+            ts.into(),
+            ts.into(),
+        )),
+        timer_now_ms: Some(10),
+    };
+    let out = handler.on_step_with_cache(input, &Cache::default());
+    assert!(out.faulted.is_none(), "{:?}", out.faulted);
+    assert_eq!(out.commands.len(), 9);
+    assert_eq!(rx.borrow().recent_logs, ["sent 5", "sent 4"]);
 }
 
 #[test]

@@ -243,6 +243,9 @@ impl LiveNodeContext {
         if !starting && !recovery.ready {
             return Err("Waiting for private stream recovery".into());
         }
+        // Account reports and executions can arrive during the very first
+        // network read, before the venue stamps its position snapshot.
+        let collection_start = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
         let revision = self.execution_revision.get();
         let private = gates.private_revision();
         let current = || {
@@ -331,7 +334,7 @@ impl LiveNodeContext {
             .borrow()
             .account(&self.account_id)
             .and_then(|a| a.last_event())
-            .is_some_and(|s| s.ts_event > snapshot.account.ts_event)
+            .is_some_and(|s| s.ts_event > snapshot.account.ts_event.min(collection_start))
         {
             return Err("Account changed during snapshot collection, retrying".into());
         }

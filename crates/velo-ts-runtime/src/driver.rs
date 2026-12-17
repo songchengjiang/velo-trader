@@ -3,10 +3,7 @@ use std::time::Duration;
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
-use crate::{
-    MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, TsStrategyCore,
-    read_source,
-};
+use crate::{RuntimeGuardConfig, SharedChannel, StrategyHostChannel, TsStrategyCore, read_source};
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -17,6 +14,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::Instant,
@@ -27,7 +25,9 @@ use velo_command::{
         StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
         StrategyQueryResult,
     },
-    strategy_step::{StepReply, StepRequest, StrategyTradeAction},
+    strategy_step::{
+        StepReply, StepRequest, StepStamp as Stamp, StrategyStepEnvelope, StrategyTradeAction,
+    },
 };
 
 const MAX_ERROR_CHARS: usize = 2048;
@@ -36,25 +36,28 @@ const MAX_LOG_LINES: usize = 1024;
 const MAX_STRATEGIES: usize = 32;
 static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Stamp {
-    generation: u64,
-    seq: u64,
-    state_version: u64,
-}
-struct StrategyStepEnvelope {
-    stamp: Stamp,
-    queued: Instant,
-    request: StepRequest,
-}
+type Queued = (Instant, StrategyStepEnvelope<StepRequest>);
 struct Response {
+    deadline: Option<Instant>,
     stamp: Stamp,
     reply: StepReply,
 }
 type QueryResponse = (Stamp, u32, StrategyQueryResult);
 
+// Dropping the startup future must also interrupt a worker still evaluating
+// module code. Keep the guard separate so callers can move the exit receiver.
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub struct ThreadIsolatedDriver {
-    input: Option<SyncSender<StrategyStepEnvelope>>,
+    stop: CancelOnDrop,
+    query_deadline: Option<Instant>,
+    param_version: u64,
+    input: Option<SyncSender<Queued>>,
     query: Option<SyncSender<QueryResponse>>,
     output: output::Receiver<Response>,
     pub exit: oneshot::Receiver<Result<(), String>>,
@@ -62,11 +65,15 @@ pub struct ThreadIsolatedDriver {
 }
 impl ThreadIsolatedDriver {
     pub fn cancel(&mut self) {
+        self.stop.0.store(true, Ordering::Release);
         self.input.take();
         self.query.take();
         self.output.close();
     }
     pub fn send(&mut self, request: StepRequest, generation: u64, version: u64) -> io::Result<()> {
+        if self.stop.0.load(Ordering::Acquire) {
+            return Err(closed());
+        }
         if let StepRequest::QueryResult { id, result } = request {
             return self
                 .query
@@ -75,28 +82,62 @@ impl ThreadIsolatedDriver {
                 .try_send((self.stamp, id, result))
                 .map_err(|_| closed());
         }
-        self.stamp = Stamp {
+        let mut stamp = self.next_stamp(generation, version, 0)?;
+        match &request {
+            StepRequest::Start { session, .. } => stamp.run_id = session.session_id,
+            StepRequest::StepBatch(batch) => {
+                stamp.ts_ns = batch.event_time_ns().unwrap_or_default()
+            }
+            _ => {}
+        }
+        self.submit(StrategyStepEnvelope { stamp, request })
+    }
+    pub fn next_stamp(&self, generation: u64, state_version: u64, ts_ns: u64) -> io::Result<Stamp> {
+        Ok(Stamp {
+            run_id: self.stamp.run_id,
             generation,
             seq: self.stamp.seq.checked_add(1).ok_or_else(closed)?,
-            state_version: version,
-        };
+            ts_ns,
+            state_version,
+            param_version: self.param_version,
+        })
+    }
+    pub fn submit(&mut self, frame: StrategyStepEnvelope<StepRequest>) -> io::Result<()> {
+        if self.stop.0.load(Ordering::Acquire)
+            || !frame.stamp.follows(self.stamp)
+            || frame.stamp.param_version != self.param_version
+        {
+            return Err(io::Error::other("Stale strategy frame"));
+        }
+        let stamp = frame.stamp;
         self.input
             .as_ref()
             .ok_or_else(closed)?
-            .try_send(StrategyStepEnvelope {
-                stamp: self.stamp,
-                queued: Instant::now(),
-                request,
-            })
-            .map_err(|_| io::Error::other("Strategy input full or disconnected"))
+            .try_send((Instant::now(), frame))
+            .map_err(|_| io::Error::other("Strategy input full or disconnected"))?;
+        self.stamp = stamp;
+        Ok(())
     }
     pub fn version(&self) -> u64 {
         self.stamp.state_version
     }
+    pub fn query_time_remaining(&self) -> Duration {
+        self.query_deadline.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        })
+    }
     pub async fn receive(&mut self) -> io::Result<StepReply> {
-        let Response { stamp, reply } = self.output.recv().await.ok_or_else(closed)?;
+        let Response {
+            stamp,
+            reply,
+            deadline,
+        } = self.output.recv().await.ok_or_else(closed)?;
         if stamp != self.stamp {
             return Err(io::Error::other("Stale strategy response"));
+        }
+        self.query_deadline = deadline;
+        if let StepReply::ParamsUpdated { version, .. } = &reply {
+            self.param_version = *version;
         }
         Ok(reply)
     }
@@ -119,6 +160,24 @@ pub async fn spawn_strategy(
     indicators: Option<&Path>,
     pending_limit: usize,
 ) -> io::Result<ReadyStrategy> {
+    spawn_strategy_for_run(
+        source,
+        indicators,
+        pending_limit,
+        "standalone",
+        Arc::default(),
+    )
+    .await
+}
+
+/// The supervisor can interrupt V8 even while the host is waiting on a reply.
+pub async fn spawn_strategy_for_run(
+    source: &Path,
+    indicators: Option<&Path>,
+    pending_limit: usize,
+    run_id: &str,
+    stop_flag: Arc<AtomicBool>,
+) -> io::Result<ReadyStrategy> {
     let permit = SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(MAX_STRATEGIES)))
         .clone()
@@ -130,9 +189,10 @@ pub async fn spawn_strategy(
     let (done, exit) = oneshot::channel();
     let path = source.to_owned();
     let dir = indicators.map(Path::to_owned);
+    let stop = CancelOnDrop(stop_flag.clone());
     crate::init_platform();
     std::thread::Builder::new()
-        .name("velo-strategy".into())
+        .name(format!("velo-strat-{run_id}"))
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let _permit = permit;
@@ -142,6 +202,7 @@ pub async fn spawn_strategy(
                 replies,
                 pending_limit,
                 pending_trades: vec![],
+                bytes: Default::default(),
                 next_id: 0,
                 stamp: Stamp::default(),
             }));
@@ -150,12 +211,15 @@ pub async fn spawn_strategy(
                 .build()
                 .map_err(|e| e.to_string())
                 .and_then(|rt| {
-                    rt.block_on(run_loop(channel, path, dir))
+                    rt.block_on(run_loop(channel, path, dir, stop_flag))
                         .map_err(|e| e.to_string())
                 });
             let _ = done.send(result);
         })?;
     let mut driver = ThreadIsolatedDriver {
+        query_deadline: None,
+        param_version: 1,
+        stop,
         input: Some(input),
         query: Some(query),
         output,
@@ -187,29 +251,30 @@ pub async fn spawn_strategy(
 }
 
 struct ThreadChannel {
-    requests: Receiver<StrategyStepEnvelope>,
+    requests: Receiver<Queued>,
     answers: Receiver<QueryResponse>,
     replies: output::Sender<Response>,
     pending_limit: usize,
     pending_trades: Vec<StrategyTradeAction>,
+    bytes: crate::channel::ActionBudget,
     next_id: u32,
     stamp: Stamp,
 }
 impl ThreadChannel {
     fn receive(&mut self) -> io::Result<Option<StepRequest>> {
-        let Ok(step) = self.requests.recv() else {
+        let Ok((queued, step)) = self.requests.recv() else {
             return Ok(None);
         };
-        if step.queued.elapsed() > CALLBACK_TIMEOUT
-            || step.stamp.seq != self.stamp.seq + 1
-            || (self.stamp.seq != 0 && step.stamp.generation != self.stamp.generation)
-        {
+        if queued.elapsed() > CALLBACK_TIMEOUT || !step.stamp.follows(self.stamp) {
             return Err(io::Error::other("Stale or out-of-order strategy step"));
         }
         self.stamp = step.stamp;
         Ok(Some(step.request))
     }
     fn send(&self, reply: StepReply) -> io::Result<()> {
+        self.send_before(reply, None)
+    }
+    fn send_before(&self, reply: StepReply, deadline: Option<Instant>) -> io::Result<()> {
         if let StepReply::StepDone { logs, .. } | StepReply::ParamsUpdated { logs, .. } = &reply
             && (logs.len() > MAX_LOG_LINES
                 || logs.iter().map(String::len).sum::<usize>() > MAX_STEP_BYTES)
@@ -218,21 +283,26 @@ impl ThreadChannel {
         }
         self.replies
             .try_send(Response {
+                deadline,
                 stamp: self.stamp,
                 reply,
             })
             .map_err(|_| io::Error::other("Strategy output full or closed"))
     }
     fn take_pending_trades(&mut self) -> Vec<StrategyTradeAction> {
+        self.bytes.reset();
         std::mem::take(&mut self.pending_trades)
     }
 }
 impl StrategyHostChannel for ThreadChannel {
+    fn charge_action(&mut self, bytes: usize) -> io::Result<()> {
+        self.bytes.charge(bytes)
+    }
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult> {
         self.next_id = self.next_id.checked_add(1).ok_or_else(closed)?;
         let id = self.next_id;
         let deadline = Instant::now() + QUERY_BUDGET;
-        self.send(StepReply::Query { id, query })?;
+        self.send_before(StepReply::Query { id, query }, Some(deadline))?;
         match self
             .answers
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -257,6 +327,7 @@ async fn run_loop(
     connection: Rc<RefCell<ThreadChannel>>,
     path: PathBuf,
     indicator_dir: Option<PathBuf>,
+    stop_flag: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let channel: SharedChannel = connection.clone();
     let initialized = async {
@@ -266,7 +337,7 @@ async fn run_loop(
             &source,
             Some(channel),
             indicator_dir,
-            Some(RuntimeGuardConfig::default()),
+            Some(RuntimeGuardConfig::default().with_stop_flag(stop_flag.clone())),
         )
         .await
     };
@@ -293,6 +364,9 @@ async fn run_loop(
         let Some(request) = connection.borrow_mut().receive()? else {
             break;
         };
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
         let finished = matches!(request, StepRequest::FinishStop);
         let has_inst = |id: &_| {
             bound
@@ -330,28 +404,21 @@ async fn run_loop(
                         StepRequest::Start { .. }
                             | StepRequest::Warmup(_)
                             | StepRequest::StepBatch(_)
-                            | StepRequest::InputGap { .. }
-                            | StepRequest::Quote(_)
-                            | StepRequest::TradeTick(_)
-                            | StepRequest::BookDeltas(_)
-                            | StepRequest::Bar(_)
                     );
                 let result = match other {
-                    StepRequest::InputGap {
-                        instrument_id,
-                        source,
-                    } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
                     StepRequest::FinishStop if stopping => Ok(Vec::new()),
                     _ if stopping => {
                         Err("Unexpected request while the strategy is stopping".to_owned())
                     }
                     StepRequest::Start {
                         session,
+                        market,
                         bar_type,
                         indicator_bars,
                         bar_type_table,
                         initial_params,
                     } if bound.is_none() => {
+                        runtime.bind_market(&session, *market)?;
                         bound = Some(session.clone());
                         runtime
                             .start_session(
@@ -368,51 +435,26 @@ async fn run_loop(
                         Ok(Vec::new())
                     }
                     StepRequest::StepBatch(batch) if bound.is_some() => {
-                        runtime.process_step_batch(&batch, warming_up).await
-                    }
-                    StepRequest::TimerTick(now_ms) if bound.is_some() => {
-                        runtime.invoke_timer(now_ms).await
-                    }
-                    StepRequest::MarkFunding(ev) if has_inst(&ev.instrument_id) => {
-                        runtime.invoke_mark_funding(&ev).await
-                    }
-                    StepRequest::BookSnapshot(snap) if has_inst(&snap.instrument_id) => {
-                        runtime.update_book_snapshot(snap);
-                        Ok(Vec::new())
-                    }
-                    StepRequest::Quote(q) if has_inst(&q.instrument_id) => {
-                        runtime
-                            .process_market(MarketEvent::Quote(&q), warming_up)
-                            .await
-                    }
-                    StepRequest::TradeTick(t) if has_inst(&t.instrument_id) => {
-                        runtime
-                            .process_market(MarketEvent::Trade(&t), warming_up)
-                            .await
-                    }
-                    StepRequest::BookDeltas(d) if has_inst(&d.instrument_id) => {
-                        runtime
-                            .process_market(MarketEvent::BookDeltas(&d), warming_up)
-                            .await
-                    }
-                    StepRequest::Bar(b) if has_inst(&b.instrument_id()) => {
-                        runtime
-                            .process_market(MarketEvent::Bar(&b), warming_up)
-                            .await
-                    }
-                    StepRequest::Execution(ev) if has_inst(&ev.owner().1) => {
-                        runtime.invoke_execution(&ev).await
-                    }
-                    StepRequest::Execution(_) => {
-                        Err("Execution event does not match the strategy's instrument".to_owned())
-                    }
-                    StepRequest::Quote(_)
-                    | StepRequest::TradeTick(_)
-                    | StepRequest::BookDeltas(_)
-                    | StepRequest::Bar(_)
-                    | StepRequest::MarkFunding(_)
-                    | StepRequest::BookSnapshot(_) => {
-                        Err("Market event does not match the strategy's instrument".to_owned())
+                        // Quote/trade/book/bar subscriptions are checked in
+                        // process_market_frame. Check the other event types here.
+                        if batch
+                            .execution_events
+                            .iter()
+                            .all(|e| has_inst(&e.owner().1))
+                            && batch
+                                .mark_funding
+                                .iter()
+                                .all(|e| has_inst(&e.instrument_id))
+                            && batch
+                                .book_snapshots
+                                .iter()
+                                .all(|s| has_inst(&s.instrument_id))
+                            && batch.gaps.iter().all(|(id, _)| has_inst(id))
+                        {
+                            runtime.process_step_batch(&batch, warming_up).await
+                        } else {
+                            Err("Unbound instrument in strategy frame".to_owned())
+                        }
                     }
                     StepRequest::Stop if bound.is_some() => {
                         stopping = true;

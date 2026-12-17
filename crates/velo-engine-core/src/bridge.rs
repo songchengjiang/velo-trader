@@ -173,10 +173,84 @@ struct StrictOrdered {
     revision: Arc<AtomicU64>,
     paused: AtomicBool,
     changed: Notify,
-    queue: Mutex<VecDeque<(std::time::Instant, u64, StepBatch)>>,
+    queue: Mutex<OrderedQueue>,
+    conflation: Option<QuotePolicy>,
     last_version: AtomicU64,
     execution_callbacks: bool,
 }
+
+#[derive(Debug, Default)]
+struct OrderedQueue {
+    frames: VecDeque<(std::time::Instant, u64, StepBatch)>,
+    seq: u64,
+    merge_tail: Option<u64>,
+}
+
+type MarketGeneration = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+struct QuotePolicy {
+    strategy: StrategyId,
+    audit: crate::AuditLog,
+    generation: Option<MarketGeneration>,
+}
+
+impl fmt::Debug for QuotePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuotePolicy")
+            .field("strategy", &self.strategy)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Queued,
+    Merged,
+    Dropped,
+}
+
+impl OrderedQueue {
+    fn try_merge(
+        &mut self,
+        policy: &QuotePolicy,
+        generation: u64,
+        version: u64,
+        next: &StepBatch,
+    ) -> bool {
+        let connection = policy.generation.as_ref().map_or(Some(0), |read| read());
+        let previous = std::mem::replace(&mut self.merge_tail, connection);
+        if previous.is_none() || connection != previous {
+            return false;
+        }
+        let Some((_, visible, tail)) = self.frames.back() else {
+            return false;
+        };
+        // Ordered producers enqueue one event per frame. The paired book
+        // belongs exclusively to that quote and is replaced atomically.
+        let ([before], [after]) = (&tail.quotes[..], &next.quotes[..]) else {
+            return false;
+        };
+        if *visible != version
+            || before.instrument_id != after.instrument_id
+            || after.ts_event < before.ts_event
+        {
+            return false;
+        }
+        policy
+            .audit
+            .try_record(crate::AuditRecord::now(crate::AuditEvent::QuoteConflated {
+                strategy_id: policy.strategy.to_string(),
+                generation,
+                instrument_id: after.instrument_id.to_string(),
+                from_seq: self.seq - 1,
+                to_seq: self.seq,
+                from_ns: before.ts_event.as_u64(),
+                to_ns: after.ts_event.as_u64(),
+                state_version: version,
+            }))
+    }
+}
+
 impl StrictOrdered {
     fn revoke(&self) {
         let _ = self.epoch.compare_exchange(
@@ -192,52 +266,56 @@ impl StrictOrdered {
             .front()
             .is_some_and(|(queued, _, _)| queued.elapsed() >= std::time::Duration::from_secs(1))
     }
-    fn push(&self, batch: StepBatch) -> bool {
+    fn push(&self, batch: StepBatch) -> Delivery {
         let mut queue = self.queue.lock().unwrap();
-        if self.paused.load(Ordering::Acquire) {
-            // During an explicit pause only closed bars are retained for continuity.
-            // They are not eligible for delivery until the operator resumes.
-            if batch.bars.is_empty() {
-                return false;
-            }
-            if queue.len() >= DEFAULT_MAILBOX_BAR_CAPACITY {
-                return true;
-            }
-            queue.push_back((
-                std::time::Instant::now(),
-                self.revision.load(Ordering::Acquire),
-                batch,
-            ));
-            return false;
-        }
-        if queue.len() >= 4096
-            || Self::expired(&queue)
-            || batch.book_deltas.iter().any(|d| d.deltas.len() > 8192)
-        {
-            self.revoke();
-            return true;
-        }
         if self.epoch.load(Ordering::Acquire) != self.generation {
-            return true;
+            return Delivery::Dropped;
         }
-        if queue.is_empty() {
+        let version = self.revision.load(Ordering::Acquire);
+        if self.paused.load(Ordering::Acquire) {
+            if batch.bars.is_empty() {
+                return Delivery::Queued;
+            }
+            if queue.frames.len() >= DEFAULT_MAILBOX_BAR_CAPACITY {
+                return Delivery::Dropped;
+            }
+        } else {
+            if Self::expired(&queue.frames)
+                || batch.book_deltas.iter().any(|d| d.deltas.len() > 8192)
+            {
+                self.revoke();
+                return Delivery::Dropped;
+            }
+            queue.seq += 1;
+            if let Some(policy) = &self.conflation
+                && !batch.quotes.is_empty()
+                && queue.try_merge(policy, self.generation, version, &batch)
+            {
+                // Keep the oldest enqueue time so a stream cannot mask lag.
+                queue.frames.back_mut().unwrap().2 = batch;
+                return Delivery::Merged;
+            }
+            if queue.frames.len() >= 4096 {
+                self.revoke();
+                return Delivery::Dropped;
+            }
+        }
+        if queue.frames.is_empty() {
             self.changed.notify_one();
         }
-        queue.push_back((
-            std::time::Instant::now(),
-            self.revision.load(Ordering::Acquire),
-            batch,
-        ));
-        false
+        queue
+            .frames
+            .push_back((std::time::Instant::now(), version, batch));
+        Delivery::Queued
     }
     fn drain(&self, batch: &mut StepBatch) -> bool {
         let mut queue = self.queue.lock().unwrap();
-        if Self::expired(&queue) {
+        if Self::expired(&queue.frames) {
             self.revoke();
-            queue.clear();
+            queue.frames.clear();
             return false;
         }
-        let Some((_, version, frame)) = queue.pop_front() else {
+        let Some((_, version, frame)) = queue.frames.pop_front() else {
             return false;
         };
         self.last_version.store(version, Ordering::Release);
@@ -289,19 +367,46 @@ impl MarketMailbox {
             execution_callbacks,
             paused: AtomicBool::new(false),
             queue: Mutex::default(),
+            conflation: None,
             last_version: AtomicU64::new(0),
         });
         mailbox
     }
+    /// Configure before publishing the mailbox to the bridge.
+    pub fn enable_quote_conflation(
+        self: &mut Arc<Self>,
+        strategy: StrategyId,
+        audit: crate::AuditLog,
+        generation: Option<MarketGeneration>,
+    ) -> io::Result<()> {
+        let ordered = Arc::get_mut(self)
+            .and_then(|m| m.ordered.as_mut())
+            .ok_or_else(|| io::Error::other("Quote policy requires an unshared ordered mailbox"))?;
+        ordered.conflation = Some(QuotePolicy {
+            strategy,
+            audit,
+            generation,
+        });
+        Ok(())
+    }
+    /// Freeze the current tail before draining up to a parameter change.
+    pub fn seal_pending(&self) -> usize {
+        self.ordered.as_ref().map_or(0, |o| {
+            let mut q = o.queue.lock().unwrap();
+            q.merge_tail = None;
+            q.frames.len()
+        })
+    }
     pub fn set_paused(&self, paused: bool) {
         if let Some(ordered) = &self.ordered {
             let mut queue = ordered.queue.lock().unwrap();
+            queue.merge_tail = None;
             ordered.paused.store(paused, Ordering::Release);
             if paused {
-                queue.retain(|(_, _, frame)| !frame.bars.is_empty());
+                queue.frames.retain(|(_, _, frame)| !frame.bars.is_empty());
             } else {
                 let resumed = std::time::Instant::now();
-                for (queued, _, _) in queue.iter_mut() {
+                for (queued, _, _) in queue.frames.iter_mut() {
                     *queued = resumed;
                 }
                 ordered.changed.notify_one();
@@ -323,11 +428,12 @@ impl MarketMailbox {
                 if o.paused.load(Ordering::Acquire) {
                     None
                 } else {
-                    if StrictOrdered::expired(&q) {
+                    if StrictOrdered::expired(&q.frames) {
                         o.revoke();
                         return;
                     }
-                    q.front()
+                    q.frames
+                        .front()
                         .map(|(t, _, _)| *t + std::time::Duration::from_secs(1))
                 }
             };
@@ -344,7 +450,7 @@ impl MarketMailbox {
     pub fn depth(&self) -> usize {
         self.ordered
             .as_ref()
-            .map_or(0, |q| q.queue.lock().unwrap().len())
+            .map_or(0, |q| q.queue.lock().unwrap().frames.len())
     }
     pub fn frame_version(&self) -> Option<u64> {
         self.ordered
@@ -352,12 +458,12 @@ impl MarketMailbox {
             .map(|q| q.last_version.load(Ordering::Acquire))
     }
     fn enqueue(&self, batch: StepBatch) -> bool {
-        let dropped = self.ordered.as_ref().unwrap().push(batch);
+        let dropped = self.ordered.as_ref().unwrap().push(batch) == Delivery::Dropped;
         self.notify.notify_one();
         dropped
     }
     /// Timers must not jump ahead of an earlier quote while the worker is busy.
-    /// The return value follows push_quote: true indicates a failed delivery.
+    /// Returns true on failed delivery.
     pub fn push_timer(&self, now_ms: u64) -> bool {
         self.ordered.is_none()
             || self.enqueue(StepBatch {
@@ -366,12 +472,14 @@ impl MarketMailbox {
             })
     }
 
-    fn push_execution(&self, event: StrategyExecutionEvent) {
+    pub fn push_execution(&self, event: StrategyExecutionEvent) {
         if self.ordered.as_ref().is_some_and(|q| q.execution_callbacks) {
             self.enqueue(StepBatch {
                 execution_events: vec![event],
                 ..Default::default()
             });
+        } else {
+            self.seal_pending();
         }
     }
     #[must_use]
@@ -416,11 +524,16 @@ impl MarketMailbox {
         self.instruments.iter().position(|x| *x == id)
     }
 
+    /// Legacy callers use true for a replaced or undeliverable quote.
     pub fn push_quote(&self, quote: QuoteTick) -> bool {
+        self.deliver_quote(quote) != Delivery::Queued
+    }
+
+    fn deliver_quote(&self, quote: QuoteTick) -> Delivery {
         let Some(idx) = self.index(quote.instrument_id) else {
-            return false;
+            return Delivery::Queued;
         };
-        if self.ordered.is_some() {
+        if let Some(ordered) = &self.ordered {
             let snap = self.inner.lock().unwrap().latest_book_snapshots[idx]
                 .take()
                 .unwrap_or_else(|| BookSnapshot {
@@ -429,12 +542,16 @@ impl MarketMailbox {
                     asks: vec![(quote.ask_price.as_f64(), quote.ask_size.as_f64())],
                     ts_ms: quote.ts_event.as_millis(),
                 });
-            self.enqueue(StepBatch {
+            let result = ordered.push(StepBatch {
                 quotes: vec![quote],
                 book_snapshots: vec![snap],
                 ..Default::default()
             });
-            return false;
+            if result == Delivery::Merged {
+                self.conflated_quotes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.notify.notify_one();
+            return result;
         }
         let conflated = self.inner.lock().unwrap().latest_quotes[idx]
             .replace(quote)
@@ -443,7 +560,11 @@ impl MarketMailbox {
             self.conflated_quotes.fetch_add(1, Ordering::Relaxed);
         }
         self.notify.notify_one();
-        conflated
+        if conflated {
+            Delivery::Merged
+        } else {
+            Delivery::Queued
+        }
     }
 
     pub fn push_book_deltas(&self, mut deltas: OrderBookDeltas) -> anyhow::Result<bool> {
@@ -2424,10 +2545,20 @@ impl DataActor for VeloStrategyBridge {
             {
                 mailbox.push_book_snapshot(s);
             }
-            if self.subscriptions.wants_quotes(quote.instrument_id) && mailbox.push_quote(*quote) {
-                self.telemetry
-                    .conflated_quotes
-                    .fetch_add(1, Ordering::Relaxed);
+            if self.subscriptions.wants_quotes(quote.instrument_id) {
+                match mailbox.deliver_quote(*quote) {
+                    Delivery::Queued => {}
+                    Delivery::Merged => {
+                        self.telemetry
+                            .conflated_quotes
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Delivery::Dropped => {
+                        self.telemetry
+                            .market_events_dropped
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             return Ok(());
         }
@@ -2867,6 +2998,89 @@ mod tests {
         assert_eq!(batch.quotes.len(), 1);
         assert_eq!(batch.quotes[0].ts_event.as_u64(), 1_000 * 1_000_000);
         assert_eq!(batch.quotes[0].bid_price, Price::from("51000.0"));
+    }
+
+    #[test]
+    fn opt_in_quotes_merge_only_adjacent_frames_with_replay_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundaries.jsonl");
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let epoch = Arc::new(AtomicU64::new(7));
+        let version = Arc::new(AtomicU64::new(42));
+        let mut mb =
+            MarketMailbox::strict_ordered(vec![btc, eth], epoch.clone(), 7, version.clone(), true);
+        let connection = Arc::new(AtomicU64::new(1));
+        let market = connection.clone();
+        mb.enable_quote_conflation(
+            StrategyId::from("VELO-TEST-1"),
+            crate::AuditLog::open(&path).unwrap(),
+            Some(Arc::new(move || Some(market.load(Ordering::Acquire)))),
+        )
+        .unwrap();
+        assert!(!mb.push_quote(sample_quote(btc, 1)));
+        assert!(mb.push_quote(sample_quote(btc, 2)));
+        assert!(!mb.push_quote(sample_quote(eth, 3)));
+        assert!(!mb.push_quote(sample_quote(btc, 4)));
+        assert!(!mb.push_timer(1));
+        assert!(!mb.push_quote(sample_quote(btc, 5)));
+        version.store(43, Ordering::Release);
+        assert!(!mb.push_quote(sample_quote(btc, 6)));
+        assert_eq!(mb.seal_pending(), 6);
+        assert!(!mb.push_quote(sample_quote(btc, 7)));
+        let clear = nautilus_model::data::OrderBookDelta::clear(btc, 4, 8.into(), 8.into());
+        assert!(
+            !mb.push_book_deltas(OrderBookDeltas::new(btc, vec![clear]))
+                .unwrap()
+        );
+        assert!(!mb.push_quote(sample_quote(btc, 9)));
+        connection.store(2, Ordering::Release);
+        assert!(!mb.push_quote(sample_quote(btc, 10)));
+        assert_eq!(mb.depth(), 10);
+        let mut frame = StepBatch::default();
+        let mut ticks = Vec::new();
+        while mb.drain_into_batch(&mut frame) {
+            if let Some(q) = frame.quotes.first() {
+                ticks.push(q.ts_event.as_u64());
+            }
+        }
+        assert_eq!(ticks, [2, 3, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(mb.conflated_quotes.load(Ordering::Acquire), 1);
+        drop(mb);
+        let line = std::fs::read_to_string(path).unwrap();
+        let boundary: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(boundary["event"], "quote_conflated");
+        assert_eq!(boundary["from_seq"], 1);
+        assert_eq!(boundary["to_seq"], 2);
+        assert_eq!(boundary["state_version"], 42);
+        assert_eq!(epoch.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn strict_quote_overflow_revokes_and_counts_a_drop_not_a_merge() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let epoch = Arc::new(AtomicU64::new(7));
+        let mut mb =
+            MarketMailbox::strict_ordered(vec![id], epoch.clone(), 7, Arc::default(), false);
+        let sid = StrategyId::from("VELO-TEST-1");
+        mb.enable_quote_conflation(sid, crate::AuditLog::noop(), None)
+            .unwrap();
+        let telemetry = BridgeTelemetry::default();
+        let mut bridge = VeloStrategyBridge::new_live(
+            sid,
+            BridgeSubscriptions::single(id, true, false, false, vec![]),
+            mb,
+            None,
+            BridgeLiveWaiters::new(),
+            VeloRiskGuard::in_memory(),
+            telemetry.clone(),
+        );
+        for n in 1..=4097 {
+            bridge.on_quote(&sample_quote(id, n)).unwrap();
+        }
+        assert_eq!(epoch.load(Ordering::Acquire), 8);
+        assert_eq!(telemetry.market_events_dropped.load(Ordering::Acquire), 1);
+        assert_eq!(telemetry.conflated_quotes.load(Ordering::Acquire), 0);
     }
 
     #[test]

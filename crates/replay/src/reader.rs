@@ -1,7 +1,14 @@
 //! Layer 1: Streaming Parquet reader (`BATCH_SIZE = 1024`, `[from, to)` filter,
 //! RowGroup min/max time pruning, pre-cached column indices, 1-based file `sequence`).
 
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use arrow_array::{
     Array, BooleanArray, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
@@ -21,6 +28,119 @@ pub use velo_venues_core::{Frame, Level, ReplayError};
 
 pub const BATCH_SIZE: usize = 1024;
 
+type MetadataBudget = Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>;
+
+/// Shared by all inputs of a job, including catalog verification and warmup.
+#[derive(Clone)]
+pub struct DecodeControl {
+    stop: Option<Arc<AtomicBool>>,
+    batch_bytes: usize,
+    metadata_budget: Option<MetadataBudget>,
+}
+
+impl std::fmt::Debug for DecodeControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodeControl")
+            .field("stop", &self.stop)
+            .field("batch_bytes", &self.batch_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DecodeControl {
+    fn default() -> Self {
+        Self {
+            stop: None,
+            batch_bytes: usize::MAX,
+            metadata_budget: None,
+        }
+    }
+}
+
+impl DecodeControl {
+    pub fn new(stop: Arc<AtomicBool>, batch_bytes: usize) -> Self {
+        Self {
+            stop: Some(stop),
+            batch_bytes,
+            metadata_budget: None,
+        }
+    }
+    #[must_use]
+    pub fn with_metadata_budget(
+        mut self,
+        budget: impl Fn(usize) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.metadata_budget = Some(Arc::new(budget));
+        self
+    }
+    /// Catalogs, funding indices and receipts are materialized as JSON. Admit
+    /// the opened file before allocation and do not let it grow past that size.
+    pub(crate) fn read_metadata(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        self.check()?;
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+        if let Some(budget) = &self.metadata_budget {
+            budget(len)?;
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(std::io::Error::other)?;
+        let mut limited = file.take(len as u64);
+        self.copy(&mut limited, &mut bytes)?;
+        if bytes.len() != len || limited.into_inner().read(&mut [0])? != 0 {
+            return Err(std::io::Error::other("metadata size changed during read"));
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn digest(
+        &self,
+        bytes: &[u8],
+    ) -> std::io::Result<sha2::digest::Output<sha2::Sha256>> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for block in bytes.chunks(64 * 1024) {
+            self.check()?;
+            hash.update(block);
+        }
+        self.check()?;
+        Ok(hash.finalize())
+    }
+    pub(crate) fn check(&self) -> std::io::Result<()> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        Ok(())
+    }
+    pub(crate) fn admit(&self, bytes: usize) -> Result<(), ReplayError> {
+        self.check()?;
+        if bytes > self.batch_bytes {
+            return Err(invalid("backtest decode batch exceeds memory budget"));
+        }
+        Ok(())
+    }
+    pub(crate) fn copy(
+        &self,
+        mut file: impl std::io::Read,
+        mut out: impl std::io::Write,
+    ) -> std::io::Result<()> {
+        let mut block = vec![0; 64 * 1024];
+        loop {
+            self.check()?;
+            let n = file.read(&mut block)?;
+            if n == 0 {
+                return Ok(());
+            }
+            out.write_all(&block[..n])?;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BookColIdx {
     time: usize,
@@ -31,6 +151,7 @@ struct BookColIdx {
 }
 
 pub struct ReplayReader {
+    pub(crate) control: DecodeControl,
     reader: ParquetRecordBatchReader,
     batch: Option<RecordBatch>,
     cols: BookColIdx,
@@ -111,21 +232,35 @@ fn select_row_groups(
 /// remain on the streaming path and are never reused across jobs.
 pub struct ReplaySnapshot(bytes::Bytes);
 impl ReplaySnapshot {
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
     pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        Self::read_with_control(path, &DecodeControl::default())
+    }
+    pub fn read_with_control(
+        path: &Path,
+        control: &DecodeControl,
+    ) -> std::io::Result<Option<Self>> {
         use std::io::Read;
-        const MAX: u64 = 64 * 1024 * 1024;
+        control.check()?;
         let file = File::open(path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > MAX {
+        if !meta.is_file() || meta.len() > Self::MAX_BYTES as u64 {
             return Ok(None);
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX + 1).read_to_end(&mut buf)?;
-        Ok((buf.len() <= MAX as usize).then(|| Self(buf.into())))
+        let mut file = file.take(meta.len());
+        control.copy(&mut file, &mut buf)?;
+        if file.into_inner().read(&mut [0])? != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self(buf.into())))
     }
     pub fn digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         Sha256::digest(&self.0).into()
+    }
+    pub fn digest_with_control(&self, control: &DecodeControl) -> std::io::Result<[u8; 32]> {
+        control.digest(&self.0).map(Into::into)
     }
     pub fn reader(self, from: u64, to: u64) -> Result<ReplayReader, ReplayError> {
         ReplayReader::from_chunk(self.0, from, to)
@@ -133,6 +268,11 @@ impl ReplaySnapshot {
 }
 
 impl ReplayReader {
+    #[must_use]
+    pub fn with_control(mut self, control: DecodeControl) -> Self {
+        self.control = control;
+        self
+    }
     pub fn open(path: &Path, from: u64, to: u64) -> Result<Self, ReplayError> {
         if from > to {
             return Err(ReplayError::Window);
@@ -159,6 +299,7 @@ impl ReplayReader {
             .with_batch_size(BATCH_SIZE)
             .build()?;
         Ok(Self {
+            control: DecodeControl::default(),
             reader,
             batch: None,
             cols,
@@ -193,9 +334,11 @@ impl ReplayReader {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReplayError> {
+        self.control.check()?;
         let cols = self.cols;
         while !self.finished {
             if self.batch.as_ref().is_none_or(|b| self.row == b.num_rows()) {
+                self.control.check()?;
                 let Some(batch) = self.reader.next() else {
                     self.finished = true;
                     break;
@@ -245,8 +388,15 @@ impl ReplayReader {
                 .downcast_ref::<ListArray>()
                 .filter(|a| a.len() == 2 && a.null_count() == 0)
                 .ok_or_else(|| err("levels must contain a bid list and an ask list"))?;
-            let bids = decode_side(sides.value(0).as_ref(), cols).map_err(err)?;
-            let asks = decode_side(sides.value(1).as_ref(), cols).map_err(err)?;
+            let (bids, asks) = (sides.value(0), sides.value(1));
+            // Check nested lengths before materializing a potentially very deep book.
+            self.control.admit(
+                bids.len()
+                    .saturating_add(asks.len())
+                    .saturating_mul(size_of::<nautilus_model::data::OrderBookDelta>()),
+            )?;
+            let bids = decode_side(bids.as_ref(), cols, &self.control).map_err(err)?;
+            let asks = decode_side(asks.as_ref(), cols, &self.control).map_err(err)?;
             return Ok(Some(Frame {
                 sequence,
                 time_ms: time,
@@ -295,7 +445,11 @@ fn resolve_book_cols(schema: &Schema) -> Option<BookColIdx> {
     })
 }
 
-fn decode_side(array: &dyn Array, cols: BookColIdx) -> Result<Vec<Level>, &'static str> {
+fn decode_side(
+    array: &dyn Array,
+    cols: BookColIdx,
+    control: &DecodeControl,
+) -> Result<Vec<Level>, &'static str> {
     let lvls = array
         .as_any()
         .downcast_ref::<StructArray>()
@@ -321,6 +475,9 @@ fn decode_side(array: &dyn Array, cols: BookColIdx) -> Result<Vec<Level>, &'stat
         .ok_or("n must be an int32")?;
     let mut out = Vec::with_capacity(lvls.len());
     for row in 0..lvls.len() {
+        if row > 0 && row.is_multiple_of(1024) {
+            control.check().map_err(|_| "cancelled")?;
+        }
         out.push(Level {
             px: decimal(px.value(row)).map_err(|_| "invalid px decimal")?,
             sz: decimal(sz.value(row)).map_err(|_| "invalid sz decimal")?,

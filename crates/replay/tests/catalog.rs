@@ -143,6 +143,83 @@ fn load(root: &Path, v: &Value) -> Result<Catalog, velo_replay::ReplayError> {
     Catalog::load(&p)
 }
 #[test]
+fn single_file_cancel_interrupts_an_open_arrow_batch_and_snapshot_hashing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use velo_replay::reader::{DecodeControl, ReplayReader, ReplaySnapshot};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("book.parquet");
+    let levels = &[("3000", "1", 1)];
+    let asks = &[("3001", "2", 2)];
+    write_fixture(&path, &[(1, levels, asks), (2, levels, asks)]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let control = DecodeControl::new(stop.clone(), 1024 * 1024);
+    let snapshot = ReplaySnapshot::read_with_control(&path, &control)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.digest_with_control(&control).unwrap(),
+        snapshot.digest()
+    );
+    let mut reader = ReplayReader::open(&path, 0, 3)
+        .unwrap()
+        .with_control(control.clone());
+    assert!(reader.next_frame().unwrap().is_some());
+    stop.store(true, Ordering::Release);
+    assert!(matches!(reader.next_frame(), Err(error) if error.to_string().contains("cancelled")));
+    assert!(snapshot.digest_with_control(&control).is_err());
+    assert!(ReplaySnapshot::read_with_control(&path, &control).is_err());
+}
+
+#[test]
+fn directory_decode_limits_preserve_timestamp_groups_and_cancel_pre_roll() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use velo_replay::{reader::DecodeControl, run::Dataset};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    load(root, &fixture(root)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let denied = DecodeControl::new(stop.clone(), 1024 * 1024)
+        .with_metadata_budget(|_| Err(std::io::Error::other("no space for metadata")));
+    assert!(matches!(
+        Dataset::load_controlled(root, None, true, denied),
+        Err(error) if error.to_string().contains("no space for metadata")
+    ));
+    let load_data = |limit| {
+        Dataset::load_controlled(root, None, true, DecodeControl::new(stop.clone(), limit)).unwrap()
+    };
+    let mut ds = load_data(1024 * 1024);
+    // The fixture is valid from 1ms. Move just the trading boundary so 59,999ms
+    // is pre-roll and all events at 60,000ms stay together despite chunk=1.
+    ds.from = 60_000;
+    let (warm, active) = ds.decode_all_batches(1).unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].frames, 2);
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].frames, 6);
+    assert_eq!(active[1].frames, 4);
+    let tiny = load_data(1);
+    assert!(
+        tiny.decode_all_batches(1)
+            .unwrap_err()
+            .to_string()
+            .contains("memory budget")
+    );
+    for cancel_after in [1, 2] {
+        stop.store(false, Ordering::Release);
+        let mut batches = 0;
+        let result = ds.decode_with(1, |_| {
+            batches += 1;
+            stop.store(batches >= cancel_after, Ordering::Release);
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(batches, cancel_after);
+    }
+}
+
+#[test]
 fn alias_only_id_cannot_rebind_a_subscription_or_index_a_missing_market() {
     use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
     use velo_engine_core::bridge::BridgeSubscriptions;

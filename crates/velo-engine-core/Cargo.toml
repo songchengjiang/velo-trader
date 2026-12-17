@@ -18,7 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
 ustr.workspace = true
 velo-command.workspace = true
 velo-venues-core.workspace = true

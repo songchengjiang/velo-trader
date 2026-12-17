@@ -6982,6 +6982,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "velo-command",

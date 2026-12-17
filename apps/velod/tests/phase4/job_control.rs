@@ -12,14 +12,19 @@ use velo_command::{
     protocol::{ControlRequest, Environment, IpcRequest, Reply},
 };
 
-async fn read_first_chunk(pipe: &mut (impl tokio::io::AsyncRead + Unpin), id: u64) {
+async fn read_first_chunk(
+    pipe: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    id: u64,
+) {
     assert!(matches!(
         read_frame(pipe).await.unwrap(),
         Some(JobEvent::BacktestAccepted { job_id }) if job_id == id
     ));
     loop {
         match read_frame::<_, JobEvent>(pipe).await.unwrap().unwrap() {
-            JobEvent::Heartbeat => continue,
+            // The real CLI keeps the control side alive during computation.
+            // A slow debug build may take longer than FRAME_TIMEOUT to export.
+            JobEvent::Heartbeat => write_frame(pipe, &JobControl::Heartbeat).await.unwrap(),
             JobEvent::Chunk {
                 job_id,
                 kind: StreamKind::Trades,
@@ -80,6 +85,7 @@ export default VeloStrategy({
         let Some(Reply::DaemonInfo { info }) = read_frame(&mut control).await.unwrap() else {
             panic!("no daemon info")
         };
+        drop(control);
         let request = |request_id, export| {
             let args = if export {
                 "run --parquet book.parquet --strategy trade.ts --from 10 --to 75010 \
@@ -155,6 +161,9 @@ export default VeloStrategy({
                 }
             }
         }
+        // Two full exports can outlive the idle control-frame timeout on
+        // slower hosts. Shutdown is a separate request on a fresh connection.
+        let mut control = connect(&endpoint).await.unwrap();
         write_frame(&mut control, &IpcRequest::Control(ControlRequest::Shutdown))
             .await
             .unwrap();

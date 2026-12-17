@@ -17,3 +17,18 @@ pub mod strategy_staging;
 pub use velo_storage::{
     AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore, StrategyRiskLimit,
 };
+
+/// Both hosts deliver an owned, single-version step. Only the threaded host
+/// suspends while waiting for a reply. No V8 handle crosses this interface.
+pub trait TsExecutionDriver {
+    fn step(
+        &mut self,
+        frame: velo_command::strategy_step::StrategyStepEnvelope,
+    ) -> impl Future<Output = std::io::Result<StrategyStepOutcome>>;
+}
+
+pub struct StrategyStepOutcome {
+    pub stamp: velo_command::strategy_step::StepStamp,
+    pub actions: Vec<velo_command::strategy_step::StrategyTradeAction>,
+    pub logs: Vec<String>,
+}

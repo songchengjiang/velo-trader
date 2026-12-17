@@ -2,6 +2,209 @@ use std::{collections::BTreeMap, fs};
 use velo_command::strategy_step::{Session, StepReply, StepRequest};
 use velo_ts_runtime::driver::spawn_strategy;
 
+#[tokio::test]
+async fn worker_market_queries_never_send_host_requests_or_read_future_ticks() {
+    use nautilus_model::{
+        data::QuoteTick,
+        identifiers::InstrumentId,
+        types::{Price, Quantity},
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use velo_command::{
+        protocol::{InstrumentInfo, MarketProduct},
+        strategy_step::{InputGap, StepBatch, StrategyMarketSnapshot},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("local.ts");
+    fs::write(
+        &path,
+        r#"
+export default {
+  roles: [
+    { name: "leader", permission: "trade", inputs: ["quote"] },
+    { name: "BTC", permission: "trade", inputs: ["quote"] },
+  ],
+  on_start(ctx) {
+    ctx.log(ctx.query.instrument("BTC").symbol); // role takes precedence
+    ctx.log(ctx.query.instrument("btc-usd-perp").symbol);
+    for (const fn of [
+      () => ctx.query.quote("BTC"), () => ctx.query.quote("leader"),
+      () => ctx.query.instrument("UNBOUND"), () => ctx.query.book("btc")
+    ]) {
+      try { fn(); } catch (e) { ctx.log(e.code); }
+    }
+  },
+  on_quote(ctx, q) {
+    const quote = ctx.query.quote("btc");
+    const book = ctx.query.book("leader", 1);
+    if (typeof quote.ts_event !== "string") throw Error("unsafe quote timestamp");
+    ctx.log([q.bid_price, quote.bid_price, book.bids[0][0], ctx.book("btc").bids[0][0]].join("/"));
+  },
+  on_stop(ctx) {
+    if (ctx.book("btc") !== null) throw Error("book survived a gap");
+    try { ctx.query.quote("leader"); } catch (e) { ctx.log(e.code); }
+  },
+};
+"#,
+    )
+    .unwrap();
+    let ready = spawn_strategy(&path, None, 8).await.unwrap();
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let session = velo_command::binding::RolePlan::compile(
+        &ready.indicators,
+        &BTreeMap::from([("leader".into(), btc), ("BTC".into(), eth)]),
+    )
+    .unwrap()
+    .unwrap()
+    .session;
+    let quote = |bid: &str, ts: u64| {
+        QuoteTick::new(
+            btc,
+            Price::from(bid),
+            Price::from("105.0"),
+            Quantity::from("1.0"),
+            Quantity::from("2.0"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+    let market = StrategyMarketSnapshot {
+        instruments: [(btc, "BTC"), (eth, "ETH")]
+            .into_iter()
+            .map(|(instrument, symbol)| InstrumentInfo {
+                instrument,
+                symbol: symbol.into(),
+                product: MarketProduct::Perpetual,
+                price_increment: Price::from("0.1"),
+                size_increment: Quantity::from("0.001"),
+            })
+            .collect(),
+        quotes: vec![quote("100.0", 1)],
+        freshness: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let start = StepRequest::Start {
+        market: Box::new(market),
+        session,
+        bar_type: None,
+        indicator_bars: BTreeMap::new(),
+        bar_type_table: vec![],
+        initial_params: BTreeMap::new(),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let batch = StepRequest::StepBatch(Box::new(StepBatch {
+        quotes: vec![quote("101.0", now), quote("102.0", now + 1)],
+        ..Default::default()
+    }));
+    let gap = StepRequest::StepBatch(Box::new(StepBatch {
+        gaps: vec![(btc, InputGap::Quote)],
+        ..Default::default()
+    }));
+    let mut driver = ready.driver;
+    for (request, expected) in [
+        (
+            start,
+            vec![
+                "ETH",
+                "BTC",
+                "quote_unavailable",
+                "quote_stale",
+                "unknown_instrument",
+                "market_data_unavailable",
+            ],
+        ),
+        (batch, vec!["101/101.0/101/101", "102/102.0/102/102"]),
+        (gap, vec![]),
+        (StepRequest::Stop, vec!["quote_unavailable"]),
+        (StepRequest::FinishStop, vec![]),
+    ] {
+        driver.send(request, 1, 1).unwrap();
+        // There is deliberately no host capable of answering a Query frame.
+        let reply = driver.receive().await.unwrap();
+        assert!(
+            matches!(&reply, StepReply::StepDone { logs, .. } if logs == &expected),
+            "{reply:?}"
+        );
+    }
+    driver.exit.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn timer_only_worker_reads_current_prices_without_a_quote_hook() {
+    use nautilus_model::{
+        data::QuoteTick,
+        identifiers::InstrumentId,
+        types::{Price, Quantity},
+    };
+    use velo_command::strategy_step::StepBatch;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("timer.ts");
+    fs::write(
+        &path,
+        r#"
+export default {
+  timer_ms: 250,
+  conflate_quotes: true,
+  on_timer(ctx) {
+    ctx.log(ctx.query.quote().bid_price + "/" + ctx.book().bids[0][0]);
+  }
+};
+"#,
+    )
+    .unwrap();
+    let ready = spawn_strategy(&path, None, 8).await.unwrap();
+    assert!(ready.indicators.conflate_quotes);
+    assert!(!ready.callbacks.quote && !ready.indicators.inputs.quote);
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let mut subscription = ready.callbacks;
+    subscription.quote = true; // Form A keeps a quote stream for cache updates.
+    let start = StepRequest::Start {
+        market: Box::default(),
+        session: Session::single(btc, subscription),
+        bar_type: None,
+        indicator_bars: BTreeMap::new(),
+        bar_type_table: vec![],
+        initial_params: BTreeMap::new(),
+    };
+    let batch = |price: &str, now_ms: u64| {
+        let ts = (now_ms * 1_000_000).into();
+        StepRequest::StepBatch(Box::new(StepBatch {
+            quotes: vec![QuoteTick::new(
+                btc,
+                Price::from(price),
+                Price::from("105.0"),
+                Quantity::from("1.0"),
+                Quantity::from("2.0"),
+                ts,
+                ts,
+            )],
+            timer_now_ms: Some(now_ms),
+            ..Default::default()
+        }))
+    };
+    let mut driver = ready.driver;
+    for (request, expected) in [
+        (start, vec![]),
+        (batch("101.0", 250), vec!["101.0/101"]),
+        (batch("102.0", 500), vec!["102.0/102"]),
+        (StepRequest::Stop, vec![]),
+        (StepRequest::FinishStop, vec![]),
+    ] {
+        driver.send(request, 1, 1).unwrap();
+        let reply = driver.receive().await.unwrap();
+        assert!(
+            matches!(&reply, StepReply::StepDone { logs, .. } if logs == &expected),
+            "{reply:?}"
+        );
+    }
+    driver.exit.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy() {
     use std::time::Duration;
@@ -31,6 +234,7 @@ async fn wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy() {
         worker
             .send(
                 StepRequest::Start {
+                    market: Box::default(),
                     session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
                     bar_type: None,
                     indicator_bars: BTreeMap::new(),
@@ -179,6 +383,7 @@ async fn indicator_aliases_are_validated_before_ready() {
                 .driver
                 .send(
                     StepRequest::Start {
+                        market: Box::default(),
                         session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
                         bar_type: None,
                         indicator_bars: BTreeMap::new(),

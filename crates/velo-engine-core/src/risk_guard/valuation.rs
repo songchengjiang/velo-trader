@@ -106,6 +106,7 @@ impl VeloRiskGuard {
             (view.day_utc_index, view.day_start_equity) = (Some(today), Some(equity));
         }
         view.current_equity = Some(equity);
+        self.publish_change();
         view.peak_equity = Some(view.peak_equity.map_or(equity, |prev| prev.max(equity)));
         !inner.paused() && self.maybe_drawdown_halt(inner).is_err()
     }

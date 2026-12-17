@@ -43,6 +43,7 @@ use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
 use crate::{
     backtest_cli::{SimArgs, positive_decimal},
+    budget::{HostMemory, JobHistory, MemoryLease, lane_bytes},
     in_process_ts::SyncDirectDriverFactory,
 };
 
@@ -158,21 +159,39 @@ fn positive_usize(s: &str) -> Result<usize, &'static str> {
 /// Each admitted run/opt already has one worker. Only surplus lanes are shared.
 /// Never wait on the IPC runtime, or acquire a partial set while waiting for more.
 pub struct WorkerBudget {
+    job_slots: usize,
     surplus: tokio::sync::Semaphore,
     ceiling: usize,
+    pub(crate) memory: Arc<HostMemory>,
+    cache: crate::window_cache::WindowCache,
 }
 
 impl WorkerBudget {
     pub fn for_host(max_jobs: usize) -> Self {
         let cpus = thread::available_parallelism().map_or(2, usize::from);
-        // Reserve one logical CPU for realtime work where possible.
-        Self::new(cpus.saturating_sub(max_jobs + 1).min(30))
+        Self::new(cpus, max_jobs, HostMemory::for_host())
     }
-    fn new(extra: usize) -> Self {
+    fn new(cpus: usize, max_jobs: usize, memory: Arc<HostMemory>) -> Self {
+        // Leave one CPU for realtime work even on small hosts when possible.
+        let capacity = cpus.saturating_sub(1).max(1);
+        let job_slots = capacity.min(max_jobs.max(1));
+        let extra = (capacity - job_slots).min(30);
         Self {
+            job_slots,
+            memory,
+            cache: Default::default(),
             surplus: tokio::sync::Semaphore::new(extra),
             ceiling: extra + 1,
         }
+    }
+    pub fn job_slots(&self) -> usize {
+        self.job_slots
+    }
+    fn validate_jobs(&self, requested: Option<usize>) -> Result<(), String> {
+        if requested.is_some_and(|n| n == 0 || n > self.ceiling) {
+            return Err(format!("--jobs must be between 1 and {}", self.ceiling));
+        }
+        Ok(())
     }
     fn lease(
         &self,
@@ -180,9 +199,7 @@ impl WorkerBudget {
         trials: usize,
         stop: &AtomicBool,
     ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, String> {
-        if requested.is_some_and(|n| n == 0 || n > self.ceiling) {
-            return Err(format!("--jobs must be between 1 and {}", self.ceiling));
-        }
+        self.validate_jobs(requested)?;
         while !stop.load(AtomicOrdering::Acquire) {
             let lanes = requested
                 .unwrap_or_else(|| self.surplus.available_permits() + 1)
@@ -193,6 +210,53 @@ impl WorkerBudget {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(None)
+    }
+
+    fn engines(
+        &self,
+        requested: Option<usize>,
+        mut trials: usize,
+        lane: usize,
+        stop: &AtomicBool,
+    ) -> Result<Option<(tokio::sync::SemaphorePermit<'_>, MemoryLease)>, String> {
+        loop {
+            if requested.is_none() {
+                trials = trials.min(self.memory.free() / lane);
+            }
+            let Some(cpu) = self.lease(requested, trials, stop)? else {
+                return Ok(None);
+            };
+            let jobs = cpu.num_permits() + 1;
+            match self.memory.reserve(lane.saturating_mul(jobs)) {
+                Ok(memory) => return Ok(Some((cpu, memory))),
+                // A competing reservation can invalidate the free-space sample.
+                // Return these permits before retrying with fewer automatic lanes.
+                Err(_) if requested.is_none() && jobs > 1 => trials = jobs - 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // Only a running phase owns engine capacity. In particular the holdout
+    // decoder must be able to reuse the training workers' memory.
+    fn run_lanes(
+        &self,
+        requested: Option<usize>,
+        trials: usize,
+        lane: usize,
+        stop: &AtomicBool,
+        run: impl Fn() + Sync,
+    ) -> Result<Option<usize>, String> {
+        let Some((cpu, _memory)) = self.engines(requested, trials, lane, stop)? else {
+            return Ok(None);
+        };
+        let jobs = cpu.num_permits() + 1;
+        thread::scope(|scope| {
+            for _ in 0..jobs {
+                scope.spawn(&run);
+            }
+        });
+        Ok(Some(jobs))
     }
 }
 fn norm_decimal(d: Decimal) -> Decimal {
@@ -402,9 +466,11 @@ fn expand_decimal_range(
     end: Decimal,
     step: Decimal,
     max_trials: usize,
+    memory: &mut MemoryLease,
 ) -> Result<Vec<String>, String> {
     let (start, end, step) = (norm_decimal(start), norm_decimal(end), norm_decimal(step));
     if start == end || exact_span_lt_step(start, end, step) {
+        memory.grow(64)?;
         return Ok(vec![start.to_string()]);
     }
     let scale = start.scale().max(end.scale()).max(step.scale());
@@ -428,7 +494,15 @@ fn expand_decimal_range(
         return Err(format!("Invalid range for '{key}': step must be positive"));
     }
     let step_u = u128::try_from(step_i).expect("positive step_i");
-    let mut values = Vec::new();
+    let count = (end_i.abs_diff(cur) / step_u).saturating_add(1);
+    if count > max_trials as u128 {
+        return Err(format!(
+            "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
+        ));
+    }
+    let count = count as usize;
+    memory.grow(count.saturating_mul(64))?;
+    let mut values = Vec::with_capacity(count);
     loop {
         let (mut m, mut sc) = (cur, scale);
         while m != 0 && sc > 0 && m % 10 == 0 {
@@ -439,11 +513,6 @@ fn expand_decimal_range(
             .map(norm_decimal)
             .map_err(|_| format!("Invalid range for '{key}': precision loss"))?;
         values.push(dec.to_string());
-        if values.len() > max_trials {
-            return Err(format!(
-                "Parameter grid for '{key}' exceeds --max-trials ({max_trials})"
-            ));
-        }
         if end_i.abs_diff(cur) < step_u {
             break;
         }
@@ -454,9 +523,10 @@ fn expand_decimal_range(
     Ok(values)
 }
 
-pub fn expand_param_grid(
+fn expand_param_grid(
     entries: &[String],
     max_trials: usize,
+    memory: &mut MemoryLease,
 ) -> Result<Vec<BTreeMap<String, String>>, String> {
     if entries.is_empty() {
         return Err("At least one --param KEY=SPEC argument is required".to_owned());
@@ -476,17 +546,23 @@ pub fn expand_param_grid(
             return Err(format!("Duplicate --param key '{key}'"));
         }
         let values = if spec.contains(',') {
-            let mut items = Vec::new();
+            let count = spec.split(',').count();
+            if count > max_trials {
+                return Err(format!(
+                    "Parameter '{key}' exceeds --max-trials ({max_trials})"
+                ));
+            }
+            memory.grow(
+                count
+                    .saturating_mul(size_of::<String>())
+                    .saturating_add(spec.len()),
+            )?;
+            let mut items = Vec::with_capacity(count);
             for item in spec.split(',') {
                 if item.is_empty() {
                     return Err(format!("Invalid --param '{key}={spec}': empty enum item"));
                 }
                 items.push(item.to_owned());
-                if items.len() > max_trials {
-                    return Err(format!(
-                        "Parameter '{key}' exceeds --max-trials ({max_trials})"
-                    ));
-                }
             }
             items
         } else if let Some((s, rest)) = spec.split_once("..") {
@@ -513,8 +589,9 @@ pub fn expand_param_grid(
                     "Invalid range for '{key}': start ({start}) must be <= end ({end})"
                 ));
             }
-            expand_decimal_range(key, start, end, step, max_trials)?
+            expand_decimal_range(key, start, end, step, max_trials, memory)?
         } else {
+            memory.grow(size_of::<String>() + spec.len())?;
             vec![spec.to_owned()]
         };
         axes.insert(key.to_owned(), values);
@@ -530,6 +607,15 @@ pub fn expand_param_grid(
             ));
         }
     }
+    // Account before expanding the Cartesian product: the transient generation,
+    // report slots, sort scratch and copies of variable-size parameter strings.
+    let mut trial_bytes = 3 * size_of::<TrialReport>();
+    for (key, values) in &axes {
+        let longest = values.iter().map(String::len).max().unwrap_or_default();
+        let params = key.len().saturating_add(longest).saturating_add(512);
+        trial_bytes = trial_bytes.saturating_add(params.saturating_mul(3));
+    }
+    memory.grow(total.saturating_mul(trial_bytes))?;
     let mut grid = vec![BTreeMap::new()];
     for (key, values) in axes {
         let mut next = Vec::with_capacity(grid.len() * values.len());
@@ -659,8 +745,8 @@ pub struct CalmarMethodology {
     pub basis: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OptReport {
+#[derive(Debug, Serialize)]
+pub struct OptReport<'a> {
     pub status: String,
     pub strategy: String,
     pub parquet: String,
@@ -677,8 +763,8 @@ pub struct OptReport {
     pub windows: SplitWindows,
     pub sharpe_methodology: SharpeMethodology,
     pub calmar_methodology: CalmarMethodology,
-    pub trials: Vec<TrialReport>,
-    pub top_trials: Vec<TrialReport>,
+    pub trials: &'a [TrialReport],
+    pub top_trials: Vec<&'a TrialReport>,
 }
 
 fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
@@ -728,6 +814,7 @@ pub fn rank_trials(trials: &mut [TrialReport], metric: OptMetric, use_validate: 
 }
 
 struct OptContext {
+    history: Arc<JobHistory>,
     strategy_path: PathBuf,
     strategy_name: String,
     staged: Arc<StagedStrategy>,
@@ -760,9 +847,20 @@ struct DecodedWindow {
     dataset: Option<Dataset>,
     funding_manifest: Option<serde_json::Value>,
     total_frames: u64,
+    _memory: Arc<MemoryLease>,
 }
 
-fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, String> {
+fn decode_window(
+    ctx: &OptContext,
+    window: TimeWindow,
+    workers: &WorkerBudget,
+) -> Result<DecodedWindow, String> {
+    if ctx.stop_flag.load(AtomicOrdering::Acquire) {
+        return Err("cancelled".into());
+    }
+    let control = ctx
+        .history
+        .decode_control(ctx.stop_flag.clone(), ctx.chunk_frames);
     if let Some(dir) = &ctx.data_dir {
         let run = RunFile {
             funding: FundingMode::Required,
@@ -782,10 +880,16 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
             indicators: None,
             params: Vec::new(),
         };
-        let ds = Dataset::load_with_options(dir, Some(&run), ctx.verify_hash)
+        let ds = Dataset::load_controlled(dir, Some(&run), ctx.verify_hash, control)
             .map_err(|e| e.to_string())?;
+        let _decoder = workers
+            .memory
+            .decoder(ctx.chunk_frames, ds.source_count())?;
+        let mut memory = workers.memory.reserve(0)?;
         let (warmup, active) = ds
-            .decode_all_batches(ctx.chunk_frames)
+            .decode_with(ctx.chunk_frames, |batch| {
+                crate::window_cache::retain_batch(&mut memory, batch).map_err(anyhow::Error::msg)
+            })
             .map_err(|e| e.to_string())?;
         let total_frames = active.iter().map(|b| b.frames).sum();
         let funding = ds.funding().map_err(|e| e.to_string())?;
@@ -800,6 +904,7 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
             validator: Some(Arc::new(move |sub| ds_check.check_inputs(sub))),
         };
         Ok(DecodedWindow {
+            _memory: Arc::new(memory),
             window,
             source,
             dataset: Some(ds),
@@ -819,12 +924,14 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
         if let Some(sym) = ctx.symbol.as_deref() {
             validate_historical_instrument(&instrument, sym).map_err(|e| e.to_string())?;
         }
-        let active = crate::window_cache::read(
+        let (active, memory) = workers.cache.read(
+            &workers.memory,
+            control.clone(),
             parquet,
             window,
             instrument.id(),
             ctx.chunk_frames,
-            |reader| {
+            |reader, memory| {
                 let mut batcher =
                     StreamingDataBatcher::new_incremental(reader, decoder, ctx.chunk_frames);
                 let mut active = Vec::new();
@@ -845,20 +952,22 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
                             _ => None,
                         })
                         .collect();
-                    active.push(BacktestDataBatch {
+                    let batch = BacktestDataBatch {
                         quote_frames,
                         data: b.data,
                         first_time_ms: b.first_time_ms,
                         last_time_ms: b.last_time_ms,
                         frames: b.frames,
-                    });
+                    };
+                    crate::window_cache::retain_batch(memory, &batch)?;
+                    active.push(batch);
                 }
                 Ok(active)
             },
         )?;
         let total_frames = active.iter().map(|b| b.frames).sum();
         let (funding, funding_manifest) = if let Some(dir) = &ctx.funding_catalog {
-            let catalog = Catalog::load(&dir.join("catalog.json"))
+            let catalog = Catalog::load_controlled(&dir.join("catalog.json"), control)
                 .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
             let (plan, hash) = catalog
                 .funding_for_instrument(&instrument, window.from_ms, window.to_ms)
@@ -882,6 +991,7 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
             validator: None,
         };
         Ok(DecodedWindow {
+            _memory: memory,
             window,
             source,
             dataset: None,
@@ -1034,19 +1144,19 @@ fn run_in_memory_window(
         risk_gate,
         strategies: mounted,
     };
-    let mut handle = BacktestHostHandle::spawn_with_options(
+    let handle = BacktestHostHandle::spawn_metered(
         sim_venue,
         decoded.source.clone(),
         run_cfg,
         Arc::clone(&ctx.stop_flag),
         Some(ctx.return_bucket_ms),
+        Some(ctx.history.meter()),
     )
     .map_err(|e| format!("Failed to start trial {trial_id}: {e}"))?;
-    let final_status = handle.wait_blocking();
+    let (final_status, snapshot) = handle.finish();
     if ctx.stop_flag.load(AtomicOrdering::Acquire) {
         return Err("cancelled".to_owned());
     }
-    let snapshot = handle.snapshot();
     let strategies: Vec<StrategyStatus> = status_receivers
         .into_iter()
         .map(|rx| rx.borrow().clone())
@@ -1109,7 +1219,7 @@ fn fmt_f64(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_owned(), |x| format!("{x:.4}"))
 }
 
-fn write_human_report(out: &mut dyn Write, r: &OptReport) -> io::Result<()> {
+fn write_human_report(out: &mut dyn Write, r: &OptReport<'_>) -> io::Result<()> {
     writeln!(out, "Parameter Optimization Summary ({})", r.status)?;
     writeln!(out, "  {:<24} {}", "Strategy", r.strategy)?;
     writeln!(out, "  {:<24} {}", "Parquet", r.parquet)?;
@@ -1241,6 +1351,7 @@ pub(crate) fn run_opt(
     out: &mut dyn Write,
     workers: &WorkerBudget,
 ) -> Result<u8, String> {
+    workers.validate_jobs(args.jobs)?;
     if let Some(path) = &args.manifest {
         let run = RunFile::load(path)?;
         args.strategies.push(run.strategy);
@@ -1293,11 +1404,8 @@ pub(crate) fn run_opt(
         ));
     }
     let windows = resolve_windows(args.from, args.to, args.split.as_deref())?;
-    let grid = expand_param_grid(&args.params, args.max_trials)?;
-    let Some(lease) = workers.lease(args.jobs, grid.len(), &stop_flag)? else {
-        return Ok(130);
-    };
-    let jobs = lease.num_permits() + 1;
+    let mut grid_memory = workers.memory.reserve(0)?;
+    let grid = expand_param_grid(&args.params, args.max_trials, &mut grid_memory)?;
     let chunk_frames = args.chunk_frames.unwrap_or(DEFAULT_CHUNK_FRAMES);
     if chunk_frames == 0 {
         return Err("chunk-frames must be positive".to_owned());
@@ -1315,6 +1423,7 @@ pub(crate) fn run_opt(
         .to_owned();
 
     let ctx = OptContext {
+        history: JobHistory::new(grid_memory),
         strategy_path: strategy_path.clone(),
         strategy_name,
         prepared: velo_ts_runtime::runtime::PreparedStrategy::compile(
@@ -1347,70 +1456,69 @@ pub(crate) fn run_opt(
         stop_flag: Arc::clone(&stop_flag),
     };
 
-    let decoded_train = decode_window(&ctx, windows.train)?;
+    let decoded_train = decode_window(&ctx, windows.train, workers)?;
     let decoded_val = windows
         .validate
-        .map(|w| decode_window(&ctx, w))
+        .map(|w| decode_window(&ctx, w, workers))
         .transpose()?;
+    let instances = decoded_train
+        .dataset
+        .as_ref()
+        .map_or(1, |ds| ds.bindings.len());
+    let lane = lane_bytes(instances, chunk_frames);
     let total = grid.len();
     let results: Vec<Mutex<Option<TrialReport>>> = (0..total).map(|_| Mutex::new(None)).collect();
     let next_idx = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..jobs.min(total).max(1) {
-            let (ctx, dt, dv, grid, next_idx, results) = (
-                &ctx,
-                &decoded_train,
-                decoded_val.as_ref(),
-                &grid,
-                &next_idx,
-                &results,
-            );
-            scope.spawn(move || {
-                loop {
-                    if ctx.stop_flag.load(AtomicOrdering::Acquire) {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                    if idx >= total {
-                        break;
-                    }
-                    let (params, trial_id) = (&grid[idx], idx + 1);
-                    let mk = |status: &str, error, train, validate| TrialReport {
-                        rank: 0,
-                        trial_id,
-                        params: params.clone(),
-                        status: status.to_owned(),
-                        error,
-                        train,
-                        validate,
-                        holdout: None,
-                        holdout_status: None,
-                        holdout_error: None,
-                    };
-                    let report = match run_in_memory_window(ctx, dt, params, trial_id) {
-                        Ok(tm) => match dv {
-                            Some(vd) => match run_in_memory_window(ctx, vd, params, trial_id) {
-                                Ok(vm) => mk("completed", None, Some(tm), Some(vm)),
-                                Err(e) => mk(
-                                    "failed",
-                                    Some(format!("validate window failed: {e}")),
-                                    Some(tm),
-                                    None,
-                                ),
-                            },
-                            None => mk("completed", None, Some(tm), None),
-                        },
-                        Err(e) => mk("failed", Some(e), None, None),
-                    };
-                    *results[idx].lock().unwrap() = Some(report);
-                }
-            });
+    let Some(jobs) = workers.run_lanes(args.jobs, total, lane, &stop_flag, || {
+        loop {
+            if ctx.stop_flag.load(AtomicOrdering::Acquire) || ctx.history.check().is_err() {
+                break;
+            }
+            let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+            if idx >= total {
+                break;
+            }
+            let (params, trial_id) = (&grid[idx], idx + 1);
+            let mk = |status: &str, error, train, validate| TrialReport {
+                rank: 0,
+                trial_id,
+                params: params.clone(),
+                status: status.to_owned(),
+                error,
+                train,
+                validate,
+                holdout: None,
+                holdout_status: None,
+                holdout_error: None,
+            };
+            let report = match run_in_memory_window(&ctx, &decoded_train, params, trial_id) {
+                Ok(tm) => match decoded_val.as_ref() {
+                    Some(vd) => match run_in_memory_window(&ctx, vd, params, trial_id) {
+                        Ok(vm) => mk("completed", None, Some(tm), Some(vm)),
+                        Err(e) => mk(
+                            "failed",
+                            Some(format!("validate window failed: {e}")),
+                            Some(tm),
+                            None,
+                        ),
+                    },
+                    None => mk("completed", None, Some(tm), None),
+                },
+                Err(e) => mk("failed", Some(e), None, None),
+            };
+            *results[idx].lock().unwrap() = Some(report);
         }
-    });
+    })?
+    else {
+        return Ok(130);
+    };
     if stop_flag.load(AtomicOrdering::Acquire) {
         return Ok(130);
     }
 
+    // All train/validate workers are joined. Unpin these before loading holdout.
+    drop((decoded_train, decoded_val));
+    ctx.history.check()?;
     let mut trials: Vec<TrialReport> = results
         .into_iter()
         .enumerate()
@@ -1442,7 +1550,7 @@ pub(crate) fn run_opt(
     if let Some(hw) = windows.holdout
         && !top_indices.is_empty()
     {
-        match decode_window(&ctx, hw) {
+        match decode_window(&ctx, hw, workers) {
             Ok(decoded_h) => {
                 let count = top_indices.len();
                 let params_list: Vec<_> = top_indices
@@ -1452,25 +1560,26 @@ pub(crate) fn run_opt(
                 let outcomes: Vec<Mutex<Option<Result<WindowMetrics, String>>>> =
                     (0..count).map(|_| Mutex::new(None)).collect();
                 let next_pos = AtomicUsize::new(0);
-                thread::scope(|scope| {
-                    for _ in 0..jobs.min(count).max(1) {
-                        let (ctx, dh, pl, outcomes, next_pos) =
-                            (&ctx, &decoded_h, &params_list, &outcomes, &next_pos);
-                        scope.spawn(move || {
-                            loop {
-                                if ctx.stop_flag.load(AtomicOrdering::Acquire) {
-                                    break;
-                                }
-                                let pos = next_pos.fetch_add(1, AtomicOrdering::Relaxed);
-                                if pos >= count {
-                                    break;
-                                }
-                                *outcomes[pos].lock().unwrap() =
-                                    Some(run_in_memory_window(ctx, dh, &pl[pos].1, pl[pos].0));
+                let completed =
+                    workers.run_lanes(args.jobs, count.min(jobs), lane, &stop_flag, || {
+                        loop {
+                            if ctx.stop_flag.load(AtomicOrdering::Acquire)
+                                || ctx.history.check().is_err()
+                            {
+                                break;
                             }
-                        });
-                    }
-                });
+                            let pos = next_pos.fetch_add(1, AtomicOrdering::Relaxed);
+                            if pos >= count {
+                                break;
+                            }
+                            let (id, params) = &params_list[pos];
+                            *outcomes[pos].lock().unwrap() =
+                                Some(run_in_memory_window(&ctx, &decoded_h, params, *id));
+                        }
+                    })?;
+                if completed.is_none() {
+                    return Ok(130);
+                }
                 for (pos, &ti) in top_indices.iter().enumerate() {
                     if let Some(res) = outcomes[pos].lock().unwrap().take() {
                         match res {
@@ -1501,9 +1610,10 @@ pub(crate) fn run_opt(
         return Ok(130);
     }
 
+    ctx.history.check()?;
     let completed_trials = trials.iter().filter(|t| t.status == "completed").count();
     let failed_trials = trials.len() - completed_trials;
-    let top_trials: Vec<TrialReport> = top_indices.iter().map(|&i| trials[i].clone()).collect();
+    let top_trials: Vec<_> = top_indices.iter().map(|&i| &trials[i]).collect();
     let holdout_trials = if windows.holdout.is_some() {
         top_trials.len()
     } else {
@@ -1552,7 +1662,7 @@ pub(crate) fn run_opt(
             annualization_ms_per_year: YEAR_MS,
             basis: CALMAR_BASIS.to_owned(),
         },
-        trials,
+        trials: &trials,
         top_trials,
     };
     if args.json {
@@ -1570,8 +1680,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn budget_rejects_an_oversized_cartesian_product_before_grid_allocation() {
+        let pool = HostMemory::new(1024 * 1024);
+        let mut memory = pool.reserve(0).unwrap();
+        let result = expand_param_grid(
+            &["x=1..100:1".into(), "y=1..100:1".into()],
+            10_000,
+            &mut memory,
+        );
+        assert!(result.unwrap_err().contains("memory budget"));
+        drop(memory);
+        assert_eq!(pool.free(), 1024 * 1024);
+    }
+
+    #[test]
+    fn run_and_opt_share_host_capacity_and_roll_back_failed_admissions() {
+        let small = WorkerBudget::new(2, 2, HostMemory::new(1));
+        assert_eq!(small.job_slots(), 1);
+        let pool = WorkerBudget::new(12, 2, HostMemory::new(300));
+        assert_eq!(pool.job_slots(), 2);
+        let stop = AtomicBool::new(false);
+        let run = pool.memory.reserve(100).unwrap();
+        assert!(pool.engines(Some(3), 8, 100, &stop).is_err());
+        assert!(pool.engines(None, 8, usize::MAX, &stop).is_err());
+        assert_eq!(pool.surplus.available_permits(), 9);
+        assert_eq!(pool.memory.free(), 200);
+        let (cpu, opt) = pool.engines(None, 8, 100, &stop).unwrap().unwrap();
+        assert_eq!(cpu.num_permits(), 1);
+        assert_eq!(pool.memory.free(), 0);
+        drop((cpu, opt, run));
+        assert_eq!(pool.surplus.available_permits(), 9);
+        assert_eq!(pool.memory.free(), 300);
+    }
+
+    #[test]
+    fn holdout_decoder_reuses_training_capacity_and_readmits_only_top_trials() {
+        let lane = lane_bytes(1, DEFAULT_CHUNK_FRAMES);
+        let pool = WorkerBudget::new(12, 2, HostMemory::new(2 * lane));
+        let stop = AtomicBool::new(false);
+        let train = pool
+            .run_lanes(None, 8, lane, &stop, || {
+                assert_eq!(pool.memory.free(), 0);
+            })
+            .unwrap();
+        assert_eq!(train, Some(2));
+        assert_eq!(pool.surplus.available_permits(), 9);
+        let decoder = pool.memory.decoder(DEFAULT_CHUNK_FRAMES, 1).unwrap();
+        drop(decoder);
+        let holdout = pool
+            .run_lanes(Some(2), 1, lane, &stop, || {
+                assert_eq!(pool.memory.free(), lane);
+            })
+            .unwrap();
+        assert_eq!(holdout, Some(1));
+        assert_eq!(pool.memory.free(), 2 * lane);
+    }
+
+    #[test]
+    fn invalid_job_count_is_rejected_before_reading_strategy_or_market_data() {
+        let pool = WorkerBudget::new(2, 2, HostMemory::new(1));
+        let err = crate::execute(
+            [
+                "opt",
+                "--strategy",
+                "missing.ts",
+                "--param",
+                "x=1",
+                "--jobs",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            std::path::Path::new("."),
+            Arc::new(AtomicBool::new(false)),
+            &mut io::sink(),
+            &mut io::sink(),
+            &pool,
+            &mut Default::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "--jobs must be between 1 and 1");
+    }
+
+    #[test]
+    fn session_reservation_survives_disconnect_and_oversized_queue_is_rejected() {
+        let request = velo_command::jobs::JobRequest {
+            args: vec!["run".into()],
+            cwd: PathBuf::new(),
+            server_instance_id: "test".into(),
+            session_id: "test".into(),
+            request_id: 1,
+        };
+        let limit = 10 * crate::budget::MIB;
+        let pool = WorkerBudget::new(12, 2, HostMemory::new(limit));
+        assert!(pool.reserve_session(&request, usize::MAX).is_err());
+        let socket = Arc::new(pool.reserve_session(&request, 8).unwrap());
+        let worker = socket.clone();
+        drop(socket);
+        assert!(pool.reserve_session(&request, 8).is_err());
+        drop(worker);
+        assert_eq!(pool.memory.free(), limit);
+    }
+
+    #[test]
     fn optimizer_shares_spare_workers_and_releases_on_cancel() {
-        let pool = WorkerBudget::new(9);
+        let pool = WorkerBudget::new(12, 2, HostMemory::new(1024));
         let stop = AtomicBool::new(false);
         let a = pool.lease(None, 20, &stop).unwrap().unwrap();
         assert_eq!(a.num_permits(), 9);
@@ -1639,7 +1853,9 @@ mod tests {
     }
     #[test]
     fn exact_decimal_grid_split_and_ranking_work() {
-        let grid = expand_param_grid(&["spread=0.01..0.05:0.01".to_owned()], 100).unwrap();
+        let mut memory = HostMemory::new(1024 * 1024).reserve(0).unwrap();
+        let grid =
+            expand_param_grid(&["spread=0.01..0.05:0.01".to_owned()], 100, &mut memory).unwrap();
         assert_eq!(
             grid.iter()
                 .map(|m| m["spread"].as_str())
@@ -1649,7 +1865,8 @@ mod tests {
         assert!(
             expand_param_grid(
                 &["p=9..9.000000000000000000000000001:0.0000000000000000000000000001".to_owned()],
-                100
+                100,
+                &mut memory,
             )
             .is_err()
         );

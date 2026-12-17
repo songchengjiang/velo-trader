@@ -12,6 +12,7 @@ nautilus-model.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokio = { workspace = true, features = ["rt", "signal", "sync"] }
 velo-command.workspace = true
 velo-engine-core.workspace = true

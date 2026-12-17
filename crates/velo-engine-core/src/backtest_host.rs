@@ -473,6 +473,10 @@ impl BacktestAtomicProgress {
     }
 }
 
+/// Called at complete batch boundaries with the number of new order events
+/// and the cumulative number of ledger entries. May reject additional work.
+pub type HistoryMeter = Box<dyn FnMut(usize, usize) -> anyhow::Result<()> + Send>;
+
 /// Handle to a running or completed `BacktestEngine` job on its dedicated OS thread.
 pub struct BacktestHostHandle {
     pub job_id: u64,
@@ -516,6 +520,17 @@ impl BacktestHostHandle {
         cfg: BacktestRunConfig,
         stop_flag: Arc<AtomicBool>,
         return_bucket_ms: Option<u64>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_metered(venue_cfg, source, cfg, stop_flag, return_bucket_ms, None)
+    }
+
+    pub fn spawn_metered<S: BacktestDataSource>(
+        venue_cfg: SimulatedVenueSpec,
+        source: S,
+        cfg: BacktestRunConfig,
+        stop_flag: Arc<AtomicBool>,
+        return_bucket_ms: Option<u64>,
+        meter: Option<HistoryMeter>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             return_bucket_ms != Some(0),
@@ -562,6 +577,7 @@ impl BacktestHostHandle {
                         &snap_c,
                         &stop_c,
                         return_bucket_ms,
+                        meter,
                     )
                 }));
                 if let Err(err) = outcome.unwrap_or_else(|panic| {
@@ -599,6 +615,13 @@ impl BacktestHostHandle {
     #[must_use]
     pub fn snapshot(&self) -> BacktestSnapshot {
         self.snapshot.lock().unwrap().clone()
+    }
+    /// Move the finished ledger and fills to the exporter without duplicating them.
+    #[must_use]
+    pub fn finish(mut self) -> (BacktestRunStatus, BacktestSnapshot) {
+        let status = self.wait_blocking();
+        let snapshot = std::mem::take(&mut *self.snapshot.lock().unwrap());
+        (status, snapshot)
     }
     pub fn request_stop_nonblocking(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
@@ -732,6 +755,7 @@ fn run_engine_thread(
     snapshot: &Arc<Mutex<BacktestSnapshot>>,
     stop_flag: &Arc<AtomicBool>,
     return_bucket_ms: Option<u64>,
+    mut meter: Option<HistoryMeter>,
 ) -> anyhow::Result<()> {
     let mut engine = BacktestEngine::new(
         BacktestEngineConfig::builder()
@@ -831,7 +855,10 @@ fn run_engine_thread(
     let chunk_size = match &cfg.mode {
         BacktestRunMode::Batch { chunk_frames } => (*chunk_frames).max(1),
     };
-    if source.record_ledger() {
+    let new_orders = Rc::new(Cell::new(0usize));
+    let record = source.record_ledger();
+    if record || meter.is_some() {
+        let count = new_orders.clone();
         let events = ledger.clone();
         let (mut order_ids, mut next) = (HashMap::new(), 0u64);
         let ids = RefCell::new(move |cid| {
@@ -843,6 +870,10 @@ fn run_engine_thread(
         msgbus::subscribe_order_events(
             "events.order.*".into(),
             TypedHandler::from(move |e: &OrderEventAny| {
+                count.set(count.get().saturating_add(1));
+                if !record {
+                    return;
+                }
                 let id = ids.borrow_mut()(e.client_order_id());
                 let owner = bindings
                     .get(&e.strategy_id())
@@ -883,6 +914,10 @@ fn run_engine_thread(
     let (mut total_frames, mut first_time_ms, mut last_time_ms) = (0u64, None, None);
     let (mut was_stopped, mut ran_any_chunk) = (false, false);
     let mut run_error: Option<anyhow::Error> = None;
+    let mut check_history = || match &mut meter {
+        Some(check) => check(new_orders.take(), ledger.borrow().events.len()),
+        None => Ok(()),
+    };
 
     // Indicator-only pre-roll before active trading window.
     let warmup = (|| -> anyhow::Result<()> {
@@ -902,6 +937,7 @@ fn run_engine_thread(
             }
             run_chunk(&mut engine, batch.data)?;
             ran_any_chunk = true;
+            check_history()?;
         }
         Ok(())
     })();
@@ -939,6 +975,10 @@ fn run_engine_thread(
                 break;
             }
             ran_any_chunk = true;
+            if let Err(err) = check_history() {
+                run_error = Some(err);
+                break;
+            }
             first_time_ms.get_or_insert(batch.first_time_ms);
             last_time_ms = Some(batch.last_time_ms);
             total_frames += batch.frames;
@@ -964,6 +1004,12 @@ fn run_engine_thread(
         finish_unstarted(&mounted_strategy_ids);
     }
 
+    // end() may itself generate terminal events. If the job exhausted its
+    // quota, dispose without allocating a second set of order/fill reports.
+    if let Err(err) = check_history() {
+        engine.dispose();
+        return Err(err);
+    }
     let mut final_snap = capture_snapshot(
         &engine,
         venue,

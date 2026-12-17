@@ -24,11 +24,14 @@ use velo_command::{
 };
 
 const MAX_JOBS: usize = 2;
+const EXPORT_QUEUE: usize = 8;
 pub fn run(idle_secs: u64) -> io::Result<()> {
+    // Probe RAM/cgroup limits once, before entering the IPC event loop.
+    let workers = Arc::new(velo_backtest::WorkerBudget::for_host(MAX_JOBS));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(tokio::task::LocalSet::new().run_until(serve(idle_secs)));
+    let result = rt.block_on(tokio::task::LocalSet::new().run_until(serve(idle_secs, workers)));
     rt.shutdown_timeout(DRAIN_TIMEOUT);
     result
 }
@@ -39,7 +42,8 @@ struct State {
     workers: Arc<velo_backtest::WorkerBudget>,
     seen: RefCell<HashSet<(String, u64)>>,
 }
-async fn serve(idle_secs: u64) -> io::Result<()> {
+async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
+    let job_slots = workers.job_slots();
     let mut listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
     let (shutdown, mut shutting_down) = watch::channel(false);
     let state = Rc::new(State {
@@ -63,8 +67,8 @@ async fn serve(idle_secs: u64) -> io::Result<()> {
             dms_timeout_secs: None,
         },
         shutdown,
-        permits: Arc::new(Semaphore::new(MAX_JOBS)),
-        workers: Arc::new(velo_backtest::WorkerBudget::for_host(MAX_JOBS)),
+        permits: Arc::new(Semaphore::new(job_slots)),
+        workers,
         seen: RefCell::default(),
     });
     let mut connections = JoinSet::new();
@@ -77,7 +81,7 @@ async fn serve(idle_secs: u64) -> io::Result<()> {
             _=&mut signal=>break,
             _=shutting_down.changed()=>break,
             _=tick.tick()=>{
-                if !connections.is_empty() || state.permits.available_permits()!=MAX_JOBS{last=Instant::now();}
+                if !connections.is_empty() || state.permits.available_permits()!=job_slots{last=Instant::now();}
                 if idle_secs>0 && last.elapsed()>=Duration::from_secs(idle_secs){break}
             }
             _=connections.join_next(),if !connections.is_empty()=>{last=Instant::now();}
@@ -95,7 +99,7 @@ async fn serve(idle_secs: u64) -> io::Result<()> {
         let _all = state
             .permits
             .clone()
-            .acquire_many_owned(MAX_JOBS as u32)
+            .acquire_many_owned(job_slots as u32)
             .await;
     })
     .await
@@ -168,6 +172,12 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         )
         .await;
     }
+    // Even queued requests retain their arguments and a duplex session. Hold
+    // its charge through both pipe drain and worker exit (including EOF).
+    let memory = match state.workers.reserve_session(&request, EXPORT_QUEUE) {
+        Ok(lease) => Arc::new(lease),
+        Err(e) => return send(&mut stream, &reject(&e)).await,
+    };
     let full = state.seen.borrow().len() >= 65536;
     if full || !state.seen.borrow_mut().insert((request.session_id, job_id)) {
         return send(
@@ -178,12 +188,13 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     }
     send(&mut stream, &JobEvent::BacktestAccepted { job_id }).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut events) = mpsc::channel(8);
+    let (tx, mut events) = mpsc::channel(EXPORT_QUEUE);
     let stop = Arc::new(AtomicBool::new(false));
     let guard = CancelOnDrop(stop.clone());
     let job_stop = stop.clone();
     let permits = state.permits.clone();
     let workers = state.workers.clone();
+    let worker_memory = memory.clone();
     let mut worker = tokio::task::spawn(async move {
         let admission = permits.acquire_owned();
         tokio::pin!(admission);
@@ -198,6 +209,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         }
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _memory = worker_memory;
             let mut out = ChunkWriter::new(&tx, job_id, StreamKind::Report, &job_stop);
             let mut csv = ChunkWriter::new(&tx, job_id, StreamKind::Trades, &job_stop);
             let mut diagnostics = velo_backtest::JobDiagnostics::default();

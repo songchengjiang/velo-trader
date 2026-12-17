@@ -293,7 +293,7 @@ pub fn execute(
     match cli.command {
         Commands::Run(mut args) => {
             resolve_args!(args);
-            execute_run(args, stop_flag, out, trades, diagnostics)
+            execute_run(args, stop_flag, out, trades, diagnostics, workers)
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
@@ -307,6 +307,7 @@ fn execute_run(
     out: &mut dyn Write,
     trades: &mut dyn Write,
     diagnostics: &mut JobDiagnostics,
+    workers: &crate::WorkerBudget,
 ) -> Result<u8, String> {
     if args.chunk_frames == 0 {
         return Err("chunk-frames must be positive".into());
@@ -350,11 +351,25 @@ fn execute_run(
     } else {
         None
     };
+    let history = crate::budget::JobHistory::new(workers.memory.reserve(0)?);
+    let control = history.decode_control(stop_flag.clone(), args.chunk_frames);
     let dataset = run
         .as_ref()
-        .map(|r| Dataset::load_with_options(&r.data_dir, Some(r), args.sim.verify_hash))
+        .map(|r| {
+            Dataset::load_controlled(&r.data_dir, Some(r), args.sim.verify_hash, control.clone())
+        })
         .transpose()
         .map_err(|e| e.to_string())?;
+    let decoder_memory = workers.memory.decoder(
+        args.chunk_frames,
+        dataset.as_ref().map_or(1, Dataset::source_count),
+    )?;
+    let instances = dataset
+        .as_ref()
+        .map_or(args.strategies.len(), |ds| ds.bindings.len());
+    let mut engine_memory = workers
+        .memory
+        .reserve(crate::budget::lane_bytes(instances, args.chunk_frames))?;
     let raw_params = parse_raw_params(&args.params)?;
     if !raw_params.is_empty() && args.strategies.len() > 1 {
         return Err("--param overrides are only supported for single-strategy runs; specify a single --strategy".to_owned());
@@ -393,13 +408,14 @@ fn execute_run(
         validate_historical_instrument(&instrument, symbol).map_err(|e| e.to_string())?;
     }
 
-    let mut single_file =
-        ReplayBacktestSource::new(decoder).with_funding(args.funding == FundingMode::Required);
+    let mut single_file = ReplayBacktestSource::new(decoder)
+        .with_control(control.clone())
+        .with_funding(args.funding == FundingMode::Required);
     let mut funding_manifest = None;
     if let Some(dir) = &args.funding_catalog
         && args.funding == FundingMode::Required
     {
-        let catalog = Catalog::load(&dir.join("catalog.json"))
+        let catalog = Catalog::load_controlled(&dir.join("catalog.json"), control)
             .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
         let (plan, hash) = catalog
             .funding_for_instrument(&instrument, from, to)
@@ -464,6 +480,9 @@ fn execute_run(
         Vec::with_capacity(instances.len()),
     );
     for (index, (strategy_path, inst, role_bindings)) in instances.into_iter().enumerate() {
+        if stop_flag.load(Ordering::Acquire) {
+            return Ok(130);
+        }
         let (staged, hash) = stage_strategy_file(strategy_path, args.indicators.as_deref())
             .map_err(|e| format!("Could not load {}: {e}", strategy_path.display()))?;
         let name = strategy_path
@@ -550,26 +569,36 @@ fn execute_run(
         risk_gate,
         strategies: mounted,
     };
-    let mut handle = match dataset.clone() {
-        Some(ds) => BacktestHostHandle::spawn_with_options(
+    let handle = match dataset.clone() {
+        Some(ds) => BacktestHostHandle::spawn_metered(
             sim_venue,
             ds,
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
+            Some(history.meter()),
         ),
-        None => BacktestHostHandle::spawn_with_options(
+        None => BacktestHostHandle::spawn_metered(
             sim_venue,
             single_file,
             run_cfg,
             Arc::clone(&stop_flag),
             args.return_bucket_ms,
+            Some(history.meter()),
         ),
     }
     .map_err(|e| format!("Failed to start backtest engine: {e}"))?;
 
-    let final_status = handle.wait_blocking();
-    let snapshot = handle.snapshot();
+    let (final_status, snapshot) = handle.finish();
+    history.check()?;
+    drop(decoder_memory);
+    // The engine has joined. Keep only the moved report vectors charged during export.
+    engine_memory.resize(
+        snapshot.orders.capacity() * size_of::<nautilus_model::reports::OrderStatusReport>()
+            + snapshot.fills.capacity() * size_of::<FillReport>()
+            + snapshot.positions.capacity()
+                * size_of::<nautilus_model::reports::PositionStatusReport>(),
+    )?;
     let summary = final_status.summary.unwrap_or(snapshot.summary);
     let return_stats = args.return_bucket_ms.and(snapshot.return_stats);
     let strategies: Vec<StrategyStatus> = status_receivers

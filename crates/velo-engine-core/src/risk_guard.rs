@@ -711,6 +711,8 @@ impl GateInner {
 // a single writer (the engine thread), independent of wall-clock pacing.
 #[derive(Default)]
 struct GateSignals {
+    // Shared with the node's account/order handlers and ordered ingress.
+    state_version: Arc<AtomicU64>,
     global_event_sync: AtomicBool,
     has_positions: AtomicBool,
     simulation_ns: AtomicU64,
@@ -780,6 +782,17 @@ impl VeloRiskGuard {
         self.audit = Some(audit);
         self
     }
+    #[must_use]
+    pub fn state_version(&self) -> Arc<AtomicU64> {
+        self.signals.state_version.clone()
+    }
+
+    // Publish under the projection lock. The host verifies the revision
+    // before and after reading, including concurrent configuration updates.
+    fn publish_change(&self) {
+        self.signals.state_version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_global_event_sync(&self, enabled: bool) {
         self.signals
             .global_event_sync
@@ -832,6 +845,7 @@ impl VeloRiskGuard {
                 inner.breach = None;
             }
             inner.config = candidate;
+            self.publish_change();
             if let Some((sub, can)) = limiters {
                 inner.submit_limiter = sub;
                 inner.cancel_limiter = can;
@@ -867,6 +881,7 @@ impl VeloRiskGuard {
         if !was_paused {
             inner.halt_epoch += 1;
             inner.breach = Some(err.clone());
+            self.publish_change();
             self.audit_breach(&err, None);
         }
         Err(err)
@@ -884,6 +899,7 @@ impl VeloRiskGuard {
     pub fn set_reconcile_blocking(&self, blocking: bool) {
         let mut i = self.inner.lock().unwrap();
         i.reconcile_blocking = blocking;
+        self.publish_change();
         i.sync_gates();
     }
     #[must_use]
@@ -931,6 +947,7 @@ impl VeloRiskGuard {
                 i.breach = None;
             }
             i.session_paused = paused;
+            self.publish_change();
             i.sync_gates();
         }
         if let Some(re) = risk_engine {
@@ -1001,6 +1018,7 @@ impl VeloRiskGuard {
         let ledger = &mut inner.ledger;
         ledger.day_start_equity = ledger.current_equity;
         ledger.peak_equity = ledger.current_equity;
+        self.publish_change();
         Ok(build_status(&inner, self.audit.as_deref()))
     }
     pub fn clear_limits(
@@ -1211,6 +1229,9 @@ impl VeloRiskGuard {
             && !lim.try_consume(leg_count.max(1), now)
         {
             return Err(rerr("order_denied", "Order submit rate limit exceeded"));
+        }
+        if !proposed.is_empty() {
+            self.publish_change();
         }
         for o in proposed {
             inner.ledger.reserve.insert_open_order(
@@ -1496,6 +1517,9 @@ impl VeloRiskGuard {
         {
             return Err(rerr("order_denied", "Order submit rate limit exceeded"));
         }
+        if !active.is_empty() {
+            self.publish_change();
+        }
         for (cid, ex, price, leaves, _) in active {
             let chain = inner.amendments.entry(cid).or_insert_with(|| AmendChain {
                 confirmed: ex,
@@ -1535,6 +1559,7 @@ impl VeloRiskGuard {
         if let Some(pos) = pos {
             chain.possible.remove(pos);
             inner.publish_amend(cid);
+            self.publish_change();
         }
     }
 
@@ -1565,6 +1590,7 @@ impl VeloRiskGuard {
         } {
             chain.possible.remove(pos);
             inner.publish_amend(cid);
+            self.publish_change();
         }
     }
 
@@ -1618,6 +1644,7 @@ impl VeloRiskGuard {
             view.update_strategy_position_qty(sid, id, qty, px);
         }
         view.refresh_ownership(id);
+        self.publish_change();
         self.signals.refresh_positions(view);
         let halted =
             live && matches!(
@@ -1733,7 +1760,9 @@ impl VeloRiskGuard {
     pub fn release(&self, cid: &ClientOrderId) {
         let mut inner = self.inner.lock().unwrap();
         inner.amendments.remove(cid);
-        inner.ledger.reserve.remove_open_order(cid);
+        if inner.ledger.reserve.remove_open_order(cid).is_some() {
+            self.publish_change();
+        }
     }
     pub fn on_order_updated(
         &self,
@@ -1758,6 +1787,7 @@ impl VeloRiskGuard {
             ex.notional = ex.price.as_decimal() * ex.remaining_qty;
             chain.possible.drain(..=pos);
             inner.publish_amend(cid);
+            self.publish_change();
         } else if command.is_none()
             && let Some(mut e) = inner.ledger.reserve.remove_open_order(cid)
         {
@@ -1769,6 +1799,7 @@ impl VeloRiskGuard {
             }
             e.notional = e.remaining_qty * e.price.as_decimal();
             inner.ledger.reserve.insert_open_order(*cid, e);
+            self.publish_change();
         }
     }
     /// Reuse operator configuration, never a previous job's positions, latch or budget.
@@ -1870,6 +1901,7 @@ impl VeloRiskGuard {
             known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
         }
         inner.ledger.clear_orders_and_positions();
+        self.publish_change();
         inner.ledger.owners = owners;
         for &(id, qty, px) in positions {
             inner.ledger.update_position_qty(id, qty, px);
@@ -1935,6 +1967,7 @@ impl VeloRiskGuard {
                 .ledger
                 .reserve
                 .insert_open_order(row.client_order_id, row.entry());
+            self.publish_change();
         }
         Ok(())
     }

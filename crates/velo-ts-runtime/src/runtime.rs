@@ -1,3 +1,4 @@
+mod market;
 use crate::{
     channel::SharedChannel,
     guard::{DEFAULT_HEAP_LIMIT_BYTES, GuardFault, RuntimeGuard, RuntimeGuardConfig},
@@ -9,6 +10,7 @@ use deno_core::{
     ResolutionKind, RuntimeOptions, op2, serde_v8, v8,
 };
 use deno_error::JsErrorBox;
+use market::LocalMarket;
 use nautilus_model::{
     data::{Bar, BarType, OrderBookDeltas, QuoteTick, TradeTick},
     enums::{AggressorSide, BookAction, OrderSide},
@@ -39,7 +41,8 @@ use velo_command::{
         validate_param_schema, validate_param_updates,
     },
     strategy_step::{
-        InputGap, Session, StepBatch, build_bar_type_table, decode_trade_action_binary,
+        InputGap, Session, StepBatch, StrategyMarketSnapshot, build_bar_type_table,
+        decode_trade_action_binary,
     },
 };
 
@@ -73,11 +76,6 @@ impl PreparedStrategy {
 }
 
 #[derive(Default)]
-struct LocalBookCache {
-    by_instrument: HashMap<InstrumentId, BookSnapshot>,
-}
-
-#[derive(Default)]
 struct NativeIndicators {
     registry: IndicatorRegistry,
     aliases: BTreeMap<String, u32>,
@@ -91,6 +89,9 @@ fn op_strategy_query(
 ) -> Result<StrategyQueryResult, JsErrorBox> {
     let query = serde_json::from_str::<StrategyQuery>(&query)
         .map_err(|e| JsErrorBox::type_error(format!("Invalid strategy query: {e}")))?;
+    if let Some(reply) = state.borrow::<LocalMarket>().query(&query) {
+        return Ok(reply);
+    }
     let channel = state
         .try_borrow::<SharedChannel>()
         .ok_or_else(|| JsErrorBox::generic("Strategy query connection is unavailable"))?;
@@ -112,7 +113,7 @@ fn op_strategy_trade_bin(state: &OpState, #[buffer] buf: &[u8]) -> Result<(), Js
         .ok_or_else(|| JsErrorBox::generic("Strategy trade connection is unavailable"))?;
     channel
         .borrow_mut()
-        .submit(session, action)
+        .submit(session, action, buf.len())
         .map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
@@ -135,8 +136,8 @@ fn op_strategy_book<'s>(
         return Ok(v8::null(scope).into());
     };
     let snap = {
-        let books = state.borrow::<LocalBookCache>();
-        let Some(snap) = books.by_instrument.get(&inst_id) else {
+        let books = state.borrow::<LocalMarket>();
+        let Some(snap) = books.book(inst_id) else {
             return Ok(v8::null(scope).into());
         };
         let limit = (depth as usize).max(1);
@@ -571,6 +572,7 @@ pub struct TsStrategyCore {
     param_version: u64,
     started: bool,
     has_custom_indicators: bool,
+    quote_cache_only: bool,
     pub execution_callbacks: bool,
 }
 
@@ -666,7 +668,7 @@ impl TsStrategyCore {
                 state.put(channel);
             }
             state.put(NativeIndicators::default());
-            state.put(LocalBookCache::default());
+            state.put(LocalMarket::default());
         }
         {
             let book_keys = {
@@ -755,7 +757,8 @@ impl TsStrategyCore {
                 let v1 = arr
                     .get_index(scope, 1)
                     .ok_or("Missing strategy market callbacks")?;
-                let callbacks = serde_v8::from_v8(scope, v1).map_err(|e| e.to_string())?;
+                let callbacks: StrategyMarketCallbacks =
+                    serde_v8::from_v8(scope, v1).map_err(|e| e.to_string())?;
                 let v2 = arr
                     .get_index(scope, 2)
                     .ok_or("Missing strategy indicator subscriptions")?;
@@ -854,6 +857,9 @@ impl TsStrategyCore {
                 param_version: 1,
                 started: false,
                 has_custom_indicators,
+                quote_cache_only: subscriptions.roles.is_empty()
+                    && !callbacks.quote
+                    && !subscriptions.inputs.quote,
                 execution_callbacks,
             },
             callbacks,
@@ -912,15 +918,27 @@ impl TsStrategyCore {
         warmed
     }
 
+    pub(crate) fn bind_market(
+        &mut self,
+        session: &Session,
+        snapshot: StrategyMarketSnapshot,
+    ) -> Result<(), String> {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<LocalMarket>()
+            .bind(session, snapshot)
+    }
+
     /// Updates the zero-latency local L2 order book cache read by `ctx.book()`.
     pub fn update_book_snapshot(&mut self, snapshot: BookSnapshot) {
         self.runtime
             .js()
             .op_state()
             .borrow_mut()
-            .borrow_mut::<LocalBookCache>()
-            .by_instrument
-            .insert(snapshot.instrument_id, snapshot);
+            .borrow_mut::<LocalMarket>()
+            .update_book(snapshot);
     }
 
     pub async fn start(
@@ -1168,38 +1186,27 @@ impl TsStrategyCore {
         batch: &StepBatch,
         warming_up: bool,
     ) -> Result<Vec<String>, String> {
-        for snap in &batch.book_snapshots {
-            self.update_book_snapshot(snap.clone());
-        }
-        if !batch.quotes.is_empty() {
-            let state = self.runtime.js().op_state();
-            let mut state = state.borrow_mut();
-            let books = state.borrow_mut::<LocalBookCache>();
-            for q in &batch.quotes {
-                if batch
-                    .book_snapshots
-                    .iter()
-                    .any(|s| s.instrument_id == q.instrument_id)
-                {
-                    continue;
-                }
-                books.by_instrument.insert(
-                    q.instrument_id,
-                    BookSnapshot {
-                        instrument_id: q.instrument_id,
-                        bids: vec![(q.bid_price.as_f64(), q.bid_size.as_f64())],
-                        asks: vec![(q.ask_price.as_f64(), q.ask_size.as_f64())],
-                        ts_ms: q.ts_event.as_u64() / 1_000_000,
-                    },
-                );
-            }
-        }
         let mut all_logs = Vec::new();
+        for &(id, source) in &batch.gaps {
+            all_logs.extend(self.invalidate(id, source).await?);
+        }
         for ev in &batch.execution_events {
             all_logs.extend(self.invoke_execution(ev).await?);
         }
-        for &(id, source) in &batch.gaps {
-            all_logs.extend(self.invalidate(id, source).await?);
+        // A quote and its snapshot become visible together just before the
+        // callback. Earlier callbacks must not observe the tail of the batch.
+        for snap in &batch.book_snapshots {
+            if !batch
+                .quotes
+                .iter()
+                .any(|q| q.instrument_id == snap.instrument_id)
+                && !batch
+                    .book_deltas
+                    .iter()
+                    .any(|d| d.instrument_id == snap.instrument_id)
+            {
+                self.update_book_snapshot(snap.clone());
+            }
         }
         if !warming_up {
             for mf in &batch.mark_funding {
@@ -1208,8 +1215,12 @@ impl TsStrategyCore {
         }
         for d in &batch.book_deltas {
             all_logs.extend(
-                self.process_market(MarketEvent::BookDeltas(d), warming_up)
-                    .await?,
+                self.process_market_frame(
+                    MarketEvent::BookDeltas(d),
+                    warming_up,
+                    Some(&batch.book_snapshots),
+                )
+                .await?,
             );
         }
         for t in &batch.trades {
@@ -1220,8 +1231,12 @@ impl TsStrategyCore {
         }
         for q in &batch.quotes {
             all_logs.extend(
-                self.process_market(MarketEvent::Quote(q), warming_up)
-                    .await?,
+                self.process_market_frame(
+                    MarketEvent::Quote(q),
+                    warming_up,
+                    Some(&batch.book_snapshots),
+                )
+                .await?,
             );
         }
         for b in &batch.bars {
@@ -1338,13 +1353,15 @@ impl TsStrategyCore {
         id: InstrumentId,
         source: InputGap,
     ) -> Result<Vec<String>, String> {
-        self.runtime
-            .js()
-            .op_state()
-            .borrow_mut()
-            .borrow_mut::<NativeIndicators>()
-            .registry
-            .invalidate(id, source);
+        {
+            let state = self.runtime.js().op_state();
+            let mut state = state.borrow_mut();
+            state.borrow_mut::<LocalMarket>().gap(id, source);
+            state
+                .borrow_mut::<NativeIndicators>()
+                .registry
+                .invalidate(id, source);
+        }
         self.runtime.enter();
         let res = async {
             let args = {
@@ -1374,6 +1391,15 @@ impl TsStrategyCore {
         event: MarketEvent<'_>,
         warming_up: bool,
     ) -> Result<Vec<String>, String> {
+        self.process_market_frame(event, warming_up, None).await
+    }
+
+    async fn process_market_frame(
+        &mut self,
+        event: MarketEvent<'_>,
+        warming_up: bool,
+        snapshots: Option<&[BookSnapshot]>,
+    ) -> Result<Vec<String>, String> {
         let (hook, input) = match event {
             MarketEvent::Quote(q) => ("on_quote", Input::Quote(q)),
             MarketEvent::Trade(t) => ("on_trade", Input::Trade(t)),
@@ -1397,6 +1423,26 @@ impl TsStrategyCore {
                 .map_err(|e| e.to_string())?;
             }
         }
+        if let MarketEvent::Quote(q) = event {
+            let state = self.runtime.js().op_state();
+            let mut state = state.borrow_mut();
+            let market = state.borrow_mut::<LocalMarket>();
+            if snapshots.is_some() || market.is_worker() {
+                let book = snapshots
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|s| {
+                        s.instrument_id == q.instrument_id && s.ts_ms <= q.ts_event.as_millis()
+                    })
+                    .max_by_key(|s| s.ts_ms);
+                market.quote(*q, book);
+                // Form A may need current prices for timer or order callbacks
+                // even when neither a hook nor an indicator consumes quotes.
+                if self.quote_cache_only && market.is_worker() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
         let gap = self
             .runtime
             .js()
@@ -1417,6 +1463,14 @@ impl TsStrategyCore {
             .registry
             .waiting_for_snapshot(input)
         {
+            if let MarketEvent::BookDeltas(d) = event {
+                self.runtime
+                    .js()
+                    .op_state()
+                    .borrow_mut()
+                    .borrow_mut::<LocalMarket>()
+                    .gap(d.instrument_id, InputGap::BookDeltas);
+            }
             return Ok(vec![]);
         }
         self.runtime
@@ -1426,6 +1480,21 @@ impl TsStrategyCore {
             .borrow_mut::<NativeIndicators>()
             .registry
             .update(input)?;
+        // Never publish a cache snapshot until its associated deltas have
+        // passed continuity checks, including the first snapshot after a gap.
+        if let MarketEvent::BookDeltas(d) = event {
+            let state = self.runtime.js().op_state();
+            let mut state = state.borrow_mut();
+            let market = state.borrow_mut::<LocalMarket>();
+            market.book_in_sync(d.instrument_id);
+            if let Some(snapshot) = snapshots
+                .unwrap_or_default()
+                .iter()
+                .find(|s| s.instrument_id == d.instrument_id && s.ts_ms <= d.ts_event.as_millis())
+            {
+                market.update_book(snapshot.clone());
+            }
+        }
         if warming_up {
             return self.invoke(&format!("__warmup_{hook}"), Some(event)).await;
         }
@@ -1783,6 +1852,79 @@ export default defineStrategy({
                 ttl_ms: Some(1000),
             } if *instrument_id == btc && modifies.len() == 1 && modifies[0].order_id == trades[0].cloid
         ));
+    }
+
+    #[tokio::test]
+    async fn a_gap_blocks_attached_depth_until_a_fresh_snapshot() {
+        use nautilus_model::{
+            data::{BookOrder, OrderBookDelta, OrderBookDeltas},
+            enums::{BookAction, OrderSide},
+        };
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let (mut rt, callbacks, _) = TsStrategyCore::new(
+            Path::new("depth.ts"),
+            "export default { on_book_deltas() {}, on_quote() {} };",
+            Some(Rc::new(RefCell::new(TestChannel::default()))),
+            None,
+        )
+        .await
+        .unwrap();
+        rt.start_session(
+            Session::single(btc, callbacks),
+            None,
+            BTreeMap::new(),
+            vec![],
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let depth = |rt: &mut TsStrategyCore| {
+            rt.runtime
+                .js()
+                .op_state()
+                .borrow()
+                .borrow::<LocalMarket>()
+                .book(btc)
+                .map(|b| b.bids.len())
+        };
+        let snap = BookSnapshot {
+            instrument_id: btc,
+            bids: vec![(100.0, 1.0), (99.0, 1.0)],
+            asks: vec![(101.0, 1.0)],
+            ts_ms: 0,
+        };
+        let p = Price::from("100.0");
+        let q = Quantity::from("1.0");
+        for seq in [1_u64, 3, 4, 5] {
+            let ts = seq.into();
+            let reset = matches!(seq, 1 | 5);
+            let delta = if reset {
+                OrderBookDelta::clear(btc, seq, ts, ts)
+            } else {
+                OrderBookDelta::new(
+                    btc,
+                    BookAction::Add,
+                    BookOrder::new(OrderSide::Buy, p, q, seq),
+                    0,
+                    seq,
+                    ts,
+                    ts,
+                )
+            };
+            let mut batch = StepBatch {
+                book_deltas: vec![OrderBookDeltas::new(btc, vec![delta])],
+                book_snapshots: vec![snap.clone()],
+                ..Default::default()
+            };
+            rt.process_step_batch(&batch, false).await.unwrap();
+            assert_eq!(depth(&mut rt), reset.then_some(2));
+            batch.book_deltas.clear();
+            batch
+                .quotes
+                .push(QuoteTick::new(btc, p, Price::from("101.0"), q, q, ts, ts));
+            rt.process_step_batch(&batch, false).await.unwrap();
+            assert_eq!(depth(&mut rt), Some(if reset { 2 } else { 1 }));
+        }
     }
 
     #[tokio::test]

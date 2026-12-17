@@ -13,18 +13,21 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::{
     protocol::CommandError,
-    strategy::{StrategyExecutionEvent, StrategyQueryResult},
-    strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyTradeAction},
+    strategy::{StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade},
+    strategy_step::{
+        Session, StepBatch, StepReply, StepRequest, StrategyStepEnvelope, StrategyTradeAction,
+    },
 };
-use velo_engine_core::role_gate::RoleGate;
+use velo_engine_core::{StrategyStepOutcome, TsExecutionDriver, role_gate::RoleGate};
+use velo_venues::{OrderGate, OrderGateState};
 
 use super::{
     CALLBACK_TIMEOUT, QUERY_BUDGET, STOP_CLEANUP_TIMEOUT,
     driver::{ReadyStrategy, ThreadIsolatedDriver},
     execution::{dispatch_strategy_trade_fire_and_forget, execute_strategy_query},
     registry::{
-        SupervisorBackend, callback_timed_out, classify_param_error, error, is_fatal_guard_fault,
-        query_timed_out,
+        SupervisorBackend, callback_timed_out, check_run_epoch, classify_param_error, error,
+        is_fatal_guard_fault, query_timed_out,
     },
 };
 
@@ -39,6 +42,7 @@ pub(super) struct AsyncHost {
     pub(super) execution_callbacks: bool,
     pub(super) last_quotes: HashMap<InstrumentId, QuoteTick>,
     pub(super) role_gate: Option<RoleGate>,
+    pub(super) single_feed: Option<(OrderGate, OrderGateState)>,
 }
 
 impl AsyncHost {
@@ -61,6 +65,7 @@ impl AsyncHost {
             execution_callbacks: handshake.execution_callbacks,
             last_quotes: HashMap::new(),
             role_gate: None,
+            single_feed: None,
         }
     }
 
@@ -101,30 +106,8 @@ impl AsyncHost {
                     return Ok(Err(classify_param_error(message)));
                 }
                 StepReply::Query { id, query } => {
-                    let started = Instant::now();
-                    let result = if query_budget.is_zero() {
-                        query_timed_out()
-                    } else {
-                        match timeout(
-                            query_budget,
-                            execute_strategy_query(&self.backend, &self.instruments, query),
-                        )
-                        .await
-                        {
-                            Ok(Ok(data)) => StrategyQueryResult::Ok { data },
-                            Ok(Err(error)) => StrategyQueryResult::Error { error },
-                            Err(_) => query_timed_out(),
-                        }
-                    };
-                    let waited = started.elapsed().min(query_budget);
-                    query_budget -= waited;
-                    deadline += waited;
-                    timeout_at(
-                        deadline,
-                        self.send_callback(StepRequest::QueryResult { id, result }),
-                    )
-                    .await
-                    .map_err(callback_timed_out)??;
+                    self.answer_query(id, query, &mut query_budget, &mut deadline)
+                        .await?;
                 }
                 StepReply::Warmed(aliases) => {
                     if let Some(gate) = &self.role_gate {
@@ -154,13 +137,18 @@ impl AsyncHost {
         batch: &StepBatch,
         state_version: Option<u64>,
     ) -> io::Result<(Vec<StrategyTradeAction>, Vec<String>)> {
-        let deadline = Instant::now() + CALLBACK_TIMEOUT;
-        self.send_frame(
-            StepRequest::StepBatch(Box::new(batch.clone())),
-            state_version,
-        )
-        .await?;
-        self.await_callback_reply(deadline).await
+        let stamp = self.driver.next_stamp(
+            self.run_epoch,
+            state_version.unwrap_or_else(|| self.backend.state_version()),
+            batch.event_time_ns().unwrap_or_default(),
+        )?;
+        let outcome = self
+            .step(StrategyStepEnvelope {
+                stamp,
+                request: batch.clone(),
+            })
+            .await?;
+        Ok((outcome.actions, outcome.logs))
     }
 
     async fn await_callback_reply(
@@ -176,30 +164,8 @@ impl AsyncHost {
                 StepReply::StepDone { trades, logs } => return Ok((trades, logs)),
                 StepReply::Failed { message } => return Err(io::Error::other(message)),
                 StepReply::Query { id, query } => {
-                    let started = Instant::now();
-                    let result = if query_budget.is_zero() {
-                        query_timed_out()
-                    } else {
-                        match timeout(
-                            query_budget,
-                            execute_strategy_query(&self.backend, &self.instruments, query),
-                        )
-                        .await
-                        {
-                            Ok(Ok(data)) => StrategyQueryResult::Ok { data },
-                            Ok(Err(error)) => StrategyQueryResult::Error { error },
-                            Err(_) => query_timed_out(),
-                        }
-                    };
-                    let waited = started.elapsed().min(query_budget);
-                    query_budget -= waited;
-                    deadline += waited;
-                    timeout_at(
-                        deadline,
-                        self.send_callback(StepRequest::QueryResult { id, result }),
-                    )
-                    .await
-                    .map_err(callback_timed_out)??;
+                    self.answer_query(id, query, &mut query_budget, &mut deadline)
+                        .await?;
                 }
                 StepReply::Warmed(aliases) => {
                     if let Some(gate) = &self.role_gate {
@@ -213,33 +179,62 @@ impl AsyncHost {
         }
     }
 
-    async fn send_callback(&mut self, frame: StepRequest) -> io::Result<()> {
-        self.send_frame(frame, None).await
-    }
-    async fn send_frame(
+    // Reject obsolete reads before touching the projection, then recheck on
+    // reply to cover concurrent risk configuration changes.
+    async fn answer_query(
         &mut self,
-        frame: StepRequest,
-        state_version: Option<u64>,
+        id: u32,
+        query: StrategyQuery,
+        budget: &mut std::time::Duration,
+        callback_deadline: &mut Instant,
     ) -> io::Result<()> {
+        let started = Instant::now();
+        let remaining = (*budget).min(self.driver.query_time_remaining());
+        let result = if remaining.is_zero() {
+            query_timed_out()
+        } else if let Err(error) = check_run_epoch(self.run_epoch, &self.epoch_gate) {
+            StrategyQueryResult::Error { error }
+        } else if self.driver.version() != self.backend.state_version() {
+            unavailable()
+        } else {
+            match execute_strategy_query(&self.backend, &self.instruments, query, remaining) {
+                Ok(data) => StrategyQueryResult::Ok { data },
+                Err(error) => StrategyQueryResult::Error { error },
+            }
+        };
+        let elapsed = started.elapsed();
+        let charged = elapsed.min(remaining);
+        *budget -= charged;
+        *callback_deadline += charged;
+        let result = if elapsed >= remaining {
+            query_timed_out()
+        } else {
+            result
+        };
+        self.send_callback(StepRequest::QueryResult { id, result })
+            .await
+    }
+
+    async fn send_callback(&mut self, frame: StepRequest) -> io::Result<()> {
         if let StepRequest::Start { session, .. } = &frame {
             self.session = Some(session.clone());
         }
-        let version = state_version.unwrap_or_else(|| self.backend.state_version());
+        let version = self.backend.state_version();
         let frame = match frame {
             StepRequest::QueryResult { id, .. } if self.driver.version() != version => {
                 StepRequest::QueryResult {
                     id,
-                    result: StrategyQueryResult::Error {
-                        error: error(
-                            "state_version_unavailable",
-                            "Strategy snapshot has advanced",
-                        ),
-                    },
+                    result: unavailable(),
                 }
             }
             other => other,
         };
-        if let Err(e) = self.driver.send(frame, self.run_epoch, version) {
+        let result = self.driver.send(frame, self.run_epoch, version);
+        self.check_delivery(result)
+    }
+
+    fn check_delivery(&mut self, result: io::Result<()>) -> io::Result<()> {
+        if let Err(e) = result {
             let _ = self.epoch_gate.compare_exchange(
                 self.run_epoch,
                 self.run_epoch.wrapping_add(1),
@@ -274,6 +269,19 @@ impl AsyncHost {
                     error(
                         "unauthorized_instrument",
                         "Target outside the trading binding",
+                    ),
+                ));
+                continue;
+            }
+            if let Some((gate, frame)) = &self.single_feed
+                && !allows_action(&action.trade, *frame, gate)
+            {
+                denials.push((
+                    action.cloid.clone(),
+                    target_id,
+                    error(
+                        "feed_disconnected",
+                        "Market connection changed during the strategy callback",
                     ),
                 ));
                 continue;
@@ -333,5 +341,80 @@ impl AsyncHost {
             )));
         }
         Ok(())
+    }
+}
+
+fn allows_action(trade: &StrategyTrade, frame: OrderGateState, gate: &OrderGate) -> bool {
+    if !trade.is_opening() {
+        return true;
+    }
+    let current = gate.state();
+    frame.ready && current.ready && current.generation == frame.generation
+}
+
+fn unavailable() -> StrategyQueryResult {
+    StrategyQueryResult::Error {
+        error: error(
+            "state_version_unavailable",
+            "Strategy snapshot has advanced",
+        ),
+    }
+}
+
+impl TsExecutionDriver for AsyncHost {
+    async fn step(&mut self, frame: StrategyStepEnvelope) -> io::Result<StrategyStepOutcome> {
+        let deadline = Instant::now() + CALLBACK_TIMEOUT;
+        let stamp = frame.stamp;
+        let result = self.driver.submit(StrategyStepEnvelope {
+            stamp,
+            request: StepRequest::StepBatch(Box::new(frame.request)),
+        });
+        self.check_delivery(result)?;
+        let (actions, logs) = self.await_callback_reply(deadline).await?;
+        check_run_epoch(stamp.generation, &self.epoch_gate)
+            .map_err(|e| io::Error::other(e.message))?;
+        Ok(StrategyStepOutcome {
+            stamp,
+            actions,
+            logs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_market_reconnect_fences_openings_from_start_and_market_callbacks() {
+        let gate = OrderGate::new(velo_venues::OrderDenial::Disconnected);
+        let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let order = |reduce_only| StrategyTrade::Market {
+            instrument_id,
+            side: nautilus_model::enums::OrderSide::Buy,
+            amount: "0.01".into(),
+            slippage_bps: None,
+            sl: None,
+            tp: None,
+            reduce_only,
+            ttl_ms: None,
+            client_order_id: None,
+        };
+        let startup = gate.state();
+        gate.open(startup.generation);
+        assert!(!allows_action(&order(false), startup, &gate));
+        let quote = gate.state();
+        assert!(allows_action(&order(false), quote, &gate));
+        gate.close();
+        assert!(!allows_action(&order(false), quote, &gate));
+        assert!(allows_action(&order(true), quote, &gate));
+        assert!(allows_action(
+            &StrategyTrade::CancelAllOwned {},
+            quote,
+            &gate
+        ));
+        gate.open(gate.state().generation);
+        assert!(!allows_action(&order(false), quote, &gate));
+        assert!(allows_action(&order(false), gate.state(), &gate));
     }
 }

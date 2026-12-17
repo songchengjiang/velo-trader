@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -11,13 +11,15 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny, OrderCore},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
 };
-use velo_command::protocol::{BookLevel, BookSnapshotResult, CommandError, PositionDetails};
+use velo_command::protocol::{
+    BookLevel, BookSnapshotResult, CommandError, InstrumentInfo, InstrumentPage, PositionDetails,
+};
 
-use super::{LiveNodeContext, order_to_status_report, venue_query};
+use super::{LiveNodeContext, instrument_to_info, order_to_status_report, venue_query};
 
 fn quote_is_fresh(quote: &QuoteTick, now_ns: u64, budget: Duration) -> bool {
     u128::from(now_ns.saturating_sub(quote.ts_event.as_u64())) <= budget.as_nanos()
@@ -314,7 +316,31 @@ impl LiveNodeContext {
         }
     }
 
-    pub(super) fn query_open_orders_from_cache(
+    pub fn query_instruments_from_cache(&self, page: u32) -> InstrumentPage {
+        let mut all: Vec<InstrumentInfo> = self
+            .cache
+            .borrow()
+            .instruments(&self.primary_venue, None)
+            .into_iter()
+            .map(instrument_to_info)
+            .collect();
+        all.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        let (per_page, total) = (50_u32, all.len());
+        let requested = page.clamp(1, total.div_ceil(per_page as usize).max(1) as u32);
+        let start = ((requested - 1) * per_page) as usize;
+        InstrumentPage {
+            page: requested,
+            page_size: per_page,
+            total: total as u32,
+            instruments: all
+                .into_iter()
+                .skip(start)
+                .take(per_page as usize)
+                .collect(),
+        }
+    }
+
+    pub fn query_open_orders_from_cache(
         &self,
         instrument_id: Option<InstrumentId>,
     ) -> Result<Vec<OrderStatusReport>, CommandError> {
@@ -352,7 +378,7 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    pub(super) fn query_order_status(
+    pub fn query_order_status(
         &self,
         id: &str,
         scope: Option<InstrumentId>,
@@ -421,7 +447,7 @@ impl LiveNodeContext {
         end: Option<u64>,
     ) -> Result<Vec<FillReport>, CommandError> {
         if !self.live_execution_enabled {
-            return Ok(self.query_fills_from_cache(scope, start, end));
+            return self.query_fills_from_cache(scope, start, end, None);
         }
         let mut rows = venue_query(
             self.require_adapter()?.query_fills(scope, start, end),
@@ -443,24 +469,45 @@ impl LiveNodeContext {
         Ok(rows)
     }
 
-    pub(super) fn query_fills_from_cache(
+    /// Account-scoped fills observed by this node. Never fetches venue history.
+    pub fn query_fills_from_cache(
         &self,
         instrument_id: Option<InstrumentId>,
         start_ms: Option<u64>,
         end_ms: Option<u64>,
-    ) -> Vec<FillReport> {
+        strategy_budget: Option<Duration>,
+    ) -> Result<Vec<FillReport>, CommandError> {
+        self.require_current_account()?;
+        // A strategy query runs synchronously on the node's LocalSet. Keep
+        // the scan short even if the worker has several seconds left.
+        let deadline = strategy_budget.map(|d| Instant::now() + d.min(Duration::from_millis(10)));
+        let cache = self.cache.borrow();
         let mut fills = Vec::new();
-        for order in self
-            .cache
-            .borrow()
-            .orders(None, instrument_id.as_ref(), None, None, None)
-        {
-            for event in order.events() {
-                if let OrderEventAny::Filled(f) = event {
+        let mut scanned = 0;
+        check_fill_scan(deadline, scanned, 0)?;
+        for id in cache.iter_client_order_ids(
+            Some(&self.primary_venue),
+            instrument_id.as_ref(),
+            None,
+            None,
+        ) {
+            scanned += 1;
+            check_fill_scan(deadline, scanned, fills.len())?;
+            let Some(order) = cache.order_ref(&id) else {
+                continue;
+            };
+            let events = order_events(&order);
+            scanned += events.len();
+            check_fill_scan(deadline, scanned, fills.len())?;
+            for event in events {
+                if let OrderEventAny::Filled(f) = event
+                    && f.account_id == self.account_id
+                {
                     let ts_ms = f.ts_event.as_millis();
                     if start_ms.is_some_and(|s| ts_ms < s) || end_ms.is_some_and(|e| ts_ms > e) {
                         continue;
                     }
+                    check_fill_scan(deadline, scanned, fills.len() + 1)?;
                     let commission = f.commission.unwrap_or_else(|| Money::new(0.0, f.currency));
                     fills.push(FillReport::new(
                         f.account_id,
@@ -482,6 +529,60 @@ impl LiveNodeContext {
             }
         }
         fills.sort_by_key(|f| f.ts_event);
-        fills
+        check_fill_scan(deadline, scanned, fills.len())?;
+        Ok(fills)
     }
+}
+
+// Order::events() allocates a Vec of references for the entire order. Borrow
+// the underlying slice so a single long amendment chain cannot bypass the cap.
+fn order_events(order: &OrderAny) -> &[OrderEventAny] {
+    let core: &OrderCore = match order {
+        OrderAny::Limit(o) => o,
+        OrderAny::LimitIfTouched(o) => o,
+        OrderAny::Market(o) => o,
+        OrderAny::MarketIfTouched(o) => o,
+        OrderAny::MarketToLimit(o) => o,
+        OrderAny::StopLimit(o) => o,
+        OrderAny::StopMarket(o) => o,
+        OrderAny::TrailingStopLimit(o) => o,
+        OrderAny::TrailingStopMarket(o) => o,
+    };
+    core.events()
+}
+
+fn check_fill_scan(
+    deadline: Option<Instant>,
+    scanned: usize,
+    rows: usize,
+) -> Result<(), CommandError> {
+    let Some(deadline) = deadline else {
+        return Ok(()); // manual Paper query
+    };
+    if Instant::now() >= deadline {
+        return Err(CommandError::new(
+            "strategy_query_timeout",
+            "Strategy fill scan timed out",
+        ));
+    }
+    if scanned > 16_384 || rows > 512 {
+        return Err(CommandError::new(
+            "strategy_query_limit",
+            "Strategy fills exceeded 16384 scanned orders and events or 512 results",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn strategy_fill_scan_rejects_oversized_history_without_truncating_manual_queries() {
+    let deadline = Some(Instant::now() + Duration::from_secs(10));
+    assert!(check_fill_scan(deadline, 16_384, 512).is_ok());
+    for (work, rows) in [(16_385, 0), (600, 513)] {
+        assert_eq!(
+            check_fill_scan(deadline, work, rows).unwrap_err().code,
+            "strategy_query_limit"
+        );
+    }
+    assert!(check_fill_scan(None, 20_000, 2_000).is_ok());
 }

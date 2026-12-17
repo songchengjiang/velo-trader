@@ -38,22 +38,30 @@ pub enum StrategyExecutionEvent {
 
 impl StrategyExecutionEvent {
     pub fn owner(&self) -> (StrategyId, InstrumentId) {
+        self.metadata().0
+    }
+
+    pub fn ts_event_ns(&self) -> u64 {
+        self.metadata().1
+    }
+
+    fn metadata(&self) -> ((StrategyId, InstrumentId), u64) {
         match self {
-            Self::OrderAccepted(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderCanceled(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderCancelDenied(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderCancelRejected(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderDenied(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderExpired(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderFilled(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderModifyDenied(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderModifyRejected(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderRejected(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderTriggered(e) => (e.strategy_id, e.instrument_id),
-            Self::OrderUpdated(e) => (e.strategy_id, e.instrument_id),
-            Self::PositionOpened(e) => (e.strategy_id, e.instrument_id),
-            Self::PositionChanged(e) => (e.strategy_id, e.instrument_id),
-            Self::PositionClosed(e) => (e.strategy_id, e.instrument_id),
+            Self::OrderAccepted(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderCanceled(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderCancelDenied(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderCancelRejected(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderDenied(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderExpired(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderFilled(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderModifyDenied(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderModifyRejected(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderRejected(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderTriggered(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::OrderUpdated(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::PositionOpened(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::PositionChanged(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
+            Self::PositionClosed(e) => ((e.strategy_id, e.instrument_id), e.ts_event.as_u64()),
         }
     }
 }
@@ -94,6 +102,8 @@ pub struct StrategyMarketCallbacks {
 /// Additional market data required by declared indicators.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StrategyIndicatorSubscriptions {
+    #[serde(default)]
+    pub conflate_quotes: bool,
     #[serde(default)]
     pub roles: Vec<crate::binding::RoleSpec>,
     #[serde(default)]
@@ -454,6 +464,40 @@ impl StrategyQuery {
 pub enum StrategyQueryResult {
     Ok { data: serde_json::Value },
     Error { error: CommandError },
+}
+
+/// Stringifies JavaScript-unsafe integer fields in-place before delivering JSON payloads to V8.
+pub fn normalize_strategy_data(value: &mut Value, field: Option<&str>) {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|i| normalize_strategy_data(i, None)),
+        Value::Object(fields) => fields
+            .iter_mut()
+            .for_each(|(k, v)| normalize_strategy_data(v, Some(k))),
+        Value::Number(n)
+            if matches!(
+                field,
+                Some(
+                    "ts_event"
+                        | "ts_init"
+                        | "ts_last"
+                        | "ts_accepted"
+                        | "ts_triggered"
+                        | "expire_time"
+                        | "oid"
+                        | "twap_id"
+                        | "order_id"
+                )
+            ) || n.as_u64().is_some_and(|v| v > MAX_SAFE_INTEGER)
+                || n.as_i64()
+                    .is_some_and(|v| v.unsigned_abs() > MAX_SAFE_INTEGER) =>
+        {
+            *value = Value::String(n.to_string());
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

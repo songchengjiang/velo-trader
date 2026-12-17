@@ -1,7 +1,7 @@
 //! One validated historical dataset for interactive and batch playback.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
 };
@@ -50,7 +50,20 @@ impl Dataset {
     }
 
     pub fn load_with_options(dir: &Path, run: Option<&RunFile>, verify_hash: bool) -> Result<Self> {
-        let catalog = Arc::new(Catalog::load(&dir.join("catalog.json"))?);
+        Self::load_controlled(dir, run, verify_hash, Default::default())
+    }
+
+    pub fn load_controlled(
+        dir: &Path,
+        run: Option<&RunFile>,
+        verify_hash: bool,
+        control: crate::reader::DecodeControl,
+    ) -> Result<Self> {
+        control.check()?;
+        let catalog = Arc::new(Catalog::load_controlled(
+            &dir.join("catalog.json"),
+            control,
+        )?);
         let catalog_hash = catalog.fingerprint()?;
         let mut bindings = Vec::new();
         let ids = if let Some(run) = run {
@@ -158,6 +171,10 @@ impl Dataset {
         &self.catalog
     }
 
+    pub fn source_count(&self) -> usize {
+        self.required.len()
+    }
+
     pub fn set_window(&mut self, from_ms: Option<u64>, to_ms: Option<u64>) -> Result<()> {
         let next_from = from_ms.unwrap_or(self.from);
         let next_to = to_ms.unwrap_or(self.to);
@@ -188,28 +205,43 @@ impl Dataset {
         &self,
         chunk_frames: usize,
     ) -> Result<(Vec<BacktestDataBatch>, Vec<BacktestDataBatch>)> {
-        // Shards were already verified in `Dataset::load_with_options` when `verify_hash == true`.
-        let merge = self.catalog.open_with_options(
-            self.data_from.try_into()?,
-            self.to.try_into()?,
-            &self.required,
-            false,
-        )?;
-        let mut stream = Stream {
-            merge,
-            from: self.from,
-            chunk: chunk_frames.max(1),
-            pending: VecDeque::new(),
-            lookahead: None,
-        };
+        self.decode_with(chunk_frames, |_| Ok(()))
+    }
+
+    /// Admit each complete batch before retaining it, including the pre-roll.
+    pub fn decode_with(
+        &self,
+        chunk_frames: usize,
+        mut retain: impl FnMut(&BacktestDataBatch) -> Result<()>,
+    ) -> Result<(Vec<BacktestDataBatch>, Vec<BacktestDataBatch>)> {
+        self.catalog.control.check()?;
+        let mut stream = self.stream(chunk_frames)?;
         let (mut warmup, mut active) = (Vec::new(), Vec::new());
         while let Some(b) = stream.next_warmup_batch()? {
+            retain(&b)?;
             warmup.push(b);
         }
         while let Some(b) = stream.next_batch()? {
+            retain(&b)?;
             active.push(b);
         }
+        self.catalog.control.check()?;
         Ok((warmup, active))
+    }
+
+    fn stream(&self, chunk: usize) -> Result<Stream> {
+        // Shards were already checked while loading the dataset.
+        Ok(Stream {
+            merge: self.catalog.open(
+                self.data_from.try_into()?,
+                self.to.try_into()?,
+                &self.required,
+            )?,
+            control: self.catalog.control.clone(),
+            from: self.from,
+            chunk: chunk.max(1),
+            lookahead: None,
+        })
     }
 
     pub fn resolve(&self, name: &str) -> Result<&InstrumentAny> {
@@ -299,19 +331,7 @@ impl BacktestDataSource for Dataset {
             (from, to) == (self.from, self.to),
             "catalog window changed after validation"
         );
-        let merge = self.catalog.open_with_options(
-            self.data_from.try_into()?,
-            to.try_into()?,
-            &self.required,
-            false,
-        )?;
-        Ok(Box::new(Stream {
-            merge,
-            from,
-            chunk: chunk.max(1),
-            pending: VecDeque::new(),
-            lookahead: None,
-        }))
+        Ok(Box::new(self.stream(chunk)?))
     }
 }
 
@@ -319,7 +339,7 @@ struct Stream {
     merge: MarketMerge,
     from: u64,
     chunk: usize,
-    pending: VecDeque<crate::MarketEvent>,
+    control: crate::reader::DecodeControl,
     lookahead: Option<crate::MarketEvent>,
 }
 
@@ -339,27 +359,15 @@ impl BacktestDataStream for Stream {
     }
 
     fn next_decoded_frame(&mut self) -> Result<Option<BacktestDecodedFrame>> {
-        if self.pending.is_empty() {
-            let Some(first) = self
-                .lookahead
-                .take()
-                .map(Ok)
-                .or_else(|| self.merge.next_event().transpose())
-                .transpose()?
-            else {
-                return Ok(None);
-            };
-            let ts = first.visible_ms;
-            self.pending.push_back(first);
-            while let Some(next) = self.merge.next_event()? {
-                if next.visible_ms != ts {
-                    self.lookahead = Some(next);
-                    break;
-                }
-                self.pending.push_back(next);
-            }
-        }
-        let event = self.pending.pop_front().unwrap();
+        self.control.check()?;
+        let event = match self.lookahead.take() {
+            Some(e) => e,
+            None => match self.merge.next_event()? {
+                Some(e) => e,
+                None => return Ok(None),
+            },
+        };
+        self.lookahead = self.merge.next_event()?;
         let mut quote_frames = Vec::new();
         let data = match event.payload {
             Payload::L2(f) => {
@@ -388,20 +396,15 @@ impl BacktestDataStream for Stream {
             data: Vec::new(),
             quote_frames: Vec::new(),
         };
-        while batch.frames < self.chunk as u64 || !self.pending.is_empty() {
-            if batch.frames > 0
-                && self.pending.is_empty()
-                && batch.first_time_ms < self.from
-                && self
-                    .lookahead
-                    .as_ref()
-                    .is_some_and(|e| e.visible_ms as u64 >= self.from)
-            {
-                break;
+        let mut heap = 0usize;
+        while let Some(f) = self.next_decoded_frame()? {
+            if let Some(Data::BookDeltas(book)) = f.data.first() {
+                heap = heap
+                    .saturating_add(size_of_val(book.as_ref()))
+                    .saturating_add(
+                        book.deltas.capacity() * size_of::<nautilus_model::data::OrderBookDelta>(),
+                    );
             }
-            let Some(f) = self.next_decoded_frame()? else {
-                break;
-            };
             if batch.frames == 0 {
                 batch.first_time_ms = f.time_ms;
             }
@@ -409,6 +412,23 @@ impl BacktestDataStream for Stream {
             batch.frames += 1;
             batch.data.extend(f.data);
             batch.quote_frames.extend(f.quote_frames);
+            self.control.admit(
+                heap.saturating_add(batch.data.capacity() * size_of::<Data>())
+                    .saturating_add(
+                        batch.quote_frames.capacity() * size_of::<(InstrumentId, u64)>(),
+                    ),
+            )?;
+            // Never split a timestamp, even when a group crosses the nominal
+            // chunk boundary. Keep just one look-ahead instead of the whole group.
+            let Some(next) = self.lookahead.as_ref() else {
+                break;
+            };
+            let ts = next.visible_ms as u64;
+            if (batch.frames >= self.chunk as u64 && ts != batch.last_time_ms)
+                || (batch.first_time_ms < self.from && ts >= self.from)
+            {
+                break;
+            }
         }
         Ok((batch.frames > 0).then_some(batch))
     }

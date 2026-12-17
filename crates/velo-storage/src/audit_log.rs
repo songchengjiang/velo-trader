@@ -33,6 +33,18 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    /// Each record replaces one adjacent input with its successor. Chains
+    /// of these pairs describe longer spans, even for equal timestamps.
+    QuoteConflated {
+        strategy_id: String,
+        generation: u64,
+        instrument_id: String,
+        from_seq: u64,
+        to_seq: u64,
+        from_ns: u64,
+        to_ns: u64,
+        state_version: u64,
+    },
     OrderSubmitted {
         client_order_id: String,
         instrument_id: String,
@@ -212,12 +224,20 @@ impl AuditLog {
 
     /// Enqueues an audit record without blocking. Drops and counts when the channel is full.
     pub fn record(&self, rec: AuditRecord) {
+        self.try_record(rec);
+    }
+
+    /// A caller that requires a replay record can keep the input unmerged
+    /// when the audit sink is disabled or saturated.
+    pub fn try_record(&self, rec: AuditRecord) -> bool {
         let Some(tx) = &self.inner.tx else {
-            return;
+            return false;
         };
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(rec) {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        true
     }
 
     /// Returns the number of records dropped due to channel saturation.
