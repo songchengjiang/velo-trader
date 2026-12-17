@@ -46,6 +46,7 @@ impl Cli {
         command
             .current_dir(self.root.path())
             .env("VELO_CI_LOOPBACK_ONLY", "1")
+            .env_remove("VELO_DAEMON_BIN")
             .env("VELO_IPC_NAMESPACE", &self.namespace)
             .env("VELO_DATA_DIR", self.root.path().join("data"))
             .env("VELO_ALIASES_FILE", self.root.path().join("aliases.json"));
@@ -286,4 +287,70 @@ fn typed_command_parses_query_book_and_risk_set() {
             }
         }
     );
+}
+
+#[tokio::test]
+async fn failed_probes_report_the_cause_without_acquiring_the_launch_lock() {
+    use tokio::io::AsyncWriteExt;
+
+    for (case, cause) in [
+        ("timeout", "DaemonInfo read timed out"),
+        ("version", "IPC protocol version"),
+        ("invalid", "JSON message schema"),
+        ("reply", "unexpected DaemonInfo reply"),
+        ("refused", "denied: access refused"),
+        ("environment", "expected velod (paper), got velod (testnet)"),
+    ] {
+        let cli = Cli::new(case);
+        let endpoint = Endpoint::with_namespace(Environment::Paper, &cli.namespace).unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame::<_, IpcRequest>(&mut conn).await.unwrap(),
+                Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+            ));
+            match case {
+                "timeout" => {
+                    // Keep the pipe open until the client times out and disconnects.
+                    let _ = read_frame::<_, IpcRequest>(&mut conn).await;
+                }
+                "version" => conn.write_all(&[1, 0, 0, 0, 8, 0, 1, 0]).await.unwrap(),
+                "invalid" => write_frame(&mut conn, &true).await.unwrap(),
+                "reply" => write_frame(&mut conn, &Reply::ShutdownAck).await.unwrap(),
+                "refused" => write_frame(
+                    &mut conn,
+                    &Reply::CommandError {
+                        error: velo_command::protocol::CommandError::new(
+                            "denied",
+                            "access refused",
+                        ),
+                    },
+                )
+                .await
+                .unwrap(),
+                "environment" => write_frame(
+                    &mut conn,
+                    &serde_json::json!({
+                        "event":"daemon_info", "info": {
+                            "environment":"testnet", "pid":42, "execute_enabled":false,
+                            "offline":false, "book_feed":"l2Book"
+                        }
+                    }),
+                )
+                .await
+                .unwrap(),
+                _ => unreachable!(),
+            }
+        });
+        let out = cli.start(Environment::Paper, &["-d"]).await;
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{case}: {out:?}");
+        assert!(error.contains(cause), "{case}: {error}");
+        assert!(
+            !cli.root.path().join("data").exists(),
+            "{case} touched the launch lock"
+        );
+        server.await.unwrap();
+    }
 }

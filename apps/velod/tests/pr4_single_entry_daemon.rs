@@ -167,20 +167,31 @@ fn concurrent_cold_start_converges_on_single_velod() {
     let data_dir = tempfile::tempdir().unwrap();
     let ns = next_namespace("concurrent");
 
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
     let handles: Vec<_> = (0..4)
         .map(|_| {
             let ns = ns.clone();
             let dir = data_dir.path().to_path_buf();
+            let barrier = barrier.clone();
             thread::spawn(move || {
+                barrier.wait();
                 run_velo(
                     &ns,
                     &dir,
-                    &["start", "--environment", "paper", "--offline", "-d"],
+                    &[
+                        "--json",
+                        "start",
+                        "--environment",
+                        "paper",
+                        "--offline",
+                        "-d",
+                    ],
                 )
             })
         })
         .collect();
 
+    let mut pids = Vec::new();
     for h in handles {
         let out = h.join().unwrap();
         assert!(
@@ -189,10 +200,26 @@ fn concurrent_cold_start_converges_on_single_velod() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        pids.push(
+            serde_json::from_slice::<DaemonInfo>(&out.stdout)
+                .unwrap()
+                .pid,
+        );
     }
 
-    assert!(query_daemon_info(Environment::Paper, &ns).is_some());
+    let info = query_daemon_info(Environment::Paper, &ns).expect("paper running");
     assert!(run_velo(&ns, data_dir.path(), &["stop"]).status.success());
+    assert_eq!(pids, [info.pid; 4]);
+    let log = std::fs::read_to_string(info.log_path.unwrap()).unwrap();
+    assert_eq!(
+        log.matches(r#""event":"process_ready""#).count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        !log.contains("could not start local command service"),
+        "{log}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

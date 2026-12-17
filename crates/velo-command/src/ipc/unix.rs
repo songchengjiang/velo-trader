@@ -94,9 +94,24 @@ impl Drop for LocalListener {
 }
 
 pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
-    let conn = UnixStream::connect(socket_path(endpoint, false)?).await?;
+    connect_at(socket_path(endpoint, false)?)
+        .await?
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+/// Validate the private directory separately so only connect(2) can report absence.
+pub async fn connect_if_listening(endpoint: &Endpoint) -> io::Result<Option<LocalClient>> {
+    connect_at(socket_path(endpoint, true)?).await
+}
+
+async fn connect_at(path: PathBuf) -> io::Result<Option<LocalClient>> {
+    let conn = match UnixStream::connect(path).await {
+        Ok(conn) => conn,
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     verify_peer(&conn)?;
-    Ok(conn)
+    Ok(Some(conn))
 }
 
 /// Checks whether a listener is currently bound to `endpoint` without blocking on a full accept queue.

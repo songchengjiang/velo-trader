@@ -10,14 +10,17 @@ use std::{
 };
 
 use clap::{Parser, error::ErrorKind};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use velo_command::{
     data_dir::{
         DEFAULT_LOG_ROTATE_BYTES, current_ipc_namespace, daemon_log_path_in, ensure_private_dir,
         open_private_append, rotate_log_if_needed, try_acquire_daemon_launch_lock_in,
         velo_data_dir,
     },
-    ipc::{Endpoint, FrameError, LocalClient, connect, endpoint_in_use, read_frame, write_frame},
+    ipc::{
+        Endpoint, FrameError, LocalClient, connect, connect_if_listening, endpoint_in_use,
+        read_frame, write_frame,
+    },
     protocol::{
         ControlRequest, DaemonInfo, Environment, IpcRequest, Reply, Request,
         parse_adverse_price_bps, parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
@@ -96,40 +99,38 @@ impl SessionClient {
         timeout_dur: Duration,
         retry_on_stale: bool,
     ) -> io::Result<Reply> {
-        let had_existing = self.conn.is_some();
+        let retry = self.conn.is_some() && retry_on_stale;
         match self.try_exchange(req, timeout_dur).await {
-            Ok(reply) => Ok(reply),
-            Err(err) if had_existing && retry_on_stale && is_reconnectable(&err) => {
-                self.conn = None;
+            Err(err) if retry && is_reconnectable(&err) => {
                 self.try_exchange(req, timeout_dur).await
             }
-            Err(err) => {
-                self.conn = None;
-                Err(err)
-            }
+            result => result,
         }
     }
 
     async fn try_exchange(&mut self, req: &IpcRequest, timeout_dur: Duration) -> io::Result<Reply> {
-        if self.conn.is_none() {
-            let stream = timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
+        // Only put the stream back after a complete reply, including on a retry.
+        let mut stream = match self.conn.take() {
+            Some(stream) => stream,
+            None => timeout(CONTROL_TIMEOUT, connect(&self.endpoint))
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
-            self.conn = Some(stream);
-        }
-        let stream = self.conn.as_mut().expect("connection initialized");
-        timeout(timeout_dur, write_frame(stream, req))
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??,
+        };
+        timeout(timeout_dur, write_frame(&mut stream, req))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC write timed out"))?
             .map_err(frame_to_io)?;
-        match timeout(timeout_dur, read_frame::<_, Reply>(stream))
+        match timeout(timeout_dur, read_frame::<_, Reply>(&mut stream))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for velod reply")
             })?
             .map_err(frame_to_io)?
         {
-            Some(reply) => Ok(reply),
+            Some(reply) => {
+                self.conn = Some(stream);
+                Ok(reply)
+            }
             None => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "velod closed the IPC connection before replying",
@@ -622,26 +623,48 @@ pub fn auto_start_spec(environment: Environment) -> StartArgs {
     }
 }
 
-pub async fn query_daemon_info(
+async fn query_daemon_info(
     endpoint: &Endpoint,
+    environment: Environment,
     timeout_dur: Duration,
 ) -> io::Result<Option<DaemonInfo>> {
-    if !endpoint_in_use(endpoint).await? {
-        return Ok(None);
-    }
-    let Ok(Ok(mut stream)) = timeout(timeout_dur, connect(endpoint)).await else {
+    let deadline = Instant::now() + timeout_dur;
+    let Some(mut stream) = timeout_at(deadline, connect_if_listening(endpoint))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??
+    else {
         return Ok(None);
     };
+
     let req = IpcRequest::Control(ControlRequest::DaemonInfo);
-    if timeout(timeout_dur, write_frame(&mut stream, &req))
+    timeout_at(deadline, write_frame(&mut stream, &req))
         .await
-        .is_err()
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DaemonInfo write timed out"))?
+        .map_err(frame_to_io)?;
+    match timeout_at(deadline, read_frame::<_, Reply>(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DaemonInfo read timed out"))?
+        .map_err(frame_to_io)?
     {
-        return Ok(None);
-    }
-    match timeout(timeout_dur, read_frame::<_, Reply>(&mut stream)).await {
-        Ok(Ok(Some(Reply::DaemonInfo { info }))) => Ok(Some(info)),
-        _ => Ok(None),
+        Some(Reply::DaemonInfo { info }) if info.environment == environment => Ok(Some(info)),
+        Some(Reply::DaemonInfo { info }) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected velod ({environment}), got velod ({})",
+                info.environment
+            ),
+        )),
+        Some(Reply::CommandError { error }) => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, error))
+        }
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DaemonInfo reply",
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "velod closed IPC before DaemonInfo",
+        )),
     }
 }
 
@@ -656,29 +679,41 @@ pub async fn ensure_daemon_started(spec: &StartArgs) -> io::Result<DaemonInfo> {
 
 async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Result<DaemonInfo> {
     let endpoint = Endpoint::for_environment(spec.environment)?;
-    if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-        if strict {
-            check_daemon_compatibility(spec, &info)?;
-        }
+    let info = find_or_start(
+        spec,
+        |budget| query_daemon_info(&endpoint, spec.environment, budget),
+        velo_data_dir,
+    )
+    .await?;
+    if strict {
+        check_daemon_compatibility(spec, &info)?;
+    }
+    Ok(info)
+}
+
+async fn find_or_start(
+    spec: &StartArgs,
+    probe: impl AsyncFn(Duration) -> io::Result<Option<DaemonInfo>>,
+    data_dir: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<DaemonInfo> {
+    if let Some(info) = probe(PROBE_ATTEMPT_TIMEOUT).await? {
         return Ok(info);
     }
-
-    let data_dir = velo_data_dir()?;
+    let data_dir = data_dir()?;
     let namespace = current_ipc_namespace()?;
     let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     let mut backoff = INITIAL_BACKOFF;
 
     let _lock = loop {
-        if let Some(lock) =
-            try_acquire_daemon_launch_lock_in(&data_dir, spec.environment, namespace.as_deref())?
-        {
-            break lock;
-        }
-        if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-            if strict {
-                check_daemon_compatibility(spec, &info)?;
-            }
+        let lock =
+            try_acquire_daemon_launch_lock_in(&data_dir, spec.environment, namespace.as_deref())?;
+        // Re-probe even on the iteration that acquires the lock. Only an explicit
+        // open miss while holding it authorizes launching another process.
+        if let Some(info) = probe(PROBE_ATTEMPT_TIMEOUT).await? {
             return Ok(info);
+        }
+        if let Some(lock) = lock {
+            break lock;
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -693,22 +728,20 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
 
-    if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-        if strict {
-            check_daemon_compatibility(spec, &info)?;
-        }
-        return Ok(info);
-    }
-
     let (mut child, log_path, log_start_offset) =
         spawn_detached_velod(spec, &data_dir, namespace.as_deref())?;
     backoff = INITIAL_BACKOFF;
     loop {
-        if let Some(info) = query_daemon_info(&endpoint, PROBE_ATTEMPT_TIMEOUT).await? {
-            if strict {
-                check_daemon_compatibility(spec, &info)?;
+        // velod binds before initializing its node. Once we have spawned our own
+        // child, wait for readiness within the original startup deadline.
+        match probe(deadline.saturating_duration_since(Instant::now())).await {
+            Ok(Some(info)) => return Ok(info),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
             }
-            return Ok(info);
         }
         if let Some(status) = child.try_wait()? {
             let tail = read_log_tail(&log_path, log_start_offset);
@@ -821,7 +854,7 @@ pub async fn run_stop(args: StopArgs) -> Result<ExitCode, Box<dyn Error>> {
 pub async fn run_status(args: StatusArgs, json: bool) -> Result<ExitCode, Box<dyn Error>> {
     let endpoint = Endpoint::for_environment(args.environment)?;
     let mut stdout = io::stdout().lock();
-    match query_daemon_info(&endpoint, CONTROL_TIMEOUT).await? {
+    match query_daemon_info(&endpoint, args.environment, CONTROL_TIMEOUT).await? {
         Some(info) if json => writeln!(stdout, "{}", serde_json::to_string(&info)?)?,
         Some(info) => output::write_daemon_status(&mut stdout, &info)?,
         None if json => writeln!(
@@ -1125,5 +1158,104 @@ mod tests {
         drop(client);
         server.await.unwrap();
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    fn paper_info() -> DaemonInfo {
+        serde_json::from_value(serde_json::json!({
+            "pid": 42, "environment": "paper", "execute_enabled": false,
+            "offline": false, "book_feed": "l2Book"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn launch_requires_explicit_absence_both_before_and_under_lock() {
+        let spec = auto_start_spec(Environment::Paper);
+        let namespace = current_ipc_namespace().unwrap();
+        for attempt in [1, 2] {
+            for failure in [
+                Some((io::ErrorKind::TimedOut, "connect timeout")),
+                Some((io::ErrorKind::InvalidData, "protocol mismatch")),
+                Some((io::ErrorKind::PermissionDenied, "server identity mismatch")),
+                Some((io::ErrorKind::PermissionDenied, "access denied")),
+                Some((io::ErrorKind::NotFound, "server token not found")),
+                Some((io::ErrorKind::NotFound, "reply read failed")),
+                Some((io::ErrorKind::BrokenPipe, "request write failed")),
+                Some((io::ErrorKind::UnexpectedEof, "missing response")),
+                None,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let data = dir.path().join("data");
+                let probes = std::cell::Cell::new(0);
+                let result = find_or_start(
+                    &spec,
+                    async |budget| {
+                        assert_eq!(budget, PROBE_ATTEMPT_TIMEOUT);
+                        probes.set(probes.get() + 1);
+                        if probes.get() < attempt {
+                            return Ok(None);
+                        }
+                        if attempt == 2 {
+                            assert!(
+                                try_acquire_daemon_launch_lock_in(
+                                    &data,
+                                    spec.environment,
+                                    namespace.as_deref(),
+                                )?
+                                .is_none(),
+                                "second probe ran outside launch lock"
+                            );
+                        }
+                        match failure {
+                            Some((kind, detail)) => Err(io::Error::new(kind, detail)),
+                            None => Ok(Some(paper_info())),
+                        }
+                    },
+                    || Ok(data.clone()),
+                )
+                .await;
+                assert_eq!(probes.get(), attempt);
+                assert_eq!(data.exists(), attempt == 2);
+                match failure {
+                    Some((kind, detail)) => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.kind(), kind);
+                        assert_eq!(error.to_string(), detail);
+                    }
+                    None => assert_eq!(result.unwrap().pid, 42),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_session_retries_once_and_discards_a_failed_replacement() {
+        let endpoint =
+            Endpoint::with_namespace(Environment::Paper, &format!("stale-{}", std::process::id()))
+                .unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let mut conn = listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame::<_, IpcRequest>(&mut conn).await.unwrap(),
+                    Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+                ));
+                if i != 1 {
+                    write_frame(&mut conn, &Reply::DaemonInfo { info: paper_info() })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut client = SessionClient::from_endpoint(endpoint);
+        assert_eq!(client.daemon_info().await.unwrap().pid, 42);
+        assert!(client.daemon_info().await.is_err());
+        assert!(
+            client.conn.is_none(),
+            "failed retry left a stale stream cached"
+        );
+        assert_eq!(client.daemon_info().await.unwrap().pid, 42);
+        server.await.unwrap();
     }
 }

@@ -74,6 +74,13 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 }
 
 pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
+    connect_if_listening(endpoint)
+        .await?
+        .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32))
+}
+
+/// Only a missing pipe at open is absence. SID lookup and verification are fallible too.
+pub async fn connect_if_listening(endpoint: &Endpoint) -> io::Result<Option<LocalClient>> {
     let owner_sid = current_sid()?;
     let (name, deadline) = (
         pipe_name(endpoint, &owner_sid),
@@ -83,8 +90,9 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<LocalClient> {
         match ClientOptions::new().open(&name) {
             Ok(conn) => {
                 verify_server(&conn, &owner_sid)?;
-                return Ok(conn);
+                return Ok(Some(conn));
             }
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => return Ok(None),
             Err(err) if is_pipe_busy(&err) && Instant::now() < deadline => {
                 sleep(Duration::from_millis(20)).await
             }
@@ -260,5 +268,108 @@ struct LocalBlock(*mut c_void);
 impl Drop for LocalBlock {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{read_frame, write_frame};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    fn endpoint(tag: &str) -> Endpoint {
+        Endpoint::from_raw_name(format!("win-{tag}-{}", std::process::id())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pipe_creation_and_same_user_opens_are_independent_of_server_verification() {
+        let endpoint = endpoint("open");
+        let mut listener = LocalListener::bind(&endpoint).expect("create first pipe");
+        let duplicate = LocalListener::bind(&endpoint)
+            .err()
+            .expect("first instance is exclusive");
+        assert_eq!(duplicate.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+
+        let sync = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&listener.name)
+            .expect("open synchronously");
+        verify_server(&sync, &listener.owner_sid).expect("verify sync server");
+        let _first = listener.accept().await.expect("create second instance");
+
+        let client = ClientOptions::new()
+            .open(&listener.name)
+            .expect("open asynchronously");
+        verify_server(&client, &listener.owner_sid).expect("verify async server");
+        let mismatch = verify_server(&client, "S-1-0-0").unwrap_err();
+        assert_eq!(mismatch.kind(), io::ErrorKind::PermissionDenied);
+        assert!(mismatch.to_string().contains("different OS user"));
+        let _second = listener.accept().await.expect("create third instance");
+    }
+
+    #[tokio::test]
+    async fn protected_pipe_denies_unlisted_client_instead_of_reporting_absence() {
+        let endpoint = endpoint("denied");
+        assert!(connect_if_listening(&endpoint).await.unwrap().is_none());
+        let name = pipe_name(&endpoint, &current_sid().unwrap());
+        // The null SID cannot match this process. Use the production DACL builder.
+        let _server = create_pipe(&name, "S-1-0-0", true).unwrap();
+        let denied = ERROR_ACCESS_DENIED as i32;
+        assert_eq!(
+            connect_sync(&endpoint).unwrap_err().raw_os_error(),
+            Some(denied)
+        );
+        assert_eq!(
+            connect_if_listening(&endpoint)
+                .await
+                .unwrap_err()
+                .raw_os_error(),
+            Some(denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_network_pipe_open_via_loopback() {
+        let endpoint = endpoint("remote");
+        let listener = LocalListener::bind(&endpoint).unwrap();
+        let network = listener.name.replacen(r"\\.\", r"\\127.0.0.1\", 1);
+        assert!(ClientOptions::new().open(network).is_err());
+        connect(&endpoint)
+            .await
+            .expect("same-user local path remains available");
+    }
+
+    #[tokio::test]
+    async fn concurrent_clients_exchange_multiple_frames_on_distinct_instances() {
+        const N: u32 = 8;
+        let ep = endpoint("concurrent");
+        let mut listener = LocalListener::bind(&ep).unwrap();
+        let mut clients = tokio::task::JoinSet::new();
+        for id in 0..N {
+            clients.spawn(async move {
+                let mut conn = connect(&endpoint("concurrent")).await.unwrap();
+                for value in [id, id + N] {
+                    write_frame(&mut conn, &value).await.unwrap();
+                    assert_eq!(read_frame::<_, u32>(&mut conn).await.unwrap(), Some(value));
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut servers = tokio::task::JoinSet::new();
+            for _ in 0..N {
+                let mut conn = listener.accept().await.unwrap();
+                servers.spawn(async move {
+                    for _ in 0..2 {
+                        let value = read_frame::<_, u32>(&mut conn).await.unwrap().unwrap();
+                        write_frame(&mut conn, &value).await.unwrap();
+                    }
+                });
+            }
+            clients.join_all().await;
+            servers.join_all().await;
+        })
+        .await
+        .expect("all eight clients completed");
     }
 }

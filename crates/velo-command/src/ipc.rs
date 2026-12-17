@@ -15,8 +15,8 @@ mod platform;
 mod platform;
 
 pub use platform::{
-    LocalClient, LocalConnection, LocalListener, SyncLocalClient, connect, connect_sync,
-    endpoint_in_use,
+    LocalClient, LocalConnection, LocalListener, SyncLocalClient, connect, connect_if_listening,
+    connect_sync, endpoint_in_use,
 };
 
 use crate::protocol::Environment;
