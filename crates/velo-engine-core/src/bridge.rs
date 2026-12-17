@@ -775,14 +775,17 @@ pub fn capture_book_snapshot(
 ) -> Option<BookSnapshot> {
     let depth = depth.max(1);
     if let Some(book) = cache.order_book(&instrument_id) {
-        let bids: Vec<_> = book
-            .bids(Some(depth))
-            .map(|l| (l.price.value.as_f64(), l.size()))
-            .collect();
-        let asks: Vec<_> = book
-            .asks(Some(depth))
-            .map(|l| (l.price.value.as_f64(), l.size()))
-            .collect();
+        let capacity = depth.min(DEFAULT_BOOK_SNAPSHOT_DEPTH);
+        let mut bids = Vec::with_capacity(capacity);
+        let mut asks = Vec::with_capacity(capacity);
+        bids.extend(
+            book.bids(Some(depth))
+                .map(|l| (l.price.value.as_f64(), l.size())),
+        );
+        asks.extend(
+            book.asks(Some(depth))
+                .map(|l| (l.price.value.as_f64(), l.size())),
+        );
         if !bids.is_empty() || !asks.is_empty() {
             return Some(BookSnapshot {
                 instrument_id,
@@ -883,6 +886,11 @@ pub struct BacktestStepOutput {
 }
 
 pub trait BacktestStepHandler: 'static {
+    /// Synchronous consumers can defer materializing depth until the quote is read.
+    fn needs_quote_snapshot(&self) -> bool {
+        true
+    }
+
     fn warmup(&mut self, _data: &Data) -> io::Result<()> {
         Ok(())
     }
@@ -1210,11 +1218,12 @@ impl VeloStrategyBridge {
     }
 
     pub(crate) fn stage_quote_frames(&mut self, frames: &[(InstrumentId, u64)]) {
-        if let BridgeMode::Backtest {
-            quote_frames,
-            pending_deltas,
-            ..
-        } = &mut self.mode
+        if self.subscriptions.book_deltas
+            && let BridgeMode::Backtest {
+                quote_frames,
+                pending_deltas,
+                ..
+            } = &mut self.mode
         {
             pending_deltas.clear();
             quote_frames.clear();
@@ -2564,11 +2573,14 @@ impl DataActor for VeloStrategyBridge {
             }
             return Ok(());
         }
-        let paired = if let BridgeMode::Backtest {
-            pending_deltas,
-            quote_frames,
-            ..
-        } = &mut self.mode
+        let wants_deltas = self.subscriptions.wants_book_deltas(quote.instrument_id);
+        let wants_quotes = self.subscriptions.wants_quotes(quote.instrument_id);
+        let paired = if wants_deltas
+            && let BridgeMode::Backtest {
+                pending_deltas,
+                quote_frames,
+                ..
+            } = &mut self.mode
         {
             let p = quote_frames
                 .front()
@@ -2581,26 +2593,26 @@ impl DataActor for VeloStrategyBridge {
         } else {
             None
         };
-        let (wants_deltas, wants_quotes) = (
-            self.subscriptions.wants_book_deltas(quote.instrument_id),
-            self.subscriptions.wants_quotes(quote.instrument_id),
-        );
         let has_pending = matches!(
             &self.mode,
             BridgeMode::Backtest { pending_exec_events, pending_command_rejections, .. }
             if !pending_exec_events.is_empty() || !pending_command_rejections.is_empty()
         );
         if !wants_deltas && !wants_quotes && !has_pending && self.subscriptions.timer_ms.is_none() {
+            self.flush_pending_backtest_mark_funding();
             return Ok(());
         }
+        let snapshot = matches!(&self.mode, BridgeMode::Backtest { handler, .. } if handler.needs_quote_snapshot());
         self.dispatch_backtest_step(quote.ts_init.as_u64(), |cache, input| {
-            input.book_snapshot = capture_book_snapshot(
-                cache,
-                quote.instrument_id,
-                DEFAULT_BOOK_SNAPSHOT_DEPTH,
-                Some(quote),
-            );
-            input.book_deltas = paired.filter(|_| wants_deltas);
+            if snapshot {
+                input.book_snapshot = capture_book_snapshot(
+                    cache,
+                    quote.instrument_id,
+                    DEFAULT_BOOK_SNAPSHOT_DEPTH,
+                    Some(quote),
+                );
+            }
+            input.book_deltas = paired;
             input.quote = wants_quotes.then_some(*quote);
         });
         Ok(())

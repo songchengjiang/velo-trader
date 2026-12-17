@@ -166,8 +166,7 @@ fn write_l2_snapshots<'a, const N: usize>(
     writer.close().unwrap();
 }
 
-#[test]
-fn quote_only_strategy_reads_updated_l2_depth() {
+fn run_depth_strategy(source: &str) -> Value {
     const T0: i64 = 1_704_083_260_000;
     let dir = tempfile::tempdir().unwrap();
     // Keep the best prices and sizes fixed. Only the second levels change.
@@ -183,27 +182,7 @@ fn quote_only_strategy_reads_updated_l2_depth() {
         (t, [bids, asks])
     });
     write_l2_snapshots(&dir.path().join("depth.parquet"), frames);
-    fs::write(
-        dir.path().join("depth.ts"),
-        r#"
-export default {
-  on_quote(ctx, q) {
-    const full = ctx.book(undefined, 2);
-    const query = ctx.query.book(undefined, 2);
-    const top = ctx.book(undefined, 1);
-    for (const book of [full, query]) {
-      if (book.ts_ms !== q.ts_event || book.bids.length !== 2 || book.asks.length !== 2)
-        throw Error("missing or stale L2 snapshot");
-    }
-    if (top.bids.length !== 1 || top.asks.length !== 1 ||
-        top.bids[0][0] !== q.bid_price || top.asks[0][0] !== q.ask_price)
-      throw Error("incorrect depth limit");
-    ctx.log([full.bids[1], full.asks[1], query.bids[1], query.asks[1]].join("/"));
-  },
-};
-"#,
-    )
-    .unwrap();
+    fs::write(dir.path().join("depth.ts"), source).unwrap();
 
     let args = [
         "run",
@@ -233,8 +212,31 @@ export default {
     )
     .unwrap();
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
-    let result: Value = serde_json::from_slice(&out).unwrap();
-    let strategy = &result["strategies"][0];
+    let mut result: Value = serde_json::from_slice(&out).unwrap();
+    result["strategies"][0].take()
+}
+
+#[test]
+fn quote_only_strategy_reads_updated_l2_depth() {
+    let strategy = run_depth_strategy(
+        r#"
+export default {
+  on_quote(ctx, q) {
+    const full = ctx.book(undefined, 2);
+    const query = ctx.query.book(undefined, 2);
+    const top = ctx.book(undefined, 1);
+    for (const book of [full, query]) {
+      if (book.ts_ms !== q.ts_event || book.bids.length !== 2 || book.asks.length !== 2)
+        throw Error("missing or stale L2 snapshot");
+    }
+    if (top.bids.length !== 1 || top.asks.length !== 1 ||
+        top.bids[0][0] !== q.bid_price || top.asks[0][0] !== q.ask_price)
+      throw Error("incorrect depth limit");
+    ctx.log([full.bids[1], full.asks[1], query.bids[1], query.asks[1]].join("/"));
+  },
+};
+"#,
+    );
     assert_eq!(strategy["quotes_processed"], 3);
     assert_eq!(strategy["book_updates_processed"], 0);
     assert_eq!(
@@ -244,6 +246,90 @@ export default {
             "99,5/102,4/99,5/102,4",
             "99,5/102,6/99,5/102,6"
         ])
+    );
+}
+
+#[test]
+fn quote_only_strategy_can_expand_late_book_reads_without_sharing_js_arrays() {
+    let strategy = run_depth_strategy(
+        r#"
+let frames = 0, lastTime;
+function readDepth(ctx) {
+  const book = ctx.book(undefined, 2);
+  if (book.ts_ms !== lastTime || book.bids.length !== 2 || book.asks.length !== 2)
+    throw Error("missing or stale depth");
+  return book;
+}
+export default {
+  on_quote(ctx, q) {
+    if (++frames === 1) return;
+    lastTime = q.ts_event;
+    if (frames === 2) {
+      const top = ctx.book(undefined, 1);
+      if (top.ts_ms !== lastTime || top.bids.length !== 1 || top.asks.length !== 1)
+        throw Error("incorrect top of book");
+      const full = readDepth(ctx);
+      full.bids[1][1] = -1;
+      full.asks.pop();
+    }
+    const fresh = readDepth(ctx);
+    ctx.log([fresh.bids[1], fresh.asks[1]].join("/"));
+  },
+  on_stop(ctx) {
+    const last = readDepth(ctx);
+    ctx.log(["stop", last.bids[1], last.asks[1]].join("/"));
+  },
+};
+"#,
+    );
+    assert_eq!(strategy["quotes_processed"], 3);
+    assert_eq!(strategy["book_updates_processed"], 0);
+    assert_eq!(
+        strategy["recent_logs"],
+        serde_json::json!(["99,5/102,4", "99,5/102,6", "stop/99,5/102,6"])
+    );
+}
+
+#[test]
+fn stop_only_strategy_reads_final_depth_without_market_callbacks() {
+    let strategy = run_depth_strategy(
+        r#"
+export default {
+  on_stop(ctx) {
+    const book = ctx.book();
+    ctx.log([book.bids[1], book.asks[1]].join("/"));
+  },
+};
+"#,
+    );
+    assert_eq!(strategy["quotes_processed"], 0);
+    assert_eq!(strategy["book_updates_processed"], 0);
+    assert_eq!(strategy["recent_logs"], serde_json::json!(["99,5/102,6"]));
+}
+
+#[test]
+fn deltas_only_strategy_can_start_reading_depth_after_the_first_frame() {
+    let strategy = run_depth_strategy(
+        r#"
+let frames = 0;
+export default {
+  on_book_deltas(ctx, batch) {
+    if (++frames === 1) return;
+    const top = ctx.book(undefined, 1);
+    const full = ctx.book();
+    if (top.ts_ms !== batch.ts_event || full.ts_ms !== batch.ts_event ||
+        top.bids.length !== 1 || top.asks.length !== 1)
+      throw Error("stale book or incorrect depth limit");
+    ctx.log([full.bids[1], full.asks[1]].join("/"));
+  },
+};
+"#,
+    );
+    assert_eq!(strategy["quotes_processed"], 0);
+    assert_eq!(strategy["book_updates_processed"], 3);
+    assert_eq!(
+        strategy["recent_logs"],
+        serde_json::json!(["99,5/102,4", "99,5/102,6"])
     );
 }
 
@@ -899,6 +985,7 @@ fn in_process_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
 import { VeloStrategy } from "@velo/strategy-sdk";
 
 export default VeloStrategy({
+  timer_ms: 100, // No on_timer hook, so this must not schedule a timer.
   on_quote(ctx, q) {
     const cq = ctx.query.quote();
     const bal = ctx.query.balance();
@@ -988,6 +1075,8 @@ export default VeloStrategy({
         .unwrap();
     assert!(subscriptions.quotes);
     assert!(subscriptions.trades);
+    assert!(!subscriptions.book_deltas);
+    assert_eq!(subscriptions.timer_ms, None);
     assert_eq!(subscriptions.bar_types, vec![bar_type]);
 
     let bridge = VeloStrategyBridge::new_backtest(

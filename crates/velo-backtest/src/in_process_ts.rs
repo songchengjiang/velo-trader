@@ -36,6 +36,7 @@ use velo_engine_core::{
     bridge::{
         BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
         BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BufferedStrategyCommand,
+        DEFAULT_BOOK_SNAPSHOT_DEPTH, capture_book_snapshot,
     },
     role_gate::RoleGate,
     strategy_staging::StagedStrategy,
@@ -228,7 +229,7 @@ impl SyncDirectDriverFactory {
             .indicators
             .as_ref()
             .map(|d| d.path().to_path_buf());
-        let (runtime, callbacks, indicators) = tokio_rt
+        let (mut runtime, callbacks, indicators) = tokio_rt
             .block_on(async {
                 let prepared = match self.prepared {
                     Some(module) => module,
@@ -356,9 +357,11 @@ impl SyncDirectDriverFactory {
                 let subscriptions = BridgeSubscriptions {
                     instrument_id: primary_id,
                     extra_instruments,
-                    quotes: subscribed.quote || execution_callbacks,
+                    // Receipts and funding updates run before the next quote
+                    // and may read the previously delivered book.
+                    quotes: subscribed.quote || execution_callbacks || subscribed.mark_funding,
                     trades: subscribed.trade,
-                    book_deltas: true,
+                    book_deltas: subscribed.book_deltas,
                     bar_types,
                     mark_funding: subscribed.mark_funding,
                     timer_ms: subscribed.timer_ms,
@@ -376,6 +379,33 @@ impl SyncDirectDriverFactory {
                 )
             };
 
+        // Only a synchronous, single-market quote stream can read the current
+        // cache lazily. Earlier receipts and other inputs need their own frame.
+        let quote_book = if subscriptions.role_gate.is_some()
+            || subscribed.book_deltas
+            || subscribed.mark_funding
+            || execution_callbacks
+        {
+            QuoteBook::Eager
+        } else if !subscribed.quote && subscribed.timer_ms.is_none() {
+            QuoteBook::AtStop
+        } else if subscribed.quote
+            && subscriptions.extra_instruments.is_empty()
+            && !subscribed.trade
+            && !subscribed.bar
+        {
+            runtime.defer_quote_book(move |quote, depth| {
+                capture_book_snapshot(
+                    &cache_rc.borrow(),
+                    quote.instrument_id,
+                    depth.min(DEFAULT_BOOK_SNAPSHOT_DEPTH),
+                    None,
+                )
+            });
+            QuoteBook::OnRead
+        } else {
+            QuoteBook::Eager
+        };
         let mut handler = SyncDirectDriver {
             deferred_start_ns: self.deferred_start_ns,
             _staged: self.staged,
@@ -389,6 +419,7 @@ impl SyncDirectDriverFactory {
             },
             core,
             callbacks: subscribed,
+            quote_book,
             execution_callbacks,
             status_tx: self.status_tx,
             finished: false,
@@ -452,6 +483,12 @@ impl BacktestStepHandlerFactory for SyncDirectDriverFactory {
     }
 }
 
+enum QuoteBook {
+    Eager,
+    OnRead,
+    AtStop,
+}
+
 pub struct SyncDirectDriver {
     deferred_start_ns: Option<u64>,
     _staged: Arc<StagedStrategy>,
@@ -461,6 +498,7 @@ pub struct SyncDirectDriver {
     stamp: StepStamp,
     core: BacktestStrategyCore,
     callbacks: StrategyMarketCallbacks,
+    quote_book: QuoteBook,
     execution_callbacks: bool,
     status_tx: watch::Sender<StrategyStatus>,
     finished: bool,
@@ -604,6 +642,10 @@ impl TsExecutionDriver for SyncDirectDriver {
 }
 
 impl BacktestStepHandler for SyncDirectDriver {
+    fn needs_quote_snapshot(&self) -> bool {
+        matches!(self.quote_book, QuoteBook::Eager)
+    }
+
     fn warmup(&mut self, data: &Data) -> io::Result<()> {
         let event = match data {
             Data::BookDeltas(d) if self.callbacks.book_deltas => MarketEvent::BookDeltas(d),
@@ -711,7 +753,11 @@ impl BacktestStepHandler for SyncDirectDriver {
             if let Some(book) = input.book_deltas.filter(|_| cb.book_deltas) {
                 deliver(StepBatch {
                     book_deltas: vec![*book],
-                    book_snapshots: snapshot.clone(),
+                    book_snapshots: if cb.quote && input.quote.is_some() {
+                        snapshot.clone()
+                    } else {
+                        std::mem::take(&mut snapshot)
+                    },
                     ..Default::default()
                 })?;
                 book_inc = 1;
@@ -831,6 +877,19 @@ impl SyncDirectDriver {
                         return Vec::new();
                     }
                 }
+            }
+        }
+        // A strategy without a per-quote consumer can still read the final
+        // book in on_stop, even if its last trade/bar was many frames ago.
+        if matches!(self.quote_book, QuoteBook::AtStop)
+            && let Some(cache) = cache
+        {
+            let id = self.core.instrument().id();
+            if let Some(quote) = cache.quote(&id)
+                && let Some(book) =
+                    capture_book_snapshot(cache, id, DEFAULT_BOOK_SNAPSHOT_DEPTH, Some(quote))
+            {
+                self.runtime.update_book_snapshot(book);
             }
         }
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {

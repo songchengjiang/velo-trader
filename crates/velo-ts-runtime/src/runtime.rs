@@ -135,17 +135,9 @@ fn op_strategy_book<'s>(
     else {
         return Ok(v8::null(scope).into());
     };
-    let snap = {
-        let books = state.borrow::<LocalMarket>();
-        let Some(snap) = books.book(inst_id) else {
-            return Ok(v8::null(scope).into());
-        };
-        let limit = (depth as usize).max(1);
-        (
-            snap.bids.iter().take(limit).copied().collect::<Vec<_>>(),
-            snap.asks.iter().take(limit).copied().collect::<Vec<_>>(),
-            snap.ts_ms,
-        )
+    let limit = (depth as usize).max(1);
+    let Some(snap) = state.borrow_mut::<LocalMarket>().read_book(inst_id, limit) else {
+        return Ok(v8::null(scope).into());
     };
     let build_levels = |scope: &mut v8::PinScope<'s, '_>, levels: &[(f64, f64)]| {
         let mut elems: Vec<v8::Local<'s, v8::Value>> = Vec::with_capacity(levels.len());
@@ -158,9 +150,9 @@ fn op_strategy_book<'s>(
         }
         v8::Array::new_with_elements(scope, &elems)
     };
-    let bids = build_levels(scope, &snap.0);
-    let asks = build_levels(scope, &snap.1);
-    let ts_v8 = v8::Number::new(scope, snap.2 as f64);
+    let bids = build_levels(scope, &snap.bids[..limit.min(snap.bids.len())]);
+    let asks = build_levels(scope, &snap.asks[..limit.min(snap.asks.len())]);
+    let ts_v8 = v8::Number::new(scope, snap.ts_ms as f64);
     let (names, inst_v8): ([v8::Local<'s, v8::Name>; 4], v8::Local<'s, v8::String>) = {
         let keys = state.borrow_mut::<BookV8Keys>();
         let names = [
@@ -572,6 +564,7 @@ pub struct TsStrategyCore {
     param_version: u64,
     started: bool,
     has_custom_indicators: bool,
+    callbacks: StrategyMarketCallbacks,
     quote_cache_only: bool,
     pub execution_callbacks: bool,
 }
@@ -857,6 +850,7 @@ impl TsStrategyCore {
                 param_version: 1,
                 started: false,
                 has_custom_indicators,
+                callbacks,
                 quote_cache_only: subscriptions.roles.is_empty()
                     && !callbacks.quote
                     && !subscriptions.inputs.quote,
@@ -929,6 +923,20 @@ impl TsStrategyCore {
             .borrow_mut()
             .borrow_mut::<LocalMarket>()
             .bind(session, snapshot)
+    }
+
+    /// For synchronous single-market backtests only. The cache must still
+    /// represent the delivered quote when the strategy reads its book.
+    pub fn defer_quote_book(
+        &mut self,
+        read: impl Fn(&QuoteTick, usize) -> Option<BookSnapshot> + 'static,
+    ) {
+        self.runtime
+            .js()
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<LocalMarket>()
+            .defer_quote_book(Box::new(read));
     }
 
     /// Updates the zero-latency local L2 order book cache read by `ctx.book()`.
@@ -1400,11 +1408,15 @@ impl TsStrategyCore {
         warming_up: bool,
         snapshots: Option<&[BookSnapshot]>,
     ) -> Result<Vec<String>, String> {
-        let (hook, input) = match event {
-            MarketEvent::Quote(q) => ("on_quote", Input::Quote(q)),
-            MarketEvent::Trade(t) => ("on_trade", Input::Trade(t)),
-            MarketEvent::BookDeltas(d) => ("on_book_deltas", Input::BookDeltas(d)),
-            MarketEvent::Bar(b) => ("on_bar", Input::Bar(b)),
+        let (hook, input, registered) = match event {
+            MarketEvent::Quote(q) => ("on_quote", Input::Quote(q), self.callbacks.quote),
+            MarketEvent::Trade(t) => ("on_trade", Input::Trade(t), self.callbacks.trade),
+            MarketEvent::BookDeltas(d) => (
+                "on_book_deltas",
+                Input::BookDeltas(d),
+                self.callbacks.book_deltas,
+            ),
+            MarketEvent::Bar(b) => ("on_bar", Input::Bar(b), self.callbacks.bar),
         };
         {
             let state = self.runtime.js().op_state();
@@ -1494,6 +1506,12 @@ impl TsStrategyCore {
             {
                 market.update_book(snapshot.clone());
             }
+        }
+        // Native indicators and role subscriptions can require input without
+        // a JS consumer. Preserve cancellation even when skipping V8.
+        if !self.has_custom_indicators && (warming_up || !registered) {
+            self.runtime.check_preconditions()?;
+            return Ok(Vec::new());
         }
         if warming_up {
             return self.invoke(&format!("__warmup_{hook}"), Some(event)).await;

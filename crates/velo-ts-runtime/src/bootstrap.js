@@ -1131,7 +1131,7 @@
         book_deltas: hooks.on_book_deltas !== undefined,
         bar: hooks.on_bar !== undefined,
         mark_funding: hooks.on_mark_funding !== undefined,
-        timer_ms: timerMs,
+        timer_ms: hooks.on_timer !== undefined ? timerMs : null,
       },
       indicators.subscriptions,
       stringify(indicators.native),
