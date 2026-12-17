@@ -1,0 +1,112 @@
+//! Session equity for linear, USDC-settled positions. An account sample
+//! replaces the estimate. Price moves and confirmed fills update it between
+//! samples, using position quantities projected from Cache.
+use super::*;
+
+impl VeloRiskGuard {
+    /// Returns true once, on the transition to a new risk halt.
+    pub fn on_quote(&self, quote: &QuoteTick) -> bool {
+        if !self.signals.has_positions.load(Ordering::Acquire)
+            || quote.bid_price.raw() <= 0
+            || quote.ask_price < quote.bid_price
+        {
+            return false;
+        }
+        self.on_mark(
+            quote.instrument_id,
+            (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO,
+            quote.ts_event.as_u64(),
+        )
+    }
+
+    pub fn on_mark(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
+        if !self.signals.has_positions.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let event_ms = ts_ns / 1_000_000;
+        if inner.reconcile_blocking || event_ms < inner.ledger.account_sample_ms {
+            return false;
+        }
+        let view = &mut inner.ledger;
+        let prev = view.position_mark_px.get(&id).copied();
+        if !view.mark_market(id, price, ts_ns) {
+            return false;
+        }
+        // Backtest marks all instruments for one timestamp together, then
+        // provides a single complete Portfolio valuation. Avoid interim peaks.
+        if self.signals.simulation_ns.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        let (Some(last), Some(equity), Some(qty)) =
+            (prev, view.current_equity, view.net_position_qty.get(&id))
+        else {
+            return false;
+        };
+        let equity = equity + *qty * (price - last);
+        view.last_valuation_ms = view.last_valuation_ms.max(event_ms);
+        self.record_equity(&mut inner, equity, event_ms / 1000 / SECS_PER_DAY)
+    }
+
+    // On linear perpetuals a fill changes marked equity by the executed
+    // signed quantity times (mark - fill), less the settlement-currency fee.
+    // A repeated callback or a snapshot that already includes it is a no-op.
+    pub(super) fn revalue_live_fill(
+        &self,
+        inner: &mut GateInner,
+        fill: &OrderFilled,
+        change: Decimal,
+        mark: Decimal,
+    ) -> bool {
+        let ts = fill.ts_event.as_millis();
+        let Some(equity) = inner.ledger.current_equity else {
+            return false;
+        };
+        if inner.reconcile_blocking
+            || ts <= inner.ledger.account_sample_ms
+            || change.is_zero()
+            || change.abs() != fill.last_qty.as_decimal()
+            || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
+        {
+            return false;
+        }
+        let fee = fill
+            .commission
+            .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
+            .map_or(Decimal::ZERO, |f| f.as_decimal());
+        inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
+        let next = equity + change * (mark - fill.last_px.as_decimal()) - fee;
+        self.record_equity(inner, next, ts / 1000 / SECS_PER_DAY)
+    }
+
+    pub fn on_equity_update(&self, equity: Decimal) {
+        self.record_equity(&mut self.inner.lock().unwrap(), equity, utc_day_index());
+    }
+
+    pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let day = event_ms / 1000 / SECS_PER_DAY;
+        if event_ms < inner.ledger.last_valuation_ms
+            || event_ms < inner.ledger.account_sample_ms
+            || inner.ledger.day_utc_index.is_some_and(|d| d > day)
+        {
+            return;
+        }
+        inner.ledger.account_sample_ms = event_ms;
+        inner.ledger.last_valuation_ms = event_ms;
+        self.record_equity(&mut inner, equity, day);
+    }
+
+    fn record_equity(&self, inner: &mut GateInner, equity: Decimal, today: u64) -> bool {
+        let view = &mut inner.ledger;
+        if view.day_utc_index.is_some_and(|day| day > today) {
+            return false;
+        }
+        if view.day_utc_index != Some(today) || view.day_start_equity.is_none() {
+            (view.day_utc_index, view.day_start_equity) = (Some(today), Some(equity));
+        }
+        view.current_equity = Some(equity);
+        view.peak_equity = Some(view.peak_equity.map_or(equity, |prev| prev.max(equity)));
+        !inner.paused() && self.maybe_drawdown_halt(inner).is_err()
+    }
+}

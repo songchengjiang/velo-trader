@@ -1090,14 +1090,17 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
     cache.add_instrument(inst.clone()).unwrap();
     let current = VeloRiskGuard::in_memory();
     let reference = VeloRiskGuard::in_memory();
+    let live = VeloRiskGuard::in_memory();
+    live.on_equity_at(100.into(), 1);
+    let mut expected_equity = Decimal::from(100);
     for (key, side, qty) in [
         ("1", OrderSide::Buy, 3),
         ("2", OrderSide::Sell, 2),
         ("3", OrderSide::Sell, 1),
         ("4", OrderSide::Sell, 2),
     ] {
-        let ts = UnixNanos::from(1u64);
-        let fill = OrderFilled::new(
+        let ts = UnixNanos::from(2_000_000u64);
+        let mut fill = OrderFilled::new(
             TraderId::from("TRADER-001"),
             StrategyId::from("EXTERNAL"),
             inst.id(),
@@ -1130,7 +1133,11 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
             Decimal::TEN,
             true,
         );
+        fill.commission = Some(nautilus_model::types::Money::new(0.25, Currency::USDC()));
+        expected_equity -= Decimal::new(25, 2);
         for _ in 0..2 {
+            live.on_live_fill(&cache, &fill);
+            assert_eq!(live.status().current_equity, Some(expected_equity));
             current.on_cached_fill(&cache, &fill);
             let a = reference.inner.lock().unwrap();
             let b = current.inner.lock().unwrap();
@@ -1171,4 +1178,73 @@ fn cache_rebuild_preserves_pre_dispatch_reservations() {
     gate.release(&cid);
     gate.sync_from_cache(&cache);
     assert_eq!(gate.status().open_orders_count, 0);
+}
+
+#[test]
+fn equity_on_mark_without_account_or_fill() {
+    let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+        max_daily_loss: Some(10.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    gate.sync_from_snapshot(&[(id, 1.into(), 100.into())], &[]);
+    gate.on_equity_at(100.into(), 1000);
+    assert!(!gate.is_paused());
+    assert!(gate.on_mark(id, 80.into(), 2_000_000_000));
+    assert!(!gate.on_mark(id, 80.into(), 2_000_000_000));
+    let mark = gate.status();
+    gate.on_equity_at(80.into(), 2000);
+    let explicit = gate.status();
+    assert_eq!(explicit.current_equity, Some(80.into()));
+    assert!(explicit.paused);
+    assert_eq!(mark.current_equity, explicit.current_equity);
+    assert!(mark.paused);
+}
+
+#[test]
+fn live_prices_rebase_ignore_stale_updates_and_freeze_during_recovery() {
+    let gate = VeloRiskGuard::in_memory();
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let positions = [(btc, 1.into(), 100.into()), (eth, (-2).into(), 30.into())];
+    gate.sync_from_snapshot(&positions, &[]);
+    gate.on_equity_at(100.into(), 0);
+    gate.on_quote(&test_book(btc, "101", "103").quote.unwrap());
+    gate.on_mark(eth, 27.into(), 125);
+    assert_eq!(gate.status().current_equity, Some(108.into()));
+    gate.on_mark(eth, 32.into(), 120);
+    gate.on_mark(eth, Decimal::ZERO, 130);
+    gate.on_quote(&test_book(btc, "104", "103").quote.unwrap());
+    assert_eq!(gate.status().current_equity, Some(108.into()));
+    gate.on_equity_at(107.into(), 2);
+    gate.on_equity_at(200.into(), 1);
+    gate.on_mark(btc, 120.into(), 1_500_000);
+    gate.on_mark(btc, 103.into(), 3_000_000);
+    gate.on_equity_at(130.into(), 2);
+    assert_eq!(gate.status().current_equity, Some(108.into()));
+    gate.set_reconcile_blocking(true);
+    gate.on_mark(btc, 110.into(), 4_000_000);
+    assert_eq!(gate.status().current_equity, Some(108.into()));
+    gate.sync_from_snapshot(&positions, &[]);
+    gate.on_equity_at(99.into(), 5);
+    gate.set_reconcile_blocking(false);
+    gate.on_mark(btc, 102.into(), 6_000_000);
+    assert_eq!(gate.status().current_equity, Some(101.into()));
+    assert_eq!(gate.status().peak_equity, Some(108.into()));
+    gate.sync_from_snapshot(&[], &[]);
+    gate.on_mark(btc, 110.into(), 7_000_000);
+    assert_eq!(gate.status().current_equity, Some(101.into()));
+}
+
+#[test]
+fn simulated_prices_wait_for_joint_portfolio_valuation() {
+    let gate = VeloRiskGuard::in_memory();
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    gate.begin_simulation(100.into(), 1);
+    gate.sync_from_snapshot(&[(id, 1.into(), 100.into())], &[]);
+    gate.on_mark(id, 125.into(), 2_000_000);
+    assert_eq!(gate.status().peak_equity, Some(100.into()));
+    gate.on_equity_at(103.into(), 2);
+    assert_eq!(gate.status().peak_equity, Some(103.into()));
 }

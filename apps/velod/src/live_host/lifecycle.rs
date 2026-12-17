@@ -67,15 +67,20 @@ fn subscribe_order_audit_and_equity(
         ctx.account_id,
     );
     risk.set_global_event_sync(true);
-    let q = risk.clone();
-    let m = risk.clone();
-    let quote_fn = TypedHandler::from(move |tick: &QuoteTick| q.on_quote(tick));
+    let (q, m) = (ctx.clone(), ctx.clone());
+    let quote_fn = TypedHandler::from(move |tick: &QuoteTick| {
+        if q.risk_gate.on_quote(tick) {
+            q.risk_gate.sync_to_risk_engine(&q.risk_engine);
+        }
+    });
     let mark_fn = TypedHandler::from(move |tick: &MarkPriceUpdate| {
-        m.on_mark(
+        if m.risk_gate.on_mark(
             tick.instrument_id,
             tick.value.as_decimal(),
             tick.ts_event.as_u64(),
-        )
+        ) {
+            m.risk_gate.sync_to_risk_engine(&m.risk_engine);
+        }
     });
     msgbus::subscribe_quotes(QUOTES.into(), quote_fn.clone(), Some(1));
     msgbus::subscribe_mark_prices(MARKS.into(), mark_fn.clone(), Some(1));
@@ -141,7 +146,14 @@ fn subscribe_order_audit_and_equity(
                 }))
             }
             OrderEventAny::Filled(e) => {
-                if e.account_id == acct_id && e.instrument_id.venue == ctx_fill.primary_venue {
+                if e.account_id != acct_id || e.instrument_id.venue != ctx_fill.primary_venue {
+                    return;
+                }
+                if ctx_fill.live_execution_enabled && ctx_fill.require_current_account().is_ok() {
+                    if risk.on_live_fill(&cache.borrow(), e) {
+                        risk.sync_to_risk_engine(&ctx_fill.risk_engine);
+                    }
+                } else {
                     risk.on_cached_fill(&cache.borrow(), e);
                 }
                 audit.record(AuditRecord::now(AuditEvent::OrderFilled {
@@ -152,11 +164,13 @@ fn subscribe_order_audit_and_equity(
                     last_px: e.last_px.to_string(),
                     liquidity: Some(format!("{:?}", e.liquidity_side).to_lowercase()),
                 }));
-                let c = ctx_fill.clone();
-                let ts = e.ts_event.as_u64() / 1_000_000;
-                tokio::task::spawn_local(async move {
-                    c.update_risk_equity(None, ts);
-                });
+                if !ctx_fill.live_execution_enabled {
+                    let c = ctx_fill.clone();
+                    let ts = e.ts_event.as_millis();
+                    tokio::task::spawn_local(async move {
+                        c.update_risk_equity(None, ts);
+                    });
+                }
             }
             OrderEventAny::Canceled(e) => {
                 risk.on_order_canceled(&e.client_order_id);

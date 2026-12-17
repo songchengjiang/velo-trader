@@ -355,3 +355,78 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
         "missing OrderFilled in {records:?}"
     );
 }
+
+#[test]
+fn paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order() {
+    use nautilus_common::msgbus;
+    use nautilus_model::{data::MarkPriceUpdate, enums::TradingState, types::Currency};
+    use velod::risk_guard::RiskLimitUpdate;
+
+    let _lock = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _node = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalSet::new().run_until(async {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-MARK"),
+            HyperliquidAdapter::venue_id(),
+            Money::new(100_000.0, Currency::USDC()),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.ctx
+            .risk_gate
+            .configure(
+                RiskLimitUpdate {
+                    max_daily_loss: Some(Decimal::TEN),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        host.ctx.risk_gate.on_equity_update(100_000.into());
+        host.run_hosted(move |ctx| async move {
+            let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            wait_for_quote(&ctx, id).await;
+            ctx.execute_manual_command(&Command::parse_repl("buy 0.01").unwrap(), Some("BTC"))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().positions_open_count(
+                    None,
+                    Some(&id),
+                    None,
+                    Some(&ctx.account_id),
+                    None,
+                ) == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert!(!ctx.risk_gate.is_paused());
+            let ts = get_atomic_clock_realtime().get_time_ns();
+            msgbus::publish_mark_price(
+                msgbus::switchboard::get_mark_price_topic(id),
+                &MarkPriceUpdate::new(id, Price::from("48000.0"), ts, ts),
+            );
+            // Synchronous assertion: neither an AccountState nor a second
+            // order may be needed for the two gates to close.
+            let status = ctx.risk_gate.status();
+            assert!(status.current_equity.unwrap() < Decimal::from(99_990));
+            assert!(status.paused);
+            assert_eq!(
+                ctx.risk_engine.borrow().trading_state(),
+                TradingState::Reducing
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}

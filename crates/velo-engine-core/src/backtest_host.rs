@@ -1124,10 +1124,12 @@ impl SimulationModule for PortfolioSampler {
             return Ok(());
         }
         match data {
-            Data::Quote(q) => self.risk_gate.on_quote(q),
+            Data::Quote(q) => {
+                self.risk_gate.on_quote(q);
+            }
             Data::MarkPrice(m) => {
                 self.risk_gate
-                    .on_mark(m.instrument_id, m.value.as_decimal(), m.ts_event.as_u64())
+                    .on_mark(m.instrument_id, m.value.as_decimal(), m.ts_event.as_u64());
             }
             _ => {}
         }

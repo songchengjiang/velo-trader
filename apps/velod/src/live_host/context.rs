@@ -258,14 +258,20 @@ impl LiveNodeContext {
                     .and_then(|a| a.balance(Some(Currency::USDC())).copied())
                     .map(|b| b.total.as_decimal())
             })?;
-        let unreal = self
-            .portfolio
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut p| p.unrealized_pnls(&self.primary_venue, None, None))
-            .and_then(|m| m.get(&Currency::USDC()).copied())
-            .map_or(Decimal::ZERO, |m| m.as_decimal());
-        Some(base + unreal)
+        if self.cache.borrow().positions_open_count(
+            Some(&self.primary_venue),
+            None,
+            None,
+            Some(&self.account_id),
+            None,
+        ) == 0
+        {
+            return Some(base);
+        }
+        // Missing portfolio data must not silently erase an unrealized loss.
+        let mut portfolio = self.portfolio.try_borrow_mut().ok()?;
+        let pnls = portfolio.unrealized_pnls(&self.primary_venue, Some(&self.account_id), None)?;
+        Some(base + pnls.get(&Currency::USDC())?.as_decimal())
     }
 
     pub(super) fn update_risk_equity(&self, state: Option<&AccountState>, event_ms: u64) {

@@ -314,6 +314,7 @@ pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
 }
 
 mod reserve;
+mod valuation;
 use reserve::OpenOrderReserve;
 
 /// Rebuildable projection of Cache, plus the session's equity watermarks.
@@ -332,6 +333,8 @@ struct ExposureView {
     strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
+    account_sample_ms: u64,
+    last_valuation_ms: u64,
     day_start_equity: Option<Decimal>,
     day_utc_index: Option<u64>,
     peak_equity: Option<Decimal>,
@@ -362,6 +365,7 @@ impl ExposureView {
         self.total_position_notional = (self.total_position_notional - prev).max(Decimal::ZERO);
         if new_signed_qty.is_zero() {
             self.net_position_qty.remove(&id);
+            self.position_mark_px.remove(&id);
             return;
         }
         self.net_position_qty.insert(id, new_signed_qty);
@@ -440,7 +444,6 @@ impl ExposureView {
             return false;
         }
         self.last_price_ns.insert(id, ts);
-        self.position_mark_px.insert(id, px);
         if let Some(qty) = qty {
             let value = qty.abs() * px;
             let prev = self.position_notional.insert(id, value).unwrap_or_default();
@@ -449,10 +452,14 @@ impl ExposureView {
         true
     }
 
-    fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) {
-        if self.mark_account(id, px, ts)
-            && let Some(owners) = self.holders.get(&id)
-        {
+    fn mark_market(&mut self, id: InstrumentId, px: Decimal, ts: u64) -> bool {
+        if !self.mark_account(id, px, ts) {
+            return false;
+        }
+        // Admission-only quotes may refresh exposure but cannot consume a
+        // price move before it is delivered to the equity sampler.
+        self.position_mark_px.insert(id, px);
+        if let Some(owners) = self.holders.get(&id) {
             for &sid in owners {
                 let key = (sid, id);
                 let value = self.strategy_pos_qty[&key].abs() * px;
@@ -463,6 +470,7 @@ impl ExposureView {
                 *self.strategy_total_pos_notional.entry(sid).or_default() += value - prev;
             }
         }
+        true
     }
 
     // A REST quote can be newer than the last market callback.
@@ -517,7 +525,7 @@ impl ExposureView {
     }
     fn clear_orders_and_positions(&mut self) {
         *self = Self {
-            position_mark_px: std::mem::take(&mut self.position_mark_px),
+            account_sample_ms: self.account_sample_ms,
             day_start_equity: self.day_start_equity,
             day_utc_index: self.day_utc_index,
             peak_equity: self.peak_equity,
@@ -1564,6 +1572,16 @@ impl VeloRiskGuard {
     /// OrderFilled. Refresh this instrument only, including zero after a close.
     /// A duplicate notification therefore cannot add the fill a second time.
     pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
+        self.project_fill(cache, fill, false);
+    }
+
+    /// Live account snapshots are absolute. Do not replay the previous account
+    /// value on a fill while waiting for the next private account update.
+    pub fn on_live_fill(&self, cache: &Cache, fill: &OrderFilled) -> bool {
+        self.project_fill(cache, fill, true)
+    }
+
+    fn project_fill(&self, cache: &Cache, fill: &OrderFilled, live: bool) -> bool {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
@@ -1589,6 +1607,7 @@ impl VeloRiskGuard {
             .get(&id)
             .copied()
             .unwrap_or_else(|| fill.last_px.as_decimal());
+        let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {
@@ -1600,14 +1619,20 @@ impl VeloRiskGuard {
         }
         view.refresh_ownership(id);
         self.signals.refresh_positions(view);
+        let halted =
+            live && matches!(
+                cache.instrument(&id),
+                Some(InstrumentAny::CryptoPerpetual(_))
+            ) && self.revalue_live_fill(&mut inner, fill, net - previous_net, px);
         let Some(order) = cache.order(cid) else {
-            return;
+            return halted;
         };
         if order.account_id() != Some(fill.account_id) || order.instrument_id() != id {
-            return;
+            return halted;
         }
         let leaves = order.leaves_qty().as_decimal();
-        let previous = view
+        let previous = inner
+            .ledger
             .reserve
             .open_order_notional
             .get(cid)
@@ -1619,6 +1644,7 @@ impl VeloRiskGuard {
             (previous - leaves).max(Decimal::ZERO),
             order.is_closed() || leaves.is_zero(),
         );
+        halted
     }
 
     // Offline reference used only by differential fixtures.
@@ -1780,55 +1806,6 @@ impl VeloRiskGuard {
         let next = ts_ns.saturating_add(1);
         if next > self.signals.simulation_ns.load(Ordering::Relaxed) {
             self.signals.simulation_ns.store(next, Ordering::Relaxed);
-        }
-    }
-    pub fn on_quote(&self, quote: &QuoteTick) {
-        if self.signals.has_positions.load(Ordering::Acquire)
-            && quote.bid_price.raw() > 0
-            && quote.ask_price >= quote.bid_price
-        {
-            self.on_mark(
-                quote.instrument_id,
-                (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO,
-                quote.ts_event.as_u64(),
-            );
-        }
-    }
-
-    pub fn on_mark(&self, id: InstrumentId, price: Decimal, ts_ns: u64) {
-        self.inner
-            .lock()
-            .unwrap()
-            .ledger
-            .mark_market(id, price, ts_ns);
-    }
-
-    pub fn on_equity_update(&self, equity: Decimal) {
-        self.update_equity_day(equity, utc_day_index());
-    }
-    pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
-        self.update_equity_day(equity, event_ms / 1000 / SECS_PER_DAY);
-    }
-    fn update_equity_day(&self, equity: Decimal, today: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.ledger.current_equity.is_some()
-            && inner.ledger.day_utc_index.is_some_and(|day| day > today)
-        {
-            return;
-        }
-        if inner.ledger.day_utc_index != Some(today) || inner.ledger.day_start_equity.is_none() {
-            (inner.ledger.day_utc_index, inner.ledger.day_start_equity) =
-                (Some(today), Some(equity));
-        }
-        inner.ledger.current_equity = Some(equity);
-        inner.ledger.peak_equity = Some(
-            inner
-                .ledger
-                .peak_equity
-                .map_or(equity, |prev| prev.max(equity)),
-        );
-        if !inner.paused() {
-            let _ = self.maybe_drawdown_halt(&mut inner);
         }
     }
     pub fn sync_from_snapshot(
