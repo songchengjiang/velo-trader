@@ -98,18 +98,12 @@ fn removed_flags_and_invalid_start_args_fail_before_touching_service() {
             &["--environment", "paper"],
             "velo start --environment paper",
         ),
-        (
-            &["--environment", "replay"],
-            "velo start --environment replay",
-        ),
+        (&["--environment", "replay"], "replay"),
         (
             &["start", "--live"],
             "--live requires --environment testnet or mainnet",
         ),
-        (
-            &["start", "--environment", "replay", "--live"],
-            "--live requires --environment testnet or mainnet",
-        ),
+        (&["start", "--environment", "replay", "--live"], "replay"),
         (
             &["start", "--environment", "testnet", "--offline", "--live"],
             "--offline",

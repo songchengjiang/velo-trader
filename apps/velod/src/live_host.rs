@@ -103,6 +103,7 @@ pub struct LiveNodeContext {
     pub market_gate: Option<OrderGate>,
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
+    paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
     execution_revision: Rc<std::cell::Cell<u64>>,

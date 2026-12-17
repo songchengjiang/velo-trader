@@ -22,7 +22,6 @@ pub enum Environment {
     Paper,
     Testnet,
     Mainnet,
-    Replay,
 }
 
 impl Environment {
@@ -31,7 +30,6 @@ impl Environment {
             Self::Paper => "paper",
             Self::Testnet => "testnet",
             Self::Mainnet => "mainnet",
-            Self::Replay => "replay",
         }
     }
 }
@@ -47,7 +45,6 @@ impl FromStr for Environment {
             "paper" => Ok(Self::Paper),
             "testnet" => Ok(Self::Testnet),
             "mainnet" => Ok(Self::Mainnet),
-            "replay" => Ok(Self::Replay),
             "backtest" => Err(UnknownEnvironment::BacktestRemoved),
             _ => Err(UnknownEnvironment::Unknown(input.to_owned())),
         }
@@ -60,7 +57,7 @@ pub enum UnknownEnvironment {
         "interactive backtest environment has been removed; use `velo backtest run ...` (or `velo-runner run ...`) for headless backtests"
     )]
     BacktestRemoved,
-    #[error("unknown environment {0:?}. Expected paper, testnet, mainnet, or replay")]
+    #[error("unknown environment {0:?}. Expected paper, testnet, or mainnet")]
     Unknown(String),
 }
 
@@ -124,7 +121,7 @@ impl DaemonInfo {
     #[must_use]
     pub const fn execution_mode(&self) -> DaemonExecutionMode {
         match self.environment {
-            Environment::Paper | Environment::Replay => DaemonExecutionMode::Simulated,
+            Environment::Paper => DaemonExecutionMode::Simulated,
             Environment::Testnet | Environment::Mainnet => {
                 if self.execute_enabled {
                     DaemonExecutionMode::Live
@@ -292,7 +289,6 @@ pub enum ExchangeResult {
     RecoveryStatus(RecoveryStatus),
     RiskStatus(RiskStatus),
     StrategyRuns(Vec<StrategyStatus>),
-    ReplayStatus(ReplayStatus),
     Order(OrderStatusReport),
     OrderBatch(OrderBatchResult),
     Amend(AmendResult),
@@ -327,43 +323,28 @@ pub struct BookSnapshotResult {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReplayState {
+pub enum BacktestState {
     #[default]
     Idle,
-    Ready,
     Running,
-    Paused,
     Stopped,
     Completed,
     Failed,
 }
 
-impl ReplayState {
+impl BacktestState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Ready => "ready",
             Self::Running => "running",
-            Self::Paused => "paused",
             Self::Stopped => "stopped",
             Self::Completed => "completed",
             Self::Failed => "failed",
         }
     }
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Running | Self::Paused)
+        matches!(self, Self::Running)
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReplayStatus {
-    pub state: ReplayState,
-    pub job_id: Option<u64>,
-    pub frames: u64,
-    pub time_ms: Option<u64>,
-    pub error: Option<String>,
-    pub configured_initial_balance: Option<Money>,
-    pub job_initial_balance: Option<Money>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -966,7 +947,6 @@ mod tests {
             (Environment::Paper, "paper"),
             (Environment::Testnet, "testnet"),
             (Environment::Mainnet, "mainnet"),
-            (Environment::Replay, "replay"),
         ] {
             assert_eq!(environment.to_string(), label);
             assert_eq!(label.parse::<Environment>(), Ok(environment));

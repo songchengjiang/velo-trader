@@ -1,8 +1,4 @@
 use super::*;
-use std::io::Write;
-
-const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";
-const ETH: &str = "ETH-USD-PERP.HYPERLIQUID";
 
 fn books(root: &Path, asset: &str, aliases: &[&str], rows: &[(i64, &str, &str)]) -> Value {
     let path = format!("{asset}.parquet");
@@ -17,187 +13,12 @@ fn books(root: &Path, asset: &str, aliases: &[&str], rows: &[(i64, &str, &str)])
     })
 }
 
-fn catalog(root: &Path, entries: &[Value]) -> String {
+fn catalog(root: &Path, entries: &[Value]) {
     fs::write(
         root.join("catalog.json"),
         json!({"version":1,"instruments":entries}).to_string(),
     )
     .unwrap();
-    format!("replay load '{}'", root.display())
-}
-
-fn window(daemon: &E2eDaemon) -> Child {
-    daemon
-        .cli_command(&["--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-fn send(daemon: &E2eDaemon, window: &mut Child, expr: &str, expected: &str) -> Value {
-    writeln!(window.stdin.as_mut().unwrap(), "{expr}").unwrap();
-    let reply = daemon.event(expected);
-    if expected == "command_error" {
-        reply["error"]["code"].clone()
-    } else {
-        reply["result"]["exchange"]["data"].clone()
-    }
-}
-
-fn close(mut child: Child, exit: i32) {
-    drop(child.stdin.take());
-    assert_eq!(child.wait().unwrap().code(), Some(exit));
-}
-
-fn start_and_pause(daemon: &E2eDaemon) -> Value {
-    daemon.cli("replay start");
-    let deadline = Instant::now() + WAIT;
-    while daemon.cli("replay status").1["result"]["exchange"]["data"]["frames"] == 0 {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let paused = daemon.cli("replay pause").1["result"]["exchange"]["data"].clone();
-    assert_eq!(paused["state"], "paused");
-    assert_eq!(paused["time_ms"], 1000);
-    paused
-}
-
-#[test]
-fn replay_stale_window_cannot_trade_after_removal_or_alias_reuse() {
-    let root = tempfile::tempdir().unwrap();
-    dataset(root.path(), &["BTC", "ETH"]);
-    let old = format!("replay load '{}'", root.path().display());
-    let replacement = tempfile::tempdir().unwrap();
-    let rows = [(1000, "49999", "50001"), (3000, "49999", "50001")];
-    let mut btc = books(replacement.path(), "BTC", &["BTC", ETH], &rows);
-    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root.path()), &[]);
-    daemon.cli(&old);
-    let mut first = window(&daemon);
-    let mut second = window(&daemon);
-    let a = |cli: &mut Child, expr: &str| send(&daemon, cli, expr, "command_result");
-    let reject = |cli: &mut Child, expr: &str| send(&daemon, cli, expr, "command_error");
-    assert_eq!(a(&mut first, "use ETH")["instrument"], ETH);
-    assert_eq!(a(&mut second, "use BTC")["instrument"], BTC);
-    for aliases in [
-        json!(["BTC", "XBT", ETH]),
-        json!(["BTC", "XBT"]),
-        json!(["BTC", "XBT", "ETH"]),
-    ] {
-        a(&mut second, &old);
-        a(&mut first, "use ETH");
-        btc["aliases"] = aliases;
-        let load = catalog(replacement.path(), std::slice::from_ref(&btc));
-        assert_eq!(a(&mut second, &load)["state"], "ready");
-        assert_eq!(reject(&mut first, "query instrument"), "unknown_instrument");
-        assert_eq!(
-            reject(&mut first, &format!("use {ETH}")),
-            "unknown_instrument"
-        );
-        assert_eq!(a(&mut second, "query instrument")["instrument"], BTC);
-        let paused = start_and_pause(&daemon);
-        assert_eq!(reject(&mut second, &old), "replay_already_running");
-        assert_eq!(a(&mut second, "replay status"), paused);
-        assert_eq!(reject(&mut first, "buy 0.01"), "unknown_instrument");
-        assert_eq!(reject(&mut first, "sell 0.01"), "unknown_instrument");
-        assert_eq!(a(&mut first, "query orders --symbol XBT"), json!([]));
-        assert_eq!(reject(&mut first, "query instrument"), "unknown_instrument");
-        a(&mut second, "replay resume");
-        let done = daemon.event("replay_finished");
-        assert_eq!(done["status"]["time_ms"], 3000);
-        assert_eq!(done["summary"]["fills_count"], 0);
-        for target in ["orders", "fills", "positions"] {
-            assert_eq!(a(&mut second, &format!("query {target}")), json!([]));
-        }
-        assert_eq!(a(&mut first, "use BTC")["instrument"], BTC);
-        assert_eq!(a(&mut first, "query instrument")["instrument"], BTC);
-        a(&mut second, &old);
-        a(&mut first, "use ETH");
-        a(&mut second, &load);
-        assert_eq!(reject(&mut first, "query instrument"), "unknown_instrument");
-        assert_eq!(
-            reject(&mut first, "use --clear\nquery instrument"),
-            "instrument_required"
-        );
-        assert_eq!(reject(&mut first, "buy 0.01"), "instrument_required");
-        assert_eq!(a(&mut first, "use XBT")["instrument"], BTC);
-    }
-    close(first, 1);
-    close(second, 1);
-    daemon.stop();
-}
-
-#[test]
-fn replay_rejected_catalog_preserves_canonical_windows_and_mounted_strategy() {
-    let old = tempfile::tempdir().unwrap();
-    let bad = tempfile::tempdir().unwrap();
-    let rows = [(1000, "49999", "50001"), (3000, "49999", "50001")];
-    let mut btc = books(old.path(), "BTC", &[], &rows);
-    let mut eth = books(
-        old.path(),
-        "ETH",
-        &[],
-        &[(1000, "2999", "3001"), (3000, "2999", "3001")],
-    );
-    let load = catalog(old.path(), &[btc.clone(), eth.clone()]);
-    fs::write(old.path().join("alpha.ts"), SOURCE).unwrap();
-    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(old.path()), &[]);
-    daemon.cli(&load);
-    let mut first = window(&daemon);
-    let mut second = window(&daemon);
-    let ok = |window: &mut Child, expr: &str| send(&daemon, window, expr, "command_result");
-    ok(&mut first, &format!("use {ETH}"));
-    ok(&mut second, &format!("use {BTC}"));
-    let mut swap = books(bad.path(), "BTC", &["BTC", ETH], &rows);
-    let attack = catalog(bad.path(), std::slice::from_ref(&swap));
-    daemon.cli(&attack);
-    for expr in ["query instrument", "buy 0.01"] {
-        assert_eq!(
-            send(&daemon, &mut first, expr, "command_error"),
-            "unknown_instrument"
-        );
-    }
-    assert_eq!(ok(&mut second, "query instrument")["instrument"], BTC);
-    assert_eq!(ok(&mut second, "query fills"), json!([]));
-    btc["aliases"] = json!(["BTC"]);
-    eth["aliases"] = json!(["ETH"]);
-    daemon.cli(&catalog(old.path(), &[btc, eth]));
-    let conflicting = books(bad.path(), "ETH", &["ETH"], &rows);
-    daemon.cli_error(
-        &catalog(bad.path(), &[swap.clone(), conflicting]),
-        "invalid_replay_input",
-    );
-    assert_eq!(ok(&mut first, "query instrument")["instrument"], ETH);
-    assert_eq!(ok(&mut second, "query instrument")["instrument"], BTC);
-    let run = ok(&mut first, "strat start alpha --symbol ETH")[0]["run_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let before = ok(&mut second, "replay status");
-    for aliases in [json!(["BTC"]), json!(["BTC", "BTC"]), json!(["BTC", ETH])] {
-        swap["aliases"] = aliases;
-        let invalid = catalog(bad.path(), std::slice::from_ref(&swap));
-        let start = Instant::now();
-        daemon.cli_error(&invalid, "invalid_replay_input");
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert_eq!(ok(&mut second, "replay status"), before);
-        assert_eq!(ok(&mut first, "query instrument")["instrument"], ETH);
-        assert_eq!(ok(&mut second, "query instrument")["instrument"], BTC);
-        let status = ok(&mut first, &format!("strat status {run}"));
-        assert_eq!(status[0]["instrument_id"], ETH);
-        assert_eq!(status[0]["state"], "running");
-    }
-    let paused = start_and_pause(&daemon);
-    daemon.cli_error(&attack, "replay_already_running");
-    assert_eq!(ok(&mut second, "replay status"), paused);
-    ok(&mut first, "replay resume");
-    assert_eq!(daemon.event("replay_finished")["summary"]["fills_count"], 1);
-    assert_eq!(ok(&mut first, "query fills")[0]["instrument_id"], ETH);
-    assert_eq!(ok(&mut second, "query fills"), json!([]));
-    close(first, 1);
-    close(second, 0);
-    daemon.stop();
 }
 
 fn run_file(root: &Path, from: u64, to: u64, warmup: u64, assets: &[&str]) -> PathBuf {
@@ -482,15 +303,6 @@ export default VeloStrategy({
             6900000000u64
         );
     }
-    let file = run_file(root, 6000, 8000, 1000, &["BTC"]);
-    let daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(root), &[]);
-    daemon.cli(&format!("replay load '{}'", file.display()));
-    daemon.cli("strat start alpha --symbol BTC");
-    daemon.cli("replay start");
-    let done = daemon.event("replay_finished");
-    assert_eq!(done["status"]["frames"], 2, "{done}");
-    assert_eq!(done["summary"]["fills_count"], 1, "{done}");
-    daemon.stop();
 
     fs::write(
         &path,

@@ -149,11 +149,14 @@ fn add_fixture_data_client(
     )
 }
 
+use velo_engine_core::backtest_host::funding::FundingWindow;
+
 fn add_paper_exec_client(
     builder: LiveNodeBuilder,
     venue: Venue,
     account_id: AccountId,
     initial_balance: Money,
+    funding: Option<(FundingWindow, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 ) -> anyhow::Result<LiveNodeBuilder> {
     let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
         starting_balances: vec![initial_balance],
@@ -167,6 +170,7 @@ fn add_paper_exec_client(
         Box::new(VeloPaperExecConfig {
             account_id,
             sim_venue,
+            funding,
         }),
     )
 }
@@ -240,6 +244,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         market_gate: args.market_gate,
         live_execution_enabled: args.live_execution_enabled,
         paper_manual_quotes: args.paper_manual_quotes,
+        paper_funding_unsettled: None,
         reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
         clock: kernel.clock(),
         execution_revision: Rc::default(),
@@ -363,6 +368,33 @@ impl LiveNodeHost {
         max_order_submit_rate: Option<&str>,
         max_order_modify_rate: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::build_paper_with_settlement(
+            trader_id,
+            venue,
+            initial_balance,
+            offline,
+            live_data_options,
+            max_order_notional,
+            max_market_exposure,
+            max_order_submit_rate,
+            max_order_modify_rate,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_paper_with_settlement(
+        trader_id: TraderId,
+        venue: Venue,
+        initial_balance: Money,
+        offline: bool,
+        live_data_options: Option<HyperliquidLiveOptions>,
+        max_order_notional: Option<Decimal>,
+        max_market_exposure: Option<Decimal>,
+        max_order_submit_rate: Option<&str>,
+        max_order_modify_rate: Option<&str>,
+        funding: Option<FundingWindow>,
+    ) -> anyhow::Result<Self> {
         let account_id = AccountId::from(format!("{venue}-PAPER-001").as_str());
         let submit_rate = resolve_submit_rate(max_order_submit_rate)?;
         let risk_gate = build_risk_gate(
@@ -415,8 +447,22 @@ impl LiveNodeHost {
             builder = reg.builder;
             (Some(reg.adapter), reg.market_gate)
         };
-        builder = add_paper_exec_client(builder, venue, account_id, initial_balance)?;
-        finalize_node(
+        let unsettled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        if let Some(window) = &funding {
+            let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ms();
+            anyhow::ensure!(
+                window.from_ms <= now && now < window.to_ms,
+                "Paper funding window does not cover startup"
+            );
+        }
+        builder = add_paper_exec_client(
+            builder,
+            venue,
+            account_id,
+            initial_balance,
+            funding.map(|w| (w, unsettled.clone())),
+        )?;
+        let mut host = finalize_node(
             builder,
             FinalizeArgs {
                 trader_id,
@@ -432,7 +478,9 @@ impl LiveNodeHost {
                 live_execution_enabled: false,
                 paper_manual_quotes: true,
             },
-        )
+        )?;
+        host.ctx.paper_funding_unsettled = Some(unsettled);
+        Ok(host)
     }
 
     #[doc(hidden)]
@@ -482,8 +530,13 @@ impl LiveNodeHost {
             fail_connect_error,
         )?;
         if connect_execution {
-            builder =
-                add_paper_exec_client(builder, venue, account_id, Money::from("100000 USDC"))?;
+            builder = add_paper_exec_client(
+                builder,
+                venue,
+                account_id,
+                Money::from("100000 USDC"),
+                None,
+            )?;
         }
         finalize_node(
             builder,

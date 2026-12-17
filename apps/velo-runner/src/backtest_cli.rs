@@ -24,7 +24,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use velo_command::{
     manifest::{FundingMode, RunFile},
-    protocol::{BacktestSummary, ReplayState},
+    protocol::{BacktestState, BacktestSummary},
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
@@ -532,7 +532,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         tokio::pin!(ctrl_c);
         while !matches!(
             status_rx.borrow().state,
-            ReplayState::Completed | ReplayState::Stopped | ReplayState::Failed
+            BacktestState::Completed | BacktestState::Stopped | BacktestState::Failed
         ) {
             tokio::select! {
                 _ = &mut ctrl_c => { stop_flag.store(true, Ordering::SeqCst); break; }
@@ -549,7 +549,7 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         .into_iter()
         .map(|rx| rx.borrow().clone())
         .collect();
-    let succeeded = final_status.state == ReplayState::Completed
+    let succeeded = final_status.state == BacktestState::Completed
         && !strategies.iter().any(|s| s.state == StrategyState::Faulted);
     let status_label = if succeeded { "completed" } else { "failed" };
 

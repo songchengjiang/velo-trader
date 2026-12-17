@@ -1,17 +1,16 @@
-//! Permanent manual trading strategy (`VELO-MANUAL-001`) hosted inside `LiveNode` / `BacktestEngine`.
+//! Permanent manual trading strategy (`VELO-MANUAL-001`) hosted inside Live and Paper nodes.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     rc::Rc,
 };
 
 use nautilus_common::actor::{DataActor, DataActorNative};
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4};
 use nautilus_model::{
-    data::OrderBookDeltas,
-    enums::{BookType, OrderStatus, OrderType, TimeInForce},
+    enums::{OrderStatus, OrderType, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
@@ -213,29 +212,9 @@ impl ManualDeskWaiters {
     }
 }
 
-enum Deferred {
-    Submit(Vec<OrderAny>, Option<PositionId>, Option<Params>, bool),
-    Cancel(ClientOrderId),
-    CancelAll,
-    Modify(
-        ClientOrderId,
-        Option<Quantity>,
-        Option<Price>,
-        Option<Price>,
-    ),
-}
-
-#[derive(Default)]
-struct ReplayQueue {
-    control_time: Rc<Cell<UnixNanos>>,
-    delays: crate::bridge::DispatchDelays,
-    pending: HashMap<InstrumentId, VecDeque<(u64, u64, Deferred)>>,
-}
-
 /// Permanent Nautilus [`Strategy`] handling manual CLI trading commands.
 pub struct VeloManualDesk {
     core: StrategyCore,
-    replay: Option<ReplayQueue>,
     waiters: ManualDeskWaiters,
     risk_gate: RiskAdmissionGate,
     paper_quote_instruments: HashSet<InstrumentId>,
@@ -260,40 +239,10 @@ impl VeloManualDesk {
         };
         Self {
             core: StrategyCore::new(config),
-            replay: None,
             waiters,
             risk_gate,
             paper_quote_instruments: HashSet::new(),
         }
-    }
-
-    pub(crate) fn with_replay(
-        mut self,
-        ids: impl Iterator<Item = InstrumentId>,
-        delays: crate::bridge::DispatchDelays,
-        control_time: Rc<Cell<UnixNanos>>,
-    ) -> Self {
-        self.replay = Some(ReplayQueue {
-            control_time,
-            delays,
-            pending: ids.map(|id| (id, VecDeque::new())).collect(),
-        });
-        self
-    }
-
-    fn enqueue(&mut self, id: InstrumentId, cmd: Deferred) -> anyhow::Result<()> {
-        let queue = self.replay.as_mut().unwrap();
-        let due = queue.delays.eligible(
-            queue.control_time.get().as_u64(),
-            matches!(cmd, Deferred::Submit(..)),
-        );
-        let pending = queue
-            .pending
-            .get_mut(&id)
-            .ok_or_else(|| anyhow::anyhow!("unknown replay target"))?;
-        let index = pending.partition_point(|(ts, ..)| *ts <= due);
-        pending.insert(index, (due, self.risk_gate.dispatch_epoch(), cmd));
-        Ok(())
     }
 
     fn fail_submitted(&self, cids: &[ClientOrderId], reason: &str) {
@@ -307,49 +256,6 @@ impl VeloManualDesk {
                 },
             );
         }
-    }
-
-    pub(crate) fn withdraw_replay_manual_orders(
-        &mut self,
-        id: InstrumentId,
-        matches: impl Fn(ClientOrderId) -> bool,
-    ) -> Vec<ClientOrderId> {
-        let mut withdrawn = Vec::new();
-        let Some(pending) = self.replay.as_mut().and_then(|q| q.pending.get_mut(&id)) else {
-            return withdrawn;
-        };
-        pending.retain_mut(|(_, _, command)| {
-            let Deferred::Submit(orders, ..) = command else {
-                return true;
-            };
-            // Keep an unsent bracket atomic so we never dispatch dangling OTO/OCO links.
-            let cancel_group = orders.iter().any(|o| {
-                matches(o.client_order_id())
-                    && (o.parent_order_id().is_some() || o.linked_order_ids().is_some())
-            });
-            orders.retain(|o| {
-                let cid = o.client_order_id();
-                if cancel_group || matches(cid) {
-                    withdrawn.push(cid);
-                    false
-                } else {
-                    true
-                }
-            });
-            !orders.is_empty()
-        });
-        for &cid in &withdrawn {
-            self.cleanup_terminal(&cid);
-            self.waiters.resolve_order(
-                &cid,
-                ManualOrderAck::Canceled {
-                    client_order_id: cid,
-                    venue_order_id: None,
-                    report: None,
-                },
-            );
-        }
-        withdrawn
     }
 
     pub fn pin_paper_quotes(&mut self, instrument_id: InstrumentId) {
@@ -367,13 +273,6 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualOrderAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.register_order(cid);
-        if self.replay.is_some() {
-            self.enqueue(
-                order.instrument_id(),
-                Deferred::Submit(vec![order], position_id, params, false),
-            )?;
-            return Ok(rx);
-        }
         if let Err(err) = Strategy::submit_order(self, order, position_id, client_id, params) {
             self.fail_submitted(&[cid], &err.to_string());
             return Err(err);
@@ -393,18 +292,6 @@ impl VeloManualDesk {
             .iter()
             .map(|&cid| (cid, self.waiters.register_order(cid)))
             .collect();
-        if self.replay.is_some() {
-            let id = orders
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("empty manual list"))?
-                .instrument_id();
-            anyhow::ensure!(
-                orders.iter().all(|o| o.instrument_id() == id),
-                "mixed manual list"
-            );
-            self.enqueue(id, Deferred::Submit(orders, position_id, params, true))?;
-            return Ok(receivers);
-        }
         if let Err(err) = Strategy::submit_order_list(self, orders, position_id, client_id, params)
         {
             self.fail_submitted(&cids, &err.to_string());
@@ -420,10 +307,6 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.register_cancel(cid);
-        if self.replay.is_some() {
-            self.enqueue(order.instrument_id(), Deferred::Cancel(cid))?;
-            return Ok(rx);
-        }
         Strategy::cancel_order(self, cid, client_id, None)?;
         Ok(rx)
     }
@@ -433,9 +316,6 @@ impl VeloManualDesk {
         instrument_id: InstrumentId,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        if self.replay.is_some() {
-            return self.enqueue(instrument_id, Deferred::CancelAll);
-        }
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, false, None)
     }
 
@@ -449,13 +329,6 @@ impl VeloManualDesk {
     ) -> anyhow::Result<oneshot::Receiver<ManualActionAck>> {
         let cid = order.client_order_id();
         let rx = self.waiters.try_register_modify(cid)?;
-        if self.replay.is_some() {
-            self.enqueue(
-                order.instrument_id(),
-                Deferred::Modify(cid, quantity, price, trigger_price),
-            )?;
-            return Ok(rx);
-        }
         if let Err(err) =
             Strategy::modify_order(self, cid, quantity, price, trigger_price, client_id, None)
         {
@@ -486,93 +359,7 @@ impl VeloManualDesk {
 }
 
 impl DataActor for VeloManualDesk {
-    fn on_start(&mut self) -> anyhow::Result<()> {
-        if let Some(queue) = &self.replay {
-            for id in queue.pending.keys().copied().collect::<Vec<_>>() {
-                self.subscribe_book_deltas(id, BookType::L2_MBP, None, None, false, None);
-            }
-        }
-        Ok(())
-    }
-
-    fn on_book_deltas(&mut self, book: &OrderBookDeltas) -> anyhow::Result<()> {
-        let id = book.instrument_id;
-        let Some(pending) = self.replay.as_mut().and_then(|q| q.pending.get_mut(&id)) else {
-            return Ok(());
-        };
-        let mut due = Vec::new();
-        while pending
-            .front()
-            .is_some_and(|(ts, ..)| *ts <= book.ts_event.as_u64())
-        {
-            due.push(pending.pop_front().unwrap());
-        }
-        for (_, epoch, cmd) in due {
-            match cmd {
-                Deferred::Submit(mut orders, pos, params, list) => {
-                    let ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
-                    if orders.iter().any(|o| {
-                        !o.is_reduce_only()
-                            && !self.risk_gate.can_dispatch(&o.client_order_id(), epoch)
-                    }) {
-                        self.fail_submitted(&ids, "Order no longer allowed at dispatch");
-                        continue;
-                    }
-                    let result = if list {
-                        Strategy::submit_order_list(self, orders, pos, None, params)
-                    } else {
-                        Strategy::submit_order(self, orders.pop().unwrap(), pos, None, params)
-                    };
-                    if let Err(e) = result {
-                        self.fail_submitted(&ids, &e.to_string());
-                    }
-                }
-                Deferred::Cancel(cid) => {
-                    if let Err(e) = Strategy::cancel_order(self, cid, None, None) {
-                        self.waiters
-                            .resolve_cancel(&cid, ManualActionAck::Rejected(e.to_string()));
-                    }
-                }
-                Deferred::CancelAll => {
-                    Strategy::cancel_all_orders(self, id, None, None, false, None)?
-                }
-                Deferred::Modify(cid, qty, price, trigger_price) => {
-                    if !self.risk_gate.can_dispatch(&cid, epoch) {
-                        self.risk_gate.withdraw_queued_amend(&cid);
-                        self.waiters.resolve_modify(
-                            &cid,
-                            ManualActionAck::Rejected("Order no longer allowed at dispatch".into()),
-                        );
-                        continue;
-                    }
-                    if let Err(e) =
-                        Strategy::modify_order(self, cid, qty, price, trigger_price, None, None)
-                    {
-                        self.risk_gate.withdraw_queued_amend(&cid);
-                        self.waiters
-                            .resolve_modify(&cid, ManualActionAck::Rejected(e.to_string()));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        if let Some(q) = self.replay.take() {
-            for (id, commands) in q.pending {
-                self.unsubscribe_book_deltas(id, None, None);
-                for (_, _, cmd) in commands {
-                    if let Deferred::Modify(cid, ..) = cmd {
-                        self.risk_gate.withdraw_queued_amend(&cid);
-                    } else if let Deferred::Submit(orders, ..) = cmd {
-                        for order in orders {
-                            self.risk_gate.release(&order.client_order_id());
-                        }
-                    }
-                }
-            }
-        }
         for id in std::mem::take(&mut self.paper_quote_instruments) {
             self.unsubscribe_quotes(id, None, None);
         }

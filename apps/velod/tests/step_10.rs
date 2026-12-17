@@ -1,4 +1,4 @@
-//! End-to-end acceptance test covering `velod` (Paper & Replay) + `velo` CLI + typed `Command` IPC v8.0.
+//! End-to-end acceptance test covering `velod` (Paper) + `velo` CLI + typed `Command` IPC v8.0.
 
 use std::{
     fs::File,
@@ -15,160 +15,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use parquet::arrow::ArrowWriter;
 
-fn write_l2_fixture(path: &Path) {
-    let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
-        vec![
-            Field::new("px", DataType::Utf8, false),
-            Field::new("sz", DataType::Utf8, false),
-            Field::new("n", DataType::Int32, false),
-        ],
-        6,
-    )));
-    for _ in 0..3 {
-        for price in ["50000.0", "50001.0"] {
-            let side = levels.values();
-            let level = side.values();
-            level
-                .field_builder::<StringBuilder>(0)
-                .unwrap()
-                .append_value(price);
-            level
-                .field_builder::<StringBuilder>(1)
-                .unwrap()
-                .append_value("2.00000");
-            level
-                .field_builder::<Int32Builder>(2)
-                .unwrap()
-                .append_value(1);
-            level.append(true);
-            side.append(true);
-        }
-        levels.append(true);
-    }
-    let batch = RecordBatch::try_from_iter([
-        (
-            "time",
-            Arc::new(Int64Array::from(vec![1000, 1100, 1200])) as _,
-        ),
-        ("levels", Arc::new(levels.finish()) as _),
-    ])
-    .unwrap();
-    let mut writer =
-        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-}
-
 #[test]
-fn e2e_velod_paper_and_replay_typed_command_flow() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ns = format!("step10-e2e-{}", std::process::id());
-    let data_dir = tmp.path().join("data");
-    let velod_bin = env!("CARGO_BIN_EXE_velod");
-
-    let mut child = Command::new(velod_bin)
-        .args(["--environment", "replay"])
-        .env("VELO_IPC_NAMESPACE", &ns)
-        .env("VELO_DATA_DIR", &data_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let parquet = tmp.path().join("btc_l2.parquet");
-    write_l2_fixture(&parquet);
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let endpoint = velo_command::ipc::Endpoint::with_namespace(
-            velo_command::protocol::Environment::Replay,
-            &ns,
-        )
-        .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut conn = loop {
-            if let Ok(c) = velo_command::ipc::connect(&endpoint).await {
-                break c;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "velod replay did not bind"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-
-        // Reuse ONE persistent IPC v8.0 connection for DaemonInfo + Replay Load + Start + Status + Shutdown!
-        velo_command::ipc::write_frame(
-            &mut conn,
-            &velo_command::protocol::IpcRequest::Control(
-                velo_command::protocol::ControlRequest::DaemonInfo,
-            ),
-        )
-        .await
-        .unwrap();
-        let info: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            info,
-            velo_command::protocol::Reply::DaemonInfo { .. }
-        ));
-
-        for line in [
-            format!(
-                "replay load \"{}\" --from 1000 --to 2000 --speed 100",
-                parquet.display()
-            ),
-            "replay start".to_owned(),
-            "query risk".to_owned(),
-        ] {
-            let cmd = velo_command::command::Command::parse_repl(&line).unwrap();
-            velo_command::ipc::write_frame(
-                &mut conn,
-                &velo_command::protocol::IpcRequest::Command(velo_command::protocol::Request {
-                    command: cmd,
-                    instrument: None,
-                    workdir: None,
-                }),
-            )
-            .await
-            .unwrap();
-            let reply: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                matches!(reply, velo_command::protocol::Reply::CommandResult { .. }),
-                "command {line:?} failed: {reply:?}"
-            );
-        }
-
-        velo_command::ipc::write_frame(
-            &mut conn,
-            &velo_command::protocol::IpcRequest::Control(
-                velo_command::protocol::ControlRequest::Shutdown,
-            ),
-        )
-        .await
-        .unwrap();
-        let ack: velo_command::protocol::Reply = velo_command::ipc::read_frame(&mut conn)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(ack, velo_command::protocol::Reply::ShutdownAck));
-    });
-
-    let status = child.wait().unwrap();
-    assert!(status.success(), "velod exited with {status:?}");
-}
-
-#[test]
-fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
+fn e2e_backtest_charges_hourly_funding_once() {
     use arrow_array::ArrayRef;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -295,213 +143,60 @@ fn e2e_replay_live_parity_amend_book_query_nuke_and_hourly_funding() {
     )
     .unwrap();
 
-    let ns = format!("step10-replay-parity-{}", std::process::id());
-    let data_dir = tmp.path().join("data");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_velod"))
-        .args(["--environment", "replay"])
-        .env("VELO_IPC_NAMESPACE", &ns)
-        .env("VELO_DATA_DIR", &data_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let strategy = tmp.path().join("funding.ts");
+    std::fs::write(
+        &strategy,
+        r#"
+        import { VeloStrategy } from "@velo/strategy-sdk";
+        export default VeloStrategy({
+            on_start(ctx) { ctx.trade.limit({side:"BUY",amount:"0.1",price:"50001.0",tif:"gtc"}); }
+        });
+    "#,
+    )
+    .unwrap();
+    let cli = Path::new(env!("CARGO_BIN_EXE_velod"))
+        .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(cli)
+        .args([
+            "bt",
+            "run",
+            "--data-dir",
+            cat_dir.to_str().unwrap(),
+            "--symbols",
+            "BTC",
+            "--from",
+            "3599000",
+            "--to",
+            "3604000",
+            "--balance",
+            "100000",
+            "--strategy",
+            strategy.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
         .unwrap();
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let ep = velo_command::ipc::Endpoint::with_namespace(
-            velo_command::protocol::Environment::Replay,
-            &ns,
-        )
-        .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut conn = loop {
-            if let Ok(c) = velo_command::ipc::connect(&ep).await {
-                break c;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-
-        async fn send_cmd<S>(conn: &mut S, line: &str) -> velo_command::protocol::Reply
-        where
-            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-        {
-            let cmd = velo_command::command::Command::parse_repl(line).unwrap();
-            velo_command::ipc::write_frame(
-                conn,
-                &velo_command::protocol::IpcRequest::Command(velo_command::protocol::Request {
-                    command: cmd,
-                    instrument: Some("BTC-USD-PERP.HYPERLIQUID".to_owned()),
-                    workdir: None,
-                }),
-            )
-            .await
-            .unwrap();
-            velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(conn)
-                .await
-                .unwrap()
-                .unwrap()
-        }
-
-        let load_cmd = format!(
-            "replay load \"{}\" --from 3599000 --to 3604000 --speed 2",
-            cat_dir.display()
-        );
-        assert!(matches!(
-            send_cmd(&mut conn, &load_cmd).await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-        assert!(matches!(
-            send_cmd(&mut conn, "replay start").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-
-        // Wait until first frame arrives so live Cache has L2 book, then pause.
-        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let velo_command::protocol::Reply::CommandResult { result, .. } =
-                send_cmd(&mut conn, "replay status").await
-                && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) =
-                    result.exchange
-                && st.frames >= 1
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < wait_deadline);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(matches!(
-            send_cmd(&mut conn, "replay pause").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-
-        // 1. Live Cache query for L2 book (zero per-frame snapshot).
-        let book_reply = send_cmd(&mut conn, "query book").await;
-        match book_reply {
-            velo_command::protocol::Reply::CommandResult { result, .. } => {
-                assert!(matches!(
-                    result.exchange,
-                    Some(velo_command::protocol::ExchangeResult::Book(ref b))
-                        if !b.bids.is_empty() && !b.asks.is_empty()
-                ));
-            }
-            other => panic!("expected live book query result, got {other:?}"),
-        }
-
-        let read_usdc_total = |reply: velo_command::protocol::Reply| match reply {
-            velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                Some(velo_command::protocol::ExchangeResult::Account(acc)) => {
-                    acc.balances[0].total.as_decimal()
-                }
-                other => panic!("expected Account balance, got {other:?}"),
-            },
-            other => panic!("query balance failed: {other:?}"),
-        };
-
-        // 2. Submit resting limit order and open 0.1 BTC long position before 3_600_000 funding boundary.
-        let order_reply = send_cmd(&mut conn, "limit buy 0.01000 49000").await;
-        let cid = match order_reply {
-            velo_command::protocol::Reply::CommandResult { result, .. } => match result.exchange {
-                Some(velo_command::protocol::ExchangeResult::Order(o)) => {
-                    o.client_order_id.unwrap().to_string()
-                }
-                other => panic!("expected Order, got {other:?}"),
-            },
-            other => panic!("limit order failed: {other:?}"),
-        };
-        assert!(matches!(
-            send_cmd(&mut conn, "buy 0.10000").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-        let bal_before_funding = read_usdc_total(send_cmd(&mut conn, "query balance").await);
-
-        assert!(matches!(
-            send_cmd(&mut conn, "replay resume").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-        // Wait until replay crosses the 3_600_000 hourly funding boundary (frames >= 5) while holding 0.1 BTC long!
-        let cross_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let velo_command::protocol::Reply::CommandResult { result, .. } =
-                send_cmd(&mut conn, "replay status").await
-                && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) =
-                    result.exchange
-                && st.frames >= 5
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < cross_deadline, "replay did not cross funding boundary");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(matches!(
-            send_cmd(&mut conn, "replay pause").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-
-        // Verify hourly FundingClock debited 0.1 BTC * 50000 * 0.001 = 5.0 USDC on live account balance!
-        let bal_after_funding = read_usdc_total(send_cmd(&mut conn, "query balance").await);
-        assert!(
-            bal_after_funding < bal_before_funding,
-            "expected hourly funding debit across 3_600_000 boundary: before={bal_before_funding}, after={bal_after_funding}"
-        );
-
-        // Amend resting limit order price from 49000 -> 49100 during live Replay!
-        let amend_reply = send_cmd(&mut conn, &format!("amend {cid} --price 49100")).await;
-        assert!(
-            matches!(amend_reply, velo_command::protocol::Reply::CommandResult { .. }),
-            "replay amend failed: {amend_reply:?}"
-        );
-
-        // Nuke cancels resting limit order, flattens position, and latches risk gate in Replay!
-        let nuke_reply = send_cmd(&mut conn, "nuke").await;
-        assert!(
-            matches!(
-                nuke_reply,
-                velo_command::protocol::Reply::CommandResult { .. }
-            ),
-            "replay nuke failed: {nuke_reply:?}"
-        );
-
-        // Resume to end so Replay completes cleanly!
-        assert!(matches!(
-            send_cmd(&mut conn, "replay resume").await,
-            velo_command::protocol::Reply::CommandResult { .. }
-        ));
-        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let velo_command::protocol::Reply::CommandResult { result, .. } =
-                send_cmd(&mut conn, "replay status").await
-                && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) =
-                    result.exchange
-                && st.state == velo_command::protocol::ReplayState::Completed
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < done_deadline, "replay did not complete");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        velo_command::ipc::write_frame(
-            &mut conn,
-            &velo_command::protocol::IpcRequest::Control(
-                velo_command::protocol::ControlRequest::Shutdown,
-            ),
-        )
-        .await
-        .unwrap();
-        let _ = velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
-    });
-
-    let status = child.wait().unwrap();
-    assert!(status.success(), "velod replay exited with {status:?}");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["fill_count"], 1, "{report}");
+    let amount = &report["summary"]["funding_cashflow"];
+    assert_eq!(
+        amount
+            .as_str()
+            .unwrap_or(&amount.to_string())
+            .parse::<f64>()
+            .unwrap(),
+        -5.0,
+        "{report}"
+    );
 }
 
 #[test]
-fn e2e_multi_instrument_hft_ts_strategy_isomorphic_across_paper_backtest_and_replay() {
+fn e2e_multi_instrument_hft_ts_strategy_isomorphic_across_paper_and_backtest() {
     use arrow_array::ArrayRef;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -910,114 +605,6 @@ export default VeloStrategy({
                 other => panic!("paper strat stop failed: {other:?}"),
             };
             assert_summary_line("paper", &logs);
-
-            velo_command::ipc::write_frame(
-                &mut conn,
-                &velo_command::protocol::IpcRequest::Control(
-                    velo_command::protocol::ControlRequest::Shutdown,
-                ),
-            )
-            .await
-            .unwrap();
-            let _ =
-                velo_command::ipc::read_frame::<_, velo_command::protocol::Reply>(&mut conn).await;
-            assert!(child.wait().unwrap().success());
-        }
-
-        // 3. REPLAY mode (`velod --environment replay` + `velo-runner` subprocess over Catalog v1).
-        {
-            let ns = format!("step10-iso-replay-{}", std::process::id());
-            let data_dir = tmp.path().join("replay-data");
-            let mut child = Command::new(env!("CARGO_BIN_EXE_velod"))
-                .args(["--environment", "replay"])
-                .env("VELO_IPC_NAMESPACE", &ns)
-                .env("VELO_DATA_DIR", &data_dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-
-            let ep = velo_command::ipc::Endpoint::with_namespace(
-                velo_command::protocol::Environment::Replay,
-                &ns,
-            )
-            .unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            let mut conn = loop {
-                if let Ok(c) = velo_command::ipc::connect(&ep).await {
-                    break c;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "replay velod did not bind"
-                );
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            };
-
-            let load_cmd = format!(
-                "replay load \"{}\" --from 3599500 --to 3601000 --speed 100",
-                cat_dir.display()
-            );
-            assert!(matches!(
-                send_req(&mut conn, &load_cmd, Some(workdir.clone())).await,
-                velo_command::protocol::Reply::CommandResult { .. }
-            ));
-            let start_rep = send_req(
-                &mut conn,
-                "strat start mm_isomorphic --bind leg_a=BTC,leg_b=ETH",
-                Some(workdir.clone()),
-            )
-            .await;
-            let run_id = match start_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => {
-                    match result.exchange {
-                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
-                            runs.remove(0).run_id
-                        }
-                        other => panic!("replay strat start unexpected exchange: {other:?}"),
-                    }
-                }
-                other => panic!("replay strat start failed: {other:?}"),
-            };
-            assert!(matches!(
-                send_req(&mut conn, "replay start", Some(workdir.clone())).await,
-                velo_command::protocol::Reply::CommandResult { .. }
-            ));
-            let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                if let velo_command::protocol::Reply::CommandResult { result, .. } =
-                    send_req(&mut conn, "replay status", Some(workdir.clone())).await
-                    && let Some(velo_command::protocol::ExchangeResult::ReplayStatus(st)) =
-                        result.exchange
-                    && st.state == velo_command::protocol::ReplayState::Completed
-                {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < done_deadline,
-                    "replay did not finish"
-                );
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            let status_rep = send_req(
-                &mut conn,
-                &format!("strat status {run_id}"),
-                Some(workdir.clone()),
-            )
-            .await;
-            let logs = match status_rep {
-                velo_command::protocol::Reply::CommandResult { result, .. } => {
-                    match result.exchange {
-                        Some(velo_command::protocol::ExchangeResult::StrategyRuns(mut runs)) => {
-                            runs.remove(0).recent_logs
-                        }
-                        other => panic!("replay strat status unexpected exchange: {other:?}"),
-                    }
-                }
-                other => panic!("replay strat status failed: {other:?}"),
-            };
-            assert_summary_line("replay", &logs);
 
             velo_command::ipc::write_frame(
                 &mut conn,

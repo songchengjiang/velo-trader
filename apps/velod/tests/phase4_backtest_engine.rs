@@ -15,7 +15,6 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use arrow_array::{
@@ -35,8 +34,7 @@ use parquet::arrow::ArrowWriter;
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 use velo_command::{
-    command::Command,
-    protocol::{BacktestSummary, ExchangeResult, ReplayState},
+    protocol::{BacktestState, BacktestSummary},
     strategy::StrategyExecutionEvent,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
@@ -385,7 +383,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
     let final_status = handle.wait_blocking();
     assert_eq!(
         final_status.state,
-        ReplayState::Completed,
+        BacktestState::Completed,
         "Backtest failed: {:?}",
         final_status.error
     );
@@ -574,91 +572,8 @@ fn run_drawdown_fixture(
     )
     .unwrap();
     let status = handle.wait_blocking();
-    assert_eq!(status.state, ReplayState::Completed, "{status:?}");
+    assert_eq!(status.state, BacktestState::Completed, "{status:?}");
     status.summary.unwrap()
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn replay_mode_supports_speed_pause_resume_and_interactive_manual_order() {
-    let dir = TempDir::new().unwrap();
-    // 5 frames spaced 100ms apart at speed 1x => ~400ms total playback window
-    let parquet = write_l2_parquet(
-        dir.path(),
-        "replay_l2.parquet",
-        &[
-            (1000, "50000.0", "50001.0"),
-            (1100, "50005.0", "50006.0"),
-            (1200, "50010.0", "50011.0"),
-            (1300, "50015.0", "50016.0"),
-            (1400, "50020.0", "50021.0"),
-        ],
-    );
-
-    let decoder = HyperliquidL2ParquetDecoder::default_btc_perp().unwrap();
-
-    let mut handle = velod::engine_adapters::spawn_backtest_host(
-        decoder,
-        BacktestRunConfig {
-            job_id: 2,
-            trader_id: TraderId::from("TRADER-001"),
-            venue: Venue::from("HYPERLIQUID"),
-            parquet_path: parquet,
-            from_ms: 1000,
-            to_ms: 2000,
-            initial_balance: Money::new(100_000.0, Currency::USDC()),
-            latency_ms: 0,
-            mode: BacktestRunMode::Replay {
-                speed: Decimal::ONE,
-            },
-            risk_gate: RiskAdmissionGate::in_memory(),
-            strategies: vec![],
-        },
-    )
-    .unwrap();
-
-    // Wait for first frame to process so a quote is cached
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while handle.replay_status().frames == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("Replay did not process frame 0");
-
-    // Pause replay
-    let paused = handle.pause().await.unwrap();
-    assert_eq!(paused.state, ReplayState::Paused);
-    let frames_at_pause = paused.frames;
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(
-        handle.replay_status().frames,
-        frames_at_pause,
-        "Replay must not advance frames while paused"
-    );
-
-    // Insert interactive manual market buy order while paused!
-    let buy_cmd = Command::parse_repl("buy 0.1").unwrap();
-    let buy_res = handle
-        .execute_manual_command(buy_cmd, Some("BTC".to_owned()))
-        .await
-        .unwrap();
-    assert!(matches!(buy_res.exchange, Some(ExchangeResult::Order(_))));
-
-    // Resume replay and wait for completion
-    let resumed = handle.resume().await.unwrap();
-    assert_eq!(resumed.state, ReplayState::Running);
-
-    let final_status =
-        tokio::task::spawn_blocking(move || (handle.wait_blocking(), handle.snapshot()))
-            .await
-            .unwrap();
-    assert_eq!(final_status.0.state, ReplayState::Completed);
-    assert_eq!(final_status.0.frames, 5);
-    assert!(
-        !final_status.1.fills.is_empty(),
-        "Interactive manual order inserted during replay must match and fill in BacktestEngine"
-    );
-    assert_eq!(final_status.1.positions.len(), 1);
 }
 
 #[test]
@@ -809,7 +724,7 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
     let status = handle.wait_blocking();
     assert_eq!(
         status.state,
-        ReplayState::Completed,
+        BacktestState::Completed,
         "Backtest failed: {:?}",
         status.error
     );
@@ -952,7 +867,7 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
     let status = handle.wait_blocking();
     assert_eq!(
         status.state,
-        ReplayState::Completed,
+        BacktestState::Completed,
         "Backtest failed: {:?}",
         status.error
     );

@@ -143,17 +143,37 @@ impl Journal {
     }
 }
 
-pub(super) struct FundingClock {
+/// Verified, finite interval. Market notifications alone never authorize a debit.
+#[derive(Clone, Debug)]
+pub struct FundingWindow {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub plan: FundingPlan,
+}
+
+type FundingNotice = (u64, InstrumentId, Option<Decimal>, Option<Decimal>);
+type FundingEntry = (InstrumentId, Option<String>, Decimal, Value);
+struct PendingFunding {
+    ts: UnixNanos,
+    amount: Money,
+    entries: Vec<FundingEntry>,
+}
+
+pub struct FundingClock {
     venue: Venue,
     cache: Rc<RefCell<Cache>>,
     plan: FundingPlan,
     instruments: Vec<InstrumentId>,
     next_ms: Cell<u64>,
-    emitted_mf_ms: Cell<Option<u64>>,
+    notifications: Vec<FundingNotice>,
+    emitted: Cell<usize>,
+    pending: RefCell<Vec<PendingFunding>>,
+    failed: Cell<bool>,
+    account: Option<AccountId>,
     end_ms: u64,
     pub disabled: bool,
     pub total: Cell<Decimal>,
-    pub journal: Rc<RefCell<Journal>>,
+    pub(super) journal: Rc<RefCell<Journal>>,
 }
 
 impl FundingClock {
@@ -162,53 +182,116 @@ impl FundingClock {
         cfg: &BacktestRunConfig,
         source: &dyn BacktestDataSource,
     ) -> Result<Self> {
-        let plan = match cfg.mode {
-            BacktestRunMode::Batch { .. } => source.funding()?,
-            BacktestRunMode::Replay { .. } => source.funding()?.filter(|p| !p.is_empty()),
-        };
-        let mut instruments: Vec<_> = source.instruments().iter().map(Instrument::id).collect();
-        instruments.sort_unstable_by_key(ToString::to_string);
-        instruments.dedup();
-        let end_ms = if plan.is_some() { cfg.to_ms } else { 0 };
-        Ok(Self {
-            disabled: matches!(cfg.mode, BacktestRunMode::Batch { .. }) && plan.is_none(),
-            venue: cfg.venue,
-            cache: engine.kernel().cache.clone(),
-            plan: plan.unwrap_or_default(),
+        let plan = source.funding()?;
+        let instruments = source.instruments().iter().map(Instrument::id).collect();
+        Ok(Self::for_window(
+            engine.kernel().cache.clone(),
+            cfg.venue,
+            None,
             instruments,
-            next_ms: Cell::new(cfg.from_ms),
-            emitted_mf_ms: Cell::new(None),
-            end_ms,
-            total: Cell::new(Decimal::ZERO),
-            journal: Rc::default(),
-        })
+            cfg.from_ms,
+            cfg.to_ms,
+            plan,
+        ))
     }
 
-    /// Publishes historical mark-price & funding-rate updates from the `FundingPlan`
-    /// onto Nautilus `msgbus` so strategies subscribed to `on_mark_funding` work identically
-    /// in Backtest, Replay, Paper, and Live.
+    pub fn paper(
+        cache: Rc<RefCell<Cache>>,
+        venue: Venue,
+        account: AccountId,
+        window: FundingWindow,
+    ) -> Result<Self> {
+        ensure!(
+            window.from_ms < window.to_ms && !window.plan.is_empty(),
+            "Missing paper funding settlement window"
+        );
+        ensure!(
+            window.to_ms <= u64::MAX / 1_000_000,
+            "Paper funding window overflows nanoseconds"
+        );
+        Ok(Self::for_window(
+            cache,
+            venue,
+            Some(account),
+            vec![],
+            window.from_ms,
+            window.to_ms,
+            Some(window.plan),
+        ))
+    }
+
+    fn for_window(
+        cache: Rc<RefCell<Cache>>,
+        venue: Venue,
+        account: Option<AccountId>,
+        mut instruments: Vec<InstrumentId>,
+        from_ms: u64,
+        to_ms: u64,
+        plan: Option<FundingPlan>,
+    ) -> Self {
+        instruments.sort_unstable();
+        instruments.dedup();
+        let disabled = plan.is_none();
+        let plan = plan.unwrap_or_default();
+        let mut notifications: Vec<_> = plan
+            .periods
+            .iter()
+            .filter(|((_, id), row)| account.is_none() && id.venue == venue && row.event_ms < to_ms)
+            .map(|(&(_, id), row)| (row.event_ms, id, row.oracle_price, row.hourly_rate))
+            .collect();
+        notifications.sort_unstable_by_key(|&(ts, id, ..)| (ts, id));
+        Self {
+            venue,
+            cache,
+            plan,
+            instruments,
+            account,
+            disabled,
+            notifications,
+            next_ms: Cell::new(from_ms),
+            emitted: Cell::new(0),
+            pending: RefCell::default(),
+            failed: Cell::new(false),
+            end_ms: if disabled { 0 } else { to_ms },
+            total: Cell::new(Decimal::ZERO),
+            journal: Rc::default(),
+        }
+    }
+
+    /// Wake for an official event, a missing-evidence boundary, or expiry.
+    pub fn next_wakeup_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.failed.get() || now_ms >= self.end_ms {
+            return None;
+        }
+        let period = now_ms / HOUR_MS * HOUR_MS;
+        let due = self
+            .plan
+            .event_time(self.venue, period)
+            .filter(|t| *t > now_ms)
+            .unwrap_or_else(|| period.saturating_add(HOUR_MS));
+        Some(due.min(self.end_ms))
+    }
+
+    pub fn advance_paper(&self, through: UnixNanos) -> Result<()> {
+        ensure!(self.account.is_some(), "Expected a paper funding account");
+        self.settle_through(through.as_millis(), |_| {})?;
+        ensure!(
+            through.as_millis() < self.end_ms,
+            "Paper funding evidence expired"
+        );
+        Ok(())
+    }
+
+    // Index once. Publishing mark/rate notifications does not touch balances.
     fn emit_mark_funding_through(&self, through_ms: u64) {
-        if self.plan.periods.is_empty() {
-            return;
-        }
-        let prev = self.emitted_mf_ms.get();
-        let mut to_emit = Vec::new();
-        let mut max_ms = prev.unwrap_or(0);
-        for (&(_, id), row) in &self.plan.periods {
-            if row.event_ms > through_ms || row.event_ms >= self.end_ms {
-                continue;
+        while let Some(&(event_ms, id, oracle_px, hourly_rate)) =
+            self.notifications.get(self.emitted.get())
+        {
+            if event_ms > through_ms {
+                break;
             }
-            if prev.is_some_and(|p| row.event_ms <= p) {
-                continue;
-            }
-            max_ms = max_ms.max(row.event_ms);
-            to_emit.push((id, row.event_ms, row.oracle_price, row.hourly_rate));
-        }
-        if to_emit.is_empty() {
-            return;
-        }
-        self.emitted_mf_ms.set(Some(max_ms));
-        for (id, event_ms, oracle_px, hourly_rate) in to_emit {
+            self.emitted.set(self.emitted.get() + 1);
+
             let Ok(ms_i64) = i64::try_from(event_ms) else {
                 continue;
             };
@@ -243,8 +326,56 @@ impl FundingClock {
 
     /// Each call drains whole timestamp groups and retains a cursor across
     /// engine chunks. A market gap needs no fabricated quote or strategy tick.
-    pub fn advance(&self, sampler: &PortfolioSampler, through_ms: u64) -> Result<()> {
+    pub(super) fn advance(&self, sampler: &PortfolioSampler, through_ms: u64) -> Result<()> {
         self.emit_mark_funding_through(through_ms);
+        self.settle_through(through_ms, |ts| sampler.begin_timestamp(ts))
+    }
+
+    // Nautilus processes venue modules after matching. A funding boundary
+    // preceding the next frame must be applied before its first matching pass.
+    fn settle_through(&self, through_ms: u64, mut before: impl FnMut(UnixNanos)) -> Result<()> {
+        let groups = self.prepare(through_ms)?;
+        for group in groups {
+            before(group.ts);
+            let ts = group.ts;
+            let amount = group.amount;
+            self.pending.borrow_mut().push(group);
+            if let Err(error) = self.post(ts, amount) {
+                self.failed.set(true);
+                return Err(error);
+            }
+            self.acknowledge(&[AccountAdjustmentOutcome::Applied])?;
+        }
+        Ok(())
+    }
+
+    fn exposed_ids(&self, cache: &Cache) -> std::borrow::Cow<'_, [InstrumentId]> {
+        if self.account.is_none() {
+            return self.instruments.as_slice().into();
+        }
+        let mut ids: Vec<_> = cache
+            .positions_open_refs(Some(&self.venue), None, None, self.account.as_ref(), None)
+            .into_iter()
+            .map(|p| p.instrument_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into()
+    }
+
+    fn prepare(&self, through_ms: u64) -> Result<Vec<PendingFunding>> {
+        ensure!(
+            !self.failed.get() && self.pending.borrow().is_empty(),
+            "Unconfirmed funding adjustment"
+        );
+        let result = self.prepare_groups(through_ms);
+        if result.is_err() {
+            self.failed.set(true);
+        }
+        result
+    }
+    fn prepare_groups(&self, through_ms: u64) -> Result<Vec<PendingFunding>> {
+        let mut groups = Vec::new();
         while self.next_ms.get() < self.end_ms && self.next_ms.get() <= through_ms {
             let cursor = self.next_ms.get();
             // A sparse stream may start years after the requested lower
@@ -268,7 +399,7 @@ impl FundingClock {
                 // The epoch has no preceding hour to settle.
                 if period > 0 {
                     let cache = self.cache.borrow();
-                    for &id in &self.instruments {
+                    for &id in self.exposed_ids(&cache).iter() {
                         ensure!(
                             self.net_qty(&cache, id).is_zero(),
                             "missing funding event time for {id} period {period} with open exposure"
@@ -295,7 +426,7 @@ impl FundingClock {
             let mut amount = Decimal::ZERO;
             {
                 let cache = self.cache.borrow();
-                for &id in &self.instruments {
+                for &id in self.exposed_ids(&cache).iter() {
                     let qty = self.net_qty(&cache, id);
                     if qty.is_zero() {
                         continue;
@@ -329,35 +460,33 @@ impl FundingClock {
                 }
             }
             if !entries.is_empty() {
-                sampler.begin_timestamp(ts);
-                let total = self
-                    .total
-                    .get()
-                    .checked_add(amount)
-                    .context("funding total overflow")?;
-                self.post(ts, amount)?;
-                self.total.set(total);
-                let mut journal = self.journal.borrow_mut();
-                for (id, owner, flow, entry) in entries {
-                    journal.funding(id, owner, flow, entry);
-                }
+                groups.push(PendingFunding {
+                    ts,
+                    amount: Money::from_decimal_exact(amount, Currency::USDC())?,
+                    entries,
+                });
             }
             self.next_ms.set(following);
         }
-        Ok(())
+        Ok(groups)
     }
 
     fn net_qty(&self, cache: &Cache, id: InstrumentId) -> Decimal {
         cache
-            .positions_open(Some(&self.venue), Some(&id), None, None, None)
+            .positions_open_refs(
+                Some(&self.venue),
+                Some(&id),
+                None,
+                self.account.as_ref(),
+                None,
+            )
             .iter()
-            .map(|p| p.signed_qty)
+            .map(|p| p.signed_decimal_qty())
             .sum()
     }
 
-    fn post(&self, ts: UnixNanos, amount: Decimal) -> Result<()> {
+    fn post(&self, ts: UnixNanos, adjustment: Money) -> Result<()> {
         let currency = Currency::USDC();
-        let adjustment = Money::from_decimal_exact(amount, currency)?;
         // As in SimulatedExchange, carry *both* sets of margin locks when
         // replacing an account state. Publish once, after validating every leg.
         let (event, expected) = {
@@ -365,6 +494,10 @@ impl FundingClock {
             let account = cache
                 .account_for_venue(&self.venue)
                 .context("missing funding account")?;
+            ensure!(
+                self.account.is_none_or(|id| id == account.id()),
+                "Funding account mismatch"
+            );
             let AccountAny::Margin(margin) = &*account else {
                 anyhow::bail!("funding requires margin account")
             };
@@ -412,6 +545,75 @@ impl FundingClock {
     }
 }
 
+impl SimulationModule for FundingClock {
+    fn pre_process(&self, data: &Data) -> Result<()> {
+        ensure!(
+            !matches!(data, Data::FundingRate(_)),
+            "Raw funding feed is not settlement evidence"
+        );
+        self.settle_through(data.ts_init().as_millis(), |_| {})
+    }
+
+    fn process(&self, ts: UnixNanos, ctx: &ExchangeContext) -> Result<SimulationModuleResult> {
+        ensure!(ctx.venue == self.venue, "Funding venue mismatch");
+        if let Some(account) = self.account {
+            ensure!(
+                ctx.cache
+                    .account_for_venue(&self.venue)
+                    .is_some_and(|a| a.id() == account),
+                "Funding account mismatch"
+            );
+        }
+        let groups = self.prepare(ts.as_millis())?;
+        if groups.is_empty() {
+            return Ok(SimulationModuleResult::NotReady);
+        }
+        let amounts = groups.iter().map(|group| group.amount).collect();
+        self.pending.replace(groups);
+        Ok(SimulationModuleResult::Completed(amounts))
+    }
+
+    fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> Result<()> {
+        let groups = self.pending.take();
+        self.failed.set(true);
+        ensure!(
+            !groups.is_empty() && groups.len() == outcomes.len(),
+            "Funding receipt count mismatch"
+        );
+        for (group, outcome) in groups.into_iter().zip(outcomes) {
+            ensure!(
+                matches!(outcome, AccountAdjustmentOutcome::Applied),
+                "Funding adjustment at {} failed: {outcome:?}",
+                group.ts
+            );
+            let total = self
+                .total
+                .get()
+                .checked_add(group.amount.as_decimal())
+                .context("funding total overflow")?;
+            self.total.set(total);
+            let mut journal = self.journal.borrow_mut();
+            for (id, owner, flow, entry) in group.entries {
+                journal.funding(id, owner, flow, entry);
+            }
+        }
+        self.failed.set(false);
+        Ok(())
+    }
+
+    fn log_diagnostics(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<()> {
+        ensure!(
+            self.pending.borrow().is_empty(),
+            "Cannot reset unconfirmed funding"
+        );
+        Ok(())
+    }
+}
+
 fn cashflow(qty: Decimal, price: Decimal, rate: Decimal) -> Result<Decimal> {
     let raw = (-qty)
         .checked_mul(price)
@@ -421,4 +623,64 @@ fn cashflow(qty: Decimal, price: Decimal, rate: Decimal) -> Result<Decimal> {
     Ok(Money::from_decimal(raw, Currency::USDC())?
         .as_decimal()
         .normalize())
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use nautilus_backtest::modules::AccountAdjustmentError;
+
+    fn staged() -> FundingClock {
+        let clock = FundingClock::for_window(
+            Rc::default(),
+            Venue::new("HYPERLIQUID"),
+            None,
+            vec![],
+            0,
+            HOUR_MS,
+            Some(FundingPlan::default()),
+        );
+        clock.pending.borrow_mut().push(PendingFunding {
+            ts: UnixNanos::from(1u64),
+            amount: Money::new(-1.0, Currency::USDC()),
+            entries: vec![(
+                InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+                None,
+                -Decimal::ONE,
+                json!({"event":"Funding"}),
+            )],
+        });
+        clock
+    }
+    #[test]
+    fn applied_receipt_commits_once() {
+        let clock = staged();
+        assert!(clock.prepare(1).is_err());
+        assert!(clock.journal.borrow().events.is_empty());
+        clock
+            .acknowledge(&[AccountAdjustmentOutcome::Applied])
+            .unwrap();
+        assert!(
+            clock
+                .acknowledge(&[AccountAdjustmentOutcome::Applied])
+                .is_err()
+        );
+        assert_eq!(clock.total.get(), -Decimal::ONE);
+        assert_eq!(clock.journal.borrow().events.len(), 1);
+    }
+    #[test]
+    fn failed_or_absent_receipt_prevents_future_settlements() {
+        for outcomes in [
+            vec![],
+            vec![AccountAdjustmentOutcome::Failed(
+                AccountAdjustmentError::MissingBalance(Currency::USDC()),
+            )],
+        ] {
+            let clock = staged();
+            assert!(clock.acknowledge(&outcomes).is_err());
+            assert!(clock.prepare(1).is_err());
+            assert_eq!(clock.total.get(), Decimal::ZERO);
+            assert!(clock.journal.borrow().events.is_empty());
+        }
+    }
 }

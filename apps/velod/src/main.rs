@@ -1,10 +1,9 @@
 mod command;
 mod local;
-mod replay_manager;
 mod reporting;
 mod strategy_supervisor;
 
-use std::{io, process::ExitCode, sync::Arc, time::Duration};
+use std::{io, process::ExitCode, time::Duration};
 
 use clap::Parser;
 use nautilus_model::{
@@ -25,7 +24,7 @@ use velo_command::{
         parse_risk_decimal, parse_spread_bps, validate_order_rate_limit,
     },
 };
-use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
+use velo_storage::{AuditLog, RiskConfigStore};
 use velo_venues::{
     AccountProfile, BookFeedMode, CredentialsStore, DEFAULT_DMS_TIMEOUT_SECS,
     DEFAULT_WS_ACTION_LIMIT, HyperliquidAdapter, HyperliquidLiveOptions, MAX_WS_ACTION_LIMIT,
@@ -39,7 +38,6 @@ use velod::{
 
 use crate::{
     local::{LocalBackend, new_shared_live_state},
-    replay_manager::ReplayJobManager,
     reporting::{Report, Reporter, report},
 };
 
@@ -51,7 +49,7 @@ struct Args {
     /// Print the compiled transport policy as JSON and exit without starting a service.
     #[arg(long, exclusive = true)]
     build_info: bool,
-    /// Select the isolated environment (paper, testnet, mainnet, or replay).
+    /// Select the isolated environment (paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
@@ -189,12 +187,10 @@ fn dms_timeout_secs_parser(input: &str) -> Result<u64, String> {
 
 #[derive(Debug, Error)]
 enum RunError {
-    #[error("could not initialize historical engine: {0}")]
-    Historical(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("--live requires --environment testnet or mainnet")]
     LiveEnvironment,
     #[error("--clear-risk-limits requires a live account with persisted limits")]
-    ReplayClearRiskLimits,
+    SimulatedClearRiskLimits,
     #[error("--ws-action-inflight requires --environment testnet or mainnet")]
     WsActionEnvironment,
     #[error("invalid configuration: {0}")]
@@ -219,9 +215,8 @@ enum RunError {
 impl RunError {
     const fn code(&self) -> &'static str {
         match self {
-            Self::Historical(_) => "replay_failed",
             Self::LiveEnvironment
-            | Self::ReplayClearRiskLimits
+            | Self::SimulatedClearRiskLimits
             | Self::WsActionEnvironment
             | Self::InvalidConfig(_) => "invalid_execution_environment",
             Self::Execution(Environment::Testnet, _) => "testnet_execution_init_failed",
@@ -240,7 +235,7 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     match environment {
         Environment::Testnet => Some(VenueEnvironment::Testnet),
         Environment::Mainnet => Some(VenueEnvironment::Mainnet),
-        Environment::Paper | Environment::Replay => None,
+        Environment::Paper => None,
     }
 }
 
@@ -409,10 +404,8 @@ fn run(args: Args) -> Result<(), RunError> {
     if args.live && live_env.is_none() {
         return Err(RunError::LiveEnvironment);
     }
-    if matches!(args.environment, Environment::Replay | Environment::Paper)
-        && args.clear_risk_limits
-    {
-        return Err(RunError::ReplayClearRiskLimits);
+    if matches!(args.environment, Environment::Paper) && args.clear_risk_limits {
+        return Err(RunError::SimulatedClearRiskLimits);
     }
     if args.ws_action_inflight.is_some() && live_env.is_none() {
         return Err(RunError::WsActionEnvironment);
@@ -430,7 +423,6 @@ fn run(args: Args) -> Result<(), RunError> {
     let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let uses_live_node = match args.environment {
-        Environment::Replay => false,
         Environment::Paper => !args.offline || paper_fixture_sim,
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
@@ -489,25 +481,6 @@ fn run(args: Args) -> Result<(), RunError> {
             stdin_eof,
         );
         let simple_backend = match args.environment {
-            Environment::Replay => {
-                let replay_risk = PersistedRiskConfig {
-                    max_order_notional: args.max_order_notional,
-                    max_market_exposure: args.max_market_exposure,
-                    max_account_exposure: args.max_account_exposure,
-                    max_adverse_price_bps: args.max_adverse_price_bps,
-                    max_spread_bps: args.max_spread_bps,
-                    max_daily_loss: args.max_daily_loss,
-                    max_drawdown_pct: args.max_drawdown_pct,
-                    max_open_orders: args.max_open_orders,
-                    max_order_submit_rate: Some(max_order_submit_rate.clone()),
-                    max_cancel_rate: args.max_cancel_rate.clone(),
-                    ..Default::default()
-                };
-                Some(LocalBackend::Historical(Arc::new(
-                    ReplayJobManager::new_with_config(reports.clone(), replay_risk)
-                        .map_err(|e| RunError::Historical(e.into()))?,
-                )))
-            }
             Environment::Paper if args.offline && !paper_fixture_sim => {
                 Some(LocalBackend::OfflinePaperFixture)
             }

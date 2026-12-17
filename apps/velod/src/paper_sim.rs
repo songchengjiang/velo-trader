@@ -60,12 +60,14 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
 use ustr::Ustr;
+use velo_engine_core::backtest_host::funding::{FundingClock, FundingWindow};
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
 
 #[derive(Clone, Debug)]
 pub struct VeloPaperExecConfig {
     pub account_id: AccountId,
     pub sim_venue: VeloSimulatedVenueConfig,
+    pub funding: Option<(FundingWindow, Arc<AtomicBool>)>,
 }
 impl ClientConfig for VeloPaperExecConfig {
     fn as_any(&self) -> &dyn Any {
@@ -88,18 +90,40 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             .as_any()
             .downcast_ref::<VeloPaperExecConfig>()
             .ok_or_else(|| anyhow::anyhow!("Invalid config type for VeloPaperExecClientFactory"))?;
+        let funding = cfg
+            .funding
+            .as_ref()
+            .map(|(window, status)| {
+                FundingClock::paper(
+                    cache.clone(),
+                    cfg.sim_venue.venue,
+                    cfg.account_id,
+                    window.clone(),
+                )
+                .map(|f| (Rc::new(f), status.clone()))
+            })
+            .transpose()?;
+        let modules = funding
+            .iter()
+            .map(|(clock, _)| {
+                nautilus_backtest::modules::SimulationModuleHandle::from_rc(clock.clone())
+            })
+            .collect();
         let nautilus_cfg = velo_venues_core::build_simulated_venue_config(
             &cfg.sim_venue,
             velo_venues_core::InsertDelay::Exchange,
-            Vec::new(),
+            modules,
         )?;
+        let mut sim = PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?;
+        sim.funding = funding;
         Ok(Box::new(LiveSimulatedPaperClient {
             venue: cfg.sim_venue.venue,
             account_id: cfg.account_id,
             account_type: cfg.sim_venue.account_type,
             base_currency: cfg.sim_venue.base_currency,
             starting_balances: cfg.sim_venue.starting_balances.clone(),
-            sim: PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?,
+            sim,
+            funding_timer: None,
             connected: AtomicBool::new(false),
             delays_ms: [
                 cfg.sim_venue.latency_insert_ms,
@@ -119,6 +143,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
 
 #[derive(Clone)]
 struct PaperSimState {
+    funding: Option<(Rc<FundingClock>, Arc<AtomicBool>)>,
     cache: Rc<RefCell<Cache>>,
     virtual_clock: Rc<RefCell<VirtualClock>>,
     arrivals: Rc<RefCell<BTreeSet<UnixNanos>>>,
@@ -161,6 +186,7 @@ impl PaperSimState {
         Ok(Self {
             cache,
             virtual_clock,
+            funding: None,
             arrivals: Rc::default(),
             last_settlement: Rc::default(),
             failure: Rc::default(),
@@ -206,6 +232,18 @@ impl PaperSimState {
         let mut c = self.virtual_clock.borrow_mut();
         let next = target.max(c.timestamp_ns());
         let _ = c.advance_time(next, true);
+        drop(c);
+        if let Some((funding, unsettled)) = &self.funding
+            && self.failure.borrow().is_none()
+        {
+            match funding.advance_paper(next) {
+                Ok(()) => unsettled.store(false, Ordering::Release),
+                Err(err) => {
+                    unsettled.store(true, Ordering::Release);
+                    *self.failure.borrow_mut() = Some(err.to_string());
+                }
+            }
+        }
         next
     }
 
@@ -259,6 +297,13 @@ struct LiveSimulatedPaperClient {
     connected: AtomicBool,
     delays_ms: [u64; 3],
     quote_subscription_active: bool,
+    funding_timer: Option<JoinHandle<()>>,
+}
+
+impl Drop for LiveSimulatedPaperClient {
+    fn drop(&mut self) {
+        self.stop_funding_timer();
+    }
 }
 
 impl fmt::Debug for LiveSimulatedPaperClient {
@@ -271,6 +316,37 @@ impl fmt::Debug for LiveSimulatedPaperClient {
 }
 
 impl LiveSimulatedPaperClient {
+    fn stop_funding_timer(&mut self) {
+        if let Some(task) = self.funding_timer.take() {
+            task.abort();
+        }
+        if let Some((_, flag)) = &self.sim.funding {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn start_funding_timer(&mut self, now: UnixNanos) {
+        let Some((clock, _)) = &self.sim.funding else {
+            return;
+        };
+        let clock = clock.clone();
+        let sim = self.sim.clone();
+        self.funding_timer = Some(tokio::task::spawn_local(async move {
+            let mut cursor = now;
+            while let Some(ms) = clock.next_wakeup_ms(cursor.as_millis()) {
+                let due = UnixNanos::from(ms * 1_000_000);
+                let delay = due
+                    .as_u64()
+                    .saturating_sub(get_atomic_clock_realtime().get_time_ns().as_u64());
+                tokio::time::sleep(Duration::from_nanos(delay)).await;
+                cursor = sim.advance_clock(due);
+                sim.settle(cursor);
+                if sim.check().is_err() {
+                    break;
+                }
+            }
+        }));
+    }
     fn update_quote(
         exchange: &mut SimulatedExchange,
         last_quotes: &mut HashMap<InstrumentId, QuoteTick>,
@@ -448,6 +524,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
         self.sim.inner.start()
     }
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.stop_funding_timer();
         self.connected.store(false, Ordering::Release);
         self.sim.inner.stop()
     }
@@ -598,11 +675,16 @@ impl ExecutionClient for LiveSimulatedPaperClient {
             .map(|m| AccountBalance::new(*m, Money::new(0.0, m.currency), *m))
             .collect();
         self.generate_account_state(balances, vec![], true, now, None)?;
+        self.sim.check()?;
+        self.stop_funding_timer();
+        self.sim.set_clock(now);
+        self.start_funding_timer(now);
         self.connected.store(true, Ordering::Release);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.stop_funding_timer();
         self.connected.store(false, Ordering::Release);
         Ok(())
     }

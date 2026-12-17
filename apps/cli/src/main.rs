@@ -811,9 +811,6 @@ fn is_idempotent(cmd: &Command) -> bool {
             | Command::Risk {
                 cmd: velo_command::command::RiskCmd::Status
             }
-            | Command::Replay {
-                cmd: velo_command::command::ReplayCmd::Status
-            }
     )
 }
 
@@ -832,7 +829,6 @@ pub(crate) fn command_status(environment: Environment, simulated: bool) -> &'sta
     }
     match environment {
         Environment::Paper => "ok (paper)",
-        Environment::Replay => "ok (replay)",
         Environment::Testnet | Environment::Mainnet => "ok (simulated)",
     }
 }

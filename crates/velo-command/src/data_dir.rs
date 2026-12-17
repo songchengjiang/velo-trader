@@ -392,10 +392,10 @@ mod tests {
             root.join("logs").join(".velod-paper.lock")
         );
 
-        let upper_log = daemon_log_path_in(root, Environment::Replay, Some("Alpha")).unwrap();
-        let lower_log = daemon_log_path_in(root, Environment::Replay, Some("alpha")).unwrap();
-        let upper_lock = daemon_lock_path_in(root, Environment::Replay, Some("Alpha")).unwrap();
-        let lower_lock = daemon_lock_path_in(root, Environment::Replay, Some("alpha")).unwrap();
+        let upper_log = daemon_log_path_in(root, Environment::Paper, Some("Alpha")).unwrap();
+        let lower_log = daemon_log_path_in(root, Environment::Paper, Some("alpha")).unwrap();
+        let upper_lock = daemon_lock_path_in(root, Environment::Paper, Some("Alpha")).unwrap();
+        let lower_lock = daemon_lock_path_in(root, Environment::Paper, Some("alpha")).unwrap();
 
         assert_ne!(
             upper_log.to_string_lossy().to_ascii_lowercase(),
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(
             upper_log,
             root.join("logs")
-                .join(format!("velod-replay.{expected_hash}.log"))
+                .join(format!("velod-paper.{expected_hash}.log"))
         );
 
         assert!(daemon_log_path_in(root, Environment::Paper, Some("bad.ns")).is_err());

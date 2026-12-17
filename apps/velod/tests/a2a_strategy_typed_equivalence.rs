@@ -2,15 +2,14 @@
 //!
 //! Verifies that removing TS strategy DSL formatting/re-parsing (`trade_expression` round-trip)
 //! produces equivalent order plans, exact decimal quantization, identical validation rejection
-//! codes, and identical `RiskAdmissionGate` outcomes across all 4 modes:
+//! codes, and identical `RiskAdmissionGate` outcomes across all 3 modes:
 //! - Live (loopback mock Hyperliquid HTTP + WS server)
 //! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
-//! - Replay (`velod --environment replay` + `velo-runner` subprocess)
 //! - Backtest (`velo-runner run` in-process V8 `BacktestEngine`)
 //!
 //! Also verifies that live-only operations (`ctx.trade.twap`, `ctx.trade.cancelTwap`,
 //! `ctx.query.funding`, `ctx.query.leverage`, `ctx.query.twap`) fail closed with explicit
-//! structured error codes across Paper, Replay, and Backtest without panicking.
+//! structured error codes across Paper, and Backtest without panicking.
 
 use std::{
     fs,
@@ -1417,7 +1416,7 @@ fn reconnect_repairs_external_net_changes_without_replaying_resting_partials() {
 }
 
 #[test]
-fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
+fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     let max_order_notional = Some(Decimal::from(2_500));
     let max_market_exposure = Some(Decimal::from(3_000));
 
@@ -1844,7 +1843,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         });
     }
 
-    // ---- Historical Core (shared by Replay & Backtest) direct plan + RiskAdmissionGate check ----
+    // ---- Historical Core (shared by Backtest) direct plan + RiskAdmissionGate check ----
     let btc_hist = InstrumentAny::CryptoPerpetual(
         CryptoPerpetual::builder()
             .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
@@ -2020,7 +2019,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         hist_risk_codes.push(("paused_reduce_only", "ok".to_owned()));
     }
 
-    // Assert 100% equivalence across Live Mock, Paper, and Historical (Replay/Backtest) core!
+    // Assert 100% equivalence across Live Mock, Paper, and Historical (Backtest) core!
     let live_sigs = live_signatures.lock().unwrap().clone();
     let paper_sigs = paper_signatures.lock().unwrap().clone();
     assert_eq!(
@@ -2029,7 +2028,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     );
     assert_eq!(
         live_sigs, hist_signatures,
-        "Live vs Historical (Replay/Backtest) plan signatures diverged"
+        "Live vs Historical (Backtest) plan signatures diverged"
     );
     assert_eq!(live_sigs.len(), 4);
     assert_eq!(live_sigs[0].quantity, "0.01234");
@@ -2061,7 +2060,7 @@ fn four_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     assert_eq!(paper_risk, expected_risk, "Paper risk outcomes");
     assert_eq!(hist_risk_codes, expected_risk, "Historical risk outcomes");
 
-    // ---- End-to-End Mode 3 (Replay subprocess) vs Mode 4 (Backtest in-process V8) ----
+    // ---- End-to-End Mode 3 (Backtest in-process V8) ----
     let dir = TempDir::new().unwrap();
     let strat_dir = dir.path().join("strategies");
     fs::create_dir_all(&strat_dir).unwrap();
@@ -2137,7 +2136,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Mode 4: Headless Backtest (`velo-runner run`)
+    // Mode 3: Headless Backtest (`velo-runner run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),
@@ -2155,45 +2154,6 @@ export default VeloStrategy({
     assert_eq!(bt_json["status"], "completed", "backtest json: {bt_json}");
     let bt_logs = bt_json["strategies"][0]["recent_logs"].clone();
 
-    // Mode 3: Replay (`velod --environment replay`)
-    let replay_daemon = E2eDaemon::spawn(
-        Environment::Replay,
-        &[
-            "--max-order-notional",
-            "2500",
-            "--max-market-exposure",
-            "3000",
-        ],
-        Some(dir.path()),
-        &[],
-    );
-    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
-    replay_daemon.cli(&format!(
-        "replay load \"{quoted_pq}\" --from 1000 --to 3000 --speed 10000"
-    ));
-    replay_daemon.cli("strat start a2a_equiv --symbol btc");
-    replay_daemon.cli("replay start");
-
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let status = replay_daemon.cli("replay status");
-        if status["result"]["exchange"]["data"]["state"] == "completed" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "replay did not complete: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let replay_strat = replay_daemon.cli("strat status a2a_equiv");
-    let replay_logs = replay_strat["result"]["exchange"]["data"][0]["recent_logs"].clone();
-    replay_daemon.stop();
-
-    assert_eq!(
-        replay_logs, bt_logs,
-        "Replay and Backtest logs must be 100% identical!\nreplay={replay_logs}\nbacktest={bt_logs}"
-    );
     let log_strings: Vec<&str> = bt_logs
         .as_array()
         .unwrap()
@@ -2233,7 +2193,7 @@ export default VeloStrategy({
 }
 
 #[test]
-fn structured_unsupported_live_only_operations_fail_closed_across_paper_replay_backtest() {
+fn structured_unsupported_live_only_operations_fail_closed_across_paper_and_backtest() {
     let dir = TempDir::new().unwrap();
     let strat_dir = dir.path().join("strategies");
     fs::create_dir_all(&strat_dir).unwrap();
@@ -2299,41 +2259,6 @@ export default VeloStrategy({
         assert!(
             bt_logs.contains(&entry),
             "backtest missing {entry}: {bt_logs:?}"
-        );
-    }
-
-    // 2. Replay (`velod --environment replay`)
-    let replay_daemon = E2eDaemon::spawn(Environment::Replay, &[], Some(dir.path()), &[]);
-    let quoted_pq = parquet.to_str().unwrap().replace('\\', "/");
-    replay_daemon.cli(&format!(
-        "replay load \"{quoted_pq}\" --from 1000 --to 2000 --speed 10000"
-    ));
-    replay_daemon.cli("strat start live_only_ops --symbol btc");
-    replay_daemon.cli("replay start");
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let status = replay_daemon.cli("replay status");
-        if status["result"]["exchange"]["data"]["state"] == "completed" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "replay did not complete: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let replay_strat = replay_daemon.cli("strat status live_only_ops");
-    let replay_logs: Vec<String> = replay_strat["result"]["exchange"]["data"][0]["recent_logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-        .collect();
-    replay_daemon.stop();
-    for entry in expected_entries {
-        assert!(
-            replay_logs.iter().any(|l| l == entry),
-            "replay missing {entry}: {replay_logs:?}"
         );
     }
 

@@ -18,7 +18,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub enum Report {
     Command(Box<Reply>),
-    Replay(serde_json::Value),
     Event(serde_json::Value),
 }
 
@@ -90,7 +89,6 @@ fn drain(pending: Receiver<Report>, state: &State) -> io::Result<()> {
     for message in pending {
         match message {
             Report::Command(reply) => report(&reply)?,
-            Report::Replay(status) => report(&status)?,
             Report::Event(event) => report(&event)?,
         }
         report_dropped(state)?;

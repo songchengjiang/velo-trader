@@ -4,18 +4,14 @@
 //!   on `LiveNode` via Nautilus `Controller::create_strategy` / `remove_strategy`, using a lock-free
 //!   [`MarketMailbox`] (`ConflatedMailbox`) + binary `strategy_wire` v3 `StepBatch`/`StepDone` +
 //!   Fire-and-Forget trade dispatch.
-//! - **Replay**: mounts [`MountedBacktestStrategy`] (`BridgeMode::Backtest`) with
-//!   synchronous [`SubprocessBacktestStepHandler`] into [`ReplayJobManager`].
 //! - **Offline Paper Fixture (`--environment paper --offline`)**: drives the deterministic 3-tick
 //!   native Nautilus fixture trace (`paper_sim::offline_paper_fixture_ticks`).
 
 mod async_host;
-mod backtest_handler;
 mod execution;
 mod live_loop;
 mod process;
 mod registry;
-mod replay_run;
 mod supervisor;
 
 #[cfg(test)]

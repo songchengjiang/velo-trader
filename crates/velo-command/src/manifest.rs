@@ -1,4 +1,4 @@
-//! File entry point shared by the optimizer, runner and replay.
+//! File entry point shared by the optimizer and historical backtests.
 use crate::binding::BindingSpec;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
