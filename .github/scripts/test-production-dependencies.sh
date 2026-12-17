@@ -79,3 +79,9 @@ for pkg in velo-engine-core velo-backtest; do
     "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 0 "$pkg passed"
 done
 check_case 'CLI cannot link parquet' velo-cli 0 $'0 velo-cli v0.1.0\n1 parquet v60.2.0' 1 'velo-cli -> parquet'
+check_case 'thin CLI' velo-cli 0 $'0 velo-cli v0.1.0\n1 velo-engine-core v0.1.0' 1 'velo-cli -> velo-engine-core'
+check_case 'TS runtime cannot link live' velo-ts-runtime 0 $'0 velo-ts-runtime v0.1.0\n1 nautilus-live v0.69.0' 1 'velo-ts-runtime -> nautilus-live'
+check_case 'no V8 in protocol' velo-command 0 $'0 velo-command v0.1.0\n1 v8 v1.0.0' 1 'velo-command -> v8'
+check_case 'no direct MessagePack' velo-command 0 $'0 velo-command v0.1.0\n1 rmp-serde v1.3.0' 1 'velo-command -> rmp-serde'
+check_case 'upstream MessagePack is allowed' velo-command 0 \
+  $'0 velo-command v0.1.0\n1 nautilus-core v0.69.0\n2 rmp-serde v1.3.0' 0 'velo-command passed'
