@@ -1,7 +1,7 @@
 # Velo Trader — Nautilus-Native 高频量化 TS 引擎框架约束设计规格（v1.0）
 
 > [!IMPORTANT]
-> **文档状态**：**正式生效架构约束规格**（已获老板批准并经 `Architect-Gemini` 与 `Architect-Codex` 双架构师联合评审通过；基线 `main @ 0163b2a`，锁定 `nautilus-* = "=0.69.0"` `high-precision`）。当前仅完成设计规格落盘，代码仍停留在 `0163b2a` 基线，尚未启动 Phase 0–4 实施重构。
+> **文档状态**　**正式生效架构约束规格**（已获老板批准并经 `Architect-Gemini` 与 `Architect-Codex` 双架构师联合评审通过。基线 `main @ 0163b2a`，锁定 `nautilus-* = "=0.69.0"` `high-precision`）。Phase 0 已建立 Windows 基线，Phase 1 仿真和 Phase 2 账户恢复、紧急处置已有部分实现。实际进度及未通过项见 [迁移验收记录](../implementation/nautilus-native-validation.md)。
 >
 > **核心定位**：**“Nautilus 为核、TS 为壳、CLI 为纯客户端、`velod` 为统一服务端”**。最大化复用锁定版本 **NautilusTrader `=0.69.0`（`high-precision`）** 原生引擎能力，Velo 仅在其上构建**极薄纯客户端 CLI**、**Live/Paper 手动交易桌**、**安全合规的薄风控/资金费扩展**与**同进程独立线程隔离的同构 TypeScript/V8 策略层**。
 

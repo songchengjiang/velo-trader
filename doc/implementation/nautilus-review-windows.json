@@ -1,0 +1,435 @@
+{
+  "date": "2026-12-17",
+  "target": "x86_64-pc-windows-msvc",
+  "rust": "1.100.1",
+  "code_commit": "4cef36ee0c68ac6e9c3b86f7e4132e2d4bfbeeba",
+  "workspace": {
+    "command": "cargo test --locked --offline --workspace --no-fail-fast",
+    "passed": 335,
+    "failed": 0,
+    "ignored": 15,
+    "selected_passed_tests": [
+      "backtest_host::return_stats_tests::raw_funding_cannot_enable_a_second_settlement_path",
+      "hyperliquid::tests::snapshot_rounds_reuse_one_connection_and_drain_old_data_before_resubscribe",
+      "hyperliquid::tests::recovery_queries_only_account_snapshots_and_backfills_only_missing_dexes",
+      "paper_sim::tests::cross_market_arrival_settles_before_only_the_other_market_ticks",
+      "live_host::tests::nuke_waits_for_submitted_orders_and_cancels_late_ack",
+      "force_close_never_uses_a_cached_position_after_an_incomplete_snapshot_or_disconnect",
+      "live_reconnect_waits_for_private_replay_and_refreshes_once",
+      "reconnect_repairs_external_net_changes_without_replaying_resting_partials",
+      "missing_external_order_keeps_reservation_until_terminal_status_and_preserves_pause",
+      "live_startup_uses_current_positions_even_with_one_sided_fill_history",
+      "force_close_retains_frozen_strategy_owners_until_both_positions_are_flat",
+      "live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt",
+      "e2e_backtest_and_replay_on_start_pause_resume_and_final_frame_settlement"
+    ],
+    "checks": [
+      "cargo fmt --all -- --check",
+      "cargo clippy --locked --offline --workspace --all-targets -- -D warnings",
+      "git diff --check"
+    ],
+    "phase1_isolated_check": {
+      "commit": "1dc2b66c900aabcbef1b1dc718c4e410f7962318",
+      "command": "cargo check --locked --offline --workspace --all-targets",
+      "exit": 0
+    }
+  },
+  "vendor": {
+    "command": "cargo test --locked --offline --manifest-path vendor/nautilus-hyperliquid/Cargo.toml --features high-precision --lib",
+    "passed": 1341,
+    "failed": 0,
+    "ignored": 5
+  },
+  "dependencies": {
+    "check": "Offline cargo tree checks for the seven selected packages. Bash gate and self-tests unavailable on this Windows host.",
+    "velo-cli": {
+      "entries": 247,
+      "blocked": []
+    },
+    "velod": {
+      "entries": 1251,
+      "blocked": []
+    },
+    "velo-replay": {
+      "entries": 563,
+      "blocked": []
+    },
+    "velo-venues-core": {
+      "entries": 423,
+      "blocked": []
+    },
+    "velo-engine-core": {
+      "entries": 502,
+      "blocked": []
+    },
+    "velo-runner": {
+      "entries": 1070,
+      "blocked": []
+    },
+    "velo-ts-runtime": {
+      "entries": 744,
+      "blocked": []
+    },
+    "binaries": [
+      "velo",
+      "velo-runner",
+      "velod"
+    ],
+    "forbidden_direct": [
+      [
+        "crates/velo-command",
+        "rmp-serde"
+      ]
+    ]
+  },
+  "production_loc": {
+    "0163b2a": {
+      "total": 44959,
+      "by_package": {
+        "cli": 3302,
+        "replay": 1930,
+        "velo-command": 6610,
+        "velo-engine-core": 11420,
+        "velo-runner": 3489,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 617,
+        "velod": 12875
+      }
+    },
+    "ba1f6ee": {
+      "total": 45021,
+      "by_package": {
+        "cli": 3302,
+        "replay": 1930,
+        "velo-command": 6672,
+        "velo-engine-core": 11420,
+        "velo-runner": 3489,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 617,
+        "velod": 12875
+      }
+    },
+    "1dc2b66": {
+      "total": 45210,
+      "by_package": {
+        "cli": 3305,
+        "replay": 1930,
+        "velo-command": 6674,
+        "velo-engine-core": 11465,
+        "velo-runner": 3467,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 681,
+        "velod": 12972
+      }
+    },
+    "e440e5d": {
+      "total": 45440,
+      "by_package": {
+        "cli": 3305,
+        "replay": 1930,
+        "velo-command": 6674,
+        "velo-engine-core": 11491,
+        "velo-runner": 3467,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 681,
+        "velod": 13176
+      }
+    },
+    "75cea5c": {
+      "total": 45653,
+      "by_package": {
+        "cli": 3305,
+        "replay": 1930,
+        "velo-command": 6674,
+        "velo-engine-core": 11491,
+        "velo-runner": 3467,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 681,
+        "velod": 13389
+      }
+    },
+    "4cef36e": {
+      "total": 45653,
+      "by_package": {
+        "cli": 3305,
+        "replay": 1930,
+        "velo-command": 6674,
+        "velo-engine-core": 11491,
+        "velo-runner": 3467,
+        "velo-storage": 501,
+        "velo-ts-runtime": 2691,
+        "velo-venues": 1524,
+        "velo-venues-core": 681,
+        "velod": 13389
+      }
+    }
+  },
+  "release": {
+    "scope": "Existing velo-runner, Windows, non-exclusive host. Later velod-only fixes are outside the benchmark targets.",
+    "base": "7eb834473c3bf7a46a3f9e4212ddf0dc58a4de13",
+    "candidate_sources": "e440e5db3fad1bdc5bb8bf3f464f6d9257a0d824",
+    "fixtures_sha256": {
+      "fixture/grid_strat.ts": "c74aee14614f3eaf6c41f6cf85eb9357e7304aec8d02b4126afc87fd5bee1c14",
+      "fixture/opt_30k.parquet": "13552768fa99c9c48863f0cb9ec1659eb87bd2e0d82e874de16a0ab8267cdc6d"
+    },
+    "runner_sha256": {
+      "base": "2548abb5ed7bbe566b684ec4773b22732e17be31b006ffb80c85b2045950e19c",
+      "candidate": "b032bc8a80267534a1187a748a3f3c84d332db939b18769d8b9ed13064375a60"
+    },
+    "micro": {
+      "args": "--ignored --nocapture --test-threads=1",
+      "exit": 101,
+      "results": [
+        "test bench_100k_l2_catalog_backtest_speedup_3x ... [SLO 100k L2 Catalog Backtest] baseline=2268.2 ms | optimized=495.5 ms | speedup=4.58x",
+        "test bench_admit_with_price_guard_and_position_p99_under_2us ... [SLO RiskGate::admit_with_price_guard()] samples=50000 p50=0.500 us | p99=0.600 us",
+        "test bench_in_process_opt_20_trials_speedup_10x ... [SLO velo-runner opt (20 trials)] baseline=5380.0 ms | optimized=620.5 ms | speedup=8.67x",
+        "velo-runner opt 20-trial speedup=8.67x violated >= 10.0x SLO",
+        "test bench_risk_gate_admit_p99_under_2us ... [SLO RiskGate::admit()] samples=50000 p50=0.200 us | p99=0.200 us",
+        "test bench_ts_v8_step_batch_to_step_done_order_slo ... [SLO TS/V8 StepBatch->StepDone(order)] samples=5000 p50=13.7 us | p95=32.8 us | p99=50.7 us",
+        "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 9.29s"
+      ]
+    },
+    "paired": {
+      "script": "scripts/compare_lean_perf.py",
+      "pairs": 5,
+      "warmup_pairs": 1,
+      "exit": 0,
+      "observations": [
+        {
+          "pair": 0,
+          "warmup": true,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "candidate": {
+            "jobs_1_ms": 2759.183,
+            "jobs_1_workers": 1,
+            "native_ms": 632.747,
+            "native_workers": 12,
+            "jobs_4_ms": 857.354,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 509.5,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.3
+          },
+          "base": {
+            "jobs_1_ms": 2775.213,
+            "jobs_1_workers": 1,
+            "native_ms": 620.346,
+            "native_workers": 12,
+            "jobs_4_ms": 893.389,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 488.9,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          }
+        },
+        {
+          "pair": 1,
+          "warmup": false,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "base": {
+            "native_ms": 615.638,
+            "native_workers": 12,
+            "jobs_4_ms": 883.577,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 486.5,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          },
+          "candidate": {
+            "native_ms": 618.44,
+            "native_workers": 12,
+            "jobs_4_ms": 901.282,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 512.1,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.3
+          }
+        },
+        {
+          "pair": 2,
+          "warmup": false,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "candidate": {
+            "native_ms": 621.072,
+            "native_workers": 12,
+            "jobs_4_ms": 921.875,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 475.2,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          },
+          "base": {
+            "native_ms": 627.339,
+            "native_workers": 12,
+            "jobs_4_ms": 858.985,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 487.8,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.3
+          }
+        },
+        {
+          "pair": 3,
+          "warmup": false,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "base": {
+            "native_ms": 620.041,
+            "native_workers": 12,
+            "jobs_4_ms": 879.176,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 506.2,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          },
+          "candidate": {
+            "native_ms": 682.194,
+            "native_workers": 12,
+            "jobs_4_ms": 878.584,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 479.7,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          }
+        },
+        {
+          "pair": 4,
+          "warmup": false,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "candidate": {
+            "native_ms": 640.842,
+            "native_workers": 12,
+            "jobs_4_ms": 872.321,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 484.6,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.3
+          },
+          "base": {
+            "native_ms": 632.984,
+            "native_workers": 12,
+            "jobs_4_ms": 866.001,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 498.0,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.3
+          }
+        },
+        {
+          "pair": 5,
+          "warmup": false,
+          "sha256": "e2f265b5377d05a08e8ec28124730d02f308a28f6c53c990e6b0041daa42f382",
+          "base": {
+            "native_ms": 623.67,
+            "native_workers": 12,
+            "jobs_4_ms": 878.108,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 489.8,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.5
+          },
+          "candidate": {
+            "native_ms": 657.123,
+            "native_workers": 12,
+            "jobs_4_ms": 901.184,
+            "jobs_4_workers": 4,
+            "micro_exit": 0,
+            "l2_ms": 501.6,
+            "risk_p50_us": 0.2,
+            "risk_p99_us": 0.2
+          }
+        }
+      ],
+      "summaries": [
+        {
+          "metric": "native_ms",
+          "base": 623.67,
+          "candidate": 640.842,
+          "time_ratio": 1.0124142158411586,
+          "ci95": [
+            0.9900101858803613,
+            1.1002401454097388
+          ],
+          "base_per_sec": 32.06824121731044,
+          "candidate_per_sec": 31.208940737342434,
+          "throughput_ci95": [
+            0.9088924851288638,
+            1.0100906175129454
+          ]
+        },
+        {
+          "metric": "jobs_4_ms",
+          "base": 878.108,
+          "candidate": 901.184,
+          "time_ratio": 1.0200378687992104,
+          "ci95": [
+            0.9993266422195327,
+            1.0732143168972683
+          ],
+          "base_per_sec": 22.77624164681338,
+          "candidate_per_sec": 22.19302606348981,
+          "throughput_ci95": [
+            0.9317803389830508,
+            1.000673811496681
+          ]
+        },
+        {
+          "metric": "l2_ms",
+          "base": 489.8,
+          "candidate": 484.6,
+          "time_ratio": 0.9741697416974169,
+          "ci95": [
+            0.947649150533386,
+            1.0526207605344295
+          ],
+          "base_per_sec": 204164.9652919559,
+          "candidate_per_sec": 206355.75732562938,
+          "throughput_ci95": [
+            0.9500097637180239,
+            1.055242860120909
+          ]
+        },
+        {
+          "metric": "risk_p50_us",
+          "base": 0.2,
+          "candidate": 0.2,
+          "time_ratio": 1.0,
+          "ci95": [
+            1.0,
+            1.0
+          ]
+        },
+        {
+          "metric": "risk_p99_us",
+          "base": 0.3,
+          "candidate": 0.2,
+          "time_ratio": 1.0,
+          "ci95": [
+            0.4,
+            1.4999999999999998
+          ]
+        }
+      ]
+    }
+  }
+}
