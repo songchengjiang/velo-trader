@@ -334,12 +334,23 @@ impl LiveNodeContext {
         {
             return Err("Invalid current account snapshot".into());
         }
-        if self
+        // A reused startup snapshot can predate this collection. Keep a
+        // report newer than either boundary only when all values agree.
+        let newer = self
             .cache
             .borrow()
             .account(&self.account_id)
             .and_then(|a| a.last_event())
-            .is_some_and(|s| s.ts_event > snapshot.account.ts_event.min(collection_start))
+            .filter(|s| s.ts_event > snapshot.account.ts_event.min(collection_start));
+        if let Some(cached) = &newer
+            && (!cached.is_reported
+                || !snapshot.account.is_reported
+                || cached.account_id != snapshot.account.account_id
+                || cached.account_type != snapshot.account.account_type
+                || cached.base_currency != snapshot.account.base_currency
+                || cached.info != snapshot.account.info
+                || !cached.has_same_balances_and_margins(&snapshot.account)
+                || gates.latest_equity_usdc() != Some(snapshot.equity))
         {
             return Err("Account changed during snapshot collection, retrying".into());
         }
@@ -357,6 +368,13 @@ impl LiveNodeContext {
         handle
             .check_reconnect_cache(&self.cache.borrow(), mass)
             .map_err(|e| e.to_string())?;
+        if gates.take_position_discrepancy(
+            &self.cache.borrow(),
+            self.account_id,
+            self.primary_venue,
+        ) {
+            return Err("Private positions disagree with account snapshot, retrying".into());
+        }
         if !current() {
             return Err("Private stream changed during account verification".into());
         }
@@ -371,9 +389,11 @@ impl LiveNodeContext {
                 }
             }
         }
-        self.portfolio
-            .borrow_mut()
-            .update_account(&snapshot.account);
+        if newer.is_none() {
+            self.portfolio
+                .borrow_mut()
+                .update_account(&snapshot.account);
+        }
         {
             let cache = self.cache.borrow();
             if cache
@@ -393,9 +413,14 @@ impl LiveNodeContext {
         }
         // Only this verified snapshot may initialize or advance the watermarks
         // while live event sampling is suspended for account recovery.
-        gates.set_latest_equity_usdc(snapshot.equity);
+        let account = newer.as_ref().unwrap_or(&snapshot.account);
+        if newer.is_none() {
+            gates.set_latest_equity_usdc(snapshot.equity);
+        } else if gates.latest_equity_usdc() != Some(snapshot.equity) {
+            return Err("Equity changed during account verification, retrying".into());
+        }
         self.risk_gate
-            .on_equity_at(snapshot.equity, snapshot.account.ts_event.as_millis());
+            .on_equity_at(snapshot.equity, account.ts_event.as_millis());
         self.apply_twap_snapshot(twaps);
         gates.confirm_account_snapshot(generation);
         Ok(())

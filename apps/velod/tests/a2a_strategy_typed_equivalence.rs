@@ -303,6 +303,7 @@ struct MockLiveState {
     status_reads: AtomicUsize,
     history_reads: AtomicUsize,
     current_qty: std::sync::Mutex<Option<&'static str>>,
+    report_flat: tokio::sync::Notify,
 }
 
 async fn spawn_minimal_mock_http(
@@ -543,6 +544,18 @@ async fn spawn_minimal_mock_ws(
                                 "channel":"clearinghouseState",
                                 "data":{"user":account_user, "dex":"",
                                         "clearinghouseState":settlement.borrow_and_update().clone()}
+                            });
+                            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                            continue;
+                        }
+                        () = state.report_flat.notified(), if account_user.is_some() => {
+                            let frame = json!({
+                                "channel":"clearinghouseState",
+                                "data":{"user":account_user, "dex":"", "clearinghouseState":{
+                                    "assetPositions":[], "withdrawable":"100000",
+                                    "crossMarginSummary":{"accountValue":"100000","totalRawUsd":"100000",
+                                        "totalNtlPos":"0","totalMarginUsed":"0"}
+                                }}
                             });
                             ws.send(Message::Text(frame.to_string().into())).await.unwrap();
                             continue;
@@ -1026,6 +1039,7 @@ async fn mock_live_host(
         status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
         current_qty: std::sync::Mutex::new(btc_position),
+        report_flat: tokio::sync::Notify::new(),
     });
     let (http_addr, http_task) =
         spawn_minimal_mock_http(btc_position, partial_order, state.clone()).await;
@@ -1135,6 +1149,108 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn live_recovery_keeps_a_newer_identical_report_but_blocks_account_changes() {
+    use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, _) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(4), async {
+                while !gates.recovery.state().ready {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let original = ctx.query_account_from_cache().unwrap();
+            let equity = gates.latest_equity_usdc().unwrap();
+            for (locked, reported_equity) in [
+                (false, equity),
+                (true, equity),
+                (false, equity - Decimal::ONE),
+            ] {
+                // Start the snapshot, then inject a private report while the
+                // loopback HTTP requests are still waiting for the local server.
+                let mut recovery = std::pin::pin!(ctx.reconcile_account_recovery());
+                assert!(futures_util::poll!(&mut recovery).is_pending());
+                let mut newer = original.clone();
+                newer.event_id = UUID4::new();
+                newer.ts_event = get_atomic_clock_realtime().get_time_ns();
+                newer.ts_init = newer.ts_event;
+                if locked {
+                    let balance = &mut newer.balances[0];
+                    balance.locked = Money::from("1 USDC");
+                    balance.free = balance.total - balance.locked;
+                }
+                gates.set_latest_equity_usdc(reported_equity);
+                ctx.portfolio.borrow_mut().update_account(&newer);
+                let result = recovery.await;
+                if locked || reported_equity != equity {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .contains("Account changed during snapshot")
+                    );
+                    assert!(ctx.risk_gate.reconcile_blocking());
+                    assert_eq!(
+                        ctx.query_account_from_cache().unwrap_err().code,
+                        "recovery_in_progress"
+                    );
+                } else {
+                    result.unwrap();
+                    let cached = ctx.query_account_from_cache().unwrap();
+                    assert_eq!(cached.event_id, newer.event_id);
+                    assert_eq!(cached.ts_event, newer.ts_event);
+                }
+                assert_eq!(gates.latest_equity_usdc(), Some(reported_equity));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn live_recovery_rejects_conflicting_private_positions_even_with_unchanged_equity() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(4), async {
+                while !gates.recovery.state().ready {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert_eq!(ctx.query_positions_from_cache(None).unwrap().len(), 1);
+            gates.mark_disconnected();
+            gates.mark_connected();
+            // Before private replay finishes, the WS account reports flat
+            // while the current-state endpoint still reports a long position.
+            state.report_flat.notify_one();
+            timeout(Duration::from_secs(3), gates.account_activity.notified()).await?;
+            gates.mark_recovery_ready();
+            let err = ctx.reconcile_account_recovery().await.unwrap_err();
+            assert!(err.contains("Private positions disagree"), "{err}");
+            assert!(!gates.opening.account_snapshot_current());
+            assert!(ctx.query_positions_from_cache(None).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]

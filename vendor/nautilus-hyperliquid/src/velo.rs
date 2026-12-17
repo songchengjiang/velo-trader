@@ -204,7 +204,9 @@ impl HyperliquidExecutionGates {
     // Only the latest default-DEX notification is needed. Never use it to
     // overwrite positions or interpret the absence of a named DEX as flat.
     pub(crate) fn note_positions(&self, state: &crate::http::models::ClearinghouseState) {
-        if self.opening.account_snapshot_current() && self.opening.requires_account_snapshot() {
+        // Keep updates during startup and reconnect too. Position quantities
+        // can change before the corresponding fill or balance update arrives.
+        if self.opening.requires_account_snapshot() {
             *self.position_check.write() = Some(PositionCheck {
                 generation: self.connection.state().generation,
                 revision: self.private_revision(),
