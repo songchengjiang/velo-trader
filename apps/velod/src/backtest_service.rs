@@ -187,11 +187,11 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         let permit = loop {
             tokio::select! {
                 permit=&mut admission=>break permit.map_err(|e|e.to_string())?,
-                _=tokio::time::sleep(Duration::from_millis(25))=>if job_stop.load(Ordering::Acquire){return Ok(130)}
+                _=tokio::time::sleep(Duration::from_millis(25))=>if job_stop.load(Ordering::Acquire){return Ok((130,velo_backtest::JobDiagnostics::default()))}
             }
         };
         if job_stop.load(Ordering::Acquire) {
-            return Ok(130);
+            return Ok((130, velo_backtest::JobDiagnostics::default()));
         }
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -201,6 +201,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 .map_or(2, usize::from)
                 .div_ceil(MAX_JOBS)
                 .clamp(2, 32);
+            let mut diagnostics = velo_backtest::JobDiagnostics::default();
             let result = velo_backtest::execute(
                 request.args,
                 &request.cwd,
@@ -208,13 +209,14 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 &mut out,
                 &mut csv,
                 workers,
+                &mut diagnostics,
             );
             if !job_stop.load(Ordering::Acquire) {
                 csv.finish()
                     .and_then(|()| out.finish())
                     .map_err(|e| e.to_string())?;
             }
-            result
+            result.map(|code| (code, diagnostics))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -255,11 +257,14 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         }
     }
     let terminal = match result.unwrap() {
-        _ if stop.load(Ordering::Acquire) => JobEvent::BacktestCanceled { job_id },
-        Ok(code) => JobEvent::Finished {
+        done if stop.load(Ordering::Acquire) => JobEvent::BacktestCanceled {
+            job_id,
+            partial: done.ok().and_then(|(_, diag)| diag.partial),
+        },
+        Ok((code, diagnostics)) => JobEvent::Finished {
             job_id,
             code,
-            error: None,
+            error: diagnostics.error,
         },
         Err(error) => reject(&error.chars().take(8192).collect::<String>()),
     };

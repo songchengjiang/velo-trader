@@ -719,6 +719,10 @@ fn run_chunk(engine: &mut BacktestEngine, data: Vec<Data>) -> anyhow::Result<()>
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "move the run inputs and borrowed status channels into one engine thread"
+)]
 fn run_engine_thread(
     sim_cfg: SimulatedVenueSpec,
     source: Box<dyn BacktestDataSource>,

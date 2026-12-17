@@ -84,6 +84,7 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
             .as_nanos()
     );
     let job_id = 1;
+    let is_run = args.first().is_some_and(|arg| arg == "run");
     let req = JobRequest {
         server_instance_id,
         session_id,
@@ -120,12 +121,27 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
                 error: Some(error),
             } if id == job_id && code != 0 => {
                 eprintln!("velo: {error}");
+                if accepted && !acknowledged && report.complete && trades.complete {
+                    report.file.rewind()?;
+                    io::copy(&mut report.file, &mut io::stdout().lock())?;
+                }
                 return Ok(i32::from(code));
             }
             _ if !accepted => return Err(invalid()),
             JobEvent::Heartbeat => continue 'frames,
             JobEvent::CancelAck { job_id: id } if canceling && id == job_id => acknowledged = true,
-            JobEvent::BacktestCanceled { job_id: id } if id == job_id => return Ok(130),
+            JobEvent::BacktestCanceled {
+                job_id: id,
+                partial,
+            } if id == job_id => {
+                if is_run {
+                    if let Some(summary) = partial {
+                        println!("{summary}");
+                    }
+                    return Ok(1);
+                }
+                return Ok(130);
+            }
             JobEvent::Chunk {
                 job_id: id,
                 kind,

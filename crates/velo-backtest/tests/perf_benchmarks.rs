@@ -22,10 +22,14 @@ use velo_engine_core::risk_guard::{ProposedRiskOrder, VeloRiskGuard};
 fn bt_command() -> std::process::Command {
     let cli = std::env::current_exe()
         .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+        .ancestors()
+        .find(|dir| {
+            matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            )
+        })
+        .expect("Cargo profile directory")
         .join(format!("velo{}", std::env::consts::EXE_SUFFIX));
     let mut cmd = std::process::Command::new(cli);
     cmd.arg("bt");

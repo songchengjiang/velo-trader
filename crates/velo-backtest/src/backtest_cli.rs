@@ -242,6 +242,12 @@ struct BacktestJsonOutput {
     return_stats: Option<BacktestReturnStats>,
 }
 
+#[derive(Default)]
+pub struct JobDiagnostics {
+    pub error: Option<String>,
+    pub partial: Option<serde_json::Value>,
+}
+
 pub fn execute(
     args: Vec<String>,
     cwd: &Path,
@@ -249,6 +255,7 @@ pub fn execute(
     out: &mut dyn Write,
     trades: &mut dyn Write,
     worker_limit: usize,
+    diagnostics: &mut JobDiagnostics,
 ) -> Result<u8, String> {
     let cli = match Cli::try_parse_from(std::iter::once("velo bt".to_owned()).chain(args)) {
         Ok(cli) => cli,
@@ -286,7 +293,7 @@ pub fn execute(
     match cli.command {
         Commands::Run(mut args) => {
             resolve_args!(args);
-            execute_run(args, stop_flag, out, trades)
+            execute_run(args, stop_flag, out, trades, diagnostics)
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
@@ -299,6 +306,7 @@ fn execute_run(
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     trades: &mut dyn Write,
+    diagnostics: &mut JobDiagnostics,
 ) -> Result<u8, String> {
     if args.chunk_frames == 0 {
         return Err("chunk-frames must be positive".into());
@@ -572,7 +580,19 @@ fn execute_run(
         && !strategies.iter().any(|s| s.state == StrategyState::Faulted);
     let status_label = if succeeded { "completed" } else { "failed" };
 
+    if args.json {
+        diagnostics.error = final_status
+            .error
+            .as_ref()
+            .map(|s| s.chars().take(8192).collect());
+    }
     if stop_flag.load(Ordering::Acquire) {
+        if args.json {
+            // No report or CSV may be published after cancellation. Keep the terminal diagnostics bounded.
+            let states: Vec<_>=strategies.iter().take(64).map(|s|serde_json::json!({"state":s.state,"last_error":s.last_error.as_deref().map(|e|e.chars().take(256).collect::<String>())})).collect();
+            diagnostics.partial =
+                Some(serde_json::json!({"status":"failed","summary":summary,"strategies":states}));
+        }
         return Ok(130);
     }
     if args.export_trades.is_some() {

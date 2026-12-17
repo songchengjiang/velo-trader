@@ -74,10 +74,14 @@ use velo_ts_runtime::RuntimeGuardConfig;
 fn cli_bin() -> PathBuf {
     std::env::current_exe()
         .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+        .ancestors()
+        .find(|dir| {
+            matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            )
+        })
+        .expect("Cargo profile directory")
         .join(format!("velo{}", std::env::consts::EXE_SUFFIX))
 }
 fn bt_command() -> Command {

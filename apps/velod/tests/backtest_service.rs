@@ -61,7 +61,7 @@ async fn historical_service_isolates_jobs_and_rejects_duplicate_identity() {
         loop {
             match read_frame::<_, JobEvent>(&mut a).await.unwrap().unwrap() {
                 JobEvent::CancelAck { job_id: 1 } => ack = true,
-                JobEvent::BacktestCanceled { job_id: 1 } => {
+                JobEvent::BacktestCanceled { job_id: 1, .. } => {
                     assert!(ack);
                     break;
                 }

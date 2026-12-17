@@ -191,10 +191,23 @@ impl StrictOrdered {
             .is_some_and(|(queued, _, _)| queued.elapsed() >= std::time::Duration::from_secs(1))
     }
     fn push(&self, batch: StepBatch) -> bool {
+        let mut queue = self.queue.lock().unwrap();
         if self.paused.load(Ordering::Acquire) {
+            // During an explicit pause only closed bars are retained for continuity.
+            // They are not eligible for delivery until the operator resumes.
+            if batch.bars.is_empty() {
+                return false;
+            }
+            if queue.len() >= DEFAULT_MAILBOX_BAR_CAPACITY {
+                return true;
+            }
+            queue.push_back((
+                std::time::Instant::now(),
+                self.revision.load(Ordering::Acquire),
+                batch,
+            ));
             return false;
         }
-        let mut queue = self.queue.lock().unwrap();
         if queue.len() >= 4096
             || Self::expired(&queue)
             || batch.book_deltas.iter().any(|d| d.deltas.len() > 8192)
@@ -276,9 +289,15 @@ impl MarketMailbox {
     }
     pub fn set_paused(&self, paused: bool) {
         if let Some(ordered) = &self.ordered {
+            let mut queue = ordered.queue.lock().unwrap();
             ordered.paused.store(paused, Ordering::Release);
             if paused {
-                ordered.queue.lock().unwrap().clear();
+                queue.retain(|(_, _, frame)| !frame.bars.is_empty());
+            } else {
+                let resumed = std::time::Instant::now();
+                for (queued, _, _) in queue.iter_mut() {
+                    *queued = resumed;
+                }
             }
         }
     }

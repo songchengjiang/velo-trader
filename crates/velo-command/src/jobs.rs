@@ -51,6 +51,8 @@ pub enum JobEvent {
     },
     BacktestCanceled {
         job_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial: Option<serde_json::Value>,
     },
     Finished {
         job_id: u64,

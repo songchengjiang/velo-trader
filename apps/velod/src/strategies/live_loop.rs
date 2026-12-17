@@ -488,7 +488,9 @@ impl LiveLoop<'_> {
                     return Ok(None);
                 }
                 // Parameters take effect after the previously queued frames only.
-                if let MarketFeedStream::Mailbox { mailbox } = &self.feed {
+                if state == StrategyState::Running
+                    && let MarketFeedStream::Mailbox { mailbox } = &self.feed
+                {
                     let mailbox = mailbox.clone();
                     for _ in 0..mailbox.depth() {
                         let mut batch = StepBatch::default();
