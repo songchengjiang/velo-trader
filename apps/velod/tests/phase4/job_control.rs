@@ -1,0 +1,171 @@
+//! Cancel a real export while the reader is paused, then disconnect a second
+//! exporter mid-stream. A separate client must still be able to complete work.
+use super::write_l2_parquet;
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
+use velo_command::{
+    ipc::{Endpoint, connect, read_frame, write_frame},
+    jobs::*,
+    protocol::{ControlRequest, Environment, IpcRequest, Reply},
+};
+
+async fn read_first_chunk(pipe: &mut (impl tokio::io::AsyncRead + Unpin), id: u64) {
+    assert!(matches!(
+        read_frame(pipe).await.unwrap(),
+        Some(JobEvent::BacktestAccepted { job_id }) if job_id == id
+    ));
+    loop {
+        match read_frame::<_, JobEvent>(pipe).await.unwrap().unwrap() {
+            JobEvent::Heartbeat => continue,
+            JobEvent::Chunk {
+                job_id,
+                kind: StreamKind::Trades,
+                seq: 0,
+                data,
+            } => {
+                assert_eq!(job_id, id);
+                assert_eq!(data.len(), CHUNK_BYTES);
+                return;
+            }
+            JobEvent::Finished { error, .. } => panic!("job ended early: {error:?}"),
+            _ => panic!("expected a trades chunk"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_export_supports_peer_jobs_cancel_and_disconnect() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows: Vec<_> = (1..=7500).map(|n| (n * 10, "50000.0", "50001.0")).collect();
+    write_l2_parquet(&temp.path().join("book.parquet"), &rows);
+    std::fs::write(
+        temp.path().join("trade.ts"),
+        r#"import { VeloStrategy } from "@velo/strategy-sdk";
+let n = 0;
+export default VeloStrategy({
+    on_quote(ctx) {
+        ctx.trade.market({side: ++n % 2 ? "BUY" : "SELL", amount: "0.00100"});
+    }
+});"#,
+    )
+    .unwrap();
+    let namespace = format!("export-audit-{}", std::process::id());
+    let endpoint = Endpoint::with_namespace(Environment::Backtest, &namespace).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_velod"))
+        .env("VELO_IPC_NAMESPACE", &namespace)
+        .env("VELO_DATA_DIR", temp.path())
+        .args(["--environment", "backtest", "--idle-timeout-secs", "60"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let exercise = async {
+        let mut control = loop {
+            if let Ok(conn) = connect(&endpoint).await {
+                break conn;
+            }
+            assert!(child.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(40)).await;
+        };
+        write_frame(
+            &mut control,
+            &IpcRequest::Control(ControlRequest::DaemonInfo),
+        )
+        .await
+        .unwrap();
+        let Some(Reply::DaemonInfo { info }) = read_frame(&mut control).await.unwrap() else {
+            panic!("no daemon info")
+        };
+        let request = |request_id, export| {
+            let args = if export {
+                "run --parquet book.parquet --strategy trade.ts --from 10 --to 75010 \
+                 --funding disabled --json --export-trades local.csv"
+            } else {
+                "run --help"
+            };
+            IpcRequest::Backtest(JobRequest {
+                server_instance_id: info.server_instance_id.clone().unwrap(),
+                session_id: format!("export-{request_id}"),
+                request_id,
+                args: args.split_whitespace().map(str::to_owned).collect(),
+                cwd: temp.path().to_owned(),
+            })
+        };
+        for id in [1, 3] {
+            let mut heavy = connect(&endpoint).await.unwrap();
+            write_frame(&mut heavy, &request(id, true)).await.unwrap();
+            read_first_chunk(&mut heavy, id).await;
+            // Stop reading while the other client runs. Do not consume the
+            // export until the helper has received its own terminal event.
+            sleep(Duration::from_millis(150)).await;
+            if id == 1 {
+                write_frame(&mut heavy, &JobControl::Cancel { job_id: id })
+                    .await
+                    .unwrap();
+            }
+            let mut other = connect(&endpoint).await.unwrap();
+            write_frame(&mut other, &request(id + 1, false))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    match read_frame::<_, JobEvent>(&mut other)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                    {
+                        JobEvent::Finished {
+                            job_id, code: 0, ..
+                        } if job_id == id + 1 => break,
+                        JobEvent::Finished { .. } | JobEvent::BacktestCanceled { .. } => {
+                            panic!("peer interrupted")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("peer stalled behind a slow export");
+            if id == 3 {
+                drop(heavy);
+                break;
+            }
+            let mut ack = false;
+            loop {
+                match read_frame::<_, JobEvent>(&mut heavy)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    JobEvent::CancelAck { job_id } if job_id == id => {
+                        assert!(!ack);
+                        ack = true;
+                    }
+                    JobEvent::BacktestCanceled { job_id, .. } if job_id == id => {
+                        assert!(ack);
+                        break;
+                    }
+                    JobEvent::Heartbeat => {}
+                    JobEvent::Chunk { job_id, .. } if job_id == id && !ack => {}
+                    _ => panic!("unexpected event during export cancellation"),
+                }
+            }
+        }
+        write_frame(&mut control, &IpcRequest::Control(ControlRequest::Shutdown))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut control).await.unwrap(),
+            Some(Reply::ShutdownAck)
+        ));
+        assert!(child.wait().await.unwrap().success());
+        assert!(!temp.path().join("local.csv").exists());
+    };
+    timeout(Duration::from_secs(60), exercise)
+        .await
+        .expect("service failed to drain the disconnected exporter");
+}

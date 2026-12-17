@@ -64,6 +64,10 @@ use velod::{
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
+#[path = "phase4/job_control.rs"]
+mod job_control;
+#[path = "phase4/settlement_parity.rs"]
+mod settlement_parity;
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
 static NEXT_NS: AtomicUsize = AtomicUsize::new(0);
@@ -291,6 +295,7 @@ fn run_headless_backtest_json(args: &[&str]) -> Value {
 }
 
 struct MockLiveState {
+    charge_taker: std::sync::atomic::AtomicBool,
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
     missing_order: AtomicUsize,
@@ -652,6 +657,16 @@ async fn spawn_minimal_mock_ws(
                                                 "status": "filled",
                                                 "statusTimestamp": 1_700_000_000_000u64,
                                             }));
+                                            let fee = if state.charge_taker.load(Ordering::Acquire)
+                                            {
+                                                (limit_px.parse::<Decimal>().unwrap()
+                                                    * sz.parse::<Decimal>().unwrap()
+                                                    * Decimal::new(5, 4))
+                                                .normalize()
+                                                .to_string()
+                                            } else {
+                                                "0.0".into()
+                                            };
                                             let mut fill_obj = json!({
                                                 "coin": "BTC",
                                                 "px": limit_px,
@@ -664,7 +679,7 @@ async fn spawn_minimal_mock_ws(
                                                 "hash": "0x01",
                                                 "oid": oid,
                                                 "crossed": true,
-                                                "fee": "0.0",
+                                            "fee":fee,
                                                 "tid": oid,
                                                 "feeToken": "USDC",
                                             });
@@ -968,6 +983,7 @@ async fn mock_live_host(
     Arc<MockLiveState>,
 ) {
     let state = Arc::new(MockLiveState {
+        charge_taker: std::sync::atomic::AtomicBool::new(false),
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),
         missing_order: AtomicUsize::new(0),
