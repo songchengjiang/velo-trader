@@ -26,6 +26,8 @@ pub struct SimExecutionParams {
     pub taker_fee: Decimal,
     pub default_leverage: Decimal,
     pub trade_execution: bool,
+    pub liquidity_consumption: bool,
+    pub queue_position: bool,
 }
 
 impl SimExecutionParams {
@@ -52,6 +54,8 @@ impl Default for SimExecutionParams {
             taker_fee: HYPERLIQUID_TAKER_FEE,
             default_leverage: Decimal::ONE,
             trade_execution: true,
+            liquidity_consumption: true,
+            queue_position: false,
         }
     }
 }
@@ -95,6 +99,68 @@ pub struct SimulatedVenueConfig {
     pub latency_update_ms: u64,
     pub latency_cancel_ms: u64,
     pub trade_execution: bool,
+    pub liquidity_consumption: bool,
+    pub queue_position: bool,
+}
+
+/// The caller owns the cancellable delay when submissions have not yet
+/// reached the exchange. A submitted order must only incur that delay once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InsertDelay {
+    Buffered,
+    Exchange,
+}
+
+pub fn build_simulated_venue_config(
+    cfg: &SimulatedVenueConfig,
+    insert: InsertDelay,
+    modules: Vec<nautilus_backtest::modules::SimulationModuleHandle>,
+) -> anyhow::Result<nautilus_backtest::config::SimulatedVenueConfig> {
+    use nautilus_core::DurationNanos;
+    use nautilus_execution::models::{
+        fee::{FeeModelHandle, MakerTakerFeeModel},
+        fill::{DefaultFillModel, FillModelHandle},
+        latency::{LatencyModelHandle, StaticLatencyModel},
+    };
+    let insert_ms = match insert {
+        InsertDelay::Buffered => 0,
+        InsertDelay::Exchange => cfg.latency_insert_ms,
+    };
+    let ns = |ms: u64| DurationNanos::new(ms.saturating_mul(1_000_000));
+    let latency =
+        (insert_ms > 0 || cfg.latency_update_ms > 0 || cfg.latency_cancel_ms > 0).then(|| {
+            LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::ZERO,
+                ns(insert_ms),
+                ns(cfg.latency_update_ms),
+                ns(cfg.latency_cancel_ms),
+            ))
+        });
+    Ok(nautilus_backtest::config::SimulatedVenueConfig::builder()
+        .venue(cfg.venue)
+        .oms_type(cfg.oms_type)
+        .account_type(cfg.account_type)
+        .book_type(cfg.book_type)
+        .starting_balances(cfg.starting_balances.clone())
+        .maybe_base_currency(cfg.base_currency)
+        .default_leverage(cfg.default_leverage)
+        .use_message_queue(true)
+        .bar_execution(false)
+        .trade_execution(cfg.trade_execution)
+        .liquidity_consumption(cfg.liquidity_consumption)
+        .queue_position(cfg.queue_position)
+        .fill_model(FillModelHandle::new(DefaultFillModel::new(
+            cfg.prob_fill_on_limit,
+            cfg.prob_slippage,
+            cfg.random_seed,
+        )?))
+        .maybe_latency_model(latency)
+        .fee_model(FeeModelHandle::new(MakerTakerFeeModel::new(
+            cfg.maker_fee,
+            cfg.taker_fee,
+        )))
+        .modules(modules)
+        .build()?)
 }
 
 /// Validation failure for simulated venue options.
@@ -144,12 +210,39 @@ pub fn build_hyperliquid_simulated_venue(
         latency_update_ms: opts.execution.latency_update_ms,
         latency_cancel_ms: opts.execution.latency_cancel_ms,
         trade_execution: opts.execution.trade_execution,
+        liquidity_consumption: opts.execution.liquidity_consumption,
+        queue_position: opts.execution.queue_position,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_and_buffered_inserts_share_matching_and_fee_settings() {
+        let mut options = SimulatedVenueOptions::default();
+        options.execution.random_seed = Some(73);
+        options.execution.maker_fee = Decimal::new(-1, 5);
+        options.execution.trade_execution = false;
+        options.execution.liquidity_consumption = true;
+        options.execution.queue_position = false;
+        options.execution.latency_insert_ms = 5;
+        let cfg = build_hyperliquid_simulated_venue(&options).unwrap();
+        for mode in [InsertDelay::Exchange, InsertDelay::Buffered] {
+            let native = build_simulated_venue_config(&cfg, mode, vec![]).unwrap();
+            assert_eq!(native.book_type, options.book_type);
+            assert!(native.use_message_queue);
+            assert!(!native.trade_execution);
+            assert!(!native.bar_execution);
+            assert!(native.liquidity_consumption);
+            assert!(!native.queue_position);
+            assert_eq!(
+                native.latency_model.is_some(),
+                mode == InsertDelay::Exchange
+            );
+        }
+    }
 
     #[test]
     fn latency_inheritance_preserves_explicit_zero() {
@@ -186,6 +279,8 @@ mod tests {
                 latency_update_ms: 10,
                 latency_cancel_ms: 5,
                 trade_execution: true,
+                liquidity_consumption: true,
+                queue_position: false,
                 ..SimExecutionParams::default()
             },
         };

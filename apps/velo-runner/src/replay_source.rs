@@ -11,33 +11,8 @@ use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
 use velo_venues_core::{
-    SimExecutionParams, SimulatedVenueConfig, SimulatedVenueOptions,
-    build_hyperliquid_simulated_venue,
+    SimExecutionParams, SimulatedVenueOptions, build_hyperliquid_simulated_venue,
 };
-
-/// Converts a [`velo_venues_core::SimulatedVenueConfig`] into `velo-engine-core`'s
-/// [`SimulatedVenueSpec`].
-#[must_use]
-pub fn simulated_venue_spec_from_core(cfg: SimulatedVenueConfig) -> SimulatedVenueSpec {
-    SimulatedVenueSpec {
-        venue: cfg.venue,
-        oms_type: cfg.oms_type,
-        account_type: cfg.account_type,
-        book_type: cfg.book_type,
-        starting_balances: cfg.starting_balances,
-        base_currency: cfg.base_currency,
-        default_leverage: cfg.default_leverage,
-        maker_fee: cfg.maker_fee,
-        taker_fee: cfg.taker_fee,
-        prob_fill_on_limit: cfg.prob_fill_on_limit,
-        prob_slippage: cfg.prob_slippage,
-        random_seed: cfg.random_seed,
-        latency_insert_ms: cfg.latency_insert_ms,
-        latency_update_ms: cfg.latency_update_ms,
-        latency_cancel_ms: cfg.latency_cancel_ms,
-        trade_execution: cfg.trade_execution,
-    }
-}
 
 /// Builds the Hyperliquid [`SimulatedVenueSpec`] with default execution parameters.
 pub fn hyperliquid_simulated_venue_spec(
@@ -57,7 +32,7 @@ pub fn hyperliquid_simulated_venue_spec_with_params(
         book_type: BookType::L2_MBP,
         execution,
     })?;
-    Ok(simulated_venue_spec_from_core(cfg))
+    Ok(cfg)
 }
 
 /// Wraps any [`HistoricalDataDecoder`] as a [`BacktestDataSource`] for `BacktestHostHandle`.

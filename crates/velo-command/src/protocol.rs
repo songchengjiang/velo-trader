@@ -452,6 +452,8 @@ pub struct RecoveryStatus {
     #[serde(default)]
     pub orphan_open_order_count: u32,
     pub account_configured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub funding_unsettled: bool,
     pub execution_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,

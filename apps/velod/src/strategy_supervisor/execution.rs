@@ -353,6 +353,7 @@ fn evaluate_offline_paper_query(
                 native_unconfirmed_count: 0,
                 orphan_open_order_count: 0,
                 account_configured: false,
+                funding_unsettled: false,
                 execution_connected: false,
                 last_error: None,
                 nuke_task: None,

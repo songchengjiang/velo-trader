@@ -14,7 +14,7 @@ use std::{
 };
 
 use nautilus_backtest::{
-    config::{BacktestEngineConfig, SimulatedVenueConfig as NautilusSimulatedVenueConfig},
+    config::BacktestEngineConfig,
     engine::BacktestEngine,
     modules::{
         AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
@@ -25,16 +25,13 @@ use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
     msgbus::{self, TypedHandler},
 };
-use nautilus_core::{DurationNanos, UUID4, UnixNanos};
-use nautilus_execution::models::{
-    fee::{FeeModelHandle, MakerTakerFeeModel},
-    fill::{DefaultFillModel, FillModelHandle},
-    latency::{LatencyModelHandle, StaticLatencyModel},
-};
+use nautilus_core::{UUID4, UnixNanos};
+#[cfg(test)]
+use nautilus_model::enums::{AccountType, BookType, OmsType};
 use nautilus_model::{
     accounts::Account,
     data::{Data, HasTsInit, QuoteTick},
-    enums::{AccountType, BookType, LiquiditySide, OmsType, OrderSide, OrderStatus, PositionSide},
+    enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
@@ -56,6 +53,8 @@ use velo_command::{
     },
 };
 
+mod arrival;
+pub use arrival::build_backtest_venue_config;
 pub mod funding;
 use funding::{FundingClock, FundingPlan};
 
@@ -70,26 +69,7 @@ use crate::{
     risk_gate::{OrderBookFreshness, RiskAdmissionGate, extract_opening_price_checks},
 };
 
-/// Venue-agnostic simulated exchange specification for `BacktestEngine` runs.
-#[derive(Clone, Debug)]
-pub struct SimulatedVenueSpec {
-    pub venue: Venue,
-    pub oms_type: OmsType,
-    pub account_type: AccountType,
-    pub book_type: BookType,
-    pub starting_balances: Vec<Money>,
-    pub base_currency: Option<Currency>,
-    pub default_leverage: Decimal,
-    pub maker_fee: Decimal,
-    pub taker_fee: Decimal,
-    pub prob_fill_on_limit: f64,
-    pub prob_slippage: f64,
-    pub random_seed: Option<u64>,
-    pub latency_insert_ms: u64,
-    pub latency_update_ms: u64,
-    pub latency_cancel_ms: u64,
-    pub trade_execution: bool,
-}
+pub use velo_venues_core::SimulatedVenueConfig as SimulatedVenueSpec;
 
 pub type SubscriptionValidator =
     Arc<dyn Fn(&BridgeSubscriptions) -> anyhow::Result<()> + Send + Sync>;
@@ -893,6 +873,12 @@ fn build_mounted_handler(
 }
 
 fn run_chunk(engine: &mut BacktestEngine, data: Vec<Data>) -> anyhow::Result<()> {
+    // The native venue can debit FundingRate before simulation modules run.
+    // Only FundingPlan carries the independent settlement oracle and receipt.
+    anyhow::ensure!(
+        !data.iter().any(|row| matches!(row, Data::FundingRate(_))),
+        "Raw FundingRate would bypass the single funding settlement path"
+    );
     engine.add_data(data, None, false, true)?;
     engine.run(None, None, None, true)?;
     engine.clear_data();
@@ -920,11 +906,6 @@ fn run_engine_thread(
             .build(),
     )?;
     let venue = sim_cfg.venue;
-    let fill_model = FillModelHandle::new(DefaultFillModel::new(
-        sim_cfg.prob_fill_on_limit,
-        sim_cfg.prob_slippage,
-        sim_cfg.random_seed,
-    )?);
     // Retain new orders up to their simulated send time: a fault or manual withdrawal
     // must still release the reservation. Nautilus cannot recall a delayed submit.
     // Amendments/cancels of resting orders use only the exchange latency model.
@@ -936,19 +917,6 @@ fn run_engine_thread(
     } else {
         crate::bridge::DispatchDelays::new(cfg.latency_ms, cfg.latency_ms)
     };
-    let latency_model =
-        (sim_cfg.latency_update_ms > 0 || sim_cfg.latency_cancel_ms > 0).then(|| {
-            LatencyModelHandle::new(StaticLatencyModel::new(
-                DurationNanos::ZERO,
-                DurationNanos::ZERO,
-                DurationNanos::new(sim_cfg.latency_update_ms.saturating_mul(1_000_000)),
-                DurationNanos::new(sim_cfg.latency_cancel_ms.saturating_mul(1_000_000)),
-            ))
-        });
-    let fee_model = FeeModelHandle::new(MakerTakerFeeModel::new(
-        sim_cfg.maker_fee,
-        sim_cfg.taker_fee,
-    ));
     let funding = FundingClock::new(&engine, &cfg, source.as_ref())?;
     let ledger = Rc::clone(&funding.journal);
     let bindings: BTreeMap<_, _> = cfg
@@ -966,23 +934,11 @@ fn run_engine_thread(
         funding,
         &cfg,
     ));
-    engine.add_venue(
-        NautilusSimulatedVenueConfig::builder()
-            .venue(sim_cfg.venue)
-            .oms_type(sim_cfg.oms_type)
-            .account_type(sim_cfg.account_type)
-            .book_type(sim_cfg.book_type)
-            .starting_balances(sim_cfg.starting_balances)
-            .maybe_base_currency(sim_cfg.base_currency)
-            .default_leverage(sim_cfg.default_leverage)
-            .bar_execution(false)
-            .trade_execution(sim_cfg.trade_execution)
-            .fill_model(fill_model)
-            .maybe_latency_model(latency_model)
-            .fee_model(fee_model)
-            .modules(vec![SimulationModuleHandle::from_rc(equity.clone())])
-            .build()?,
-    )?;
+    engine.add_venue(build_backtest_venue_config(
+        &sim_cfg,
+        engine.kernel().clock.clone(),
+        vec![SimulationModuleHandle::from_rc(equity.clone())],
+    )?)?;
 
     let instrument = source.instrument().clone();
     let instruments = source.instruments();
@@ -2554,6 +2510,24 @@ mod return_stats_tests {
     mod replay;
 
     #[test]
+    fn raw_funding_cannot_enable_a_second_settlement_path() {
+        let mut engine =
+            BacktestEngine::new(BacktestEngineConfig::builder().bypass_logging(true).build())
+                .unwrap();
+        let rate = nautilus_model::data::FundingRateUpdate::new(
+            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
+            Decimal::new(1, 4),
+            Some(60),
+            None,
+            1.into(),
+            1.into(),
+        );
+        let error = run_chunk(&mut engine, vec![Data::FundingRate(rate)]).unwrap_err();
+        assert!(error.to_string().contains("single funding settlement path"));
+        engine.dispose();
+    }
+
+    #[test]
     fn welford_return_stats_matches_exact_sample_sharpe() {
         let bucket_ms = 3_600_000u64;
         let mut acc = ReturnBucketAccumulator::new(bucket_ms, Decimal::from(100));
@@ -2815,6 +2789,8 @@ mod return_stats_tests {
             latency_update_ms: 0,
             latency_cancel_ms: 0,
             trade_execution: false,
+            liquidity_consumption: false,
+            queue_position: false,
         }
     }
 

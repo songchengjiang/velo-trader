@@ -178,6 +178,7 @@ impl LiveNodeContext {
             native_unconfirmed_count: 0,
             orphan_open_order_count: 0,
             account_configured: self.connection_gate.is_some(),
+            funding_unsettled: self.paper_manual_quotes,
             execution_connected,
             last_error: self.last_reconcile_error.borrow().clone().or_else(|| {
                 dms_blocked.then(|| "DMS unconfirmed or expired, opening orders blocked".into())

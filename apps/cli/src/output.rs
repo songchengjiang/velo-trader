@@ -369,6 +369,9 @@ fn write_recovery_status(out: &mut impl Write, r: &RecoveryStatus) -> io::Result
         r.state, r.account_configured, r.execution_connected
     )?;
     opt_ln!(out, "last_error", &r.last_error);
+    if r.funding_unsettled {
+        writeln!(out, "  funding=unsettled (no settlement source)")?;
+    }
     if let Some(n) = &r.nuke_task {
         writeln!(
             out,

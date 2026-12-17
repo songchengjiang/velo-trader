@@ -7024,6 +7024,7 @@ dependencies = [
  "ustr",
  "velo-command",
  "velo-storage",
+ "velo-venues-core",
 ]
 
 [[package]]
@@ -7127,7 +7128,10 @@ dependencies = [
 name = "velo-venues-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "nautilus-backtest",
  "nautilus-core",
+ "nautilus-execution",
  "nautilus-model",
  "parquet",
  "rust_decimal",

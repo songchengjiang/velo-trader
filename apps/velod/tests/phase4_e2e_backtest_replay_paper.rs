@@ -2452,14 +2452,39 @@ export default VeloStrategy({
     let (_, pause_ev) = rp.cli(&format!("strat pause {rp_run_id}"));
     assert_eq!(pause_ev["result"]["exchange"]["data"][0]["state"], "paused");
 
-    std::thread::sleep(Duration::from_millis(650));
-
+    // Wait for the batch fills while the strategy is paused. Freeze playback
+    // during CLI startup so the follow-up order still has an eligible book.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, status) = rp.cli("replay status");
+        if status["result"]["exchange"]["data"]["frames"]
+            .as_u64()
+            .unwrap()
+            >= 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "No second replay frame: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (_, frozen) = rp.cli("replay pause");
+    assert!(
+        frozen["result"]["exchange"]["data"]["frames"]
+            .as_u64()
+            .unwrap()
+            <= 3,
+        "{frozen}"
+    );
     let (_, resume_ev) = rp.cli(&format!("strat resume {rp_run_id}"));
     assert_eq!(
         resume_ev["result"]["exchange"]["data"][0]["state"],
         "running"
     );
 
+    rp.cli("replay resume");
     let rp_done = rp.event("replay_finished");
     assert_eq!(rp_done["status"]["state"], "completed", "{rp_done}");
     assert_eq!(

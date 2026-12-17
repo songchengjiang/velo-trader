@@ -2,8 +2,8 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
-    collections::{HashMap, HashSet},
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     rc::Rc,
     sync::{
@@ -15,10 +15,9 @@ use std::{
 
 use crate::manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk};
 use async_trait::async_trait;
-use nautilus_backtest::{
-    config::SimulatedVenueConfig as NautilusSimulatedVenueConfig, exchange::SimulatedExchange,
-    execution_client::BacktestExecutionClient,
-};
+#[cfg(test)]
+use nautilus_backtest::config::SimulatedVenueConfig as NautilusSimulatedVenueConfig;
+use nautilus_backtest::{exchange::SimulatedExchange, execution_client::BacktestExecutionClient};
 use nautilus_common::{
     actor::registry::try_get_actor_unchecked,
     cache::{Cache, CacheView},
@@ -41,6 +40,7 @@ use nautilus_common::{
     msgbus::{self, MStr, Pattern, TypedHandler},
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+#[cfg(test)]
 use nautilus_execution::models::fee::{FeeModelHandle, MakerTakerFeeModel};
 use nautilus_model::{
     accounts::AccountAny,
@@ -49,8 +49,8 @@ use nautilus_model::{
         OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
-        OmsType, OrderSide, PriceType, RecordFlag,
+        AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, OmsType,
+        OrderSide, PriceType, RecordFlag,
     },
     events::AccountState,
     identifiers::{AccountId, ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
@@ -88,56 +88,24 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             .as_any()
             .downcast_ref::<VeloPaperExecConfig>()
             .ok_or_else(|| anyhow::anyhow!("Invalid config type for VeloPaperExecClientFactory"))?;
-        let virtual_clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let clock: Rc<RefCell<dyn Clock>> = virtual_clock.clone();
-        let nautilus_cfg = NautilusSimulatedVenueConfig::builder()
-            .venue(cfg.sim_venue.venue)
-            .oms_type(cfg.sim_venue.oms_type)
-            .account_type(cfg.sim_venue.account_type)
-            .book_type(BookType::L2_MBP)
-            .liquidity_consumption(true)
-            .starting_balances(cfg.sim_venue.starting_balances.clone())
-            .maybe_base_currency(cfg.sim_venue.base_currency)
-            .default_leverage(cfg.sim_venue.default_leverage)
-            .fee_model(FeeModelHandle::new(MakerTakerFeeModel::new(
-                cfg.sim_venue.maker_fee,
-                cfg.sim_venue.taker_fee,
-            )))
-            .build()?;
-        let exchange = Rc::new(RefCell::new(SimulatedExchange::new(
-            nautilus_cfg,
-            cache.clone(),
-            clock.clone(),
-        )?));
-        let inner = BacktestExecutionClient::new(
-            trader_id,
-            cfg.account_id,
-            &exchange,
-            cache.clone(),
-            clock,
-            Some(false),
-            Some(false),
-        );
-        exchange
-            .borrow_mut()
-            .register_client(Rc::new(inner.clone()));
+        let nautilus_cfg = velo_venues_core::build_simulated_venue_config(
+            &cfg.sim_venue,
+            velo_venues_core::InsertDelay::Exchange,
+            Vec::new(),
+        )?;
         Ok(Box::new(LiveSimulatedPaperClient {
             venue: cfg.sim_venue.venue,
             account_id: cfg.account_id,
             account_type: cfg.sim_venue.account_type,
             base_currency: cfg.sim_venue.base_currency,
             starting_balances: cfg.sim_venue.starting_balances.clone(),
-            sim: PaperSimState {
-                cache,
-                virtual_clock,
-                exchange,
-                inner,
-                registered: Rc::new(RefCell::new(HashSet::new())),
-                last_quotes: Rc::new(RefCell::new(HashMap::new())),
-                live_mark_instruments: Rc::new(RefCell::new(HashSet::new())),
-                live_book_instruments: Rc::new(RefCell::new(HashSet::new())),
-            },
+            sim: PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?,
             connected: AtomicBool::new(false),
+            delays_ms: [
+                cfg.sim_venue.latency_insert_ms,
+                cfg.sim_venue.latency_update_ms,
+                cfg.sim_venue.latency_cancel_ms,
+            ],
             quote_subscription_active: false,
         }))
     }
@@ -153,6 +121,9 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
 struct PaperSimState {
     cache: Rc<RefCell<Cache>>,
     virtual_clock: Rc<RefCell<VirtualClock>>,
+    arrivals: Rc<RefCell<BTreeSet<UnixNanos>>>,
+    last_settlement: Rc<Cell<Option<UnixNanos>>>,
+    failure: Rc<RefCell<Option<String>>>,
     exchange: Rc<RefCell<SimulatedExchange>>,
     inner: BacktestExecutionClient,
     registered: Rc<RefCell<HashSet<InstrumentId>>>,
@@ -162,16 +133,118 @@ struct PaperSimState {
 }
 
 impl PaperSimState {
+    fn new(
+        trader_id: TraderId,
+        account_id: AccountId,
+        cache: Rc<RefCell<Cache>>,
+        nautilus_cfg: nautilus_backtest::config::SimulatedVenueConfig,
+    ) -> anyhow::Result<Self> {
+        let virtual_clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let clock: Rc<RefCell<dyn Clock>> = virtual_clock.clone();
+        let exchange = Rc::new(RefCell::new(SimulatedExchange::new(
+            nautilus_cfg,
+            cache.clone(),
+            clock.clone(),
+        )?));
+        let inner = BacktestExecutionClient::new(
+            trader_id,
+            account_id,
+            &exchange,
+            cache.clone(),
+            clock,
+            Some(false),
+            Some(false),
+        );
+        exchange
+            .borrow_mut()
+            .register_client(Rc::new(inner.clone()));
+        Ok(Self {
+            cache,
+            virtual_clock,
+            arrivals: Rc::default(),
+            last_settlement: Rc::default(),
+            failure: Rc::default(),
+            exchange,
+            inner,
+            registered: Rc::default(),
+            last_quotes: Rc::default(),
+            live_mark_instruments: Rc::default(),
+            live_book_instruments: Rc::default(),
+        })
+    }
+
+    fn schedule_arrival(&self, sent: UnixNanos, delay_ms: u64) -> Option<UnixNanos> {
+        if delay_ms == 0 {
+            return None;
+        }
+        let due = UnixNanos::from(
+            sent.as_u64()
+                .saturating_add(delay_ms.saturating_mul(1_000_000)),
+        );
+        (due > self.virtual_clock.borrow().timestamp_ns() && self.arrivals.borrow_mut().insert(due))
+            .then_some(due)
+    }
+
     fn advance_clock(&self, target: UnixNanos) -> UnixNanos {
+        // A data callback may win the executor race against a sleeping timer.
+        // Settle older arrivals before that newer book can change the fill.
+        loop {
+            let next = self.arrivals.borrow().first().copied();
+            let Some(due) = next.filter(|&due| due <= target) else {
+                break;
+            };
+            self.arrivals.borrow_mut().remove(&due);
+            if due < target {
+                let ts = self.set_clock(due);
+                self.settle(ts);
+            }
+        }
+        self.set_clock(target)
+    }
+
+    fn set_clock(&self, target: UnixNanos) -> UnixNanos {
         let mut c = self.virtual_clock.borrow_mut();
         let next = target.max(c.timestamp_ns());
         let _ = c.advance_time(next, true);
         next
     }
 
+    fn check(&self) -> anyhow::Result<()> {
+        if let Some(reason) = self.failure.borrow().as_ref() {
+            anyhow::bail!("Paper simulation failed: {reason}");
+        }
+        Ok(())
+    }
+
+    fn settle(&self, ts: UnixNanos) {
+        if self.failure.borrow().is_some() {
+            return;
+        }
+        self.inner.drain_queued_events();
+        for _ in 0..1024 {
+            self.exchange.borrow_mut().process(ts);
+            self.inner.drain_queued_events();
+            if !self.exchange.borrow().has_pending_commands(ts) {
+                if self.last_settlement.get() != Some(ts) {
+                    let result = self.exchange.borrow_mut().process_modules(ts);
+                    if let Err(err) = result {
+                        *self.failure.borrow_mut() = Some(err.to_string());
+                        return;
+                    }
+                    self.last_settlement.set(Some(ts));
+                    self.inner.drain_queued_events();
+                }
+                return;
+            }
+        }
+        *self.failure.borrow_mut() = Some("Paper command loop did not settle".into());
+    }
+
     fn register_inst(&self, ex: &mut SimulatedExchange, inst: InstrumentAny) {
-        if self.registered.borrow_mut().insert(inst.id()) {
-            let _ = ex.add_instrument(inst);
+        if self.registered.borrow_mut().insert(inst.id())
+            && let Err(err) = ex.add_instrument(inst)
+        {
+            *self.failure.borrow_mut() = Some(err.to_string());
         }
     }
 }
@@ -184,6 +257,7 @@ struct LiveSimulatedPaperClient {
     starting_balances: Vec<Money>,
     sim: PaperSimState,
     connected: AtomicBool,
+    delays_ms: [u64; 3],
     quote_subscription_active: bool,
 }
 
@@ -245,30 +319,48 @@ impl LiveSimulatedPaperClient {
         Ok(())
     }
 
-    fn push_mid_mark_price(exchange: &mut SimulatedExchange, quote: QuoteTick) {
-        let mid = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
-        if let Ok(value) = Price::from_decimal_dp(mid, quote.bid_price.precision) {
-            let _ = exchange.process_mark_price(&MarkPriceUpdate::new(
+    fn apply_quote(
+        sim: &PaperSimState,
+        exchange: &mut SimulatedExchange,
+        quote: QuoteTick,
+    ) -> anyhow::Result<()> {
+        if !sim
+            .live_book_instruments
+            .borrow()
+            .contains(&quote.instrument_id)
+        {
+            Self::update_quote(exchange, &mut sim.last_quotes.borrow_mut(), quote)?;
+        }
+        if !sim
+            .live_mark_instruments
+            .borrow()
+            .contains(&quote.instrument_id)
+        {
+            let mid = (quote.bid_price.as_decimal() + quote.ask_price.as_decimal()) / Decimal::TWO;
+            let value = Price::from_decimal_dp(mid, quote.bid_price.precision)?;
+            exchange.process_mark_price(&MarkPriceUpdate::new(
                 quote.instrument_id,
                 value,
                 quote.ts_event,
                 quote.ts_init,
-            ));
+            ))?;
         }
+        Ok(())
     }
 
-    fn schedule_submission_flush(&self, instrument_id: InstrumentId) {
+    fn schedule_submission_flush(&self, instrument_id: InstrumentId, ts: UnixNanos) {
         if let Some(mut desk) =
             try_get_actor_unchecked::<VeloManualDesk>(&Ustr::from(MANUAL_DESK_STRATEGY_ID))
             && desk.is_running()
         {
             desk.pin_paper_quotes(instrument_id);
         }
-        self.schedule_flush(Some(instrument_id));
+        self.schedule_flush(Some(instrument_id), ts, self.delays_ms[0]);
     }
 
-    fn schedule_flush(&self, instrument_id: Option<InstrumentId>) {
+    fn schedule_flush(&self, instrument_id: Option<InstrumentId>, sent: UnixNanos, delay_ms: u64) {
         let sim = self.sim.clone();
+        let arrival = sim.schedule_arrival(sent, delay_ms);
         tokio::task::spawn_local(async move {
             let now = get_atomic_clock_realtime().get_time_ns();
             if let Some(inst_id) = instrument_id {
@@ -280,22 +372,26 @@ impl LiveSimulatedPaperClient {
                     sim.advance_clock(quote.map_or(now, |q| q.ts_init.max(now)));
                     let mut ex = sim.exchange.borrow_mut();
                     sim.register_inst(&mut ex, inst);
-                    if let Some(q) = quote {
-                        let _ = Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
-                        if !sim
-                            .live_mark_instruments
-                            .borrow()
-                            .contains(&q.instrument_id)
-                        {
-                            Self::push_mid_mark_price(&mut ex, q);
-                        }
+                    if let Some(q) = quote
+                        && let Err(err) = Self::apply_quote(&sim, &mut ex, q)
+                    {
+                        *sim.failure.borrow_mut() = Some(err.to_string());
+                        return;
                     }
                 }
             }
             sim.inner.drain_queued_events();
             let ts = sim.advance_clock(get_atomic_clock_realtime().get_time_ns());
-            sim.exchange.borrow_mut().process(ts);
-            sim.inner.drain_queued_events();
+            sim.settle(ts);
+            // The exchange stores the command at the arrival timestamp. Wake
+            // it even if no market data arrives, without adding another delay.
+            if let Some(due) = arrival.filter(|due| *due > ts) {
+                tokio::time::sleep(Duration::from_nanos(due.as_u64() - ts.as_u64())).await;
+                if sim.arrivals.borrow().contains(&due) {
+                    let ts = sim.advance_clock(due);
+                    sim.settle(ts);
+                }
+            }
         });
     }
 }
@@ -392,24 +488,12 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                         if let Some(inst) = inst_opt {
                             sim.register_inst(&mut ex, inst);
                         }
-                        if !sim
-                            .live_book_instruments
-                            .borrow()
-                            .contains(&q.instrument_id)
-                        {
-                            let _ =
-                                Self::update_quote(&mut ex, &mut sim.last_quotes.borrow_mut(), q);
+                        if let Err(err) = Self::apply_quote(&sim, &mut ex, q) {
+                            *sim.failure.borrow_mut() = Some(err.to_string());
+                            return;
                         }
-                        if !sim
-                            .live_mark_instruments
-                            .borrow()
-                            .contains(&q.instrument_id)
-                        {
-                            Self::push_mid_mark_price(&mut ex, q);
-                        }
-                        ex.process(ts);
                     }
-                    sim.inner.drain_queued_events();
+                    sim.settle(ts);
                 });
             });
             msgbus::subscribe_quotes(pattern, handler, None);
@@ -434,10 +518,12 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                         if let Some(inst) = inst_opt {
                             sim.register_inst(&mut ex, inst);
                         }
-                        let _ = ex.process_order_book_deltas(&d);
-                        ex.process(ts);
+                        if let Err(err) = ex.process_order_book_deltas(&d) {
+                            *sim.failure.borrow_mut() = Some(err.to_string());
+                            return;
+                        }
                     }
-                    sim.inner.drain_queued_events();
+                    sim.settle(ts);
                 });
             });
             msgbus::subscribe_book_deltas(deltas_pattern, deltas_handler, None);
@@ -469,13 +555,41 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                         if let Some(inst) = inst_opt {
                             sim.register_inst(&mut ex, inst);
                         }
-                        let _ = ex.process_mark_price(&update);
-                        ex.process(ts);
+                        if let Err(err) = ex.process_mark_price(&update) {
+                            *sim.failure.borrow_mut() = Some(err.to_string());
+                            return;
+                        }
                     }
-                    sim.inner.drain_queued_events();
+                    sim.settle(ts);
                 });
             });
             msgbus::subscribe_mark_prices(mp_pattern, mp_handler, None);
+            let trades = self.sim.clone();
+            let pattern = MStr::<Pattern>::from(format!("data.trades.{}.*", self.venue));
+            let handler = TypedHandler::from(move |trade: &TradeTick| {
+                let (trade, sim) = (*trade, trades.clone());
+                tokio::task::spawn_local(async move {
+                    let ts = sim.advance_clock(
+                        trade.ts_init.max(get_atomic_clock_realtime().get_time_ns()),
+                    );
+                    sim.inner.drain_queued_events();
+                    {
+                        let mut exchange = sim.exchange.borrow_mut();
+                        if !sim.registered.borrow().contains(&trade.instrument_id)
+                            && let Some(inst) =
+                                sim.cache.borrow().instrument(&trade.instrument_id).cloned()
+                        {
+                            sim.register_inst(&mut exchange, inst);
+                        }
+                        if let Err(err) = exchange.process_trade_tick(&trade) {
+                            *sim.failure.borrow_mut() = Some(err.to_string());
+                            return;
+                        }
+                    }
+                    sim.settle(ts);
+                });
+            });
+            msgbus::subscribe_trades(pattern, handler, None);
             self.quote_subscription_active = true;
         }
         let balances = self
@@ -494,41 +608,55 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.submit_order(cmd)?;
-        self.schedule_submission_flush(id);
+        self.schedule_submission_flush(id, sent);
         Ok(())
     }
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.submit_order_list(cmd)?;
-        self.schedule_submission_flush(id);
+        self.schedule_submission_flush(id, sent);
         Ok(())
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.modify_order(cmd)?;
-        self.schedule_flush(None);
+        self.schedule_flush(None, sent, self.delays_ms[1]);
         Ok(())
     }
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.batch_modify_orders(cmd)?;
-        self.schedule_flush(None);
+        self.schedule_flush(None, sent, self.delays_ms[1]);
         Ok(())
     }
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.cancel_order(cmd)?;
-        self.schedule_flush(Some(id));
+        self.schedule_flush(Some(id), sent, self.delays_ms[2]);
         Ok(())
     }
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.cancel_all_orders(cmd)?;
-        self.schedule_flush(Some(id));
+        self.schedule_flush(Some(id), sent, self.delays_ms[2]);
         Ok(())
     }
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.sim.check()?;
+        let sent = cmd.ts_init;
         self.sim.inner.batch_cancel_orders(cmd)?;
-        self.schedule_flush(None);
+        self.schedule_flush(None, sent, self.delays_ms[2]);
         Ok(())
     }
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
@@ -961,6 +1089,186 @@ pub fn offline_paper_fixture_ticks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::enums::BookType;
+
+    #[test]
+    fn cross_market_arrival_settles_before_only_the_other_market_ticks() {
+        use nautilus_backtest::{
+            config::BacktestEngineConfig,
+            engine::BacktestEngine,
+            modules::{
+                AccountAdjustmentOutcome, ExchangeContext, SimulationModule,
+                SimulationModuleHandle, SimulationModuleResult,
+            },
+        };
+        use nautilus_common::messages::execution::TradingCommand;
+        use velo_venues_core::{
+            InsertDelay, SimExecutionParams, SimulatedVenueOptions,
+            build_hyperliquid_simulated_venue, build_simulated_venue_config,
+        };
+
+        #[derive(Default)]
+        struct Probe(RefCell<Vec<UnixNanos>>);
+        impl SimulationModule for Probe {
+            fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn process(
+                &self,
+                ts: UnixNanos,
+                _: &ExchangeContext,
+            ) -> anyhow::Result<SimulationModuleResult> {
+                self.0.borrow_mut().push(ts);
+                Ok(SimulationModuleResult::NotReady)
+            }
+            fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn log_diagnostics(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reset(&self) -> anyhow::Result<()> {
+                self.0.borrow_mut().clear();
+                Ok(())
+            }
+        }
+
+        let spec = build_hyperliquid_simulated_venue(&SimulatedVenueOptions {
+            execution: SimExecutionParams::default().with_latencies(0, None, Some(5)),
+            ..Default::default()
+        })
+        .unwrap();
+        let instruments = FixtureDataClient::default_instruments(spec.venue);
+        let (a, b) = (instruments[0].id(), instruments[1].id());
+        let trader = TraderId::from("ARRIVAL-001");
+        let (t0, t5, t6) = (
+            UnixNanos::from_millis(1000),
+            UnixNanos::from_millis(1005),
+            UnixNanos::from_millis(1006),
+        );
+        let command = || {
+            CancelAllOrders::new(
+                trader,
+                None,
+                nautilus_model::identifiers::StrategyId::from("PROBE-001"),
+                a,
+                None,
+                UUID4::new(),
+                t0,
+                None,
+                None,
+            )
+        };
+        let probe = Rc::new(Probe::default());
+        let modules = || vec![SimulationModuleHandle::from_rc(probe.clone())];
+        let mut engine = BacktestEngine::new(
+            BacktestEngineConfig::builder()
+                .trader_id(trader)
+                .load_state(false)
+                .save_state(false)
+                .bypass_logging(true)
+                .build(),
+        )
+        .unwrap();
+        engine
+            .add_venue(
+                velo_engine_core::backtest_host::build_backtest_venue_config(
+                    &spec,
+                    engine.kernel().clock.clone(),
+                    modules(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        for inst in &instruments {
+            engine.add_instrument(inst).unwrap();
+        }
+        let market = |id, ts| {
+            let q = FixtureDataClient::fixture_quote(id, 0.0, ts);
+            OrderBookDeltas::new(
+                id,
+                vec![
+                    OrderBookDelta::clear(id, 1, ts, ts),
+                    OrderBookDelta::new(
+                        id,
+                        BookAction::Add,
+                        BookOrder::new(OrderSide::Buy, q.bid_price, q.bid_size, 0),
+                        RecordFlag::F_SNAPSHOT as u8,
+                        1,
+                        ts,
+                        ts,
+                    ),
+                    OrderBookDelta::new(
+                        id,
+                        BookAction::Add,
+                        BookOrder::new(OrderSide::Sell, q.ask_price, q.ask_size, 0),
+                        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                        1,
+                        ts,
+                        ts,
+                    ),
+                ],
+            )
+        };
+        for (id, ts) in [(a, t0), (b, t6)] {
+            engine
+                .add_data(
+                    vec![Data::BookDeltas(Box::new(market(id, ts)))],
+                    None,
+                    false,
+                    true,
+                )
+                .unwrap();
+            engine.run(None, None, None, true).unwrap();
+            engine.clear_data();
+            if ts == t0 {
+                engine
+                    .kernel()
+                    .exec_engine
+                    .borrow()
+                    .execute(TradingCommand::CancelAllOrders(command()));
+            }
+        }
+        // Check before end(): its unconditional final drain must not mask a missed wake.
+        let backtest = probe.0.take();
+        assert_eq!(backtest, [t0, t5, t6]);
+        engine.end().unwrap();
+        engine.dispose();
+
+        for timer_wins in [true, false] {
+            let sim = PaperSimState::new(
+                trader,
+                AccountId::from("HYPERLIQUID-001"),
+                Rc::new(RefCell::new(Cache::default())),
+                build_simulated_venue_config(&spec, InsertDelay::Exchange, modules()).unwrap(),
+            )
+            .unwrap();
+            for inst in &instruments {
+                sim.register_inst(&mut sim.exchange.borrow_mut(), inst.clone());
+            }
+            let tick = |id, ts| {
+                sim.advance_clock(ts);
+                sim.exchange
+                    .borrow_mut()
+                    .process_order_book_deltas(&market(id, ts))
+                    .unwrap();
+                sim.settle(ts);
+            };
+            tick(a, t0);
+            sim.inner.cancel_all_orders(command()).unwrap();
+            assert_eq!(sim.schedule_arrival(t0, 5), Some(t5));
+            assert_eq!(sim.schedule_arrival(t0, 5), None);
+            assert!(sim.exchange.borrow().has_pending_commands(t5));
+            if timer_wins {
+                sim.advance_clock(t5);
+                sim.settle(t5);
+            }
+            tick(b, t6);
+            sim.check().unwrap();
+            assert!(!sim.exchange.borrow().has_pending_commands(t6));
+            assert_eq!(probe.0.take(), backtest);
+        }
+    }
 
     #[test]
     fn only_a_fresh_quote_for_the_instrument_replaces_its_liquidity() {
