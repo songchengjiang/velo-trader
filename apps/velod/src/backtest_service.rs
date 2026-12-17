@@ -220,55 +220,90 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
         .await
         .map_err(|e| e.to_string())?
     });
-    // Keep the in-progress read alive when a heartbeat or data frame is sent.
-    let mut heartbeat = interval(HEARTBEAT);
-    let mut until = None;
-    let mut drained = false;
-    let mut result = None;
-    'read: loop {
-        let next = timeout(FRAME_TIMEOUT, read_frame::<_, JobControl>(&mut reader));
-        tokio::pin!(next);
+    // Keep polling control frames even while a complete data frame is
+    // waiting for pipe space. The writer owns the stream, so frames never
+    // interleave. A one-shot slot reserves the acknowledgement independently
+    // of the bounded bulk queue.
+    let (cancel, mut canceled) = tokio::sync::oneshot::channel();
+    let controls = read_controls(&mut reader, job_id, &stop, cancel);
+    let output = async {
+        let mut heartbeat = interval(HEARTBEAT);
+        let mut until = None;
+        let mut acknowledged = false;
+        let mut drained = false;
+        let mut result = None;
         loop {
-            let event = tokio::select! {
+            tokio::select! {
                 biased;
-                _=shutdown.changed(),if until.is_none()=>{stop.store(true,Ordering::Release);until=Some(Instant::now()+DRAIN_TIMEOUT);continue;}
-                input=&mut next=>match input {
-                    Ok(Ok(Some(JobControl::Heartbeat)))=>continue 'read,
-                    Ok(Ok(Some(JobControl::Cancel{job_id:id}))) if id==job_id=>{
-                        stop.store(true,Ordering::Release);
-                        until.get_or_insert_with(||Instant::now()+DRAIN_TIMEOUT);
-                        send(&mut writer,&JobEvent::CancelAck{job_id}).await?;
-                        continue 'read;
-                    },
-                    _=>return Ok(()),
-                },
-                _=heartbeat.tick()=>{
-                    if until.is_some_and(|t|Instant::now()>t){return send(&mut writer,&reject("Cancellation drain timed out, worker remains reserved")).await}
-                    JobEvent::Heartbeat
+                _ = shutdown.changed(), if until.is_none() => {
+                    stop.store(true, Ordering::Release);
+                    until = Some(Instant::now() + DRAIN_TIMEOUT);
                 }
-                done=&mut worker,if result.is_none()=>{result=Some(done.unwrap_or_else(|e|Err(e.to_string())));continue;}
-                data=events.recv(),if !drained=>match data{Some(frame)=>frame,None=>{drained=true;continue;}},
-                _=std::future::ready(()),if drained && result.is_some()=>break 'read,
-            };
-            if until.is_none() || matches!(event, JobEvent::Heartbeat) {
-                send(&mut writer, &event).await?;
+                received = &mut canceled, if !acknowledged => {
+                    let at = received.map_err(io::Error::other)?;
+                    acknowledged = true;
+                    until.get_or_insert(at + DRAIN_TIMEOUT);
+                    send(&mut writer, &JobEvent::CancelAck { job_id }).await?;
+                }
+                _ = heartbeat.tick() => {
+                    if until.is_some_and(|t| Instant::now() > t) {
+                        return send(&mut writer, &reject("Cancellation drain timed out, worker remains reserved")).await;
+                    }
+                    send(&mut writer, &JobEvent::Heartbeat).await?;
+                }
+                done = &mut worker, if result.is_none() => {
+                    result = Some(done.unwrap_or_else(|e| Err(e.to_string())));
+                }
+                data = events.recv(), if !drained => match data {
+                    Some(frame) if until.is_none() => send(&mut writer, &frame).await?,
+                    Some(_) => {}
+                    None => drained = true,
+                },
+                _ = std::future::ready(()), if drained && result.is_some() => break,
             }
         }
-    }
-    let terminal = match result.unwrap() {
-        done if stop.load(Ordering::Acquire) => JobEvent::BacktestCanceled {
-            job_id,
-            partial: done.ok().and_then(|(_, diag)| diag.partial),
-        },
-        Ok((code, diagnostics)) => JobEvent::Finished {
-            job_id,
-            code,
-            error: diagnostics.error,
-        },
-        Err(error) => reject(&error.chars().take(8192).collect::<String>()),
+        let terminal = match result.unwrap() {
+            done if stop.load(Ordering::Acquire) => JobEvent::BacktestCanceled {
+                job_id,
+                partial: done.ok().and_then(|(_, diag)| diag.partial),
+            },
+            Ok((code, diagnostics)) => JobEvent::Finished {
+                job_id,
+                code,
+                error: diagnostics.error,
+            },
+            Err(error) => reject(&error.chars().take(8192).collect::<String>()),
+        };
+        send(&mut writer, &terminal).await
+    };
+    let result = tokio::select! {
+        biased;
+        _ = controls => Ok(()),
+        result = output => result,
     };
     drop(guard);
-    send(&mut writer, &terminal).await
+    result
+}
+
+async fn read_controls(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    job_id: u64,
+    stop: &AtomicBool,
+    cancel: tokio::sync::oneshot::Sender<Instant>,
+) {
+    let mut signal = Some(cancel);
+    loop {
+        match timeout(FRAME_TIMEOUT, read_frame::<_, JobControl>(reader)).await {
+            Ok(Ok(Some(JobControl::Heartbeat))) => {}
+            Ok(Ok(Some(JobControl::Cancel { job_id: id }))) if id == job_id => {
+                if let Some(tx) = signal.take() {
+                    stop.store(true, Ordering::Release);
+                    let _ = tx.send(Instant::now());
+                }
+            }
+            _ => return, // EOF, timed-out partial frame, or invalid control
+        }
+    }
 }
 struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
@@ -347,5 +382,46 @@ impl Write for ChunkWriter<'_> {
             .map_err(io::Error::other)?;
         self.seq += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_reaches_worker_while_bulk_frame_cannot_finish() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let (mut reader, mut writer) = tokio::io::split(server);
+        let stopped = AtomicBool::new(false);
+        let (cancel, ack) = tokio::sync::oneshot::channel();
+        let controls = read_controls(&mut reader, 7, &stopped, cancel);
+        let blocked = async {
+            send(
+                &mut writer,
+                &JobEvent::Chunk {
+                    job_id: 7,
+                    kind: StreamKind::Report,
+                    seq: 0,
+                    data: vec![42; CHUNK_BYTES],
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let client_control = async {
+            use tokio::io::AsyncReadExt;
+            client.read_u8().await.unwrap();
+            write_frame(&mut client, &JobControl::Cancel { job_id: 7 })
+                .await
+                .unwrap();
+            ack.await.unwrap();
+            assert!(stopped.load(Ordering::Acquire));
+        };
+        tokio::select! {
+            _ = controls => panic!("connection closed early"),
+            _ = blocked => panic!("bulk frame unexpectedly completed"),
+            r = timeout(Duration::from_secs(2), client_control) => r.unwrap(),
+        }
     }
 }
