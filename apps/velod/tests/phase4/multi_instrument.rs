@@ -232,7 +232,7 @@ fn btc_eth_catalog_permutations_chunk_sizes_and_opt_jobs() {
         "--param",
     ] {
         assert!(
-            !background_command(velo_runner_bin())
+            !backtest_command()
                 .args(["run", "--manifest", manifest, extra, "1"])
                 .output()
                 .unwrap()

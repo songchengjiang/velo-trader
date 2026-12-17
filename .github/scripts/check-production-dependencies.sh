@@ -69,8 +69,8 @@ v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
 network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
 check_tree velo-cli "$removed $v8 $live_adapters parquet"
-check_tree velod "$removed $v8"
+check_tree velod "$removed"
 check_tree velo-replay "$removed $live_adapters $v8"
 check_tree velo-venues-core "$removed $live_adapters $network $v8"
 check_tree velo-engine-core "$removed $live_adapters $v8 velo-replay"
-check_tree velo-runner "$removed $live_adapters"
+check_tree velo-backtest "$removed $live_adapters"

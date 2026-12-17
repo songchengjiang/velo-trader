@@ -24,7 +24,7 @@ use velod::live_host::{LiveNodeContext, instrument_to_info};
 
 use crate::{
     reporting::{Report, Reports},
-    strategy_supervisor::{SupervisorBackend, VeloStrategySupervisor},
+    strategies::{SupervisorBackend, VeloStrategySupervisor},
 };
 
 const MAX_CONNECTIONS: usize = 32;

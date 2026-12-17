@@ -1,4 +1,4 @@
-//! Stateless headless parallel backtest CLI (`velo-runner run` / `velo-runner opt`).
+//! Stateless headless parallel backtest CLI (`velo bt run` / `velo bt opt`).
 
 use std::{
     collections::BTreeMap,
@@ -39,7 +39,7 @@ use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
-use crate::in_process_ts::InProcessBacktestStepHandlerFactory;
+use crate::in_process_ts::SyncDirectDriverFactory;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -497,7 +497,7 @@ fn execute_run(
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
         let factory = match role_bindings {
-            Some(roles) => InProcessBacktestStepHandlerFactory::new_multi(
+            Some(roles) => SyncDirectDriverFactory::new_multi(
                 staged,
                 strategy_id,
                 roles,
@@ -506,7 +506,7 @@ fn execute_run(
                 guard_config,
                 status_tx,
             ),
-            None => InProcessBacktestStepHandlerFactory::new(
+            None => SyncDirectDriverFactory::new(
                 staged,
                 strategy_id,
                 inst,

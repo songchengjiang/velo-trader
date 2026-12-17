@@ -1,7 +1,7 @@
 # Velo 技术方案与 Nautilus-Native 高频 TS 引擎架构总览
 
 > [!NOTE]
-> **现状与目标说明**　本页描述已获批准的 **Nautilus-Native 高频量化 TS 引擎目标架构**（正式规格见 [nautilus-native-hft-ts-engine-spec.md](nautilus-native-hft-ts-engine-spec.md)）。迁移起点为 [Lean HFT](../implementation/lean-hft-validation.md) 的 `0163b2a`。Windows 基线已建立，仿真与账户恢复已有部分实现。当前仍有三个二进制和交互式 Replay，进度及未通过项见 [迁移验收记录](../implementation/nautilus-native-validation.md)。
+> 本页描述[正式规格](nautilus-native-hft-ts-engine-spec.md)中的目标架构，迁移起点为 `0163b2a`。当前工作区已切换到 `velo` 和 `velod` 双二进制，历史数据用于回测及寻优。开发和验收状态见[进度表](../implementation/nautilus-progress.md)及[迁移验收记录](../implementation/nautilus-native-validation.md)。
 
 Velo 采用面向 Hyperliquid 高频量化与回测强一致的**双二进制纯 C/S 架构**（“Nautilus 为核、TS 为壳、CLI 为纯客户端、`velod` 为统一服务端”），基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`）。全仓生产 Rust 代码以 `0163b2a`（`scripts/production_loc.py` 估算 44,959 LOC）为起点，阶段优化目标为 **≤ 24,000 LOC**、长期优化目标 **≤ 18,000 LOC**（安全与一致性门禁优先）。
 

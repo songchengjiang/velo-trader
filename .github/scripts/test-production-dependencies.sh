@@ -55,26 +55,26 @@ for adapter in velo-venues nautilus-live nautilus-network nautilus-hyperliquid t
     "$(printf '0 velo-venues-core v0.1.0\n1 offline-model v0.1.0\n2 %s v0.69.0' "$adapter")" 1 \
     "velo-venues-core -> offline-model -> $adapter"
 done
-for package in velo-cli velod; do
+for package in velo-cli velo-engine-core; do
   check_case "transitive V8 in $package" "$package" 0 \
     "$(printf '0 %s v0.1.0\n1 offline-model v0.1.0\n2 v8 v142.2.0' "$package")" 1 \
     "$package -> offline-model -> v8"
 done
-check_case 'velo-runner allows offline replay and venues-core' velo-runner 0 \
-  $'0 velo-runner v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-replay v0.1.0\n2 velo-venues-core v0.1.0' 0 \
-  'velo-runner passed normal dependency checks (4 tree entries)'
+check_case 'velo-backtest allows offline replay and venues-core' velo-backtest 0 \
+  $'0 velo-backtest v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-replay v0.1.0\n2 velo-venues-core v0.1.0' 0 \
+  'velo-backtest passed normal dependency checks (4 tree entries)'
 for dep in rusqlite smart-orders velo-venues velo-replay nautilus-live nautilus-network nautilus-hyperliquid; do
   check_case "transitive $dep in velo-engine-core" velo-engine-core 0 \
     "$(printf '0 velo-engine-core v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
     "velo-engine-core -> intermediate -> $dep"
 done
 for dep in rusqlite smart-orders velo-venues nautilus-live nautilus-network nautilus-hyperliquid; do
-  check_case "transitive $dep in velo-runner" velo-runner 0 \
-    "$(printf '0 velo-runner v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
-    "velo-runner -> intermediate -> $dep"
+  check_case "transitive $dep in velo-backtest" velo-backtest 0 \
+    "$(printf '0 velo-backtest v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-backtest -> intermediate -> $dep"
 done
 
-for pkg in velo-engine-core velo-runner; do
+for pkg in velo-engine-core velo-backtest; do
   check_case "allow storage in $pkg" "$pkg" 0 \
     "$(printf '0 %s v0.1.0\n1 velo-storage v0.1.0' "$pkg")" 0 "$pkg passed"
 done

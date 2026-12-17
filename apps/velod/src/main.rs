@@ -2,7 +2,7 @@ mod backtest_service;
 mod command;
 mod local;
 mod reporting;
-mod strategy_supervisor;
+mod strategies;
 
 use std::{io, process::ExitCode, time::Duration};
 

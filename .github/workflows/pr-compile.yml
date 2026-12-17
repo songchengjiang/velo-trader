@@ -76,5 +76,5 @@ jobs:
           bash .github/scripts/test-production-dependencies.sh
           bash .github/scripts/check-production-dependencies.sh
 
-      - name: Build workspace binaries
-        run: cargo build --locked --workspace --bins
+      - name: Build velo and velod
+        run: cargo build --locked -p velo-cli -p velod --bins

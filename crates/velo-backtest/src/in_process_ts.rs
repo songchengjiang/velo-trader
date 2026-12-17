@@ -1,4 +1,4 @@
-//! In-process V8 backtest strategy handler for headless `velo-runner run` / `velo-runner opt`.
+//! In-process V8 backtest strategy handler for headless `velo bt run` / `velo bt opt`.
 
 use std::{
     cell::RefCell,
@@ -22,7 +22,7 @@ use velo_command::{
         StrategyExecutionEvent, StrategyMarketCallbacks, StrategyQuery, StrategyQueryResult,
         StrategyState, StrategyStatus, coerce_cli_params,
     },
-    strategy_wire::{Session, WireTradeAction, build_bar_type_table},
+    strategy_step::{Session, StrategyTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_strategy_core::{
@@ -38,11 +38,11 @@ use velo_engine_core::{
 };
 use velo_ts_runtime::runtime::PreparedStrategy;
 use velo_ts_runtime::{
-    MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, StrategyRuntime,
+    MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, TsStrategyCore,
     read_source,
 };
 
-type EmittedTrades = Rc<RefCell<Vec<WireTradeAction>>>;
+type EmittedTrades = Rc<RefCell<Vec<StrategyTradeAction>>>;
 
 struct InProcessChannel {
     cache_rc: Rc<RefCell<Cache>>,
@@ -67,7 +67,7 @@ impl StrategyHostChannel for InProcessChannel {
         )
     }
 
-    fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+    fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
         if let Some(target) = action.trade.target()
             && !self.instruments.iter().any(|inst| inst.id() == target)
         {
@@ -78,7 +78,7 @@ impl StrategyHostChannel for InProcessChannel {
     }
 }
 
-pub struct InProcessBacktestStepHandlerFactory {
+pub struct SyncDirectDriverFactory {
     staged: Arc<StagedStrategy>,
     prepared: Option<PreparedStrategy>,
     strategy_id: StrategyId,
@@ -94,7 +94,7 @@ pub struct InProcessBacktestStepHandlerFactory {
     status_tx: watch::Sender<StrategyStatus>,
 }
 
-impl InProcessBacktestStepHandlerFactory {
+impl SyncDirectDriverFactory {
     pub fn new(
         staged: impl Into<Arc<StagedStrategy>>,
         strategy_id: StrategyId,
@@ -218,7 +218,7 @@ impl InProcessBacktestStepHandlerFactory {
                     Some(module) => module,
                     None => PreparedStrategy::compile(&source_path, &read_source(&source_path)?)?,
                 };
-                StrategyRuntime::from_prepared(
+                TsStrategyCore::from_prepared(
                     &prepared,
                     Some(shared_channel),
                     indicators_dir,
@@ -360,7 +360,7 @@ impl InProcessBacktestStepHandlerFactory {
                 )
             };
 
-        let mut handler = InProcessBacktestStepHandler {
+        let mut handler = SyncDirectDriver {
             deferred_start_ns: self.deferred_start_ns,
             _staged: self.staged,
             runtime,
@@ -405,7 +405,7 @@ impl InProcessBacktestStepHandlerFactory {
     }
 }
 
-impl BacktestStepHandlerFactory for InProcessBacktestStepHandlerFactory {
+impl BacktestStepHandlerFactory for SyncDirectDriverFactory {
     fn build_on_engine_thread(
         self: Box<Self>,
         cache_rc: Rc<RefCell<Cache>>,
@@ -431,10 +431,10 @@ impl BacktestStepHandlerFactory for InProcessBacktestStepHandlerFactory {
     }
 }
 
-pub struct InProcessBacktestStepHandler {
+pub struct SyncDirectDriver {
     deferred_start_ns: Option<u64>,
     _staged: Arc<StagedStrategy>,
-    runtime: StrategyRuntime,
+    runtime: TsStrategyCore,
     emitted_trades: EmittedTrades,
     tokio_rt: tokio::runtime::Runtime,
     core: BacktestStrategyCore,
@@ -444,8 +444,8 @@ pub struct InProcessBacktestStepHandler {
     finished: bool,
 }
 
-impl InProcessBacktestStepHandler {
-    fn drain_emitted_trades(&self) -> Vec<WireTradeAction> {
+impl SyncDirectDriver {
+    fn drain_emitted_trades(&self) -> Vec<StrategyTradeAction> {
         std::mem::take(&mut *self.emitted_trades.borrow_mut())
     }
 
@@ -546,7 +546,7 @@ impl InProcessBacktestStepHandler {
     }
 }
 
-impl BacktestStepHandler for InProcessBacktestStepHandler {
+impl BacktestStepHandler for SyncDirectDriver {
     fn warmup(&mut self, data: &Data) -> io::Result<()> {
         let event = match data {
             Data::BookDeltas(d) if self.callbacks.book_deltas => MarketEvent::BookDeltas(d),
@@ -748,7 +748,7 @@ impl BacktestStepHandler for InProcessBacktestStepHandler {
     }
 }
 
-impl InProcessBacktestStepHandler {
+impl SyncDirectDriver {
     fn finish_inner(
         &mut self,
         trailing_exec_events: Vec<StrategyExecutionEvent>,

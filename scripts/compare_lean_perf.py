@@ -21,7 +21,7 @@ CATALOG = ROOT / "crates/replay/tests/fixtures/short-funding"
 
 def run_opt(binary, data, jobs):
     cmd = [
-        binary, "opt", "--funding-catalog", CATALOG,
+        binary, *(["bt"] if binary.stem == "velo" else []), "opt", "--funding-catalog", CATALOG,
         "--parquet", data / "opt_30k.parquet", "--from", "1704083260000",
         "--to", "1704083560000", "--strategy", data / "grid_strat.ts",
         "--param", "bias=1..20:1", "--return-bucket-ms", "1000", "--json",

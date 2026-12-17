@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     strategy::{StrategyIndicatorSubscriptions, StrategyMarketCallbacks},
-    strategy_wire::{InputGap, Session},
+    strategy_step::{InputGap, Session},
 };
 use nautilus_model::data::BarType;
 

@@ -641,7 +641,7 @@ async fn finish_run(
 #[async_trait::async_trait(?Send)]
 impl velod::nuke_manager::EmergencyStopParticipant for VeloStrategySupervisor {
     fn participant_name(&self) -> &'static str {
-        "strategy_supervisor"
+        "strategies"
     }
 
     async fn freeze_and_cancel_pending(&self) -> velod::nuke_manager::EmergencyFreezeSummary {

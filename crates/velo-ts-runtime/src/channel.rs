@@ -5,13 +5,13 @@ use std::{cell::RefCell, io, rc::Rc};
 
 use velo_command::{
     strategy::{StrategyQuery, StrategyQueryResult},
-    strategy_wire::{Session, WireTradeAction},
+    strategy_step::{Session, StrategyTradeAction},
 };
 
 pub trait StrategyHostChannel: 'static {
     fn query(&mut self, query: StrategyQuery) -> io::Result<StrategyQueryResult>;
 
-    fn submit(&mut self, session: &Session, action: WireTradeAction) -> io::Result<()> {
+    fn submit(&mut self, session: &Session, action: StrategyTradeAction) -> io::Result<()> {
         if !session.authorize(&action.trade) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -21,7 +21,7 @@ pub trait StrategyHostChannel: 'static {
         self.push_trade(action)
     }
 
-    fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()>;
+    fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()>;
 }
 
 pub type SharedChannel = Rc<RefCell<dyn StrategyHostChannel>>;

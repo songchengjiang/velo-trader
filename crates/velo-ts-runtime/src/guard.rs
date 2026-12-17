@@ -400,7 +400,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{MarketEvent, StrategyRuntime};
+    use crate::{MarketEvent, TsStrategyCore};
 
     fn sample_quote() -> QuoteTick {
         QuoteTick::new(
@@ -434,7 +434,7 @@ mod tests {
             ..RuntimeGuardConfig::default()
         };
         let (mut rt, _, _) =
-            StrategyRuntime::new_with_guard(Path::new("oom.ts"), source, None, None, Some(cfg))
+            TsStrategyCore::new_with_guard(Path::new("oom.ts"), source, None, None, Some(cfg))
                 .await
                 .unwrap();
 
@@ -474,7 +474,7 @@ mod tests {
             ..RuntimeGuardConfig::default()
         };
         let (mut rt, _, _) =
-            StrategyRuntime::new_with_guard(Path::new("loop.ts"), source, None, None, Some(cfg))
+            TsStrategyCore::new_with_guard(Path::new("loop.ts"), source, None, None, Some(cfg))
                 .await
                 .unwrap();
 
@@ -512,7 +512,7 @@ mod tests {
             ..RuntimeGuardConfig::default()
         };
         let (mut rt, _, _) =
-            StrategyRuntime::new_with_guard(Path::new("cancel.ts"), source, None, None, Some(cfg))
+            TsStrategyCore::new_with_guard(Path::new("cancel.ts"), source, None, None, Some(cfg))
                 .await
                 .unwrap();
 
@@ -558,7 +558,7 @@ mod tests {
             ..RuntimeGuardConfig::default()
         };
         let (mut rt, _, _) =
-            StrategyRuntime::new_with_guard(Path::new("healthy.ts"), source, None, None, Some(cfg))
+            TsStrategyCore::new_with_guard(Path::new("healthy.ts"), source, None, None, Some(cfg))
                 .await
                 .unwrap();
 

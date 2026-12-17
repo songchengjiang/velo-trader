@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 sha2="0.10"
-velo-runner={path="../velo-runner"}
+velo-backtest={path="../../crates/velo-backtest"}
 ahash.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

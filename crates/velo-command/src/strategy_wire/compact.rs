@@ -1,6 +1,6 @@
 //! Fixed field order for execution events and strategy queries. All scalar widths are little-endian.
 use super::{
-    BinReader, WireError, put_price, put_qty, put_u16, put_u32, put_u64, write_str, write_u16_len,
+    BinReader, StrategyStepError, put_price, put_qty, put_u16, put_u32, put_u64, write_str, write_u16_len,
 };
 use crate::protocol::CommandError;
 use crate::strategy::{
@@ -18,9 +18,9 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use ustr::Ustr;
 
-type Result<T> = std::result::Result<T, WireError>;
-fn invalid() -> WireError {
-    WireError::InvalidPayload("invalid compact field".into())
+type Result<T> = std::result::Result<T, StrategyStepError>;
+fn invalid() -> StrategyStepError {
+    StrategyStepError::InvalidPayload("invalid compact field".into())
 }
 
 trait Field: Sized {

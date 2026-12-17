@@ -32,7 +32,7 @@ use velo_command::{
         BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState,
         StrategyStatus,
     },
-    strategy_wire::{Session, StepBatch, WireRequest, WireTradeAction, build_bar_type_table},
+    strategy_step::{Session, StepBatch, StepRequest, StrategyTradeAction, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_strategy_core::{bounded_message, publish_strategy_status, synthetic_order_denied},
@@ -232,7 +232,7 @@ pub(super) async fn supervise_async(
                 };
                 let all_bars = bar_type_table.clone();
                 let (startup_trades, startup_logs) = host
-                    .callback(WireRequest::Start {
+                    .callback(StepRequest::Start {
                         session,
                         bar_type: bound_bar_type,
                         indicator_bars,
@@ -524,7 +524,7 @@ impl LiveLoop<'_> {
         Ok(None)
     }
 
-    fn dispatch_trades(&mut self, actions: &[WireTradeAction]) {
+    fn dispatch_trades(&mut self, actions: &[StrategyTradeAction]) {
         if actions.is_empty() {
             return;
         }
@@ -643,7 +643,7 @@ enum StartupOutcome {
     Ready(
         Box<AsyncHost>,
         MarketFeedStream,
-        Vec<WireTradeAction>,
+        Vec<StrategyTradeAction>,
         Vec<String>,
         Option<u64>,
     ),

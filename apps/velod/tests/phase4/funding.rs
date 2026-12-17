@@ -104,7 +104,7 @@ fn amount(v: &Value) -> Decimal {
 fn held_pair_cannot_skip_a_missing_hour() {
     let tmp = tempfile::tempdir().unwrap();
     fixture(tmp.path(), &[H - 2000, H - 1000, T + 1], T + 10, &[]);
-    let result = background_command(velo_runner_bin())
+    let result = backtest_command()
         .args(["run", "--manifest"])
         .arg(tmp.path().join("run.json"))
         .arg("--json")
@@ -191,7 +191,7 @@ fn revise_btc(root: &Path, source: &str, change: impl FnOnce(&mut Value)) {
 }
 
 fn reject(root: &Path, expected: &str) {
-    let out = background_command(velo_runner_bin())
+    let out = backtest_command()
         .args(["run", "--manifest"])
         .arg(root.join("run.json"))
         .arg("--json")
@@ -397,7 +397,7 @@ fn parquet_command(dir: &Path, from: i64, to: i64, optimize: bool) -> Command {
         opt.args(["bt", "opt", "--param", "qty=0.01,0.02", "--jobs", "2"]);
         opt
     } else {
-        let mut runner = background_command(velo_runner_bin());
+        let mut runner = backtest_command();
         runner.arg("run");
         runner
     };
@@ -500,7 +500,7 @@ fn parquet_funding_catalog_cannot_select_the_input_mode() {
                 cmd.args(["bt", "opt", "--param", "qty=0.01"]);
                 cmd
             } else {
-                let mut cmd = background_command(velo_runner_bin());
+                let mut cmd = backtest_command();
                 cmd.arg("run");
                 cmd
             }
@@ -755,7 +755,7 @@ fn missing_second_leg_is_atomic_and_an_identical_shard_replay_is_harmless() {
             .unwrap()
             .retain(|s| s["source"] != "settlement_oracle");
     });
-    let result = background_command(velo_runner_bin())
+    let result = backtest_command()
         .args(["run", "--manifest"])
         .arg(dir.join("run.json"))
         .arg("--json")
@@ -882,7 +882,7 @@ fn opening_mid_hour_requires_proof_for_runner_and_opt_even_at_cash_only_eof() {
 
     fixture(dir, &times, to, &[]);
     revise(&manifest, |v| v["from"] = json!(from));
-    let out = background_command(velo_runner_bin())
+    let out = backtest_command()
         .args(["run", "--manifest"])
         .arg(&manifest)
         .args(["--chunk-frames", "1", "--json"])

@@ -1,5 +1,5 @@
 //! Transport-agnostic backtest/replay strategy order state machine, query evaluation,
-//! and status log buffering shared across `velod` (`replay`) and `velo-runner` (`backtest`).
+//! and status log buffering shared across `velod` (`replay`) and `velo-backtest` (`backtest`).
 
 use std::{collections::VecDeque, fmt, sync::Arc};
 
@@ -23,7 +23,7 @@ use velo_command::{
         InstrumentPage, MarketProduct, RecoveryState, RecoveryStatus, RiskStatus,
     },
     strategy::{StrategyExecutionEvent, StrategyQuery, StrategyStatus, StrategyTrade},
-    strategy_wire::WireTradeAction,
+    strategy_step::StrategyTradeAction,
 };
 
 use crate::{
@@ -73,7 +73,7 @@ pub fn publish_strategy_status(
 pub type MarketResolverFn = dyn Fn(&str) -> Option<InstrumentId> + Send + Sync;
 pub type MarketResolver = Arc<MarketResolverFn>;
 
-/// Transport-agnostic backtest/replay strategy state machine shared across `velod` and `velo-runner`.
+/// Transport-agnostic backtest/replay strategy state machine shared across `velod` and `velo-backtest`.
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
     instrument: InstrumentAny,
@@ -160,7 +160,7 @@ impl BacktestStrategyCore {
 
     pub fn plan_fire_and_forget_trades(
         &self,
-        actions: Vec<WireTradeAction>,
+        actions: Vec<StrategyTradeAction>,
         cache: Option<&Cache>,
         ts_event_ns: u64,
     ) -> (Vec<BufferedStrategyCommand>, Vec<StrategyExecutionEvent>) {

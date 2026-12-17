@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tokio={workspace=true,features=["rt","sync","time"]}
 deno_core = "=0.371.0"
 deno_error = "=0.7.3"
 # V8's temporal_rs 0.1.2 depends on ICU 2.1's unstable calendar API.

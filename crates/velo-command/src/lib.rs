@@ -9,5 +9,5 @@ pub mod jobs;
 pub mod manifest;
 pub mod protocol;
 pub mod strategy;
-pub mod strategy_wire;
+pub mod strategy_step;
 pub mod strategy_workspace;

@@ -1,5 +1,12 @@
 //! One V8 isolate per strategy. The engine never joins or blocks on this thread.
-use super::{CALLBACK_TIMEOUT, HOST_START_TIMEOUT, QUERY_BUDGET};
+use std::time::Duration;
+const HOST_START_TIMEOUT: Duration = Duration::from_secs(4);
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
+const QUERY_BUDGET: Duration = Duration::from_secs(5);
+use crate::{
+    MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, TsStrategyCore,
+    read_source,
+};
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -20,11 +27,7 @@ use velo_command::{
         StrategyIndicatorSubscriptions, StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery,
         StrategyQueryResult,
     },
-    strategy_wire::{WireReply, WireRequest, WireTradeAction},
-};
-use velo_ts_runtime::{
-    MarketEvent, RuntimeGuardConfig, SharedChannel, StrategyHostChannel, StrategyRuntime,
-    read_source,
+    strategy_step::{StepReply, StepRequest, StrategyTradeAction},
 };
 
 const MAX_ERROR_CHARS: usize = 2048;
@@ -42,34 +45,29 @@ struct Stamp {
 struct StrategyStepEnvelope {
     stamp: Stamp,
     queued: Instant,
-    request: WireRequest,
+    request: StepRequest,
 }
 struct Response {
     stamp: Stamp,
-    reply: WireReply,
+    reply: StepReply,
 }
 type QueryResponse = (Stamp, u32, StrategyQueryResult);
 
-pub(super) struct ThreadIsolatedDriver {
+pub struct ThreadIsolatedDriver {
     input: Option<SyncSender<StrategyStepEnvelope>>,
     query: Option<SyncSender<QueryResponse>>,
     output: output::Receiver<Response>,
-    pub(super) exit: oneshot::Receiver<Result<(), String>>,
+    pub exit: oneshot::Receiver<Result<(), String>>,
     stamp: Stamp,
 }
 impl ThreadIsolatedDriver {
-    pub(super) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.input.take();
         self.query.take();
         self.output.close();
     }
-    pub(super) fn send(
-        &mut self,
-        request: WireRequest,
-        generation: u64,
-        version: u64,
-    ) -> io::Result<()> {
-        if let WireRequest::QueryResult { id, result } = request {
+    pub fn send(&mut self, request: StepRequest, generation: u64, version: u64) -> io::Result<()> {
+        if let StepRequest::QueryResult { id, result } = request {
             return self
                 .query
                 .as_ref()
@@ -92,10 +90,10 @@ impl ThreadIsolatedDriver {
             })
             .map_err(|_| io::Error::other("Strategy input full or disconnected"))
     }
-    pub(super) fn version(&self) -> u64 {
+    pub fn version(&self) -> u64 {
         self.stamp.state_version
     }
-    pub(super) async fn receive(&mut self) -> io::Result<WireReply> {
+    pub async fn receive(&mut self) -> io::Result<StepReply> {
         let Response { stamp, reply } = self.output.recv().await.ok_or_else(closed)?;
         if stamp != self.stamp {
             return Err(io::Error::other("Stale strategy response"));
@@ -107,16 +105,16 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "Strategy thread exited")
 }
 
-pub(super) struct ReadyStrategy {
-    pub(super) driver: ThreadIsolatedDriver,
-    pub(super) callbacks: StrategyMarketCallbacks,
-    pub(super) indicators: StrategyIndicatorSubscriptions,
-    pub(super) execution_callbacks: bool,
-    pub(super) param_schema: BTreeMap<String, StrategyParamSpec>,
-    pub(super) initial_params: BTreeMap<String, Value>,
+pub struct ReadyStrategy {
+    pub driver: ThreadIsolatedDriver,
+    pub callbacks: StrategyMarketCallbacks,
+    pub indicators: StrategyIndicatorSubscriptions,
+    pub execution_callbacks: bool,
+    pub param_schema: BTreeMap<String, StrategyParamSpec>,
+    pub initial_params: BTreeMap<String, Value>,
 }
 
-pub(super) async fn spawn_strategy(
+pub async fn spawn_strategy(
     source: &Path,
     indicators: Option<&Path>,
     pending_limit: usize,
@@ -132,7 +130,7 @@ pub(super) async fn spawn_strategy(
     let (done, exit) = oneshot::channel();
     let path = source.to_owned();
     let dir = indicators.map(Path::to_owned);
-    velo_ts_runtime::init_platform();
+    crate::init_platform();
     std::thread::Builder::new()
         .name("velo-strategy".into())
         .stack_size(8 * 1024 * 1024)
@@ -169,7 +167,7 @@ pub(super) async fn spawn_strategy(
         .map_err(|_| {
             io::Error::new(io::ErrorKind::TimedOut, "Strategy thread startup timed out")
         })?? {
-        WireReply::Ready {
+        StepReply::Ready {
             callbacks,
             indicators,
             execution_callbacks,
@@ -183,7 +181,7 @@ pub(super) async fn spawn_strategy(
             param_schema,
             initial_params,
         }),
-        WireReply::Failed { message } => Err(io::Error::other(message)),
+        StepReply::Failed { message } => Err(io::Error::other(message)),
         _ => Err(io::Error::other("Invalid initialization reply")),
     }
 }
@@ -193,12 +191,12 @@ struct ThreadChannel {
     answers: Receiver<QueryResponse>,
     replies: output::Sender<Response>,
     pending_limit: usize,
-    pending_trades: Vec<WireTradeAction>,
+    pending_trades: Vec<StrategyTradeAction>,
     next_id: u32,
     stamp: Stamp,
 }
 impl ThreadChannel {
-    fn receive(&mut self) -> io::Result<Option<WireRequest>> {
+    fn receive(&mut self) -> io::Result<Option<StepRequest>> {
         let Ok(step) = self.requests.recv() else {
             return Ok(None);
         };
@@ -211,8 +209,8 @@ impl ThreadChannel {
         self.stamp = step.stamp;
         Ok(Some(step.request))
     }
-    fn send(&self, reply: WireReply) -> io::Result<()> {
-        if let WireReply::StepDone { logs, .. } | WireReply::ParamsUpdated { logs, .. } = &reply
+    fn send(&self, reply: StepReply) -> io::Result<()> {
+        if let StepReply::StepDone { logs, .. } | StepReply::ParamsUpdated { logs, .. } = &reply
             && (logs.len() > MAX_LOG_LINES
                 || logs.iter().map(String::len).sum::<usize>() > MAX_STEP_BYTES)
         {
@@ -225,7 +223,7 @@ impl ThreadChannel {
             })
             .map_err(|_| io::Error::other("Strategy output full or closed"))
     }
-    fn take_pending_trades(&mut self) -> Vec<WireTradeAction> {
+    fn take_pending_trades(&mut self) -> Vec<StrategyTradeAction> {
         std::mem::take(&mut self.pending_trades)
     }
 }
@@ -234,7 +232,7 @@ impl StrategyHostChannel for ThreadChannel {
         self.next_id = self.next_id.checked_add(1).ok_or_else(closed)?;
         let id = self.next_id;
         let deadline = Instant::now() + QUERY_BUDGET;
-        self.send(WireReply::Query { id, query })?;
+        self.send(StepReply::Query { id, query })?;
         match self
             .answers
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -247,7 +245,7 @@ impl StrategyHostChannel for ThreadChannel {
             _ => Err(closed()),
         }
     }
-    fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+    fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
         if self.pending_trades.len() >= self.pending_limit {
             return Err(io::Error::other("Strategy pending trade limit exceeded"));
         }
@@ -263,7 +261,7 @@ async fn run_loop(
     let channel: SharedChannel = connection.clone();
     let initialized = async {
         let source = read_source(&path)?;
-        StrategyRuntime::new_with_guard(
+        TsStrategyCore::new_with_guard(
             &path,
             &source,
             Some(channel),
@@ -279,7 +277,7 @@ async fn run_loop(
             return Ok(());
         }
     };
-    connection.borrow_mut().send(WireReply::Ready {
+    connection.borrow_mut().send(StepReply::Ready {
         callbacks,
         indicators,
         execution_callbacks: runtime.execution_callbacks,
@@ -288,28 +286,28 @@ async fn run_loop(
     })?;
 
     let (mut bound, mut stopping, mut warming_up) =
-        (None::<velo_command::strategy_wire::Session>, false, false);
+        (None::<velo_command::strategy_step::Session>, false, false);
     let mut last_warmed: Vec<String> = Vec::new();
     let track_warmed = runtime.has_indicator_deps();
     loop {
         let Some(request) = connection.borrow_mut().receive()? else {
             break;
         };
-        let finished = matches!(request, WireRequest::FinishStop);
+        let finished = matches!(request, StepRequest::FinishStop);
         let has_inst = |id: &_| {
             bound
                 .as_ref()
                 .is_some_and(|s| s.instrument_table.contains(id))
         };
         let (reply, recoverable_error) = match request {
-            WireRequest::UpdateParams {
+            StepRequest::UpdateParams {
                 updates,
                 expected_version,
             } if !stopping => match runtime.update_params(updates, expected_version).await {
                 Ok((version, params, logs)) => {
                     let _ = connection.borrow_mut().take_pending_trades();
                     (
-                        WireReply::ParamsUpdated {
+                        StepReply::ParamsUpdated {
                             version,
                             params,
                             logs,
@@ -329,25 +327,25 @@ async fn run_loop(
                 let maybe_updates_warmed = track_warmed
                     && matches!(
                         other,
-                        WireRequest::Start { .. }
-                            | WireRequest::Warmup(_)
-                            | WireRequest::StepBatch(_)
-                            | WireRequest::InputGap { .. }
-                            | WireRequest::Quote(_)
-                            | WireRequest::TradeTick(_)
-                            | WireRequest::BookDeltas(_)
-                            | WireRequest::Bar(_)
+                        StepRequest::Start { .. }
+                            | StepRequest::Warmup(_)
+                            | StepRequest::StepBatch(_)
+                            | StepRequest::InputGap { .. }
+                            | StepRequest::Quote(_)
+                            | StepRequest::TradeTick(_)
+                            | StepRequest::BookDeltas(_)
+                            | StepRequest::Bar(_)
                     );
                 let result = match other {
-                    WireRequest::InputGap {
+                    StepRequest::InputGap {
                         instrument_id,
                         source,
                     } if bound.is_some() => runtime.invalidate(instrument_id, source).await,
-                    WireRequest::FinishStop if stopping => Ok(Vec::new()),
+                    StepRequest::FinishStop if stopping => Ok(Vec::new()),
                     _ if stopping => {
                         Err("Unexpected request while the strategy is stopping".to_owned())
                     }
-                    WireRequest::Start {
+                    StepRequest::Start {
                         session,
                         bar_type,
                         indicator_bars,
@@ -365,58 +363,58 @@ async fn run_loop(
                             )
                             .await
                     }
-                    WireRequest::Warmup(enabled) if bound.is_some() && enabled != warming_up => {
+                    StepRequest::Warmup(enabled) if bound.is_some() && enabled != warming_up => {
                         warming_up = enabled;
                         Ok(Vec::new())
                     }
-                    WireRequest::StepBatch(batch) if bound.is_some() => {
+                    StepRequest::StepBatch(batch) if bound.is_some() => {
                         runtime.process_step_batch(&batch, warming_up).await
                     }
-                    WireRequest::TimerTick(now_ms) if bound.is_some() => {
+                    StepRequest::TimerTick(now_ms) if bound.is_some() => {
                         runtime.invoke_timer(now_ms).await
                     }
-                    WireRequest::MarkFunding(ev) if has_inst(&ev.instrument_id) => {
+                    StepRequest::MarkFunding(ev) if has_inst(&ev.instrument_id) => {
                         runtime.invoke_mark_funding(&ev).await
                     }
-                    WireRequest::BookSnapshot(snap) if has_inst(&snap.instrument_id) => {
+                    StepRequest::BookSnapshot(snap) if has_inst(&snap.instrument_id) => {
                         runtime.update_book_snapshot(snap);
                         Ok(Vec::new())
                     }
-                    WireRequest::Quote(q) if has_inst(&q.instrument_id) => {
+                    StepRequest::Quote(q) if has_inst(&q.instrument_id) => {
                         runtime
                             .process_market(MarketEvent::Quote(&q), warming_up)
                             .await
                     }
-                    WireRequest::TradeTick(t) if has_inst(&t.instrument_id) => {
+                    StepRequest::TradeTick(t) if has_inst(&t.instrument_id) => {
                         runtime
                             .process_market(MarketEvent::Trade(&t), warming_up)
                             .await
                     }
-                    WireRequest::BookDeltas(d) if has_inst(&d.instrument_id) => {
+                    StepRequest::BookDeltas(d) if has_inst(&d.instrument_id) => {
                         runtime
                             .process_market(MarketEvent::BookDeltas(&d), warming_up)
                             .await
                     }
-                    WireRequest::Bar(b) if has_inst(&b.instrument_id()) => {
+                    StepRequest::Bar(b) if has_inst(&b.instrument_id()) => {
                         runtime
                             .process_market(MarketEvent::Bar(&b), warming_up)
                             .await
                     }
-                    WireRequest::Execution(ev) if has_inst(&ev.owner().1) => {
+                    StepRequest::Execution(ev) if has_inst(&ev.owner().1) => {
                         runtime.invoke_execution(&ev).await
                     }
-                    WireRequest::Execution(_) => {
+                    StepRequest::Execution(_) => {
                         Err("Execution event does not match the strategy's instrument".to_owned())
                     }
-                    WireRequest::Quote(_)
-                    | WireRequest::TradeTick(_)
-                    | WireRequest::BookDeltas(_)
-                    | WireRequest::Bar(_)
-                    | WireRequest::MarkFunding(_)
-                    | WireRequest::BookSnapshot(_) => {
+                    StepRequest::Quote(_)
+                    | StepRequest::TradeTick(_)
+                    | StepRequest::BookDeltas(_)
+                    | StepRequest::Bar(_)
+                    | StepRequest::MarkFunding(_)
+                    | StepRequest::BookSnapshot(_) => {
                         Err("Market event does not match the strategy's instrument".to_owned())
                     }
-                    WireRequest::Stop if bound.is_some() => {
+                    StepRequest::Stop if bound.is_some() => {
                         stopping = true;
                         runtime.invoke("on_stop", None).await
                     }
@@ -426,20 +424,20 @@ async fn run_loop(
                     let next = runtime.warmed_indicators().await;
                     if next != last_warmed {
                         last_warmed = next.clone();
-                        connection.borrow_mut().send(WireReply::Warmed(next))?;
+                        connection.borrow_mut().send(StepReply::Warmed(next))?;
                     }
                 }
                 let trades = connection.borrow_mut().take_pending_trades();
                 (
                     match result {
-                        Ok(logs) => WireReply::StepDone { trades, logs },
+                        Ok(logs) => StepReply::StepDone { trades, logs },
                         Err(m) => failure(m),
                     },
                     false,
                 )
             }
         };
-        let fatal = matches!(reply, WireReply::Failed { .. }) && !recoverable_error;
+        let fatal = matches!(reply, StepReply::Failed { .. }) && !recoverable_error;
         connection.borrow_mut().send(reply)?;
         if finished || fatal {
             break;
@@ -448,8 +446,8 @@ async fn run_loop(
     Ok(())
 }
 
-fn failure(message: String) -> WireReply {
-    WireReply::Failed {
+fn failure(message: String) -> StepReply {
+    StepReply::Failed {
         message: message.chars().take(MAX_ERROR_CHARS).collect(),
     }
 }

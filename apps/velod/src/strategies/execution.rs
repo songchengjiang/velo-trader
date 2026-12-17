@@ -15,7 +15,7 @@ use velo_command::{
         RecoveryStatus, RiskStatus,
     },
     strategy::{BookSnapshot, StrategyQuery, StrategyTrade},
-    strategy_wire::WireTradeAction,
+    strategy_step::StrategyTradeAction,
 };
 use velo_engine_core::{
     backtest_strategy_core::{
@@ -378,7 +378,7 @@ pub(super) fn offline_paper_fixture_default_quote(instrument_id: InstrumentId) -
     )
 }
 
-/// Fire-and-Forget synchronous dispatch for one [`WireTradeAction`] emitted during a callback.
+/// Fire-and-Forget synchronous dispatch for one [`StrategyTradeAction`] emitted during a callback.
 ///
 /// Never awaits venue ACKs or REST endpoints. Returns `Err((instrument_id, err))` ONLY on
 /// immediate local planning, authorization, epoch, or `RiskGate` rejection so the supervisor
@@ -389,7 +389,7 @@ pub(super) fn dispatch_strategy_trade_fire_and_forget(
     strategy_id: StrategyId,
     instruments: &[InstrumentAny],
     role_gate: Option<&RoleGate>,
-    action: &WireTradeAction,
+    action: &StrategyTradeAction,
     last_quotes: &HashMap<InstrumentId, QuoteTick>,
     intent_epoch: u64,
     epoch_gate: &AtomicU64,

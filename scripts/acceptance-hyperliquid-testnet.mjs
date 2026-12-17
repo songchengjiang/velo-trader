@@ -345,7 +345,6 @@ function childEnvironment(dataDir, binDir) {
     VELO_DATA_DIR: dataDir,
     VELO_IPC_NAMESPACE: "hl-check-" + randomUUID(),
     VELO_ALIASES_FILE: join(dataDir, "aliases.json"),
-    VELO_RUNNER: join(binDir, process.platform === "win32" ? "velo-runner.exe" : "velo-runner"),
   };
 }
 

@@ -43,7 +43,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use velo_command::{
     protocol::CommandError,
     strategy::{BookSnapshot, MarkFundingEvent, StrategyExecutionEvent},
-    strategy_wire::{InputGap, StepBatch},
+    strategy_step::{InputGap, StepBatch},
 };
 
 use crate::{

@@ -201,7 +201,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 .map_or(2, usize::from)
                 .div_ceil(MAX_JOBS)
                 .clamp(2, 32);
-            let result = velo_runner::execute(
+            let result = velo_backtest::execute(
                 request.args,
                 &request.cwd,
                 job_stop.clone(),

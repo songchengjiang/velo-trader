@@ -1,4 +1,4 @@
-//! Pure Velo trading engine core shared by `velod` (Live/Paper/Replay) and `velo-runner`
+//! Pure Velo trading engine core shared by `velod` (Live/Paper/Replay) and `velo-backtest`
 //! (headless Backtest).
 //!
 //! Strictly decoupled from `rusqlite`, `nautilus-live`, `nautilus-network`,

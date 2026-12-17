@@ -500,7 +500,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             // Both BTC strategies AND ETH strategy receive their respective quotes!
             let recv_quote = |mb: std::sync::Arc<velod::bridge::MarketMailbox>| async move {
                 loop {
-                    let mut batch = velo_command::strategy_wire::StepBatch::default();
+                    let mut batch = velo_command::strategy_step::StepBatch::default();
                     if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                         return batch.quotes.pop().unwrap();
                     }

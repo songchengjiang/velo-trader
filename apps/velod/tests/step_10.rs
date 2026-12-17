@@ -464,10 +464,11 @@ export default VeloStrategy({
         );
     };
 
-    // 1. BACKTEST mode (`velo-runner run` with `--leverage`, `--submit-latency-ms`, `--cancel-latency-ms`, `--bind`).
+    // 1. BACKTEST mode (`velo bt run` with `--leverage`, `--submit-latency-ms`, `--cancel-latency-ms`, `--bind`).
     let runner_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
-        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
+        .with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
     let bt_out = Command::new(&runner_bin)
+        .arg("bt")
         .args([
             "run",
             "--data-dir",
@@ -535,7 +536,7 @@ export default VeloStrategy({
                 .unwrap()
         }
 
-        // 2. PAPER mode (`velod --environment paper --offline` + `VELO_PAPER_SIM=1` + `velo-runner` subprocess).
+        // 2. PAPER mode (`velod --environment paper --offline` + `VELO_PAPER_SIM=1` + `velo-backtest` subprocess).
         {
             let ns = format!("step10-iso-paper-{}", std::process::id());
             let data_dir = tmp.path().join("paper-data");

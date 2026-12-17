@@ -68,10 +68,6 @@ pub enum ControlRequest {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "IPC request enum decoded once per frame"
-)]
 pub enum IpcRequest {
     Control(ControlRequest),
     Backtest(crate::jobs::JobRequest),

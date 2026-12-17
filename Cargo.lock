@@ -6967,6 +6967,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2799ffb329a792ecfd902b71306c8a815a6ef1c0470fa9953a6aa4d4cecbe511"
 
 [[package]]
+name = "velo-backtest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "clap",
+ "nautilus-backtest",
+ "nautilus-common",
+ "nautilus-execution",
+ "nautilus-model",
+ "parquet",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "velo-command",
+ "velo-engine-core",
+ "velo-replay",
+ "velo-ts-runtime",
+ "velo-venues-core",
+]
+
+[[package]]
 name = "velo-cli"
 version = "0.1.0"
 dependencies = [
@@ -6993,7 +7018,6 @@ dependencies = [
  "libc",
  "nautilus-core",
  "nautilus-model",
- "rmp-serde",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -7045,31 +7069,6 @@ dependencies = [
  "tempfile",
  "velo-command",
  "velo-engine-core",
- "velo-venues-core",
-]
-
-[[package]]
-name = "velo-runner"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow-array",
- "arrow-schema",
- "clap",
- "nautilus-backtest",
- "nautilus-common",
- "nautilus-execution",
- "nautilus-model",
- "parquet",
- "rust_decimal",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "velo-command",
- "velo-engine-core",
- "velo-replay",
- "velo-ts-runtime",
  "velo-venues-core",
 ]
 
@@ -7175,10 +7174,10 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "ustr",
+ "velo-backtest",
  "velo-command",
  "velo-engine-core",
  "velo-replay",
- "velo-runner",
  "velo-storage",
  "velo-ts-runtime",
  "velo-venues",

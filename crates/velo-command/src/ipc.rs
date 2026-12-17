@@ -333,96 +333,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn connect_sync_exchanges_strategy_wire_frames_with_async_listener() {
-        use std::io::Write as _;
-
-        use tokio::io::AsyncReadExt as _;
-
-        use crate::strategy_wire::{
-            AsyncWireReader, AsyncWireWriter, SyncWireReader, SyncWireWriter, WIRE_TOKEN_BYTES,
-            WireReply, WireRequest,
-        };
-
-        let namespace = format!("sync-wire-test-{}", std::process::id());
-        let endpoint = Endpoint::with_namespace(Environment::Paper, &namespace).unwrap();
-        let raw_name = endpoint.name().to_owned();
-        let token = [0xABu8; WIRE_TOKEN_BYTES];
+    async fn sync_control_and_async_listener_interoperate() {
+        let endpoint = Endpoint::with_namespace(
+            Environment::Backtest,
+            &format!("sync-test-{}", std::process::id()),
+        )
+        .unwrap();
         let mut listener = LocalListener::bind(&endpoint).unwrap();
-
-        let client_handle = std::thread::spawn(move || {
-            let ep = Endpoint::from_raw_name(raw_name).unwrap();
-            let mut client = connect_sync(&ep).unwrap();
-            client.write_all(&token).unwrap();
-            client.flush().unwrap();
-            let write_client = client.try_clone().unwrap();
-            let mut reader = SyncWireReader::new(client);
-            let mut writer = SyncWireWriter::new(write_client);
-
-            writer
-                .write_reply(&WireReply::Ready {
-                    callbacks: crate::strategy::StrategyMarketCallbacks::default(),
-                    indicators: crate::strategy::StrategyIndicatorSubscriptions::default(),
-                    execution_callbacks: false,
-                    param_schema: std::collections::BTreeMap::new(),
-                    initial_params: std::collections::BTreeMap::new(),
-                })
-                .unwrap();
-            assert_eq!(reader.read_request().unwrap(), Some(WireRequest::Stop));
-            writer
-                .write_reply(&WireReply::StepDone {
-                    trades: Vec::new(),
-                    logs: Vec::new(),
-                })
-                .unwrap();
-            assert_eq!(
-                reader.read_request().unwrap(),
-                Some(WireRequest::FinishStop)
-            );
-            writer
-                .write_reply(&WireReply::StepDone {
-                    trades: Vec::new(),
-                    logs: vec!["bye".into()],
-                })
-                .unwrap();
+        let client = std::thread::spawn(move || {
+            let mut client = connect_sync(&endpoint).unwrap();
+            write_frame_sync(&mut client, &crate::protocol::ControlRequest::DaemonInfo).unwrap();
+            read_frame_sync::<_, String>(&mut client).unwrap().unwrap()
         });
-
-        let mut conn = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-            .await
-            .expect("strategy client did not connect within 5 s")
-            .unwrap();
-        drop(listener);
-        let mut received = [0u8; WIRE_TOKEN_BYTES];
-        conn.read_exact(&mut received).await.unwrap();
-        assert_eq!(received, token);
-
-        let (read_half, write_half) = tokio::io::split(conn);
-        let mut reader = AsyncWireReader::new(read_half);
-        let mut writer = AsyncWireWriter::new(write_half);
-
-        assert!(matches!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::Ready { .. })
-        ));
-        writer.write_request(&WireRequest::Stop).await.unwrap();
+        let mut stream = listener.accept().await.unwrap();
         assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::StepDone {
-                trades: Vec::new(),
-                logs: Vec::new(),
-            })
+            read_frame::<_, crate::protocol::ControlRequest>(&mut stream)
+                .await
+                .unwrap(),
+            Some(crate::protocol::ControlRequest::DaemonInfo)
         );
-        writer
-            .write_request(&WireRequest::FinishStop)
-            .await
-            .unwrap();
-        assert_eq!(
-            reader.read_reply().await.unwrap(),
-            Some(WireReply::StepDone {
-                trades: Vec::new(),
-                logs: vec!["bye".into()],
-            })
-        );
-
-        client_handle.join().unwrap();
+        write_frame(&mut stream, &"ready").await.unwrap();
+        assert_eq!(client.join().unwrap(), "ready");
     }
 }

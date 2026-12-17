@@ -1,5 +1,5 @@
-//! Real end-to-end tests exercising `velod` + `velo` CLI + `velo-runner` child processes
-//! across headless backtest (`velo-runner run` / `velo backtest run`),
+//! Real end-to-end tests exercising `velod` + `velo` CLI + `velo-backtest` child processes
+//! across headless backtest (`velo bt run` / `velo backtest run`),
 //! and `--environment paper` (`LiveNode` + `add_simulated_exec_client`).
 
 // Synthetic fundingHistory proves settlement before the short BTC windows.
@@ -93,16 +93,6 @@ fn velo_cli_bin() -> PathBuf {
     cli_bin
 }
 
-fn velo_runner_bin() -> PathBuf {
-    let runner_bin = Path::new(env!("CARGO_BIN_EXE_velod"))
-        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        runner_bin.is_file(),
-        "build velo-runner before running phase4 e2e tests"
-    );
-    runner_bin
-}
-
 fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
@@ -116,20 +106,26 @@ fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(program)
 }
 
+fn backtest_command() -> Command {
+    let mut cmd = background_command(velo_cli_bin());
+    cmd.arg("bt");
+    cmd
+}
 fn run_headless_backtest_json(args: &[&str]) -> Value {
-    let out = background_command(velo_runner_bin())
+    let out = background_command(velo_cli_bin())
+        .arg("bt")
         .arg("run")
         .args(args)
         .arg("--json")
         .output()
-        .expect("spawn velo-runner run");
+        .expect("spawn velo bt run");
     assert!(
         out.status.success(),
-        "velo-runner run failed: stdout={} stderr={}",
+        "velo bt run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo-runner run --json")
+    serde_json::from_slice(&out.stdout).expect("valid JSON output from velo bt run --json")
 }
 
 fn run_cli_bt_json(prefix: &str, args: &[&str]) -> Value {
@@ -338,11 +334,12 @@ fn e2e_historical_input_rejects_invalid_parquet_then_accepts_valid_input() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    // Headless `velo-runner run` also rejects invalid and wrong-schema Parquet files cleanly.
+    // Headless `velo bt run` also rejects invalid and wrong-schema Parquet files cleanly.
     let noop_strat = dir.path().join("noop.ts");
     fs::write(&noop_strat, "export default { on_quote() {} };\n").unwrap();
     for bad in [&invalid, &wrong_schema] {
-        let out = background_command(velo_runner_bin())
+        let out = background_command(velo_cli_bin())
+            .arg("bt")
             .args([
                 "run",
                 "--parquet",
@@ -392,7 +389,8 @@ export default {
     let parquet = dir.path().join("l2.parquet");
     write_l2_parquet(&parquet, &[(1000, "50000.0", "50001.0")]);
 
-    let bad_range = background_command(velo_runner_bin())
+    let bad_range = background_command(velo_cli_bin())
+        .arg("bt")
         .args([
             "run",
             "--parquet",
@@ -1390,7 +1388,7 @@ export default VeloStrategy({
     assert_eq!(stop_ev["result"]["exchange"]["data"][0]["state"], "stopped");
     daemon.stop();
 
-    // 2. Headless `velo-runner run` with the exact same TS strategy (`ctx.trade.batch(...)`)
+    // 2. Headless `velo bt run` with the exact same TS strategy (`ctx.trade.batch(...)`)
     const T0: i64 = 1_704_083_260_000;
     let parquet_path = dir.path().join("batch_bt.parquet");
     write_l2_parquet(
@@ -1638,7 +1636,7 @@ export default VeloStrategy({
         ],
     );
 
-    // 3a. Headless Backtest mode (`velo-runner run`)
+    // 3a. Headless Backtest mode (`velo bt run`)
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
@@ -1759,7 +1757,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo-runner run`) Case A & Case B
+    // Headless Backtest (`velo bt run`) Case A & Case B
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_po = run_headless_backtest_json(&[
@@ -1883,7 +1881,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Headless Backtest (`velo-runner run`) for `on_start` + final-frame isolation
+    // Headless Backtest (`velo bt run`) for `on_start` + final-frame isolation
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let bt_json = run_headless_backtest_json(&[
@@ -2257,7 +2255,7 @@ export default VeloStrategy({
         ],
     );
 
-    // 1. Run via headless in-process V8 (`velo-runner run --json`)
+    // 1. Run via headless in-process V8 (`velo bt run --json`)
     let from_s = T0.to_string();
     let to_s = (T0 + 500).to_string();
     let in_proc = run_headless_backtest_json(&[

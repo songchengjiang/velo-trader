@@ -38,7 +38,7 @@ use velo_command::{
         StrategyMarketCallbacks, StrategyParamSpec, StrategyQuery, StrategyQueryResult,
         validate_param_schema, validate_param_updates,
     },
-    strategy_wire::{
+    strategy_step::{
         InputGap, Session, StepBatch, build_bar_type_table, decode_trade_action_binary,
     },
 };
@@ -560,7 +560,7 @@ impl V8MarketCache {
     }
 }
 
-pub struct StrategyRuntime {
+pub struct TsStrategyCore {
     invoke: Option<v8::Global<v8::Function>>,
     market_cache: Option<V8MarketCache>,
     runtime: GuardedJsRuntime,
@@ -574,7 +574,7 @@ pub struct StrategyRuntime {
     pub execution_callbacks: bool,
 }
 
-impl Drop for StrategyRuntime {
+impl Drop for TsStrategyCore {
     fn drop(&mut self) {
         self.runtime.enter();
         drop(self.market_cache.take());
@@ -597,7 +597,7 @@ enum FastCall<'a> {
     Execution(&'a StrategyExecutionEvent),
 }
 
-impl StrategyRuntime {
+impl TsStrategyCore {
     pub async fn new(
         path: &Path,
         source: &str,
@@ -1631,7 +1631,7 @@ mod tests {
         strategy::{
             BookSnapshot, MarkFundingEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
         },
-        strategy_wire::{Session, StepBatch, WireTradeAction},
+        strategy_step::{Session, StepBatch, StrategyTradeAction},
     };
 
     use super::*;
@@ -1639,7 +1639,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestChannel {
-        trades: Vec<WireTradeAction>,
+        trades: Vec<StrategyTradeAction>,
         queries: Vec<StrategyQuery>,
     }
 
@@ -1651,7 +1651,7 @@ mod tests {
             })
         }
 
-        fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+        fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
             self.trades.push(action);
             Ok(())
         }
@@ -1715,7 +1715,7 @@ export default defineStrategy({
 "#;
         let chan = Rc::new(RefCell::new(TestChannel::default()));
         let (mut rt, callbacks, _) =
-            StrategyRuntime::new(Path::new("hft.ts"), source, Some(chan.clone()), None)
+            TsStrategyCore::new(Path::new("hft.ts"), source, Some(chan.clone()), None)
                 .await
                 .unwrap();
         assert!(callbacks.quote);
@@ -1805,7 +1805,7 @@ export default {
 };
 "#;
         let chan = Rc::new(RefCell::new(TestChannel::default()));
-        let (mut rt, _, _) = StrategyRuntime::new(Path::new("p.ts"), source, Some(chan), None)
+        let (mut rt, _, _) = TsStrategyCore::new(Path::new("p.ts"), source, Some(chan), None)
             .await
             .unwrap();
         rt.start(btc, None, BTreeMap::new()).await.unwrap();
@@ -1887,7 +1887,7 @@ export default VeloStrategy({
 "#;
         struct ResolveChannel {
             queries: Vec<StrategyQuery>,
-            trades: Vec<WireTradeAction>,
+            trades: Vec<StrategyTradeAction>,
             sol: InstrumentId,
         }
         impl StrategyHostChannel for ResolveChannel {
@@ -1910,7 +1910,7 @@ export default VeloStrategy({
                     data: serde_json::json!([]),
                 })
             }
-            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+            fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
                 self.trades.push(action);
                 Ok(())
             }
@@ -1921,7 +1921,7 @@ export default VeloStrategy({
             sol,
         }));
         let (mut rt, _, subs) =
-            StrategyRuntime::new(Path::new("form_b.ts"), source, Some(chan.clone()), None)
+            TsStrategyCore::new(Path::new("form_b.ts"), source, Some(chan.clone()), None)
                 .await
                 .unwrap();
         assert_eq!(subs.roles.len(), 2);
@@ -1979,7 +1979,7 @@ export default defineStrategy({
   on_bar() {},
 });
 "#;
-        let err = match StrategyRuntime::new(Path::new("dup_define.ts"), source, None, None).await {
+        let err = match TsStrategyCore::new(Path::new("dup_define.ts"), source, None, None).await {
             Ok(_) => panic!("expected duplicate indicator key error"),
             Err(e) => e,
         };
@@ -2004,14 +2004,14 @@ export default defineStrategy({
   },
 });
 "#;
-        struct RecChan(Vec<WireTradeAction>);
+        struct RecChan(Vec<StrategyTradeAction>);
         impl StrategyHostChannel for RecChan {
             fn query(&mut self, _: StrategyQuery) -> io::Result<StrategyQueryResult> {
                 Ok(StrategyQueryResult::Ok {
                     data: serde_json::json!(null),
                 })
             }
-            fn push_trade(&mut self, action: WireTradeAction) -> io::Result<()> {
+            fn push_trade(&mut self, action: StrategyTradeAction) -> io::Result<()> {
                 self.0.push(action);
                 Ok(())
             }
@@ -2019,7 +2019,7 @@ export default defineStrategy({
         let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let chan = Rc::new(RefCell::new(RecChan(Vec::new())));
         let (mut rt, _, _) =
-            StrategyRuntime::new(Path::new("ff_ev.ts"), source, Some(chan.clone()), None)
+            TsStrategyCore::new(Path::new("ff_ev.ts"), source, Some(chan.clone()), None)
                 .await
                 .unwrap();
         rt.start_session(

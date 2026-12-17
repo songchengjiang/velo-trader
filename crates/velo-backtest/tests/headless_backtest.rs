@@ -1,4 +1,4 @@
-//! Integration tests for PR 3 headless parallel backtest (`velo-runner run` & `velo backtest run`),
+//! Integration tests for PR 3 headless parallel backtest (`velo bt run` & `velo backtest run`),
 //! multi-strategy risk sharing, `--json` contract, OOM/Watchdog/stop_flag isolation, 4-way
 //! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.
 
@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,24 +41,18 @@ use nautilus_model::{
 };
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
-use tokio::{
-    io::{AsyncReadExt as _, ReadHalf, WriteHalf},
-    process::{Child, Command as TokioCommand},
-    sync::watch,
-    time::timeout,
+use tokio::sync::watch;
+use velo_backtest::{
+    in_process_ts::SyncDirectDriverFactory,
+    replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
 };
 use velo_command::{
-    ipc::{Endpoint, LocalConnection, LocalListener},
-    protocol::{BacktestState, Environment},
+    protocol::BacktestState,
     strategy::{
-        SIMULATED_PENDING_TRADES, STRATEGY_PENDING_TRADES_ENV, StrategyExecutionEvent,
-        StrategyMarketCallbacks, StrategyQueryResult, StrategyState, StrategyStatus,
+        SIMULATED_PENDING_TRADES, StrategyExecutionEvent, StrategyMarketCallbacks,
+        StrategyQueryResult, StrategyState, StrategyStatus,
     },
-    strategy_wire::{
-        AsyncWireReader, AsyncWireWriter, RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST,
-        STRATEGY_ENDPOINT_ENV, STRATEGY_SOURCE_ENV, STRATEGY_TOKEN_ENV, WIRE_TOKEN_BYTES,
-        WireReply, WireRequest, build_bar_type_table, encode_token_hex,
-    },
+    strategy_step::{StepReply, StepRequest, build_bar_type_table},
 };
 use velo_engine_core::{
     backtest_host::{
@@ -75,24 +69,21 @@ use velo_engine_core::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
-use velo_runner::{
-    in_process_ts::InProcessBacktestStepHandlerFactory,
-    replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
-};
 use velo_ts_runtime::RuntimeGuardConfig;
 
-fn runner_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
-}
-
 fn cli_bin() -> PathBuf {
-    let bin = runner_bin().with_file_name(format!("velo{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        bin.is_file(),
-        "Expected {} next to velo-runner; run `cargo build --locked --workspace --bins`",
-        bin.display()
-    );
-    bin
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("velo{}", std::env::consts::EXE_SUFFIX))
+}
+fn bt_command() -> Command {
+    let mut cmd = Command::new(cli_bin());
+    cmd.arg("bt");
+    cmd
 }
 
 fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
@@ -252,8 +243,8 @@ export default VeloStrategy({
         strat_b.to_str().unwrap(),
     ];
 
-    // 1. Direct `velo-runner run --json`
-    let direct = Command::new(runner_bin())
+    // 1. Direct `velo bt run --json`
+    let direct = bt_command()
         .arg("run")
         .args(base_args)
         .arg("--json")
@@ -283,7 +274,7 @@ export default VeloStrategy({
             .len(),
         64
     );
-    let missing = Command::new(runner_bin())
+    let missing = bt_command()
         .arg("run")
         .args(&base_args[2..])
         .arg("--json")
@@ -317,11 +308,7 @@ export default VeloStrategy({
     assert!(!b_logs.contains(&"beta_buy_unexpected_ok"), "{b_logs:?}");
 
     // 2. Human-readable output (non-`--json`)
-    let human = Command::new(runner_bin())
-        .arg("run")
-        .args(base_args)
-        .output()
-        .unwrap();
+    let human = bt_command().arg("run").args(base_args).output().unwrap();
     assert!(human.status.success());
     let human_stdout = String::from_utf8(human.stdout).unwrap();
     assert!(
@@ -336,7 +323,6 @@ export default VeloStrategy({
     // 3. `velo backtest run` and `velo bt run` CLI passthrough produce identical summary & logs
     for prefix in ["backtest", "bt"] {
         let cli_out = Command::new(cli_bin())
-            .env("VELO_RUNNER", runner_bin())
             .args([prefix, "run"])
             .args(base_args)
             .arg("--json")
@@ -390,7 +376,7 @@ export default {
     )
     .unwrap();
 
-    let out = Command::new(runner_bin())
+    let out = bt_command()
         .args([
             "run",
             "--parquet",
@@ -463,7 +449,7 @@ export default {
     .unwrap();
 
     let started = Instant::now();
-    let out = Command::new(runner_bin())
+    let out = bt_command()
         .args([
             "run",
             "--parquet",
@@ -516,7 +502,7 @@ export default {
     )
     .unwrap();
 
-    let out = Command::new(runner_bin())
+    let out = bt_command()
         .args([
             "run",
             "--parquet",
@@ -600,7 +586,7 @@ export default {
         stop_flag: Some(Arc::clone(&stop_flag)),
         ..RuntimeGuardConfig::default()
     };
-    let factory = InProcessBacktestStepHandlerFactory::new(
+    let factory = SyncDirectDriverFactory::new(
         staged,
         StrategyId::from("VELO-BT-CANCEL"),
         instrument,
@@ -718,7 +704,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    // Launch 4 concurrent processes: 2 via `velo backtest run`, 2 via `velo-runner run`
+    // Launch 4 concurrent processes: 2 via `velo backtest run`, 2 via `velo bt run`
     let configs = [
         (true, T0, T0 + 500, strat_buy.clone(), "10000"),
         (false, T0, T0 + 500, strat_buy.clone(), "10000"),
@@ -735,11 +721,10 @@ export default VeloStrategy({
                 let to_s = to.to_string();
                 let mut cmd = if via_cli {
                     let mut c = Command::new(cli_bin());
-                    c.env("VELO_RUNNER", runner_bin());
                     c.args(["backtest", "run"]);
                     c
                 } else {
-                    let mut c = Command::new(runner_bin());
+                    let mut c = bt_command();
                     c.arg("run");
                     c
                 };
@@ -870,7 +855,7 @@ export default VeloStrategy({
         param_schema: BTreeMap::new(),
         run_epoch: 1,
     });
-    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+    let factory = Box::new(SyncDirectDriverFactory::new(
         staged,
         StrategyId::from("VELO-BT-ALLCB"),
         instrument,
@@ -951,11 +936,9 @@ export default VeloStrategy({
 }
 
 #[test]
-fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
-    struct SubprocessWireStepHandler {
-        child: Option<Child>,
-        reader: AsyncWireReader<ReadHalf<LocalConnection>>,
-        writer: AsyncWireWriter<WriteHalf<LocalConnection>>,
+fn thread_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
+    struct ThreadStepHandler {
+        driver: velo_ts_runtime::driver::ThreadIsolatedDriver,
         runtime: tokio::runtime::Runtime,
         instrument: nautilus_model::instruments::InstrumentAny,
         callbacks: StrategyMarketCallbacks,
@@ -967,30 +950,24 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
         status_tx: watch::Sender<StrategyStatus>,
     }
 
-    impl SubprocessWireStepHandler {
-        fn exchange_frame(&mut self, request: WireRequest, cache: Option<&Cache>) -> Vec<String> {
+    impl ThreadStepHandler {
+        fn exchange_frame(&mut self, request: StepRequest, cache: Option<&Cache>) -> Vec<String> {
             let instrument = self.instrument.clone();
-            let reader = &mut self.reader;
-            let writer = &mut self.writer;
-            let is_start = matches!(request, WireRequest::Start { .. });
+            let driver = &mut self.driver;
             self.runtime.block_on(async move {
-                writer.write_request(&request).await.unwrap();
-                if is_start {
-                    reader.sync_context(writer.context());
-                }
+                driver.send(request, 1, 0).unwrap();
                 loop {
-                    match reader.read_reply().await.unwrap().expect("wire reply") {
-                        WireReply::Query { id, query } => {
+                    match driver.receive().await.unwrap() {
+                        StepReply::Query { id, query } => {
                             let result = match answer_backtest_query(&instrument, query, cache) {
                                 Ok(data) => StrategyQueryResult::Ok { data },
                                 Err(error) => StrategyQueryResult::Error { error },
                             };
-                            writer
-                                .write_request(&WireRequest::QueryResult { id, result })
-                                .await
+                            driver
+                                .send(StepRequest::QueryResult { id, result }, 1, 0)
                                 .unwrap();
                         }
-                        WireReply::StepDone { logs, .. } => return logs,
+                        StepReply::StepDone { logs, .. } => return logs,
                         other => panic!("unexpected wire reply: {other:?}"),
                     }
                 }
@@ -998,18 +975,7 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
         }
     }
 
-    impl Drop for SubprocessWireStepHandler {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                self.runtime.block_on(async {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                });
-            }
-        }
-    }
-
-    impl BacktestStepHandler for SubprocessWireStepHandler {
+    impl BacktestStepHandler for ThreadStepHandler {
         fn on_step(&mut self, _input: BacktestStepInput) -> BacktestStepOutput {
             panic!("VeloStrategyBridge must call on_step_with_cache for quote/trade/bar")
         }
@@ -1022,21 +988,21 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
             if self.callbacks.quote
                 && let Some(quote) = input.quote
             {
-                let logs = self.exchange_frame(WireRequest::Quote(quote), Some(cache));
+                let logs = self.exchange_frame(StepRequest::Quote(quote), Some(cache));
                 self.logs.extend(logs);
                 self.quotes_processed += 1;
             }
             if self.callbacks.trade
                 && let Some(trade) = input.trade
             {
-                let logs = self.exchange_frame(WireRequest::TradeTick(trade), Some(cache));
+                let logs = self.exchange_frame(StepRequest::TradeTick(trade), Some(cache));
                 self.logs.extend(logs);
                 self.trades_processed += 1;
             }
             if self.callbacks.bar
                 && let Some(bar) = input.bar
             {
-                let logs = self.exchange_frame(WireRequest::Bar(bar), Some(cache));
+                let logs = self.exchange_frame(StepRequest::Bar(bar), Some(cache));
                 self.logs.extend(logs);
                 self.bars_processed += 1;
             }
@@ -1066,20 +1032,14 @@ fn subprocess_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
                 return;
             }
             self.finished = true;
-            let stop_logs = self.exchange_frame(WireRequest::Stop, None);
+            let stop_logs = self.exchange_frame(StepRequest::Stop, None);
             self.logs.extend(stop_logs);
             let logs_snapshot = self.logs.clone();
             self.status_tx.send_modify(|s| {
                 s.state = StrategyState::Stopped;
                 s.recent_logs = logs_snapshot;
             });
-            if let Some(mut child) = self.child.take() {
-                self.runtime.block_on(async {
-                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                });
-            }
+            self.exchange_frame(StepRequest::FinishStop, None);
         }
     }
 
@@ -1121,68 +1081,14 @@ export default VeloStrategy({
         .build()
         .unwrap();
 
-    let (child, reader, writer, callbacks) = runtime.block_on(async {
-        let ep_ns = format!("sub-allcb-{}", std::process::id());
-        let endpoint = Endpoint::with_namespace(Environment::Paper, &ep_ns).unwrap();
-        let token = [0x5Au8; WIRE_TOKEN_BYTES];
-        let mut listener = LocalListener::bind(&endpoint).unwrap();
-
-        let mut cmd = TokioCommand::new(runner_bin());
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env_clear()
-            .env(RUNNER_MODE_ENV, RUNNER_MODE_STRATEGY_HOST)
-            .env(STRATEGY_ENDPOINT_ENV, endpoint.name())
-            .env(STRATEGY_TOKEN_ENV, encode_token_hex(&token))
-            .env(STRATEGY_SOURCE_ENV, staged.source.path())
-            .env(
-                STRATEGY_PENDING_TRADES_ENV,
-                SIMULATED_PENDING_TRADES.to_string(),
-            )
-            .kill_on_drop(true);
-        for name in [
-            "PATH",
-            "SystemRoot",
-            "WINDIR",
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-            #[cfg(unix)]
-            "XDG_RUNTIME_DIR",
-        ] {
-            if let Some(val) = env::var_os(name) {
-                cmd.env(name, val);
-            }
-        }
-        let child = cmd.spawn().unwrap();
-        let mut conn = timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .expect("host accept timeout")
-            .unwrap();
-        let mut received_token = [0u8; WIRE_TOKEN_BYTES];
-        timeout(Duration::from_secs(5), conn.read_exact(&mut received_token))
-            .await
-            .expect("host token timeout")
-            .unwrap();
-        assert_eq!(received_token, token);
-
-        tokio::io::AsyncWriteExt::write_all(&mut conn, &velo_command::strategy_wire::PREFACE)
-            .await
-            .unwrap();
-        let (read_half, write_half) = tokio::io::split(conn);
-        let mut reader = AsyncWireReader::new(read_half);
-        let writer = AsyncWireWriter::new(write_half);
-        let callbacks = match timeout(Duration::from_secs(10), reader.read_reply())
-            .await
-            .expect("host Ready timeout")
-            .unwrap()
-            .expect("Ready reply")
-        {
-            WireReply::Ready { callbacks, .. } => callbacks,
-            other => panic!("expected WireReply::Ready, got {other:?}"),
-        };
-        (child, reader, writer, callbacks)
-    });
+    let ready = runtime
+        .block_on(velo_ts_runtime::driver::spawn_strategy(
+            staged.source.path(),
+            None,
+            SIMULATED_PENDING_TRADES,
+        ))
+        .unwrap();
+    let callbacks = ready.callbacks;
 
     let (status_tx, status_rx) = watch::channel(StrategyStatus {
         name: "all_callbacks_query".into(),
@@ -1206,10 +1112,8 @@ export default VeloStrategy({
         run_epoch: 1,
     });
 
-    let mut handler = SubprocessWireStepHandler {
-        child: Some(child),
-        reader,
-        writer,
+    let mut handler = ThreadStepHandler {
+        driver: ready.driver,
         runtime,
         instrument: instrument.clone(),
         callbacks,
@@ -1222,8 +1126,8 @@ export default VeloStrategy({
     };
     let bar_type_table = build_bar_type_table(Some(bar_type), &BTreeMap::new());
     let start_logs = handler.exchange_frame(
-        WireRequest::Start {
-            session: velo_command::strategy_wire::Session::all(inst_id),
+        StepRequest::Start {
+            session: velo_command::strategy_step::Session::all(inst_id),
             bar_type: Some(bar_type),
             indicator_bars: BTreeMap::new(),
             bar_type_table: bar_type_table.clone(),
@@ -1462,7 +1366,7 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
     let id = instrument.id();
     let bt: BarType = format!("{id}-1-MINUTE-LAST-EXTERNAL").into();
     let (tx, rx) = initial_status("indicator", "probe", id, hash);
-    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+    let factory = Box::new(SyncDirectDriverFactory::new(
         staged,
         StrategyId::from("VELO-EMA-101"),
         instrument,
@@ -1643,7 +1547,7 @@ fn check_order_action(
         let (staged, hash) = stage_strategy_file(&path, None).unwrap();
         let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), inst_id, hash);
         statuses.push(rx);
-        let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+        let factory = Box::new(SyncDirectDriverFactory::new(
             staged,
             sid,
             instrument.clone(),
@@ -1846,7 +1750,7 @@ export default VeloStrategy({
     let mut engine = l2_engine(&instrument);
     let (status_tx, status_rx) =
         initial_status("finish_settled_throw", "bt-finish-settled", inst_id, hash);
-    let factory = Box::new(InProcessBacktestStepHandlerFactory::new(
+    let factory = Box::new(SyncDirectDriverFactory::new(
         staged,
         StrategyId::from("VELO-BT-FINISH-SETTLE"),
         instrument,
@@ -1910,7 +1814,7 @@ export default VeloStrategy({
         st.recent_logs
     );
 
-    // Case 2 (throwing inside `on_stop` via `velo-runner run --json`):
+    // Case 2 (throwing inside `on_stop` via `velo bt run --json`):
     const T0: i64 = 1_704_083_260_000;
     let parquet = dir.path().join("single_frame.parquet");
     write_l2_parquet(&parquet, &[(T0, "100.0", "100.5")]);
@@ -1933,7 +1837,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let out = Command::new(runner_bin())
+    let out = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2019,7 +1923,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let out_solo = Command::new(runner_bin())
+    let out_solo = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2095,7 +1999,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let out_pair = Command::new(runner_bin())
+    let out_pair = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2178,7 +2082,7 @@ export default VeloStrategy({
     .unwrap();
 
     // Order A: [healthy, bad_start] -> [stopped, faulted], healthy ran on_stop cleanly.
-    let out_a = Command::new(runner_bin())
+    let out_a = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2218,7 +2122,7 @@ export default VeloStrategy({
     );
 
     // Order B: [bad_start, healthy] -> [faulted, stopped], zero strategies left starting/running.
-    let out_b = Command::new(runner_bin())
+    let out_b = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2281,7 +2185,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let out_ok = Command::new(runner_bin())
+    let out_ok = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2341,7 +2245,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    let out_err = Command::new(runner_bin())
+    let out_err = bt_command()
         .args([
             "run",
             "--parquet",
@@ -2421,7 +2325,7 @@ export default VeloStrategy({
         &[(T0, "100.0", "100.5"), (T0 + 100, "not-a-price", "100.5")],
     );
 
-    let out_first = Command::new(runner_bin())
+    let out_first = bt_command()
         .args([
             "run",
             "--funding-catalog",
@@ -2479,7 +2383,7 @@ export default VeloStrategy({
     let parquet_second_batch = dir.path().join("bad_second_batch.parquet");
     write_l2_parquet(&parquet_second_batch, &rows);
 
-    let out_second = Command::new(runner_bin())
+    let out_second = bt_command()
         .args([
             "run",
             "--funding-catalog",
@@ -2531,7 +2435,7 @@ export default VeloStrategy({
     );
 
     // Also verify human-readable output preserves both the streaming error and partial frames/fills.
-    let out_human = Command::new(runner_bin())
+    let out_human = bt_command()
         .args([
             "run",
             "--funding-catalog",
@@ -2586,7 +2490,7 @@ mod windows_ctrl_c_passthrough {
     use serde_json::Value;
     use velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES;
 
-    use super::{cli_bin, runner_bin};
+    use super::{bt_command, cli_bin};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CTRL_C_EVENT: u32 = 0;
@@ -2801,13 +2705,12 @@ export default VeloStrategy({{
 
         let mut cmd = match mode.as_str() {
             "runner" => {
-                let mut c = Command::new(runner_bin());
+                let mut c = bt_command();
                 c.arg("run");
                 c
             }
             "backtest" | "bt" => {
                 let mut c = Command::new(cli_bin());
-                c.env("VELO_RUNNER", runner_bin());
                 c.args([mode.as_str(), "run"]);
                 c
             }
@@ -2944,17 +2847,12 @@ export default VeloStrategy({
         "--json",
     ];
 
-    // Direct `velo-runner run` + `velo backtest run` + `velo bt run`
+    // Direct `velo bt run` + `velo backtest run` + `velo bt run`
     let mut expected_params = None;
     for mode in ["runner", "backtest", "bt"] {
         let out = match mode {
-            "runner" => Command::new(runner_bin())
-                .arg("run")
-                .args(base_args)
-                .output()
-                .unwrap(),
+            "runner" => bt_command().arg("run").args(base_args).output().unwrap(),
             prefix => Command::new(cli_bin())
-                .env("VELO_RUNNER", runner_bin())
                 .args([prefix, "run"])
                 .args(base_args)
                 .output()
@@ -3000,7 +2898,7 @@ export default VeloStrategy({
         ("count=999", "exceeds max"),
         ("mode=invalid", "allowed enum"),
     ] {
-        let out = Command::new(runner_bin())
+        let out = bt_command()
             .args([
                 "run",
                 "--parquet",
@@ -3037,7 +2935,7 @@ export default VeloStrategy({
     }
 
     // Reject --param when multiple --strategy flags are supplied
-    let multi = Command::new(runner_bin())
+    let multi = bt_command()
         .args([
             "run",
             "--parquet",
@@ -3102,7 +3000,7 @@ export default VeloStrategy({
     let to_s = (T0 + 6000).to_string();
 
     // Default run omits return_stats (byte-compatible 3-key top-level JSON)
-    let default_out = Command::new(runner_bin())
+    let default_out = bt_command()
         .args([
             "run",
             "--funding-catalog",
@@ -3125,7 +3023,7 @@ export default VeloStrategy({
     assert!(default_json.get("return_stats").is_none());
 
     // With --return-bucket-ms 1000, return_stats is present with finite Sharpe
-    let bucket_out = Command::new(runner_bin())
+    let bucket_out = bt_command()
         .args([
             "run",
             "--funding-catalog",
@@ -3160,7 +3058,7 @@ export default VeloStrategy({
     assert!(rs["sharpe_unavailable_reason"].is_null(), "{rs:?}");
 
     // Reject --return-bucket-ms 0
-    let zero_out = Command::new(runner_bin())
+    let zero_out = bt_command()
         .args([
             "run",
             "--parquet",

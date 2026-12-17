@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::{
     protocol::CommandError,
     strategy::{StrategyExecutionEvent, StrategyQueryResult},
-    strategy_wire::{Session, StepBatch, WireReply, WireRequest, WireTradeAction},
+    strategy_step::{Session, StepBatch, StepReply, StepRequest, StrategyTradeAction},
 };
 use velo_engine_core::role_gate::RoleGate;
 
@@ -77,7 +77,7 @@ impl AsyncHost {
         let mut query_budget = QUERY_BUDGET;
         timeout_at(
             deadline,
-            self.send_callback(WireRequest::UpdateParams {
+            self.send_callback(StepRequest::UpdateParams {
                 updates,
                 expected_version,
             }),
@@ -89,18 +89,18 @@ impl AsyncHost {
                 .await
                 .map_err(callback_timed_out)??;
             match reply {
-                WireReply::ParamsUpdated {
+                StepReply::ParamsUpdated {
                     version,
                     params,
                     logs,
                 } => return Ok(Ok((version, params, logs))),
-                WireReply::Failed { message } => {
+                StepReply::Failed { message } => {
                     if is_fatal_guard_fault(&message) || self.driver.exit.try_recv().is_ok() {
                         return Err(io::Error::other(message));
                     }
                     return Ok(Err(classify_param_error(message)));
                 }
-                WireReply::Query { id, query } => {
+                StepReply::Query { id, query } => {
                     let started = Instant::now();
                     let result = if query_budget.is_zero() {
                         query_timed_out()
@@ -121,17 +121,17 @@ impl AsyncHost {
                     deadline += waited;
                     timeout_at(
                         deadline,
-                        self.send_callback(WireRequest::QueryResult { id, result }),
+                        self.send_callback(StepRequest::QueryResult { id, result }),
                     )
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                WireReply::Warmed(aliases) => {
+                StepReply::Warmed(aliases) => {
                     if let Some(gate) = &self.role_gate {
                         gate.warmed(aliases);
                     }
                 }
-                WireReply::Ready { .. } | WireReply::StepDone { .. } => {
+                StepReply::Ready { .. } | StepReply::StepDone { .. } => {
                     return Err(io::Error::other("Invalid strategy param update response"));
                 }
             }
@@ -140,8 +140,8 @@ impl AsyncHost {
 
     pub(super) async fn callback(
         &mut self,
-        request: WireRequest,
-    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+        request: StepRequest,
+    ) -> io::Result<(Vec<StrategyTradeAction>, Vec<String>)> {
         let deadline = Instant::now() + CALLBACK_TIMEOUT;
         timeout_at(deadline, self.send_callback(request))
             .await
@@ -153,10 +153,10 @@ impl AsyncHost {
         &mut self,
         batch: &StepBatch,
         state_version: Option<u64>,
-    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+    ) -> io::Result<(Vec<StrategyTradeAction>, Vec<String>)> {
         let deadline = Instant::now() + CALLBACK_TIMEOUT;
         self.send_frame(
-            WireRequest::StepBatch(Box::new(batch.clone())),
+            StepRequest::StepBatch(Box::new(batch.clone())),
             state_version,
         )
         .await?;
@@ -166,16 +166,16 @@ impl AsyncHost {
     async fn await_callback_reply(
         &mut self,
         mut deadline: Instant,
-    ) -> io::Result<(Vec<WireTradeAction>, Vec<String>)> {
+    ) -> io::Result<(Vec<StrategyTradeAction>, Vec<String>)> {
         let mut query_budget = QUERY_BUDGET;
         loop {
             let reply = timeout_at(deadline, self.driver.receive())
                 .await
                 .map_err(callback_timed_out)??;
             match reply {
-                WireReply::StepDone { trades, logs } => return Ok((trades, logs)),
-                WireReply::Failed { message } => return Err(io::Error::other(message)),
-                WireReply::Query { id, query } => {
+                StepReply::StepDone { trades, logs } => return Ok((trades, logs)),
+                StepReply::Failed { message } => return Err(io::Error::other(message)),
+                StepReply::Query { id, query } => {
                     let started = Instant::now();
                     let result = if query_budget.is_zero() {
                         query_timed_out()
@@ -196,38 +196,38 @@ impl AsyncHost {
                     deadline += waited;
                     timeout_at(
                         deadline,
-                        self.send_callback(WireRequest::QueryResult { id, result }),
+                        self.send_callback(StepRequest::QueryResult { id, result }),
                     )
                     .await
                     .map_err(callback_timed_out)??;
                 }
-                WireReply::Warmed(aliases) => {
+                StepReply::Warmed(aliases) => {
                     if let Some(gate) = &self.role_gate {
                         gate.warmed(aliases);
                     }
                 }
-                WireReply::Ready { .. } | WireReply::ParamsUpdated { .. } => {
+                StepReply::Ready { .. } | StepReply::ParamsUpdated { .. } => {
                     return Err(io::Error::other("Invalid strategy callback response"));
                 }
             }
         }
     }
 
-    async fn send_callback(&mut self, frame: WireRequest) -> io::Result<()> {
+    async fn send_callback(&mut self, frame: StepRequest) -> io::Result<()> {
         self.send_frame(frame, None).await
     }
     async fn send_frame(
         &mut self,
-        frame: WireRequest,
+        frame: StepRequest,
         state_version: Option<u64>,
     ) -> io::Result<()> {
-        if let WireRequest::Start { session, .. } = &frame {
+        if let StepRequest::Start { session, .. } = &frame {
             self.session = Some(session.clone());
         }
         let version = state_version.unwrap_or_else(|| self.backend.state_version());
         let frame = match frame {
-            WireRequest::QueryResult { id, .. } if self.driver.version() != version => {
-                WireRequest::QueryResult {
+            StepRequest::QueryResult { id, .. } if self.driver.version() != version => {
+                StepRequest::QueryResult {
                     id,
                     result: StrategyQueryResult::Error {
                         error: error(
@@ -256,7 +256,7 @@ impl AsyncHost {
     /// Returns any local/risk rejection errors paired with `(cloid, instrument_id, error)`.
     pub(super) fn dispatch_trades(
         &self,
-        actions: &[WireTradeAction],
+        actions: &[StrategyTradeAction],
     ) -> Vec<(String, InstrumentId, CommandError)> {
         let mut denials = Vec::new();
         let session = self.session.as_ref();
@@ -316,10 +316,10 @@ impl AsyncHost {
     }
 
     async fn graceful_stop(&mut self, logs: &mut Vec<String>) -> io::Result<()> {
-        let (stop_trades, stop_logs) = self.callback(WireRequest::Stop).await?;
+        let (stop_trades, stop_logs) = self.callback(StepRequest::Stop).await?;
         logs.extend(stop_logs);
         let denials = self.dispatch_trades(&stop_trades);
-        let (_, finish_logs) = self.callback(WireRequest::FinishStop).await?;
+        let (_, finish_logs) = self.callback(StepRequest::FinishStop).await?;
         logs.extend(finish_logs);
         timeout(CALLBACK_TIMEOUT, &mut self.driver.exit)
             .await

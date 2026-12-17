@@ -1,4 +1,4 @@
-//! Strategy source and custom indicator staging helpers shared across `velod` and `velo-runner`.
+//! Strategy source and custom indicator staging helpers shared across `velod` and `velo-backtest`.
 //!
 //! Handles workspace directory validation, source size limits, SHA-256 version hashing, and
 //! snapshotting of strategy scripts and custom `@velo/indicators/*` modules into temporary files.
@@ -99,7 +99,7 @@ pub fn stage_source(name: &str, workdir: Option<&Path>) -> io::Result<(StagedStr
 }
 
 /// Reads, validates (256 KiB cap), hashes (SHA-256), and stages a direct strategy `.ts` file
-/// path and an optional custom indicators directory for headless `velo-runner run`.
+/// path and an optional custom indicators directory for headless `velo bt run`.
 ///
 /// # Errors
 ///

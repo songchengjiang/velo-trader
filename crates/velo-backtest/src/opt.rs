@@ -1,4 +1,4 @@
-//! In-process shared-memory parallel parameter optimizer (`velo-runner opt ...`).
+//! In-process shared-memory parallel parameter optimizer (`velo bt opt ...`).
 
 use std::{
     cmp::Ordering,
@@ -45,7 +45,7 @@ use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
 use crate::{
     backtest_cli::{SimArgs, positive_decimal},
-    in_process_ts::InProcessBacktestStepHandlerFactory,
+    in_process_ts::SyncDirectDriverFactory,
 };
 
 const YEAR_MS: f64 = 365.0 * 86_400_000.0;
@@ -944,7 +944,7 @@ fn run_in_memory_window(
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
         let factory = match role_bindings {
-            Some(roles) => InProcessBacktestStepHandlerFactory::new_multi(
+            Some(roles) => SyncDirectDriverFactory::new_multi(
                 Arc::clone(&ctx.staged),
                 strategy_id,
                 roles,
@@ -953,7 +953,7 @@ fn run_in_memory_window(
                 guard_config,
                 status_tx,
             ),
-            None => InProcessBacktestStepHandlerFactory::new(
+            None => SyncDirectDriverFactory::new(
                 Arc::clone(&ctx.staged),
                 strategy_id,
                 instrument,

@@ -133,7 +133,7 @@ fn paper_live_node_executes_manual_and_strategy_orders_through_simulated_exec_cl
                     // Strategy receives live fixture quote stream
                     let q = timeout(Duration::from_secs(3), async {
                         loop {
-                            let mut batch = velo_command::strategy_wire::StepBatch::default();
+                            let mut batch = velo_command::strategy_step::StepBatch::default();
                             if mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                                 return batch.quotes.pop().unwrap();
                             }
@@ -303,7 +303,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     .await
     .expect("Paper batch legs were not accepted");
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
-    let mut empty_batch = velo_command::strategy_wire::StepBatch::default();
+    let mut empty_batch = velo_command::strategy_step::StepBatch::default();
     assert!(!market_mb.drain_into_batch(&mut empty_batch));
 
     ctx.remove_strategy(&batch_id).unwrap();
@@ -365,7 +365,7 @@ async fn check_paper_batch_quote_lifetime(ctx: &LiveNodeContext, btc_id: Instrum
     assert_eq!(msgbus::exact_subscriber_count_quotes(eth_topic), 1);
     let update = timeout(Duration::from_secs(3), async {
         loop {
-            let mut batch = velo_command::strategy_wire::StepBatch::default();
+            let mut batch = velo_command::strategy_step::StepBatch::default();
             if observer_mb.drain_into_batch(&mut batch) && !batch.quotes.is_empty() {
                 return batch.quotes.pop().unwrap();
             }
@@ -814,7 +814,7 @@ fn paper_multi_instrument_hft_mm_batch_modify_and_modify_chain_fire_and_forget()
                     let mut seen_snap = false;
                     timeout(Duration::from_secs(3), async {
                         while !(seen_btc && seen_eth && seen_snap) {
-                            let mut batch = velo_command::strategy_wire::StepBatch::default();
+                            let mut batch = velo_command::strategy_step::StepBatch::default();
                             if mb.drain_into_batch(&mut batch) {
                                 for q in &batch.quotes {
                                     if q.instrument_id == btc_id {

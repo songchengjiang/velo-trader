@@ -5,7 +5,7 @@
 //! codes, and identical `VeloRiskGuard` outcomes across all 3 modes:
 //! - Live (loopback mock Hyperliquid HTTP + WS server)
 //! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
-//! - Backtest (`velo-runner run` in-process V8 `BacktestEngine`)
+//! - Backtest (`velo bt run` in-process V8 `BacktestEngine`)
 //!
 //! Also verifies that live-only operations (`ctx.trade.twap`, `ctx.trade.cancelTwap`,
 //! `ctx.query.funding`, `ctx.query.leverage`, `ctx.query.twap`) fail closed with explicit
@@ -106,13 +106,6 @@ fn velo_cli_bin() -> PathBuf {
     bin
 }
 
-fn velo_runner_bin() -> PathBuf {
-    let bin = Path::new(env!("CARGO_BIN_EXE_velod"))
-        .with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
-    assert!(bin.is_file(), "build velo-runner before running tests");
-    bin
-}
-
 fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
     let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
@@ -180,7 +173,6 @@ impl E2eDaemon {
                 "--shutdown-on-stdin-eof",
             ])
             .args(extra_args)
-            .env("VELO_RUNNER", velo_runner_bin())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -282,19 +274,20 @@ impl Drop for E2eDaemon {
 }
 
 fn run_headless_backtest_json(args: &[&str]) -> Value {
-    let out = Command::new(velo_runner_bin())
+    let out = Command::new(velo_cli_bin())
+        .arg("bt")
         .arg("run")
         .args(args)
         .arg("--json")
         .output()
-        .expect("spawn velo-runner run");
+        .expect("spawn velo bt run");
     assert!(
         out.status.success(),
-        "velo-runner run failed: stdout={} stderr={}",
+        "velo bt run failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    serde_json::from_slice(&out.stdout).expect("valid JSON from velo-runner run --json")
+    serde_json::from_slice(&out.stdout).expect("valid JSON from velo bt run --json")
 }
 
 struct MockLiveState {
@@ -2136,7 +2129,7 @@ export default VeloStrategy({
         ],
     );
 
-    // Mode 3: Headless Backtest (`velo-runner run`)
+    // Mode 3: Headless Backtest (`velo bt run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),
@@ -2237,7 +2230,7 @@ export default VeloStrategy({
         &[(1_000, "49999.0", "50000.0"), (2_000, "49999.0", "50000.0")],
     );
 
-    // 1. Backtest (`velo-runner run`)
+    // 1. Backtest (`velo bt run`)
     let bt_json = run_headless_backtest_json(&[
         "--parquet",
         parquet.to_str().unwrap(),

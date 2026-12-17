@@ -19,7 +19,7 @@ use nautilus_model::{
 use velo_command::{
     binding::{Feed, RolePlan},
     protocol::CommandError,
-    strategy_wire::InputGap,
+    strategy_step::InputGap,
 };
 
 use crate::bridge::BridgeSubscriptions;

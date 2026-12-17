@@ -1,6 +1,6 @@
 //! End-to-end loopback regression tests for closed-candle bursts and backpressure drop
 //! observability across Hyperliquid WS -> Nautilus LiveNode -> VeloStrategyBridge ->
-//! VeloStrategySupervisor -> velo-runner -> TS `on_bar` -> `velo` CLI `strat status`.
+//! VeloStrategySupervisor -> velo-backtest -> TS `on_bar` -> `velo` CLI `strat status`.
 
 use std::{
     fs,

@@ -4,9 +4,9 @@ Velo 是一个面向 Hyperliquid 的极简、低延迟中高频（HFT）终端�
 
 ## 架构概览
 
-- **`velo`（`apps/cli`，零 V8）**：唯一终端入口，自动托管单环境单例 `velod`，内置 `clap` 类型化交易命令、交互 REPL、`--watch` 监看与离线回测/寻优透传（`velo bt run` / `velo bt opt`）。
-- **`velod`（`apps/velod`，零 V8）**：实盘（`testnet`/`mainnet`）、纸面（`paper`）与实盘同构交互回放（`replay`）守护进程。基于锁定版本 NautilusTrader `=0.69.0`（`high-precision`），内置增量风控闸门（`RiskAdmissionGate`）、优先级双队列执行底座（`ActionWriter`）、断线重连自动退避恢复、账户级 Dead-Man's Switch（`scheduleCancel`）与无状态一键熔断清仓（`nuke`）。
-- **`velo-runner`（`apps/velo-runner`，全仓唯一含 V8）**：基于 `deno_core`（V8）+ Oxc 的隔离 TypeScript 策略执行宿主（`strategy_wire` v3 二进制事件与查询传输），以及无头多核回测与共享内存进程内参数寻优引擎（`velo-runner run` / `velo-runner opt`）。
+- **`velo`（`apps/cli`）** 负责命令行、交互会话和策略监看。回测与寻优通过本地 IPC 提交给独立的回测服务。
+- **`velod`（`apps/velod`）** 按环境启动独立进程。实盘与 Paper 通过 Nautilus `LiveNode` 驱动，TS 策略各用独立的 V8 线程。账户持仓以交易所对账结果更新原生缓存，`VeloRiskGuard` 从缓存派生敞口并独立维护订单预占。
+- **`crates/velo-backtest`** 是回测服务使用的库。单次回测与参数寻优都在工作线程中读取历史数据和运行策略。
 - **轻量持久化（`crates/velo-storage`）**：无 SQLite、零热路径写盘；仅落盘 `risk-<env>.json` 与有界异步（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点自动轮转）。
 
 ## 快速上手（离线 Paper）
@@ -66,7 +66,7 @@ strat stop <run-id>
 
 正式多品种或含 K 线（`on_bar`）的跨小时回测请使用 `--data-dir <dir>`（或 `--manifest run.json`），默认单遍增量 Parquet 解码并跳过磁盘哈希（需要校验时加 `--verify-hash`）。
 
-### 共享内存进程内寻优（`velo bt opt` / `velo-runner opt`）
+### 共享内存进程内寻优（`velo bt opt`）
 
 每个时间窗口只解码一次 Parquet 到只读共享内存，多核线程直接零 I/O 并发执行所有参数组合，严格隔离 `train / validate / holdout`：
 
@@ -80,23 +80,13 @@ strat stop <run-id>
   --split 60/20/20 --metric sharpe --json
 ```
 
-## 实盘同构交互回放（Replay）
+## 独立回测服务
 
-Replay 模式支持手动下单/改单/撤单/平仓/风控/Nuke、动态启停/暂停/恢复策略、直读 Nautilus `Cache` 零逐帧快照开销，以及与回测同构的小时级资金费率结算：
+`velo bt run` 和 `velo bt opt` 会在本机自动启动 `velod --environment backtest`。服务仅处理历史作业，默认空闲 300 秒后退出。CLI 接收并校验分块结果，成功后原子替换 `--export-trades` 指定的 CSV。回测服务不加载交易凭据。按 Ctrl+C 可请求取消当前作业。
 
 ```sh
-./target/debug/velo start --environment replay
-```
-
-```text
-replay load "apps/cli/tests/fixtures/opt_l2.parquet" --from 1704083260000 --to 1704083290000 --speed 1
-replay start
-query book
-limit buy 0.01 49900
-amend <order-id> --price 49950
-replay pause
-replay resume
-replay stop
+./target/debug/velo status --environment backtest
+./target/debug/velo stop --environment backtest
 ```
 
 ## Hyperliquid 测试网 / 主网实盘
@@ -117,10 +107,11 @@ replay stop
 
 [本轮验收记录](doc/implementation/lean-hft-validation.md)列出了本地通过的用例、待验证的跨进程行为和未达标的指标。策略线协议更新后须同时更新守护进程和策略宿主。旧布局在握手阶段被拒绝。
 
-回测和寻优使用 `--latency-ms` 作为默认发单延迟，`--submit-latency-ms` 可覆盖它。未指定撤单延迟时继承发单延迟，未指定改单延迟时继承撤单延迟。显式传入 `0` 表示该动作无附加延迟。Replay 和批量回测在发单前保留可撤回的订单，由模拟交易所处理已挂订单的改撤延迟。每种动作只计一次。
+回测和寻优使用 `--latency-ms` 作为默认发单延迟，`--submit-latency-ms` 可覆盖它。未指定撤单延迟时继承发单延迟，未指定改单延迟时继承撤单延迟。显式传入 `0` 表示该动作无附加延迟。发单缓冲已经计时的订单不会在模拟交易所重复计时。
 
 ```sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo test --release --locked -p velo-runner --test perf_benchmarks -- --ignored --nocapture
+cargo build --release --locked --workspace --bins
+cargo test --release --locked -p velo-backtest --test perf_benchmarks -- --ignored --nocapture --test-threads=1
 ```
