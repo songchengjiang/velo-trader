@@ -90,6 +90,25 @@ fn bt_command() -> Command {
     cmd
 }
 
+#[test]
+fn short_jobs_drain_the_final_reply_when_the_server_closes_first() {
+    thread::scope(|scope| {
+        for mode in ["run", "opt"] {
+            scope.spawn(move || {
+                for _ in 0..12 {
+                    let reply = bt_command().args([mode, "--help"]).output().unwrap();
+                    assert!(
+                        reply.status.success(),
+                        "{mode} failed with {}",
+                        String::from_utf8_lossy(&reply.stderr)
+                    );
+                    assert!(String::from_utf8_lossy(&reply.stdout).contains("--funding-catalog"));
+                }
+            });
+        }
+    });
+}
+
 fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
     let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(

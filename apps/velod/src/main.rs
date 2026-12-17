@@ -50,7 +50,7 @@ struct Args {
     /// Print the compiled transport policy as JSON and exit without starting a service.
     #[arg(long, exclusive = true)]
     build_info: bool,
-    /// Select the isolated environment (paper, testnet, or mainnet).
+    /// Select the isolated environment (backtest, paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
     #[arg(long, default_value_t = 300)]

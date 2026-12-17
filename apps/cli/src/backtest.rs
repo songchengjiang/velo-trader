@@ -9,7 +9,7 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::{
     io::AsyncWrite,
-    time::{interval, timeout},
+    time::{Instant, interval_at, timeout},
 };
 use velo_command::{
     ipc::{Endpoint, connect, read_frame, write_frame},
@@ -94,7 +94,10 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
     };
     send(&mut stream, &IpcRequest::Backtest(req)).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut pulse = interval(HEARTBEAT);
+    // A short job can finish before the first read. An immediate heartbeat can
+    // race a closed Windows pipe even when the entire report is buffered.
+    let mut pulse = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut writable = true;
     let mut accepted = false;
     let mut canceling = false;
     let mut acknowledged = false;
@@ -108,7 +111,11 @@ async fn submit(args: Vec<String>) -> io::Result<i32> {
                     canceling=true;
                     send(&mut writer,&JobControl::Cancel{job_id}).await?;
                 }
-                _=pulse.tick()=>send(&mut writer,&JobControl::Heartbeat).await?,
+                _=pulse.tick(), if writable => {
+                    // If the peer has finished, drain and validate its remaining
+                    // frames. EOF or the read timeout still fails incomplete jobs.
+                    writable=send(&mut writer,&JobControl::Heartbeat).await.is_ok();
+                }
             }
         };
         match event {
