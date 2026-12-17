@@ -326,6 +326,15 @@ impl LiveNodeContext {
         {
             return Err("Invalid current account snapshot".into());
         }
+        if self
+            .cache
+            .borrow()
+            .account(&self.account_id)
+            .and_then(|a| a.last_event())
+            .is_some_and(|s| s.ts_event > snapshot.account.ts_event)
+        {
+            return Err("Account changed during snapshot collection, retrying".into());
+        }
         if !startup {
             self.apply_current_snapshot(mass)
                 .map_err(|e| e.to_string())?;
@@ -354,21 +363,9 @@ impl LiveNodeContext {
                 }
             }
         }
-        let newer = self
-            .cache
-            .borrow()
-            .account(&self.account_id)
-            .and_then(|a| {
-                a.last_event()
-                    .map(|s| s.ts_event > snapshot.account.ts_event)
-            })
-            .unwrap_or(false);
-        if !newer {
-            self.portfolio
-                .borrow_mut()
-                .update_account(&snapshot.account);
-            gates.set_latest_equity_usdc(snapshot.equity);
-        }
+        self.portfolio
+            .borrow_mut()
+            .update_account(&snapshot.account);
         {
             let cache = self.cache.borrow();
             if cache
@@ -386,7 +383,11 @@ impl LiveNodeContext {
         if !current() {
             return Err("Connection changed during risk initialization".into());
         }
-        self.update_risk_equity(None);
+        // Only this verified snapshot may initialize or advance the watermarks
+        // while live event sampling is suspended for account recovery.
+        gates.set_latest_equity_usdc(snapshot.equity);
+        self.risk_gate
+            .on_equity_at(snapshot.equity, snapshot.account.ts_event.as_millis());
         gates.confirm_account_snapshot(generation);
         Ok(())
     }

@@ -230,11 +230,12 @@ impl LiveNodeContext {
         }
     }
 
-    pub(super) fn sample_equity_usdc(&self, state: Option<&AccountState>) -> Option<Decimal> {
+    fn sample_equity_usdc(&self, state: Option<&AccountState>) -> Option<Decimal> {
         if self.live_execution_enabled
-            && let Some(eq) = self.adapter.as_ref().and_then(|a| a.latest_equity_usdc())
+            && let Some(adapter) = &self.adapter
         {
-            return Some(eq);
+            self.require_current_account().ok()?;
+            return adapter.latest_equity_usdc();
         }
         let base = state
             .and_then(|s| {
@@ -260,13 +261,15 @@ impl LiveNodeContext {
         Some(base + unreal)
     }
 
-    pub(super) fn update_risk_equity(&self, state: Option<&AccountState>) {
+    pub(super) fn update_risk_equity(&self, state: Option<&AccountState>, event_ms: u64) {
         if let Some(eq) = self.sample_equity_usdc(state) {
-            let ts = state.map_or_else(
-                || get_atomic_clock_realtime().get_time_ms(),
-                |s| s.ts_event.as_u64() / 1_000_000,
-            );
-            self.risk_gate.on_equity_at(eq, ts);
+            self.risk_gate.on_equity_at(eq, event_ms);
+            if self.risk_gate.is_paused()
+                && self.risk_engine.borrow().trading_state()
+                    != nautilus_model::enums::TradingState::Reducing
+            {
+                self.risk_gate.sync_to_risk_engine(&self.risk_engine);
+            }
         }
     }
 

@@ -293,8 +293,17 @@ fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt(
                 .await
                 .unwrap();
 
-            // Wait briefly for simulated fill to settle and trigger fill-time equity update.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The fill itself must trip both gates, before another order arrives.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !ctx.risk_gate.is_paused() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert_eq!(
+                ctx.risk_engine.borrow().trading_state(),
+                nautilus_model::enums::TradingState::Reducing
+            );
 
             // Next opening order must trigger real-time daily-loss auto-halt!
             let breach = ctx

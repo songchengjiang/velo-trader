@@ -1108,7 +1108,17 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             })
             .await?;
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 1);
+            let old_account = ctx.query_account_from_cache().unwrap();
+            let initial = ctx.risk_gate.status().peak_equity;
+            assert_eq!(initial, Some(Decimal::from(100_000)));
             gates.mark_disconnected();
+            gates.set_latest_equity_usdc(Decimal::from(900_000));
+            nautilus_common::msgbus::publish_account_state(
+                "events.account.HYPERLIQUID-001".into(),
+                &old_account,
+            );
+            tokio::task::yield_now().await;
+            assert_eq!(ctx.risk_gate.status().peak_equity, initial);
             gates.mark_connected();
             assert!(ctx.query_positions_from_cache(None).is_err());
             assert!(ctx.reconcile_account_recovery().await.is_err());
@@ -1123,6 +1133,8 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
             .await
             .expect("reconnect did not release account reads");
             assert_eq!(state.order_snapshots.load(Ordering::Relaxed), 2);
+            assert_eq!(ctx.risk_gate.status().peak_equity, initial);
+            assert_eq!(ctx.risk_gate.status().current_equity, initial);
             let (first, second) = tokio::join!(
                 ctx.reconcile_account_recovery(),
                 ctx.reconcile_account_recovery()

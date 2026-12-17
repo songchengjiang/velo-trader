@@ -163,9 +163,7 @@ fn subscribe_order_audit_and_equity(
                 let c = ctx_fill.clone();
                 let ts = e.ts_event.as_u64() / 1_000_000;
                 tokio::task::spawn_local(async move {
-                    if let Some(eq) = c.sample_equity_usdc(None) {
-                        c.risk_gate.on_equity_at(eq, ts);
-                    }
+                    c.update_risk_equity(None, ts);
                 });
             }
             OrderEventAny::Canceled(e) => {
@@ -244,7 +242,7 @@ fn subscribe_order_audit_and_equity(
         if state.account_id == acct_id {
             let (c, st) = (ctx_acct.clone(), state.clone());
             tokio::task::spawn_local(async move {
-                c.update_risk_equity(Some(&st));
+                c.update_risk_equity(Some(&st), st.ts_event.as_millis());
             });
         }
     });
