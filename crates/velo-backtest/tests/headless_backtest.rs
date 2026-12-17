@@ -110,32 +110,47 @@ fn short_jobs_drain_the_final_reply_when_the_server_closes_first() {
 }
 
 fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
-    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let frames = rows
+        .iter()
+        .map(|&(t, bid, ask)| (t, [[(bid, "2.00000")], [(ask, "2.00000")]]));
+    write_l2_snapshots(path, frames);
+}
+
+type BookSide<'a, const N: usize> = [(&'a str, &'a str); N];
+
+fn write_l2_snapshots<'a, const N: usize>(
+    path: &Path,
+    frames: impl ExactSizeIterator<Item = (i64, [BookSide<'a, N>; 2])>,
+) {
+    let mut times = Vec::with_capacity(frames.len());
     let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
         vec![
             Field::new("px", DataType::Utf8, false),
             Field::new("sz", DataType::Utf8, false),
             Field::new("n", DataType::Int32, false),
         ],
-        rows.len() * 2,
+        frames.len() * 2 * N,
     )));
-    for &(_, bid, ask) in rows {
-        for px in [bid, ask] {
+    for (time, book) in frames {
+        times.push(time);
+        for side in book {
             let sides = levels.values();
-            let level = sides.values();
-            level
-                .field_builder::<StringBuilder>(0)
-                .unwrap()
-                .append_value(px);
-            level
-                .field_builder::<StringBuilder>(1)
-                .unwrap()
-                .append_value("2.00000");
-            level
-                .field_builder::<Int32Builder>(2)
-                .unwrap()
-                .append_value(1);
-            level.append(true);
+            for (px, sz) in side {
+                let level = sides.values();
+                level
+                    .field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                level
+                    .field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value(sz);
+                level
+                    .field_builder::<Int32Builder>(2)
+                    .unwrap()
+                    .append_value(1);
+                level.append(true);
+            }
             sides.append(true);
         }
         levels.append(true);
@@ -149,6 +164,87 @@ fn write_l2_parquet(path: &Path, rows: &[(i64, &str, &str)]) {
         ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+#[test]
+fn quote_only_strategy_reads_updated_l2_depth() {
+    const T0: i64 = 1_704_083_260_000;
+    let dir = tempfile::tempdir().unwrap();
+    // Keep the best prices and sizes fixed. Only the second levels change.
+    let frames = [
+        (T0, "3.00000", "4.00000"),
+        (T0 + 10, "5.00000", "4.00000"),
+        (T0 + 20, "5.00000", "6.00000"),
+    ]
+    .into_iter()
+    .map(|(t, bid_sz, ask_sz)| {
+        let bids = [("100.0", "2.00000"), ("99.0", bid_sz)];
+        let asks = [("101.0", "2.00000"), ("102.0", ask_sz)];
+        (t, [bids, asks])
+    });
+    write_l2_snapshots(&dir.path().join("depth.parquet"), frames);
+    fs::write(
+        dir.path().join("depth.ts"),
+        r#"
+export default {
+  on_quote(ctx, q) {
+    const full = ctx.book(undefined, 2);
+    const query = ctx.query.book(undefined, 2);
+    const top = ctx.book(undefined, 1);
+    for (const book of [full, query]) {
+      if (book.ts_ms !== q.ts_event || book.bids.length !== 2 || book.asks.length !== 2)
+        throw Error("missing or stale L2 snapshot");
+    }
+    if (top.bids.length !== 1 || top.asks.length !== 1 ||
+        top.bids[0][0] !== q.bid_price || top.asks[0][0] !== q.ask_price)
+      throw Error("incorrect depth limit");
+    ctx.log([full.bids[1], full.asks[1], query.bids[1], query.asks[1]].join("/"));
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let args = [
+        "run",
+        "--parquet",
+        "depth.parquet",
+        "--strategy",
+        "depth.ts",
+        "--funding",
+        "disabled",
+        "--chunk-frames",
+        "2",
+        "--from",
+        &T0.to_string(),
+        "--to",
+        &(T0 + 30).to_string(),
+        "--json",
+    ];
+    let mut out = Vec::new();
+    let code = velo_backtest::execute(
+        args.map(str::to_owned).into(),
+        dir.path(),
+        Arc::new(AtomicBool::new(false)),
+        &mut out,
+        &mut std::io::sink(),
+        &velo_backtest::WorkerBudget::for_host(1),
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    let result: Value = serde_json::from_slice(&out).unwrap();
+    let strategy = &result["strategies"][0];
+    assert_eq!(strategy["quotes_processed"], 3);
+    assert_eq!(strategy["book_updates_processed"], 0);
+    assert_eq!(
+        strategy["recent_logs"],
+        serde_json::json!([
+            "99,3/102,4/99,3/102,4",
+            "99,5/102,4/99,5/102,4",
+            "99,5/102,6/99,5/102,6"
+        ])
+    );
 }
 
 #[test]

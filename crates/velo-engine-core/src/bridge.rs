@@ -2381,7 +2381,9 @@ impl DataActor for VeloStrategyBridge {
         let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         for inst in self.subscriptions.all_instruments() {
             if is_bt || self.subscriptions.wants_book_deltas(inst) {
-                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, false, None);
+                // Backtest snapshots read the data engine's cache, which is separate
+                // from the simulated venue's book, even for quote-only strategies.
+                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, is_bt, None);
             }
             if is_bt || self.subscriptions.wants_quotes(inst) {
                 self.subscribe_quotes(inst, None, None);
