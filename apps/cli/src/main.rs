@@ -1,4 +1,5 @@
 mod aliases;
+mod backtest;
 mod daemon;
 mod indicators;
 mod output;
@@ -10,7 +11,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
-    process::{ExitCode, ExitStatus},
+    process::ExitCode,
     sync::mpsc,
     thread,
     time::Duration,
@@ -125,19 +126,12 @@ fn try_backtest_passthrough(
         return Ok(None);
     }
     match args.next() {
-        Some(sub) if sub == "run" => Ok(Some(child_exit_code(backtest_runner::run(
-            &resolve_velo_runner()?,
-            "run",
-            args,
-        )?))),
-        Some(sub) if sub == "opt" => Ok(Some(child_exit_code(backtest_runner::run(
-            &resolve_velo_runner()?,
-            "opt",
-            args,
-        )?))),
+        Some(sub) if sub == "run" || sub == "opt" => {
+            Ok(Some(backtest::run(std::iter::once(sub).chain(args))?))
+        }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
-                "Run a stateless headless backtest or parallel parameter optimization via velo-runner.\n\nUsage:\n  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]\n  velo bt run --manifest run.json [--json]\n  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]"
+                "Run a stateless headless backtest or parallel parameter optimization via the backtest service.\n\nUsage:\n  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]\n  velo bt run --manifest run.json [--json]\n  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]"
             );
             Ok(Some(0))
         }
@@ -148,281 +142,6 @@ fn try_backtest_passthrough(
             Ok(Some(1))
         }
     }
-}
-
-fn child_exit_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    1
-}
-
-#[cfg(windows)]
-mod backtest_runner {
-    use std::{
-        ffi::OsString,
-        io,
-        os::windows::process::CommandExt,
-        path::Path,
-        process::{Command, ExitStatus, Stdio},
-    };
-    use windows_sys::{
-        Win32::System::{
-            Console::{CTRL_C_EVENT, GetConsoleCP, SetConsoleCtrlHandler},
-            Threading::CREATE_NO_WINDOW,
-        },
-        core::BOOL,
-    };
-
-    unsafe extern "system" fn ignore_ctrl_c(ctrl_type: u32) -> BOOL {
-        if ctrl_type == CTRL_C_EVENT { 1 } else { 0 }
-    }
-    struct CtrlCGuard(bool);
-    impl Drop for CtrlCGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 0) };
-            }
-        }
-    }
-
-    pub(super) fn run(
-        runner: &Path,
-        subcommand: &str,
-        args: impl Iterator<Item = OsString>,
-    ) -> io::Result<ExitStatus> {
-        let _guard = CtrlCGuard(unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) } != 0);
-        let headless = unsafe { GetConsoleCP() } == 0;
-        let mut child = Command::new(runner)
-            .creation_flags(if headless { CREATE_NO_WINDOW } else { 0 })
-            .arg(subcommand)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to execute {}: {e}", runner.display()),
-                )
-            })?;
-        child.wait().map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("failed waiting for {}: {e}", runner.display()),
-            )
-        })
-    }
-}
-
-#[cfg(unix)]
-mod backtest_runner {
-    use std::{
-        ffi::OsString,
-        io,
-        mem::{self, MaybeUninit},
-        os::unix::process::{CommandExt, ExitStatusExt},
-        path::Path,
-        process::{Command, ExitStatus, Stdio},
-        ptr,
-    };
-    extern "C" fn noop_sigchld(_: libc::c_int) {}
-    struct SigwaitGuard {
-        wait_set: libc::sigset_t,
-        old_mask: libc::sigset_t,
-        prev_sigchld: libc::sigaction,
-    }
-    impl SigwaitGuard {
-        fn install() -> io::Result<Self> {
-            let mut wait_set = single_signal_set(libc::SIGINT)?;
-            if unsafe { libc::sigaddset(&mut wait_set, libc::SIGCHLD) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut prev_sigchld = MaybeUninit::<libc::sigaction>::uninit();
-            let mut sa: libc::sigaction = unsafe { mem::zeroed() };
-            if unsafe { libc::sigemptyset(&mut sa.sa_mask) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            sa.sa_flags = libc::SA_RESTART;
-            sa.sa_sigaction = noop_sigchld as *const () as libc::sighandler_t;
-            if unsafe { libc::sigaction(libc::SIGCHLD, &sa, prev_sigchld.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let prev_sigchld = unsafe { prev_sigchld.assume_init() };
-            let mut old_mask = MaybeUninit::<libc::sigset_t>::uninit();
-            let rc =
-                unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &wait_set, old_mask.as_mut_ptr()) };
-            if rc != 0 {
-                unsafe { libc::sigaction(libc::SIGCHLD, &prev_sigchld, ptr::null_mut()) };
-                return Err(io::Error::from_raw_os_error(rc));
-            }
-            Ok(Self {
-                wait_set,
-                old_mask: unsafe { old_mask.assume_init() },
-                prev_sigchld,
-            })
-        }
-    }
-    impl Drop for SigwaitGuard {
-        fn drop(&mut self) {
-            drain_pending_signal(libc::SIGINT);
-            drain_pending_signal(libc::SIGCHLD);
-            unsafe { libc::sigaction(libc::SIGCHLD, &self.prev_sigchld, ptr::null_mut()) };
-            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, ptr::null_mut()) };
-        }
-    }
-    fn single_signal_set(sig: libc::c_int) -> io::Result<libc::sigset_t> {
-        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
-        if unsafe { libc::sigemptyset(set.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut set = unsafe { set.assume_init() };
-        if unsafe { libc::sigaddset(&mut set, sig) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(set)
-    }
-    fn drain_pending_signal(sig: libc::c_int) {
-        let Ok(single) = single_signal_set(sig) else {
-            return;
-        };
-        loop {
-            let mut pending = MaybeUninit::<libc::sigset_t>::uninit();
-            if unsafe { libc::sigpending(pending.as_mut_ptr()) } != 0 {
-                break;
-            }
-            if unsafe { libc::sigismember(&pending.assume_init(), sig) } != 1 {
-                break;
-            }
-            let mut drained: libc::c_int = 0;
-            let rc = unsafe { libc::sigwait(&single, &mut drained) };
-            if rc != 0 && rc != libc::EINTR {
-                break;
-            }
-        }
-    }
-    pub(super) fn run(
-        runner: &Path,
-        subcommand: &str,
-        args: impl Iterator<Item = OsString>,
-    ) -> io::Result<ExitStatus> {
-        let mut prev = MaybeUninit::<libc::sigaction>::uninit();
-        let ignored = unsafe { libc::sigaction(libc::SIGINT, ptr::null(), prev.as_mut_ptr()) } == 0
-            && {
-                let p = unsafe { prev.assume_init() };
-                (p.sa_flags & libc::SA_SIGINFO) == 0 && p.sa_sigaction == libc::SIG_IGN
-            };
-        if ignored {
-            return Command::new(runner)
-                .arg(subcommand)
-                .args(args)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status();
-        }
-        let guard = SigwaitGuard::install()?;
-        let old_mask = guard.old_mask;
-        let mut cmd = Command::new(runner);
-        cmd.arg(subcommand)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        unsafe {
-            cmd.pre_exec(move || {
-                let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, ptr::null_mut());
-                if rc != 0 {
-                    return Err(io::Error::from_raw_os_error(rc));
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn()?;
-        let pid =
-            libc::pid_t::try_from(child.id()).map_err(|_| io::Error::other("invalid child pid"))?;
-        loop {
-            let mut raw: libc::c_int = 0;
-            let w = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
-            if w == pid {
-                return Ok(ExitStatus::from_raw(raw));
-            }
-            if w < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            let mut sig: libc::c_int = 0;
-            let rc = unsafe { libc::sigwait(&guard.wait_set, &mut sig) };
-            if rc == libc::EINTR {
-                continue;
-            }
-            if rc != 0 {
-                return Err(io::Error::from_raw_os_error(rc));
-            }
-            if sig == libc::SIGINT {
-                unsafe { libc::kill(pid, libc::SIGINT) };
-            }
-        }
-    }
-}
-
-#[cfg(not(any(windows, unix)))]
-mod backtest_runner {
-    use std::{
-        ffi::OsString,
-        io,
-        path::Path,
-        process::{Command, ExitStatus, Stdio},
-    };
-    pub(super) fn run(
-        runner: &Path,
-        subcommand: &str,
-        args: impl Iterator<Item = OsString>,
-    ) -> io::Result<ExitStatus> {
-        Command::new(runner)
-            .arg(subcommand)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-    }
-}
-
-pub(crate) fn resolve_velo_runner() -> io::Result<PathBuf> {
-    if let Some(explicit) = env::var_os("VELO_RUNNER").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("VELO_RUNNER points to missing binary: {}", path.display()),
-        ));
-    }
-    let sibling =
-        env::current_exe()?.with_file_name(format!("velo-runner{}", env::consts::EXE_SUFFIX));
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "Expected {}. Run 'cargo build --locked -p velo-runner' or set VELO_RUNNER.",
-            sibling.display()
-        ),
-    ))
 }
 
 async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
@@ -450,6 +169,12 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         Err(daemon::ControlParseOutcome::Error(err)) => return Err(err.into()),
     }
     let environment = options.environment.unwrap_or_default();
+    if environment == Environment::Backtest {
+        return Err(io::Error::other(
+            "Use velo backtest run or velo backtest opt for historical jobs",
+        )
+        .into());
+    }
     let workdir = options
         .workdir
         .as_deref()
@@ -529,7 +254,7 @@ async fn run_start(args: daemon::StartArgs, json: bool) -> Result<ExitCode, Box<
         }
         out.flush()?;
     }
-    if args.detach || !io::stdin().is_terminal() {
+    if args.detach || environment == Environment::Backtest || !io::stdin().is_terminal() {
         return Ok(ExitCode::SUCCESS);
     }
     let workdir = args.workdir.as_deref().map(resolve_workdir).transpose()?;
@@ -829,6 +554,7 @@ pub(crate) fn command_status(environment: Environment, simulated: bool) -> &'sta
     }
     match environment {
         Environment::Paper => "ok (paper)",
+        Environment::Backtest => "ok (backtest)",
         Environment::Testnet | Environment::Mainnet => "ok (simulated)",
     }
 }

@@ -2,16 +2,15 @@
 
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
+use crate::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params};
 use clap::{Args, Parser, Subcommand};
 use nautilus_model::{
     identifiers::{StrategyId, TraderId},
@@ -37,9 +36,6 @@ use velo_engine_core::{
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
-use velo_runner::replay_source::{
-    ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params,
-};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
@@ -47,7 +43,7 @@ use crate::in_process_ts::InProcessBacktestStepHandlerFactory;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "velo-runner",
+    name = "velo bt",
     version,
     about = "Velo TypeScript strategy runtime and headless parallel backtest runner"
 )]
@@ -246,20 +242,64 @@ struct BacktestJsonOutput {
     return_stats: Option<BacktestReturnStats>,
 }
 
-pub fn run_cli() -> ExitCode {
-    match Cli::parse().command {
-        Commands::Run(args) => match execute_run(args) {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("velo-runner: {error}");
-                ExitCode::FAILURE
+pub fn execute(
+    args: Vec<String>,
+    cwd: &Path,
+    stop_flag: Arc<AtomicBool>,
+    out: &mut dyn Write,
+    trades: &mut dyn Write,
+    worker_limit: usize,
+) -> Result<u8, String> {
+    let cli = match Cli::try_parse_from(std::iter::once("velo bt".to_owned()).chain(args)) {
+        Ok(cli) => cli,
+        Err(e) if !e.use_stderr() => {
+            write!(out, "{e}").map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let resolve = |path: &mut PathBuf| {
+        if path.is_relative() {
+            *path = cwd.join(&*path);
+        }
+    };
+    macro_rules! resolve_args {
+        ($args:expr) => {{
+            for path in [
+                &mut $args.manifest,
+                &mut $args.parquet,
+                &mut $args.data_dir,
+                &mut $args.funding_catalog,
+                &mut $args.indicators,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(&mut $args.strategies)
+            {
+                resolve(path)
             }
-        },
-        Commands::Opt(args) => crate::opt::execute_opt(args),
+        }};
+    }
+    if stop_flag.load(Ordering::Acquire) {
+        return Ok(130);
+    }
+    match cli.command {
+        Commands::Run(mut args) => {
+            resolve_args!(args);
+            execute_run(args, stop_flag, out, trades)
+        }
+        Commands::Opt(mut args) => {
+            resolve_args!(args);
+            crate::opt::run_opt(&mut args, stop_flag, out, worker_limit)
+        }
     }
 }
-
-fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
+fn execute_run(
+    mut args: RunArgs,
+    stop_flag: Arc<AtomicBool>,
+    out: &mut dyn Write,
+    trades: &mut dyn Write,
+) -> Result<u8, String> {
     if args.chunk_frames == 0 {
         return Err("chunk-frames must be positive".into());
     }
@@ -368,7 +408,6 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         ..Default::default()
     })
     .map_err(|e| format!("Invalid risk limit: {e}"))?;
-    let stop_flag = Arc::new(AtomicBool::new(false));
 
     type StrategyInstance<'a> = (
         &'a PathBuf,
@@ -521,25 +560,6 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
     }
     .map_err(|e| format!("Failed to start backtest engine: {e}"))?;
 
-    let mut status_rx = handle.subscribe_status();
-    let wait_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("Failed to build signal runtime: {e}"))?;
-    wait_rt.block_on(async {
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-        while !matches!(
-            status_rx.borrow().state,
-            BacktestState::Completed | BacktestState::Stopped | BacktestState::Failed
-        ) {
-            tokio::select! {
-                _ = &mut ctrl_c => { stop_flag.store(true, Ordering::SeqCst); break; }
-                changed = status_rx.changed() => { if changed.is_err() { break; } }
-            }
-        }
-    });
-
     let final_status = handle.wait_blocking();
     let snapshot = handle.snapshot();
     let summary = final_status.summary.unwrap_or(snapshot.summary);
@@ -552,14 +572,14 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         && !strategies.iter().any(|s| s.state == StrategyState::Faulted);
     let status_label = if succeeded { "completed" } else { "failed" };
 
-    if let Some(csv_path) = &args.export_trades {
-        export_fills_csv(csv_path, &snapshot.fills)
-            .map_err(|e| format!("Failed to export trades to {}: {e}", csv_path.display()))?;
+    if stop_flag.load(Ordering::Acquire) {
+        return Ok(130);
+    }
+    if args.export_trades.is_some() {
+        export_fills_csv(trades, &snapshot.fills)
+            .map_err(|e| format!("Failed to export trades: {e}"))?;
     }
     if args.json {
-        if let Some(err) = final_status.error.as_deref() {
-            eprintln!("velo-runner: {err}");
-        }
         let manifest = dataset.as_ref().map(|ds| {
             let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, targets), s)| {
                 let inst_val = match targets {
@@ -589,17 +609,12 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
             strategies,
             return_stats,
         };
-        let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "{}",
-            serde_json::to_string_pretty(&payload)
-                .map_err(|e| format!("Failed to serialize backtest JSON: {e}"))?
-        )
-        .map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut *out, &payload).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {
         write_human_summary(
+            out,
             status_label,
             final_status.error.as_deref(),
             &summary,
@@ -608,21 +623,17 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(if succeeded {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(if succeeded { 0 } else { 1 })
 }
 
 fn write_human_summary(
+    out: &mut dyn Write,
     status: &str,
     engine_error: Option<&str>,
     s: &BacktestSummary,
     stats: Option<&BacktestReturnStats>,
     strategies: &[StrategyStatus],
 ) -> io::Result<()> {
-    let mut out = io::stdout().lock();
     let opt_u = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
     let opt_m = |v: Option<Money>| v.map_or_else(|| "-".to_owned(), |m| m.to_string());
     writeln!(out, "Backtest Summary ({status})")?;
@@ -710,8 +721,8 @@ fn write_human_summary(
     out.flush()
 }
 
-fn export_fills_csv(path: &Path, fills: &[FillReport]) -> io::Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+fn export_fills_csv(out: &mut dyn Write, fills: &[FillReport]) -> io::Result<()> {
+    let mut w = BufWriter::new(out);
     writeln!(
         w,
         "trade_id,ts_event_ms,instrument,side,liquidity_side,qty,price,commission,client_order_id,venue_order_id"

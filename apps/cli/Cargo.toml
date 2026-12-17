@@ -9,6 +9,7 @@ name = "velo"
 path = "src/main.rs"
 
 [dependencies]
+sha2="0.10"
 clap.workspace = true
 nautilus-model.workspace = true
 rust_decimal.workspace = true

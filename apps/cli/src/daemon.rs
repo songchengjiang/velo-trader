@@ -629,19 +629,25 @@ pub async fn query_daemon_info(
     if !endpoint_in_use(endpoint).await? {
         return Ok(None);
     }
-    let Ok(Ok(mut stream)) = timeout(timeout_dur, connect(endpoint)).await else {
-        return Ok(None);
-    };
-    let req = IpcRequest::Control(ControlRequest::DaemonInfo);
-    if timeout(timeout_dur, write_frame(&mut stream, &req))
+    let mut stream = timeout(timeout_dur, connect(endpoint))
         .await
-        .is_err()
-    {
-        return Ok(None);
-    }
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon connect timed out"))??;
+    let req = IpcRequest::Control(ControlRequest::DaemonInfo);
+    timeout(timeout_dur, write_frame(&mut stream, &req))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Daemon probe write timed out"))?
+        .map_err(io::Error::other)?;
     match timeout(timeout_dur, read_frame::<_, Reply>(&mut stream)).await {
         Ok(Ok(Some(Reply::DaemonInfo { info }))) => Ok(Some(info)),
-        _ => Ok(None),
+        Ok(Err(e)) => Err(io::Error::other(e)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing or invalid DaemonInfo",
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Daemon probe timed out",
+        )),
     }
 }
 
@@ -747,6 +753,20 @@ async fn ensure_daemon_started_inner(spec: &StartArgs, strict: bool) -> io::Resu
 }
 
 fn check_daemon_compatibility(spec: &StartArgs, info: &DaemonInfo) -> io::Result<()> {
+    if spec.environment == Environment::Backtest {
+        if info.environment == Environment::Backtest
+            && !spec.live
+            && !info.execute_enabled
+            && info.server_instance_id.is_some()
+            && info
+                .capabilities
+                .iter()
+                .any(|x| x == velo_command::jobs::CAPABILITY)
+        {
+            return Ok(());
+        }
+        return Err(io::Error::other("Incompatible backtest daemon"));
+    }
     if spec.live && !info.execute_enabled {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -853,6 +873,24 @@ fn spawn_detached_velod(
     let stderr_file = stdout_file.try_clone()?;
 
     let mut command = ProcessCommand::new(&velod_bin);
+    if spec.environment == Environment::Backtest {
+        command.env_clear();
+        for name in [
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "XDG_RUNTIME_DIR",
+            "USERPROFILE",
+            "HOME",
+            "LOCALAPPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    }
     command
         .args(build_velod_args(spec))
         .env("VELO_DATA_DIR", data_dir)
@@ -1067,8 +1105,11 @@ mod tests {
             accepts_srv.fetch_add(1, Ordering::SeqCst);
             while let Some(req) = read_frame::<_, IpcRequest>(&mut stream).await.unwrap() {
                 let reply = match req {
+                    IpcRequest::Backtest(_) => panic!("unexpected job"),
                     IpcRequest::Control(ControlRequest::DaemonInfo) => Reply::DaemonInfo {
                         info: DaemonInfo {
+                            capabilities: Vec::new(),
+                            server_instance_id: None,
                             pid: 1,
                             environment: Environment::Paper,
                             execute_enabled: false,

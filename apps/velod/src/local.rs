@@ -235,6 +235,16 @@ async fn serve(
                 let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &Reply::ShutdownAck)).await;
                 break;
             }
+            IpcRequest::Backtest(_) => {
+                let reply = Reply::CommandError {
+                    error: CommandError::new(
+                        "wrong_environment",
+                        "Backtest jobs require the backtest service",
+                    ),
+                };
+                let _ = timeout(FRAME_TIMEOUT, write_frame(&mut stream, &reply)).await;
+                break;
+            }
             IpcRequest::Command(request) => request,
         };
 

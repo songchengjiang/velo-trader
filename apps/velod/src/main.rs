@@ -1,3 +1,4 @@
+mod backtest_service;
 mod command;
 mod local;
 mod reporting;
@@ -52,6 +53,8 @@ struct Args {
     /// Select the isolated environment (paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
+    #[arg(long, default_value_t = 300)]
+    idle_timeout_secs: u64,
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
     #[arg(long, conflicts_with = "offline")]
     live: bool,
@@ -235,7 +238,7 @@ fn venue_env(environment: Environment) -> Option<VenueEnvironment> {
     match environment {
         Environment::Testnet => Some(VenueEnvironment::Testnet),
         Environment::Mainnet => Some(VenueEnvironment::Mainnet),
-        Environment::Paper => None,
+        Environment::Paper | Environment::Backtest => None,
     }
 }
 
@@ -399,6 +402,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), RunError> {
+    if args.environment == Environment::Backtest {
+        if args.live {
+            return Err(RunError::LiveEnvironment);
+        }
+        return backtest_service::run(args.idle_timeout_secs).map_err(RunError::IpcSetup);
+    }
     let primary_venue = HyperliquidAdapter::venue_id();
     let live_env = venue_env(args.environment);
     if args.live && live_env.is_none() {
@@ -423,7 +432,7 @@ fn run(args: Args) -> Result<(), RunError> {
     let paper_fixture_sim = std::env::var_os("VELO_PAPER_SIM")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let uses_live_node = match args.environment {
-        Environment::Paper => !args.offline || paper_fixture_sim,
+        Environment::Paper | Environment::Backtest => !args.offline || paper_fixture_sim,
         Environment::Testnet | Environment::Mainnet => !args.offline,
     };
     let live_exec = live_env.is_some() && !args.offline && args.live;
@@ -431,6 +440,8 @@ fn run(args: Args) -> Result<(), RunError> {
         live_exec.then_some(args.dms_timeout_secs.unwrap_or(DEFAULT_DMS_TIMEOUT_SECS));
 
     let daemon_info = DaemonInfo {
+        capabilities: Vec::new(),
+        server_instance_id: None,
         pid: std::process::id(),
         environment: args.environment,
         execute_enabled: live_exec,

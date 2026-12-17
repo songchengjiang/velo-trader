@@ -5,7 +5,6 @@ use std::{
     collections::BTreeMap,
     io::{self, Write},
     path::PathBuf,
-    process::ExitCode,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
@@ -13,6 +12,7 @@ use std::{
     thread,
 };
 
+use crate::replay_source::hyperliquid_simulated_venue_spec_with_params;
 use clap::{Args, ValueEnum};
 use nautilus_model::{
     identifiers::{StrategyId, TraderId},
@@ -40,7 +40,6 @@ use velo_engine_core::{
 use velo_replay::{
     Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, StreamingDataBatcher, run::Dataset,
 };
-use velo_runner::replay_source::hyperliquid_simulated_venue_spec_with_params;
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
@@ -1056,23 +1055,6 @@ fn run_in_memory_window(
     Ok(metrics)
 }
 
-fn spawn_ctrl_c_watcher(stop_flag: Arc<AtomicBool>) {
-    let _ = thread::Builder::new()
-        .name("velo-opt-ctrl-c".to_owned())
-        .spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                rt.block_on(async {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        stop_flag.store(true, AtomicOrdering::SeqCst);
-                    }
-                });
-            }
-        });
-}
-
 fn fmt_params(p: &BTreeMap<String, String>) -> String {
     p.iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -1083,8 +1065,7 @@ fn fmt_f64(v: Option<f64>) -> String {
     v.map_or_else(|| "-".to_owned(), |x| format!("{x:.4}"))
 }
 
-fn write_human_report(r: &OptReport) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn write_human_report(out: &mut dyn Write, r: &OptReport) -> io::Result<()> {
     writeln!(out, "Parameter Optimization Summary ({})", r.status)?;
     writeln!(out, "  {:<24} {}", "Strategy", r.strategy)?;
     writeln!(out, "  {:<24} {}", "Parquet", r.parquet)?;
@@ -1210,17 +1191,12 @@ fn write_human_report(r: &OptReport) -> io::Result<()> {
     out.flush()
 }
 
-pub fn execute_opt(mut args: OptArgs) -> ExitCode {
-    match run_opt(&mut args) {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("velo-runner: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
+pub(crate) fn run_opt(
+    args: &mut OptArgs,
+    stop_flag: Arc<AtomicBool>,
+    out: &mut dyn Write,
+    worker_limit: usize,
+) -> Result<u8, String> {
     if let Some(path) = &args.manifest {
         let run = RunFile::load(path)?;
         args.strategies.push(run.strategy);
@@ -1274,7 +1250,12 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
     }
     let windows = resolve_windows(args.from, args.to, args.split.as_deref())?;
     let grid = expand_param_grid(&args.params, args.max_trials)?;
-    let jobs = args.jobs.unwrap_or_else(default_jobs);
+    let jobs = args
+        .jobs
+        .unwrap_or_else(|| default_jobs().min(worker_limit));
+    if jobs == 0 || jobs > worker_limit {
+        return Err(format!("--jobs must be between 1 and {worker_limit}"));
+    }
     let chunk_frames = args.chunk_frames.unwrap_or(DEFAULT_CHUNK_FRAMES);
     if chunk_frames == 0 {
         return Err("chunk-frames must be positive".to_owned());
@@ -1290,8 +1271,6 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("strategy")
         .to_owned();
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    spawn_ctrl_c_watcher(Arc::clone(&stop_flag));
 
     let ctx = OptContext {
         strategy_path: strategy_path.clone(),
@@ -1387,8 +1366,7 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         }
     });
     if stop_flag.load(AtomicOrdering::Acquire) {
-        eprintln!("velo: optimization cancelled by user");
-        return Ok(ExitCode::from(130));
+        return Ok(130);
     }
 
     let mut trials: Vec<TrialReport> = results
@@ -1478,8 +1456,7 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         }
     }
     if stop_flag.load(AtomicOrdering::Acquire) {
-        eprintln!("velo: optimization cancelled by user");
-        return Ok(ExitCode::from(130));
+        return Ok(130);
     }
 
     let completed_trials = trials.iter().filter(|t| t.status == "completed").count();
@@ -1499,13 +1476,13 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         .filter(|t| t.holdout_status.as_deref() == Some("failed"))
         .count();
     let (status, exit_code) = if completed_trials == 0 {
-        ("failed", ExitCode::FAILURE)
+        ("failed", 1)
     } else if holdout_failed_trials > 0 && holdout_completed_trials == 0 {
-        ("holdout_failed", ExitCode::FAILURE)
+        ("holdout_failed", 1)
     } else if holdout_failed_trials > 0 {
-        ("completed_with_holdout_failures", ExitCode::FAILURE)
+        ("completed_with_holdout_failures", 1)
     } else {
-        ("completed", ExitCode::SUCCESS)
+        ("completed", 0)
     };
 
     let report = OptReport {
@@ -1537,17 +1514,11 @@ fn run_opt(args: &mut OptArgs) -> Result<ExitCode, String> {
         top_trials,
     };
     if args.json {
-        let mut out = io::stdout().lock();
-        writeln!(
-            out,
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|e| format!("Failed to serialize opt JSON: {e}"))?
-        )
-        .map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut *out, &report).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     } else {
-        write_human_report(&report).map_err(|e| e.to_string())?;
+        write_human_report(out, &report).map_err(|e| e.to_string())?;
     }
     Ok(exit_code)
 }

@@ -161,6 +161,8 @@ fn mock_daemon(
     let conn_srv = Arc::clone(&connections);
     let server = tokio::spawn(async move {
         let info = DaemonInfo {
+            capabilities: Vec::new(),
+            server_instance_id: None,
             pid: 3000,
             environment,
             execute_enabled,
@@ -183,6 +185,7 @@ fn mock_daemon(
             tokio::spawn(async move {
                 while let Ok(Some(req)) = read_frame::<_, IpcRequest>(&mut stream).await {
                     let reply = match req {
+                        IpcRequest::Backtest(_) => panic!("unexpected backtest job"),
                         IpcRequest::Control(ControlRequest::DaemonInfo) => {
                             Reply::DaemonInfo { info: info.clone() }
                         }

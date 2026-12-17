@@ -5,6 +5,7 @@ pub mod command;
 pub mod data_dir;
 pub mod indicator_registry;
 pub mod ipc;
+pub mod jobs;
 pub mod manifest;
 pub mod protocol;
 pub mod strategy;

@@ -18,8 +18,8 @@ fn velo_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_velo"))
 }
 
-fn runner_bin() -> PathBuf {
-    let bin = velo_bin().with_file_name(format!("velo-runner{}", std::env::consts::EXE_SUFFIX));
+fn daemon_bin() -> PathBuf {
+    let bin = velo_bin().with_file_name(format!("velod{}", std::env::consts::EXE_SUFFIX));
     assert!(
         bin.is_file(),
         "Expected {} next to velo; run `cargo build --locked --workspace --bins`",
@@ -69,7 +69,7 @@ export default VeloStrategy({
 
     let run_opt = |alias: &str, jobs: &str, extra: &[&str]| -> Value {
         let out = Command::new(velo_bin())
-            .env("VELO_RUNNER", runner_bin())
+            .env("VELO_DAEMON_BIN", daemon_bin())
             .args([
                 alias,
                 "opt",
@@ -124,7 +124,7 @@ export default VeloStrategy({
         "required"
     );
     let no_clock = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args(["bt", "opt", "--parquet"])
         .arg(&parquet)
         .args(["--from", &from_s, "--to", &to_s, "--strategy"])
@@ -209,7 +209,7 @@ export default VeloStrategy({
 
     // Human-readable output (without --json) includes summary table and Sharpe methodology
     let human = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -286,7 +286,7 @@ export default VeloStrategy({
 
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -483,7 +483,7 @@ export default VeloStrategy({{
     let to_s = (T0 + 30_000).to_string();
 
     let total_json_out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -541,7 +541,7 @@ export default VeloStrategy({{
     }
 
     let total_human_out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -609,7 +609,7 @@ export default VeloStrategy({{
     .unwrap();
 
     let partial_json_out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -658,7 +658,7 @@ export default VeloStrategy({{
     );
 
     let partial_human_out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -721,7 +721,7 @@ export default VeloStrategy({
     // gives train=[T0, T0 + 50_000) (30 frames) and validate=[T0 + 50_000, T0 + 100_000) (0 frames).
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "backtest",
             "opt",
@@ -791,7 +791,7 @@ export default VeloStrategy({
 
     let parquet = fixture_parquet();
     let out = Command::new(velo_bin())
-        .env("VELO_RUNNER", runner_bin())
+        .env("VELO_DAEMON_BIN", daemon_bin())
         .args([
             "bt",
             "run",

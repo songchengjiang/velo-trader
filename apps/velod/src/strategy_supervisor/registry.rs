@@ -61,7 +61,7 @@ impl SupervisorBackend {
     pub(super) fn pending_trade_limit(&self) -> usize {
         match self.environment() {
             Environment::Mainnet | Environment::Testnet => LIVE_PENDING_TRADES,
-            Environment::Paper => SIMULATED_PENDING_TRADES,
+            Environment::Paper | Environment::Backtest => SIMULATED_PENDING_TRADES,
         }
     }
 }

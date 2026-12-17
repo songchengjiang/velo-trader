@@ -33,6 +33,8 @@ async fn daemon_info_and_shutdown_succeed_under_32_occupied_command_permits_with
             .unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
             let expected_info = DaemonInfo {
+                capabilities: Vec::new(),
+                server_instance_id: None,
                 pid: std::process::id(),
                 environment,
                 execute_enabled: false,
@@ -150,6 +152,8 @@ fn effective_daemon_info_reads_live_risk_gate_settings() {
     )
     .unwrap();
     let base = RefCell::new(DaemonInfo {
+        capabilities: Vec::new(),
+        server_instance_id: None,
         pid: 123,
         environment: Environment::Paper,
         execute_enabled: false,

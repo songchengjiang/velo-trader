@@ -22,6 +22,7 @@ pub enum Environment {
     Paper,
     Testnet,
     Mainnet,
+    Backtest,
 }
 
 impl Environment {
@@ -30,6 +31,7 @@ impl Environment {
             Self::Paper => "paper",
             Self::Testnet => "testnet",
             Self::Mainnet => "mainnet",
+            Self::Backtest => "backtest",
         }
     }
 }
@@ -45,7 +47,7 @@ impl FromStr for Environment {
             "paper" => Ok(Self::Paper),
             "testnet" => Ok(Self::Testnet),
             "mainnet" => Ok(Self::Mainnet),
-            "backtest" => Err(UnknownEnvironment::BacktestRemoved),
+            "backtest" => Ok(Self::Backtest),
             _ => Err(UnknownEnvironment::Unknown(input.to_owned())),
         }
     }
@@ -53,11 +55,7 @@ impl FromStr for Environment {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum UnknownEnvironment {
-    #[error(
-        "interactive backtest environment has been removed; use `velo backtest run ...` (or `velo-runner run ...`) for headless backtests"
-    )]
-    BacktestRemoved,
-    #[error("unknown environment {0:?}. Expected paper, testnet, or mainnet")]
+    #[error("unknown environment {0:?}. Expected paper, testnet, mainnet or backtest")]
     Unknown(String),
 }
 
@@ -76,6 +74,7 @@ pub enum ControlRequest {
 )]
 pub enum IpcRequest {
     Control(ControlRequest),
+    Backtest(crate::jobs::JobRequest),
     Command(Request),
 }
 
@@ -89,6 +88,10 @@ pub enum DaemonExecutionMode {
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance_id: Option<String>,
     pub pid: u32,
     pub environment: Environment,
     pub execute_enabled: bool,
@@ -121,6 +124,7 @@ impl DaemonInfo {
     #[must_use]
     pub const fn execution_mode(&self) -> DaemonExecutionMode {
         match self.environment {
+            Environment::Backtest => DaemonExecutionMode::ReadOnly,
             Environment::Paper => DaemonExecutionMode::Simulated,
             Environment::Testnet | Environment::Mainnet => {
                 if self.execute_enabled {
@@ -957,10 +961,7 @@ mod tests {
                 environment
             );
         }
-        assert_eq!(
-            "backtest".parse::<Environment>(),
-            Err(UnknownEnvironment::BacktestRemoved)
-        );
+        assert_eq!("backtest".parse::<Environment>(), Ok(Environment::Backtest));
     }
 
     #[test]
