@@ -27,7 +27,7 @@ use nautilus_trading::{
 };
 use tokio::sync::oneshot;
 
-use crate::{backtest_strategy_core::order_to_status_report, risk_gate::RiskAdmissionGate};
+use crate::{backtest_strategy_core::order_to_status_report, risk_guard::VeloRiskGuard};
 
 /// Fixed strategy ID for the permanent manual desk inside `LiveNode`.
 pub const MANUAL_DESK_STRATEGY_ID: &str = "VELO-MANUAL-001";
@@ -216,7 +216,7 @@ impl ManualDeskWaiters {
 pub struct VeloManualDesk {
     core: StrategyCore,
     waiters: ManualDeskWaiters,
-    risk_gate: RiskAdmissionGate,
+    risk_gate: VeloRiskGuard,
     paper_quote_instruments: HashSet<InstrumentId>,
 }
 
@@ -231,7 +231,7 @@ impl fmt::Debug for VeloManualDesk {
 
 impl VeloManualDesk {
     #[must_use]
-    pub fn new(waiters: ManualDeskWaiters, risk_gate: RiskAdmissionGate) -> Self {
+    pub fn new(waiters: ManualDeskWaiters, risk_gate: VeloRiskGuard) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(StrategyId::from(MANUAL_DESK_STRATEGY_ID)),
             order_id_tag: None,
@@ -405,14 +405,8 @@ nautilus_strategy!(VeloManualDesk, {
             .order(&e.client_order_id)
             .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
         if !self.risk_gate.has_global_event_sync() {
-            self.risk_gate.on_order_filled(
-                &e.client_order_id,
-                e.instrument_id,
-                e.order_side,
-                e.last_qty.as_decimal(),
-                e.last_px.as_decimal(),
-                is_closed,
-            );
+            self.risk_gate
+                .on_cached_fill(&DataActorNative::cache_rc(self).borrow(), e);
         }
         if is_closed {
             self.cleanup_terminal(&e.client_order_id);

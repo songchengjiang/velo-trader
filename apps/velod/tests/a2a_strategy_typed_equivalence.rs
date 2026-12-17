@@ -2,7 +2,7 @@
 //!
 //! Verifies that removing TS strategy DSL formatting/re-parsing (`trade_expression` round-trip)
 //! produces equivalent order plans, exact decimal quantization, identical validation rejection
-//! codes, and identical `RiskAdmissionGate` outcomes across all 3 modes:
+//! codes, and identical `VeloRiskGuard` outcomes across all 3 modes:
 //! - Live (loopback mock Hyperliquid HTTP + WS server)
 //! - Paper (`LiveNode` + `VeloPaperExecClientFactory`)
 //! - Backtest (`velo-runner run` in-process V8 `BacktestEngine`)
@@ -56,7 +56,7 @@ use velo_command::{
 };
 use velo_engine_core::{
     backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
 };
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
@@ -1068,7 +1068,7 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
                     assert_eq!(!order.filled_qty().is_zero(), partial);
                     // The same native order can be discovered by a private ACK
                     // before the next recovery. Reserve leaves only, exactly once.
-                    let observer = RiskAdmissionGate::in_memory();
+                    let observer = VeloRiskGuard::in_memory();
                     observer.observe_accepted_order(order).unwrap();
                     observer.observe_accepted_order(order).unwrap();
                     assert_eq!(observer.status().open_orders_count, 1);
@@ -1843,7 +1843,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
         });
     }
 
-    // ---- Historical Core (shared by Backtest) direct plan + RiskAdmissionGate check ----
+    // ---- Historical Core (shared by Backtest) direct plan + VeloRiskGuard check ----
     let btc_hist = InstrumentAny::CryptoPerpetual(
         CryptoPerpetual::builder()
             .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
@@ -1863,7 +1863,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             .unwrap(),
     );
     let hist_cache = nautilus_common::cache::Cache::default();
-    let hist_risk = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let hist_risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_order_notional,
         max_market_exposure,
         ..Default::default()

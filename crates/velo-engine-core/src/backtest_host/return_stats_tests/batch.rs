@@ -2,7 +2,7 @@ use super::*;
 use nautilus_model::identifiers::ClientOrderId;
 use std::collections::VecDeque;
 
-use crate::risk_gate::ProposedRiskOrder;
+use crate::risk_guard::ProposedRiskOrder;
 use crate::{
     backtest_strategy_core::plan_backtest_trade,
     bridge::{BacktestStepInput, BacktestStepOutput},
@@ -14,7 +14,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use velo_command::strategy::StrategyTrade;
-fn budget_available(gate: &RiskAdmissionGate, market: &str) -> bool {
+fn budget_available(gate: &VeloRiskGuard, market: &str) -> bool {
     let probe = ProposedRiskOrder {
         client_order_id: ClientOrderId::from("TEST-BUDGET"),
         instrument_id: InstrumentId::from(market),
@@ -193,7 +193,7 @@ fn pre_roll_never_dispatches_or_reserves_and_is_absent_from_return_samples() {
     let mut cfg = test_run_config(venue, balance);
     cfg.from_ms = 100;
     cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
-    cfg.risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_market_exposure: Some(Decimal::from(10)),
         ..velo_storage::PersistedRiskConfig::default()
     })
@@ -637,7 +637,7 @@ fn review_unresolved_leading_period_must_not_skip_exposure_after_window_open() {
 
 #[test]
 fn auto_halt_blocks_delayed_strategy_open() {
-    struct BuyTwice(StrategyId, InstrumentAny, RiskAdmissionGate);
+    struct BuyTwice(StrategyId, InstrumentAny, VeloRiskGuard);
     impl BacktestStepHandler for BuyTwice {
         fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
             unreachable!()
@@ -681,7 +681,7 @@ fn auto_halt_blocks_delayed_strategy_open() {
     let mut cfg = test_run_config(venue, balance);
     cfg.mode = BacktestRunMode::Batch { chunk_frames: 1 };
     cfg.latency_ms = 200;
-    cfg.risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    cfg.risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_daily_loss: Some(1.into()),
         ..Default::default()
     })

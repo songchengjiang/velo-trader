@@ -13,7 +13,7 @@ use nautilus_model::{
 use nautilus_system::controller::Controller;
 use rust_decimal::Decimal;
 use tokio::time::Instant;
-use velo_engine_core::risk_gate::{RiskAdmissionGate, RiskLimitUpdate};
+use velo_engine_core::risk_guard::{RiskLimitUpdate, VeloRiskGuard};
 use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
 use velo_venues::{
     HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, SimulatedVenueOptions, VenueEnvironment,
@@ -53,11 +53,11 @@ fn build_risk_gate(
     clear_limits: bool,
     update: RiskLimitUpdate,
     submit_rate: &str,
-) -> anyhow::Result<RiskAdmissionGate> {
+) -> anyhow::Result<VeloRiskGuard> {
     let audit_arc = audit.map(Arc::new);
     let gate = match store {
         Some(s) => {
-            let gate = RiskAdmissionGate::with_store(Arc::new(s), audit_arc)?;
+            let gate = VeloRiskGuard::with_store(Arc::new(s), audit_arc)?;
             if clear_limits {
                 gate.clear_limits(None)
                     .map_err(|e| anyhow::anyhow!(e.message))?;
@@ -78,7 +78,7 @@ fn build_risk_gate(
                 max_order_submit_rate: Some(submit_rate.to_owned()),
                 ..PersistedRiskConfig::default()
             };
-            let g = RiskAdmissionGate::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?;
+            let g = VeloRiskGuard::in_memory_with_config(cfg).map_err(anyhow::Error::msg)?;
             if let Some(a) = audit_arc {
                 g.with_audit_log(a)
             } else {
@@ -179,7 +179,7 @@ struct FinalizeArgs {
     trader_id: TraderId,
     venue: Venue,
     account_id: AccountId,
-    risk_gate: RiskAdmissionGate,
+    risk_gate: VeloRiskGuard,
     audit_log: AuditLog,
     adapter: Option<Arc<HyperliquidAdapter>>,
     connection_gate: Option<OrderGate>,

@@ -33,7 +33,7 @@ use velo_venues::{
 use velod::{
     Environment, Service, ServiceError,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
-    risk_gate::RiskLimitUpdate,
+    risk_guard::RiskLimitUpdate,
 };
 
 use crate::{

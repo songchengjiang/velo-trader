@@ -32,7 +32,7 @@ use velo_command::{
         encode_token_hex,
     },
 };
-use velo_engine_core::risk_gate::{ProposedRiskOrder, RiskAdmissionGate};
+use velo_engine_core::risk_guard::{ProposedRiskOrder, VeloRiskGuard};
 
 fn velo_runner_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_velo-runner"))
@@ -197,8 +197,8 @@ fn bench_admit_with_price_guard_and_position_p99_under_2us() {
 }
 
 fn bench_admission<const MARKED: bool>() {
-    use velo_engine_core::risk_gate::{OpeningPriceCheck, OrderBookFreshness};
-    let gate = RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
+    use velo_engine_core::risk_guard::{OpeningPriceCheck, OrderBookFreshness};
+    let gate = VeloRiskGuard::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
         max_order_notional: Some(Decimal::from(100_000)),
         max_market_exposure: Some(Decimal::from(1_000_000)),
         max_account_exposure: Some(Decimal::from(5_000_000)),
@@ -217,26 +217,7 @@ fn bench_admission<const MARKED: bool>() {
         reduce_only: false,
     };
     if MARKED {
-        let seed = ProposedRiskOrder {
-            client_order_id: ClientOrderId::from("SEED"),
-            instrument_id: inst,
-            strategy_id: Some(sid),
-            side: check.side,
-            price: Price::from("50000.0"),
-            quantity: check.quantity,
-            reduce_only: false,
-            notional: Some(Decimal::from(500)),
-            is_resting_limit: true,
-        };
-        gate.admit(std::slice::from_ref(&seed)).unwrap();
-        gate.on_order_filled(
-            &seed.client_order_id,
-            inst,
-            seed.side,
-            seed.quantity,
-            check.worst_exec_price,
-            true,
-        );
+        gate.sync_from_snapshot(&[(inst, check.quantity, check.worst_exec_price)], &[]);
     }
     let admit = |order: &ProposedRiskOrder, seq: usize| {
         let quote = MARKED.then(|| sample_quote(inst, seq as u64));
@@ -635,7 +616,7 @@ fn bench_100k_l2_catalog_backtest_speedup_3x() {
             initial_balance: bal,
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 2048 },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: Vec::new(),
         };
         let src = velo_engine_core::backtest_host::InMemoryDataSource {
@@ -687,7 +668,7 @@ fn bench_100k_l2_catalog_backtest_speedup_3x() {
             initial_balance: bal,
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 2048 },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: Vec::new(),
         };
         let mut handle = BacktestHostHandle::spawn(sim, ds, cfg).unwrap();

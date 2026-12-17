@@ -8,7 +8,7 @@ use velo_engine_core::{
         BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
         BacktestHostHandle, BacktestRunConfig, SimulatedVenueSpec,
     },
-    risk_gate::OpeningGate,
+    risk_guard::OpeningGate,
 };
 use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,

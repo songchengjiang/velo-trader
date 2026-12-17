@@ -52,7 +52,7 @@ use crate::{
         BacktestStepHandler, BacktestStepHandlerFactory, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
 };
 
 pub use velo_venues_core::SimulatedVenueConfig as SimulatedVenueSpec;
@@ -230,7 +230,7 @@ pub struct BacktestRunConfig {
     pub initial_balance: Money,
     pub latency_ms: u64,
     pub mode: BacktestRunMode,
-    pub risk_gate: RiskAdmissionGate,
+    pub risk_gate: VeloRiskGuard,
     pub strategies: Vec<MountedBacktestStrategy>,
 }
 
@@ -1034,7 +1034,7 @@ struct PortfolioSampler {
     peak_equity: Cell<Decimal>,
     max_drawdown: Cell<Decimal>,
     returns: RefCell<Option<ReturnBucketAccumulator>>,
-    risk_gate: RiskAdmissionGate,
+    risk_gate: VeloRiskGuard,
     mark_exposure: bool,
 }
 
@@ -1387,7 +1387,7 @@ pub fn validate_historical_instrument(
 pub const BACKTEST_CHUNK_FRAMES: usize = 2_048;
 
 #[cfg(test)]
-mod return_stats_tests {
+pub(crate) mod return_stats_tests {
     use super::*;
 
     mod batch;
@@ -1609,7 +1609,10 @@ mod return_stats_tests {
         }
     }
 
-    fn test_perp_instrument(instrument_id: &str, settlement_currency: Currency) -> InstrumentAny {
+    pub(crate) fn test_perp_instrument(
+        instrument_id: &str,
+        settlement_currency: Currency,
+    ) -> InstrumentAny {
         use nautilus_core::UnixNanos;
         use nautilus_model::{
             identifiers::Symbol,
@@ -1649,7 +1652,7 @@ mod return_stats_tests {
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
             },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: Vec::new(),
         }
     }

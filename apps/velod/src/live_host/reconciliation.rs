@@ -15,7 +15,7 @@ use nautilus_model::{
 };
 use tokio::time::{Instant, timeout};
 use velo_command::protocol::CommandError;
-use velo_engine_core::risk_gate::{ProposedRiskOrder, extract_opening_price_checks};
+use velo_engine_core::risk_guard::{ProposedRiskOrder, extract_opening_price_checks};
 
 use super::{LiveNodeContext, VENUE_QUERY_TIMEOUT};
 

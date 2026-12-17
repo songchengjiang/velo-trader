@@ -29,7 +29,7 @@ use crate::{
         PARAMS_GROUPING, PARAMS_ORDER_LIMIT_PRICE_CAP, PARAMS_ORDER_SLIPPAGE_BPS,
         derive_market_order_limit_price,
     },
-    risk_gate::ProposedRiskOrder,
+    risk_guard::ProposedRiskOrder,
 };
 
 fn invalid(error: impl std::fmt::Display) -> CommandError {

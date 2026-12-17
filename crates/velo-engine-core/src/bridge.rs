@@ -49,8 +49,8 @@ use velo_command::{
 use crate::{
     backtest_strategy_core::order_to_status_report,
     manual_desk::{ManualActionAck, ManualDeskWaiters, ManualOrderAck},
-    risk_gate::{
-        OrderBookFreshness, ProposedRiskOrder, RiskAdmissionGate, extract_opening_price_checks,
+    risk_guard::{
+        OrderBookFreshness, ProposedRiskOrder, VeloRiskGuard, extract_opening_price_checks,
     },
     role_gate::{DispatchLease, RoleGate},
 };
@@ -667,7 +667,7 @@ pub struct VeloStrategyBridge {
     warming_up: bool,
     started: bool,
     mode: BridgeMode,
-    risk_gate: RiskAdmissionGate,
+    risk_gate: VeloRiskGuard,
     telemetry: BridgeTelemetry,
     mark_funding_state: HashMap<InstrumentId, MarkFundingEvent>,
     pending_backtest_mark_funding: HashMap<InstrumentId, MarkFundingEvent>,
@@ -691,7 +691,7 @@ impl VeloStrategyBridge {
         mailbox: Arc<MarketMailbox>,
         exec_tx: mpsc::UnboundedSender<StrategyExecutionEvent>,
         waiters: BridgeLiveWaiters,
-        risk_gate: RiskAdmissionGate,
+        risk_gate: VeloRiskGuard,
         telemetry: BridgeTelemetry,
     ) -> Self {
         let config = StrategyConfig {
@@ -723,7 +723,7 @@ impl VeloStrategyBridge {
         subscriptions: BridgeSubscriptions,
         handler: Box<dyn BacktestStepHandler>,
         latency_ms: u64,
-        risk_gate: RiskAdmissionGate,
+        risk_gate: VeloRiskGuard,
         telemetry: BridgeTelemetry,
     ) -> Self {
         Self::new_backtest_with_delays(
@@ -741,7 +741,7 @@ impl VeloStrategyBridge {
         subscriptions: BridgeSubscriptions,
         handler: Box<dyn BacktestStepHandler>,
         delays: DispatchDelays,
-        risk_gate: RiskAdmissionGate,
+        risk_gate: VeloRiskGuard,
         telemetry: BridgeTelemetry,
     ) -> Self {
         let config = StrategyConfig {
@@ -1693,7 +1693,7 @@ impl VeloStrategyBridge {
             };
             if let Err(err) = risk_check {
                 eprintln!(
-                    "velod bridge: backtest strategy {} command denied by RiskAdmissionGate: {}",
+                    "velod bridge: backtest strategy {} command denied by VeloRiskGuard: {}",
                     self.strategy_id, err.message
                 );
                 self.push_backtest_rejection(cmd_inst, cmd_cids, err);
@@ -2344,14 +2344,8 @@ nautilus_strategy!(VeloStrategyBridge, {
                 )
             });
         if !self.risk_gate.has_global_event_sync() {
-            self.risk_gate.on_order_filled(
-                &e.client_order_id,
-                e.instrument_id,
-                e.order_side,
-                e.last_qty.as_decimal(),
-                e.last_px.as_decimal(),
-                is_closed,
-            );
+            self.risk_gate
+                .on_cached_fill(&DataActorNative::cache_rc(self).borrow(), e);
         }
         if is_closed {
             self.cleanup_terminal(&e.client_order_id);
@@ -2652,7 +2646,7 @@ mod tests {
             Arc::clone(&mailbox),
             exec_tx,
             BridgeLiveWaiters::new(),
-            RiskAdmissionGate::in_memory(),
+            VeloRiskGuard::in_memory(),
             telemetry.clone(),
         );
 

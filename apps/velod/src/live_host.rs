@@ -35,7 +35,7 @@ use velo_venues::{
 
 use crate::{
     manual_desk::{ManualDeskWaiters, ManualOrderAck},
-    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    risk_guard::{ProposedRiskOrder, VeloRiskGuard},
 };
 
 pub use lifecycle::HostedLiveNode;
@@ -94,7 +94,7 @@ pub struct LiveNodeContext {
     pub exec_engine: Rc<RefCell<ExecutionEngine>>,
     pub data_engine: Rc<RefCell<DataEngine>>,
     pub manual_waiters: ManualDeskWaiters,
-    pub risk_gate: RiskAdmissionGate,
+    pub risk_gate: VeloRiskGuard,
     pub audit_log: velo_storage::AuditLog,
     pub adapter: Option<Arc<HyperliquidAdapter>>,
     pub connection_gate: Option<OrderGate>,
@@ -187,7 +187,7 @@ async fn venue_query<T>(
         .map_err(venue_err_to_cmd)
 }
 
-fn release_risk_orders(gate: &RiskAdmissionGate, risk: &[ProposedRiskOrder]) {
+fn release_risk_orders(gate: &VeloRiskGuard, risk: &[ProposedRiskOrder]) {
     for r in risk {
         gate.release(&r.client_order_id);
     }

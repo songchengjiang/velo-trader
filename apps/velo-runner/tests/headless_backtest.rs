@@ -71,7 +71,7 @@ use velo_engine_core::{
         BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BridgeTelemetry,
         VeloStrategyBridge,
     },
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
@@ -198,7 +198,7 @@ export default VeloStrategy({
     )
     .unwrap();
 
-    // Strategy B attempts 0.02 BTC (~$2.02 notional) on Frame 1 -> shared RiskAdmissionGate
+    // Strategy B attempts 0.02 BTC (~$2.02 notional) on Frame 1 -> shared VeloRiskGuard
     // (`--max-market-exposure 2.50`) MUST deny Strategy B because Strategy A already holds 0.02 BTC!
     let strat_b = dir.path().join("beta.ts");
     fs::write(
@@ -312,7 +312,7 @@ export default VeloStrategy({
     assert!(a_logs.contains(&"alpha_buy_ok"), "{a_logs:?}");
     assert!(
         b_logs.iter().any(|l| l.starts_with("beta_buy_denied=")),
-        "shared RiskAdmissionGate must block Strategy B: {b_logs:?}"
+        "shared VeloRiskGuard must block Strategy B: {b_logs:?}"
     );
     assert!(!b_logs.contains(&"beta_buy_unexpected_ok"), "{b_logs:?}");
 
@@ -625,7 +625,7 @@ export default {
             mode: BacktestRunMode::Batch {
                 chunk_frames: BACKTEST_CHUNK_FRAMES,
             },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
                 handler: MountedHandler::Factory(Box::new(factory)),
@@ -891,7 +891,7 @@ export default VeloStrategy({
         subscriptions,
         handler,
         0,
-        RiskAdmissionGate::in_memory(),
+        VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();
@@ -1281,7 +1281,7 @@ export default VeloStrategy({
         subscriptions,
         Box::new(handler),
         0,
-        RiskAdmissionGate::in_memory(),
+        VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();
@@ -1608,7 +1608,7 @@ fn check_order_action(
         .clone();
     let inst_id = instrument.id();
     let mut engine = l2_engine(&instrument);
-    let gate = RiskAdmissionGate::in_memory();
+    let gate = VeloRiskGuard::in_memory();
     engine
         .add_strategy(VeloManualDesk::new(ManualDeskWaiters::new(), gate.clone()))
         .unwrap();
@@ -1863,7 +1863,7 @@ export default VeloStrategy({
         subscriptions,
         handler,
         0,
-        RiskAdmissionGate::in_memory(),
+        VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
     engine.add_strategy(bridge).unwrap();
@@ -2052,7 +2052,7 @@ export default VeloStrategy({
             .contains("boom_on_quote_2")
     );
 
-    // Case 2: Co-mounted healthy strategy sharing RiskAdmissionGate (--max-market-exposure 2.50).
+    // Case 2: Co-mounted healthy strategy sharing VeloRiskGuard (--max-market-exposure 2.50).
     // Faulting strategy reserves ~$2.01 on frame 1 and faults on frame 2 -> its buffered order and
     // risk reservation must be discarded immediately so the healthy peer can submit ~$2.01 on
     // frame 3 and fill on frame 6 (T0+500ms) with exactly 1 fill total.

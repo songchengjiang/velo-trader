@@ -16,7 +16,7 @@ use velo_venues::HyperliquidAdapter;
 use crate::{
     bridge::VeloStrategyBridge,
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
 };
 
 use super::LiveNodeContext;
@@ -66,7 +66,7 @@ impl LiveNodeContext {
     }
 
     #[must_use]
-    pub fn risk_gate(&self) -> RiskAdmissionGate {
+    pub fn risk_gate(&self) -> VeloRiskGuard {
         self.risk_gate.clone()
     }
 
@@ -223,9 +223,9 @@ impl LiveNodeContext {
         &self,
         _instrument_id: InstrumentId,
         quote: Option<nautilus_model::data::QuoteTick>,
-    ) -> velo_engine_core::risk_gate::OrderBookFreshness {
+    ) -> velo_engine_core::risk_guard::OrderBookFreshness {
         let feed_ready = self.market_gate.as_ref().is_none_or(|g| g.state().ready);
-        velo_engine_core::risk_gate::OrderBookFreshness {
+        velo_engine_core::risk_guard::OrderBookFreshness {
             quote,
             now_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
             feed_connected: feed_ready,

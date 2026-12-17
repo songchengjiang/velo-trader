@@ -33,7 +33,7 @@ use velo_engine_core::{
         MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
     strategy_staging::stage_strategy_file,
 };
 use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
@@ -362,13 +362,12 @@ fn execute_run(mut args: RunArgs) -> Result<ExitCode, String> {
         );
     }
 
-    let risk_gate =
-        RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
-            max_order_notional: args.max_order_notional,
-            max_market_exposure: args.max_market_exposure,
-            ..Default::default()
-        })
-        .map_err(|e| format!("Invalid risk limit: {e}"))?;
+    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
+        max_order_notional: args.max_order_notional,
+        max_market_exposure: args.max_market_exposure,
+        ..Default::default()
+    })
+    .map_err(|e| format!("Invalid risk limit: {e}"))?;
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     type StrategyInstance<'a> = (

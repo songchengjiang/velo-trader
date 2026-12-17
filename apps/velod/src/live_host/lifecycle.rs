@@ -11,7 +11,6 @@ use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
 use nautilus_model::{
     data::{MarkPriceUpdate, QuoteTick},
-    enums::OrderStatus,
     events::{AccountState, OrderEventAny},
     identifiers::{InstrumentId, StrategyId},
     instruments::Instrument,
@@ -23,7 +22,7 @@ use tokio::{
 };
 use velo_storage::{AuditEvent, AuditRecord};
 
-use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_gate::RiskAdmissionGate};
+use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
 
 use super::{
     LiveNodeContext, LiveNodeHost, ORDER_EVENT_PATTERN, OrderEventSubscription,
@@ -42,7 +41,7 @@ impl Drop for AccountEventSubscription {
 const QUOTES: &str = "data.quotes.*";
 const MARKS: &str = "data.mark_prices.*";
 struct RiskSyncGuard(
-    RiskAdmissionGate,
+    VeloRiskGuard,
     TypedHandler<QuoteTick>,
     TypedHandler<MarkPriceUpdate>,
 );
@@ -140,18 +139,9 @@ fn subscribe_order_audit_and_equity(
                 }))
             }
             OrderEventAny::Filled(e) => {
-                let is_closed = cache
-                    .borrow()
-                    .order(&e.client_order_id)
-                    .is_some_and(|o| o.status() == OrderStatus::Filled || o.is_closed());
-                risk.on_order_filled(
-                    &e.client_order_id,
-                    e.instrument_id,
-                    e.order_side,
-                    e.last_qty.as_decimal(),
-                    e.last_px.as_decimal(),
-                    is_closed,
-                );
+                if e.account_id == acct_id && e.instrument_id.venue == ctx_fill.primary_venue {
+                    risk.on_cached_fill(&cache.borrow(), e);
+                }
                 audit.record(AuditRecord::now(AuditEvent::OrderFilled {
                     client_order_id: e.client_order_id.to_string(),
                     venue_order_id: e.venue_order_id.to_string(),

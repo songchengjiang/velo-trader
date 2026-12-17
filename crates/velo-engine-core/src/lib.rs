@@ -10,7 +10,7 @@ pub mod bridge;
 pub mod manual_desk;
 pub mod order_planner;
 pub mod params;
-pub mod risk_gate;
+pub mod risk_guard;
 pub mod role_gate;
 pub mod strategy_staging;
 

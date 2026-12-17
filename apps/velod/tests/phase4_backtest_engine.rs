@@ -7,7 +7,7 @@
 //! 3. Same-millisecond strict next-frame matching preserving Parquet file row order.
 //! 4. Final-frame no phantom fill (`pending_unsubmitted_commands` reports unsubmitted final-frame commands).
 //! 5. Cross-batch streaming (`chunk_frames = 2` over 6 frames) seamlessly flushes commands across batch boundaries.
-//! 6. `RiskAdmissionGate` exposure reservation for orders buffered in `NextFrameCommandBuffer` (Invariant #5).
+//! 6. `VeloRiskGuard` exposure reservation for orders buffered in `NextFrameCommandBuffer` (Invariant #5).
 //! 7. `--environment replay` mode on `BacktestEngine` (`streaming = true`) with speed pacing,
 //!    `pause` / `resume`, and interactive manual order insertion via `VeloManualDesk`.
 
@@ -48,7 +48,7 @@ use velod::{
         BridgeTelemetry, BufferedStrategyCommand,
     },
     engine_adapters::{ReplayBacktestSource, simulated_venue_spec_for_hyperliquid},
-    risk_gate::{ProposedRiskOrder, RiskAdmissionGate},
+    risk_guard::{ProposedRiskOrder, VeloRiskGuard},
 };
 
 /// Writes a Hyperliquid-format L2 Parquet fixture:
@@ -314,7 +314,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
             ),
             // At frame 3, open position plus the pending order totals 0.3 BTC (~15,000 USD). With max_market_exposure = 22,000:
             // ORD-RISK1 (5,000 -> total 20,000 <= 22,000) is ADMITTED and reserved;
-            // ORD-RISK2 (5,000 -> total 25,000 > 22,000) MUST BE DENIED by RiskAdmissionGate reservation!
+            // ORD-RISK2 (5,000 -> total 25,000 > 22,000) MUST BE DENIED by VeloRiskGuard reservation!
             (
                 3,
                 "ORD-RISK1".to_owned(),
@@ -337,7 +337,7 @@ fn backtest_strict_next_frame_same_ms_cross_batch_final_frame_and_risk_reservati
         frame_idx: 0,
     };
 
-    let risk_gate = RiskAdmissionGate::in_memory_with_config(velo_storage::PersistedRiskConfig {
+    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_order_notional: Some(Decimal::from(10_000)),
         max_market_exposure: Some(Decimal::from(22_000)),
         ..Default::default()
@@ -549,7 +549,7 @@ fn run_drawdown_fixture(
             initial_balance,
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 5 },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id,
                 handler: MountedHandler::Ready {
@@ -699,7 +699,7 @@ fn backtest_engine_executes_batch_submit_order_list_isomorphically() {
             initial_balance: Money::new(100_000.0, Currency::USDC()),
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 4 },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: sid,
                 handler: MountedHandler::Ready {
@@ -838,7 +838,7 @@ fn backtest_engine_executes_native_normal_tpsl_bracket_and_cancels_sibling() {
             initial_balance: Money::new(100_000.0, Currency::USDC()),
             latency_ms: 0,
             mode: BacktestRunMode::Batch { chunk_frames: 4 },
-            risk_gate: RiskAdmissionGate::in_memory(),
+            risk_gate: VeloRiskGuard::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: sid,
                 handler: MountedHandler::Ready {

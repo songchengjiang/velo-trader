@@ -19,9 +19,12 @@ use nautilus_core::{Params, UUID4};
 use nautilus_model::{
     data::QuoteTick,
     enums::{OrderSide, PositionSide, TimeInForce, TradingState},
+    events::OrderFilled,
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, Venue},
+    identifiers::{PositionId, TradeId},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
+    position::Position,
     types::Price,
 };
 use nautilus_risk::engine::RiskEngine;
@@ -87,7 +90,8 @@ impl OpenOrderSnapshot {
         Some(Self {
             client_order_id: o.client_order_id(),
             instrument_id: o.instrument_id(),
-            strategy_id: Some(o.strategy_id()),
+            strategy_id: (!o.strategy_id().is_external() && !o.init_event().reconciliation)
+                .then(|| o.strategy_id()),
             side: o.order_side(),
             price: o
                 .price()
@@ -262,9 +266,61 @@ struct OpenOrderEntry {
     is_resting_limit: bool,
 }
 
-/// O(1) incremental exposure, resting-book, and drawdown ledger.
-#[derive(Clone, Debug, Default)]
-pub struct ExposureLedger {
+/// Keep only a verified prefix of native events. No position quantities are
+/// accumulated from order events. A cold rebuild verifies the entire prefix.
+#[derive(Default)]
+struct OwnerProof {
+    prefix: Option<(ClientOrderId, usize, TradeId, bool)>,
+}
+impl OwnerProof {
+    fn verify(&mut self, cache: &Cache, p: &Position) -> bool {
+        let Some(first) = p.events.first() else {
+            return false;
+        };
+        if p.strategy_id.is_external() || first.client_order_id != p.opening_order_id {
+            return false;
+        }
+        let (start, valid) = self
+            .prefix
+            .filter(|(cid, n, trade, _)| {
+                *cid == p.opening_order_id
+                    && p.events.get(*n - 1).is_some_and(|e| e.trade_id == *trade)
+            })
+            .map_or((0, true), |(_, n, _, ok)| (n, ok));
+        let ok = valid
+            && p.events[start..].iter().all(|e| {
+                e.strategy_id == p.strategy_id
+                    && e.account_id == p.account_id
+                    && e.instrument_id == p.instrument_id
+                    && cache.order(&e.client_order_id).is_some_and(|order| {
+                        order.account_id() == Some(p.account_id)
+                            && order.strategy_id() == p.strategy_id
+                            && order.instrument_id() == p.instrument_id
+                            && !order.init_event().reconciliation
+                    })
+            });
+        self.prefix = Some((
+            p.opening_order_id,
+            p.events.len(),
+            p.events.last().unwrap().trade_id,
+            ok,
+        ));
+        ok
+    }
+}
+
+pub fn verified_position_owner(cache: &Cache, p: &Position) -> bool {
+    OwnerProof::default().verify(cache, p)
+}
+
+mod reserve;
+use reserve::OpenOrderReserve;
+
+/// Rebuildable projection of Cache, plus the session's equity watermarks.
+#[derive(Default)]
+struct ExposureView {
+    reserve: OpenOrderReserve,
+    owners: HashMap<InstrumentId, HashMap<PositionId, OwnerProof>>,
     unattributed: HashSet<InstrumentId>,
     net_position_qty: HashMap<InstrumentId, Decimal>,
     attributed_qty: HashMap<InstrumentId, Decimal>,
@@ -276,14 +332,6 @@ pub struct ExposureLedger {
     strategy_pos_qty: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
-    open_order_notional: HashMap<ClientOrderId, OpenOrderEntry>,
-    market_open_notional: HashMap<InstrumentId, Decimal>,
-    strategy_open_notional: HashMap<StrategyId, Decimal>,
-    strategy_open_orders: HashMap<StrategyId, usize>,
-    total_open_notional: Decimal,
-    open_orders_count: usize,
-    resting_bids: HashMap<InstrumentId, BTreeMap<Price, usize>>,
-    resting_asks: HashMap<InstrumentId, BTreeMap<Price, usize>>,
     day_start_equity: Option<Decimal>,
     day_utc_index: Option<u64>,
     peak_equity: Option<Decimal>,
@@ -299,87 +347,16 @@ fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Deci
     }
 }
 
-impl ExposureLedger {
-    fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
-        self.remove_open_order(&cid);
-        if !entry.reduce_only {
-            if entry.notional > Decimal::ZERO {
-                *self
-                    .market_open_notional
-                    .entry(entry.instrument_id)
-                    .or_insert(Decimal::ZERO) += entry.notional;
-                self.total_open_notional += entry.notional;
-                if let Some(sid) = entry.strategy_id {
-                    *self
-                        .strategy_open_notional
-                        .entry(sid)
-                        .or_insert(Decimal::ZERO) += entry.notional;
-                }
-            }
-            self.open_orders_count += 1;
-            if let Some(sid) = entry.strategy_id {
-                *self.strategy_open_orders.entry(sid).or_insert(0) += 1;
-            }
+impl ExposureView {
+    fn refresh_ownership(&mut self, id: InstrumentId) {
+        if self.net_position_qty.get(&id).copied().unwrap_or_default()
+            == self.attributed_qty.get(&id).copied().unwrap_or_default()
+        {
+            self.unattributed.remove(&id);
+        } else {
+            self.unattributed.insert(id);
         }
-        if entry.is_resting_limit && entry.price.raw() > 0 {
-            let book = match entry.side {
-                OrderSide::Buy => &mut self.resting_bids,
-                _ => &mut self.resting_asks,
-            };
-            *book
-                .entry(entry.instrument_id)
-                .or_default()
-                .entry(entry.price)
-                .or_insert(0) += 1;
-        }
-        self.open_order_notional.insert(cid, entry);
     }
-
-    fn remove_open_order(&mut self, cid: &ClientOrderId) -> Option<OpenOrderEntry> {
-        let entry = self.open_order_notional.remove(cid)?;
-        if !entry.reduce_only {
-            if entry.notional > Decimal::ZERO {
-                sub_decimal(
-                    &mut self.market_open_notional,
-                    &entry.instrument_id,
-                    entry.notional,
-                );
-                self.total_open_notional =
-                    (self.total_open_notional - entry.notional).max(Decimal::ZERO);
-                if let Some(sid) = entry.strategy_id {
-                    sub_decimal(&mut self.strategy_open_notional, &sid, entry.notional);
-                }
-            }
-            self.open_orders_count = self.open_orders_count.saturating_sub(1);
-            if let Some(sid) = entry.strategy_id
-                && let Some(cnt) = self.strategy_open_orders.get_mut(&sid)
-            {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    self.strategy_open_orders.remove(&sid);
-                }
-            }
-        }
-        if entry.is_resting_limit && entry.price.raw() > 0 {
-            let book = match entry.side {
-                OrderSide::Buy => &mut self.resting_bids,
-                _ => &mut self.resting_asks,
-            };
-            if let Some(levels) = book.get_mut(&entry.instrument_id) {
-                if let Some(cnt) = levels.get_mut(&entry.price) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        levels.remove(&entry.price);
-                    }
-                }
-                if levels.is_empty() {
-                    book.remove(&entry.instrument_id);
-                }
-            }
-        }
-        Some(entry)
-    }
-
     fn update_position_qty(&mut self, id: InstrumentId, new_signed_qty: Decimal, ref_px: Decimal) {
         let prev = self.position_notional.remove(&id).unwrap_or(Decimal::ZERO);
         self.total_position_notional = (self.total_position_notional - prev).max(Decimal::ZERO);
@@ -516,31 +493,27 @@ impl ExposureLedger {
             .copied()
             .unwrap_or(Decimal::ZERO)
             + self
+                .reserve
                 .strategy_open_notional
                 .get(&sid)
                 .copied()
                 .unwrap_or(Decimal::ZERO)
     }
 
-    fn best_resting_buy(&self, id: InstrumentId) -> Option<Price> {
-        self.resting_bids.get(&id)?.keys().next_back().copied()
-    }
-    fn best_resting_sell(&self, id: InstrumentId) -> Option<Price> {
-        self.resting_asks.get(&id)?.keys().next().copied()
-    }
     fn market_exposure(&self, id: InstrumentId) -> Decimal {
         self.position_notional
             .get(&id)
             .copied()
             .unwrap_or(Decimal::ZERO)
             + self
+                .reserve
                 .market_open_notional
                 .get(&id)
                 .copied()
                 .unwrap_or(Decimal::ZERO)
     }
     fn account_exposure(&self) -> Decimal {
-        self.total_position_notional + self.total_open_notional
+        self.total_position_notional + self.reserve.total_open_notional
     }
     fn clear_orders_and_positions(&mut self) {
         *self = Self {
@@ -673,7 +646,7 @@ struct GateInner {
     breach: Option<CommandError>,
     session_paused: bool,
     config: PersistedRiskConfig,
-    ledger: ExposureLedger,
+    ledger: ExposureView,
     submit_limiter: Option<TokenBucketLimiter>,
     cancel_limiter: Option<TokenBucketLimiter>,
     opening_gates: Vec<Arc<dyn OpeningGate>>,
@@ -691,7 +664,7 @@ impl GateInner {
         if chain.possible.is_empty() {
             self.amendments.remove(cid);
         }
-        self.ledger.insert_open_order(*cid, reserve);
+        self.ledger.reserve.insert_open_order(*cid, reserve);
     }
     fn from_config(config: PersistedRiskConfig) -> Result<Self, String> {
         config.validate()?;
@@ -702,7 +675,7 @@ impl GateInner {
             breach: None,
             session_paused: false,
             config,
-            ledger: ExposureLedger::default(),
+            ledger: ExposureView::default(),
             submit_limiter,
             cancel_limiter,
             opening_gates: Vec::new(),
@@ -739,7 +712,7 @@ impl GateSignals {
     fn simulated_time(&self) -> Option<u64> {
         self.simulation_ns.load(Ordering::Relaxed).checked_sub(1)
     }
-    fn refresh_positions(&self, ledger: &ExposureLedger) {
+    fn refresh_positions(&self, ledger: &ExposureView) {
         self.has_positions.store(
             !ledger.net_position_qty.is_empty() || !ledger.holders.is_empty(),
             Ordering::Release,
@@ -747,9 +720,9 @@ impl GateSignals {
     }
 }
 
-/// Thread-safe incremental risk admission gate shared across Live, Paper, Replay, and Backtest.
+/// Thread-safe incremental risk admission gate shared across Live, Paper and Backtest.
 #[derive(Clone)]
-pub struct RiskAdmissionGate {
+pub struct VeloRiskGuard {
     inner: Arc<Mutex<GateInner>>,
     persist_lock: Arc<Mutex<()>>,
     signals: Arc<GateSignals>,
@@ -757,16 +730,16 @@ pub struct RiskAdmissionGate {
     audit: Option<Arc<AuditLog>>,
 }
 
-impl fmt::Debug for RiskAdmissionGate {
+impl fmt::Debug for VeloRiskGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RiskAdmissionGate")
+        f.debug_struct("VeloRiskGuard")
             .field("has_store", &self.store.is_some())
             .field("has_audit", &self.audit.is_some())
             .finish()
     }
 }
 
-impl RiskAdmissionGate {
+impl VeloRiskGuard {
     #[must_use]
     pub fn in_memory() -> Self {
         Self::in_memory_with_config(PersistedRiskConfig::default())
@@ -1153,13 +1126,13 @@ impl RiskAdmissionGate {
         let opening_count = proposed.iter().filter(|o| !o.reduce_only).count();
         if opening_count > 0
             && let Some(max_open) = inner.config.max_open_orders
-            && inner.ledger.open_orders_count + opening_count > max_open
+            && inner.ledger.reserve.open_orders_count + opening_count > max_open
         {
             return Err(rerr(
                 "risk_limit_exceeded",
                 format!(
                     "Open orders ({} + {opening_count}) exceed max_open_orders ({max_open})",
-                    inner.ledger.open_orders_count
+                    inner.ledger.reserve.open_orders_count
                 ),
             ));
         }
@@ -1213,6 +1186,7 @@ impl RiskAdmissionGate {
         for order in proposed {
             if inner
                 .ledger
+                .reserve
                 .open_order_notional
                 .contains_key(&order.client_order_id)
                 || (proposed.len() > 1 && !ids.insert(order.client_order_id))
@@ -1231,7 +1205,7 @@ impl RiskAdmissionGate {
             return Err(rerr("order_denied", "Order submit rate limit exceeded"));
         }
         for o in proposed {
-            inner.ledger.insert_open_order(
+            inner.ledger.reserve.insert_open_order(
                 o.client_order_id,
                 OpenOrderEntry {
                     instrument_id: o.instrument_id,
@@ -1268,6 +1242,7 @@ impl RiskAdmissionGate {
         let inner = self.inner.lock().unwrap();
         inner
             .ledger
+            .reserve
             .open_order_notional
             .get(cid)
             .is_some_and(|order| {
@@ -1318,7 +1293,7 @@ impl RiskAdmissionGate {
             if !seen.insert(cid) {
                 return Err(rerr("invalid_argument", "Duplicate order in BatchModify"));
             }
-            if !inner.ledger.open_order_notional.contains_key(&cid) {
+            if !inner.ledger.reserve.open_order_notional.contains_key(&cid) {
                 return Err(rerr(
                     "order_not_found",
                     format!("Missing reservation for {cid}"),
@@ -1328,7 +1303,7 @@ impl RiskAdmissionGate {
         let active: Vec<_> = legs
             .iter()
             .map(|&(cid, new_px, new_qty)| {
-                let ex = &inner.ledger.open_order_notional[&cid];
+                let ex = &inner.ledger.reserve.open_order_notional[&cid];
                 // The reservation can contain a more aggressive in-flight price. Only the
                 // confirmed version is a valid source for omitted adapter fields.
                 let confirmed = inner.amendments.get(&cid).map_or(ex, |c| &c.confirmed);
@@ -1486,7 +1461,13 @@ impl RiskAdmissionGate {
         }
         let removed: Vec<_> = active
             .iter()
-            .filter_map(|(cid, ..)| inner.ledger.remove_open_order(cid).map(|o| (*cid, o)))
+            .filter_map(|(cid, ..)| {
+                inner
+                    .ledger
+                    .reserve
+                    .remove_open_order(cid)
+                    .map(|o| (*cid, o))
+            })
             .collect();
         let stp = (|| {
             let mut prices = HashMap::new();
@@ -1497,7 +1478,7 @@ impl RiskAdmissionGate {
             Ok(())
         })();
         for (cid, old) in removed {
-            inner.ledger.insert_open_order(cid, old);
+            inner.ledger.reserve.insert_open_order(cid, old);
         }
         stp?;
         let now = self.signals.simulated_time();
@@ -1518,7 +1499,7 @@ impl RiskAdmissionGate {
                 leaves,
             });
             let reserve = chain.reserved();
-            inner.ledger.insert_open_order(cid, reserve);
+            inner.ledger.reserve.insert_open_order(cid, reserve);
         }
         Ok(())
     }
@@ -1579,6 +1560,69 @@ impl RiskAdmissionGate {
         }
     }
 
+    /// Nautilus has committed both the order and its position before publishing
+    /// OrderFilled. Refresh this instrument only, including zero after a close.
+    /// A duplicate notification therefore cannot add the fill a second time.
+    pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
+        let id = fill.instrument_id;
+        let cid = &fill.client_order_id;
+        let mut inner = self.inner.lock().unwrap();
+        let view = &mut inner.ledger;
+        let mut net = Decimal::ZERO;
+        let mut owned = HashMap::new();
+        let mut proof = view.owners.remove(&id).unwrap_or_default();
+        let mut current = HashMap::new();
+        for p in cache.positions_open_refs(None, Some(&id), None, Some(&fill.account_id), None) {
+            let qty = p.signed_decimal_qty();
+            net += qty;
+            let mut owner = proof.remove(&p.id).unwrap_or_default();
+            if owner.verify(cache, &p) {
+                *owned.entry(p.strategy_id).or_insert(Decimal::ZERO) += qty;
+            }
+            current.insert(p.id, owner);
+        }
+        if !current.is_empty() {
+            view.owners.insert(id, current);
+        }
+        let px = view
+            .position_mark_px
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| fill.last_px.as_decimal());
+        view.update_position_qty(id, net, px);
+        if let Some(old) = view.holders.remove(&id) {
+            for sid in old {
+                view.update_strategy_position_qty(sid, id, Decimal::ZERO, px);
+            }
+        }
+        for (sid, qty) in owned {
+            view.update_strategy_position_qty(sid, id, qty, px);
+        }
+        view.refresh_ownership(id);
+        self.signals.refresh_positions(view);
+        let Some(order) = cache.order(cid) else {
+            return;
+        };
+        if order.account_id() != Some(fill.account_id) || order.instrument_id() != id {
+            return;
+        }
+        let leaves = order.leaves_qty().as_decimal();
+        let previous = view
+            .reserve
+            .open_order_notional
+            .get(cid)
+            .map(|o| o.remaining_qty)
+            .unwrap_or_default();
+        Self::apply_remaining(
+            &mut inner,
+            cid,
+            (previous - leaves).max(Decimal::ZERO),
+            order.is_closed() || leaves.is_zero(),
+        );
+    }
+
+    // Offline reference used only by differential fixtures.
+    #[cfg(test)]
     pub fn on_order_filled(
         &self,
         cid: &ClientOrderId,
@@ -1591,6 +1635,7 @@ impl RiskAdmissionGate {
         let mut inner = self.inner.lock().unwrap();
         let order_sid = inner
             .ledger
+            .reserve
             .open_order_notional
             .get(cid)
             .and_then(|e| e.strategy_id);
@@ -1617,23 +1662,20 @@ impl RiskAdmissionGate {
                     .ledger
                     .update_strategy_position_qty(sid, id, sp + signed, fill_px);
             }
-            if prev + signed
-                == inner
-                    .ledger
-                    .attributed_qty
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_default()
-            {
-                inner.ledger.unattributed.remove(&id);
-            } else {
-                inner.ledger.unattributed.insert(id);
-            }
+            inner.ledger.refresh_ownership(id);
         }
         self.signals.refresh_positions(&inner.ledger);
+        Self::apply_remaining(&mut inner, cid, fill_qty, closed);
+    }
+    fn apply_remaining(
+        inner: &mut GateInner,
+        cid: &ClientOrderId,
+        fill_qty: Decimal,
+        closed: bool,
+    ) {
         if closed {
             inner.amendments.remove(cid);
-            inner.ledger.remove_open_order(cid);
+            inner.ledger.reserve.remove_open_order(cid);
         } else if let Some(chain) = inner.amendments.get_mut(cid) {
             for v in &mut chain.possible {
                 v.leaves = (v.leaves - fill_qty.abs()).max(Decimal::ZERO);
@@ -1642,11 +1684,11 @@ impl RiskAdmissionGate {
             ex.remaining_qty = (ex.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
             ex.notional = ex.remaining_qty * ex.price.as_decimal();
             inner.publish_amend(cid);
-        } else if let Some(mut e) = inner.ledger.remove_open_order(cid) {
+        } else if let Some(mut e) = inner.ledger.reserve.remove_open_order(cid) {
             e.remaining_qty = (e.remaining_qty - fill_qty.abs()).max(Decimal::ZERO);
             if e.remaining_qty > Decimal::ZERO {
                 e.notional = e.remaining_qty * e.price.as_decimal();
-                inner.ledger.insert_open_order(*cid, e);
+                inner.ledger.reserve.insert_open_order(*cid, e);
             }
         }
     }
@@ -1665,7 +1707,7 @@ impl RiskAdmissionGate {
     pub fn release(&self, cid: &ClientOrderId) {
         let mut inner = self.inner.lock().unwrap();
         inner.amendments.remove(cid);
-        inner.ledger.remove_open_order(cid);
+        inner.ledger.reserve.remove_open_order(cid);
     }
     pub fn on_order_updated(
         &self,
@@ -1691,7 +1733,7 @@ impl RiskAdmissionGate {
             chain.possible.drain(..=pos);
             inner.publish_amend(cid);
         } else if command.is_none()
-            && let Some(mut e) = inner.ledger.remove_open_order(cid)
+            && let Some(mut e) = inner.ledger.reserve.remove_open_order(cid)
         {
             if let Some(px) = new_px {
                 e.price = px;
@@ -1700,14 +1742,14 @@ impl RiskAdmissionGate {
                 e.remaining_qty = qty.max(Decimal::ZERO);
             }
             e.notional = e.remaining_qty * e.price.as_decimal();
-            inner.ledger.insert_open_order(*cid, e);
+            inner.ledger.reserve.insert_open_order(*cid, e);
         }
     }
     /// Reuse operator configuration, never a previous job's positions, latch or budget.
     pub(crate) fn begin_simulation(&self, initial_equity: Decimal, from_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
         let day = from_ms / 1000 / SECS_PER_DAY;
-        inner.ledger = ExposureLedger {
+        inner.ledger = ExposureView {
             day_start_equity: Some(initial_equity),
             peak_equity: Some(initial_equity),
             current_equity: Some(initial_equity),
@@ -1815,64 +1857,66 @@ impl RiskAdmissionGate {
         account: Option<&AccountId>,
     ) {
         let mut inner = self.inner.lock().unwrap();
-        let mut known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
-        let mut cached = HashMap::new();
         let mut pending = Vec::new();
+        let mut owners = HashMap::new();
+        let mut known = HashMap::new();
         if let Some(cache) = cache {
             for p in cache.positions_open_refs(venue, None, None, account, None) {
-                let signed = if p.side == PositionSide::Short {
-                    -p.quantity.as_decimal()
-                } else {
-                    p.quantity.as_decimal()
-                };
-                *cached
-                    .entry((p.strategy_id, p.instrument_id))
-                    .or_insert(Decimal::ZERO) += signed;
+                let mut owner = OwnerProof::default();
+                if owner.verify(cache, &p) {
+                    *known
+                        .entry((p.strategy_id, p.instrument_id))
+                        .or_insert(Decimal::ZERO) += p.signed_decimal_qty();
+                }
+                owners
+                    .entry(p.instrument_id)
+                    .or_insert_with(HashMap::new)
+                    .insert(p.id, owner);
+            }
+            // Include pre-dispatch and pending cancel/modify reservations.
+            // Only a definitive terminal event can release an existing hold.
+            for (cid, entry) in &inner.ledger.reserve.open_order_notional {
+                if cache.order(cid).is_none_or(|o| !o.is_closed()) {
+                    pending.push((*cid, entry.clone()));
+                }
             }
             for o in cache.orders_inflight_refs(venue, None, None, account, None) {
                 let cid = o.client_order_id();
-                if let Some(entry) = inner.ledger.open_order_notional.get(&cid) {
-                    pending.push((cid, entry.clone()));
+                if !inner.ledger.reserve.open_order_notional.contains_key(&cid)
+                    && let Some(row) = OpenOrderSnapshot::from_order(&o)
+                {
+                    pending.push((cid, row.entry()));
                 }
             }
-        }
-        // Prefer observed fills over an aggregate netting account's last strategy ID.
-        let mut net = HashMap::new();
-        for (&(_, id), &q) in &known {
-            *net.entry(id).or_insert(Decimal::ZERO) += q;
-        }
-        let from_cache: HashSet<_> = cached
-            .keys()
-            .map(|&(_, i)| i)
-            .filter(|id| !net.contains_key(id))
-            .collect();
-        for ((sid, id), q) in cached {
-            if from_cache.contains(&id) {
-                known.insert((sid, id), q);
-                *net.entry(id).or_insert(Decimal::ZERO) += q;
-            }
+        } else {
+            // A net-only snapshot cannot establish any new owner.
+            known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
         }
         inner.ledger.clear_orders_and_positions();
+        inner.ledger.owners = owners;
         for &(id, qty, px) in positions {
             inner.ledger.update_position_qty(id, qty, px);
-            if qty != net.get(&id).copied().unwrap_or_default() {
-                inner.ledger.unattributed.insert(id);
+            if px > Decimal::ZERO {
+                inner.ledger.position_mark_px.insert(id, px);
             }
         }
-        for ((sid, id), q) in known {
+        for ((sid, id), qty) in known {
             if inner.ledger.net_position_qty.contains_key(&id)
-                || (cache.is_some() && net.get(&id).is_some_and(Decimal::is_zero))
+                || (cache.is_some() && inner.ledger.owners.contains_key(&id))
             {
                 inner
                     .ledger
-                    .update_strategy_position_qty(sid, id, q, Decimal::ZERO);
+                    .update_strategy_position_qty(sid, id, qty, Decimal::ZERO);
             }
+        }
+        for &(id, _, _) in positions {
+            inner.ledger.refresh_ownership(id);
         }
         self.signals.refresh_positions(&inner.ledger);
         let inflight: HashSet<_> = pending.iter().map(|(cid, _)| *cid).collect();
         inner.amendments.retain(|cid, _| inflight.contains(cid));
         for (cid, entry) in pending {
-            inner.ledger.insert_open_order(cid, entry);
+            inner.ledger.reserve.insert_open_order(cid, entry);
         }
         for o in open_orders {
             let rem = o.remaining_qty.abs();
@@ -1883,7 +1927,10 @@ impl RiskAdmissionGate {
                 inner.publish_amend(&o.client_order_id);
                 continue;
             }
-            inner.ledger.insert_open_order(o.client_order_id, o.entry());
+            inner
+                .ledger
+                .reserve
+                .insert_open_order(o.client_order_id, o.entry());
         }
     }
 
@@ -1893,6 +1940,7 @@ impl RiskAdmissionGate {
         let mut inner = self.inner.lock().unwrap();
         if inner
             .ledger
+            .reserve
             .open_order_notional
             .contains_key(&order.client_order_id())
         {
@@ -1908,6 +1956,7 @@ impl RiskAdmissionGate {
             }
             inner
                 .ledger
+                .reserve
                 .insert_open_order(row.client_order_id, row.entry());
         }
         Ok(())
@@ -2018,17 +2067,19 @@ fn check_batch_cross(
     Ok(())
 }
 fn check_stp_decimal(
-    ledger: &ExposureLedger,
+    ledger: &ExposureView,
     inst: InstrumentId,
     side: OrderSide,
     price: Decimal,
 ) -> Result<(), CommandError> {
     let conflict = match side {
         OrderSide::Buy => ledger
+            .reserve
             .best_resting_sell(inst)
             .filter(|&ask| price >= ask.as_decimal())
             .map(|ask| ("Buy", "ask", ask)),
         OrderSide::Sell => ledger
+            .reserve
             .best_resting_buy(inst)
             .filter(|&bid| price <= bid.as_decimal())
             .map(|bid| ("Sell", "bid", bid)),
@@ -2043,7 +2094,7 @@ fn check_stp_decimal(
 }
 fn check_market_exposure(
     cfg: &PersistedRiskConfig,
-    ledger: &ExposureLedger,
+    ledger: &ExposureView,
     inst: InstrumentId,
     add: Decimal,
 ) -> Result<(), CommandError> {
@@ -2062,7 +2113,7 @@ fn check_market_exposure(
 }
 fn check_strategy_limits(
     cfg: &PersistedRiskConfig,
-    ledger: &ExposureLedger,
+    ledger: &ExposureView,
     sid: StrategyId,
     add_cnt: usize,
     add_ntl: Option<Decimal>,
@@ -2071,7 +2122,14 @@ fn check_strategy_limits(
         return Ok(());
     };
     if let Some(m) = s.max_open_orders
-        && ledger.strategy_open_orders.get(&sid).copied().unwrap_or(0) + add_cnt > m
+        && ledger
+            .reserve
+            .strategy_open_orders
+            .get(&sid)
+            .copied()
+            .unwrap_or(0)
+            + add_cnt
+            > m
     {
         return Err(rerr(
             "risk_limit_exceeded",
@@ -2121,7 +2179,7 @@ fn check_single_notional(
 }
 fn check_drawdown_breach(
     cfg: &PersistedRiskConfig,
-    ledger: &mut ExposureLedger,
+    ledger: &mut ExposureView,
 ) -> Option<(&'static str, String)> {
     let cur = ledger.current_equity?;
     if let (Some(m), Some(ds)) = (cfg.max_daily_loss, ledger.day_start_equity)
@@ -2232,7 +2290,7 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
         .map(|(sid, limit)| {
             let open_notional = StrategyId::new_checked(sid.as_str())
                 .ok()
-                .and_then(|id| inner.ledger.strategy_open_notional.get(&id))
+                .and_then(|id| inner.ledger.reserve.strategy_open_notional.get(&id))
                 .copied()
                 .unwrap_or(Decimal::ZERO);
             (
@@ -2263,8 +2321,8 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
         max_open_orders: c.max_open_orders,
         max_order_submit_rate: c.max_order_submit_rate.clone(),
         max_cancel_rate: c.max_cancel_rate.clone(),
-        open_orders_count: inner.ledger.open_orders_count,
-        total_open_notional: inner.ledger.total_open_notional,
+        open_orders_count: inner.ledger.reserve.open_orders_count,
+        total_open_notional: inner.ledger.reserve.total_open_notional,
         current_equity: inner.ledger.current_equity,
         peak_equity: inner.ledger.peak_equity,
         day_start_equity: inner.ledger.day_start_equity,
@@ -2274,1078 +2332,4 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nautilus_core::UnixNanos;
-    use nautilus_model::types::Quantity;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use velo_storage::StrategyRiskLimit;
-
-    #[derive(Debug, Default)]
-    struct MockGate {
-        open: AtomicBool,
-    }
-    impl OpeningGate for MockGate {
-        fn close(&self) {
-            self.open.store(false, Ordering::SeqCst);
-        }
-        fn open(&self) {
-            self.open.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn prop(
-        cid: &str,
-        inst: &str,
-        sid: Option<&str>,
-        side: OrderSide,
-        px: &str,
-        qty: &str,
-        reduce_only: bool,
-    ) -> ProposedRiskOrder {
-        let price = Price::from(px);
-        let quantity = Decimal::from_str_exact(qty).unwrap();
-        ProposedRiskOrder {
-            client_order_id: ClientOrderId::from(cid),
-            instrument_id: InstrumentId::from(inst),
-            strategy_id: sid.map(StrategyId::from),
-            side,
-            price,
-            quantity,
-            reduce_only,
-            notional: Some(quantity * price.as_decimal()),
-            is_resting_limit: true,
-        }
-    }
-
-    #[test]
-    fn restart_uses_first_equity_and_only_restores_operator_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("risk.json");
-        let store = Arc::new(RiskConfigStore::new(&path));
-        std::fs::write(&path, r#"{"max_daily_loss":"10","day_start_equity":"200","peak_equity":"300","day_utc_index":1}"#).unwrap();
-        let gate = RiskAdmissionGate::with_store(store.clone(), None).unwrap();
-        gate.on_equity_update(100.into());
-        assert_eq!(gate.status().peak_equity, Some(100.into()));
-        gate.on_equity_update(89.into());
-        assert!(gate.is_paused());
-        gate.configure(
-            RiskLimitUpdate {
-                max_open_orders: Some(3),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-        assert!(gate.is_paused());
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("equity"));
-        drop(gate);
-        let reopened = RiskAdmissionGate::with_store(store, None).unwrap();
-        reopened.on_equity_update(89.into());
-        assert!(!reopened.is_paused());
-        assert_eq!(reopened.status().day_start_equity, Some(89.into()));
-        assert_eq!(reopened.status().max_open_orders, Some(3));
-        reopened.on_equity_update(79.into());
-        assert!(reopened.is_paused());
-    }
-
-    #[test]
-    fn reset_watermarks_is_memory_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("risk.json");
-        let gate =
-            RiskAdmissionGate::with_store(Arc::new(RiskConfigStore::new(&path)), None).unwrap();
-        gate.on_equity_update(100.into());
-        gate.on_equity_update(94.into());
-        std::fs::create_dir(&path).unwrap();
-        let status = gate.reset_drawdown_watermarks().unwrap();
-        assert_eq!(status.day_start_equity, Some(94.into()));
-        assert_eq!(status.peak_equity, Some(94.into()));
-    }
-
-    fn test_book(id: InstrumentId, bid: &str, ask: &str) -> OrderBookFreshness {
-        OrderBookFreshness::healthy(
-            Some(QuoteTick::new(
-                id,
-                Price::from(bid),
-                Price::from(ask),
-                Quantity::from("1"),
-                Quantity::from("1"),
-                UnixNanos::from(100),
-                UnixNanos::from(100),
-            )),
-            100,
-        )
-    }
-
-    #[test]
-    fn reduce_only_amend_refreshes_resting_ask() {
-        let gate = RiskAdmissionGate::in_memory();
-        let inst = "BTC-USD-PERP.HYPERLIQUID";
-        let buy = |cid, price| {
-            prop(
-                cid,
-                inst,
-                Some("STRAT-1"),
-                OrderSide::Buy,
-                price,
-                "1",
-                false,
-            )
-        };
-        let entry = buy("A", "99");
-        gate.admit(std::slice::from_ref(&entry)).unwrap();
-        gate.on_order_filled(
-            &entry.client_order_id,
-            entry.instrument_id,
-            entry.side,
-            1.into(),
-            99.into(),
-            true,
-        );
-        let ask = prop(
-            "EXIT",
-            inst,
-            Some("STRAT-1"),
-            OrderSide::Sell,
-            "105",
-            "1",
-            true,
-        );
-        let cid = ask.client_order_id;
-        gate.admit(&[ask]).unwrap();
-        assert_eq!(
-            gate.admit(&[buy("B", "105")]).unwrap_err().code,
-            "self_trade_prevented"
-        );
-        let amended = Some(Price::from("101"));
-        let command = UUID4::new();
-        gate.admit_amend(&cid, amended, None, None).unwrap();
-        gate.bind_amend(&cid, command);
-        gate.on_order_updated(&cid, Some(command), amended, Some(1.into()));
-        let result = gate.admit(&[buy("C", "102")]);
-        assert!(
-            matches!(result,Err(ref e) if e.code == "self_trade_prevented"),
-            "buy 102 against updated ask 101: {result:?}"
-        );
-    }
-
-    #[test]
-    fn account_exposure_reflects_current_price() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_account_exposure: Some(35.into()),
-            ..Default::default()
-        })
-        .unwrap();
-        let inst = "BTC-USD-PERP.HYPERLIQUID";
-        let buy = |cid, price| {
-            prop(
-                cid,
-                inst,
-                Some("STRAT-1"),
-                OrderSide::Buy,
-                price,
-                "1",
-                false,
-            )
-        };
-        let entry = buy("A", "10");
-        gate.admit(std::slice::from_ref(&entry)).unwrap();
-        gate.on_order_filled(
-            &entry.client_order_id,
-            entry.instrument_id,
-            entry.side,
-            1.into(),
-            10.into(),
-            true,
-        );
-        let check = OpeningPriceCheck {
-            instrument_id: entry.instrument_id,
-            side: entry.side,
-            quantity: 1.into(),
-            worst_exec_price: 20.into(),
-            reduce_only: false,
-        };
-        let book = test_book(entry.instrument_id, "19.99", "20.01");
-        let result = gate.admit_with_price_guard(&[buy("B", "20")], &[check], Some(&book), 1);
-        assert!(
-            result.is_err(),
-            "position 1 at midpoint 20 + new bid 20 vs limit 35, recorded exposure {}",
-            gate.inner.lock().unwrap().ledger.account_exposure()
-        );
-    }
-
-    #[test]
-    fn amend_omitted_quantity_must_cover_cached_quantity() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_account_exposure: Some(100.into()),
-            ..Default::default()
-        })
-        .unwrap();
-        let a = prop(
-            "A",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-1"),
-            OrderSide::Buy,
-            "10",
-            "10",
-            false,
-        );
-        let cid = a.client_order_id;
-        let book = test_book(a.instrument_id, "10.99", "11.01");
-        gate.admit(&[a]).unwrap();
-        gate.admit_amend(&cid, None, Some(5.into()), Some(&book))
-            .unwrap();
-        gate.bind_amend(&cid, UUID4::new());
-        // No update yet. The adapter fills omitted quantity from the cached order (10).
-        let result = gate.admit_amend(&cid, Some(Price::from("11")), None, Some(&book));
-        assert!(
-            result.is_err(),
-            "cached quantity * price = 110, gate reserved {}",
-            gate.inner.lock().unwrap().ledger.account_exposure()
-        );
-    }
-
-    #[test]
-    fn replay_restart_earlier_day_enforces_daily_loss() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_daily_loss: Some(10.into()),
-            ..Default::default()
-        })
-        .unwrap();
-        gate.begin_simulation(100.into(), 3 * 86_400_000);
-        gate.on_equity_at(80.into(), 3 * 86_400_000 + 1);
-        assert!(gate.is_paused());
-        gate.sync_from_snapshot(&[], &[]);
-        let next = gate.clone();
-        next.begin_simulation(100.into(), 86_400_000);
-        assert!(!next.is_paused());
-        next.sync_from_snapshot(&[], &[]);
-        next.on_equity_at(85.into(), 86_400_001);
-        assert!(
-            next.is_paused(),
-            "current equity = {:?}, expected 85",
-            next.status().current_equity
-        );
-    }
-
-    #[test]
-    fn simulated_cancel_budget_ignores_clock_rewinds_and_resets_for_each_run() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_cancel_rate: Some("1/00:00:10".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        gate.begin_simulation(100.into(), 1000);
-        gate.admit_cancel(1).unwrap();
-        gate.advance_simulation(10_999_000_000);
-        assert!(gate.admit_cancel(1).is_err());
-        gate.advance_simulation(1_000_000);
-        assert!(gate.admit_cancel(1).is_err());
-        gate.advance_simulation(11_000_000_000);
-        gate.admit_cancel(1).unwrap();
-        gate.begin_simulation(200.into(), 10);
-        gate.admit_cancel(1).unwrap();
-        assert_eq!(gate.status().peak_equity, Some(200.into()));
-    }
-
-    #[test]
-    fn mark_revalues_all_owners_and_rejects_older_ticks() {
-        let gate = RiskAdmissionGate::in_memory();
-        let inst = "BTC-USD-PERP.HYPERLIQUID";
-        let id = InstrumentId::from(inst);
-        for (sid, cid) in [("STRAT-1", "A"), ("STRAT-2", "B")] {
-            let o = prop(cid, inst, Some(sid), OrderSide::Buy, "10", "1", false);
-            gate.admit(std::slice::from_ref(&o)).unwrap();
-            gate.on_order_filled(&o.client_order_id, id, o.side, 1.into(), 10.into(), true);
-        }
-        gate.on_quote(&test_book(id, "19.99", "20.01").quote.unwrap());
-        gate.on_mark(id, 7.into(), 80);
-        let inner = gate.inner.lock().unwrap();
-        assert_eq!(inner.ledger.account_exposure(), 40.into());
-        for sid in ["STRAT-1", "STRAT-2"] {
-            assert_eq!(
-                inner.ledger.strategy_exposure(StrategyId::from(sid)),
-                20.into()
-            );
-        }
-    }
-
-    #[test]
-    fn queued_amend_rollback_preserves_newer_plan_and_original_reservation() {
-        let gate = RiskAdmissionGate::in_memory();
-        let a = prop(
-            "A",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "10",
-            "1",
-            false,
-        );
-        let cid = a.client_order_id;
-        assert_eq!(
-            gate.admit(&[a.clone(), a.clone()]).unwrap_err().code,
-            "duplicate_order"
-        );
-        assert_eq!(gate.status().open_orders_count, 0);
-        gate.admit(std::slice::from_ref(&a)).unwrap();
-        gate.admit_amend(&cid, None, Some(2.into()), None).unwrap();
-        gate.admit_amend(&cid, None, Some(4.into()), None).unwrap();
-        gate.withdraw_queued_amend(&cid);
-        assert_eq!(gate.admit(&[a]).unwrap_err().code, "duplicate_order");
-        assert_eq!(gate.status().total_open_notional, 40.into());
-        gate.withdraw_queued_amend(&cid);
-        assert_eq!(gate.status().total_open_notional, 10.into());
-    }
-
-    #[test]
-    fn dispatch_rechecks_strategy_halt_but_allows_exits() {
-        let gate = RiskAdmissionGate::in_memory();
-        let mk = |cid, ro| {
-            prop(
-                cid,
-                "BTC-USD-PERP.HYPERLIQUID",
-                Some("STRAT-1"),
-                OrderSide::Buy,
-                "10",
-                "1",
-                ro,
-            )
-        };
-        gate.admit(&[mk("A", false), mk("B", true)]).unwrap();
-        let (open, exit) = (ClientOrderId::from("A"), ClientOrderId::from("B"));
-        let epoch = gate.dispatch_epoch();
-        assert!(gate.can_dispatch(&open, epoch));
-        gate.set_strategy_paused("STRAT-1", true).unwrap();
-        assert!(!gate.can_dispatch(&open, epoch));
-        assert!(gate.can_dispatch(&exit, epoch));
-        gate.set_paused_in_memory(true, None);
-        assert!(gate.can_dispatch(&exit, epoch));
-        assert!(!gate.config().paused);
-        gate.set_strategy_paused("STRAT-1", false).unwrap();
-        gate.set_paused(false, None).unwrap();
-        assert!(!gate.can_dispatch(&open, epoch));
-        assert!(gate.can_dispatch(&exit, epoch));
-        let current = gate.dispatch_epoch();
-        gate.set_paused(true, None).unwrap();
-        gate.set_paused(false, None).unwrap();
-        assert!(!gate.can_dispatch(&open, current));
-        assert!(gate.can_dispatch(&open, gate.dispatch_epoch()));
-    }
-
-    #[test]
-    fn replay_rate_refill_uses_event_time() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_order_submit_rate: Some("1/00:00:10".to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-        let order = |cid| {
-            prop(
-                cid,
-                "BTC-USD-PERP.HYPERLIQUID",
-                None,
-                OrderSide::Buy,
-                "10",
-                "1",
-                false,
-            )
-        };
-        gate.begin_simulation(100.into(), 1000);
-        gate.admit(&[order("A")]).unwrap();
-        gate.release(&order("A").client_order_id);
-        assert!(gate.admit(&[order("B")]).is_err());
-        gate.advance_simulation(21_000_000_000);
-        gate.admit(&[order("B")])
-            .expect("20 simulated seconds elapsed");
-    }
-
-    #[test]
-    fn flat_after_unattributed_round_trip() {
-        let mut cfg = PersistedRiskConfig::default();
-        cfg.per_strategy.insert(
-            "STRAT-1".into(),
-            StrategyRiskLimit {
-                max_market_exposure: Some(100.into()),
-                ..Default::default()
-            },
-        );
-        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
-        let inst = "BTC-USD-PERP.HYPERLIQUID";
-        let id = InstrumentId::from(inst);
-        gate.on_order_filled(
-            &ClientOrderId::from("X1"),
-            id,
-            OrderSide::Buy,
-            1.into(),
-            10.into(),
-            true,
-        );
-        gate.on_order_filled(
-            &ClientOrderId::from("X2"),
-            id,
-            OrderSide::Sell,
-            1.into(),
-            10.into(),
-            true,
-        );
-        assert_eq!(
-            gate.inner.lock().unwrap().ledger.account_exposure(),
-            Decimal::ZERO
-        );
-        gate.admit(&[prop(
-            "A",
-            inst,
-            Some("STRAT-1"),
-            OrderSide::Buy,
-            "10",
-            "1",
-            false,
-        )])
-        .unwrap();
-    }
-
-    #[test]
-    fn enforces_halt_daily_loss_and_drawdown_auto_halt() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_daily_loss: Some(Decimal::from(500)),
-            max_drawdown_pct: Some(Decimal::from(10)),
-            ..PersistedRiskConfig::default()
-        })
-        .unwrap();
-        let og = Arc::new(MockGate::default());
-        gate.register_opening_gate(og.clone());
-        assert!(og.open.load(Ordering::SeqCst));
-
-        gate.on_equity_update(Decimal::from(10_000));
-        gate.admit(&[prop(
-            "O1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "50000",
-            "0.01",
-            false,
-        )])
-        .unwrap();
-        gate.on_order_canceled(&ClientOrderId::from("O1"));
-
-        // Daily loss of 600 >= 500 triggers auto-halt + closes opening gate.
-        gate.on_equity_update(Decimal::from(9_400));
-        assert!(gate.is_paused());
-        assert!(!og.open.load(Ordering::SeqCst));
-        let err = gate
-            .admit(&[prop(
-                "O2",
-                "BTC-USD-PERP.HYPERLIQUID",
-                None,
-                OrderSide::Buy,
-                "50000",
-                "0.01",
-                false,
-            )])
-            .unwrap_err();
-        assert_eq!(err.code, "risk_breach_halted");
-        assert!(gate.is_paused());
-        assert!(!og.open.load(Ordering::SeqCst));
-
-        // reduce_only still allowed when halted.
-        gate.admit(&[prop(
-            "O3",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Sell,
-            "50000",
-            "0.01",
-            true,
-        )])
-        .unwrap();
-    }
-
-    #[test]
-    fn pending_amendments_reserve_peak_until_rejected_or_confirmed() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_account_exposure: Some(100.into()),
-            ..Default::default()
-        })
-        .unwrap();
-        let order = |cid| {
-            prop(
-                cid,
-                "BTC-USD-PERP.HYPERLIQUID",
-                None,
-                OrderSide::Buy,
-                "10",
-                "4",
-                false,
-            )
-        };
-        let a = order("A");
-        let cid = a.client_order_id;
-        gate.admit(std::slice::from_ref(&a)).unwrap();
-        let amend = |q: i64| {
-            let id = UUID4::new();
-            gate.admit_amend(&cid, None, Some(q.into()), None).unwrap();
-            gate.bind_amend(&cid, id);
-            id
-        };
-        let id = amend(8);
-        assert!(gate.admit(&[order("B")]).is_err());
-        gate.reject_amend(&cid, Some(id));
-        gate.admit(&[order("B")]).unwrap();
-        gate.release(&order("B").client_order_id);
-        let first = amend(8);
-        let second = amend(5);
-        let exposure = || gate.inner.lock().unwrap().ledger.account_exposure();
-        assert_eq!(exposure(), Decimal::from(80));
-        gate.on_order_filled(&cid, a.instrument_id, a.side, 1.into(), 10.into(), false);
-        assert_eq!(exposure(), Decimal::from(80));
-        gate.on_order_updated(&cid, Some(second), None, Some(4.into()));
-        gate.on_order_updated(&cid, Some(first), None, Some(7.into()));
-        assert_eq!(exposure(), Decimal::from(50));
-        gate.on_order_canceled(&cid);
-        assert_eq!(exposure(), Decimal::TEN);
-    }
-
-    #[test]
-    fn batch_final_book_is_order_independent_and_refuses_self_cross() {
-        for reverse in [false, true] {
-            let g = RiskAdmissionGate::in_memory();
-            let inst = "BTC-USD-PERP.HYPERLIQUID";
-            let bid = prop("B", inst, None, OrderSide::Buy, "99", "1", false);
-            let ask = prop("A", inst, None, OrderSide::Sell, "101", "1", false);
-            let legs = |px: &str| {
-                let mut legs = [
-                    (bid.client_order_id, Some(Price::from(px)), None),
-                    (ask.client_order_id, Some(Price::from("104")), None),
-                ];
-                if reverse {
-                    legs.reverse();
-                }
-                legs
-            };
-            g.admit(&[bid.clone(), ask.clone()]).unwrap();
-            assert_eq!(
-                g.admit_batch_amend(&legs("105"), None).unwrap_err().code,
-                "self_trade_prevented"
-            );
-            assert_eq!(
-                g.inner.lock().unwrap().ledger.account_exposure(),
-                Decimal::from(200)
-            );
-            g.admit_batch_amend(&legs("102"), None).unwrap();
-            assert_eq!(
-                g.inner.lock().unwrap().ledger.account_exposure(),
-                Decimal::from(206)
-            );
-            g.reject_amend(&bid.client_order_id, None);
-            assert_eq!(
-                g.inner.lock().unwrap().ledger.account_exposure(),
-                Decimal::from(203)
-            );
-        }
-    }
-
-    #[test]
-    fn recovered_strategy_exposure_and_unknown_ownership_are_not_zero() {
-        let mut cfg = PersistedRiskConfig::default();
-        cfg.per_strategy.insert(
-            "STRAT-1".into(),
-            StrategyRiskLimit {
-                max_market_exposure: Some(100.into()),
-                ..Default::default()
-            },
-        );
-        let gate = RiskAdmissionGate::in_memory_with_config(cfg.clone()).unwrap();
-        let inst = "BTC-USD-PERP.HYPERLIQUID";
-        let order = |cid, qty| prop(cid, inst, Some("STRAT-1"), OrderSide::Buy, "40", qty, false);
-        let filled = order("A", "2");
-        let id = filled.instrument_id;
-        gate.admit(std::slice::from_ref(&filled)).unwrap();
-        gate.on_order_filled(
-            &filled.client_order_id,
-            id,
-            OrderSide::Buy,
-            2.into(),
-            40.into(),
-            true,
-        );
-        let snapshot = [(id, 2.into(), 40.into())];
-        for _ in 0..2 {
-            assert_eq!(
-                gate.admit(&[order("B", "1")]).unwrap_err().code,
-                "risk_limit_exceeded"
-            );
-            gate.sync_from_snapshot(&snapshot, &[]);
-        }
-        let cold = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
-        cold.sync_from_snapshot(&snapshot, &[]);
-        assert_eq!(
-            cold.admit(&[order("C", "1")]).unwrap_err().code,
-            "strategy_position_unattributed"
-        );
-    }
-
-    #[test]
-    fn enforces_stp_open_orders_exposure_and_per_strategy_limits() {
-        let mut cfg = PersistedRiskConfig {
-            max_order_notional: Some(Decimal::from(2_000)),
-            max_market_exposure: Some(Decimal::from(3_000)),
-            max_open_orders: Some(3),
-            ..PersistedRiskConfig::default()
-        };
-        cfg.per_strategy.insert(
-            "STRAT-1".to_owned(),
-            StrategyRiskLimit {
-                paused: false,
-                max_order_notional: Some(Decimal::from(1_000)),
-                max_market_exposure: Some(Decimal::from(1_500)),
-                max_open_orders: Some(2),
-            },
-        );
-        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
-
-        // Resting Buy @ 50000, qty 0.02 -> 1000 notional
-        gate.admit(&[prop(
-            "B1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-1"),
-            OrderSide::Buy,
-            "50000",
-            "0.02",
-            false,
-        )])
-        .unwrap();
-
-        // Local STP: Sell @ 50000 crosses resting Buy @ 50000 -> rejected!
-        let stp_err = gate
-            .admit(&[prop(
-                "S_CROSS",
-                "BTC-USD-PERP.HYPERLIQUID",
-                Some("STRAT-1"),
-                OrderSide::Sell,
-                "50000",
-                "0.01",
-                false,
-            )])
-            .unwrap_err();
-        assert_eq!(stp_err.code, "self_trade_prevented");
-
-        // Non-crossing Sell @ 50100, qty 0.01 -> 501 notional -> exceeds STRAT-1 max_market_exposure (1000 + 501 > 1500)
-        let strat_err = gate
-            .admit(&[prop(
-                "S_EXP",
-                "BTC-USD-PERP.HYPERLIQUID",
-                Some("STRAT-1"),
-                OrderSide::Sell,
-                "50100",
-                "0.01",
-                false,
-            )])
-            .unwrap_err();
-        assert_eq!(strat_err.code, "risk_limit_exceeded");
-
-        // Fill B1 partially and cancel remainder -> O(1) exposure transfers to position then shrinks
-        gate.on_order_filled(
-            &ClientOrderId::from("B1"),
-            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            OrderSide::Buy,
-            Decimal::from_str_exact("0.01").unwrap(),
-            Decimal::from(50_000),
-            false,
-        );
-        assert_eq!(gate.status().open_orders_count, 1);
-        gate.on_order_canceled(&ClientOrderId::from("B1"));
-        assert_eq!(gate.status().open_orders_count, 0);
-        assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
-    }
-
-    #[test]
-    fn rejects_wide_missing_and_expired_books_without_reservation() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_spread_bps: Some(200),
-            ..Default::default()
-        })
-        .unwrap();
-        let p = prop(
-            "OPEN",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "90",
-            "1",
-            false,
-        );
-        let q = QuoteTick::new(
-            p.instrument_id,
-            Price::from("90"),
-            Price::from("110"),
-            Quantity::from("1"),
-            Quantity::from("1"),
-            UnixNanos::from(100),
-            UnixNanos::from(100),
-        );
-        let check = OpeningPriceCheck {
-            instrument_id: p.instrument_id,
-            side: p.side,
-            quantity: p.quantity,
-            worst_exec_price: 90.into(),
-            reduce_only: false,
-        };
-        for (quote, ts, code) in [
-            (Some(q), 100, "spread_too_wide"),
-            (None, 100, "quote_unavailable"),
-            (Some(q), 50_000_000_000, "quote_stale"),
-            (Some(q), 99, "quote_invalid"),
-        ] {
-            let book = OrderBookFreshness::healthy(quote, ts);
-            let err = gate
-                .admit_with_price_guard(
-                    std::slice::from_ref(&p),
-                    std::slice::from_ref(&check),
-                    Some(&book),
-                    1,
-                )
-                .unwrap_err();
-            assert_eq!(err.code, code);
-            assert_eq!(gate.status().open_orders_count, 0);
-        }
-    }
-
-    #[test]
-    fn enforces_price_guard_spread_and_independent_submit_cancel_rates() {
-        let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-            max_adverse_price_bps: Some(100),
-            max_spread_bps: Some(50),
-            max_order_submit_rate: Some("2/00:00:10".to_owned()),
-            max_cancel_rate: Some("1/00:00:10".to_owned()),
-            ..PersistedRiskConfig::default()
-        })
-        .unwrap();
-        let quote = QuoteTick::new(
-            InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
-            Price::from("50000"),
-            Price::from("50010"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(1_000_000_000),
-            UnixNanos::from(1_000_000_000),
-        );
-        let book = OrderBookFreshness::healthy(Some(quote), 1_500_000_000);
-        let p = prop(
-            "L1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "52000",
-            "0.01",
-            false,
-        );
-        let bad_px = OpeningPriceCheck {
-            instrument_id: p.instrument_id,
-            side: OrderSide::Buy,
-            quantity: p.quantity,
-            worst_exec_price: Decimal::from(52_000),
-            reduce_only: false,
-        };
-        assert_eq!(
-            gate.admit_with_price_guard(&[p], &[bad_px], Some(&book), 1)
-                .unwrap_err()
-                .code,
-            "adverse_price_deviation"
-        );
-
-        // Submit rate limit: 2 allowed, 3rd denied
-        gate.admit(&[prop(
-            "R1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "49000",
-            "0.01",
-            false,
-        )])
-        .unwrap();
-        gate.admit(&[prop(
-            "R2",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "48000",
-            "0.01",
-            false,
-        )])
-        .unwrap();
-        assert_eq!(
-            gate.admit(&[prop(
-                "R3",
-                "BTC-USD-PERP.HYPERLIQUID",
-                None,
-                OrderSide::Buy,
-                "47000",
-                "0.01",
-                false
-            )])
-            .unwrap_err()
-            .code,
-            "order_denied"
-        );
-
-        // Independent cancel rate limit: 1 allowed, 2nd rate-limited
-        gate.admit_cancel(1).unwrap();
-        assert_eq!(
-            gate.admit_cancel(1).unwrap_err().code,
-            "cancel_rate_limited"
-        );
-    }
-
-    #[test]
-    fn reduce_only_exempt_from_open_order_caps_and_submit_rate_limit() {
-        let mut cfg = PersistedRiskConfig {
-            max_open_orders: Some(1),
-            max_order_submit_rate: Some("1/00:00:10".to_owned()),
-            ..PersistedRiskConfig::default()
-        };
-        cfg.per_strategy.insert(
-            "STRAT-1".to_owned(),
-            StrategyRiskLimit {
-                paused: false,
-                max_order_notional: None,
-                max_market_exposure: None,
-                max_open_orders: Some(1),
-            },
-        );
-        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
-        gate.admit(&[prop(
-            "O1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-1"),
-            OrderSide::Buy,
-            "50000",
-            "0.01",
-            false,
-        )])
-        .unwrap();
-        assert_eq!(
-            gate.admit(&[prop(
-                "O2",
-                "BTC-USD-PERP.HYPERLIQUID",
-                Some("STRAT-1"),
-                OrderSide::Buy,
-                "49000",
-                "0.01",
-                false
-            )])
-            .unwrap_err()
-            .code,
-            "risk_limit_exceeded",
-        );
-        // reduce_only close/SL must always pass even when open order cap & submit rate are exhausted.
-        gate.admit(&[prop(
-            "EXIT1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-1"),
-            OrderSide::Sell,
-            "50000",
-            "0.01",
-            true,
-        )])
-        .unwrap();
-        gate.admit(&[prop(
-            "EXIT2",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-1"),
-            OrderSide::Sell,
-            "49500",
-            "0.01",
-            true,
-        )])
-        .unwrap();
-        // reduce_only orders must NOT consume open_orders_count quota.
-        assert_eq!(gate.status().open_orders_count, 1);
-    }
-
-    #[test]
-    fn strategy_position_exposure_batch_amend_stp_and_drawdown_reset() {
-        let mut cfg = PersistedRiskConfig {
-            max_daily_loss: Some(Decimal::from(100)),
-            ..PersistedRiskConfig::default()
-        };
-        cfg.per_strategy.insert(
-            "STRAT-MM".to_owned(),
-            StrategyRiskLimit {
-                paused: false,
-                max_order_notional: None,
-                max_market_exposure: Some(Decimal::from(600)),
-                max_open_orders: None,
-            },
-        );
-        let gate = RiskAdmissionGate::in_memory_with_config(cfg).unwrap();
-        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-
-        // Reject account-only flags with --strategy
-        assert_eq!(
-            gate.configure(
-                RiskLimitUpdate {
-                    strategy: Some("STRAT-MM".into()),
-                    max_daily_loss: Some(Decimal::from(50)),
-                    ..Default::default()
-                },
-                None
-            )
-            .unwrap_err()
-            .code,
-            "invalid_argument",
-        );
-
-        // Filled strategy position counts toward StrategyRiskLimit.max_market_exposure
-        gate.admit(&[prop(
-            "F1",
-            "BTC-USD-PERP.HYPERLIQUID",
-            Some("STRAT-MM"),
-            OrderSide::Buy,
-            "50000",
-            "0.01",
-            false,
-        )])
-        .unwrap();
-        gate.on_order_filled(
-            &ClientOrderId::from("F1"),
-            btc,
-            OrderSide::Buy,
-            Decimal::new(1, 2),
-            Decimal::from(50_000),
-            true,
-        );
-        // Existing filled position = $500; another $200 opening order exceeds $600 strategy exposure cap.
-        assert_eq!(
-            gate.admit(&[prop(
-                "F2",
-                "BTC-USD-PERP.HYPERLIQUID",
-                Some("STRAT-MM"),
-                OrderSide::Buy,
-                "50000",
-                "0.004",
-                false
-            )])
-            .unwrap_err()
-            .code,
-            "risk_limit_exceeded",
-        );
-
-        // Simultaneous bid+ask upward shift via admit_batch_amend must NOT false-trip STP against old ask!
-        let gate2 = RiskAdmissionGate::in_memory();
-        gate2
-            .admit(&[
-                prop(
-                    "BID1",
-                    "BTC-USD-PERP.HYPERLIQUID",
-                    Some("STRAT-MM"),
-                    OrderSide::Buy,
-                    "50000",
-                    "0.01",
-                    false,
-                ),
-                prop(
-                    "ASK1",
-                    "BTC-USD-PERP.HYPERLIQUID",
-                    Some("STRAT-MM"),
-                    OrderSide::Sell,
-                    "50100",
-                    "0.01",
-                    false,
-                ),
-            ])
-            .unwrap();
-        // Shift bid to 50150 (above OLD ask 50100) and ask to 50250 simultaneously -> valid non-crossing post-batch book!
-        gate2
-            .admit_batch_amend(
-                &[
-                    (
-                        ClientOrderId::from("BID1"),
-                        Some(Price::from("50150")),
-                        None,
-                    ),
-                    (
-                        ClientOrderId::from("ASK1"),
-                        Some(Price::from("50250")),
-                        None,
-                    ),
-                ],
-                None,
-            )
-            .unwrap();
-        // Genuinely crossing post-batch legs (bid 50300 >= ask 50250) -> rejected!
-        assert_eq!(
-            gate2
-                .admit_batch_amend(
-                    &[
-                        (
-                            ClientOrderId::from("BID1"),
-                            Some(Price::from("50300")),
-                            None
-                        ),
-                        (
-                            ClientOrderId::from("ASK1"),
-                            Some(Price::from("50250")),
-                            None
-                        ),
-                    ],
-                    None
-                )
-                .unwrap_err()
-                .code,
-            "self_trade_prevented",
-        );
-
-        // Drawdown auto-halt -> reset_drawdown_watermarks -> resume allows new orders cleanly
-        gate.on_equity_update(Decimal::from(1_000));
-        gate.on_equity_update(Decimal::from(850));
-        assert_eq!(
-            gate.admit(&[prop(
-                "D1",
-                "BTC-USD-PERP.HYPERLIQUID",
-                None,
-                OrderSide::Buy,
-                "50000",
-                "0.001",
-                false
-            )])
-            .unwrap_err()
-            .code,
-            "risk_breach_halted",
-        );
-        assert!(gate.is_paused());
-        gate.reset_drawdown_watermarks().unwrap();
-        gate.set_paused(false, None).unwrap();
-        gate.admit(&[prop(
-            "D2",
-            "BTC-USD-PERP.HYPERLIQUID",
-            None,
-            OrderSide::Buy,
-            "50000",
-            "0.001",
-            false,
-        )])
-        .unwrap();
-    }
-}
-
-#[test]
-fn equity_crosses_midnight_on_simulated_clock_and_halts_without_next_order() {
-    let gate = RiskAdmissionGate::in_memory_with_config(PersistedRiskConfig {
-        max_daily_loss: Some(Decimal::TEN),
-        ..Default::default()
-    })
-    .unwrap();
-    gate.on_equity_at(120.into(), 86_399_999);
-    gate.on_equity_at(100.into(), 86_400_000);
-    assert!(!gate.is_paused());
-    gate.on_equity_at(85.into(), 86_400_001);
-    assert!(gate.is_paused());
-    assert_eq!(gate.inner.lock().unwrap().ledger.day_utc_index, Some(1));
-    assert_eq!(gate.status().day_start_equity, Some(100.into()));
-    gate.on_equity_at(84.into(), 86_400_002);
-    assert_eq!(gate.inner.lock().unwrap().halt_epoch, 1);
-}
+mod tests;

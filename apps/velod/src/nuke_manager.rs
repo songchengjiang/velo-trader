@@ -863,16 +863,7 @@ async fn collect_close_targets(
         let remaining = net.entry(p.instrument_id).or_default();
         // Nautilus can assign reconstructed trades to the manual desk. That
         // routing claim doesn't prove the desk (or a TS strategy) opened them.
-        let orders = p.client_order_ids();
-        let owned = orders.contains(&p.opening_order_id)
-            && orders.iter().all(|cid| {
-                cache.order(cid).is_some_and(|o| {
-                    o.account_id() == Some(ctx.account_id)
-                        && o.strategy_id() == p.strategy_id
-                        && o.instrument_id() == p.instrument_id
-                        && !o.init_event().reconciliation
-                })
-            });
+        let owned = velo_engine_core::risk_guard::verified_position_owner(&cache, &p);
         if p.strategy_id.is_external()
             || !owned
             || signed.is_zero()

@@ -33,7 +33,7 @@ use velo_command::{
         MarginSettings, MarginSettingsChange, RiskStatus,
     },
 };
-use velo_engine_core::risk_gate::RiskLimitUpdate;
+use velo_engine_core::risk_guard::RiskLimitUpdate;
 
 use super::{
     LiveNodeContext, MAX_NATIVE_CANCEL_ORDERS, ORDER_ACK_TIMEOUT, ORDER_EVENT_PATTERN,

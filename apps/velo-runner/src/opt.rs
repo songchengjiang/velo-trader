@@ -34,7 +34,7 @@ use velo_engine_core::{
         MountedHandler, funding::FundingPlan, validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
-    risk_gate::RiskAdmissionGate,
+    risk_guard::VeloRiskGuard,
     strategy_staging::{StagedStrategy, stage_strategy_file},
 };
 use velo_replay::{
@@ -863,13 +863,12 @@ fn run_in_memory_window(
     let sim_venue =
         hyperliquid_simulated_venue_spec_with_params(ctx.initial_balance, ctx.sim_params.clone())
             .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
-    let risk_gate =
-        RiskAdmissionGate::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
-            max_order_notional: ctx.max_order_notional,
-            max_market_exposure: ctx.max_market_exposure,
-            ..Default::default()
-        })
-        .map_err(|e| format!("Invalid risk limit: {e}"))?;
+    let risk_gate = VeloRiskGuard::in_memory_with_config(velo_engine_core::PersistedRiskConfig {
+        max_order_notional: ctx.max_order_notional,
+        max_market_exposure: ctx.max_market_exposure,
+        ..Default::default()
+    })
+    .map_err(|e| format!("Invalid risk limit: {e}"))?;
 
     type InstSpec = (InstrumentAny, Option<Vec<(String, InstrumentAny)>>);
     let instances: Vec<InstSpec> = if let Some(ds) = &decoded.dataset {

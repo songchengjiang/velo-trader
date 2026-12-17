@@ -1,6 +1,6 @@
 //! Lean Phase-3 LiveNode integration tests covering:
 //! - LiveNode / Paper startup, manual limit/market/amend/cancel/close flow via typed `Command`
-//! - O(1) `RiskAdmissionGate` enforcement (notional, exposure, STP, daily loss/drawdown, cancel rate, per-strategy limits)
+//! - O(1) `VeloRiskGuard` enforcement (notional, exposure, STP, daily loss/drawdown, cancel rate, per-strategy limits)
 //! - `query book` L2 snapshot and `risk set/status/clear`
 //! - `HyperliquidLiveOptions` DMS opt-in and live reconnect recovery gating.
 
@@ -22,7 +22,7 @@ use velo_command::{
 use velo_venues::{DEFAULT_DMS_TIMEOUT_SECS, HyperliquidAdapter, HyperliquidLiveOptions};
 use velod::{
     live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost},
-    risk_gate::ProposedRiskOrder,
+    risk_guard::ProposedRiskOrder,
 };
 
 async fn wait_for_quote(ctx: &velod::live_host::LiveNodeContext, id: InstrumentId) {
@@ -154,12 +154,12 @@ fn live_node_manual_typed_commands_order_amend_cancel_book_and_risk_crud() {
 
 #[test]
 fn risk_gate_enforces_daily_loss_drawdown_auto_halt_and_per_strategy_limits() {
-    let gate = velod::risk_gate::RiskAdmissionGate::in_memory();
+    let gate = velod::risk_guard::VeloRiskGuard::in_memory();
     let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let strat_a = StrategyId::from("STRAT-A");
 
     gate.configure(
-        velod::risk_gate::RiskLimitUpdate {
+        velod::risk_guard::RiskLimitUpdate {
             max_daily_loss: Some(Decimal::from(200)),
             max_drawdown_pct: Some(Decimal::from(10)),
             ..Default::default()
@@ -168,7 +168,7 @@ fn risk_gate_enforces_daily_loss_drawdown_auto_halt_and_per_strategy_limits() {
     )
     .unwrap();
     gate.configure(
-        velod::risk_gate::RiskLimitUpdate {
+        velod::risk_guard::RiskLimitUpdate {
             max_open_orders: Some(1),
             strategy: Some(strat_a.to_string()),
             ..Default::default()
@@ -230,7 +230,7 @@ fn hyperliquid_live_options_default_dms_off_and_freshness_enforced() {
 fn live_node_records_order_lifecycle_audit_events_and_triggers_fill_equity_halt() {
     let _lock = LIVE_NODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nautilus_model::{identifiers::Venue, types::Currency};
-    use velo_engine_core::risk_gate::RiskLimitUpdate;
+    use velo_engine_core::risk_guard::RiskLimitUpdate;
     use velo_storage::{AuditEvent, AuditLog, AuditRecord};
 
     let tmp = tempfile::tempdir().unwrap();
