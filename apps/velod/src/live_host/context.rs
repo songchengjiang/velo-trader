@@ -5,16 +5,16 @@ use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_live::node::NodeState;
 use nautilus_model::{
     events::AccountState,
-    identifiers::{InstrumentId, StrategyId},
+    identifiers::{InstrumentId, PositionId, StrategyId},
     orders::{Order, OrderAny},
     types::Currency,
 };
 use rust_decimal::Decimal;
-use ustr::Ustr;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
 use velo_venues::HyperliquidAdapter;
 
 use crate::{
+    bridge::VeloStrategyBridge,
     manual_desk::{MANUAL_DESK_STRATEGY_ID, VeloManualDesk},
     risk_gate::RiskAdmissionGate,
 };
@@ -73,23 +73,42 @@ impl LiveNodeContext {
     pub(crate) fn submit_emergency_close_order(
         &self,
         order: OrderAny,
+        position_id: PositionId,
         params: Option<Params>,
     ) -> Result<(), CommandError> {
-        let key = Ustr::from(MANUAL_DESK_STRATEGY_ID);
-        let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
-            CommandError::new("desk_unavailable", "VeloManualDesk actor is not registered")
-        })?;
-        let position_id = {
-            let cache = self.cache.borrow();
-            cache
-                .positions_open(None, Some(&order.instrument_id()), None, None, None)
-                .into_iter()
-                .find(|p| !p.quantity.is_zero() && order.would_reduce_only(p.side, p.quantity))
-                .map(|p| p.id)
-        };
-        desk.submit_manual_order(order, position_id, None, params)
-            .map(|_| ())
-            .map_err(|e| CommandError::new("close_submit_failed", e.to_string()))
+        let owner = order.strategy_id();
+        if !order.is_reduce_only()
+            || owner.is_external()
+            || !self.cache.borrow().position(&position_id).is_some_and(|p| {
+                p.account_id == self.account_id
+                    && p.strategy_id == owner
+                    && p.instrument_id == order.instrument_id()
+                    && order.would_reduce_only(p.side, p.quantity)
+            })
+        {
+            return Err(CommandError::new(
+                "invalid_close_target",
+                "Position changed or owner unknown",
+            ));
+        }
+        let key = owner.inner();
+        if owner.as_str() == MANUAL_DESK_STRATEGY_ID {
+            let mut desk = try_get_actor_unchecked::<VeloManualDesk>(&key).ok_or_else(|| {
+                CommandError::new("desk_unavailable", "VeloManualDesk actor is not registered")
+            })?;
+            desk.submit_manual_order(order, Some(position_id), None, params)
+                .map(|_| ())
+        } else {
+            let mut bridge =
+                try_get_actor_unchecked::<VeloStrategyBridge>(&key).ok_or_else(|| {
+                    CommandError::new(
+                        "strategy_not_found",
+                        format!("Inactive position owner {owner}"),
+                    )
+                })?;
+            bridge.submit_strategy_order_ff(order, Some(position_id), None, params)
+        }
+        .map_err(|e| CommandError::new("close_submit_failed", e.to_string()))
     }
 
     pub fn register_emergency_participant(
@@ -128,6 +147,11 @@ impl LiveNodeContext {
     pub fn remove_strategy(&self, strategy_id: &StrategyId) -> Result<(), CommandError> {
         let ctrl = self.controller.borrow_mut();
         let _ = ctrl.stop_strategy(strategy_id);
+        // Stop dispatch immediately. A forced close still needs the registered
+        // owner until the account sweep has finished, including on cancellation.
+        if self.nuke_state.defer_removal(*strategy_id) {
+            return Ok(());
+        }
         ctrl.remove_strategy(strategy_id)
             .map_err(|e| CommandError::new("strategy_detach_failed", e.to_string()))
     }

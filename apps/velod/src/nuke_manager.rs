@@ -1,4 +1,4 @@
-//! Stateless emergency Kill-Switch (`execute_kill_switch`, ≤ 280 LOC).
+//! Session-scoped emergency kill switch.
 //!
 //! Synchronously latches `RiskGate` + `opening_gate`, freezes strategy participants, batch-cancels
 //! all cached + venue open orders, optionally submits `reduce_only` closes, and appends an audit record.
@@ -19,13 +19,13 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    enums::{OrderSide, PositionSide},
-    identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    enums::OrderSide,
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
 };
 use rust_decimal::Decimal;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 use velo_command::{
     command::Command,
     protocol::{
@@ -46,6 +46,27 @@ pub use velo_command::protocol::NUKE_INLINE_WAIT;
 const MAX_BATCH_CANCEL: usize = 100;
 const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct AccountGeneration {
+    connection: Option<u64>,
+    recovery: Option<u64>,
+}
+
+impl AccountGeneration {
+    fn capture(ctx: &LiveNodeContext) -> Self {
+        Self {
+            connection: ctx.connection_gate.as_ref().map(|g| g.state().generation),
+            recovery: ctx.recovery_gate.as_ref().map(|g| g.state().generation),
+        }
+    }
+
+    fn current(self, ctx: &LiveNodeContext) -> bool {
+        self == Self::capture(ctx) && ctx.require_current_account().is_ok()
+    }
+}
+
+const STALE_ACCOUNT: &str = "account_generation changed or awaiting reconciliation";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EmergencyFreezeSummary {
@@ -78,6 +99,8 @@ pub(crate) struct NukeManagerState {
     participants: RefCell<Vec<Weak<dyn EmergencyStopParticipant>>>,
     run_lock: Arc<tokio::sync::Mutex<()>>,
     latest_report: RefCell<Option<NukeReport>>,
+    report_generation: Cell<AccountGeneration>,
+    deferred_removals: RefCell<Option<HashSet<StrategyId>>>,
     in_progress: Cell<bool>,
 }
 impl NukeManagerState {
@@ -97,6 +120,22 @@ impl NukeManagerState {
     }
     pub(crate) fn is_in_progress(&self) -> bool {
         self.in_progress.get()
+    }
+    pub(crate) fn defer_removal(&self, id: StrategyId) -> bool {
+        if let Some(ids) = self.deferred_removals.borrow_mut().as_mut() {
+            ids.insert(id);
+            return true;
+        }
+        false
+    }
+    fn finish_removals(&self, ctx: &LiveNodeContext, failures: &mut Vec<String>) {
+        if let Some(ids) = self.deferred_removals.take() {
+            for id in ids {
+                if let Err(e) = ctx.controller.borrow_mut().remove_strategy(&id) {
+                    failures.push(format!("remove frozen strategy {id}: {e}"));
+                }
+            }
+        }
     }
     pub(crate) fn latest_report(&self) -> Option<NukeReport> {
         self.latest_report.borrow().clone()
@@ -185,6 +224,11 @@ impl NukeManagerState {
             return;
         }
         report.updated_at_ms = now_ms();
+        if !self.report_generation.get().current(ctx) {
+            report.failure_reasons.push(STALE_ACCOUNT.into());
+            report.state = NukeTaskState::HaltedForManualReview;
+            return;
+        }
         let scope = report.instrument_scope.as_deref().map(InstrumentId::from);
         if !report.force_close_all
             && report.failure_reasons.is_empty()
@@ -243,14 +287,21 @@ pub async fn execute_kill_switch(
     force_close: bool,
 ) -> Result<NukeReport, CommandError> {
     let _guard = ctx.nuke_state.run_lock.lock().await;
-    struct Reset<'a>(&'a Cell<bool>);
+    struct Reset<'a>(&'a LiveNodeContext);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
-            self.0.set(false);
+            let state = &self.0.nuke_state;
+            state.finish_removals(self.0, &mut Vec::new());
+            state.in_progress.set(false);
         }
     }
     ctx.nuke_state.in_progress.set(true);
-    let _reset = Reset(&ctx.nuke_state.in_progress);
+    if force_close {
+        ctx.nuke_state
+            .deferred_removals
+            .replace(Some(HashSet::new()));
+    }
+    let _reset = Reset(ctx);
     run_kill_switch_inner(ctx, scope, force_close).await
 }
 
@@ -340,6 +391,10 @@ async fn run_kill_switch_inner(
 ) -> Result<NukeReport, CommandError> {
     let started_ms = now_ms();
     let mut failure_reasons = Vec::new();
+    let generation = AccountGeneration::capture(ctx);
+    if !generation.current(ctx) {
+        failure_reasons.push(STALE_ACCOUNT.into());
+    }
 
     ctx.risk_gate
         .set_paused_in_memory(true, Some(&ctx.risk_engine));
@@ -351,7 +406,22 @@ async fn run_kill_switch_inner(
             .map(|p| async { NukeParticipantSummary::from(p.freeze_and_cancel_pending().await) }),
     )
     .await;
+    for participant in &frozen_participants {
+        failure_reasons.extend(
+            participant
+                .errors
+                .iter()
+                .map(|e| format!("freeze {}: {e}", participant.participant)),
+        );
+    }
     let mut sweep = CancelSweep::default();
+    // Venue reads and cancellation requests share the same confirmation budget.
+    let cancel_deadline = Instant::now()
+        + if force_close {
+            CANCEL_CONFIRM_WAIT
+        } else {
+            VENUE_QUERY_TIMEOUT
+        };
     sweep.dispatch(ctx, scope);
     if ctx.live_execution_enabled
         && let Some(adapter) = &ctx.adapter
@@ -367,7 +437,7 @@ async fn run_kill_switch_inner(
                     .collect(),
             }
         };
-        match timeout(VENUE_QUERY_TIMEOUT, adapter.query_open_orders(&instruments)).await {
+        match timeout_at(cancel_deadline, adapter.query_open_orders(&instruments)).await {
             Ok(Ok(venue_orders)) => {
                 let inst_map: HashMap<_, _> =
                     instruments.into_iter().map(|i| (i.id(), i)).collect();
@@ -395,8 +465,8 @@ async fn run_kill_switch_inner(
                     .map(|(o, inst, ad)| async move {
                         (
                             o.clone(),
-                            timeout(
-                                VENUE_QUERY_TIMEOUT,
+                            timeout_at(
+                                cancel_deadline,
                                 ad.cancel_venue_order(&inst, &o.venue_order_id),
                             )
                             .await,
@@ -431,35 +501,58 @@ async fn run_kill_switch_inner(
     }
 
     let (mut close_attempts, mut residual_positions) = (Vec::new(), Vec::new());
-    let deadline = Instant::now()
-        + if force_close {
-            CANCEL_CONFIRM_WAIT
-        } else {
-            Duration::from_millis(100)
-        };
+    let deadline = if force_close {
+        cancel_deadline
+    } else {
+        Instant::now() + Duration::from_millis(100)
+    };
     // A Submitted order is not in orders_open yet. Re-scan after every yield;
     // a replacement with a new venue ID must receive a new cancel too.
     let unresolved = loop {
-        if !sweep.dispatch(ctx, scope) {
-            break false;
+        let pending = sweep.dispatch(ctx, scope);
+        if !pending || Instant::now() >= deadline {
+            break pending || (force_close && Instant::now() >= deadline);
         }
-        if Instant::now() >= deadline {
-            break true;
-        }
-        sleep(Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())))
+            .await;
     };
     if unresolved && force_close {
         failure_reasons.push("cancel confirmation timed out".into());
     }
     if force_close && failure_reasons.is_empty() {
         let mut submitted_closes = Vec::new();
-        for (idx, (inst, side, qty)) in collect_close_targets(ctx, scope, &mut failure_reasons)
-            .await
-            .into_iter()
-            .enumerate()
-        {
+        let targets = collect_close_targets(
+            ctx,
+            scope,
+            generation,
+            cancel_deadline,
+            &mut failure_reasons,
+            &mut residual_positions,
+        )
+        .await;
+        if sweep.dispatch(ctx, scope) {
+            failure_reasons.push("new order during position verification".into());
+        }
+        if Instant::now() >= cancel_deadline {
+            failure_reasons.push("cancel confirmation timed out".into());
+        }
+        for (idx, target) in targets.into_iter().enumerate() {
+            if !failure_reasons.is_empty() || !generation.current(ctx) {
+                if failure_reasons.is_empty() {
+                    failure_reasons.push(STALE_ACCOUNT.into());
+                }
+                residual_positions.push(target.residual());
+                continue;
+            }
+            let CloseTarget {
+                inst,
+                side,
+                qty,
+                owner,
+                position_id,
+            } = target;
             let (inst_id, side_s) = (inst.id(), format!("{side:?}").to_lowercase());
-            match submit_reduce_only_close(ctx, &inst, side, qty) {
+            match submit_reduce_only_close(ctx, &inst, side, qty, owner, position_id) {
                 Ok(cid) => {
                     submitted_closes.push((
                         close_attempts.len(),
@@ -550,18 +643,25 @@ async fn run_kill_switch_inner(
     }
 
     if force_close && failure_reasons.is_empty() {
-        for (inst, side, quantity) in collect_close_targets(ctx, scope, &mut failure_reasons).await
+        for target in collect_close_targets(
+            ctx,
+            scope,
+            generation,
+            Instant::now() + VENUE_QUERY_TIMEOUT,
+            &mut failure_reasons,
+            &mut residual_positions,
+        )
+        .await
         {
-            failure_reasons.push(format!("residual position on {}", inst.id()));
-            residual_positions.push(NukeResidualPosition {
-                instrument: inst.id().to_string(),
-                side: format!("{side:?}").to_lowercase(),
-                quantity,
-                unattributed: false,
-            });
+            failure_reasons.push(format!("residual position on {}", target.inst.id()));
+            residual_positions.push(target.residual());
         }
     }
     sweep.dispatch(ctx, scope);
+    ctx.nuke_state.finish_removals(ctx, &mut failure_reasons);
+    if !generation.current(ctx) && !failure_reasons.iter().any(|e| e == STALE_ACCOUNT) {
+        failure_reasons.push(STALE_ACCOUNT.into());
+    }
     let mut canceled_orders = sweep.orders;
     let cache = ctx.cache.borrow();
     let inflight = cache.orders_inflight(None, scope.as_ref(), None, None, None);
@@ -643,79 +743,180 @@ async fn run_kill_switch_inner(
         residual_positions,
         failure_reasons,
     };
+    ctx.nuke_state.report_generation.set(generation);
     *ctx.nuke_state.latest_report.borrow_mut() = Some(report.clone());
     Ok(report)
+}
+
+struct CloseTarget {
+    inst: InstrumentAny,
+    side: OrderSide,
+    qty: Decimal,
+    owner: StrategyId,
+    position_id: PositionId,
+}
+
+impl CloseTarget {
+    fn residual(&self) -> NukeResidualPosition {
+        NukeResidualPosition {
+            instrument: self.inst.id().to_string(),
+            side: format!("{:?}", self.side).to_lowercase(),
+            quantity: self.qty,
+            unattributed: false,
+        }
+    }
+}
+
+// A failed live read can never yield executable targets from Cache. The same
+// account-wide read proves both the absence of resting orders and the net size.
+async fn read_close_snapshot(
+    ctx: &LiveNodeContext,
+    scope: Option<InstrumentId>,
+    generation: AccountGeneration,
+    deadline: Instant,
+) -> Result<Option<HashMap<InstrumentId, Decimal>>, String> {
+    if !generation.current(ctx) {
+        return Err(STALE_ACCOUNT.into());
+    }
+    if !ctx.live_execution_enabled || ctx.adapter.is_none() {
+        return Ok(None); // Paper or offline test node.
+    }
+    let handle = ctx
+        .adapter
+        .as_ref()
+        .and_then(|a| a.execution_handle())
+        .ok_or("missing execution client")?;
+    let revision = handle.gates.private_revision();
+    let snapshot = timeout_at(
+        deadline,
+        handle.reconnect_snapshot(ClientId::from(ctx.primary_venue.as_str())),
+    )
+    .await
+    .map_err(|_| "venue_positions_timeout")?
+    .map_err(|e| format!("venue_positions_incomplete: {e}"))?;
+    let mass = snapshot.mass;
+    if !generation.current(ctx) || revision != handle.gates.private_revision() {
+        return Err("account_generation or private stream changed during verification".into());
+    }
+    if mass.venue != ctx.primary_venue
+        || mass.account_id != ctx.account_id
+        || snapshot.account.account_id != ctx.account_id
+        || !mass.reports_complete()
+        || mass.lookback_start() != Some(mass.ts_init)
+    {
+        return Err("venue_positions_incomplete: invalid account snapshot".into());
+    }
+    if mass
+        .order_reports()
+        .values()
+        .any(|row| scope.is_none_or(|s| s == row.instrument_id) && !row.order_status.is_closed())
+    {
+        return Err("unconfirmed venue cancellation".into());
+    }
+    let mut net = HashMap::new();
+    for (id, rows) in mass.position_reports() {
+        if scope.is_none_or(|s| s == id) {
+            for row in rows {
+                if row.account_id != ctx.account_id || row.instrument_id != id {
+                    return Err("venue_positions_incomplete: mismatched position".into());
+                }
+                *net.entry(id).or_default() += row.signed_decimal_qty;
+            }
+        }
+    }
+    Ok(Some(net))
 }
 
 async fn collect_close_targets(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
-    failure_reasons: &mut Vec<String>,
-) -> Vec<(InstrumentAny, OrderSide, Decimal)> {
-    let mut net: HashMap<InstrumentId, Decimal> = HashMap::new();
-    let instruments: Vec<InstrumentAny> = {
-        let cache = ctx.cache.borrow();
-        for pos in cache.positions_open(None, scope.as_ref(), None, None, None) {
-            let signed = match pos.side {
-                PositionSide::Long => pos.quantity.as_decimal().abs(),
-                PositionSide::Short => -pos.quantity.as_decimal().abs(),
-                _ => Decimal::ZERO,
-            };
-            *net.entry(pos.instrument_id).or_default() += signed;
-        }
-        match scope {
-            Some(id) => cache.instrument(&id).cloned().into_iter().collect(),
-            None => cache
-                .instruments(&ctx.primary_venue, None)
-                .into_iter()
-                .cloned()
-                .collect(),
+    generation: AccountGeneration,
+    deadline: Instant,
+    failures: &mut Vec<String>,
+    residuals: &mut Vec<NukeResidualPosition>,
+) -> Vec<CloseTarget> {
+    let venue = match read_close_snapshot(ctx, scope, generation, deadline).await {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            failures.push(reason);
+            return Vec::new();
         }
     };
-    if ctx.live_execution_enabled
-        && let Some(adapter) = &ctx.adapter
-    {
-        match timeout(
-            VENUE_QUERY_TIMEOUT,
-            adapter.query_all_position_snapshots(&instruments),
-        )
-        .await
-        {
-            Ok(Ok(snap)) => {
-                if !snap.failed_clearinghouses.is_empty() {
-                    failure_reasons.push(format!(
-                        "venue_positions_incomplete: {}",
-                        snap.failed_clearinghouses.join(", ")
-                    ));
-                }
-                for id in snap.covered_instruments {
-                    net.remove(&id);
-                }
-                for d in snap.positions {
-                    if scope.is_none_or(|s| s == d.position.instrument_id) {
-                        net.insert(d.position.instrument_id, d.position.signed_decimal_qty);
-                    }
-                }
-            }
-            Ok(Err(e)) => failure_reasons.push(format!("venue_positions_failed: {e}")),
-            Err(_) => failure_reasons.push("venue_positions_timeout".to_owned()),
-        }
-    }
     let cache = ctx.cache.borrow();
-    net.into_iter()
-        .filter(|(_, q)| !q.is_zero())
-        .filter_map(|(id, signed)| {
-            Some((
-                cache.instrument(&id)?.clone(),
-                if signed.is_sign_positive() {
-                    OrderSide::Buy
-                } else {
-                    OrderSide::Sell
-                },
-                signed.abs(),
-            ))
-        })
-        .collect()
+    let positions = cache.positions_open_refs(
+        Some(&ctx.primary_venue),
+        scope.as_ref(),
+        None,
+        Some(&ctx.account_id),
+        None,
+    );
+    let mut net = venue.unwrap_or_else(|| {
+        let mut local = HashMap::new();
+        for p in &positions {
+            *local.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
+        }
+        local
+    });
+    let mut targets = Vec::new();
+    for p in positions {
+        let signed = p.signed_decimal_qty();
+        let remaining = net.entry(p.instrument_id).or_default();
+        // Nautilus can assign reconstructed trades to the manual desk. That
+        // routing claim doesn't prove the desk (or a TS strategy) opened them.
+        let orders = p.client_order_ids();
+        let owned = orders.contains(&p.opening_order_id)
+            && orders.iter().all(|cid| {
+                cache.order(cid).is_some_and(|o| {
+                    o.account_id() == Some(ctx.account_id)
+                        && o.strategy_id() == p.strategy_id
+                        && o.instrument_id() == p.instrument_id
+                        && !o.init_event().reconciliation
+                })
+            });
+        if p.strategy_id.is_external()
+            || !owned
+            || signed.is_zero()
+            || signed.is_sign_positive() != remaining.is_sign_positive()
+            || signed.abs() > remaining.abs()
+        {
+            failures.push(format!(
+                "unverified position owner or quantity on {}",
+                p.instrument_id
+            ));
+            continue;
+        }
+        let Some(inst) = cache.instrument(&p.instrument_id).cloned() else {
+            failures.push(format!("missing instrument {}", p.instrument_id));
+            continue;
+        };
+        *remaining -= signed;
+        targets.push(CloseTarget {
+            inst,
+            side: if signed.is_sign_positive() {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            qty: signed.abs(),
+            owner: p.strategy_id,
+            position_id: p.id,
+        });
+    }
+    for (id, signed) in net.into_iter().filter(|(_, q)| !q.is_zero()) {
+        failures.push(format!("unattributed venue position on {id}"));
+        residuals.push(NukeResidualPosition {
+            instrument: id.to_string(),
+            side: if signed.is_sign_positive() {
+                "buy"
+            } else {
+                "sell"
+            }
+            .into(),
+            quantity: signed.abs(),
+            unattributed: true,
+        });
+    }
+    targets
 }
 
 fn submit_reduce_only_close(
@@ -723,6 +924,8 @@ fn submit_reduce_only_close(
     inst: &InstrumentAny,
     pos_side: OrderSide,
     qty: Decimal,
+    owner: StrategyId,
+    position_id: PositionId,
 ) -> Result<ClientOrderId, CommandError> {
     let quote = ctx.cache.borrow().quote(&inst.id()).copied();
     let cmd = Command::Close {
@@ -735,7 +938,7 @@ fn submit_reduce_only_close(
         &cmd,
         &PlanContext {
             trader_id: ctx.trader_id,
-            strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
+            strategy_id: owner,
             instrument: inst,
             quote,
             mark_price: None,
@@ -755,7 +958,7 @@ fn submit_reduce_only_close(
         ),
     };
     let cid = order.client_order_id();
-    ctx.submit_emergency_close_order(order, params)?;
+    ctx.submit_emergency_close_order(order, position_id, params)?;
     Ok(cid)
 }
 

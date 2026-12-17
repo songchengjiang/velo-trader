@@ -1144,6 +1144,151 @@ fn live_reconnect_waits_for_private_replay_and_refreshes_once() {
 }
 
 #[test]
+fn force_close_never_uses_a_cached_position_after_an_incomplete_snapshot_or_disconnect() {
+    use velo_command::protocol::NukeTaskState;
+
+    for reason in [
+        "venue_positions_incomplete",
+        "account_generation",
+        "unattributed venue position",
+    ] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) =
+                mock_live_host(Some("0.001"), false, None, None).await;
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                timeout(Duration::from_secs(4), async {
+                    while ctx.query_positions_from_cache(None).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                assert_eq!(ctx.query_positions_from_cache(None).unwrap().len(), 1);
+                if reason == "account_generation" {
+                    let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+                    handle.gates.mark_disconnected();
+                } else if reason == "venue_positions_incomplete" {
+                    *state.current_qty.lock().unwrap() = Some("malformed");
+                }
+                let report = ctx
+                    .nuke_manager()
+                    .execute_nuke(true, true, None)
+                    .await
+                    .unwrap();
+                assert!(report.close_attempts.is_empty(), "{report:?}");
+                assert_eq!(report.state, NukeTaskState::HaltedForManualReview);
+                assert!(report.latched && ctx.risk_gate.is_paused());
+                assert!(report.verified_at_ms.is_none());
+                assert!(
+                    report.failure_reasons.iter().any(|e| e.contains(reason)),
+                    "{report:?}"
+                );
+                if reason == "unattributed venue position" {
+                    assert_eq!(report.residual_positions.len(), 1);
+                    assert!(report.residual_positions[0].unattributed);
+                    assert_eq!(report.residual_positions[0].quantity, Decimal::new(1, 3));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}
+
+#[test]
+fn force_close_retains_frozen_strategy_owners_until_both_positions_are_flat() {
+    use std::rc::Rc;
+    use velo_command::protocol::NukeTaskState;
+    use velod::nuke_manager::{EmergencyFreezeSummary, EmergencyStopParticipant};
+    const OWNERS: [&str; 2] = ["VELO-FIRST", "VELO-SECOND"];
+
+    struct StopStrategies(velod::live_host::LiveNodeContext);
+    #[async_trait::async_trait(?Send)]
+    impl EmergencyStopParticipant for StopStrategies {
+        fn participant_name(&self) -> &'static str {
+            "mock_supervisor"
+        }
+        async fn freeze_and_cancel_pending(&self) -> EmergencyFreezeSummary {
+            for owner in OWNERS {
+                self.0.remove_strategy(&StrategyId::from(owner)).unwrap();
+            }
+            EmergencyFreezeSummary {
+                frozen_count: 2,
+                ..Default::default()
+            }
+        }
+    }
+    run_isolated_local_test(|| async {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-EMERGENCY"),
+            Venue::from("HYPERLIQUID"),
+            Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().quote(&id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            let btc = ctx.resolve_instrument("BTC").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            for (owner, amount) in OWNERS.into_iter().zip(["0.01", "0.02"]) {
+                let sid = StrategyId::from(owner);
+                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                    sid,
+                    BridgeSubscriptions {
+                        instrument_id: id, extra_instruments: vec![], quotes: false,
+                        trades: false, book_deltas: false, bar_types: vec![],
+                        mark_funding: false, timer_ms: None, role_gate: None,
+                    },
+                    velod::bridge::MarketMailbox::new(vec![id]), tx.clone(),
+                    BridgeLiveWaiters::new(), ctx.risk_gate(), BridgeTelemetry::default(),
+                )).unwrap();
+                ctx.dispatch_strategy_trade_fire_and_forget(sid, &StrategyTrade::Market {
+                    instrument_id: id, side: OrderSide::Buy, amount: amount.into(),
+                    slippage_bps: None, sl: None, tp: None, reduce_only: false,
+                    ttl_ms: None, client_order_id: None,
+                }, &btc).unwrap();
+            }
+            timeout(Duration::from_secs(3), async {
+                while ctx.cache.borrow().positions_open(None,Some(&id),None,None,None).len() != 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            let supervisor: Rc<dyn EmergencyStopParticipant> = Rc::new(StopStrategies(ctx.clone()));
+            ctx.register_emergency_participant(Rc::downgrade(&supervisor));
+            let report = ctx.nuke_manager().execute_nuke(true, true, None).await.unwrap();
+            assert_eq!(report.state, NukeTaskState::CompletedLatched, "{report:?}");
+            assert_eq!(report.close_attempts.len(), 2);
+            assert!(report.residual_positions.is_empty());
+            let cache = ctx.cache.borrow();
+            assert!(cache.positions_open(None, Some(&id), None, None, None).is_empty());
+            for owner in OWNERS {
+                let sid = StrategyId::from(owner);
+                let closed = cache.positions_closed(None, Some(&id), Some(&sid), Some(&ctx.account_id), None);
+                assert_eq!(closed.len(), 1);
+                let closes: Vec<_> = cache.orders_closed(None, Some(&id), Some(&sid), Some(&ctx.account_id), None)
+                    .into_iter().filter(|o| o.is_reduce_only()).collect();
+                assert_eq!(closes.len(), 1);
+                assert_eq!(closes[0].position_id(), Some(closed[0].id));
+                assert!(nautilus_common::actor::registry::try_get_actor_unchecked::<VeloStrategyBridge>(&sid.inner()).is_none());
+            }
+            Ok(())
+        }).await.unwrap();
+    });
+}
+
+#[test]
 fn missing_external_order_keeps_reservation_until_terminal_status_and_preserves_pause() {
     run_isolated_local_test(|| async {
         let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), true, None, None).await;

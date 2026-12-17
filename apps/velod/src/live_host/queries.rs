@@ -163,7 +163,7 @@ impl LiveNodeContext {
 
     /// A disconnected generation can still have positions in Cache. Never
     /// interpret stale or not-yet-reconciled state as the current account.
-    pub(super) fn require_current_account(&self) -> Result<(), CommandError> {
+    pub(crate) fn require_current_account(&self) -> Result<(), CommandError> {
         if self.live_execution_enabled
             && (self.risk_gate.reconcile_blocking()
                 || self
