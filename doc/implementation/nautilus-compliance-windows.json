@@ -1,0 +1,407 @@
+{
+  "date": "2026-12-17",
+  "revision": "4c512c76e7f302a2a3d85244ffd8b988574b8ba2",
+  "platform": "x86_64-pc-windows-msvc",
+  "rust": "1.100.1",
+  "method": {
+    "rust_test_threads": 1,
+    "compile_jobs": 6,
+    "live_exchange": false,
+    "loopback": true,
+    "opt_performance": "deferred by request"
+  },
+  "checks": {
+    "fmt": 0,
+    "cargo_check_all_targets": 0,
+    "clippy_all_targets_deny_warnings": 0,
+    "git_bash_scripts": "not executed, MSYS init 0xC0000022",
+    "normal_deps_rechecked_with_cargo": {
+      "bins": [
+        "velo",
+        "velod"
+      ],
+      "members": 10,
+      "trees": {
+        "velo-cli": 247,
+        "velod": 1675,
+        "velo-replay": 563,
+        "velo-venues-core": 423,
+        "velo-engine-core": 501,
+        "velo-backtest": 1071,
+        "velo-command": 228,
+        "velo-ts-runtime": 744
+      }
+    },
+    "cargo_build_cli_and_velod_bins": 0,
+    "bt_backtest_run_help_equal": true
+  },
+  "workspace": {
+    "passed": 323,
+    "failed": 0,
+    "ignored": 7,
+    "exit_code": 0,
+    "ignored_cases": [
+      "windows_ctrl_c_passthrough::ctrl_c_backtest_driver",
+      "bench_100k_l2_catalog_backtest_speedup_4x",
+      "bench_admit_with_price_guard_and_position_p99_under_1us",
+      "bench_in_process_opt_20_trials_speedup_10x",
+      "bench_risk_gate_admit_p99_under_1us",
+      "bench_ts_v8_step_batch_to_step_done_order_slo",
+      "deno_core / extensions.rs / strategy op docs"
+    ],
+    "groups": [
+      {
+        "target": "velo_backtest / unittests src/lib.rs",
+        "passed": 8,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "headless_backtest / tests/headless_backtest.rs",
+        "passed": 21,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "target": "perf_benchmarks / tests/perf_benchmarks.rs",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 5
+      },
+      {
+        "target": "strategy_thread / tests/strategy_thread.rs",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo / unittests src/main.rs",
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "aliases / tests/aliases.rs",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "backtest_opt / tests/backtest_opt.rs",
+        "passed": 6,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "start / tests/start.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_command / unittests src/lib.rs",
+        "passed": 26,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_engine_core / unittests src/lib.rs",
+        "passed": 59,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_replay / unittests src/lib.rs",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "catalog / tests/catalog.rs",
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "historical_decoder_baseline / tests/historical_decoder_baseline.rs",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "step_08 / tests/step_08.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_storage / unittests src/lib.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_ts_runtime / unittests src/lib.rs",
+        "passed": 13,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_venues / unittests src/lib.rs",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "hyperliquid_phase1 / tests/hyperliquid_phase1.rs",
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velo_venues_core / unittests src/lib.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velod / unittests src/lib.rs",
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "velod / unittests src/main.rs",
+        "passed": 17,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "a2a_strategy_typed_equivalence / tests/a2a_strategy_typed_equivalence.rs",
+        "passed": 10,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "backtest_service / tests/backtest_service.rs",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "candle_burst_observability / tests/candle_burst_observability.rs",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "live_shutdown_regression / tests/live_shutdown_regression.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "phase2_live_node / tests/phase2_live_node.rs",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "phase3_controller_bridge / tests/phase3_controller_bridge.rs",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "phase4_backtest_engine / tests/phase4_backtest_engine.rs",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "phase4_e2e_backtest_paper / tests/phase4_e2e_backtest_paper.rs",
+        "passed": 54,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "phase4_paper_node / tests/phase4_paper_node.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "pr4_single_entry_daemon / tests/pr4_single_entry_daemon.rs",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "step_01 / tests/step_01.rs",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "step_02 / tests/step_02.rs",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "step_10 / tests/step_10.rs",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_backtest",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_command",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_engine_core",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_replay",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_storage",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_ts_runtime",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "target": "docs / velo_venues",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velo_venues_core",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "docs / velod",
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0
+      }
+    ]
+  },
+  "adapter": {
+    "passed": 1341,
+    "failed": 0,
+    "ignored": 5,
+    "exit_code": 0,
+    "ignored_cases": [
+      "data::tests::test_ws_consumer_exits_when_handler_output_closes::case_3_mainnet",
+      "execution::tests::live_testnet_unfunded_command_rejections",
+      "execution::tests::test_live_testnet_execution_bootstrap",
+      "http::client::tests::test_live_mainnet_instrument_refresh_updates_aliases",
+      "websocket::client::tests::mainnet_initialization_routes_subscription"
+    ],
+    "groups": [
+      {
+        "target": "nautilus_hyperliquid / unittests src/lib.rs",
+        "passed": 1341,
+        "failed": 0,
+        "ignored": 5
+      }
+    ]
+  },
+  "node_offline": {
+    "tests": 26,
+    "pass": 26,
+    "fail": 0,
+    "skipped": 0,
+    "cancelled": 0
+  },
+  "known_regression": {
+    "pre_fix": "initial 100, max loss 10, net +1, mark 100 -> 80",
+    "observed_without_account_event": {
+      "equity": 100,
+      "paused": false
+    },
+    "after_fix": {
+      "equity": 80,
+      "paused": true
+    },
+    "tested_checks": [
+      "equity_on_mark_without_account_or_fill",
+      "live_prices_rebase_ignore_stale_updates_and_freeze_during_recovery",
+      "simulated_prices_wait_for_joint_portfolio_valuation",
+      "cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks",
+      "paper_mark_alone_trips_daily_loss_and_native_reducing_before_next_order",
+      "cancel_reaches_worker_while_bulk_frame_cannot_finish",
+      "slow_export_supports_peer_jobs_cancel_and_disconnect",
+      "strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_peers",
+      "expired_mailbox_revokes_even_without_new_input_or_a_worker_reply",
+      "ordered_ingress_preserves_quotes_versions_and_fences_before_delivery",
+      "wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy",
+      "same_ioc_fills_fees_and_flat_equity_across_three_modes"
+    ]
+  },
+  "large_export": {
+    "csv_except_client_id": true,
+    "concurrent_help_ok": 36,
+    "help_count": 36,
+    "large_in_progress_after_burst": true,
+    "json_bytes": 11142480,
+    "csv_bytes": 1728394,
+    "csv_rows": 13000,
+    "frames": 30000,
+    "fills": 13000,
+    "equity": "9657.49825000 USDC",
+    "fees": "325.00175",
+    "prior_summary_equal": true,
+    "prior_csv_equal": false,
+    "csv_sha256": "1432c8a1d55f4d625d32ca2cd97456c22cd48ab379b8b2d3cb27f04f7c7c8a51"
+  },
+  "release_non_opt": {
+    "exit_code": 0,
+    "metrics": [
+      "[SLO 100k L2 Catalog Backtest] baseline=2240.6 ms | optimized=505.1 ms | speedup=4.44x",
+      "[SLO VeloRiskGuard::admit_with_price_guard()] samples=50000 p50=0.400 us | p99=0.600 us | p99.9=0.900 us | max=7.000 us",
+      "[SLO VeloRiskGuard::admit()] samples=50000 p50=0.200 us | p99=0.200 us | p99.9=0.300 us | max=4.600 us",
+      "[SLO TS/V8 direct quote -> limit] samples=5000 p50=2.6 us | p99=6.8 us | p99.9=60.5 us | max=207.0 us",
+      "[SLO TS/V8 isolated quote -> limit] samples=5000 p50=11.2 us | p99=36.7 us | p99.9=58.2 us | max=116.8 us"
+    ]
+  },
+  "production_loc": {
+    "0163b2a": 44959,
+    "5362c42": 41726,
+    "0bc6018": 41794,
+    "69932e7": 41066,
+    "4c512c7": 41668
+  },
+  "pending": [
+    "macOS and Linux",
+    "original Git Bash gates with negative fixtures",
+    "full three-mode trace parity",
+    "combined nuke, disconnect and rate-limit scenarios",
+    "live account equity cross-check",
+    "process-wide resource bound and long stress"
+  ]
+}
