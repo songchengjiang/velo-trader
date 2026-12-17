@@ -254,7 +254,7 @@ pub fn execute(
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
     trades: &mut dyn Write,
-    worker_limit: usize,
+    workers: &crate::WorkerBudget,
     diagnostics: &mut JobDiagnostics,
 ) -> Result<u8, String> {
     let cli = match Cli::try_parse_from(std::iter::once("velo bt".to_owned()).chain(args)) {
@@ -297,7 +297,7 @@ pub fn execute(
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
-            crate::opt::run_opt(&mut args, stop_flag, out, worker_limit)
+            crate::opt::run_opt(&mut args, stop_flag, out, workers)
         }
     }
 }

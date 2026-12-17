@@ -7059,6 +7059,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "bytes",
  "nautilus-core",
  "nautilus-model",
  "parquet",

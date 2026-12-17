@@ -107,12 +107,46 @@ fn select_row_groups(
     (selected, skipped_leading, pruned, total_file_rows)
 }
 
+/// Own the exact bytes used for both hashing and Parquet decoding. Larger files
+/// remain on the streaming path and are never reused across jobs.
+pub struct ReplaySnapshot(bytes::Bytes);
+impl ReplaySnapshot {
+    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::Read;
+        const MAX: u64 = 64 * 1024 * 1024;
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX {
+            return Ok(None);
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX + 1).read_to_end(&mut buf)?;
+        Ok((buf.len() <= MAX as usize).then(|| Self(buf.into())))
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&self.0).into()
+    }
+    pub fn reader(self, from: u64, to: u64) -> Result<ReplayReader, ReplayError> {
+        ReplayReader::from_chunk(self.0, from, to)
+    }
+}
+
 impl ReplayReader {
     pub fn open(path: &Path, from: u64, to: u64) -> Result<Self, ReplayError> {
         if from > to {
             return Err(ReplayError::Window);
         }
-        let file = File::open(path)?;
+        Self::from_chunk(File::open(path)?, from, to)
+    }
+    fn from_chunk<T: parquet::file::reader::ChunkReader + 'static>(
+        file: T,
+        from: u64,
+        to: u64,
+    ) -> Result<Self, ReplayError> {
+        if from > to {
+            return Err(ReplayError::Window);
+        }
         let metadata = ArrowReaderMetadata::load(&file, Default::default())?;
         let cols = resolve_book_cols(metadata.schema()).ok_or(ReplayError::Schema)?;
         let (selected_rgs, skipped_leading, pruned_row_groups, total_file_rows) = if from == to {

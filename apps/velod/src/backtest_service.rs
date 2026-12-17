@@ -36,6 +36,7 @@ struct State {
     info: DaemonInfo,
     shutdown: watch::Sender<bool>,
     permits: Arc<Semaphore>,
+    workers: Arc<velo_backtest::WorkerBudget>,
     seen: RefCell<HashSet<(String, u64)>>,
 }
 async fn serve(idle_secs: u64) -> io::Result<()> {
@@ -63,6 +64,7 @@ async fn serve(idle_secs: u64) -> io::Result<()> {
         },
         shutdown,
         permits: Arc::new(Semaphore::new(MAX_JOBS)),
+        workers: Arc::new(velo_backtest::WorkerBudget::for_host(MAX_JOBS)),
         seen: RefCell::default(),
     });
     let mut connections = JoinSet::new();
@@ -181,6 +183,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
     let guard = CancelOnDrop(stop.clone());
     let job_stop = stop.clone();
     let permits = state.permits.clone();
+    let workers = state.workers.clone();
     let mut worker = tokio::task::spawn(async move {
         let admission = permits.acquire_owned();
         tokio::pin!(admission);
@@ -197,10 +200,6 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
             let _permit = permit;
             let mut out = ChunkWriter::new(&tx, job_id, StreamKind::Report, &job_stop);
             let mut csv = ChunkWriter::new(&tx, job_id, StreamKind::Trades, &job_stop);
-            let workers = std::thread::available_parallelism()
-                .map_or(2, usize::from)
-                .div_ceil(MAX_JOBS)
-                .clamp(2, 32);
             let mut diagnostics = velo_backtest::JobDiagnostics::default();
             let result = velo_backtest::execute(
                 request.args,
@@ -208,7 +207,7 @@ async fn session(mut stream: LocalConnection, state: Rc<State>) -> io::Result<()
                 job_stop.clone(),
                 &mut out,
                 &mut csv,
-                workers,
+                &workers,
                 &mut diagnostics,
             );
             if !job_stop.load(Ordering::Acquire) {

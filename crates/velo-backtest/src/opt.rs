@@ -37,9 +37,7 @@ use velo_engine_core::{
     risk_guard::VeloRiskGuard,
     strategy_staging::{StagedStrategy, stage_strategy_file},
 };
-use velo_replay::{
-    Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, StreamingDataBatcher, run::Dataset,
-};
+use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, StreamingDataBatcher, run::Dataset};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
@@ -157,10 +155,45 @@ fn positive_usize(s: &str) -> Result<usize, &'static str> {
         .filter(|&v| v > 0)
         .ok_or("Enter a positive integer")
 }
-fn default_jobs() -> usize {
-    thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(2)
+/// Each admitted run/opt already has one worker. Only surplus lanes are shared.
+/// Never wait on the IPC runtime, or acquire a partial set while waiting for more.
+pub struct WorkerBudget {
+    surplus: tokio::sync::Semaphore,
+    ceiling: usize,
+}
+
+impl WorkerBudget {
+    pub fn for_host(max_jobs: usize) -> Self {
+        let cpus = thread::available_parallelism().map_or(2, usize::from);
+        // Reserve one logical CPU for realtime work where possible.
+        Self::new(cpus.saturating_sub(max_jobs + 1).min(30))
+    }
+    fn new(extra: usize) -> Self {
+        Self {
+            surplus: tokio::sync::Semaphore::new(extra),
+            ceiling: extra + 1,
+        }
+    }
+    fn lease(
+        &self,
+        requested: Option<usize>,
+        trials: usize,
+        stop: &AtomicBool,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, String> {
+        if requested.is_some_and(|n| n == 0 || n > self.ceiling) {
+            return Err(format!("--jobs must be between 1 and {}", self.ceiling));
+        }
+        while !stop.load(AtomicOrdering::Acquire) {
+            let lanes = requested
+                .unwrap_or_else(|| self.surplus.available_permits() + 1)
+                .min(trials.max(1));
+            if let Ok(lease) = self.surplus.try_acquire_many((lanes - 1) as u32) {
+                return Ok(Some(lease));
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(None)
+    }
 }
 fn norm_decimal(d: Decimal) -> Decimal {
     if d.is_zero() {
@@ -786,32 +819,43 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
         if let Some(sym) = ctx.symbol.as_deref() {
             validate_historical_instrument(&instrument, sym).map_err(|e| e.to_string())?;
         }
-        let reader = ReplayReader::open(parquet, window.from_ms, window.to_ms)
-            .map_err(|e| format!("{}: {e}", parquet.display()))?;
-        let mut batcher = StreamingDataBatcher::new_incremental(reader, decoder, ctx.chunk_frames);
-        let mut active = Vec::new();
-        while let Some(b) = batcher
-            .next_batch()
-            .map_err(|e| format!("{}: {e}", parquet.display()))?
-        {
-            let quote_frames = b
-                .data
-                .iter()
-                .filter_map(|d| match d {
-                    nautilus_model::data::Data::BookDeltas(bd) => {
-                        Some((bd.instrument_id, bd.sequence))
+        let active = crate::window_cache::read(
+            parquet,
+            window,
+            instrument.id(),
+            ctx.chunk_frames,
+            |reader| {
+                let mut batcher =
+                    StreamingDataBatcher::new_incremental(reader, decoder, ctx.chunk_frames);
+                let mut active = Vec::new();
+                while let Some(b) = batcher
+                    .next_batch()
+                    .map_err(|e| format!("{}: {e}", parquet.display()))?
+                {
+                    if ctx.stop_flag.load(AtomicOrdering::Acquire) {
+                        return Err("cancelled".to_owned());
                     }
-                    _ => None,
-                })
-                .collect();
-            active.push(BacktestDataBatch {
-                quote_frames,
-                data: b.data,
-                first_time_ms: b.first_time_ms,
-                last_time_ms: b.last_time_ms,
-                frames: b.frames,
-            });
-        }
+                    let quote_frames = b
+                        .data
+                        .iter()
+                        .filter_map(|d| match d {
+                            nautilus_model::data::Data::BookDeltas(bd) => {
+                                Some((bd.instrument_id, bd.sequence))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    active.push(BacktestDataBatch {
+                        quote_frames,
+                        data: b.data,
+                        first_time_ms: b.first_time_ms,
+                        last_time_ms: b.last_time_ms,
+                        frames: b.frames,
+                    });
+                }
+                Ok(active)
+            },
+        )?;
         let total_frames = active.iter().map(|b| b.frames).sum();
         let (funding, funding_manifest) = if let Some(dir) = &ctx.funding_catalog {
             let catalog = Catalog::load(&dir.join("catalog.json"))
@@ -831,7 +875,7 @@ fn decode_window(ctx: &OptContext, window: TimeWindow) -> Result<DecodedWindow, 
         let source = InMemoryDataSource {
             instruments: vec![instrument],
             warmup_batches: Arc::new(Vec::new()),
-            batches: Arc::new(active),
+            batches: active,
             funding,
             binding_ids: Vec::new(),
             record_ledger: funding_manifest.is_some(),
@@ -1195,7 +1239,7 @@ pub(crate) fn run_opt(
     args: &mut OptArgs,
     stop_flag: Arc<AtomicBool>,
     out: &mut dyn Write,
-    worker_limit: usize,
+    workers: &WorkerBudget,
 ) -> Result<u8, String> {
     if let Some(path) = &args.manifest {
         let run = RunFile::load(path)?;
@@ -1250,12 +1294,10 @@ pub(crate) fn run_opt(
     }
     let windows = resolve_windows(args.from, args.to, args.split.as_deref())?;
     let grid = expand_param_grid(&args.params, args.max_trials)?;
-    let jobs = args
-        .jobs
-        .unwrap_or_else(|| default_jobs().min(worker_limit));
-    if jobs == 0 || jobs > worker_limit {
-        return Err(format!("--jobs must be between 1 and {worker_limit}"));
-    }
+    let Some(lease) = workers.lease(args.jobs, grid.len(), &stop_flag)? else {
+        return Ok(130);
+    };
+    let jobs = lease.num_permits() + 1;
     let chunk_frames = args.chunk_frames.unwrap_or(DEFAULT_CHUNK_FRAMES);
     if chunk_frames == 0 {
         return Err("chunk-frames must be positive".to_owned());
@@ -1526,6 +1568,27 @@ pub(crate) fn run_opt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimizer_shares_spare_workers_and_releases_on_cancel() {
+        let pool = WorkerBudget::new(9);
+        let stop = AtomicBool::new(false);
+        let a = pool.lease(None, 20, &stop).unwrap().unwrap();
+        assert_eq!(a.num_permits(), 9);
+        let b = pool.lease(None, 10, &stop).unwrap().unwrap();
+        assert_eq!(b.num_permits(), 0);
+        assert!(pool.lease(Some(11), 20, &stop).is_err());
+        stop.store(true, AtomicOrdering::Release);
+        assert!(pool.lease(Some(2), 20, &stop).unwrap().is_none());
+        drop(a);
+        stop.store(false, AtomicOrdering::Release);
+        let c = pool.lease(None, 3, &stop).unwrap().unwrap();
+        assert_eq!(c.num_permits(), 2);
+        assert_eq!(
+            pool.lease(None, 20, &stop).unwrap().unwrap().num_permits(),
+            7
+        );
+    }
     fn mk_metrics(
         pnl: &str,
         ret: &str,
