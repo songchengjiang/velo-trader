@@ -371,32 +371,62 @@ pub(super) async fn supervise_async(
         iv
     });
 
-    let loop_result: io::Result<Option<ControlReply>> = async {
+    let ingress = match &lp.feed {
+        MarketFeedStream::Mailbox { mailbox } => Some(mailbox.clone()),
+        MarketFeedStream::Fixture { .. } => None,
+    };
+    let callbacks = async {
         loop {
             let running = lp.status.borrow().state == StrategyState::Running;
-check_run_epoch(run_epoch,&epoch_gate).map_err(|_|io::Error::other("Strategy input overflow, stale frame or revoked generation"))?;
-            let has_denials = running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
+            check_run_epoch(run_epoch, &epoch_gate).map_err(|_| {
+                io::Error::other("Strategy input overflow, stale frame or revoked generation")
+            })?;
+            let has_denials =
+                running && lp.host.execution_callbacks && !lp.pending_denials.is_empty();
             tokio::select! {
                 biased;
                 _ = &mut stopping => return Ok(None),
                 control = commands.recv() => {
                     let Some(control) = control else { return Ok(None) };
-                    if let Some(stop_reply) = lp.handle_control(control).await? { return Ok(Some(stop_reply)); }
+                    if let Some(reply) = lp.handle_control(control).await? {
+                        return Ok(Some(reply));
+                    }
                 }
-exit=&mut lp.host.driver.exit => return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})"))),
-                _ = std::future::ready(()), if has_denials => lp.flush_batch(StepBatch::default(), false).await?,
+                exit = &mut lp.host.driver.exit => {
+                    return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})")));
+                }
+                _ = std::future::ready(()), if has_denials => {
+                    lp.flush_batch(StepBatch::default(), false).await?;
+                }
                 _ = tick_timer(&mut timer), if running && timer.is_some() => {
                     let now_ms = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000;
-                    lp.flush_batch(StepBatch { timer_now_ms: Some(now_ms), ..StepBatch::default() }, false).await?;
+                    lp.flush_batch(StepBatch {
+                        timer_now_ms: Some(now_ms),
+                        ..StepBatch::default()
+                    }, false).await?;
                 }
                 ready = lp.feed.wait_and_drain(), if running => {
-                    let Some(batch) = ready else { return Ok(None); };
-check_run_epoch(run_epoch,&epoch_gate).map_err(|_|io::Error::other("Strategy mailbox expired"))?;
-                    if !batch.is_empty() { lp.flush_batch(batch, true).await?; }
+                    let Some(batch) = ready else { return Ok(None) };
+                    check_run_epoch(run_epoch, &epoch_gate)
+                        .map_err(|_| io::Error::other("Strategy mailbox expired"))?;
+                    if !batch.is_empty() {
+                        lp.flush_batch(batch, true).await?;
+                    }
                 }
             }
         }
-    }.await;
+    };
+    let overload = async {
+        match ingress {
+            Some(mailbox) => mailbox.wait_for_overload().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let loop_result: io::Result<Option<ControlReply>> = tokio::select! {
+        biased;
+        _ = overload => Err(io::Error::other("Strategy mailbox overflow or expired frame")),
+        outcome = callbacks => outcome,
+    };
 
     let reply = match loop_result {
         Ok(r) => r,
@@ -407,12 +437,21 @@ check_run_epoch(run_epoch,&epoch_gate).map_err(|_|io::Error::other("Strategy mai
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            if attached && let Ok(slot) = backend.live_slot() {
-                slot.ctx.cancel_strategy_orders_on_fault(strategy_id);
-            }
+            let pending = if attached && let Ok(slot) = backend.live_slot() {
+                slot.ctx
+                    .cancel_strategy_orders_on_fault(strategy_id, run_epoch)
+            } else {
+                0
+            };
             detach_live(&backend, attached, strategy_id);
             let _ = lp.host.terminate().await;
-            return Err(e);
+            return if pending == 0 {
+                Err(e)
+            } else {
+                Err(io::Error::other(format!(
+                    "Strategy {strategy_id} generation {run_epoch}: {pending} order(s) awaiting terminal confirmation at fault; {e}"
+                )))
+            };
         }
     };
     let (stop_logs, stopped) = lp.host.stop().await;

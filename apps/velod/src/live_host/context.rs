@@ -140,6 +140,7 @@ impl LiveNodeContext {
         &self,
         bridge: crate::bridge::VeloStrategyBridge,
     ) -> Result<(), CommandError> {
+        self.ensure_fault_cleanup_complete(bridge.strategy_id())?;
         self.controller
             .borrow_mut()
             .create_strategy(bridge, true)

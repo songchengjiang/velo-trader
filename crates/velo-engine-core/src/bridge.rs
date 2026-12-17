@@ -172,6 +172,7 @@ struct StrictOrdered {
     generation: u64,
     revision: Arc<AtomicU64>,
     paused: AtomicBool,
+    changed: Notify,
     queue: Mutex<VecDeque<(std::time::Instant, u64, StepBatch)>>,
     last_version: AtomicU64,
     execution_callbacks: bool,
@@ -184,6 +185,7 @@ impl StrictOrdered {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        self.changed.notify_one();
     }
     fn expired(queue: &VecDeque<(std::time::Instant, u64, StepBatch)>) -> bool {
         queue
@@ -217,6 +219,9 @@ impl StrictOrdered {
         }
         if self.epoch.load(Ordering::Acquire) != self.generation {
             return true;
+        }
+        if queue.is_empty() {
+            self.changed.notify_one();
         }
         queue.push_back((
             std::time::Instant::now(),
@@ -277,6 +282,7 @@ impl MarketMailbox {
     ) -> Arc<Self> {
         let mut mailbox = Self::new(instruments);
         Arc::get_mut(&mut mailbox).unwrap().ordered = Some(StrictOrdered {
+            changed: Notify::new(),
             epoch,
             generation,
             revision,
@@ -298,6 +304,40 @@ impl MarketMailbox {
                 for (queued, _, _) in queue.iter_mut() {
                     *queued = resumed;
                 }
+                ordered.changed.notify_one();
+            }
+        }
+    }
+    /// Independent of the worker request/reply loop. An idle producer must not
+    /// leave an expired queue undetected while a callback is in a cold query.
+    pub async fn wait_for_overload(&self) {
+        let Some(o) = &self.ordered else {
+            return std::future::pending().await;
+        };
+        loop {
+            let next = {
+                let q = o.queue.lock().unwrap();
+                if o.epoch.load(Ordering::Acquire) != o.generation {
+                    return;
+                }
+                if o.paused.load(Ordering::Acquire) {
+                    None
+                } else {
+                    if StrictOrdered::expired(&q) {
+                        o.revoke();
+                        return;
+                    }
+                    q.front()
+                        .map(|(t, _, _)| *t + std::time::Duration::from_secs(1))
+                }
+            };
+            if let Some(deadline) = next {
+                tokio::select! {
+                  _=o.changed.notified()=>{},
+                  _=tokio::time::sleep_until(deadline.into())=>{},
+                }
+            } else {
+                o.changed.notified().await;
             }
         }
     }

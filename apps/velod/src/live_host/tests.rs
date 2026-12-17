@@ -1,3 +1,4 @@
+use nautilus_model::orders::Order;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -584,6 +585,58 @@ fn stateless_execute_kill_switch_halts_freezes_cancels_and_audits() {
     );
 }
 
+fn submit_pending_fixture(
+    ctx: &LiveNodeContext,
+    inst: &InstrumentAny,
+    strategy_id: StrategyId,
+    cid: ClientOrderId,
+) {
+    use nautilus_model::events::{OrderEventAny, OrderSubmitted};
+    let existing = OrderAny::Limit(LimitOrder::new(
+        ctx.trader_id,
+        strategy_id,
+        inst.id(),
+        cid,
+        OrderSide::Buy,
+        Quantity::from("0.01"),
+        Price::from("50000.0"),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        nautilus_core::UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+    ));
+    ctx.cache
+        .borrow_mut()
+        .add_order(existing, None, None, false)
+        .unwrap();
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
+        ctx.trader_id,
+        strategy_id,
+        inst.id(),
+        cid,
+        ctx.account_id,
+        nautilus_core::UUID4::new(),
+        now,
+        now,
+    ));
+    ctx.cache.borrow_mut().update_order(&submitted).unwrap();
+}
 #[test]
 fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
     let _lock = LIVE_NODE_TEST_LOCK
@@ -610,7 +663,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
         host.run_hosted(move |mut ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             ctx.audit_log = audit_log;
-            use nautilus_model::events::{OrderEventAny, OrderSubmitted};
+            use nautilus_model::events::OrderEventAny;
             let inst = velo_replay::default_decoder_for_venue(venue)
                 .unwrap()
                 .instrument()
@@ -618,50 +671,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
             let strategy_id = StrategyId::from("STRAT-NO-HTTP");
             let cid = ClientOrderId::from("O-NO-HTTP-1");
-            let existing = OrderAny::Limit(LimitOrder::new(
-                ctx.trader_id,
-                strategy_id,
-                inst.id(),
-                cid,
-                OrderSide::Buy,
-                Quantity::from("0.01"),
-                Price::from("50000.0"),
-                TimeInForce::Gtc,
-                None,
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                nautilus_core::UUID4::new(),
-                get_atomic_clock_realtime().get_time_ns(),
-            ));
-            ctx.cache
-                .borrow_mut()
-                .add_order(existing, None, None, false)
-                .unwrap();
-
-            let now = get_atomic_clock_realtime().get_time_ns();
-            let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
-                ctx.trader_id,
-                strategy_id,
-                inst.id(),
-                cid,
-                ctx.account_id,
-                nautilus_core::UUID4::new(),
-                now,
-                now,
-            ));
-            ctx.cache.borrow_mut().update_order(&submitted).unwrap();
+            submit_pending_fixture(&ctx, &inst, strategy_id, cid);
             assert_eq!(
                 ctx.cache
                     .borrow()
@@ -742,6 +752,123 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             assert_eq!(done.state, NukeTaskState::CompletedLatched);
             assert!(done.verified_at_ms.is_some());
             assert_eq!(done.canceled_orders[0].status, "canceled");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }));
+}
+
+#[test]
+fn strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_peers() {
+    use nautilus_core::UUID4;
+    use nautilus_model::{
+        events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderUpdated},
+        identifiers::VenueOrderId,
+    };
+    let _lock = LIVE_NODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(LocalSet::new().run_until(async {
+        let venue = HyperliquidAdapter::venue_id();
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-FAULT"),
+            venue,
+            Money::from("10000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let inst = velo_replay::default_decoder_for_venue(venue)
+                .unwrap()
+                .instrument()
+                .clone();
+            ctx.cache.borrow_mut().add_instrument(inst.clone()).unwrap();
+            let id = StrategyId::from("VELO-FAULT-01");
+            let peer = StrategyId::from("VELO-HEALTHY-02");
+            let manual = StrategyId::from(crate::manual_desk::MANUAL_DESK_STRATEGY_ID);
+            let cid = ClientOrderId::from("O-FAULT-01");
+            let other = ClientOrderId::from("O-HEALTHY-02");
+            let desk = ClientOrderId::from("O-MANUAL-03");
+            for (sid, key) in [(id, cid), (peer, other), (manual, desk)] {
+                submit_pending_fixture(&ctx, &inst, sid, key);
+            }
+            assert_eq!(ctx.cancel_strategy_orders_on_fault(id, 7), 1);
+            assert!(ctx.ensure_fault_cleanup_complete(peer).is_ok());
+            assert!(ctx.ensure_fault_cleanup_complete(manual).is_ok());
+            assert_eq!(
+                ctx.ensure_fault_cleanup_complete(id).unwrap_err().code,
+                "strategy_cleanup_pending"
+            );
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let vid = VenueOrderId::from("707");
+            let updated = VenueOrderId::from("708");
+            let accept = |sid, key| {
+                OrderEventAny::Accepted(OrderAccepted::new(
+                    ctx.trader_id,
+                    sid,
+                    inst.id(),
+                    key,
+                    vid,
+                    ctx.account_id,
+                    UUID4::new(),
+                    now,
+                    now,
+                    false,
+                ))
+            };
+            let apply = |ev: OrderEventAny| {
+                ctx.cache.borrow_mut().update_order(&ev).unwrap();
+                ctx.observe_fault_order(&ev);
+            };
+            ctx.observe_fault_order(&accept(peer, cid));
+            assert_eq!(ctx.fault_sent(id, cid), None);
+            apply(accept(id, cid));
+            assert_eq!(ctx.fault_sent(id, cid), Some(vid));
+            apply(OrderEventAny::Updated(OrderUpdated::new(
+                ctx.trader_id,
+                id,
+                inst.id(),
+                cid,
+                Quantity::from("0.01"),
+                UUID4::new(),
+                now,
+                now,
+                false,
+                Some(updated),
+                Some(ctx.account_id),
+                Some(Price::from("50001.0")),
+                None,
+                None,
+                false,
+            )));
+            assert_eq!(ctx.fault_sent(id, cid), Some(updated));
+            assert!(ctx.ensure_fault_cleanup_complete(id).is_err());
+            apply(OrderEventAny::Canceled(OrderCanceled::new(
+                ctx.trader_id,
+                id,
+                inst.id(),
+                cid,
+                UUID4::new(),
+                now,
+                now,
+                false,
+                Some(updated),
+                Some(ctx.account_id),
+                None,
+            )));
+            assert!(ctx.ensure_fault_cleanup_complete(id).is_ok());
+            for (owner, key) in [(peer, other), (manual, desk)] {
+                let cache = ctx.cache.borrow();
+                let open = cache.orders_inflight(None, None, Some(&owner), None, None);
+                assert_eq!(open.len(), 1);
+                assert_eq!(open[0].client_order_id(), key);
+            }
             Ok(())
         })
         .await

@@ -1,6 +1,87 @@
 use std::{collections::BTreeMap, fs};
 use velo_command::strategy_step::{Session, StepReply, StepRequest};
 use velo_ts_runtime::driver::spawn_strategy;
+
+#[tokio::test(flavor = "current_thread")]
+async fn wedged_and_heap_exhausted_workers_do_not_block_a_healthy_strategy() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut workers = Vec::new();
+    for (name, body) in [
+        ("healthy", "ctx.log('alive')"),
+        (
+            "wedged",
+            "ctx.trade.market({side:'BUY',amount:'0.01'}); while(true) {}",
+        ),
+        (
+            "heap",
+            "const sink=[]; while(true){sink.push(new Array(262144).fill('retained'));}",
+        ),
+    ] {
+        let path = tmp.path().join(format!("{name}.ts"));
+        fs::write(
+            &path,
+            format!("export default {{ on_start(ctx) {{ {body} }} }};"),
+        )
+        .unwrap();
+        workers.push(spawn_strategy(&path, None, 8).await.unwrap().driver);
+    }
+    for worker in workers.iter_mut().rev() {
+        worker
+            .send(
+                StepRequest::Start {
+                    session: Session::all("BTC-USD-PERP.HYPERLIQUID".into()),
+                    bar_type: None,
+                    indicator_bars: BTreeMap::new(),
+                    bar_type_table: vec![],
+                    initial_params: BTreeMap::new(),
+                },
+                5,
+                1,
+            )
+            .unwrap();
+    }
+    let mut healthy = workers.remove(0);
+    let reply = timeout(Duration::from_secs(2), healthy.receive())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply,StepReply::StepDone{ref trades,ref logs} if trades.is_empty() && logs==&["alive"])
+    );
+    assert!(matches!(
+        workers[0].exit.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    for (mut worker, reason) in workers.into_iter().zip(["time limit", "heap limit"]) {
+        let reply = timeout(Duration::from_secs(8), worker.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply,StepReply::Failed{ref message} if message.contains(reason)),
+            "{reply:?}"
+        );
+        timeout(Duration::from_secs(2), &mut worker.exit)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    for request in [StepRequest::Stop, StepRequest::FinishStop] {
+        healthy.send(request, 5, 2).unwrap();
+        assert!(matches!(
+            healthy.receive().await.unwrap(),
+            StepReply::StepDone { .. }
+        ));
+    }
+    timeout(Duration::from_secs(2), healthy.exit)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
 #[tokio::test]
 async fn indicator_aliases_are_validated_before_ready() {
     let tmp = tempfile::tempdir().unwrap();

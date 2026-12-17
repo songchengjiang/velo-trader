@@ -125,3 +125,23 @@ async fn invalid_source_fails_startup_on_worker_thread() {
     let res = super::driver::spawn_strategy(file.path(), None, 8).await;
     assert!(res.is_err());
 }
+
+#[tokio::test]
+async fn expired_mailbox_revokes_even_without_new_input_or_a_worker_reply() {
+    use std::{sync::Arc, time::Duration};
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let epoch = Arc::new(AtomicU64::new(13));
+    let inbox = MarketMailbox::strict_ordered(
+        vec![id],
+        epoch.clone(),
+        13,
+        Arc::new(AtomicU64::new(0)),
+        true,
+    );
+    inbox.push_quote(offline_paper_fixture_default_quote(id));
+    tokio::time::timeout(Duration::from_secs(3), inbox.wait_for_overload())
+        .await
+        .unwrap();
+    assert_eq!(epoch.load(Ordering::Acquire), 14);
+    assert!(check_run_epoch(13, &epoch).is_err());
+}

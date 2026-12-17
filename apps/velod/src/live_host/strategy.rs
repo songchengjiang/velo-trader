@@ -179,33 +179,6 @@ impl LiveNodeContext {
         Ok(prepared)
     }
 
-    /// Emergency cleanup: cancels all resting open orders owned by a faulted strategy before detachment.
-    pub fn cancel_strategy_orders_on_fault(&self, strategy_id: StrategyId) {
-        let mut by_inst: HashMap<InstrumentId, Vec<ClientOrderId>> = HashMap::new();
-        for o in self.cache.borrow().orders_open(
-            None,
-            None,
-            Some(&strategy_id),
-            Some(&self.account_id),
-            None,
-        ) {
-            by_inst
-                .entry(o.instrument_id())
-                .or_default()
-                .push(o.client_order_id());
-        }
-        if by_inst.is_empty() {
-            return;
-        }
-        if let Some(mut bridge) =
-            try_get_actor_unchecked::<VeloStrategyBridge>(&strategy_id.inner())
-        {
-            for (inst_id, cids) in by_inst {
-                let _ = bridge.cancel_strategy_orders_ff(inst_id, cids, None);
-            }
-        }
-    }
-
     /// Fire-and-Forget synchronous dispatch for strategy hot-path trades.
     /// Zero `.await`, zero REST fallback, zero disk writes, zero ACK waiting on the hot path.
     pub fn dispatch_strategy_trade_fire_and_forget(
@@ -215,6 +188,7 @@ impl LiveNodeContext {
         instrument: &InstrumentAny,
     ) -> Result<(), CommandError> {
         self.require_running()?;
+        self.ensure_fault_cleanup_complete(strategy_id)?;
         trade.check_target(instrument.id())?;
         let is_submission = !matches!(
             trade,

@@ -86,6 +86,7 @@ fn subscribe_order_audit_and_equity(
         ctx_fill
             .execution_revision
             .set(ctx_fill.execution_revision.get().wrapping_add(1));
+        ctx_fill.observe_fault_order(event);
         match event {
             OrderEventAny::Submitted(e) => {
                 let (side, qty, price) = cache.borrow().order(&e.client_order_id).map_or_else(

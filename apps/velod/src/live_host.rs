@@ -2,6 +2,7 @@
 
 mod builder;
 mod context;
+mod fault_orders;
 mod lifecycle;
 mod manual;
 mod queries;
@@ -109,6 +110,7 @@ pub struct LiveNodeContext {
     state_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
     execution_revision: Rc<std::cell::Cell<u64>>,
     last_reconcile_error: Rc<RefCell<Option<String>>>,
+    fault_orders: Rc<RefCell<fault_orders::FaultOrders>>,
     pub(crate) nuke_state: Rc<crate::nuke_manager::NukeManagerState>,
     initial_reconcile_grace: Duration,
     startup_deadline: Option<Instant>,
