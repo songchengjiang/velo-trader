@@ -519,8 +519,8 @@ fn e2e_backtest_premount_strict_next_frame_same_ms_final_frame_and_queries() {
 
     // Real TS strategy verifying:
     // - Frame 0 consumption (pre-mounted BEFORE streaming, zero missed frames)
-    // - Same-ms strict next-frame fill: Frame 0 (ask 100.0) BUY fills on Frame 1 (same ms T0, ask 101.0!)
-    // - Exit order from PositionOpened fills on Frame 2 (T0+1, bid 102.0)
+    // - A 300 bps BUY at ask 100 skips Frame 1 (same ms) and takes Frame 2 at its 103 cap
+    // - Exit order from PositionOpened fills on Frame 3 (T0+2, bid 104.0)
     // - Final-frame (Frame 3, T0+2) BUY stays buffered and NEVER phantom-fills!
     let strat_path = strat_dir.join("bt_strict.ts");
     fs::write(
@@ -535,8 +535,7 @@ export default VeloStrategy({
     seenQuotes++;
     ctx.log(`quote#${seenQuotes} ask=${quote.ask_price} bid=${quote.bid_price}`);
     if (seenQuotes === 1) {
-      // Frame 0: must NOT fill at 100.0; must fill on Frame 1 (same ms!) at 101.0
-      void ctx.trade.market({ side: "BUY", amount: "0.01000" });
+      void ctx.trade.market({ side: "BUY", amount: "0.01000", slippage_bps: 300 });
     } else if (seenQuotes === 4) {
       // Final Frame (Frame 3): must remain pending_unsubmitted_commands == 1 (NO phantom fill!)
       void ctx.trade.market({ side: "BUY", amount: "0.01000" });
@@ -1624,7 +1623,8 @@ export default VeloStrategy({
       } else {
         goodFills++;
         if (goodFills === 2) {
-          depCid = ctx.trade.market({ side: "BUY", amount: "0.03000" });
+          // The fixture jumps from ask 101 to 102 before this order is released.
+          depCid = ctx.trade.market({ side: "BUY", amount: "0.03000", slippage_bps: 100 });
         }
       }
     } else if (ev.type === "OrderDenied") {
@@ -2226,7 +2226,7 @@ export default VeloStrategy({
     if (ind.seq === 1) {
       ctx.trade.batch({
         orders: [
-          { kind: "market", side: "BUY", amount: "0.01000" },
+          { kind: "market", side: "BUY", amount: "0.01000", slippage_bps: 100 },
           { kind: "limit", side: "BUY", amount: "0.01000", price: "105.0", tif: "gtc" },
         ],
       });

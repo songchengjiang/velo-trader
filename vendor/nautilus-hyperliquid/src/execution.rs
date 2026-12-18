@@ -289,38 +289,56 @@ impl HyperliquidExecutionClient {
             request.size = base_size;
         }
 
-        // Market orders need a limit price derived from the cached quote,
-        // leaving the conversion's zero placeholder when none is cached.
-        if order.order_type() == OrderType::Market {
-            let instrument_id = order.instrument_id();
-            let cache = self.core.cache();
+        self.apply_market_price(
+            order,
+            &mut request,
+            price_decimals,
+            slippage_bps,
+            limit_price_cap,
+        );
+        Ok(request)
+    }
 
-            if let Some(quote) = cache.quote(&instrument_id) {
-                let is_buy = order.order_side() == OrderSide::Buy;
-                request.price = derive_market_order_price(
-                    quote,
-                    is_buy,
-                    price_decimals.unwrap_or(2),
-                    slippage_bps,
-                );
-            }
+    fn apply_market_price(
+        &self,
+        order: &OrderAny,
+        request: &mut HyperliquidExchangePlaceOrderRequest,
+        price_decimals: Option<u8>,
+        slippage_bps: u32,
+        approved: Option<Decimal>,
+    ) {
+        if order.order_type() == OrderType::Market
+            && let Some(quote) = self.core.cache().quote(&order.instrument_id())
+        {
+            request.price = derive_market_order_price(
+                quote,
+                request.is_buy,
+                price_decimals.unwrap_or(2),
+                slippage_bps,
+            );
         }
 
-        // Enforce risk-approved BUY outbound limit price ceiling so quote drift or slippage
-        // widening never signs a price above the exposure budget approved by RiskAdmissionGate.
-        if let Some(cap) = limit_price_cap
-            && order.order_side() == OrderSide::Buy
+        // The admitted price can come from a fresher L2 book. A separate BBO
+        // cache may only tighten that bound, never widen it on either side.
+        if let Some(bound) = approved
             && matches!(
                 order.order_type(),
                 OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
             )
-            && !request.price.is_zero()
-            && request.price > cap
         {
-            request.price = cap.normalize();
+            request.price = Self::bounded_market_price(request.price, request.is_buy, bound);
         }
+    }
 
-        Ok(request)
+    fn bounded_market_price(price: Decimal, is_buy: bool, bound: Decimal) -> Decimal {
+        if price.is_zero() {
+            bound
+        } else if is_buy {
+            price.min(bound)
+        } else {
+            price.max(bound)
+        }
+        .normalize()
     }
 
     // Hyperliquid accepts only base-denominated sizes on the wire, so a quote
@@ -1853,44 +1871,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
-        if order.order_type() == OrderType::Market {
-            let instrument_id = order.instrument_id();
-            let cache = self.core.cache();
-            match cache.quote(&instrument_id) {
-                Some(quote) => {
-                    let is_buy = order.order_side() == OrderSide::Buy;
-                    hyperliquid_order.price = derive_market_order_price(
-                        quote,
-                        is_buy,
-                        price_decimals.unwrap_or(2),
-                        slippage_bps,
-                    );
+        self.apply_market_price(
+            &order,
+            &mut hyperliquid_order,
+            price_decimals,
+            slippage_bps,
+            Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id()),
+        );
+        if order.order_type() == OrderType::Market && hyperliquid_order.price.is_zero() {
+            self.emitter.emit_order_denied(
+                &order,
+                &OrderDeniedReason::MarketPriceUnavailable {
+                    order_type: order.order_type(),
+                    instrument_id: order.instrument_id(),
                 }
-                None => {
-                    self.emitter.emit_order_denied(
-                        &order,
-                        &OrderDeniedReason::MarketPriceUnavailable {
-                            order_type: order.order_type(),
-                            instrument_id,
-                        }
-                        .to_string(),
-                    );
-                    return Ok(());
-                }
-            }
-        }
-
-        if let Some(cap) =
-            Self::resolve_order_limit_price_cap(cmd.params.as_ref(), order.client_order_id())
-            && order.order_side() == OrderSide::Buy
-            && matches!(
-                order.order_type(),
-                OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
-            )
-            && !hyperliquid_order.price.is_zero()
-            && hyperliquid_order.price > cap
-        {
-            hyperliquid_order.price = cap.normalize();
+                .to_string(),
+            );
+            return Ok(());
         }
 
         log::debug!(
@@ -2033,21 +2030,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         );
                         continue;
                     }
-                    // Deny MARKET orders without a cached quote, matching
-                    // the single-order path.
-                    if order.order_type() == OrderType::Market {
-                        let instrument_id = order.instrument_id();
-                        if self.core.cache().quote(&instrument_id).is_none() {
-                            self.emitter.emit_order_denied(
-                                order,
-                                &OrderDeniedReason::MarketPriceUnavailable {
-                                    order_type: order.order_type(),
-                                    instrument_id,
-                                }
-                                .to_string(),
-                            );
-                            continue;
-                        }
+                    if order.order_type() == OrderType::Market && request.price.is_zero() {
+                        self.emitter.emit_order_denied(
+                            order,
+                            &OrderDeniedReason::MarketPriceUnavailable {
+                                order_type: order.order_type(),
+                                instrument_id: order.instrument_id(),
+                            }
+                            .to_string(),
+                        );
+                        continue;
                     }
 
                     hyperliquid_orders.push(request);
@@ -7041,6 +7033,29 @@ mod tests {
     const BOOTSTRAP_DELAY: DurationNanos = DurationNanos::from_secs(60);
 
     #[rstest]
+    #[case(false, 49_495, 49_995, 49_995)]
+    #[case(false, 50_010, 49_995, 50_010)]
+    #[case(true, 50_505, 50_005, 50_005)]
+    #[case(true, 49_999, 50_005, 49_999)]
+    #[case(false, 0, 49_995, 49_995)]
+    #[case(true, 0, 50_005, 50_005)]
+    fn market_price_never_widens_admitted_limit(
+        #[case] is_buy: bool,
+        #[case] derived: i64,
+        #[case] approved: i64,
+        #[case] expected: i64,
+    ) {
+        assert_eq!(
+            HyperliquidExecutionClient::bounded_market_price(
+                Decimal::from(derived),
+                is_buy,
+                Decimal::from(approved),
+            ),
+            Decimal::from(expected)
+        );
+    }
+
+    #[rstest]
     #[case::disconnect(false)]
     #[case::stop(true)]
     #[tokio::test]
@@ -8032,13 +8047,22 @@ mod tests {
     }
 
     fn limit_order_with_flags(id: &str, quote_quantity: bool, post_only: bool) -> OrderAny {
+        limit_order_for_size(id, quote_quantity, post_only, Quantity::from("0.0001"))
+    }
+
+    fn limit_order_for_size(
+        id: &str,
+        quote_quantity: bool,
+        post_only: bool,
+        quantity: Quantity,
+    ) -> OrderAny {
         OrderAny::Limit(LimitOrder::new(
             TraderId::from("TESTER-001"),
             StrategyId::from("S-001"),
             InstrumentId::from(TEST_INSTRUMENT_ID),
             ClientOrderId::from(id),
             OrderSide::Buy,
-            Quantity::from("0.0001"),
+            quantity,
             Price::from("56730.0"),
             TimeInForce::Gtc,
             None,
@@ -8673,38 +8697,10 @@ mod tests {
         assert_eq!(order.leaves_qty(), target);
     }
 
-    #[rstest]
-    #[case::fill_before_status(2, None, "0.00005")]
-    #[case::status_before_fill(0, None, "0.00005")]
-    #[case::status_between_fills(1, None, "0.00005")]
-    #[case::dispatch_fill_evidence(2, None, "0")]
-    #[case::post_before_fill(0, Some(true), "0.00005")]
-    #[case::post_after_fill(2, Some(true), "0")]
-    #[case::post_success_before_fill(0, Some(false), "0.00005")]
-    #[case::post_success_after_fill(2, Some(false), "0.00005")]
-    #[tokio::test]
-    async fn test_partial_fill_rejection_preserves_order_and_position(
-        #[case] fills_before_status: usize,
-        #[case] post_rejection: Option<bool>,
-        #[case] report_filled_qty: &str,
-    ) {
-        let ws_client = make_ws_client();
-        let http_client = make_http_client();
-        let (emitter, mut rx) = test_emitter();
-        let state = Arc::new(WsDispatchState::new());
-        let cid = ClientOrderId::new("O-PARTIAL-REJECTION");
-        let order = limit_order_with_flags(cid.as_str(), false, false);
-        let context = OrderContext::from(&order);
-        state.register_context(context);
-        if post_rejection.is_some() {
-            state.mark_submission_pending(cid);
-        }
-
-        ws_client.cache_cloid_mapping(cloid_for(cid.as_str()), cid);
-
+    fn fill_test_cache(order: &OrderAny) -> Rc<RefCell<Cache>> {
         let instrument = InstrumentAny::CryptoPerpetual(
             CryptoPerpetual::builder()
-                .instrument_id(context.identity.instrument_id)
+                .instrument_id(order.instrument_id())
                 .raw_symbol("BTC".into())
                 .base_currency(Currency::BTC())
                 .quote_currency(Currency::USD())
@@ -8743,6 +8739,38 @@ mod tests {
         );
         let account = AccountAny::Margin(MarginAccount::new(account_state, true));
         cache.borrow_mut().add_account(account).unwrap();
+        cache
+    }
+
+    #[rstest]
+    #[case::fill_before_status(2, None, "0.00005")]
+    #[case::status_before_fill(0, None, "0.00005")]
+    #[case::status_between_fills(1, None, "0.00005")]
+    #[case::dispatch_fill_evidence(2, None, "0")]
+    #[case::post_before_fill(0, Some(true), "0.00005")]
+    #[case::post_after_fill(2, Some(true), "0")]
+    #[case::post_success_before_fill(0, Some(false), "0.00005")]
+    #[case::post_success_after_fill(2, Some(false), "0.00005")]
+    #[tokio::test]
+    async fn test_partial_fill_rejection_preserves_order_and_position(
+        #[case] fills_before_status: usize,
+        #[case] post_rejection: Option<bool>,
+        #[case] report_filled_qty: &str,
+    ) {
+        let ws_client = make_ws_client();
+        let http_client = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = Arc::new(WsDispatchState::new());
+        let cid = ClientOrderId::new("O-PARTIAL-REJECTION");
+        let order = limit_order_with_flags(cid.as_str(), false, false);
+        let context = OrderContext::from(&order);
+        state.register_context(context);
+        if post_rejection.is_some() {
+            state.mark_submission_pending(cid);
+        }
+
+        ws_client.cache_cloid_mapping(cloid_for(cid.as_str()), cid);
+        let cache = fill_test_cache(&order);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
         let mut fills = Vec::new();
@@ -9787,6 +9815,159 @@ mod tests {
         next.hold.as_mut().unwrap().confirmed = true;
         drop(next);
         assert!(gates.acquire_order_guard(true).is_ok());
+    }
+
+    #[rstest]
+    #[case::replacement_filled(true)]
+    #[case::amend_rejected(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_cancel_replace_trade_before_cancel_and_accept(#[case] replaced: bool) {
+        use nautilus_execution::engine::config::ExecutionEngineConfig;
+        use nautilus_model::{
+            enums::PositionSide,
+            reports::{ExecutionMassStatus, PositionStatusReport},
+        };
+
+        let (ws, http) = (make_ws_client(), make_http_client());
+        let (emitter, mut rx) = test_emitter();
+        let gates = super::HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let connection = gates.connection.state().generation;
+        gates.confirm_account_snapshot(connection);
+        let state = WsDispatchState::with_gates(gates.clone());
+        let cid = ClientOrderId::from("O-TRADE-BEFORE-CANCEL");
+        let mut context = test_context(cid);
+        context.quantity = Quantity::from("0.02000");
+        state.register_context(context);
+        let old = VenueOrderId::new("100");
+        state.record_venue_order_id(cid, old);
+        let target = Quantity::from("0.01000");
+        let mut request = limit_request(target.as_decimal());
+        request.cloid = Some(Cloid::from_client_order_id(cid));
+        let generation = state.register_modify(cid, old, target, None, Some(request));
+        let dispatch = |report| {
+            handle_execution_report(report, &state, &emitter, &ws, &http, UnixNanos::default()).1
+        };
+        let queued = gates.acquire_order_guard(true).unwrap();
+        let mut first =
+            make_fill_report_with_qty(Some(cid.as_str()), "100", "OLD", Quantity::from("0.00165"));
+        first.commission = Money::from("0.04 USD");
+        assert!(dispatch(ExecutionReport::Fill(first.clone())).is_none());
+        assert!(queued.check().is_err());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+        if !replaced {
+            state.clear_modify_generation(&cid, generation);
+            state.wait_for_corrections().await;
+            assert!(state.take_corrective(&cid).is_none());
+            assert!(gates.acquire_order_guard(true).is_ok());
+            return;
+        }
+        let mut canceled = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "100",
+            OrderStatus::Canceled,
+            context.quantity,
+        );
+        canceled.filled_qty = first.last_qty;
+        assert!(dispatch(ExecutionReport::Order(canceled)).is_none());
+        let revision = gates.private_revision();
+        let mut second = make_fill_report_with_qty(Some(cid.as_str()), "101", "NEW", target);
+        second.commission = Money::from("0.25 USD");
+        for report in [&second, &first, &second] {
+            assert!(dispatch(ExecutionReport::Fill(report.clone())).is_none());
+        }
+        let events = drain_events(&mut rx);
+        let [
+            ExecutionEvent::Order(OrderEventAny::Accepted(_)),
+            ExecutionEvent::Order(OrderEventAny::Filled(a)),
+            ExecutionEvent::Order(OrderEventAny::Updated(update)),
+            ExecutionEvent::Order(OrderEventAny::Filled(b)),
+        ] = events.as_slice()
+        else {
+            panic!("expected distinct trades around the replacement: {events:?}");
+        };
+        assert_eq!(update.quantity, target);
+        assert_eq!(a.last_qty + b.last_qty, Quantity::from("0.01165"));
+        assert_eq!((a.trade_id, b.trade_id), (first.trade_id, second.trade_id));
+        assert_eq!(a.commission, Some(first.commission));
+        assert_eq!(b.commission, Some(second.commission));
+        assert!(state.filled_orders.contains(&cid));
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(!gates.confirm_account_snapshot_if_current(connection, revision));
+        assert!(gates.acquire_order_guard(true).is_err());
+
+        let cache = fill_test_cache(&limit_order_for_size(
+            cid.as_str(),
+            false,
+            false,
+            context.quantity,
+        ));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let config = ExecutionEngineConfig {
+            allow_overfills: true,
+            ..Default::default()
+        };
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), Some(config));
+        let revision = gates.private_revision();
+        let mut mass = ExecutionMassStatus::new(
+            *HYPERLIQUID_CLIENT_ID,
+            first.account_id,
+            *HYPERLIQUID_VENUE,
+            UnixNanos::default(),
+            None,
+        );
+        let check = |mass: &ExecutionMassStatus| {
+            gates.check_overfilled_positions(&cache.borrow(), mass, revision)
+        };
+        assert!(check(&mass).is_err(), "trade is still in the engine queue");
+        for event in events {
+            let ExecutionEvent::Order(event) = event else {
+                unreachable!()
+            };
+            engine.process(&event);
+        }
+        let total = Quantity::from("0.01165");
+        {
+            let cache = cache.borrow();
+            let order = cache.order(&cid).unwrap();
+            assert_eq!(order.filled_qty(), total);
+            assert_eq!(order.overfill_qty(), first.last_qty);
+            assert_eq!(order.leaves_qty().as_decimal(), Decimal::ZERO);
+            let positions = cache.positions(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, total);
+            assert_eq!(positions[0].commissions(), vec![Money::from("0.29 USD")]);
+        }
+        assert!(check(&mass).is_err(), "stale flat snapshot");
+        assert!(!gates.confirm_account_snapshot_if_current(connection, revision));
+        let position = |id| {
+            PositionStatusReport::new(
+                first.account_id,
+                id,
+                PositionSide::Long,
+                total,
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+                None,
+                None,
+            )
+        };
+        mass.add_position_reports(vec![position(InstrumentId::from(
+            "ETH-USD-PERP.HYPERLIQUID",
+        ))]);
+        assert!(check(&mass).is_err(), "same size on the wrong instrument");
+        mass.add_position_reports(vec![position(first.instrument_id)]);
+        mass.account_id = AccountId::from("HYPERLIQUID-OTHER");
+        assert!(check(&mass).is_err());
+        mass.account_id = first.account_id;
+        check(&mass).unwrap();
+        gates.confirm_account_snapshot(connection);
+        assert!(gates.acquire_order_guard(true).is_ok());
+        assert!(queued.check().is_err());
     }
 
     #[derive(Debug, PartialEq, Eq)]

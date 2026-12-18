@@ -3,6 +3,7 @@
 //! Kept in `velo-engine-core` so order planning and smart-order planning remain strictly
 //! decoupled from live exchange adapters (`velo-venues` / `nautilus-hyperliquid`).
 
+use nautilus_core::Params;
 use rust_decimal::Decimal;
 
 /// Default market-order slippage buffer (in bps) matching live execution client defaults.
@@ -17,10 +18,19 @@ pub const PARAMS_GROUPING: &str = "grouping";
 /// Optional per-order market slippage map (`{ "<client_order_id>": <bps> }`) for `SubmitOrderList`.
 pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client_order_id";
 
-/// Optional per-order maximum outbound BUY limit price cap (`{ "<client_order_id>": "<decimal>" }`)
-/// approved by the risk gate so signed wire prices for market / stop-market / take-profit-market
-/// orders can never exceed their risk-approved exposure budget even if quotes move before signing.
+/// Approved BUY ceiling or SELL floor per market leg (`{ "<client_order_id>": "<decimal>" }`).
+/// Execution may tighten this price but must never widen it after admission.
 pub const PARAMS_ORDER_LIMIT_PRICE_CAP: &str = "velo_order_limit_price_cap";
+
+pub(crate) fn approved_order_price(params: Option<&Params>, cid: &str) -> Option<Decimal> {
+    let value = params?.get(PARAMS_ORDER_LIMIT_PRICE_CAP)?;
+    let price = value
+        .as_str()
+        .or_else(|| value.as_object()?.get(cid)?.as_str())?;
+    Decimal::from_str_exact(price)
+        .ok()
+        .filter(|p| *p > Decimal::ZERO)
+}
 
 /// Optional order expiration timestamp in epoch milliseconds (`expiresAfter`).
 pub const PARAMS_EXPIRES_AFTER_MS: &str = "velo_expires_after_ms";

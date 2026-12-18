@@ -2,6 +2,154 @@ use super::market_fixture::{opt, setup, write_stream};
 use super::*;
 
 #[test]
+fn all_owned_cancel_follows_the_resting_market_when_the_primary_goes_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let btc = write_stream(root, "trades", &[60000], &[]);
+    let eth = write_stream(root, "quotes", &[60000, 60200, 60400, 60600, 60800], &[]);
+    let instrument = |asset: &str, shard: Value| {
+        json!({
+            "instrument_id": format!("{asset}-USD-PERP.HYPERLIQUID"), "aliases": [asset],
+            "specs": [{"version": 1, "from": 0, "to": 360000, "szDecimals": 5}],
+            "shards": [shard]
+        })
+    };
+    fs::write(
+        root.join("catalog.json"),
+        json!({"version": 1, "instruments": [instrument("BTC", btc), instrument("ETH", eth)]})
+            .to_string(),
+    )
+    .unwrap();
+    let strategy = root.join("alpha.ts");
+    fs::write(
+        &strategy,
+        r#"
+        let n = 0;
+        export default {
+            roles: [
+                { name:"a", permission:"trade", inputs:["trade"] },
+                { name:"b", permission:"trade", inputs:["quote"] }
+            ],
+            on_quote(ctx, q) {
+                if (q.instrument_id !== ctx.roles.b) return;
+                if (++n === 1)
+                    ctx.trade.limit({instrument:"b", side:"SELL", price:"50035", amount:"0.01", tif:"gtc"});
+                if (n === 3) ctx.trade.cancelAll({all_owned:true});
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    // ETH moves through 50035 on its fifth quote. The cancel must be released
+    // on quote four even though BTC has had no update since the first quote.
+    let result = run_headless_backtest_json(&[
+        "--data-dir",
+        root.to_str().unwrap(),
+        "--strategy",
+        strategy.to_str().unwrap(),
+        "--bind",
+        "a=BTC,b=ETH",
+        "--from",
+        "59000",
+        "--to",
+        "62000",
+        "--chunk-frames",
+        "1",
+    ]);
+    assert_eq!(result["summary"]["cancel_count"], 1, "{result}");
+    assert_eq!(result["summary"]["fill_count"], 0, "{result}");
+    assert_eq!(result["summary"]["pending_unsubmitted_commands"], 0);
+}
+
+#[test]
+fn delayed_signal_bar_reaches_the_strategy_without_repricing_the_portfolio() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |visible: Option<i64>| {
+        let mut shards = vec![write_stream(
+            root,
+            "bars",
+            &[60000, 120000, 180000, 240000, 300000],
+            &[60200, 120200, 180200, 240200, 300200],
+        )];
+        if let Some(ts) = visible {
+            shards.push(write_stream(root, "bars", &[180000], &[ts]));
+        }
+        setup(
+            root,
+            &shards,
+            r#"
+            let sent = false;
+            export default {
+                on_bar(ctx, bar) {
+                    if (bar.bar_type.includes("-3-MINUTE-")) ctx.log("signal");
+                    else if (!sent) {
+                        sent = true;
+                        ctx.trade.market({side:"BUY", amount:"0.01"});
+                    }
+                }
+            };
+        "#,
+        );
+        let file = root.join("run.json");
+        let args = ["--manifest", file.to_str().unwrap(), "--chunk-frames", "1"];
+        run_headless_backtest_json(&args)
+    };
+    let baseline = run(None);
+    assert_eq!(baseline["summary"]["unrealized_pnl"], "0.3", "{baseline}");
+    for ts in [180300, 310000] {
+        let result = run(Some(ts));
+        assert_eq!(result["strategies"][0]["bars_processed"], 6, "{result}");
+        assert_eq!(result["strategies"][0]["recent_logs"], json!(["signal"]));
+        assert_eq!(result["ledger"], baseline["ledger"]);
+        for metric in ["unrealized_pnl", "final_equity", "max_drawdown"] {
+            assert_eq!(
+                result["summary"][metric], baseline["summary"][metric],
+                "{metric} at {ts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn market_batch_enforces_each_ioc_price_before_matching_the_next_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stream = write_stream(
+        root,
+        "bars",
+        &[60000, 120000, 180000, 240000, 300000],
+        &[60200, 120200, 180200, 240200, 300200],
+    );
+    setup(
+        root,
+        &[stream],
+        r#"
+        let sent = false;
+        export default {
+            on_bar(ctx) {
+                if (sent) return;
+                sent = true;
+                ctx.trade.batch({orders:[
+                    {kind:"market", side:"BUY", amount:"0.01", slippage_bps:1},
+                    {kind:"market", side:"BUY", amount:"0.02", slippage_bps:150}
+                ]});
+            }
+        };
+    "#,
+    );
+    let file = root.join("run.json");
+    let run = run_headless_backtest_json(&["--manifest", file.to_str().unwrap()]);
+    // Decision price 50000. At 50010 the 50005 leg cancels and only the
+    // 50750 leg takes liquidity, at the available price rather than its cap.
+    assert_eq!(run["summary"]["cancel_count"], 1, "{run}");
+    assert_eq!(run["summary"]["taker_fills"], 1, "{run}");
+    assert_eq!(run["summary"]["maker_fills"], 0);
+    assert_eq!(run["summary"]["turnover_notional"], "1000.2");
+    assert_eq!(run["summary"]["pending_unsubmitted_commands"], 0);
+}
+
+#[test]
 fn native_execution_waits_for_the_next_eligible_bar_trade_or_quote_in_run_and_opt() {
     for (source, hook, expected_ms, expected_price) in [
         ("bars", "bar", 120200u64, 50010.0),

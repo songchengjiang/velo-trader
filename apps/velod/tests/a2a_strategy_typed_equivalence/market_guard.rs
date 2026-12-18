@@ -1,7 +1,17 @@
 use super::*;
 #[test]
-fn queued_openings_keep_the_admitted_market_and_quote_deadline() {
-    for expire in [false, true] {
+fn queued_openings_keep_the_admitted_account_market_and_quote_deadline() {
+    #[derive(Clone, Copy)]
+    enum Invalidation {
+        MarketReconnect,
+        QuoteExpiry,
+        AccountResume,
+    }
+    for cause in [
+        Invalidation::MarketReconnect,
+        Invalidation::QuoteExpiry,
+        Invalidation::AccountResume,
+    ] {
         run_isolated_local_test(move || async move {
             let (host, _dir, http, ws, state) =
                 mock_host(None, false, None, None, false, BookFeedMode::Compact).await;
@@ -63,18 +73,24 @@ fn queued_openings_keep_the_admitted_market_and_quote_deadline() {
                 };
                 let before = state.next_oid.load(Ordering::SeqCst);
 
-                if expire {
+                if matches!(cause, Invalidation::QuoteExpiry) {
                     ctx.risk_gate()
                         .set_price_freshness_budget(Some(Duration::from_millis(100)));
                 }
                 // Keep the single-threaded dispatcher from polling the queued command.
                 ctx.dispatch_strategy_trade_fire_and_forget(sid, &order, &btc)
                     .unwrap();
-                if expire {
-                    std::thread::sleep(Duration::from_millis(150));
-                } else {
-                    gate.close();
-                    gate.open(gate.state().generation);
+                match cause {
+                    Invalidation::QuoteExpiry => std::thread::sleep(Duration::from_millis(150)),
+                    Invalidation::MarketReconnect => {
+                        gate.close();
+                        gate.open(gate.state().generation);
+                    }
+                    Invalidation::AccountResume => {
+                        let risk = ctx.risk_gate();
+                        risk.set_paused(true, Some(&ctx.risk_engine)).unwrap();
+                        risk.set_paused(false, Some(&ctx.risk_engine)).unwrap();
+                    }
                 }
                 timeout(Duration::from_secs(4), async {
                     loop {

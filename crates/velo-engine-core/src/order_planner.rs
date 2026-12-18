@@ -566,16 +566,14 @@ impl OrderPlanner {
                     if let Some(bps) = slippage_bps {
                         slippage_by_cid.insert(cid.to_string(), json!(*bps));
                     }
-                    let (budget_ntl, buy_cap) = market_budget_notional_and_cap(
+                    let (budget_ntl, bound) = market_budget_notional_and_cap(
                         ctx.instrument,
                         *side,
                         qty,
                         ref_px,
                         *slippage_bps,
                     );
-                    if let Some(cap) = buy_cap {
-                        limit_cap_by_cid.insert(cid.to_string(), json!(cap.to_string()));
-                    }
+                    limit_cap_by_cid.insert(cid.to_string(), json!(bound.to_string()));
                     let order =
                         make_market_order(ctx, cid, *side, qty, *reduce_only, Some(order_list_id));
                     risk.push(risk_for(&order, ref_px, budget_ntl, false));
@@ -638,12 +636,16 @@ impl OrderPlanner {
             }
         }
 
-        Self::validate_strategy_reductions(
-            ctx.open_position_qty,
-            risk.iter()
-                .filter(|r| r.reduce_only)
-                .map(|r| (r.side, r.quantity)),
-        )?;
+        // An ordinary leg can fill before the independent reduce-only legs.
+        // Opposite-side orders cannot be relied upon to replenish the position.
+        if let Some(exit) = risk.iter().find(|r| r.reduce_only) {
+            Self::validate_strategy_reductions(
+                ctx.open_position_qty,
+                risk.iter()
+                    .filter(|r| r.reduce_only || r.side == exit.side)
+                    .map(|r| (r.side, r.quantity)),
+            )?;
+        }
         let mut params_obj = Map::new();
         params_obj.insert(PARAMS_GROUPING.to_owned(), json!("na"));
         if !slippage_by_cid.is_empty() {
@@ -679,7 +681,7 @@ impl OrderPlanner {
         let ref_px = reference_market_price(ctx, side)?;
         let qty = resolve_amount(ctx, amount, ref_px, reduce_only)?;
         let cid = resolve_client_order_id(opts.explicit_cid, "MKT")?;
-        let (budget_ntl, buy_cap) =
+        let (budget_ntl, bound) =
             market_budget_notional_and_cap(ctx.instrument, side, qty, ref_px, slippage_bps);
 
         let mut params_obj = Map::new();
@@ -687,18 +689,14 @@ impl OrderPlanner {
             params_obj.insert("market_order_slippage_bps".to_owned(), json!(bps));
         }
         let mut cap_map = Map::new();
-        if let Some(cap) = buy_cap {
-            cap_map.insert(cid.to_string(), json!(cap.to_string()));
-        }
+        cap_map.insert(cid.to_string(), json!(bound.to_string()));
         attach_ttl(&mut params_obj, ctx.ts_init, opts.ttl_ms);
 
         if opts.sl.is_none() && opts.tp.is_none() {
-            if !cap_map.is_empty() {
-                params_obj.insert(
-                    PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
-                    Value::Object(cap_map),
-                );
-            }
+            params_obj.insert(
+                PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
+                Value::Object(cap_map),
+            );
             let order = make_market_order(ctx, cid, side, qty, reduce_only, None);
             let risk = vec![risk_for(&order, ref_px, budget_ntl, false)];
             return Ok(PlannedSubmission::Single {
@@ -714,12 +712,10 @@ impl OrderPlanner {
             opts,
             &mut cap_map,
         )?;
-        if !cap_map.is_empty() {
-            params_obj.insert(
-                PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
-                Value::Object(cap_map),
-            );
-        }
+        params_obj.insert(
+            PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
+            Value::Object(cap_map),
+        );
         let entry = OrderAny::Market(MarketOrder::new(
             ctx.trader_id,
             ctx.strategy_id,
@@ -937,9 +933,13 @@ impl OrderPlanner {
         };
         let qty = normalize_qty(ctx.instrument, target_base)?;
         let cid = resolve_client_order_id(explicit_cid, "CLS")?;
-        let (budget_ntl, _) =
+        let (budget_ntl, bound) =
             market_budget_notional_and_cap(ctx.instrument, close_side, qty, ref_px, None);
         let mut params_obj = Map::new();
+        params_obj.insert(
+            PARAMS_ORDER_LIMIT_PRICE_CAP.to_owned(),
+            json!({cid.to_string(): bound.to_string()}),
+        );
         attach_ttl(&mut params_obj, ctx.ts_init, ttl_ms);
         let order = make_market_order(ctx, cid, close_side, qty, true, None);
         let risk = vec![risk_for(&order, ref_px, budget_ntl, false)];
@@ -1513,7 +1513,7 @@ fn market_budget_notional_and_cap(
     qty: Quantity,
     ref_price: Price,
     slippage_bps: Option<u32>,
-) -> (Decimal, Option<Decimal>) {
+) -> (Decimal, Decimal) {
     let bps = slippage_bps.unwrap_or(DEFAULT_MARKET_ORDER_SLIPPAGE_BPS);
     let is_buy = side == OrderSide::Buy;
     let derived = derive_market_order_limit_price(
@@ -1521,8 +1521,10 @@ fn market_budget_notional_and_cap(
         is_buy,
         instrument.price_precision(),
         bps,
-    );
-    (qty.as_decimal() * derived, is_buy.then_some(derived))
+    )
+    // At 10,000 bps SELL, the lowest executable price is still one tick.
+    .max(instrument.price_increment().as_decimal());
+    (qty.as_decimal() * derived, derived)
 }
 
 fn trigger_notional_and_cap(
@@ -1539,9 +1541,7 @@ fn trigger_notional_and_cap(
         None => {
             let (ntl, cap) =
                 market_budget_notional_and_cap(instrument, side, qty, trigger_px, None);
-            if let Some(c) = cap {
-                cap_map.insert(cid.to_string(), json!(c.to_string()));
-            }
+            cap_map.insert(cid.to_string(), json!(cap.to_string()));
             (ntl, trigger_px)
         }
     }
@@ -1671,6 +1671,22 @@ mod tests {
             reduce_only: true,
         };
         OrderPlanner::plan_batch(&[leg("50%"), leg("250$")], &ctx).unwrap();
+        let ordinary = |side, amount: &str| StrategyBatchOrder::Market {
+            side,
+            amount: amount.into(),
+            slippage_bps: None,
+            reduce_only: false,
+        };
+        let sell = ordinary(OrderSide::Sell, "0.006");
+        for legs in [[sell.clone(), leg("100%")], [leg("100%"), sell.clone()]] {
+            assert_eq!(
+                OrderPlanner::plan_batch(&legs, &ctx).unwrap_err().code,
+                "invalid_input"
+            );
+        }
+        OrderPlanner::plan_batch(&[leg("40%"), sell.clone()], &ctx).unwrap();
+        OrderPlanner::plan_batch(&[ordinary(OrderSide::Buy, "0.006"), leg("100%")], &ctx).unwrap();
+        OrderPlanner::plan_batch(&[sell.clone(), sell], &ctx).unwrap();
         assert_eq!(
             OrderPlanner::plan_batch(&[leg("50%"), leg("0.006")], &ctx)
                 .unwrap_err()
@@ -1760,14 +1776,29 @@ mod tests {
         assert_eq!(order.order_side(), OrderSide::Buy);
         assert!(!risk[0].is_resting_limit);
 
+        let sell_cmd = Command::parse_repl("market sell 0.01 --slippage-bps 1").unwrap();
+        let PlannedSubmission::Single { order, params, .. } =
+            OrderPlanner::plan_command(&sell_cmd, &ctx).unwrap()
+        else {
+            panic!("expected single sell");
+        };
+        assert_eq!(
+            crate::params::approved_order_price(params.as_ref(), order.client_order_id().as_str()),
+            Some(Decimal::from(49_995))
+        );
+
         let close_cmd = Command::parse_repl("close 50%").unwrap();
-        let PlannedSubmission::Single { order, .. } =
+        let PlannedSubmission::Single { order, params, .. } =
             OrderPlanner::plan_command(&close_cmd, &ctx).unwrap()
         else {
             panic!("expected single close");
         };
         assert!(order.is_reduce_only());
         assert_eq!(order.order_side(), OrderSide::Sell);
+        assert_eq!(
+            crate::params::approved_order_price(params.as_ref(), order.client_order_id().as_str()),
+            Some(Decimal::from(49_750))
+        );
         assert_eq!(
             order.quantity().as_decimal(),
             Decimal::from_str_exact("0.25").unwrap()

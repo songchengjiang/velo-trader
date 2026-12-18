@@ -108,6 +108,11 @@ impl ReplayDriver {
         let mut ready = Vec::new();
         for cmd in commands {
             let id = match unleased(&cmd) {
+                // A strategy-wide cancellation needs no price from the primary.
+                BufferedStrategyCommand::CancelAllOwnedOrders => {
+                    ready.push(cmd);
+                    continue;
+                }
                 BufferedStrategyCommand::SubmitOrder { order, .. } => order.instrument_id(),
                 BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders
                     .first()
@@ -363,7 +368,40 @@ impl ReplayDriver {
             }
 
             let halt_epoch = ctx.risk_gate.dispatch_epoch();
-            self.schedule(cmd_inst, eligible_ts_ns, halt_epoch, cmd);
+            if matches!(inner, BufferedStrategyCommand::CancelAllOwnedOrders) {
+                // One admission, one release per affected market. A quiet binding
+                // with no orders must neither delay nor leave a pending cancel.
+                let cache = ctx.core.cache_rc();
+                let cache = cache.borrow();
+                let owner = Some(&ctx.strategy_id);
+                for id in ctx.plan.strategy.all_instruments() {
+                    let queued = self.next_frame_buffer.iter().any(|c| {
+                        c.instrument_id == id
+                            && c.eligible_ts_ns <= eligible_ts_ns
+                            && is_submit(&c.command)
+                    });
+                    if !queued
+                        && !cache.has_orders_open(None, Some(&id), owner, None, None)
+                        && !cache.has_orders_inflight(None, Some(&id), owner, None, None)
+                        && !cache.has_orders_active_local(None, Some(&id), owner, None, None)
+                    {
+                        continue;
+                    }
+                    let cancel = BufferedStrategyCommand::CancelAllOrders { instrument_id: id };
+                    let command = match &cmd {
+                        BufferedStrategyCommand::Leased { lease, .. } => {
+                            BufferedStrategyCommand::Leased {
+                                lease: lease.clone(),
+                                command: Box::new(cancel),
+                            }
+                        }
+                        _ => cancel,
+                    };
+                    self.schedule(id, eligible_ts_ns, halt_epoch, command);
+                }
+            } else {
+                self.schedule(cmd_inst, eligible_ts_ns, halt_epoch, cmd);
+            }
             ctx.telemetry
                 .pending_unsubmitted_commands
                 .store(self.next_frame_buffer.len() as u64, Ordering::Relaxed);

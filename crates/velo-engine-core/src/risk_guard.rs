@@ -37,7 +37,7 @@ use velo_storage::risk_config::StrategyRiskState;
 use velo_storage::{AuditEvent, AuditLog, AuditRecord, PersistedRiskConfig, RiskConfigStore};
 
 use crate::params::{
-    DEFAULT_MARKET_ORDER_SLIPPAGE_BPS, PARAMS_ORDER_LIMIT_PRICE_CAP, PARAMS_ORDER_SLIPPAGE_BPS,
+    DEFAULT_MARKET_ORDER_SLIPPAGE_BPS, PARAMS_ORDER_SLIPPAGE_BPS, approved_order_price,
     derive_market_order_limit_price,
 };
 
@@ -199,18 +199,12 @@ pub fn extract_opening_price_checks(
         .map(|order| {
             let side = order.order_side();
             let is_buy = matches!(side, OrderSide::Buy);
-            let cid_str = order.client_order_id().to_string();
+            let cid = order.client_order_id();
             let worst_exec_price = match order {
                 OrderAny::Limit(o) => o.price.as_decimal(),
                 OrderAny::StopLimit(o) => o.price.as_decimal(),
                 OrderAny::LimitIfTouched(o) => o.price.as_decimal(),
-                OrderAny::Market(_) => params
-                    .and_then(|p| p.get(PARAMS_ORDER_LIMIT_PRICE_CAP))
-                    .and_then(|v| {
-                        v.as_str()
-                            .or_else(|| v.as_object()?.get(&cid_str)?.as_str())
-                            .and_then(|s| Decimal::from_str_exact(s).ok())
-                    })
+                OrderAny::Market(_) => approved_order_price(params, cid.as_str())
                     .or_else(|| {
                         quote.map(|q| {
                             let ref_px = if is_buy {
@@ -222,8 +216,9 @@ pub fn extract_opening_price_checks(
                                 .and_then(|p| {
                                     p.get(PARAMS_ORDER_SLIPPAGE_BPS)
                                         .and_then(|v| {
-                                            v.as_u64()
-                                                .or_else(|| v.as_object()?.get(&cid_str)?.as_u64())
+                                            v.as_u64().or_else(|| {
+                                                v.as_object()?.get(cid.as_str())?.as_u64()
+                                            })
                                         })
                                         .or_else(|| p.get("market_order_slippage_bps")?.as_u64())
                                         .and_then(|n| u32::try_from(n).ok())
@@ -364,6 +359,11 @@ fn sub_decimal<K: Eq + Hash>(map: &mut HashMap<K, Decimal>, key: &K, delta: Deci
 
 impl ExposureView {
     fn refresh_ownership(&mut self, id: InstrumentId) {
+        // Only the completed projection can tell a true close from two
+        // strategies offsetting one another in the same instrument.
+        if !self.net_position_qty.contains_key(&id) && !self.holders.contains_key(&id) {
+            self.position_mark_px.remove(&id);
+        }
         if self.net_position_qty.get(&id).copied().unwrap_or_default()
             == self.attributed_qty.get(&id).copied().unwrap_or_default()
         {
@@ -375,12 +375,6 @@ impl ExposureView {
     fn update_position_qty(&mut self, id: InstrumentId, new_signed_qty: Decimal, ref_px: Decimal) {
         let prev = self.position_notional.remove(&id).unwrap_or(Decimal::ZERO);
         self.total_position_notional = (self.total_position_notional - prev).max(Decimal::ZERO);
-        if new_signed_qty.is_zero() {
-            self.net_position_qty.remove(&id);
-            self.position_mark_px.remove(&id);
-            return;
-        }
-        self.net_position_qty.insert(id, new_signed_qty);
         let px = if ref_px > Decimal::ZERO {
             self.position_mark_px.insert(id, ref_px);
             ref_px
@@ -390,6 +384,11 @@ impl ExposureView {
                 .copied()
                 .unwrap_or(Decimal::ZERO)
         };
+        if new_signed_qty.is_zero() {
+            self.net_position_qty.remove(&id);
+            return;
+        }
+        self.net_position_qty.insert(id, new_signed_qty);
         let ntl = new_signed_qty.abs() * px;
         if ntl > Decimal::ZERO {
             self.position_notional.insert(id, ntl);
@@ -1785,15 +1784,32 @@ impl VeloRiskGuard {
     /// OrderFilled. Refresh this instrument only, including zero after a close.
     /// A duplicate notification therefore cannot add the fill a second time.
     pub fn on_cached_fill(&self, cache: &Cache, fill: &OrderFilled) {
-        self.project_fill(cache, fill, false);
+        self.project_fill(cache, fill, false, None);
     }
 
     /// True if a new halt or an unprojected execution needs host attention.
     pub fn on_live_fill(&self, cache: &Cache, fill: &OrderFilled) -> bool {
-        self.project_fill(cache, fill, true)
+        self.on_live_fill_with_quote(cache, fill, None)
     }
 
-    fn project_fill(&self, cache: &Cache, fill: &OrderFilled, live: bool) -> bool {
+    /// The host supplies a fresh top from the current feed connection. When
+    /// flat, market callbacks have no position to mark before the first fill.
+    pub fn on_live_fill_with_quote(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        quote: Option<&QuoteTick>,
+    ) -> bool {
+        self.project_fill(cache, fill, true, quote)
+    }
+
+    fn project_fill(
+        &self,
+        cache: &Cache,
+        fill: &OrderFilled,
+        live: bool,
+        quote: Option<&QuoteTick>,
+    ) -> bool {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
@@ -1819,11 +1835,6 @@ impl VeloRiskGuard {
         if !current.is_empty() {
             view.owners.insert(id, current);
         }
-        let px = view
-            .position_mark_px
-            .get(&id)
-            .copied()
-            .unwrap_or_else(|| fill.last_px.as_decimal());
         let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
         let change = net - previous_net;
         if verify_fill
@@ -1852,6 +1863,24 @@ impl VeloRiskGuard {
                 return true;
             }
         }
+        let px = if let Some(&mark) = view.position_mark_px.get(&id) {
+            mark
+        } else if verify_fill
+            && !change.is_zero()
+            && let Some(q) = quote
+            && q.instrument_id == id
+            && q.bid_price.raw() > 0
+            && q.ask_price >= q.bid_price
+            && view
+                .last_price_ns
+                .get(&id)
+                .is_none_or(|&ts| q.ts_event.as_u64() >= ts)
+        {
+            view.last_price_ns.insert(id, q.ts_event.as_u64());
+            (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
+        } else {
+            fill.last_px.as_decimal()
+        };
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {
@@ -2192,9 +2221,6 @@ impl VeloRiskGuard {
         inner.ledger.owners = owners;
         for &(id, qty, px) in positions {
             inner.ledger.update_position_qty(id, qty, px);
-            if px > Decimal::ZERO {
-                inner.ledger.position_mark_px.insert(id, px);
-            }
         }
         for ((sid, id), qty) in known {
             if inner.ledger.net_position_qty.contains_key(&id)

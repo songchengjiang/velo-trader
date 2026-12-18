@@ -48,11 +48,15 @@ impl LiveNodeContext {
             return Ok(());
         }
         if let Some(market) = &self.market_gate {
+            let opening = self.opening_gate.as_ref().ok_or_else(|| {
+                CommandError::new("execution_disconnected", "Missing account opening gate")
+            })?;
             let quote = quote.ok_or_else(|| {
                 CommandError::new("quote_unavailable", "Opening requires a current quote")
             })?;
             market
                 .bind_opening_quote(
+                    opening,
                     params,
                     quote.ts_init,
                     quote.ts_event,
@@ -383,6 +387,9 @@ impl LiveNodeContext {
         {
             return Err("Account changed during snapshot collection, retrying".into());
         }
+        gates
+            .check_overfilled_positions(&self.cache.borrow(), mass, private)
+            .map_err(|e| e.to_string())?;
         if !startup {
             self.apply_current_snapshot(mass)
                 .map_err(|e| e.to_string())?;

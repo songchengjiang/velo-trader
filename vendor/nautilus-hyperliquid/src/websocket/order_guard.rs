@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 // Private command metadata, never part of the exchange payload.
 const MARKET_GENERATION: &str = "velo.market_generation";
+const OPENING_GENERATION: &str = "velo.opening_generation";
 const QUOTE_DEADLINE_NS: &str = "velo.quote_deadline_ns";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -87,14 +88,15 @@ pub struct OrderGate {
 }
 
 impl OrderGate {
-    /// Pin the connection on which this quote arrived and its original event-time
-    /// deadline. Reopening the market cannot make an old command valid again.
+    /// Pin both the account's opening generation and the connection on which
+    /// this quote arrived. Neither a resume nor a reconnect renews a command.
     ///
     /// # Errors
     ///
     /// Returns a denial for a closed feed or a quote from a previous connection.
     pub fn bind_opening_quote(
         &self,
+        opening: &Self,
         params: &mut Option<Params>,
         received: UnixNanos,
         event: UnixNanos,
@@ -112,6 +114,10 @@ impl OrderGate {
             .map(Params::to_shared_map)
             .unwrap_or_default();
         entries.insert(MARKET_GENERATION.into(), Arc::new(market.generation.into()));
+        entries.insert(
+            OPENING_GENERATION.into(),
+            Arc::new(opening.state.borrow().generation.into()),
+        );
         entries.insert(QUOTE_DEADLINE_NS.into(), Arc::new(deadline_ns.into()));
         *params = Some(Params::from_shared(entries));
         Ok(())
@@ -246,11 +252,15 @@ impl OrderGuard {
     pub(crate) fn bind_admission(
         self,
         market: &OrderGate,
+        opening: &OrderGate,
         params: Option<&Params>,
     ) -> Result<Self, OrderDenial> {
         let params = params.ok_or(OrderDenial::BookInvalidated)?;
         if params.get_u64(MARKET_GENERATION) != Some(market.state().generation) {
             return Err(OrderDenial::MarketDisconnected);
+        }
+        if params.get_u64(OPENING_GENERATION) != Some(opening.state.borrow().generation) {
+            return Err(OrderDenial::RiskPaused);
         }
         let deadline_ns = params
             .get_u64(QUOTE_DEADLINE_NS)
@@ -273,6 +283,11 @@ impl OrderGuard {
         sid: &str,
         created_ns: u64,
     ) -> Result<(), OrderDenial> {
+        // Also cover commands without market metadata (e.g. internal resizes).
+        let account = *opening.state.borrow();
+        if !account.ready || (account.generation != 0 && created_ns < account.opened_ns) {
+            return Err(OrderDenial::RiskPaused);
+        }
         let gate = opening.strategy_gate(sid);
         let state = gate.state();
         // A command may already be in Nautilus's queue at pause/resume,
@@ -435,6 +450,54 @@ impl GuardedPost {
 }
 
 #[test]
+fn account_resume_cannot_reauthorize_a_queued_opening_or_batch() {
+    use nautilus_model::identifiers::StrategyId;
+
+    let market = OrderGate::new(OrderDenial::MarketDisconnected);
+    market.open(0);
+    let gates = crate::velo::HyperliquidExecutionGates::new().with_market_gate(market.clone());
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    let sid = StrategyId::from("RUN-1");
+    let now = || nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let quote = now();
+    let admit = || {
+        let mut params = None;
+        market
+            .bind_opening_quote(&gates.opening, &mut params, quote, quote, None)
+            .unwrap();
+        params
+    };
+    let old = admit();
+    let leased = gates
+        .acquire_command_guard([(sid, now(), old.as_ref())])
+        .unwrap();
+    gates.set_opening_paused(true);
+    assert!(gates.acquire_command_guard([]).is_ok());
+    assert!(gates.acquire_cancel_guard().is_ok());
+    gates.set_opening_paused(false);
+    assert_eq!(leased.check(), Err(OrderDenial::RiskPaused));
+    assert!(matches!(
+        gates.acquire_strategy_order_guard([(sid, quote)]),
+        Err(OrderDenial::RiskPaused)
+    ));
+    // Even a freshly constructed Nautilus command must retain the original
+    // admission. A new decision can still use the same valid market quote.
+    let fresh = admit();
+    let stale_leg = (sid, now(), old.as_ref());
+    let current_leg = (sid, now(), fresh.as_ref());
+    assert!(matches!(
+        gates.acquire_command_guard([stale_leg]),
+        Err(OrderDenial::RiskPaused)
+    ));
+    assert!(matches!(
+        gates.acquire_command_guard([current_leg, stale_leg]),
+        Err(OrderDenial::RiskPaused)
+    ));
+    assert!(gates.acquire_command_guard([current_leg]).is_ok());
+}
+
+#[test]
 fn opening_requires_the_admitted_market_generation_even_after_reconnect() {
     use nautilus_model::identifiers::StrategyId;
 
@@ -447,7 +510,7 @@ fn opening_requires_the_admitted_market_generation_even_after_reconnect() {
     let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
     let mut params = None;
     market
-        .bind_opening_quote(&mut params, at, at, None)
+        .bind_opening_quote(&gates.opening, &mut params, at, at, None)
         .unwrap();
     let acquire = || gates.acquire_command_guard([(sid, at, params.as_ref())]);
     let queued = acquire().unwrap();
@@ -478,7 +541,13 @@ async fn mixed_openings_expire_on_the_earliest_original_quote_deadline() {
         let mut params = None;
         let event = UnixNanos::from(at.as_u64() - age_secs * 1_000_000_000);
         market
-            .bind_opening_quote(&mut params, at, event, Some(Duration::from_secs(10)))
+            .bind_opening_quote(
+                &gates.opening,
+                &mut params,
+                at,
+                event,
+                Some(Duration::from_secs(10)),
+            )
             .unwrap();
         params
     };

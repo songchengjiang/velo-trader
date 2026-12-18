@@ -7,6 +7,7 @@ enum Loss {
     Funding,
     Depth,
     Fill { delay_ms: u64 },
+    FirstFill,
 }
 
 fn report(time: u64, debit: Decimal) -> Value {
@@ -32,10 +33,11 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
         Loss::Depth,
         Loss::Fill { delay_ms: 0 },
         Loss::Fill { delay_ms: 1 },
+        Loss::FirstFill,
     ] {
         run_isolated_local_test(move || async move {
             let (host, _dir, http, ws, state) = mock_host(
-                Some("0.001"),
+                (!matches!(loss, Loss::FirstFill)).then_some("0.001"),
                 false,
                 None,
                 None,
@@ -84,10 +86,10 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                 gate.configure(
                     RiskLimitUpdate {
                         max_daily_loss: Some(Decimal::new(
-                            if matches!(loss, Loss::Fill { .. }) {
-                                1
-                            } else {
-                                10
+                            match loss {
+                                Loss::Fill { .. } => 1,
+                                Loss::FirstFill => 3,
+                                _ => 10,
                             },
                             2,
                         )),
@@ -99,10 +101,15 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                 tick().await;
                 let before_quote = now();
                 tick().await;
-                state.btc_tick(50_001, true);
+                let first_fill = matches!(loss, Loss::FirstFill);
+                let ask = if first_fill { 50_033 } else { 50_001 };
+                state.btc_tick(ask, !first_fill);
                 timeout(wait, async {
-                    while gate.status().current_equity != Some(Decimal::new(1_000_000_005, 4))
-                        || ctx.cached_quote(&inst).is_err()
+                    while !ctx
+                        .cached_quote(&inst)
+                        .is_ok_and(|q| q.ask_price.as_decimal() == Decimal::from(ask))
+                        || (!first_fill
+                            && gate.status().current_equity != Some(Decimal::new(1_000_000_005, 4)))
                     {
                         tick().await;
                     }
@@ -122,6 +129,19 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                 };
                 tick().await;
                 let expected = match loss {
+                    Loss::FirstFill => {
+                        state.charge_taker.store(true, Ordering::Release);
+                        state.ioc_time_ms.store(now(), Ordering::Release);
+                        ctx.dispatch_strategy_trade_fire_and_forget(
+                            sid,
+                            &buy("50033", StrategyTimeInForce::Ioc),
+                            &inst,
+                        )
+                        .unwrap();
+                        // The 50012 / 50033 book already implies a loss of
+                        // 0.0105 in addition to the 0.0250165 fee.
+                        Decimal::new(999_999_644_835, 7)
+                    }
                     Loss::Funding => {
                         state
                             .settlement
@@ -171,6 +191,10 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
                 .await
                 .unwrap_or_else(|_| panic!("missing halt for {loss:?}: {:?}", gate.status()));
                 assert_eq!(gate.status().current_equity, Some(expected), "{loss:?}");
+                if first_fill {
+                    assert!(!gate.on_quote(&ctx.cached_quote(&inst).unwrap()));
+                    assert_eq!(gate.status().current_equity, Some(expected));
+                }
                 assert!(!handle.gates.opening.state().ready);
                 let err = ctx
                     .dispatch_strategy_trade_fire_and_forget(
@@ -188,4 +212,68 @@ fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn manual_rest_quote_trips_daily_loss_before_the_first_submission() {
+    use velo_command::command::{Amount, Command, Side};
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_host(
+            Some("0.001"),
+            false,
+            None,
+            None,
+            false,
+            BookFeedMode::Compact,
+        )
+        .await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let inst = ctx.resolve_instrument("BTC").unwrap();
+            let gate = ctx.risk_gate();
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !handle.gates.recovery.state().ready {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            assert!(ctx.cached_quote(&inst).is_err());
+            // The HTTP fixture quotes 49999 / 50000 against a 50000 mark.
+            gate.configure(
+                RiskLimitUpdate {
+                    max_daily_loss: Some(Decimal::new(4, 4)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let before = state.next_oid.load(Ordering::SeqCst);
+            let buy = Command::Limit {
+                side: Side::Buy,
+                amount: Amount::Base(Decimal::new(1, 3)),
+                price: 49_888.into(),
+                tif: None,
+                post_only: false,
+                reduce_only: false,
+                sl: None,
+                tp: None,
+                symbol: Some("BTC".into()),
+                ttl_ms: None,
+            };
+            let err = ctx.execute_manual_command(&buy, None).await.err().unwrap();
+            assert_eq!(err.code, "risk_breach_halted");
+            assert_eq!(
+                gate.status().current_equity,
+                Some(Decimal::new(999_999_995, 4))
+            );
+            assert!(!handle.gates.opening.state().ready);
+            assert_eq!(state.next_oid.load(Ordering::SeqCst), before);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }

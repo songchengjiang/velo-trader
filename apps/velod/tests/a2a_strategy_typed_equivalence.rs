@@ -67,6 +67,8 @@ use velod::{
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
+#[path = "a2a_strategy_typed_equivalence/amend_overfill.rs"]
+mod amend_overfill;
 #[path = "phase4/job_control.rs"]
 mod job_control;
 #[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
@@ -311,6 +313,7 @@ struct MockLiveState {
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     charge_taker: std::sync::atomic::AtomicBool,
+    fill_both_legs: std::sync::atomic::AtomicBool,
     ioc_time_ms: AtomicU64,
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
@@ -451,7 +454,11 @@ async fn spawn_minimal_mock_http(
                                 None | Some("0") => json!([]),
                                 Some(qty) => json!([{"type":"oneWay", "position":{
                                     "coin":"BTC", "szi":qty, "entryPx":"50000",
-                                    "positionValue": if qty.trim_start_matches('-') == "0.001" { "50" } else { "100" },
+                                    "positionValue": match qty.trim_start_matches('-') {
+                                        "0.001" => "50",
+                                        "0.01165" => "582.5",
+                                        _ => "100",
+                                    },
                                     "unrealizedPnl":"0", "returnOnEquity":"0", "marginUsed":"20",
                                     "leverage":{"type":"cross","value":5},
                                     "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
@@ -470,7 +477,9 @@ async fn spawn_minimal_mock_http(
                                 "totalNtlPos": "0.0",
                                 "totalRawUsd": "100000.0"
                             },
-                            "time": 1_700_000_000_000u64,
+                            "time": if state.fill_both_legs.load(Ordering::Acquire) {
+                                nautilus_core::time::get_atomic_clock_realtime().get_time_ms()
+                            } else { 1_700_000_000_000u64 },
                             "withdrawable": "100000.0"
                         }),
                         "activeAssetData" => json!({
@@ -716,6 +725,19 @@ async fn spawn_minimal_mock_ws(
                             let mut updates = Vec::new();
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
+                                "modify" if state.fill_both_legs.load(Ordering::Acquire) => {
+                                    let (first, reply, last) = amend_overfill::replace(
+                                        &state,
+                                        &action,
+                                        resting_order.take().unwrap(),
+                                        &mut updates,
+                                    );
+                                    ws.send(Message::Text(first.to_string().into()))
+                                        .await
+                                        .unwrap();
+                                    ws_pushes.push(last);
+                                    reply
+                                }
                                 "modify" | "cancel" | "cancelByCloid"
                                     if state.charge_taker.load(Ordering::Acquire) =>
                                 {
@@ -1167,6 +1189,7 @@ async fn mock_host(
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
+        fill_both_legs: std::sync::atomic::AtomicBool::new(false),
         ioc_time_ms: AtomicU64::new(1_700_000_000_000),
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),

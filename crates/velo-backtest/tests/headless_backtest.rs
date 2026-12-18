@@ -885,7 +885,7 @@ let n = 0;
 export default VeloStrategy({
   on_quote(ctx, _q) {
     n++;
-    if (n === 1) void ctx.trade.market({ side: "BUY", amount: "0.01000" });
+    if (n === 1) void ctx.trade.market({ side: "BUY", amount: "0.01000", slippage_bps: 200 });
     if (n === 3) void ctx.trade.market({ side: "SELL", amount: "0.01000", reduce_only: true });
   },
 });
@@ -903,7 +903,7 @@ export default VeloStrategy({
   on_quote(ctx, _q) {
     n++;
     if (n === 1) void ctx.trade.market({ side: "SELL", amount: "0.02000" });
-    if (n === 2) void ctx.trade.market({ side: "BUY", amount: "0.02000", reduce_only: true });
+    if (n === 2) void ctx.trade.market({ side: "BUY", amount: "0.02000", reduce_only: true, slippage_bps: 200 });
   },
 });
 "#,
@@ -3107,7 +3107,7 @@ export default VeloStrategy({
   on_quote(ctx, _q) {
     if (traded || !ctx.params.enabled) return;
     traded = true;
-    void ctx.trade.market({ side: "BUY", amount: String(ctx.params.qty) });
+    void ctx.trade.market({ side: "BUY", amount: String(ctx.params.qty), slippage_bps: 100 });
   },
 });
 "#,
@@ -3282,7 +3282,7 @@ export default VeloStrategy({
   on_quote(ctx, _q) {
     if (entered) return;
     entered = true;
-    void ctx.trade.market({ side: "BUY", amount: "1.00000" });
+    void ctx.trade.market({ side: "BUY", amount: "1.00000", slippage_bps: 300 });
   },
 });
 "#,

@@ -28,7 +28,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::enums::{AccountType, BookType, OmsType};
 use nautilus_model::{
     accounts::Account,
-    data::{Data, HasTsInit, QuoteTick},
+    data::{Bar, Data, HasTsInit, QuoteTick},
     enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{AccountState, OrderEventAny, OrderFilled},
     identifiers::{AccountId, InstrumentId, StrategyId, TraderId, Venue},
@@ -814,20 +814,44 @@ fn run_engine_thread(
     if let Some(feeds) = streams.as_deref() {
         configure_execution(feeds, &mut sim_cfg)?;
     }
-    let mut engine = BacktestEngine::new(
-        BacktestEngineConfig::builder()
-            .data_engine(
-                nautilus_data::engine::config::DataEngineConfig::builder()
-                    .time_bars_build_with_no_updates(false)
-                    .time_bars_timestamp_on_close(true)
-                    .build(),
-            )
-            .trader_id(cfg.trader_id)
-            .load_state(false)
-            .save_state(false)
-            .bypass_logging(true)
-            .build(),
-    )?;
+    let mut config = BacktestEngineConfig::builder()
+        .data_engine(
+            nautilus_data::engine::config::DataEngineConfig::builder()
+                .time_bars_build_with_no_updates(false)
+                .time_bars_timestamp_on_close(true)
+                .build(),
+        )
+        .trader_id(cfg.trader_id)
+        .load_state(false)
+        .save_state(false)
+        .bypass_logging(true)
+        .build();
+    // The native portfolio keeps one close per instrument in arrival order.
+    // Subscribe it only to each execution interval, keeping signal bars on
+    // the original data bus for indicators and strategy callbacks.
+    if streams.is_some() {
+        config.portfolio.get_or_insert_default().bar_updates = false;
+    }
+    let mut engine = BacktestEngine::new(config)?;
+    if let Some(feeds) = streams.as_deref() {
+        for bt in feeds.values().filter_map(HistoricalInputs::execution_bar) {
+            let portfolio = Rc::downgrade(&engine.kernel().portfolio);
+            let last_close = Cell::new(UnixNanos::default());
+            msgbus::subscribe_bars(
+                msgbus::switchboard::get_bars_topic(bt).into(),
+                TypedHandler::from(move |bar: &Bar| {
+                    if bar.ts_event >= last_close.get()
+                        && bar.ts_event <= bar.ts_init
+                        && let Some(portfolio) = portfolio.upgrade()
+                    {
+                        last_close.set(bar.ts_event);
+                        portfolio.borrow_mut().update_bar(bar);
+                    }
+                }),
+                Some(10), // Same priority as the native portfolio.
+            );
+        }
+    }
     let venue = sim_cfg.venue;
     // Retain new orders up to their simulated send time: a fault or manual withdrawal
     // must still release the reservation. Nautilus cannot recall a delayed submit.

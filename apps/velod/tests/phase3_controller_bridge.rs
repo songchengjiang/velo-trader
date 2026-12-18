@@ -612,6 +612,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 .as_ref()
                 .unwrap()
                 .bind_opening_quote(
+                    ctx.opening_gate.as_ref().unwrap(),
                     &mut params,
                     quote.ts_init,
                     quote.ts_event,
