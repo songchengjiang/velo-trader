@@ -2,12 +2,13 @@
 //! No native order is submitted here. The bridge checks the lease and halt
 //! epoch again for every released command at the native send boundary.
 use super::*;
-use nautilus_model::enums::BookType;
+use nautilus_model::{enums::BookType, orders::Order};
 use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshness};
 
 pub(super) struct ScheduledCommand {
     instrument_id: InstrumentId,
     eligible_ts_ns: u64,
+    owned_submit: bool,
     admission: AdmittedCommand,
 }
 
@@ -209,6 +210,29 @@ impl ReplayDriver {
         }
         for cmd in output.commands {
             let target = cmd.target_instrument(ctx.plan.strategy().instrument_id);
+            let command = match &cmd {
+                BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
+                other => other,
+            };
+            // Lists are atomic. Never withdraw a leg for a different owner
+            // or market, even if a custom native handler constructed the list.
+            let owned_submit = match command {
+                BufferedStrategyCommand::SubmitOrder { order, .. } => {
+                    order.strategy_id() == ctx.strategy_id
+                }
+                BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
+                    orders.iter().all(|order| {
+                        order.strategy_id() == ctx.strategy_id
+                            && Some(order.instrument_id()) == target
+                    })
+                }
+                _ => false,
+            };
+            let cancel_all = matches!(
+                command,
+                BufferedStrategyCommand::CancelAllOrders { .. }
+                    | BufferedStrategyCommand::CancelAllOwnedOrders
+            );
             let admission = match ctx.admit(cmd, |cache, id| {
                 self.price_guard(cache, id, frame_ts_ns, startup_visible)
             }) {
@@ -223,31 +247,38 @@ impl ReplayDriver {
                 }
             };
             let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
-            if let Some(id) = target {
-                self.schedule(id, eligible_ts_ns, admission);
-            } else {
-                // One admission, one release per affected market. A quiet binding
-                // with no orders must neither delay nor leave a pending cancel.
-                let cache = ctx.core.cache_rc();
-                let cache = cache.borrow();
+            if cancel_all {
+                // A ReplayDriver belongs to exactly one strategy binding. At
+                // this point only earlier admissions are in its local queue,
+                // irrespective of latency or the queue's eligibility order.
+                let withdrawn = self.withdraw_submits(ctx, target);
                 let owner = Some(&ctx.strategy_id);
-                for id in ctx.plan.strategy().all_instruments() {
-                    let queued = self.next_frame_buffer.iter().any(|c| {
-                        c.instrument_id == id
-                            && c.eligible_ts_ns <= eligible_ts_ns
-                            && c.admission.is_submit()
-                    });
-                    if !queued
-                        && !cache.has_orders_open(None, Some(&id), owner, None, None)
-                        && !cache.has_orders_inflight(None, Some(&id), owner, None, None)
-                        && !cache.has_orders_active_local(None, Some(&id), owner, None, None)
-                    {
-                        continue;
+                let native = |id: &InstrumentId| {
+                    let cache = ctx.core.cache_rc();
+                    let cache = cache.borrow();
+                    cache.has_orders_open(None, Some(id), owner, None, None)
+                        || cache.has_orders_inflight(None, Some(id), owner, None, None)
+                        || cache.has_orders_active_local(None, Some(id), owner, None, None)
+                };
+                if let Some(id) = target {
+                    if !withdrawn || native(&id) {
+                        self.schedule(id, eligible_ts_ns, admission, false);
                     }
-                    if let Some(cancel) = admission.cancel_for(id) {
-                        self.schedule(id, eligible_ts_ns, cancel);
+                } else {
+                    for id in ctx
+                        .plan
+                        .strategy()
+                        .all_instruments()
+                        .into_iter()
+                        .filter(native)
+                    {
+                        if let Some(cancel) = admission.cancel_for(id) {
+                            self.schedule(id, eligible_ts_ns, cancel, false);
+                        }
                     }
                 }
+            } else if let Some(id) = target {
+                self.schedule(id, eligible_ts_ns, admission, owned_submit);
             }
             ctx.telemetry
                 .pending_unsubmitted_commands
@@ -255,11 +286,30 @@ impl ReplayDriver {
         }
     }
 
+    fn withdraw_submits(&mut self, ctx: &DriverContext<'_>, target: Option<InstrumentId>) -> bool {
+        let mut withdrawn = false;
+        let queue = &mut self.next_frame_buffer;
+        for _ in 0..queue.len() {
+            let pending = queue.pop_front().expect("original queue length");
+            if pending.owned_submit
+                && target.is_none_or(|id| id == pending.instrument_id)
+                && ctx.plan.inputs(pending.instrument_id).is_some()
+            {
+                pending.admission.withdraw(ctx.risk_gate);
+                withdrawn = true;
+            } else {
+                queue.push_back(pending);
+            }
+        }
+        withdrawn
+    }
+
     fn schedule(
         &mut self,
         instrument_id: InstrumentId,
         eligible_ts_ns: u64,
         admission: AdmittedCommand,
+        owned_submit: bool,
     ) {
         let index = self
             .next_frame_buffer
@@ -270,6 +320,7 @@ impl ReplayDriver {
                 instrument_id,
                 eligible_ts_ns,
                 admission,
+                owned_submit,
             },
         );
     }

@@ -45,7 +45,7 @@ pub struct ReplayDriver {
     pub(crate) frames: QuoteFrames,
     pending_exec_events: Vec<StrategyExecutionEvent>,
     pending_command_rejections: Vec<CommandRejection>,
-    pending_mark_funding: HashMap<InstrumentId, MarkFundingEvent>,
+    pending_mark_funding: Option<MarkFundingEvent>,
     warming_up: bool,
     faulted: bool,
 }
@@ -63,7 +63,7 @@ impl ReplayDriver {
             frames: QuoteFrames::default(),
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
-            pending_mark_funding: HashMap::new(),
+            pending_mark_funding: None,
             warming_up: false,
             faulted: false,
         }
@@ -106,15 +106,7 @@ impl ReplayDriver {
     }
 
     fn flush_marks(&mut self, ctx: &DriverContext<'_>) {
-        if self.pending_mark_funding.is_empty() {
-            return;
-        }
-        let pending: Vec<_> = self
-            .pending_mark_funding
-            .drain()
-            .map(|(_, ev)| ev)
-            .collect();
-        for ev in pending {
+        if let Some(ev) = self.pending_mark_funding.take() {
             self.mark(ctx, ev);
         }
     }
@@ -331,13 +323,18 @@ impl ReplayDriver {
                 });
             }
             MarketEvent::MarkFunding(ev, funding) => {
-                if funding {
-                    self.pending_mark_funding.remove(&ev.instrument_id);
-                    self.mark(ctx, ev);
-                } else if let Some(prev) = self.pending_mark_funding.insert(ev.instrument_id, ev)
-                    && prev.ts_event_ns != ev.ts_event_ns
+                // Coalesce only simultaneous components. A market gap can
+                // deliver a mark and its later rate in one clock advance.
+                if let Some(prev) = self.pending_mark_funding.take()
+                    && (prev.ts_event_ns != ev.ts_event_ns
+                        || prev.instrument_id != ev.instrument_id)
                 {
                     self.mark(ctx, prev);
+                }
+                if funding {
+                    self.mark(ctx, ev);
+                } else {
+                    self.pending_mark_funding = Some(ev);
                 }
             }
         }
@@ -357,6 +354,7 @@ impl ReplayDriver {
     }
 
     fn on_stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
+        self.flush_marks(ctx);
         // Do not send orders remaining at the end of the simulation.
         ctx.telemetry
             .pending_unsubmitted_commands
@@ -531,7 +529,7 @@ mod tests {
                 .unwrap()
                 .borrow()
                 .pending_mark_funding
-                .is_empty()
+                .is_none()
         );
         session
             .upgrade()
@@ -547,7 +545,12 @@ mod tests {
                 2.into(),
             ))
             .unwrap();
-        let update = session.upgrade().unwrap().borrow().pending_mark_funding[&id];
+        let update = session
+            .upgrade()
+            .unwrap()
+            .borrow()
+            .pending_mark_funding
+            .unwrap();
         assert_eq!(update.mark_price, 0.0);
         assert_eq!(update.index_price, 101.0);
         drop(bridge);

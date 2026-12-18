@@ -1692,6 +1692,162 @@ fn explicit_timeframe_indicator_receives_bars_without_bar_callback() {
 }
 
 #[test]
+fn all_owned_withdraws_only_prior_buffered_submits_for_this_strategy() {
+    check_buffered_cancel(true);
+}
+
+#[test]
+fn instrument_cancel_withdraws_only_prior_buffered_submits_in_scope() {
+    check_buffered_cancel(false);
+}
+
+fn check_buffered_cancel(all_owned: bool) {
+    use nautilus_model::{enums::OrderStatus, identifiers::InstrumentId, orders::Order};
+    let dir = tempfile::tempdir().unwrap();
+    let btc = HyperliquidL2ParquetDecoder::default_btc_perp()
+        .unwrap()
+        .instrument()
+        .clone();
+    let eth =
+        HyperliquidL2ParquetDecoder::perpetual(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"), 5)
+            .unwrap()
+            .instrument()
+            .clone();
+    let mut engine = l2_engine(&btc);
+    engine.add_instrument(&eth).unwrap();
+    let risk = VeloRiskGuard::in_memory();
+    let caller = StrategyId::from("VELO-CALLER-101");
+    let peer = StrategyId::from("VELO-PEER-102");
+    let mut statuses = Vec::new();
+    let mut pending = Vec::new();
+    for sid in [caller, peer] {
+        let path = dir.path().join(format!("{sid}.ts"));
+        let action = if sid == peer {
+            ""
+        } else if all_owned {
+            "ctx.trade.cancelAll({all_owned:true});"
+        } else {
+            "ctx.trade.cancelAll({instrument:'btc'});"
+        };
+        let source = r#"
+            let n = 0;
+            export default {
+                roles: [
+                    {name:"btc",permission:"trade",inputs:["quote"]},
+                    {name:"eth",permission:"trade",inputs:["quote"]}
+                ],
+                on_quote(ctx,q) {
+                    if (q.instrument_id !== ctx.roles.eth) return;
+                    if (++n === 1) {
+                        ctx.trade.market({instrument:"btc", side:"BUY", amount:"0.1"});
+                        if (CALLER) ctx.trade.market({instrument:"eth", side:"BUY", amount:"0.1"});
+                    }
+                    if (n === 2) { CANCEL }
+                    if (CALLER && n === 4)
+                        ctx.trade.limit({instrument:"btc", side:"BUY", price:"90", amount:"0.1", tif:"gtc"});
+                }
+            };
+        "#.replace("CALLER", if sid == caller { "true" } else { "false" }).replace("CANCEL", action);
+        fs::write(&path, source).unwrap();
+        let (staged, hash) = stage_strategy_file(&path, None).unwrap();
+        let (tx, rx) = initial_status(sid.as_str(), sid.as_str(), btc.id(), hash);
+        statuses.push(rx);
+        let factory = Box::new(SyncDirectDriverFactory::new_multi(
+            staged,
+            sid,
+            vec![("btc".into(), btc.clone()), ("eth".into(), eth.clone())],
+            None,
+            BTreeMap::new(),
+            RuntimeGuardConfig::default(),
+            tx,
+        ));
+        let (handler, subscriptions) = factory
+            .build_on_engine_thread(engine.kernel().cache.clone())
+            .unwrap();
+        let telemetry = BridgeTelemetry::default();
+        pending.push(telemetry.pending_unsubmitted_commands.clone());
+        engine
+            .add_strategy(VeloStrategyBridge::new(
+                sid,
+                subscriptions.with_l2_frames(),
+                ReplayDriver::new(handler, DispatchDelays::new(10, 0)),
+                risk.clone(),
+                telemetry,
+            ))
+            .unwrap();
+    }
+    for (n, ms) in [0, 1, 10, 11, 21, 22].into_iter().enumerate() {
+        let ts = (1000 + ms) * 1_000_000;
+        let mut data = Vec::new();
+        for id in [btc.id(), eth.id()] {
+            data.push(book_frame(id, ts, (n as u64 + 1) * 10));
+            data.push(Data::Quote(QuoteTick::new(
+                id,
+                Price::from("100.0"),
+                Price::from("100.5"),
+                Quantity::from("2.00000"),
+                Quantity::from("2.00000"),
+                ts.into(),
+                ts.into(),
+            )));
+        }
+        engine.add_data(data, None, false, true).unwrap();
+        engine.run(None, None, None, true).unwrap();
+        engine.clear_data();
+        for status in &statuses {
+            assert_eq!(
+                status.borrow().state,
+                StrategyState::Running,
+                "{:?}",
+                status.borrow()
+            );
+        }
+        let gate = risk.status();
+        match ms {
+            0 => {
+                assert_eq!(gate.open_orders_count, 3);
+                assert_eq!(pending[0].load(Ordering::Relaxed), 2);
+            }
+            1 => {
+                assert_eq!(gate.open_orders_count, if all_owned { 1 } else { 2 });
+                assert_eq!(pending[0].load(Ordering::Relaxed), u64::from(!all_owned));
+                assert_eq!(pending[1].load(Ordering::Relaxed), 1);
+            }
+            10 => {
+                assert_eq!(gate.open_orders_count, 0);
+                assert!(gate.total_open_notional.is_zero());
+                let cache = engine.kernel().cache.borrow();
+                assert!(
+                    cache
+                        .orders(None, Some(&btc.id()), Some(&caller), None, None)
+                        .is_empty()
+                );
+                let peer_orders = cache.orders(None, Some(&btc.id()), Some(&peer), None, None);
+                assert_eq!(peer_orders.len(), 1);
+                assert_eq!(peer_orders[0].status(), OrderStatus::Filled);
+                let other = cache.orders(None, Some(&eth.id()), Some(&caller), None, None);
+                assert_eq!(other.len(), usize::from(!all_owned));
+                if !all_owned {
+                    assert_eq!(other[0].status(), OrderStatus::Filled);
+                    assert_eq!(other[0].account_id(), peer_orders[0].account_id());
+                }
+            }
+            _ => {}
+        }
+    }
+    let cache = engine.kernel().cache.borrow();
+    let later = cache.orders(None, Some(&btc.id()), Some(&caller), None, None);
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].status(), OrderStatus::Accepted);
+    assert_eq!(later[0].price().unwrap().as_f64(), 90.0);
+    assert!(pending.iter().all(|p| p.load(Ordering::Relaxed) == 0));
+    drop(later);
+    drop(cache);
+    engine.end().unwrap();
+    engine.dispose();
+}
+
+#[test]
 fn cancel_all_owned_preserves_other_instance_and_manual_desk() {
     check_cancel_scope("{ all_owned: true }", DispatchCase::Current);
 }

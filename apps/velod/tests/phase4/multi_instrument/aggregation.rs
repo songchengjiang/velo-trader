@@ -345,6 +345,91 @@ fn single_file_and_catalog_l2_share_the_same_derived_mid_bars() {
 }
 
 #[test]
+fn single_file_keeps_both_closing_quotes_before_bar_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("minute.parquet");
+    let strategy = dir.path().join("minute.ts");
+    write_l2_parquet(
+        &file,
+        &[
+            (59000, "49999", "50001"),
+            (59500, "50001", "50003"),
+            (60000, "50003", "50005"),
+            (60000, "50009", "50011"),
+            (60500, "50011", "50013"),
+            (61000, "48998", "49000"),
+        ],
+    );
+    fs::write(
+        &strategy,
+        r#"
+        export default {
+            timer_ms: 500,
+            on_timer(ctx, now) { ctx.log("timer/" + now); },
+            on_quote(ctx,q) {
+                if (q.ts_event === 59000)
+                    ctx.trade.limit({side:"BUY", price:"49000", amount:"0.01", tif:"gtc"});
+                if (q.ts_event === 59500)
+                    ctx.trade.market({side:"BUY", amount:"0.01"});
+                if (q.ts_event === 60000) ctx.log("bid/" + q.bid_price);
+            },
+            on_bar(ctx,b) {
+                ctx.log("bar/" + b.ts_event + "/" + b.close);
+                ctx.trade.cancelAll({all_owned:true});
+            },
+            on_order_event(ctx,ev) {
+                if (ev.type === "OrderFilled") ctx.log("fill/" + Number(ev.last_px));
+                if (ev.type === "OrderCanceled") ctx.log("canceled");
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let run = |chunk| {
+        run_headless_backtest_json(&[
+            "--parquet",
+            file.to_str().unwrap(),
+            "--strategy",
+            strategy.to_str().unwrap(),
+            "--from",
+            "59000",
+            "--to",
+            "62000",
+            "--bars",
+            "1m:mid",
+            "--chunk-frames",
+            chunk,
+        ])
+    };
+    let a = run("1");
+    let b = run("128");
+    for key in ["strategies", "ledger", "summary"] {
+        assert_eq!(a[key], b[key], "{key}");
+    }
+    assert_eq!(a["summary"]["fill_count"], 1, "{a}");
+    assert_eq!(a["summary"]["cancel_count"], 1, "{a}");
+    assert_eq!(a["strategies"][0]["bars_processed"], 1);
+    let logs = a["strategies"][0]["recent_logs"].as_array().unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|s| s.as_str().unwrap().starts_with("timer/"))
+            .count(),
+        5
+    );
+    let market: Vec<_> = logs
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| s.starts_with("bid/") || s.starts_with("bar/"))
+        .collect();
+    assert_eq!(market, ["bid/50003", "bid/50009", "bar/60000/50010"]);
+    assert!(logs.iter().any(|s| s == "canceled"));
+    assert!(logs.iter().any(|s| {
+        s.as_str()
+            .is_some_and(|v| v.starts_with("fill/") && v != "fill/NaN")
+    }));
+}
+
+#[test]
 fn warmup_keeps_the_open_bucket_and_feeds_the_closed_bar_only_to_indicators() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

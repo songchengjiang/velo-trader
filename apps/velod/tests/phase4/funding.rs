@@ -118,6 +118,122 @@ fn held_pair_cannot_skip_a_missing_hour() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("funding"));
 }
 
+fn strategy_logs(report: &Value) -> Vec<&str> {
+    report["strategies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["recent_logs"].as_array().unwrap())
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn settlement_precedes_independently_visible_mark_and_rate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(
+        root,
+        &[
+            H - 2000,
+            H - 1000,
+            T,
+            T + 50,
+            T + 100,
+            T + 150,
+            T + 200,
+            T + 201,
+        ],
+        T + 250,
+        &[(T, "0.001", "0.002")],
+    );
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        let sent = false, count = 0;
+        export default {
+            on_quote(ctx,q) {
+                if (!q.instrument_id.startsWith("BTC")) return;
+                if (!sent) {
+                    sent = true;
+                    ctx.trade.market({side:"BUY",amount:"0.01"});
+                }
+                if (q.ts_event >= 3600006) ctx.log([q.ts_event, count].join("/"));
+            },
+            on_mark_funding(ctx, e) {
+                if (!e.instrument_id.startsWith("BTC")) return;
+                count++;
+                ctx.log([e.ts_event, e.mark_price, e.funding_rate, e.next_funding_ts_ms].join("/"));
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let report = run(root, "1");
+    assert_eq!(
+        strategy_logs(&report),
+        [
+            "3600006/0",
+            "3600056/0",
+            "3600106/51000/0/0",
+            "3600106/1",
+            "3600156/1",
+            "3600206/51000/0.001/7200006",
+            "3600206/2",
+            "3600207/2",
+        ],
+        "{report}"
+    );
+    let flows: Vec<_> = report["ledger"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "Funding")
+        .collect();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0]["time_ns"], T * 1_000_000);
+    assert_eq!(amount(&flows[0]["cashflow"]), Decimal::new(-51, 2));
+    assert_eq!(
+        amount(&report["summary"]["funding_cashflow"]),
+        Decimal::new(-51, 2)
+    );
+}
+
+#[test]
+fn gap_drains_rate_before_later_mark_and_excludes_window_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(
+        root,
+        &[H - 2000, T + 1, T + 240],
+        T + 250,
+        &[(T, "0.001", "0.002")],
+    );
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_mark_funding(ctx, e) {
+                if (e.instrument_id.startsWith("BTC"))
+                    ctx.log([e.ts_event, e.mark_price, e.funding_rate].join("/"));
+            }
+        };
+        "#,
+    )
+    .unwrap();
+    for (mark, expected) in [
+        (T + 200, vec!["3600106/0/0.001", "3600206/51000/0.001"]),
+        (T + 250, vec!["3600106/0/0.001"]),
+    ] {
+        revise_btc(root, "settlement_oracle", |v| {
+            v[0]["rate_visible_ms"] = json!(T + 100);
+            v[0]["visible_ms"] = json!(mark);
+        });
+        let report = run(root, "128");
+        assert_eq!(strategy_logs(&report), expected, "{report}");
+    }
+}
+
 #[test]
 fn btc_long_eth_short_share_one_net_account() {
     let tmp = tempfile::tempdir().unwrap();

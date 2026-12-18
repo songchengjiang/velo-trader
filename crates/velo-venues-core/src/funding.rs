@@ -38,7 +38,14 @@ pub struct Settlement {
 #[derive(Clone, Debug, Default)]
 pub struct FundingPlan {
     times: BTreeMap<(u64, Venue), u64>,
-    periods: BTreeMap<(u64, InstrumentId), Settlement>,
+    periods: BTreeMap<(u64, InstrumentId), PlannedSettlement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlannedSettlement {
+    row: Settlement,
+    visible_ms: u64,
+    rate_visible_ms: u64,
 }
 
 impl FundingPlan {
@@ -64,6 +71,22 @@ impl FundingPlan {
     }
 
     pub fn insert(&mut self, id: InstrumentId, row: Settlement) -> Result<()> {
+        let event_ms = row.event_ms;
+        self.insert_with_visibility(id, row, event_ms, event_ms)
+    }
+
+    pub fn insert_with_visibility(
+        &mut self,
+        id: InstrumentId,
+        row: Settlement,
+        visible_ms: u64,
+        rate_visible_ms: u64,
+    ) -> Result<()> {
+        ensure!(
+            visible_ms.min(rate_visible_ms) >= row.event_ms
+                && visible_ms.max(rate_visible_ms) <= u64::MAX / 1_000_000,
+            "invalid funding visibility time"
+        );
         let period_ms = row.event_ms / HOUR_MS * HOUR_MS;
         ensure!(
             row.hourly_rate.is_some() || row.oracle_price.is_some(),
@@ -74,6 +97,11 @@ impl FundingPlan {
             "invalid settlement price"
         );
         self.record_time(id.venue, row.event_ms)?;
+        let row = PlannedSettlement {
+            row,
+            visible_ms,
+            rate_visible_ms,
+        };
         match self.periods.entry((period_ms, id)) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(row);
@@ -164,7 +192,11 @@ pub struct FundingWindow {
     pub plan: FundingPlan,
 }
 
-type FundingNotice = (u64, InstrumentId, Option<Decimal>, Option<Decimal>);
+#[derive(Clone, Copy)]
+enum FundingNotice {
+    Mark(Decimal),
+    Rate { rate: Decimal, event_ms: u64 },
+}
 type FundingEntry = (InstrumentId, Option<String>, Decimal, Value);
 struct PendingFunding {
     ts: UnixNanos,
@@ -178,7 +210,7 @@ pub struct FundingClock {
     plan: FundingPlan,
     instruments: Vec<InstrumentId>,
     next_ms: Cell<u64>,
-    notifications: Vec<FundingNotice>,
+    notifications: Vec<(u64, InstrumentId, FundingNotice)>,
     emitted: Cell<usize>,
     pending: RefCell<Vec<PendingFunding>>,
     failed: Cell<bool>,
@@ -247,13 +279,31 @@ impl FundingClock {
         instruments.dedup();
         let disabled = plan.is_none();
         let plan = plan.unwrap_or_default();
-        let mut notifications: Vec<_> = plan
-            .periods
-            .iter()
-            .filter(|((_, id), row)| account.is_none() && id.venue == venue && row.event_ms < to_ms)
-            .map(|(&(_, id), row)| (row.event_ms, id, row.oracle_price, row.hourly_rate))
-            .collect();
-        notifications.sort_unstable_by_key(|&(ts, id, ..)| (ts, id));
+        let mut notifications = Vec::new();
+        for (&(_, id), entry) in &plan.periods {
+            if account.is_some() || id.venue != venue {
+                continue;
+            }
+            if let Some(px) = entry.row.oracle_price
+                && entry.visible_ms < to_ms
+            {
+                notifications.push((entry.visible_ms, id, FundingNotice::Mark(px)));
+            }
+            if let Some(rate) = entry.row.hourly_rate
+                && entry.rate_visible_ms < to_ms
+            {
+                notifications.push((
+                    entry.rate_visible_ms,
+                    id,
+                    FundingNotice::Rate {
+                        rate,
+                        event_ms: entry.row.event_ms,
+                    },
+                ));
+            }
+        }
+        // Stable for equal times: the mark precedes its rate, older periods first.
+        notifications.sort_by_key(|&(ts, id, _)| (ts, id));
         Self {
             venue,
             cache,
@@ -298,42 +348,39 @@ impl FundingClock {
 
     // Index once. Publishing mark/rate notifications does not touch balances.
     fn emit_mark_funding_through(&self, through_ms: u64) {
-        while let Some(&(event_ms, id, oracle_px, hourly_rate)) =
-            self.notifications.get(self.emitted.get())
-        {
-            if event_ms > through_ms {
+        while let Some(&(visible_ms, id, notice)) = self.notifications.get(self.emitted.get()) {
+            if visible_ms > through_ms {
                 break;
             }
             self.emitted.set(self.emitted.get() + 1);
 
-            let Ok(ms_i64) = i64::try_from(event_ms) else {
-                continue;
-            };
-            let Some(ts) = UnixNanos::from_millis_checked(ms_i64) else {
-                continue;
-            };
-            if let Some(px) = oracle_px {
-                let dp = self
-                    .cache
-                    .borrow()
-                    .instrument(&id)
-                    .map(Instrument::price_precision);
-                if let Some(dp) = dp
-                    && let Ok(price) = Price::from_decimal_dp(px, dp)
-                {
-                    let topic = msgbus::switchboard::get_mark_price_topic(id);
-                    msgbus::publish_mark_price(topic, &MarkPriceUpdate::new(id, price, ts, ts));
+            // The strategy bridge uses ts_event for decision time. Neither
+            // timestamp may backdate a decision to the exchange settlement.
+            let ts = UnixNanos::from(visible_ms * 1_000_000);
+            match notice {
+                FundingNotice::Mark(px) => {
+                    let dp = self
+                        .cache
+                        .borrow()
+                        .instrument(&id)
+                        .map(Instrument::price_precision);
+                    if let Some(dp) = dp
+                        && let Ok(price) = Price::from_decimal_dp(px, dp)
+                    {
+                        let topic = msgbus::switchboard::get_mark_price_topic(id);
+                        msgbus::publish_mark_price(topic, &MarkPriceUpdate::new(id, price, ts, ts));
+                    }
                 }
-            }
-            if let Some(rate) = hourly_rate {
-                let next_ns = i64::try_from(event_ms.saturating_add(HOUR_MS))
-                    .ok()
-                    .and_then(UnixNanos::from_millis_checked);
-                let topic = msgbus::switchboard::get_funding_rate_topic(id);
-                msgbus::publish_funding_rate(
-                    topic,
-                    &FundingRateUpdate::new(id, rate, Some(60), next_ns, ts, ts),
-                );
+                FundingNotice::Rate { rate, event_ms } => {
+                    let next_ns = i64::try_from(event_ms.saturating_add(HOUR_MS))
+                        .ok()
+                        .and_then(UnixNanos::from_millis_checked);
+                    let topic = msgbus::switchboard::get_funding_rate_topic(id);
+                    msgbus::publish_funding_rate(
+                        topic,
+                        &FundingRateUpdate::new(id, rate, Some(60), next_ns, ts, ts),
+                    );
+                }
             }
         }
     }
@@ -342,8 +389,9 @@ impl FundingClock {
     /// engine chunks. A market gap needs no fabricated quote or strategy tick.
     pub fn advance_backtest(&self, through_ms: u64, before: impl FnMut(UnixNanos)) -> Result<()> {
         ensure!(self.account.is_none(), "Expected a backtest funding clock");
+        self.settle_through(through_ms, before)?;
         self.emit_mark_funding_through(through_ms);
-        self.settle_through(through_ms, before)
+        Ok(())
     }
 
     // Nautilus processes venue modules after matching. A funding boundary
@@ -351,6 +399,11 @@ impl FundingClock {
     fn settle_through(&self, through_ms: u64, mut before: impl FnMut(UnixNanos)) -> Result<()> {
         let groups = self.prepare(through_ms)?;
         for group in groups {
+            // In a market gap publish earlier observations before posting a
+            // later period. Equal-time observations see the settled account.
+            if self.account.is_none() && group.ts.as_millis() > 0 {
+                self.emit_mark_funding_through(group.ts.as_millis() - 1);
+            }
             before(group.ts);
             let ts = group.ts;
             let amount = group.amount;
@@ -446,7 +499,7 @@ impl FundingClock {
                     if qty.is_zero() {
                         continue;
                     }
-                    let row = self.plan.periods.get(&(period, id));
+                    let row = self.plan.periods.get(&(period, id)).map(|entry| &entry.row);
                     let instrument = cache
                         .instrument(&id)
                         .context("unknown funding instrument")?;

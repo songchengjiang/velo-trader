@@ -8,18 +8,23 @@ use nautilus_model::{
     data::QuoteTick,
     identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
+    orders::Order,
 };
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use velo_command::{
     protocol::CommandError,
-    strategy::{StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade},
+    strategy::{
+        StrategyExecutionEvent, StrategyQuery, StrategyQueryResult, StrategyTrade,
+        normalize_strategy_data,
+    },
     strategy_step::{
         Session, StepBatch, StepReply, StepRequest, StrategyStepEnvelope, StrategyTradeAction,
     },
 };
 use velo_engine_core::{
-    StrategyStepOutcome, TsExecutionDriver, bridge::VeloStrategyBridge, role_gate::RoleGate,
+    StrategyStepOutcome, TsExecutionDriver, bridge::VeloStrategyBridge,
+    projections::order_to_status_report, role_gate::RoleGate,
 };
 use velo_venues::{OrderGate, OrderGateState};
 
@@ -33,6 +38,56 @@ use super::{
         is_fatal_guard_fault, query_timed_out,
     },
 };
+
+const MAX_OPEN_ORDERS: usize = 256;
+const MAX_ORDER_BYTES: usize = 256 * 1024;
+const MAX_SCANNED_ORDERS: usize = 4096;
+
+// Count normalized JSON without allocating a second copy of the response.
+struct OrderBytes(usize);
+
+impl io::Write for OrderBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn bounded_orders<T>(
+    orders: impl IntoIterator<Item = T>,
+    project: impl Fn(T) -> serde_json::Result<Value>,
+) -> Result<Value, CommandError> {
+    let mut rows = Vec::new();
+    let mut bytes = OrderBytes(MAX_ORDER_BYTES - 2); // Array brackets.
+    for order in orders {
+        if rows.len() == MAX_OPEN_ORDERS {
+            return Err(error(
+                "strategy_query_limit",
+                "Open orders exceed the 256 order budget",
+            ));
+        }
+        let mut row = project(order)
+            .map_err(|e| error("strategy_query_serialization_failed", e.to_string()))?;
+        normalize_strategy_data(&mut row, None);
+        if (!rows.is_empty() && io::Write::write_all(&mut bytes, b",").is_err())
+            || serde_json::to_writer(&mut bytes, &row).is_err()
+        {
+            return Err(error(
+                "strategy_query_limit",
+                "Open orders exceed the 256 KiB response budget",
+            ));
+        }
+        rows.push(row);
+    }
+    Ok(Value::Array(rows))
+}
 
 pub(super) struct AsyncHost {
     snapshots: AccountSnapshots,
@@ -191,6 +246,45 @@ impl AsyncHost {
         }
     }
 
+    fn open_orders(&self, instrument: Option<&str>) -> Result<Value, CommandError> {
+        let scope = instrument
+            .map(|name| {
+                self.instruments
+                    .iter()
+                    .map(Instrument::id)
+                    .find(|id| id.to_string() == name)
+                    .ok_or_else(|| {
+                        error("unknown_instrument", "Instrument outside the data binding")
+                    })
+            })
+            .transpose()?;
+        let ctx = self.backend.live_slot()?.ctx;
+        ctx.require_current_account()?;
+        let cache = ctx.node.cache.borrow();
+        // Count candidates before filtering. A sparse scope must not cause an
+        // arbitrarily long intersection scan inside a single iterator step.
+        let mut ids = cache.iter_client_order_ids_open(None, None, None, None);
+        let orders = ids
+            .by_ref()
+            .take(MAX_SCANNED_ORDERS)
+            .filter_map(|id| cache.order_ref(&id))
+            .filter(|o| {
+                o.account_id() == Some(ctx.account_id)
+                    && o.instrument_id().venue == ctx.primary_venue
+                    && scope.is_none_or(|id| o.instrument_id() == id)
+            });
+        let result = bounded_orders(orders, |o| {
+            serde_json::to_value(order_to_status_report(&o, ctx.account_id))
+        })?;
+        if ids.next().is_some() {
+            return Err(error(
+                "strategy_query_limit",
+                "Open orders exceed the 4096 order scan budget",
+            ));
+        }
+        Ok(result)
+    }
+
     fn query_at_version(
         &mut self,
         version: u64,
@@ -209,8 +303,17 @@ impl AsyncHost {
             return StrategyQueryResult::Ok { data };
         }
         if self.backend.state_version() == version {
-            let result =
-                execute_strategy_query(&self.backend, &self.instruments, query.clone(), remaining);
+            let result = match (&self.backend, &query) {
+                (SupervisorBackend::Live { .. }, StrategyQuery::Orders { instrument }) => {
+                    self.open_orders(instrument.as_deref())
+                }
+                _ => execute_strategy_query(
+                    &self.backend,
+                    &self.instruments,
+                    query.clone(),
+                    remaining,
+                ),
+            };
             if self.backend.state_version() == version
                 && (source.is_none() || source == Source::current(&self.backend))
             {
@@ -442,6 +545,34 @@ impl TsExecutionDriver for AsyncHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_order_limit_stops_before_projecting_the_extra_row() {
+        let project = |i| {
+            assert!(i < MAX_OPEN_ORDERS);
+            Ok(Value::from(i))
+        };
+        let ok = bounded_orders(0..MAX_OPEN_ORDERS, project).unwrap();
+        assert_eq!(ok.as_array().unwrap().len(), MAX_OPEN_ORDERS);
+        let err = bounded_orders(0.., project).unwrap_err();
+        assert_eq!(err.code, "strategy_query_limit");
+        assert!(err.message.contains("256 order"));
+    }
+
+    #[test]
+    fn open_order_byte_limit_includes_array_framing_and_escaping() {
+        // ["...", "x"] without spaces takes eight bytes plus the first value.
+        let row = "x".repeat(MAX_ORDER_BYTES - 8);
+        let ok = bounded_orders([&row[..], "x"], |s| Ok(Value::from(s))).unwrap();
+        assert_eq!(serde_json::to_vec(&ok).unwrap().len(), MAX_ORDER_BYTES);
+        let err = bounded_orders([&row[..], "\n", "unreachable"], |s| {
+            assert_ne!(s, "unreachable");
+            Ok(Value::from(s))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "strategy_query_limit");
+        assert!(err.message.contains("KiB"));
+    }
 
     #[test]
     fn single_market_reconnect_fences_openings_from_start_and_market_callbacks() {

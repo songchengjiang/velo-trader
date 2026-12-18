@@ -241,7 +241,9 @@ impl Catalog {
                 oracle_price: None,
                 evidence: json!({}),
             };
+            let mut visibility = (time, time);
             if let Some((row, _)) = &pair.oracle {
+                visibility = (row.visible_ms, row.rate_visible_ms);
                 ensure!(
                     row.event_ms == time,
                     "funding event mismatch for {id} period {period}"
@@ -288,7 +290,7 @@ impl Catalog {
                 settlement.evidence["oracle"] =
                     json!({"table_sha256":hash,"index":row,"receipt":receipt});
             }
-            plan.insert(id, settlement)?;
+            plan.insert_with_visibility(id, settlement, visibility.0, visibility.1)?;
         }
         Ok(outside)
     }

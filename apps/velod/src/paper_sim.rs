@@ -57,7 +57,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use tokio::task::JoinHandle;
+use tokio::{sync::mpsc, task::JoinHandle};
 use velo_command::{manifest::BarSource, protocol::CommandError};
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
 use velo_venues_core::funding::{FundingClock, FundingWindow};
@@ -113,7 +113,7 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             velo_venues_core::InsertDelay::Exchange,
             modules,
         )?;
-        let mut sim = PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?;
+        let (mut sim, inbox) = PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?;
         sim.funding = funding;
         Ok(Box::new(LiveSimulatedPaperClient {
             venue: cfg.sim_venue.venue,
@@ -122,6 +122,8 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             base_currency: cfg.sim_venue.base_currency,
             starting_balances: cfg.sim_venue.starting_balances.clone(),
             sim,
+            inbox: Some(inbox),
+            consumer: None,
             funding_timer: None,
             connected: AtomicBool::new(false),
             delays_ms: [
@@ -140,8 +142,23 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
     }
 }
 
+// LocalSet callbacks cannot await capacity. Losing a market event could
+// produce a false fill, so exhaustion permanently fails this simulation.
+const PAPER_QUEUE_CAPACITY: usize = 4096;
+
+enum PaperEvent {
+    Quote(QuoteTick),
+    Depth(OrderBookDeltas, Option<QuoteTick>),
+    Mark(MarkPriceUpdate),
+    Trade(TradeTick),
+    Flush(Option<InstrumentId>, Option<QuoteTick>),
+    Funding(UnixNanos),
+}
+
 #[derive(Clone)]
 struct PaperSimState {
+    events: mpsc::Sender<PaperEvent>,
+    overflows: Rc<Cell<u64>>,
     funding: Option<(Rc<FundingClock>, Arc<AtomicBool>)>,
     cache: Rc<RefCell<Cache>>,
     virtual_clock: Rc<RefCell<VirtualClock>>,
@@ -163,7 +180,8 @@ impl PaperSimState {
         account_id: AccountId,
         cache: Rc<RefCell<Cache>>,
         nautilus_cfg: nautilus_backtest::config::SimulatedVenueConfig,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<(Self, mpsc::Receiver<PaperEvent>)> {
+        let (events, inbox) = mpsc::channel(PAPER_QUEUE_CAPACITY);
         let virtual_clock = Rc::new(RefCell::new(VirtualClock::new()));
         let clock: Rc<RefCell<dyn Clock>> = virtual_clock.clone();
         let exchange = Rc::new(RefCell::new(SimulatedExchange::new(
@@ -183,19 +201,148 @@ impl PaperSimState {
         exchange
             .borrow_mut()
             .register_client(Rc::new(inner.clone()));
-        Ok(Self {
-            cache,
-            virtual_clock,
-            funding: None,
-            arrivals: Rc::default(),
-            last_settlement: Rc::default(),
-            failure: Rc::default(),
-            exchange,
-            inner,
-            registered: Rc::default(),
-            quote_books: Rc::default(),
-            live_mark_instruments: Rc::default(),
-        })
+        Ok((
+            Self {
+                events,
+                overflows: Rc::default(),
+                cache,
+                virtual_clock,
+                funding: None,
+                arrivals: Rc::default(),
+                last_settlement: Rc::default(),
+                failure: Rc::default(),
+                exchange,
+                inner,
+                registered: Rc::default(),
+                quote_books: Rc::default(),
+                live_mark_instruments: Rc::default(),
+            },
+            inbox,
+        ))
+    }
+
+    fn overflow(&self) {
+        let count = self.overflows.get().saturating_add(1);
+        self.overflows.set(count);
+        if count == 1 {
+            let reason = format!(
+                "Paper simulation queue overflow (capacity {PAPER_QUEUE_CAPACITY}), stopping matching"
+            );
+            eprintln!("velod: {reason}");
+            *self.failure.borrow_mut() = Some(reason);
+            if let Some((_, unsettled)) = &self.funding {
+                unsettled.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn enqueue(&self, event: PaperEvent) {
+        if self.failure.borrow().is_none() && self.events.try_send(event).is_err() {
+            self.overflow();
+        }
+    }
+
+    // Check both bounds before passing a command to the native client.
+    // No await separates admission and the corresponding flush on this LocalSet.
+    fn check_command(&self, delay_ms: u64) -> anyhow::Result<()> {
+        self.check()?;
+        if self.events.capacity() == 0
+            || self.events.is_closed()
+            || (delay_ms != 0 && self.arrivals.borrow().len() >= PAPER_QUEUE_CAPACITY)
+        {
+            self.overflow();
+        }
+        self.check()
+    }
+
+    // A single sleeper tracks the earliest outstanding exchange arrival.
+    // An incoming event may move this deadline earlier, even for another market.
+    async fn consume(self, mut inbox: mpsc::Receiver<PaperEvent>) {
+        while self.failure.borrow().is_none() {
+            let next = self.arrivals.borrow().first().copied();
+            let event = if let Some(due) = next {
+                let delay = due
+                    .as_u64()
+                    .saturating_sub(get_atomic_clock_realtime().get_time_ns().as_u64());
+                tokio::select! {
+                    biased;
+                    event = inbox.recv() => event,
+                    _ = tokio::time::sleep(Duration::from_nanos(delay)) => {
+                        let ts = self.advance_clock(due);
+                        self.settle(ts);
+                        continue;
+                    }
+                }
+            } else {
+                inbox.recv().await
+            };
+            let Some(event) = event else { break };
+            if self.failure.borrow().is_some() {
+                break;
+            }
+            if let Err(err) = self.process_event(event) {
+                *self.failure.borrow_mut() = Some(err.to_string());
+                break;
+            }
+        }
+    }
+
+    fn process_event(&self, event: PaperEvent) -> anyhow::Result<()> {
+        let (id, time) = match &event {
+            PaperEvent::Quote(q) => (Some(q.instrument_id), q.ts_init),
+            PaperEvent::Depth(d, _) => (Some(d.instrument_id), d.ts_init),
+            PaperEvent::Mark(m) => (Some(m.instrument_id), m.ts_init),
+            PaperEvent::Trade(t) => (Some(t.instrument_id), t.ts_init),
+            PaperEvent::Flush(id, quote) => {
+                (*id, quote.map_or(UnixNanos::default(), |q| q.ts_init))
+            }
+            PaperEvent::Funding(due) => {
+                let ts = self.advance_clock(*due);
+                self.settle(ts);
+                return Ok(());
+            }
+        };
+        let inst = id
+            .filter(|id| !self.registered.borrow().contains(id))
+            .and_then(|id| self.cache.borrow().instrument(&id).cloned());
+        let ts = self.advance_clock(time.max(get_atomic_clock_realtime().get_time_ns()));
+        self.inner.drain_queued_events();
+        {
+            let mut ex = self.exchange.borrow_mut();
+            if let Some(inst) = inst {
+                self.register_inst(&mut ex, inst);
+            }
+            match event {
+                PaperEvent::Quote(q) | PaperEvent::Flush(_, Some(q)) => {
+                    LiveSimulatedPaperClient::apply_quote(self, &mut ex, q)?;
+                }
+                PaperEvent::Depth(d, fallback) => {
+                    let id = d.instrument_id;
+                    if ex.get_book(id).is_none_or(|b| b.ts_last <= d.ts_event) {
+                        ex.process_order_book_deltas(&d)?;
+                        self.quote_books.borrow_mut().remove(&id);
+                        if let Some(q) = fallback {
+                            LiveSimulatedPaperClient::update_quote(
+                                &mut ex,
+                                &mut self.quote_books.borrow_mut(),
+                                q,
+                            )?;
+                        }
+                    }
+                }
+                PaperEvent::Mark(update) => {
+                    self.live_mark_instruments
+                        .borrow_mut()
+                        .insert(update.instrument_id);
+                    ex.process_mark_price(&update)?;
+                }
+                PaperEvent::Trade(trade) => ex.process_trade_tick(&trade)?,
+                PaperEvent::Flush(_, None) => {}
+                PaperEvent::Funding(_) => unreachable!(),
+            }
+        }
+        self.settle(ts);
+        self.check()
     }
 
     fn schedule_arrival(&self, sent: UnixNanos, delay_ms: u64) -> Option<UnixNanos> {
@@ -296,12 +443,17 @@ struct LiveSimulatedPaperClient {
     connected: AtomicBool,
     delays_ms: [u64; 3],
     quote_subscription_active: bool,
+    inbox: Option<mpsc::Receiver<PaperEvent>>,
+    consumer: Option<JoinHandle<()>>,
     funding_timer: Option<JoinHandle<()>>,
 }
 
 impl Drop for LiveSimulatedPaperClient {
     fn drop(&mut self) {
         self.stop_funding_timer();
+        if let Some(task) = self.consumer.take() {
+            task.abort();
+        }
     }
 }
 
@@ -338,8 +490,8 @@ impl LiveSimulatedPaperClient {
                     .as_u64()
                     .saturating_sub(get_atomic_clock_realtime().get_time_ns().as_u64());
                 tokio::time::sleep(Duration::from_nanos(delay)).await;
-                cursor = sim.advance_clock(due);
-                sim.settle(cursor);
+                sim.enqueue(PaperEvent::Funding(due));
+                cursor = due;
                 if sim.check().is_err() {
                     break;
                 }
@@ -454,7 +606,7 @@ impl LiveSimulatedPaperClient {
             clear.flags |= RecordFlag::F_LAST as u8;
             return Some(OrderBookDeltas::new(id, vec![clear]));
         };
-        // A preceding quote task may still be waiting on the LocalSet.
+        // A preceding quote may still be waiting on the LocalSet.
         if !deltas
             .deltas
             .first()
@@ -508,40 +660,10 @@ impl LiveSimulatedPaperClient {
     }
 
     fn schedule_flush(&self, instrument_id: Option<InstrumentId>, sent: UnixNanos, delay_ms: u64) {
-        let sim = self.sim.clone();
-        let arrival = sim.schedule_arrival(sent, delay_ms);
-        tokio::task::spawn_local(async move {
-            let now = get_atomic_clock_realtime().get_time_ns();
-            if let Some(inst_id) = instrument_id {
-                let (inst, quote) = {
-                    let c = sim.cache.borrow();
-                    (c.instrument(&inst_id).cloned(), c.quote(&inst_id).copied())
-                };
-                if let Some(inst) = inst {
-                    sim.advance_clock(quote.map_or(now, |q| q.ts_init.max(now)));
-                    let mut ex = sim.exchange.borrow_mut();
-                    sim.register_inst(&mut ex, inst);
-                    if let Some(q) = quote
-                        && let Err(err) = Self::apply_quote(&sim, &mut ex, q)
-                    {
-                        *sim.failure.borrow_mut() = Some(err.to_string());
-                        return;
-                    }
-                }
-            }
-            sim.inner.drain_queued_events();
-            let ts = sim.advance_clock(get_atomic_clock_realtime().get_time_ns());
-            sim.settle(ts);
-            // The exchange stores the command at the arrival timestamp. Wake
-            // it even if no market data arrives, without adding another delay.
-            if let Some(due) = arrival.filter(|due| *due > ts) {
-                tokio::time::sleep(Duration::from_nanos(due.as_u64() - ts.as_u64())).await;
-                if sim.arrivals.borrow().contains(&due) {
-                    let ts = sim.advance_clock(due);
-                    sim.settle(ts);
-                }
-            }
-        });
+        self.sim.schedule_arrival(sent, delay_ms);
+        // Capture this dispatch's quote, never a newer one from the queue tail.
+        let quote = instrument_id.and_then(|id| self.sim.cache.borrow().quote(&id).copied());
+        self.sim.enqueue(PaperEvent::Flush(instrument_id, quote));
     }
 }
 
@@ -621,30 +743,14 @@ impl ExecutionClient for LiveSimulatedPaperClient {
             }
             ex.initialize_account();
         }
+        if let Some(inbox) = self.inbox.take() {
+            self.consumer = Some(tokio::task::spawn_local(self.sim.clone().consume(inbox)));
+        }
         if !self.quote_subscription_active {
             let sim = self.sim.clone();
             let pattern = MStr::<Pattern>::from(format!("data.quotes.{}.*", self.venue));
             let handler = TypedHandler::from(move |quote: &QuoteTick| {
-                let (q, sim) = (*quote, sim.clone());
-                tokio::task::spawn_local(async move {
-                    let inst_opt = (!sim.registered.borrow().contains(&q.instrument_id))
-                        .then(|| sim.cache.borrow().instrument(&q.instrument_id).cloned())
-                        .flatten();
-                    let ts =
-                        sim.advance_clock(q.ts_init.max(get_atomic_clock_realtime().get_time_ns()));
-                    sim.inner.drain_queued_events();
-                    {
-                        let mut ex = sim.exchange.borrow_mut();
-                        if let Some(inst) = inst_opt {
-                            sim.register_inst(&mut ex, inst);
-                        }
-                        if let Err(err) = Self::apply_quote(&sim, &mut ex, q) {
-                            *sim.failure.borrow_mut() = Some(err.to_string());
-                            return;
-                        }
-                    }
-                    sim.settle(ts);
-                });
+                sim.enqueue(PaperEvent::Quote(*quote));
             });
             msgbus::subscribe_quotes(pattern, handler, None);
 
@@ -655,7 +761,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                 // Read the cache in the same dispatch as the managed updater.
                 // A later task can otherwise see the next compact frame, and
                 // must never hold a cache borrow across exchange matching.
-                let sim = sim_deltas.clone();
+                let sim = &sim_deltas;
                 let id = deltas.instrument_id;
                 let (d, fallback) = {
                     let cache = sim.cache.borrow();
@@ -680,102 +786,22 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                     });
                     (d, fallback)
                 };
-                let Some(d) = d else { return };
-                tokio::task::spawn_local(async move {
-                    let inst_opt = (!sim.registered.borrow().contains(&d.instrument_id))
-                        .then(|| sim.cache.borrow().instrument(&d.instrument_id).cloned())
-                        .flatten();
-                    let ts =
-                        sim.advance_clock(d.ts_init.max(get_atomic_clock_realtime().get_time_ns()));
-                    sim.inner.drain_queued_events();
-                    {
-                        let mut ex = sim.exchange.borrow_mut();
-                        if let Some(inst) = inst_opt {
-                            sim.register_inst(&mut ex, inst);
-                        }
-                        if ex.get_book(id).is_none_or(|b| b.ts_last <= d.ts_event) {
-                            if let Err(err) = ex.process_order_book_deltas(&d) {
-                                *sim.failure.borrow_mut() = Some(err.to_string());
-                                return;
-                            }
-                            sim.quote_books.borrow_mut().remove(&id);
-                            if let Some(q) = fallback
-                                && let Err(err) = Self::update_quote(
-                                    &mut ex,
-                                    &mut sim.quote_books.borrow_mut(),
-                                    q,
-                                )
-                            {
-                                *sim.failure.borrow_mut() = Some(err.to_string());
-                                return;
-                            }
-                        }
-                    }
-                    sim.settle(ts);
-                });
+                if let Some(d) = d {
+                    sim.enqueue(PaperEvent::Depth(d, fallback));
+                }
             });
             msgbus::subscribe_book_deltas(deltas_pattern, deltas_handler, None);
 
             let sim_mp = self.sim.clone();
             let mp_pattern = MStr::<Pattern>::from(format!("data.mark_prices.{}.*", self.venue));
             let mp_handler = TypedHandler::from(move |mp: &MarkPriceUpdate| {
-                let (update, sim) = (*mp, sim_mp.clone());
-                tokio::task::spawn_local(async move {
-                    sim.live_mark_instruments
-                        .borrow_mut()
-                        .insert(update.instrument_id);
-                    let inst_opt = (!sim.registered.borrow().contains(&update.instrument_id))
-                        .then(|| {
-                            sim.cache
-                                .borrow()
-                                .instrument(&update.instrument_id)
-                                .cloned()
-                        })
-                        .flatten();
-                    let ts = sim.advance_clock(
-                        update
-                            .ts_init
-                            .max(get_atomic_clock_realtime().get_time_ns()),
-                    );
-                    sim.inner.drain_queued_events();
-                    {
-                        let mut ex = sim.exchange.borrow_mut();
-                        if let Some(inst) = inst_opt {
-                            sim.register_inst(&mut ex, inst);
-                        }
-                        if let Err(err) = ex.process_mark_price(&update) {
-                            *sim.failure.borrow_mut() = Some(err.to_string());
-                            return;
-                        }
-                    }
-                    sim.settle(ts);
-                });
+                sim_mp.enqueue(PaperEvent::Mark(*mp));
             });
             msgbus::subscribe_mark_prices(mp_pattern, mp_handler, None);
             let trades = self.sim.clone();
             let pattern = MStr::<Pattern>::from(format!("data.trades.{}.*", self.venue));
             let handler = TypedHandler::from(move |trade: &TradeTick| {
-                let (trade, sim) = (*trade, trades.clone());
-                tokio::task::spawn_local(async move {
-                    let ts = sim.advance_clock(
-                        trade.ts_init.max(get_atomic_clock_realtime().get_time_ns()),
-                    );
-                    sim.inner.drain_queued_events();
-                    {
-                        let mut exchange = sim.exchange.borrow_mut();
-                        if !sim.registered.borrow().contains(&trade.instrument_id)
-                            && let Some(inst) =
-                                sim.cache.borrow().instrument(&trade.instrument_id).cloned()
-                        {
-                            sim.register_inst(&mut exchange, inst);
-                        }
-                        if let Err(err) = exchange.process_trade_tick(&trade) {
-                            *sim.failure.borrow_mut() = Some(err.to_string());
-                            return;
-                        }
-                    }
-                    sim.settle(ts);
-                });
+                trades.enqueue(PaperEvent::Trade(*trade));
             });
             msgbus::subscribe_trades(pattern, handler, None);
             self.quote_subscription_active = true;
@@ -801,7 +827,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[0])?;
         let sent = cmd.ts_init;
         self.sim.inner.submit_order(cmd)?;
         self.schedule_submission_flush(id, sent);
@@ -809,21 +835,21 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[0])?;
         let sent = cmd.ts_init;
         self.sim.inner.submit_order_list(cmd)?;
         self.schedule_submission_flush(id, sent);
         Ok(())
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[1])?;
         let sent = cmd.ts_init;
         self.sim.inner.modify_order(cmd)?;
         self.schedule_flush(None, sent, self.delays_ms[1]);
         Ok(())
     }
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[1])?;
         let sent = cmd.ts_init;
         self.sim.inner.batch_modify_orders(cmd)?;
         self.schedule_flush(None, sent, self.delays_ms[1]);
@@ -831,7 +857,7 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[2])?;
         let sent = cmd.ts_init;
         self.sim.inner.cancel_order(cmd)?;
         self.schedule_flush(Some(id), sent, self.delays_ms[2]);
@@ -839,14 +865,14 @@ impl ExecutionClient for LiveSimulatedPaperClient {
     }
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let id = cmd.instrument_id;
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[2])?;
         let sent = cmd.ts_init;
         self.sim.inner.cancel_all_orders(cmd)?;
         self.schedule_flush(Some(id), sent, self.delays_ms[2]);
         Ok(())
     }
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        self.sim.check()?;
+        self.sim.check_command(self.delays_ms[2])?;
         let sent = cmd.ts_init;
         self.sim.inner.batch_cancel_orders(cmd)?;
         self.schedule_flush(None, sent, self.delays_ms[2]);
@@ -1318,48 +1344,148 @@ mod tests {
     use super::*;
     use nautilus_model::enums::BookType;
 
+    use nautilus_backtest::{
+        config::BacktestEngineConfig,
+        engine::BacktestEngine,
+        modules::{
+            AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
+            SimulationModuleResult,
+        },
+    };
+    use nautilus_common::messages::execution::TradingCommand;
+    use velo_venues_core::{
+        InsertDelay, SimExecutionParams, SimulatedVenueOptions, build_hyperliquid_simulated_venue,
+        build_simulated_venue_config,
+    };
+
+    #[derive(Default)]
+    struct Probe(RefCell<Vec<UnixNanos>>);
+    impl SimulationModule for Probe {
+        fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn process(
+            &self,
+            ts: UnixNanos,
+            _: &ExchangeContext,
+        ) -> anyhow::Result<SimulationModuleResult> {
+            self.0.borrow_mut().push(ts);
+            Ok(SimulationModuleResult::NotReady)
+        }
+        fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn log_diagnostics(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reset(&self) -> anyhow::Result<()> {
+            self.0.borrow_mut().clear();
+            Ok(())
+        }
+    }
+
+    fn queued_sim(probe: Rc<Probe>) -> (PaperSimState, mpsc::Receiver<PaperEvent>) {
+        let spec = build_hyperliquid_simulated_venue(&SimulatedVenueOptions::default()).unwrap();
+        let (sim, inbox) = PaperSimState::new(
+            TraderId::from("QUEUE-001"),
+            AccountId::from("HYPERLIQUID-001"),
+            Rc::default(),
+            build_simulated_venue_config(
+                &spec,
+                InsertDelay::Exchange,
+                vec![SimulationModuleHandle::from_rc(probe)],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for inst in FixtureDataClient::default_instruments(spec.venue) {
+            sim.register_inst(&mut sim.exchange.borrow_mut(), inst);
+        }
+        (sim, inbox)
+    }
+
+    #[test]
+    fn paper_queue_overflow_fails_closed_without_evicting_the_head() {
+        let (sim, mut inbox) = queued_sim(Rc::default());
+        for i in 1..=PAPER_QUEUE_CAPACITY {
+            sim.enqueue(PaperEvent::Funding((i as u64).into()));
+        }
+        sim.check().unwrap();
+        assert_eq!(sim.events.capacity(), 0);
+        sim.enqueue(PaperEvent::Flush(None, None));
+        assert_eq!(sim.overflows.get(), 1);
+        assert!(
+            sim.check_command(0)
+                .unwrap_err()
+                .to_string()
+                .contains("queue overflow")
+        );
+        assert_eq!(inbox.len(), PAPER_QUEUE_CAPACITY);
+        assert!(matches!(inbox.try_recv(), Ok(PaperEvent::Funding(ts)) if ts.as_u64() == 1));
+    }
+
+    #[tokio::test]
+    async fn paper_consumer_preserves_fifo_across_event_types_and_arrivals() {
+        let probe = Rc::new(Probe::default());
+        let (sim, mut inbox) = queued_sim(probe.clone());
+        let a = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let b = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let start = get_atomic_clock_realtime().get_time_ns().as_u64() + 60_000_000_000;
+        let [t0, t1, t2, t3, t4, t5] =
+            [0u64, 1, 2, 3, 4, 5].map(|i| UnixNanos::from(start + i * 1_000_000));
+        let quote = FixtureDataClient::fixture_quote(a, 0.0, t0);
+        sim.enqueue(PaperEvent::Quote(quote));
+        sim.enqueue(PaperEvent::Mark(MarkPriceUpdate::new(
+            a,
+            quote.ask_price,
+            t1,
+            t1,
+        )));
+        sim.enqueue(PaperEvent::Trade(TradeTick::new(
+            a,
+            quote.ask_price,
+            quote.ask_size,
+            AggressorSide::Buy,
+            TradeId::from("paper-1"),
+            t2,
+            t2,
+        )));
+        let flush = FixtureDataClient::fixture_quote(a, 1.0, t3);
+        assert_eq!(sim.schedule_arrival(t3, 1), Some(t4));
+        sim.enqueue(PaperEvent::Flush(Some(a), Some(flush)));
+        let mut clear = OrderBookDelta::clear(b, 1, t5, t5);
+        clear.flags |= RecordFlag::F_LAST as u8;
+        sim.enqueue(PaperEvent::Depth(
+            OrderBookDeltas::new(b, vec![clear]),
+            None,
+        ));
+        inbox.close();
+        sim.clone().consume(inbox).await;
+        sim.check().unwrap();
+        assert_eq!(probe.0.take(), [t0, t1, t2, t3, t4, t5]);
+        assert_eq!(sim.quote_books.borrow()[&a].bid_price, flush.bid_price);
+        assert!(sim.live_mark_instruments.borrow().contains(&a));
+        assert!(sim.arrivals.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paper_consumer_wakes_without_a_followup_tick() {
+        let probe = Rc::new(Probe::default());
+        let (sim, inbox) = queued_sim(probe.clone());
+        let due = sim
+            .schedule_arrival(get_atomic_clock_realtime().get_time_ns(), 1000)
+            .unwrap();
+        sim.enqueue(PaperEvent::Flush(None, None));
+        tokio::select! {
+            _ = sim.clone().consume(inbox) => panic!("consumer exited before the deadline"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        assert!(sim.arrivals.borrow().is_empty());
+        assert_eq!(probe.0.borrow().last(), Some(&due));
+    }
+
     #[test]
     fn cross_market_arrival_settles_before_only_the_other_market_ticks() {
-        use nautilus_backtest::{
-            config::BacktestEngineConfig,
-            engine::BacktestEngine,
-            modules::{
-                AccountAdjustmentOutcome, ExchangeContext, SimulationModule,
-                SimulationModuleHandle, SimulationModuleResult,
-            },
-        };
-        use nautilus_common::messages::execution::TradingCommand;
-        use velo_venues_core::{
-            InsertDelay, SimExecutionParams, SimulatedVenueOptions,
-            build_hyperliquid_simulated_venue, build_simulated_venue_config,
-        };
-
-        #[derive(Default)]
-        struct Probe(RefCell<Vec<UnixNanos>>);
-        impl SimulationModule for Probe {
-            fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn process(
-                &self,
-                ts: UnixNanos,
-                _: &ExchangeContext,
-            ) -> anyhow::Result<SimulationModuleResult> {
-                self.0.borrow_mut().push(ts);
-                Ok(SimulationModuleResult::NotReady)
-            }
-            fn acknowledge(&self, _: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn log_diagnostics(&self) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn reset(&self) -> anyhow::Result<()> {
-                self.0.borrow_mut().clear();
-                Ok(())
-            }
-        }
-
         let spec = build_hyperliquid_simulated_venue(&SimulatedVenueOptions {
             execution: SimExecutionParams::default().with_latencies(0, None, Some(5)),
             ..Default::default()
@@ -1463,7 +1589,7 @@ mod tests {
         engine.dispose();
 
         for timer_wins in [true, false] {
-            let sim = PaperSimState::new(
+            let (sim, _inbox) = PaperSimState::new(
                 trader,
                 AccountId::from("HYPERLIQUID-001"),
                 Rc::new(RefCell::new(Cache::default())),
