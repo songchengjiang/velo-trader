@@ -1229,7 +1229,7 @@ async fn mock_host(
         .unwrap();
         return (host, dir, http_task, ws_task, state);
     }
-    let host = LiveNodeHost::build(LiveNodeHostConfig {
+    let host = LiveNodeHost::build_async(LiveNodeHostConfig {
         trader_id: TraderId::from("TRADER-A2A-LIVE"),
         venue,
         venue_env: VenueEnvironment::Testnet,
@@ -1261,6 +1261,7 @@ async fn mock_host(
         max_order_submit_rate: None,
         max_order_modify_rate: None,
     })
+    .await
     .unwrap();
     (host, dir, http_task, ws_task, state)
 }

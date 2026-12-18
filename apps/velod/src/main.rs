@@ -591,7 +591,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 "TRADER-TESTNET"
             });
             let account_id = AccountId::from(format!("{primary_venue}-001").as_str());
-            let host = LiveNodeHost::build(LiveNodeHostConfig {
+            let mut host = LiveNodeHost::build_async(LiveNodeHostConfig {
                 trader_id,
                 venue: primary_venue,
                 venue_env: env,
@@ -620,6 +620,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 max_order_submit_rate: Some(max_order_submit_rate),
                 max_order_modify_rate: Some(max_order_modify_rate),
             })
+            .await
             .map_err(|e| RunError::Execution(args.environment, e.into()))?;
             if args.live {
                 let extra = RiskLimitUpdate {
@@ -630,10 +631,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     ..Default::default()
                 };
                 if !extra.is_empty() {
-                    host.ctx
-                        .execution.risk_gate
-                        .configure(extra, None)
-                        .map_err(|e| RunError::InvalidConfig(e.message))?;
+                    host = host.with_startup_limits(extra).await.map_err(RunError::InvalidConfig)?;
                 }
             }
             (host, args.live, Some(ws_action_limit))

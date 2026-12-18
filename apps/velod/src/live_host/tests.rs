@@ -26,6 +26,7 @@ use super::{lifecycle::WatcherGuard, *};
 
 mod fault_cleanup;
 pub(super) mod resume_races;
+pub(super) mod startup_risk;
 
 #[test]
 fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {

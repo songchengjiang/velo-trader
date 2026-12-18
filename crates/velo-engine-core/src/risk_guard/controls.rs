@@ -90,10 +90,14 @@ fn resume_marker(store: &RiskConfigStore) -> std::path::PathBuf {
     store.path().with_extension("resume-pending")
 }
 
-pub(super) fn load_operator_config(store: &RiskConfigStore) -> anyhow::Result<PersistedRiskConfig> {
+pub(super) fn load_operator_config(
+    store: &RiskConfigStore,
+    on_repair: impl FnOnce(&std::path::Path),
+) -> anyhow::Result<PersistedRiskConfig> {
     let mut config = store.load()?;
     if resume_marker(store).try_exists()? && !config.paused {
         config.paused = true;
+        on_repair(store.path());
         store.save(&config)?;
     }
     Ok(config)
@@ -772,7 +776,7 @@ mod resume_tests {
         drop(staged);
         assert!(gate.config().paused && gate.is_paused() && marker.exists());
         std::fs::remove_dir(store.path()).unwrap();
-        assert!(load_operator_config(&store).unwrap().paused);
+        assert!(load_operator_config(&store, |_| {}).unwrap().paused);
     }
 
     #[test]

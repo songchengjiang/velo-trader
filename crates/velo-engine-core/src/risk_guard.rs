@@ -274,7 +274,17 @@ impl VeloRiskGuard {
         store: Arc<RiskConfigStore>,
         audit: Option<Arc<AuditLog>>,
     ) -> anyhow::Result<Self> {
-        let config = controls::load_operator_config(&store)?;
+        Self::with_store_on_repair(store, audit, |_| {})
+    }
+
+    /// Blocking startup. Notify the caller only when a pending operator pause
+    /// requires rewriting the configuration, before creating the checkpoint.
+    pub fn with_store_on_repair(
+        store: Arc<RiskConfigStore>,
+        audit: Option<Arc<AuditLog>>,
+        on_repair: impl FnOnce(&std::path::Path),
+    ) -> anyhow::Result<Self> {
+        let config = controls::load_operator_config(&store, on_repair)?;
         let mut inner = GateInner::from_config(config).map_err(anyhow::Error::msg)?;
         inner.restore_checkpoint(&store)?;
         let inner = Arc::new(Mutex::new(inner));

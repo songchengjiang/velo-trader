@@ -369,7 +369,7 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             max_order_modify_rate: None,
         };
 
-        let host = LiveNodeHost::build(cfg).unwrap();
+        let host = LiveNodeHost::build_async(cfg).await.unwrap();
         let bcast = bcast_tx.clone();
 
         host.run_hosted(|ctx| async move {
