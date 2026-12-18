@@ -9,7 +9,7 @@ fn main() {
         .split(',')
         .any(|feature| feature == "crt-static");
 
-    if msvc && !static_crt {
+    if cfg!(feature = "ts") && msvc && !static_crt {
         // The prebuilt V8 archive requests the static CRT by default.
         println!("cargo:rustc-link-arg=/NODEFAULTLIB:libcmt.lib");
     }

@@ -167,18 +167,16 @@ impl JobHistory {
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
         chunk: usize,
-    ) -> velo_replay::reader::DecodeControl {
+    ) -> crate::data::DecodeControl {
         let history = self.clone();
-        velo_replay::reader::DecodeControl::new(stop, batch_bytes(chunk)).with_metadata_budget(
-            move |len| {
-                // Raw JSON, deserialized strings, path and funding indices.
-                history
-                    .retain(len.saturating_mul(4))
-                    .map_err(std::io::Error::other)
-            },
-        )
+        crate::data::DecodeControl::new(stop, batch_bytes(chunk)).with_metadata_budget(move |len| {
+            // Raw JSON, deserialized strings, path and funding indices.
+            history
+                .retain(len.saturating_mul(4))
+                .map_err(std::io::Error::other)
+        })
     }
-    pub(crate) fn meter(self: &Arc<Self>) -> velo_engine_core::backtest_host::HistoryMeter {
+    pub(crate) fn meter(self: &Arc<Self>) -> crate::execution::host::HistoryMeter {
         let history = self.clone();
         let mut previous = 0;
         let mut orders = MemoryLease {

@@ -3,10 +3,7 @@
 //! concurrent parallel execution, and unified `&Cache` `on_quote`/`on_trade`/`on_bar` parity.
 
 // Synthetic fundingHistory proves settlement before the short BTC windows.
-const FUNDING_CATALOG: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../crates/replay/tests/fixtures/short-funding"
-);
+const FUNDING_CATALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/short-funding");
 
 use std::{
     collections::BTreeMap,
@@ -42,9 +39,19 @@ use nautilus_model::{
 use parquet::arrow::ArrowWriter;
 use serde_json::Value;
 use tokio::sync::watch;
+use velo_backtest::data::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
+use velo_backtest::execution::driver::{
+    BacktestStepHandler, BacktestStepHandlerFactory, BacktestStepInput, BacktestStepOutput,
+    DispatchDelays, ReplayDriver,
+};
+use velo_backtest::execution::host::{
+    BacktestHostHandle, BacktestRunConfig, MountedBacktestStrategy, MountedHandler,
+};
+use velo_backtest::execution::strategy::answer_backtest_query;
 use velo_backtest::{
     in_process_ts::SyncDirectDriverFactory,
-    replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
+    replay::DEFAULT_CHUNK_FRAMES,
+    replay::{ReplayBacktestSource, hyperliquid_simulated_venue_spec},
 };
 use velo_command::{
     protocol::BacktestState,
@@ -54,21 +61,12 @@ use velo_command::{
     },
     strategy_step::{StepBatch, StepReply, StepRequest, build_bar_type_table},
 };
+use velo_engine_core::execution::CommandRejection;
 use velo_engine_core::{
-    backtest_host::{
-        BACKTEST_CHUNK_FRAMES, BacktestHostHandle, BacktestRunConfig, BacktestRunMode,
-        MountedBacktestStrategy, MountedHandler,
-    },
-    backtest_strategy_core::answer_backtest_query,
-    bridge::{
-        BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
-        BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BridgeTelemetry,
-        DispatchDelays, ReplayDriver, VeloStrategyBridge,
-    },
+    bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
     risk_guard::VeloRiskGuard,
     strategy_staging::stage_strategy_file,
 };
-use velo_replay::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder};
 use velo_ts_runtime::RuntimeGuardConfig;
 
 fn cli_bin() -> PathBuf {
@@ -814,9 +812,7 @@ export default {
             to_ms: (T0 + 500) as u64,
             initial_balance,
             latency_ms: 0,
-            mode: BacktestRunMode::Batch {
-                chunk_frames: BACKTEST_CHUNK_FRAMES,
-            },
+            chunk_frames: DEFAULT_CHUNK_FRAMES,
             risk_gate: VeloRiskGuard::in_memory(),
             strategies: vec![MountedBacktestStrategy {
                 strategy_id: StrategyId::from("VELO-BT-CANCEL"),
@@ -1253,7 +1249,7 @@ fn thread_bridge_provides_cache_queries_in_on_quote_on_trade_and_on_bar() {
         fn on_finish_with_context(
             &mut self,
             _trailing_exec_events: Vec<StrategyExecutionEvent>,
-            _trailing_rejections: Vec<BacktestCommandRejection>,
+            _trailing_rejections: Vec<CommandRejection>,
         ) {
             if self.finished {
                 return;
@@ -1794,9 +1790,9 @@ fn check_order_action(
 ) {
     use nautilus_common::actor::registry::try_get_actor_unchecked;
     use nautilus_model::{enums::OrderStatus, orders::Order};
+    use velo_backtest::execution::strategy::plan_backtest_trade;
     use velo_engine_core::{
-        backtest_strategy_core::plan_backtest_trade,
-        bridge::BufferedStrategyCommand,
+        execution::BufferedStrategyCommand,
         manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualDeskWaiters, VeloManualDesk},
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -2662,11 +2658,10 @@ export default VeloStrategy({
     // Case 2: Hardcoded 2,048 valid L2 rows (complete default chunk 1 where strategy processes
     // all 2,048 quotes and fills its market buy) followed by a malformed price at frame 2,049
     // (index 2,048 -> first frame of chunk 2). Do NOT derive the input length from
-    // `BACKTEST_CHUNK_FRAMES` so any accidental drift away from the 2,048-frame default batch
+    // `DEFAULT_CHUNK_FRAMES` so any accidental drift away from the 2,048-frame default batch
     // boundary fails this regression test immediately!
     // Must exit non-zero, run `on_stop` -> `stopped`, AND preserve all 2,048 processed frames & fills.
-    assert_eq!(BACKTEST_CHUNK_FRAMES, 2_048);
-    assert_eq!(velo_replay::DEFAULT_CHUNK_FRAMES, 2_048);
+    assert_eq!(DEFAULT_CHUNK_FRAMES, 2_048);
     let mut rows: Vec<(i64, &str, &str)> = Vec::with_capacity(2_049);
     for i in 0..2_048usize {
         rows.push((T0 + i as i64, "100.0", "100.5"));
@@ -2781,9 +2776,8 @@ mod windows_ctrl_c_passthrough {
     use arrow_schema::{DataType, Field};
     use parquet::arrow::ArrowWriter;
     use serde_json::Value;
-    use velo_engine_core::backtest_host::BACKTEST_CHUNK_FRAMES;
 
-    use super::{bt_command, cli_bin};
+    use super::{DEFAULT_CHUNK_FRAMES, bt_command, cli_bin};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CTRL_C_EVENT: u32 = 0;
@@ -2859,10 +2853,10 @@ mod windows_ctrl_c_passthrough {
     fn windows_ctrl_c_preserves_runner_exit_code_for_backtest_and_bt() {
         const T0: i64 = 1_704_083_260_000;
         let chunks = 30;
-        let total_rows = BACKTEST_CHUNK_FRAMES * chunks;
+        let total_rows = DEFAULT_CHUNK_FRAMES * chunks;
         let dir = tempfile::tempdir().unwrap();
         let parquet = dir.path().join("ctrlc_long.parquet");
-        write_chunked_l2_parquet(&parquet, T0, chunks, BACKTEST_CHUNK_FRAMES);
+        write_chunked_l2_parquet(&parquet, T0, chunks, DEFAULT_CHUNK_FRAMES);
 
         // Process the first chunk at full speed so partial frames (> 0) are committed quickly even
         // under parallel test load, then pace subsequent chunks (~512ms each) so the run stays
@@ -2878,7 +2872,7 @@ let seen = 0;
 export default VeloStrategy({{
   on_quote(_ctx, _q) {{
     seen += 1;
-    if (seen > {BACKTEST_CHUNK_FRAMES} && (seen & 15) === 0) {{
+    if (seen > {DEFAULT_CHUNK_FRAMES} && (seen & 15) === 0) {{
       const start = Date.now();
       while (Date.now() - start < 4) {{}}
     }}

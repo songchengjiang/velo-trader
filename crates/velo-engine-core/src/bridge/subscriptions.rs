@@ -122,7 +122,7 @@ impl BridgeSubscriptions {
 
     /// Resolve each binding into visible callbacks, infrastructure feeds and
     /// an optional infrastructure bar. Only the first reaches strategy code.
-    pub(crate) fn compile(
+    pub fn compile(
         self,
         resolve: impl Fn(InstrumentId, MarketInputs) -> (MarketInputs, MarketInputs, Option<BarType>),
     ) -> SubscriptionPlan {
@@ -218,7 +218,13 @@ pub struct SubscriptionPlan {
 }
 
 impl SubscriptionPlan {
-    pub(crate) fn inputs(&self, id: InstrumentId) -> Option<MarketInputs> {
+    #[must_use]
+    pub fn strategy(&self) -> &BridgeSubscriptions {
+        &self.strategy
+    }
+
+    #[must_use]
+    pub fn inputs(&self, id: InstrumentId) -> Option<MarketInputs> {
         if id == self.strategy.instrument_id {
             Some(self.primary)
         } else {

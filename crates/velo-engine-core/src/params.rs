@@ -22,7 +22,7 @@ pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client
 /// Execution may tighten this price but must never widen it after admission.
 pub const PARAMS_ORDER_LIMIT_PRICE_CAP: &str = "velo_order_limit_price_cap";
 
-pub(crate) fn approved_order_price(params: Option<&Params>, cid: &str) -> Option<Decimal> {
+pub fn approved_order_price(params: Option<&Params>, cid: &str) -> Option<Decimal> {
     let value = params?.get(PARAMS_ORDER_LIMIT_PRICE_CAP)?;
     let price = value
         .as_str()

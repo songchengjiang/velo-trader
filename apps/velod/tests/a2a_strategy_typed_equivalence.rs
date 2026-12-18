@@ -53,14 +53,12 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+use velo_backtest::execution::strategy::plan_backtest_trade;
 use velo_command::{
     protocol::Environment,
     strategy::{StrategyBatchOrder, StrategyExecutionEvent, StrategyTimeInForce, StrategyTrade},
 };
-use velo_engine_core::{
-    backtest_strategy_core::plan_backtest_trade, bridge::BufferedStrategyCommand,
-    risk_guard::VeloRiskGuard,
-};
+use velo_engine_core::{execution::BufferedStrategyCommand, risk_guard::VeloRiskGuard};
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
     bridge::{BridgeSubscriptions, BridgeTelemetry, MailboxDriver, VeloStrategyBridge},

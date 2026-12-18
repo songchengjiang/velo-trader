@@ -170,7 +170,7 @@ impl SessionConfig<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest_host::return_stats_tests::test_perp_instrument;
+    use crate::test_support::test_perp_instrument;
     use nautilus_model::types::Currency;
     use velo_command::strategy_step::InputGap;
 

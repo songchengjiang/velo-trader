@@ -11,7 +11,7 @@
 | `packages/strategy-sdk` | 发布 `@velo/strategy-sdk`，定义策略入口、回调、只读快照、参数和结构化委托意图。价格和数量沿用 NautilusTrader 的精确口径。 |
 | [VeloStrategyBridge](../../crates/velo-engine-core/src/bridge.rs) | 同一份 Nautilus `Strategy` 和 `DataActor` 实现接收原生行情、订单与仓位事件。宿主在挂载时绑定订阅计划、[StrategyEventSink](../../crates/velo-engine-core/src/execution.rs) 和可选的内部订单调度器 `OrderSchedule`。 |
 | [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) | 实盘与在线 Paper 通过有界有序队列投递原生事件。[AsyncHost](../../apps/velod/src/strategies/async_host.rs) 实现 `TsExecutionDriver`，通过 [ThreadIsolatedDriver](../../crates/velo-ts-runtime/src/driver.rs) 驱动策略专属线程。 |
-| [ReplayDriver](../../crates/velo-engine-core/src/execution/replay.rs) | [回测宿主](../../crates/velo-engine-core/src/backtest_host.rs) 为每个策略建立回放会话，控制预热、帧配对和交易窗口切换。回测与寻优通过 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 实现的 `TsExecutionDriver` 在引擎线程同步执行策略步骤。 |
+| [ReplayDriver](../../crates/velo-backtest/src/execution/driver.rs) | [回测宿主](../../crates/velo-backtest/src/execution/host.rs) 为每个策略建立回放会话，控制预热、帧配对和交易窗口切换。回测与寻优通过 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 实现的 `TsExecutionDriver` 在引擎线程同步执行策略步骤。 |
 | [velo-ts-runtime](../../crates/velo-ts-runtime/src/runtime.rs) | 封装 V8、TS 转译、指标与策略回调。两条执行路径共用 `TsStrategyCore`。 |
 | [策略监督器](../../apps/velod/src/strategies/supervisor.rs) | 在 `velod` 内管理在线实例的生命周期、控制请求与故障。 |
 
@@ -89,7 +89,8 @@ cargo build --locked --workspace --bins
 cargo test --locked -p velo-engine-core --lib
 cargo test --locked -p velod --test step_02 -- strategy
 cargo test --locked -p velod --test phase3_controller_bridge
-cargo test --locked -p velod --test phase4_paper_node --test phase4_backtest_engine
+cargo test --locked -p velod --test phase4_paper_node
+cargo test --locked -p velo-backtest --no-default-features --test phase4_backtest_engine
 cargo test --locked -p velo-backtest --test strategy_thread
 cargo test --locked -p velo-backtest --test headless_backtest
 ```

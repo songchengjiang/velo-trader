@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG = ROOT / "crates/replay/tests/fixtures/short-funding"
+CATALOG = ROOT / "crates/velo-backtest/tests/fixtures/short-funding"
 
 
 def run_opt(binary, data, jobs):

@@ -46,13 +46,10 @@ pub use subscriptions::{
     SubscriptionPlan,
 };
 
-// Preserve the public import paths of the transport and handler contracts.
+// Public mailbox transport used by live strategy hosts.
 pub use crate::execution::{
-    ActionReceipt as BacktestActionReceipt, BacktestStepHandler, BacktestStepHandlerFactory,
-    BacktestStepInput, BacktestStepOutput, BufferedStrategyCommand,
-    CommandRejection as BacktestCommandRejection, DEFAULT_BOOK_SNAPSHOT_DEPTH,
-    DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY, DispatchDelays, MailboxDriver,
-    MarketMailbox, ReplayDriver,
+    DEFAULT_BOOK_SNAPSHOT_DEPTH, DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY,
+    MailboxDriver, MarketMailbox,
 };
 
 /// Captures a top-N numeric L2 [`BookSnapshot`] directly from Nautilus [`Cache`].
@@ -207,7 +204,13 @@ impl VeloStrategyBridge {
         std::rc::Rc::ptr_eq(&self.binding.identity, identity)
     }
 
-    pub(crate) fn parts(&mut self) -> (&mut StrategyBinding, DriverContext<'_>) {
+    /// Borrow the same context used for callbacks between native event batches.
+    #[must_use]
+    pub fn driver_context(&mut self) -> DriverContext<'_> {
+        self.parts().1
+    }
+
+    fn parts(&mut self) -> (&mut StrategyBinding, DriverContext<'_>) {
         (
             &mut self.binding,
             DriverContext {

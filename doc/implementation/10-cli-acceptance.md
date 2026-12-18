@@ -4,7 +4,7 @@
 
 ## 先装一份只有 CLI 的候选版本
 
-1. 从同一源码修订构建并列出 `velo`、`velod`、`velo-runner`、`velo-engine`、`velo-ts-runtime`、`velo-venues` 与 `velo-replay`（注：`engine-dylib` 与 `ts-strategy-host` 已退役，`velod` 直接集成锁定版 NautilusTrader `0.69.0` 且零 V8）。记录工具链、配置与样本的版本。提供一份可重跑的终端快速开始说明，包含启动、选择环境与账户、凭据引用、配对、执行预演、正常停机、恢复和导出诊断。
+1. 从同一源码修订构建 `velo` 和 `velod`，分别验证默认工作区与关闭默认特性的 `velo-backtest`。记录工具链、配置与样本的版本。提供一份可重跑的终端快速开始说明，包含启动、选择环境与账户、凭据引用、配对、执行预演、正常停机、恢复和导出诊断。
 2. 在独立临时目录启动真实二进制。纸面账户从零建立；测试网使用单独的端点、账本和已授权凭据。用本机可信终端完成配对和需要的人工确认。将终端会话与第二个只读 CLI 同时接入，验证 CLI 自身提供能力发现、用法、出错原因和可机器读取的结果。
 3. 在 `apps/velod/tests/step_10.rs` 新增跨进程验收，复用 04～09 的夹具和故障注入。驱动程序调用产品 CLI；场所一侧可以注入行情、成交、断连等测试输入。每个操作都从命令返回值、查询或订阅核对终态。直接读库只作定位问题的辅助证据。
 
@@ -39,10 +39,10 @@
 | 品种、行情与账户查询 | `step_02` 验证 CLI 行情及账户结果，`step_10` 场景 2 验证跨终端挂单、成交、持仓和余额。`velod --lib` 验证目录排序和翻页。 | 目录分页测试验证超出末页后返回末页。`velo-command` 校验非法页码，`step_02` 校验需要标的的查询，`velod --bins` 验证只读和断开后的写入拒绝。 |
 | Paper 手动交易 | `step_02` 验证预演，`step_10` 场景 2 验证下单、成交、改单、撤单、平仓及另一个 CLI 的账户快照。 | `velo-engine` 的订单规划单测覆盖量价精度及非法参数，`step_10` 场景 2 验证暂停时拒绝开仓。`e2e_paper_amend_only_matches_available_quote_liquidity` 验证两个模拟限价单不能重复消费同一份流动性。 |
 | 策略与行情回调 | `step_02` 验证策略文件发现、原生行情回调与指标实例状态，`t1_2_strategy_controls` 验证热参数与生命周期。`candle_burst_observability` 验证 1,000 根已收盘 K 线按序交付。 | `step_02` 覆盖策略超时和同名实例按 ID 控制。`candle_burst_observability` 验证暂停溢出计数和恢复收数，`velod --bins` 验证独立队列的优先顺序及关闭行为。 |
-| 历史数据、回放与研究 | `velo-replay` 的 `step_08` 验证同时间戳行的稳定顺序，`step_10` 场景 3 验证交互回放，`headless_backtest` 和 `backtest_opt` 验证并行回测、寻优排序及留出区间。 | `phase4_e2e_backtest_replay_paper` 的指定用例验证错误输入保留原配置，极慢速回放可暂停、恢复和停止。`step_02` 的不同倍速回放对照带有 `#[ignore]`。 |
+| 历史数据、回放与研究 | `velo-backtest` 的 `step_08`、`catalog` 和 `historical_decoder_baseline` 验证同刻顺序、时间窗口与盘口序号。`headless_backtest` 和 `backtest_opt` 验证并行回测、寻优排序及留出区间。 | `phase4_backtest_engine` 验证原生撮合，`phase4_e2e_backtest_paper` 对照 Paper 与回测。 |
 | 网关、重启与对账 | `step_06` 和 `step_10` 验证重启恢复。`hyperliquid_phase1` 验证终态 IOC 报告归一化，`phase2_live_node` 的两条启动对账用例验证挂单、历史及实际成交，并保留真正开放的部分成交 GTC。 | `step_06` 覆盖读取异常时封闭，`velod --bins` 覆盖降级期间拒绝新风险及恢复就绪。 |
 
-`candle_burst_observability` 全部执行。`phase2_live_node` 和 `phase4_e2e_backtest_replay_paper` 按工作流列出的用例执行。真实场所的重连与对账、授权测试网委托、限流和 Release 性能抽测继续由第 07 和第 10 阶段验收。
+`candle_burst_observability` 全部执行。`phase2_live_node` 和 `phase4_e2e_backtest_paper` 按工作流列出的用例执行。真实场所的重连与对账、授权测试网委托、限流和 Release 性能抽测继续由第 07 和第 10 阶段验收。
 
 以下是实现阶段要建立的验收目标。从仓库根目录执行，使用同一构建的 `velo`、`velod` 与 `velo-runner` 二进制（单入口守护进程通过 `velo start -d` / `velo status` / `velo stop` 托管，无头回测与寻优通过 `velo bt run` / `velo bt opt` 执行）。
 
@@ -54,10 +54,10 @@ cargo test --locked -p velod --test t1_2_strategy_controls -- --test-threads=1
 cargo test --locked -p velod --test t1_1_smart_orders -- --test-threads=1
 cargo test --locked -p velod --test phase2_live_node
 cargo test --locked -p velod --test phase3_controller_bridge
-cargo test --locked -p velod --test phase4_backtest_engine
+cargo test --locked -p velo-backtest --no-default-features --test phase4_backtest_engine
 cargo test --locked -p velod --test phase4_paper_node
-cargo test --locked -p velod --test phase4_e2e_backtest_replay_paper
-cargo test --locked -p velo-replay --test step_08
+cargo test --locked -p velod --test phase4_e2e_backtest_paper
+cargo test --locked -p velo-backtest --no-default-features --test step_08
 cargo test --locked -p velod --test step_10 -- --list
 cargo test --locked -p velod --test step_10 -- --test-threads=1
 ```

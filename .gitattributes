@@ -1,2 +1,2 @@
 /.github/scripts/*.sh text eol=lf
-/crates/replay/tests/fixtures/historical_decoder_baseline.txt text eol=lf
+/crates/velo-backtest/tests/fixtures/historical_decoder_baseline.txt text eol=lf

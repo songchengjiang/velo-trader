@@ -595,10 +595,11 @@ mod tests {
 
     #[test]
     fn twap_validates_size_grid_notional_and_quote_deadline() {
-        let instrument = velo_replay::default_decoder_for_venue(HyperliquidAdapter::venue_id())
-            .unwrap()
-            .instrument()
-            .clone();
+        let instrument =
+            velo_venues_core::default_decoder_for_venue(HyperliquidAdapter::venue_id())
+                .unwrap()
+                .instrument()
+                .clone();
         let q = quote(instrument.id());
         let budget = Duration::from_nanos(100);
         assert_eq!(

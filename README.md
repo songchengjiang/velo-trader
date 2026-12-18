@@ -6,7 +6,7 @@ Velo 是一个面向 Hyperliquid 的极简、低延迟中高频（HFT）终端�
 
 - **`velo`（`apps/cli`）** 负责命令行、交互会话和策略监看。回测与寻优通过本地 IPC 提交给独立的回测服务。
 - **`velod`（`apps/velod`）** 按环境启动独立进程。实盘与 Paper 通过 Nautilus `LiveNode` 驱动，TS 策略各用独立的 V8 线程。账户持仓以交易所对账结果更新原生缓存，`VeloRiskGuard` 从缓存派生敞口并独立维护订单预占。
-- **`crates/velo-backtest`** 是回测服务使用的库。单次回测与参数寻优都在工作线程中读取历史数据和运行策略。
+- **`crates/velo-backtest`** 统一历史数据读取、行情回放、模拟执行和参数寻优。默认开启 `ts`，关闭默认特性后可独立使用历史数据管线和原生回测，无需 V8。
 - **轻量持久化（`crates/velo-storage`）**：无 SQLite、零热路径写盘；仅落盘 `risk-<env>.json` 与有界异步（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点自动轮转）。
 
 ## 快速上手（离线 Paper）
@@ -104,7 +104,7 @@ velo bt run --data-dir ./history --symbols BTC --data bar:1m --bar-source extern
 
 ```sh
 ./target/debug/velo bt opt \
-  --funding-catalog crates/replay/tests/fixtures/short-funding \
+  --funding-catalog crates/velo-backtest/tests/fixtures/short-funding \
   --parquet apps/cli/tests/fixtures/opt_l2.parquet \
   --from 1704083260000 --to 1704083290000 \
   --strategy my_strat.ts \
@@ -209,6 +209,7 @@ TWAP 终止后仍可能出现迟到成交，无法确认归属的仓位需要人
 
 ```sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p velo-backtest --no-default-features
 cargo test --locked --workspace
 cargo build --release --locked --workspace --bins
 cargo test --release --locked -p velo-backtest --test perf_benchmarks -- --ignored --nocapture --test-threads=1

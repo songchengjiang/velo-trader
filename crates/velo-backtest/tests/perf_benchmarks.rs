@@ -402,11 +402,11 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
         identifiers::{InstrumentId, TraderId},
         types::{Currency, Money},
     };
-    use velo_backtest::replay_source::hyperliquid_simulated_venue_spec;
-    use velo_engine_core::backtest_host::{BacktestHostHandle, BacktestRunConfig, BacktestRunMode};
-    use velo_replay::{
-        HistoricalDataDecoder, HyperliquidL2ParquetDecoder, ReplayReader, StreamingDataBatcher,
-        run::Dataset,
+    use velo_backtest::execution::host::{BacktestHostHandle, BacktestRunConfig};
+    use velo_backtest::replay::hyperliquid_simulated_venue_spec;
+    use velo_backtest::{
+        data::{HistoricalDataDecoder, HyperliquidL2ParquetDecoder, ReplayReader},
+        replay::{Dataset, StreamingDataBatcher},
     };
 
     const FRAMES: usize = 100_000;
@@ -466,13 +466,7 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
         let mut batcher = StreamingDataBatcher::new(reader, decoder, 2048);
         let mut batches = Vec::new();
         while let Some(b) = batcher.next_batch().unwrap() {
-            batches.push(velo_engine_core::backtest_host::BacktestDataBatch {
-                quote_frames: Vec::new(),
-                data: b.data,
-                first_time_ms: b.first_time_ms,
-                last_time_ms: b.last_time_ms,
-                frames: b.frames,
-            });
+            batches.push(b);
         }
         let inst = HyperliquidL2ParquetDecoder::perpetual(
             InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"),
@@ -492,11 +486,11 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
             to_ms: T1 as u64,
             initial_balance: bal,
             latency_ms: 0,
-            mode: BacktestRunMode::Batch { chunk_frames: 2048 },
+            chunk_frames: 2048,
             risk_gate: VeloRiskGuard::in_memory(),
             strategies: Vec::new(),
         };
-        let src = velo_engine_core::backtest_host::InMemoryDataSource {
+        let src = velo_backtest::replay::InMemoryDataSource {
             market_streams: None,
             instruments: vec![inst],
             warmup_batches: std::sync::Arc::new(Vec::new()),
@@ -549,7 +543,7 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
             to_ms: ds.to,
             initial_balance: bal,
             latency_ms: 0,
-            mode: BacktestRunMode::Batch { chunk_frames: 2048 },
+            chunk_frames: 2048,
             risk_gate: VeloRiskGuard::in_memory(),
             strategies: Vec::new(),
         };
@@ -577,8 +571,8 @@ fn bench_in_process_opt_20_trials_speedup_10x() {
     const T1: i64 = T0 + (FRAMES as i64) * 10;
     const TRIALS: usize = 20;
 
-    let funding_catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/replay/tests/fixtures/short-funding");
+    let funding_catalog =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/short-funding");
     let dir = tempfile::tempdir().unwrap();
     let pq_path = dir.path().join("opt_30k.parquet");
     write_l2_levels_parquet(&pq_path, FRAMES, DEPTH, T0);
@@ -727,8 +721,7 @@ export default VeloStrategy({
 });"#,
     )
     .unwrap();
-    let catalog =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../replay/tests/fixtures/short-funding");
+    let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/short-funding");
     let run = || {
         bt_command()
             .arg("opt")

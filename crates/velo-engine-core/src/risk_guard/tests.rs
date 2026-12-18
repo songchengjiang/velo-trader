@@ -1719,8 +1719,7 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
         types::Currency,
     };
     let market = "BTC-USD-PERP.HYPERLIQUID";
-    let inst =
-        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let inst = crate::test_support::test_perp_instrument(market, Currency::USDC());
     let account = AccountId::from("HYPERLIQUID-001");
     let mut cache = Cache::default();
     cache.add_instrument(inst.clone()).unwrap();
@@ -2049,8 +2048,7 @@ fn cold_and_incremental_projections_agree_on_offsetting_owners_and_partial_fills
     use nautilus_model::types::Currency;
 
     let market = "BTC-USD-PERP.HYPERLIQUID";
-    let inst =
-        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let inst = crate::test_support::test_perp_instrument(market, Currency::USDC());
     let id = inst.id();
     let account = AccountId::from("HYPERLIQUID-001");
     let mut cache = Cache::default();
@@ -2151,8 +2149,7 @@ fn cold_and_incremental_projections_agree_on_offsetting_owners_and_partial_fills
 fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
     use nautilus_model::types::Currency;
     let market = "BTC-USD-PERP.HYPERLIQUID";
-    let inst =
-        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let inst = crate::test_support::test_perp_instrument(market, Currency::USDC());
     let id = inst.id();
     let account = AccountId::from("HYPERLIQUID-001");
     let sid = StrategyId::from("STRAT-1");

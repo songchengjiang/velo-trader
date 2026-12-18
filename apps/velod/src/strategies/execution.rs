@@ -333,7 +333,7 @@ mod tests {
             environment: Environment::Testnet,
             state: new_shared_live_state(ctx.clone(), true, None),
         };
-        let instruments = [velo_replay::default_decoder_for_venue(venue)
+        let instruments = [velo_venues_core::default_decoder_for_venue(venue)
             .unwrap()
             .instrument()
             .clone()];

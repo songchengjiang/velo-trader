@@ -5,7 +5,7 @@ use super::*;
 use nautilus_common::msgbus::{publish_quote, switchboard::get_quotes_topic};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use sha2::{Digest, Sha256};
-use velo_engine_core::backtest_host::funding::{FundingPlan, FundingWindow, HOUR_MS, Settlement};
+use velo_venues_core::funding::{FundingPlan, FundingWindow, HOUR_MS, Settlement};
 use velod::live_host::LiveNodeContext;
 
 const BTC: &str = "BTC-USD-PERP.HYPERLIQUID";

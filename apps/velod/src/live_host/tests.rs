@@ -52,7 +52,7 @@ fn live_position_queries_use_nautilus_cache_and_reject_stale_snapshots() {
         let ctx = &mut host.ctx;
         ctx.venue.live_execution_enabled = true;
         assert!(ctx.venue.adapter.is_none());
-        let inst = velo_replay::default_decoder_for_venue(venue)
+        let inst = velo_venues_core::default_decoder_for_venue(venue)
             .unwrap()
             .instrument()
             .clone();
@@ -197,7 +197,7 @@ fn cached_instrument_query_pages_sorted_markets_and_clamps_out_of_range_page() {
             None,
         )
         .unwrap();
-        let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let fixture = velo_venues_core::default_decoder_for_venue(venue).unwrap();
         let InstrumentAny::CryptoPerpetual(template) = fixture.instrument() else {
             panic!("fixture must be a perpetual");
         };
@@ -377,7 +377,7 @@ fn strategy_order_amend_batch_fail_fast_without_http_fallback_when_quote_missing
             None,
         )
         .unwrap();
-        let fixture = velo_replay::default_decoder_for_venue(venue).unwrap();
+        let fixture = velo_venues_core::default_decoder_for_venue(venue).unwrap();
         let InstrumentAny::CryptoPerpetual(mut eth_perp) = fixture.instrument().clone() else {
             panic!("fixture must be a perpetual");
         };
@@ -684,7 +684,7 @@ fn nuke_waits_for_submitted_orders_and_cancels_late_ack() {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             ctx.execution.audit_log = audit_log;
             use nautilus_model::events::OrderEventAny;
-            let inst = velo_replay::default_decoder_for_venue(venue)
+            let inst = velo_venues_core::default_decoder_for_venue(venue)
                 .unwrap()
                 .instrument()
                 .clone();
@@ -834,7 +834,7 @@ fn strategy_fault_tracks_late_and_replaced_ids_until_terminal_without_affecting_
         .unwrap();
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
-            let inst = velo_replay::default_decoder_for_venue(venue)
+            let inst = velo_venues_core::default_decoder_for_venue(venue)
                 .unwrap()
                 .instrument()
                 .clone();

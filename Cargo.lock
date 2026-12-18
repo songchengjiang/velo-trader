@@ -6973,21 +6973,26 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "bytes",
  "clap",
  "nautilus-backtest",
  "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
  "nautilus-execution",
  "nautilus-model",
  "parquet",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tempfile",
  "tokio",
+ "ustr",
  "velo-command",
  "velo-engine-core",
- "velo-replay",
+ "velo-storage",
  "velo-ts-runtime",
  "velo-venues-core",
 ]
@@ -7034,11 +7039,8 @@ name = "velo-engine-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nautilus-backtest",
  "nautilus-common",
  "nautilus-core",
- "nautilus-data",
- "nautilus-execution",
  "nautilus-model",
  "nautilus-risk",
  "nautilus-trading",
@@ -7048,31 +7050,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "ustr",
  "velo-command",
  "velo-storage",
- "velo-venues-core",
-]
-
-[[package]]
-name = "velo-replay"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow-array",
- "arrow-schema",
- "bytes",
- "nautilus-core",
- "nautilus-model",
- "parquet",
- "rust_decimal",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "velo-command",
- "velo-engine-core",
- "velo-venues-core",
 ]
 
 [[package]]
@@ -7133,12 +7112,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nautilus-backtest",
+ "nautilus-common",
  "nautilus-core",
  "nautilus-execution",
  "nautilus-model",
  "parquet",
  "rust_decimal",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -7180,7 +7161,6 @@ dependencies = [
  "velo-backtest",
  "velo-command",
  "velo-engine-core",
- "velo-replay",
  "velo-storage",
  "velo-ts-runtime",
  "velo-venues",

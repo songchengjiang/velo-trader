@@ -1,7 +1,7 @@
 // Synthetic fundingHistory proves settlement before the short BTC windows.
 const FUNDING_CATALOG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../crates/replay/tests/fixtures/short-funding"
+    "/../../crates/velo-backtest/tests/fixtures/short-funding"
 );
 
 use std::{

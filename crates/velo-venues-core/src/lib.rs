@@ -1,5 +1,6 @@
 //! Venue models, simulated exchange configuration, and offline market data decoding.
 
+pub mod funding;
 mod historical;
 mod models;
 mod simulation;

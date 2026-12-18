@@ -4,27 +4,49 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["ts"]
+ts = ["dep:clap", "dep:sysinfo", "dep:velo-ts-runtime"]
+
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+arrow-array = "60.2"
+arrow-schema = "60.2"
+bytes.workspace = true
+clap = { workspace = true, optional = true }
+nautilus-backtest.workspace = true
 nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-data.workspace = true
+nautilus-execution = { workspace = true, features = ["simulation"] }
 nautilus-model.workspace = true
+parquet = { workspace = true, features = ["arrow", "snap", "zstd"] }
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+sha2 = "0.10"
+sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
 tokio = { workspace = true, features = ["rt", "signal", "sync"] }
+ustr.workspace = true
 velo-command.workspace = true
 velo-engine-core.workspace = true
-velo-replay.workspace = true
-velo-ts-runtime.workspace = true
+velo-ts-runtime = { workspace = true, optional = true }
 velo-venues-core.workspace = true
 
 [dev-dependencies]
-arrow-array = "60.2"
-arrow-schema = "60.2"
-nautilus-backtest.workspace = true
-nautilus-execution = { workspace = true, features = ["simulation"] }
-parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
+velo-engine-core = { workspace = true, features = ["test-support"] }
+velo-storage.workspace = true
+
+[[test]]
+name = "headless_backtest"
+required-features = ["ts"]
+
+[[test]]
+name = "perf_benchmarks"
+required-features = ["ts"]
+
+[[test]]
+name = "strategy_thread"
+required-features = ["ts"]

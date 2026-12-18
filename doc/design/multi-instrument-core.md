@@ -11,7 +11,7 @@ aliases, effective specifications and shards. Full canonical IDs are reserved.
 A legacy alias shaped like an absent market's canonical ID cannot select
 another instrument. An alias that duplicates an entry in the same catalog
 invalidates the load. The synthetic fixture in
-`crates/replay/tests/catalog.rs` writes a complete example including the
+`crates/velo-backtest/tests/catalog.rs` writes a complete example including the
 Parquet files and their SHA-256 digests.
 
 | Object | Required fields |

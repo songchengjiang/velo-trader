@@ -1,11 +1,6 @@
-//! Pure Velo trading engine core shared by `velod` (Live/Paper/Replay) and `velo-backtest`
-//! (headless Backtest).
-//!
-//! Strictly decoupled from `rusqlite`, `nautilus-live`, `nautilus-network`,
-//! `nautilus-hyperliquid`, `deno_core`, and `v8`.
+//! Shared strategy, order execution and risk logic for live, paper and historical runs.
+//! Simulation hosts, venue adapters and language runtimes live outside this crate.
 
-pub mod backtest_host;
-pub mod backtest_strategy_core;
 pub mod bridge;
 pub mod execution;
 pub mod manual_desk;
@@ -17,6 +12,8 @@ pub mod role_gate;
 pub mod strategy_metrics;
 pub mod strategy_staging;
 pub mod strategy_status;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use execution::TsExecutionDriver;
 pub use velo_storage::{

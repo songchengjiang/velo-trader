@@ -392,7 +392,7 @@ impl VeloRiskGuard {
     }
 
     /// Reuse operator configuration, never a previous job's positions, latch or budget.
-    pub(crate) fn begin_simulation(&self, initial_equity: Decimal, from_ms: u64) {
+    pub fn begin_simulation(&self, initial_equity: Decimal, from_ms: u64) {
         // Even a caller passing a file-backed gate must not persist simulated results.
         if self.writer.is_some() && self.signals.simulated_time().is_none() {
             self.flush_risk_state()
@@ -419,7 +419,7 @@ impl VeloRiskGuard {
         inner.rates.reset_simulation();
         inner.sync_gates();
     }
-    pub(crate) fn advance_simulation(&self, ts_ns: u64) {
+    pub fn advance_simulation(&self, ts_ns: u64) {
         let next = ts_ns.saturating_add(1);
         if next > self.signals.simulation_ns.load(Ordering::Relaxed) {
             self.signals.simulation_ns.store(next, Ordering::Relaxed);

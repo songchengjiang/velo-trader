@@ -4,10 +4,10 @@
 
 ## 先确定原始输入，再决定策略可以收到哪些事件
 
-[Dataset](../../crates/replay/src/run.rs) 收集绑定品种的原始数据。目录模式下，`--data` 是原始流的选择器，`--bars` 是策略需要的周期与价格口径。文件模式下原始输入固定为 L2。两种模式都可声明 Bar。回测与寻优从同样的参数或清单生成计划。
+[Dataset](../../crates/velo-backtest/src/replay/dataset.rs) 收集绑定品种的原始数据。目录模式下，`--data` 是原始流的选择器，`--bars` 是策略需要的周期与价格口径。文件模式下原始输入固定为 L2。两种模式都可声明 Bar。回测与寻优从同样的参数或清单生成计划。
 
 1. 目录默认使用可用的行情。有 L2 和独立 BBO 时默认用 L2 派生的报价。显式同时选择 `l2,quotes` 会报错，避免混用两个报价时钟。选 `quotes` 可独立测试真实 BBO。
-2. [每个品种的计划](../../crates/velo-engine-core/src/backtest_host/market.rs) 按周期解析 Bar。使用 `auto` 时，已选择的外部 LAST 优先。没有匹配的外部 Bar 时，LAST 对应 TradeTick，BID、ASK、MID 对应 QuoteTick。对 `1m` 这样的简写，只有报价可供聚合时采用 MID。显式的 `1m:last` 不能用报价代替。
+2. [每个品种的计划](../../crates/velo-backtest/src/replay/market.rs) 按周期解析 Bar。使用 `auto` 时，已选择的外部 LAST 优先。没有匹配的外部 Bar 时，LAST 对应 TradeTick，BID、ASK、MID 对应 QuoteTick。对 `1m` 这样的简写，只有报价可供聚合时采用 MID。显式的 `1m:last` 不能用报价代替。
 3. `external` 禁止内部合成，`internal` 禁止同周期外部 Bar 进入回放。未显式指定周期时，已选择的 Bar 分片可提供周期列表。角色和指标声明的周期也在挂载时解析。只提供原始 Tick 且没有声明周期时，`on_bar` 保持静默。
 4. [订阅计划](../../crates/velo-engine-core/src/bridge/subscriptions.rs) 分开处理缓存、撮合和策略回调。策略没有订阅的内部 Bar 不会启动计时器。内部读取的逐笔或报价不要求 TS 实现对应回调。角色的 Bar 与依赖检查使用相同的品种、周期、价格和来源。
 5. 明确缺少的原始流、聚合输入、指标依赖或排队模型数据会在启动时报告。运行中不切换来源。目录结果中的 `manifest.market_data`、`bar_plan` 和 `execution_data` 分别列出原始输入、BarType 和参与撮合的输入。寻优只共享只读原始数据，时间窗口与试验之间不共享聚合器。
@@ -34,7 +34,7 @@ L2 每帧生成一组配对的深度和顶档报价。独立报价只生成 Quot
 
 [VeloStrategyBridge](../../crates/velo-engine-core/src/bridge.rs) 按订阅计划接收 Nautilus 原生事件。宿主在挂载时提供 [StrategyBinding](../../crates/velo-engine-core/src/execution.rs)，其中的 `StrategyEventSink` 分别通过 `on_market` 和 `on_execution` 接收行情和执行通知。实盘与在线 Paper 使用 [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) 有序投递事件，Nautilus 回调无需等待策略线程。
 
-回测与寻优还为每个[回放会话](../../crates/velo-engine-core/src/execution/replay.rs) 绑定引擎内部的 `OrderSchedule`。行情交付前，调度器可用预热事件更新指标，或选出当前行情可执行的到期指令。[订单执行层](../../crates/velo-engine-core/src/bridge/orders.rs) 逐笔复核并通过 Nautilus `Strategy` 派发，再交付当前行情。同步产生的回报在这一步已可见。
+回测与寻优还为每个[回放会话](../../crates/velo-backtest/src/execution/driver.rs) 绑定引擎内部的 `OrderSchedule`。行情交付前，调度器可用预热事件更新指标，或选出当前行情可执行的到期指令。[订单执行层](../../crates/velo-engine-core/src/bridge/orders.rs) 逐笔复核并通过 Nautilus `Strategy` 派发，再交付当前行情。同步产生的回报在这一步已可见。
 
 两条路径通过 [VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 调用 `TsExecutionDriver` 唯一的 `step` 方法。每步接收一份 `StrategyStepEnvelope`。桥接层核对返回结果的运行 ID、代次、序号、时间戳、参数版本和可见状态版本。任一字段与输入不符，宿主就收不到该结果中的委托和日志。
 
@@ -53,4 +53,4 @@ L2 每帧生成一组配对的深度和顶档报价。独立报价只生成 Quot
 
 `strat start alpha --symbol BTC --candle 1m` 默认订阅 Hyperliquid 外部 Candle。使用 `--bar-source internal` 后由 Nautilus 订阅逐笔成交并创建计时器。`--candle 1m:mid` 指定报价聚合。重启同一个运行 ID 时继承其周期和来源，显式传入参数可覆盖。离线 Paper 的短时夹具不会把预制 Bar 标成内部聚合结果。
 
-测试覆盖[独立报价](../../crates/replay/tests/quotes.rs)、[聚合与窗口](../../apps/velod/tests/phase4/multi_instrument/aggregation.rs)、[回调路由](../../apps/velod/tests/phase4/multi_instrument/callbacks.rs)、[订单执行](../../apps/velod/tests/phase4/multi_instrument/execution.rs)和[在线订阅](../../apps/velod/tests/candle_burst_observability.rs)。
+测试覆盖[独立报价](../../crates/velo-backtest/tests/quotes.rs)、[聚合与窗口](../../apps/velod/tests/phase4/multi_instrument/aggregation.rs)、[回调路由](../../apps/velod/tests/phase4/multi_instrument/callbacks.rs)、[订单执行](../../apps/velod/tests/phase4/multi_instrument/execution.rs)和[在线订阅](../../apps/velod/tests/candle_burst_observability.rs)。

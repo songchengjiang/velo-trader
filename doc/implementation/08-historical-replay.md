@@ -1,22 +1,28 @@
 # 08 · 历史数据、确定性回放与命令行研究报告
 
-**前置阶段 06。** `velo bt run` 和 `velo bt opt` 通过本地 IPC 向 `velod --environment backtest` 提交作业。`crates/replay` 流式读取、解码和分批交付 Parquet 数据。[回测宿主](../../crates/velo-engine-core/src/backtest_host.rs) 在 Nautilus `BacktestEngine` 上挂载策略，按虚拟时钟推进回放。[实施总览](README.md) · [行情选择与模拟撮合](../design/market-data-and-execution.md) · [账本口径](../design/execution.md)
+**前置阶段 06。** `velo bt run` 和 `velo bt opt` 通过本地 IPC 向 `velod --environment backtest` 提交作业。[历史数据层](../../crates/velo-backtest/src/data/mod.rs)读取 Parquet、验证目录并按可见时间归并行情。[回放层](../../crates/velo-backtest/src/replay/stream.rs)按批次交付单文件、目录或寻优缓存中的数据。[回测宿主](../../crates/velo-backtest/src/execution/host.rs) 在 Nautilus `BacktestEngine` 上挂载策略，按虚拟时钟推进回放。[实施总览](README.md) · [行情选择与模拟撮合](../design/market-data-and-execution.md) · [账本口径](../design/execution.md)
 
 ## Nautilus `BacktestEngine` 历史路径与在线路径对照
 
 | 环节 | 共用计算和模型 | 输入或执行边界 |
 | --- | --- | --- |
 | 行情与盘口 | Nautilus `DataEngine` 按订阅计划处理深度、报价、成交和 Bar。 | 在线经 `LiveNode` 接收推送。历史数据按 `[from, to)` 窗口和可见时间回放，L2 快照产生配对的深度与报价。 |
-| 时钟与策略 | `StrategyEventSink` 接收原生行情和执行通知。[VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 通过 [TsExecutionDriver::step](../../crates/velo-engine-core/src/execution.rs) 执行策略步骤并校验返回结果的完整标识。 | 在线由 `Controller` 动态挂载策略，`MailboxDriver` 顺序投递。[回测宿主](../../crates/velo-engine-core/src/backtest_host.rs) 在首帧前为每个策略挂载独立的 `ReplayDriver` 会话，通过弱引用控制预热、交易窗口切换和 L2 帧配对。回测和寻优在引擎线程同步执行 `SyncDirectDriver`。 |
-| 指令与风控 | 共享 `VeloRiskGuard` 和原生 `Strategy` 的订单操作。 | [回放会话](../../crates/velo-engine-core/src/execution/replay.rs) 通过内部 `OrderSchedule` 调度延迟指令。[调度模块](../../crates/velo-engine-core/src/execution/replay/schedule.rs) 在决策时预占风险额度，在目标品种后续合格行情上交给桥接层复核。停止时释放未发送指令的预占。 |
+| 时钟与策略 | `StrategyEventSink` 接收原生行情和执行通知。[VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 通过 [TsExecutionDriver::step](../../crates/velo-engine-core/src/execution.rs) 执行策略步骤并校验返回结果的完整标识。 | 在线由 `Controller` 动态挂载策略，`MailboxDriver` 顺序投递。[回测宿主](../../crates/velo-backtest/src/execution/host.rs) 在首帧前为每个策略挂载独立的 `ReplayDriver` 会话，通过弱引用控制预热、交易窗口切换和 L2 帧配对。回测和寻优在引擎线程同步执行 `SyncDirectDriver`。 |
+| 指令与风控 | 共享 `VeloRiskGuard` 和原生 `Strategy` 的订单操作。 | [回放会话](../../crates/velo-backtest/src/execution/driver.rs) 通过内部 `OrderSchedule` 调度延迟指令。[调度模块](../../crates/velo-backtest/src/execution/driver/schedule.rs) 在决策时预占风险额度，在目标品种后续合格行情上交给桥接层复核。停止时释放未发送指令的预占。 |
 | 成交与回调 | Nautilus `ExecutionEngine` 按 `StrategyId` 路由订单和仓位事件。`Cache` 和 `Portfolio` 维护交易状态。 | 在线由策略线程按序处理回报，历史撮合由原生 `SimulatedExchange` 驱动，回报随同步策略步骤交付。 |
 | 策略查询 | 查询限于策略可见的状态版本。 | 在线行情查询读取策略线程的本地视图。回测由 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 在引擎线程访问当前版本的 `Cache`。 |
 
-相关用例见 [Parquet 回放](../../crates/replay/tests/step_08.rs)、[原生回测引擎](../../apps/velod/tests/phase4_backtest_engine.rs)、[Paper 与回测](../../apps/velod/tests/phase4_e2e_backtest_paper.rs) 和 [TS 回测](../../crates/velo-backtest/tests/headless_backtest.rs)。下文保留数据集清单与 DuckDB 分析的扩展规划。
+相关用例见 [Parquet 回放](../../crates/velo-backtest/tests/step_08.rs)、[原生回测引擎](../../crates/velo-backtest/tests/phase4_backtest_engine.rs)、[Paper 与回测](../../apps/velod/tests/phase4_e2e_backtest_paper.rs) 和 [TS 回测](../../crates/velo-backtest/tests/headless_backtest.rs)。下文保留数据集清单与 DuckDB 分析的扩展规划。
+
+## 批次与执行边界
+
+[单文件](../../crates/velo-backtest/src/replay/source.rs)与[多源目录](../../crates/velo-backtest/src/replay/dataset.rs)通过同一个 `BacktestDataStream` 交付 [DataBatch](../../crates/velo-backtest/src/replay/batch.rs)。每个 L2 帧先写入盘口变更，再写入配对报价，同时记录品种和序号。目录回放保持同一时间戳的事件顺序，并在交易窗口入口分开预热批次。寻优缓存共享不可变窗口，每次模拟向 Nautilus 交付独立批次。
+
+默认的 `ts` 特性提供 TS 执行、作业入口和[参数寻优](../../crates/velo-backtest/src/optimization/mod.rs)。关闭默认特性后，原生回测、历史读取和批次测试均可独立运行。[资金费结算](../../crates/velo-venues-core/src/funding.rs)由 Paper 与回测共用。
 
 ## 路径与数据契约
 
-在 `crates/replay` 建立包 `velo-replay`，在 `local-storage` 复用文件写入、校验、临时目录与原子发布机制。`DatasetManifest` 至少含数据源及使用范围、环境、场所、品种、UTC 覆盖区间、分区路径、行数、内容哈希、规则版本、会话顺序与缺口。`RunSpec` 引用清单哈希、初始资金、策略版本、费率与资金费、撮合模型、传输延迟、时钟规则和种子。任务输出运行 ID、摘要和可分页的事件明细。
+扩展规划沿用 `velo-backtest` 的历史数据层，复用文件写入、校验、临时目录与原子发布机制。`DatasetManifest` 至少含数据源及使用范围、环境、场所、品种、UTC 覆盖区间、分区路径、行数、内容哈希、规则版本、会话顺序与缺口。`RunSpec` 引用清单哈希、初始资金、策略版本、费率与资金费、撮合模型、传输延迟、时钟规则和种子。任务输出运行 ID、摘要和可分页的事件明细。
 
 ## 逐步实施
 
@@ -37,7 +43,9 @@
 ## 验证与交接
 
 ```text
-cargo test --locked -p velo-replay --test step_08
+cargo test --locked -p velo-backtest --no-default-features
+cargo build --locked -p velo-cli -p velod --bins
+cargo test --locked -p velo-backtest --test headless_backtest
 ```
 
 测试应在未启动桌面壳的环境从已落盘分区重新打开数据，从真实 `velo` 子进程提交回测和寻优作业，使用另一个 CLI 查询运行结果，覆盖时间区间选择、空区间和重复运行。保存输入清单、完整命令、模型参数、校验和、两份规范化摘要与样例报告，交给 09 和 10。外部归档的真实覆盖率及下载成本待接入数据源后单独测量。

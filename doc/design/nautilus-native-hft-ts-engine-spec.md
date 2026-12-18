@@ -20,9 +20,9 @@
 2. **双二进制、纯 C/S 与 Crate 依赖红线**：
    - 全仓收敛为 **2 个二进制**：`velo`（`apps/cli`，纯客户端）与 `velod`（`apps/velod`，统一服务端）。
    - `apps/cli`（`velo`）**严格禁止**依赖 `velo-ts-runtime`、`deno_core`/V8、`parquet`、`nautilus-live`、`nautilus-backtest`、`nautilus-hyperliquid`；所有 4 个环境（`mainnet` / `testnet` / `paper` / `backtest`）均统一走 CLI ↔ `velod` 本地同用户 IPC 协议（“先连后启、单环境单例”本地自动托管）。
-   - `crates/velo-engine-core`、`crates/velo-ts-runtime`、`crates/replay`、`crates/velo-venues-core` 均**编译期严格禁止**依赖 `nautilus-live` / `nautilus-hyperliquid`，且四者中**仅 `crates/velo-ts-runtime` 允许依赖 V8**；`crates/velo-engine-core` 仅定义策略驱动抽象接口，由 `apps/velod` 组装 `velo-ts-runtime` 具体实现，防止 `replay → velo-engine-core → velo-ts-runtime` 引入 V8 或反向成环。
+   - `velo-engine-core`、`velo-ts-runtime`、`velo-backtest` 和 `velo-venues-core` 均禁止依赖实盘适配器。`velo-engine-core` 不依赖回测引擎或 V8。历史数据与原生回测可关闭默认特性单独构建，只有启用 `ts` 时才由回测库引入 `velo-ts-runtime`。
    - `apps/velod` 按 `--environment` 严格分进程、分端点隔离：`testnet` / `mainnet` 默认只读，**仅显式 `--live` 允许实盘交易**；`velod --environment backtest` 必须在凭据加载、网络与实盘初始化之前完成模式分流，仅用于回测服务、作业与服务管理，**严禁 `--live`、交互交易、启动 `LiveNode`、读取实盘凭据或连接交易所**；实盘/纸面 `velod` **严禁受理回测/寻优作业**。
-3. **物理同构策略核与统一有序事件流**：Live、Paper、Backtest、Opt 共用同一份 `TsStrategyBridge(impl nautilus_trading::Strategy + DataActor)` 与 `TsStrategyCore`；输入必须采用**单一统一有序事件流**（携带 `run_id`、`generation`、`seq`、`ts_ns`、参数版本与可见状态版本），单个 `StrategyStepEnvelope` 只包含一个可见版本或逐事件显式绑定版本与盘口快照，严禁批首看到批尾状态。
+3. **物理同构策略核与统一有序事件流**：Live、Paper、Backtest、Opt 共用同一份 `VeloStrategyBridge(impl nautilus_trading::Strategy + DataActor)` 与 `TsStrategyCore`；输入必须采用**单一统一有序事件流**（携带 `run_id`、`generation`、`seq`、`ts_ns`、参数版本与可见状态版本），单个 `StrategyStepEnvelope` 只包含一个可见版本或逐事件显式绑定版本与盘口快照，严禁批首看到批尾状态。
 4. **主线程零阻塞与全通道有界铁律**：
    - `velod` Live/Paper 单线程 `LocalSet` 上**严禁**同步阻塞磁盘 I/O、策略热路径 HTTP REST 回退、`join` 策略线程或等待策略应答；
    - 策略线程的输入队列、输出队列、冷查询队列、单步动作数/字节数及日志**全部有界**，封禁/停止等控制与故障信号走独立通路；改参可优先接收但生效仍须按 `seq` 入流，只有封禁/停止可抢占；满载或过龄由主线程直接原子封禁该实例并撤单，绝不反等策略线程。
@@ -52,7 +52,7 @@ flowchart LR
         SERVE --> NUKE["Stateless Nuke (账户级紧急处置)\n并发冻结 · 全域撤单 · 原归属强平"]
         SERVE --> GUARD["VeloRiskGuard (薄动态护栏 + OpenOrderReserve)\n直读 Portfolio/Cache · 派生汇总缓存"]
         MANUAL --> GUARD
-        TS_BRIDGE_L["TsStrategyBridge (impl Strategy)\nThreadIsolatedDriver (全有界协议)"] --> GUARD
+        TS_BRIDGE_L["VeloStrategyBridge (impl Strategy)\nThreadIsolatedDriver (全有界协议)"] --> GUARD
         TS_BRIDGE_L <-->|"有界输入/输出/控制 Channel (零序列化)\n冷查询限时接收 (无死锁)"| TS_THREAD["专属 OS 线程 velo-strat-N\nTsStrategyCore (V8 Isolate + Watchdog + OomGuard)"]
         GUARD --> NRISK_L["Nautilus RiskEngine + ExecEngine + Cache + Portfolio"]
         NRISK_L <-->|"Live: HyperliquidAdapter\nMass-Status 对账 · 双队列 ActionWriter · DMS"| HL["vendor/nautilus-hyperliquid"]
@@ -61,9 +61,9 @@ flowchart LR
 
     subgraph BacktestPath["Backtest / Opt (独立 backtest velod 进程 · Nautilus BacktestEngine)"]
         BT_SRV --> JOBMGR["BacktestJobManager\n有界宿主预算 · 协作取消 · 强哈希只读 LRU 缓存"]
-        JOBMGR --> RPL["crates/replay (纯历史数据加载)\n单遍 Parquet RowGroup 裁剪 + L2 Diff"]
-        RPL --> BENG["Nautilus BacktestEngine\n(单作业隔离构造 · 回收后归还配额)"]
-        TS_BRIDGE_B["同一份 TsStrategyBridge (impl Strategy)\nSyncDirectDriver (同线程同步)"] <-->|"直接调用 TsStrategyCore::step"| BENG
+        JOBMGR --> RPL["velo-backtest · data → replay\nParquet 裁剪 · 多源归并 · L2 增量"]
+        RPL --> |"DataBatch"| BENG["velo-backtest · execution / Nautilus BacktestEngine\n(单作业隔离构造 · 回收后归还配额)"]
+        TS_BRIDGE_B["同一份 VeloStrategyBridge (impl Strategy)\nSyncDirectDriver (同线程同步)"] <-->|"直接调用 TsStrategyCore::step"| BENG
         BENG --> SIM_B["同一套共享配置/模块工厂\nSimulatedExchange + 单一资金费结算模块"]
         BENG --> ANALYZER["现有账户权益/365d桶口径\n+ 可选 PortfolioAnalyzer 扩展 + HftExecMetrics"]
     end
@@ -81,15 +81,15 @@ flowchart LR
 | `apps/velod` (`velod`) | 全仓唯一服务端（含引擎与 V8）：实时模式（Live/Paper + 组装 TS 驱动 + `VeloManualDesk` + 账户 `nuke`）与物理独立的 `backtest` 服务端模式（作业管理/协作取消/分块导出/只读缓存） | 零交互式 Replay 状态机、零策略子进程管理；实时与回测按进程、端点与环境变量白名单硬隔离 | 较现状削减 ≥ 50% |
 | `crates/velo-command` | `clap` 强类型 `Command`（无 Replay）、CLI IPC v8.0（含 `DaemonInfo` 能力协商与回测作业/流式/分块/取消消息）、`RolePlan`、策略发现、数据目录 | 零引擎、零 V8、零 `strategy_wire`、零 `rmp-serde` | 削减 ~2,200+（删 `strategy_wire`） |
 | `crates/velo-storage` | 原子覆写 `risk-<env>.json` + 8,192 槽非阻塞每日轮转 `audit-<env>-YYYYMMDD.jsonl` | 零 `rusqlite`、热路径零磁盘阻塞 | 保持 ~300–400 |
-| `crates/velo-engine-core` | `TsStrategyBridge`（仅依赖驱动 trait）、`VeloRiskGuard` + `OpenOrderReserve`、`VeloManualDesk` + `Amount` 换算、`BacktestRunner` + 单一资金费结算模块 | **零 `nautilus-live` / `nautilus-hyperliquid` / V8** | 较现状削减 ≥ 50% |
-| `crates/velo-ts-runtime` | `TsStrategyCore`（`deno_core` V8 + Oxc + `nautilus-indicators` + 自定义指标 + `OomGuard` + `ExecutionWatchdog` + 数值 V8 视图 + `DataView` 二进制 op） | **零 `nautilus-live` / `nautilus-hyperliquid`**；仅由 `apps/velod` 组装 | 保持精简 ~2,500–3,200 |
-| `crates/replay` | 纯历史数据加载器：Catalog v1、单遍 Parquet RowGroup 裁剪、列索引预缓存、L2 增量 Diff、多源归并、`--verify-hash` | **零 `nautilus-live` / `nautilus-hyperliquid` / V8** | 保持精简 ~1,500–2,000 |
-| `crates/velo-venues-core` | 零网络依赖的 `SimExecutionParams`、共享 `SimulatedVenueConfig` 与模块构造工厂、Hyperliquid L2 Parquet 解码 | **零 `nautilus-live` / `nautilus-hyperliquid` / V8** | 保持 ~600–800 |
+| `crates/velo-engine-core` | `VeloStrategyBridge`、会话订阅、交易规划、`VeloRiskGuard`、订单准入与发送前复核、`VeloManualDesk` | 无 V8、实盘适配器、Parquet 和回测引擎依赖 | 较现状削减 ≥ 50% |
+| `crates/velo-ts-runtime` | `TsStrategyCore`（`deno_core` V8 + Oxc + `nautilus-indicators` + 自定义指标 + `OomGuard` + `ExecutionWatchdog` + 数值 V8 视图 + `DataView` 二进制 op） | **零 `nautilus-live` / `nautilus-hyperliquid`**。实时由 `velod` 组装，回测由 `velo-backtest` 的 `ts` 特性组装 | 保持精简 ~2,500–3,200 |
+| `crates/velo-backtest` | Catalog 校验、Parquet 时间裁剪、多源归并、L2 增量、回测宿主与同步策略、寻优及窗口缓存 | 无实盘适配器。默认开启 `ts`，`--no-default-features` 可独立读取数据和执行原生回测，无需 V8 | 统一流式回放与批次接口 |
+| `crates/velo-venues-core` | 零网络依赖的 `SimExecutionParams`、共享 `SimulatedVenueConfig` 与模块构造工厂、Hyperliquid L2 Parquet 解码、Paper 与回测共用的资金费结算 | **零 `nautilus-live` / `nautilus-hyperliquid` / V8** | 保持 ~600–800 |
 | `crates/velo-venues` | 极薄 `HyperliquidAdapter` + `CredentialsStore` + `LiveNodeBuilder` 挂载 + 账户余额规范化与同代校验 | 单所极薄适配，直接对接 `vendor/nautilus-hyperliquid` | 保持精简 ~900–1,200 |
 | **全仓生产 Rust（不含 `vendor/` 与测试）** | — | — | **阶段优化目标 ≤ 24,000，长期优化目标 ≤ 18,000** |
 
 > [!NOTE]
-> 三平台 CI 须同步更新 `.github/scripts/check-production-dependencies.sh` 与 `.github/scripts/test-production-dependencies.sh`（允许 `apps/velod` 链接 V8，同时严格保持 `apps/cli` 零 V8、`crates/velo-engine-core` / `crates/replay` / `crates/velo-venues-core` 零 V8 与零实盘依赖、`crates/velo-ts-runtime` 零实盘依赖），并在三平台记录双二进制的链接峰值内存、包体大小、冷启动时间与常驻 RSS。
+> 三平台 CI 通过 `.github/scripts/check-production-dependencies.sh` 和自测脚本验证依赖边界。默认工作区测试覆盖 TS 作业，另运行 `cargo test --locked -p velo-backtest --no-default-features` 验证原生路径。保留双二进制的链接峰值内存、包体大小、冷启动时间与常驻 RSS 记录。
 
 ---
 
@@ -103,7 +103,7 @@ flowchart LR
 | **风控引擎（`RiskEngine`）** | 构造期静态 `max_order_submit` / `max_order_modify`（`RateLimit`）、`set_max_notional_per_order(instrument_id, dec)`、`set_trading_state(Active/Reducing/Halted)`、基础保证金/精度检查 | ① `SubmitOrderList` 只扣 1 次配额、批改按 `modifies.len()` 整批预占；② 两个 `RateLimit` 无运行期热改接口；③ `set_max_notional_per_order` 无单项清除，`reset()` 会清空限频与交易态；④ `Reducing` 拒批单和所有改单，单笔减仓仍需合法反向足量 `position_id` 并受原生提交限频，`Halted` 连新减仓也拒。**故保留 `RiskEngine` 静态安全底线，动态限额/按腿限频/减仓豁免/撤单预算/策略级限额与回撤熔断由薄 `VeloRiskGuard` 接管。** |
 | **组合与账户（`Portfolio` / `Cache`）** | `Cache` 维护实时订单/仓位/行情；`Portfolio::net_position`、`net_exposure`、`equity(&venue, Some(&account_id))` | ① `equity()` 需 `&mut self`、返回分币种映射且会遍历排序（非 O(1)），缺价仅得部分权益；② `net_exposure` 为单标的有符号 `Option` 且无策略维度，`net_exposures` 会跨标的抵消；③ HL 标准永续 `total_raw_usd` 可为负、统一账户按现货 USDC + 永续浮盈亏。**故在适配边界规范化余额输入并同代核验，按版本缓存可重建的派生汇总，禁止每笔全扫 `equity()` 或另建仓位账。** |
 | **回测与模拟撮合** | `BacktestEngine::add_venue(SimulatedVenueConfig)` 内部自建 `SimulatedExchange`；支持 `MakerTakerFeeModel`、`DefaultFillModel`、`StaticLatencyModel`、`SimulationModule` | ① `StaticLatencyModel` 只计算到达时刻，不负责无行情唤醒；② 原生撤单不能撤掉尚未到场的提交，`BacktestEngine::end` 会推到最晚在途到期时间且不再跑模块；③ `kernel.rs:674` 的 `shutdown_flag` 为 `Rc<Cell<bool>>`，跨线程不能直接中断 `run`；④ 原生 `FundingRate` 路径可能早于 `SimulationModule` 用 mark/mid 结算；⑤ 普通行情步按品种处理到期命令，Paper 公共 `process` 按全场结算。 |
-| **绩效分析（`PortfolioAnalyzer`）** | `PortfolioAnalyzer::default()` 注册 20 项统计，但不含 `MaxDrawdown`（需显式注册）；`Sharpe` 默认下采样为日、按 252 交易日年化 | 现行 [backtest_host.rs](../../crates/velo-engine-core/src/backtest_host.rs) 采用 365 天按桶年化、逐事件回撤与扣费/扣资金费后账户权益口径（含样本不足原因与 Opt 排名契约）。**不得静默替换为原生 252 日口径**；须保留现有账户收益/回撤/Opt 排名口径，仅将 `PortfolioAnalyzer` 用于显式注册的补充指标。 |
+| **绩效分析（`PortfolioAnalyzer`）** | `PortfolioAnalyzer::default()` 注册 20 项统计，但不含 `MaxDrawdown`（需显式注册）；`Sharpe` 默认下采样为日、按 252 交易日年化 | 现行 [host.rs](../../crates/velo-backtest/src/execution/host.rs) 采用 365 天按桶年化、逐事件回撤与扣费/扣资金费后账户权益口径（含样本不足原因与 Opt 排名契约）。**不得静默替换为原生 252 日口径**；须保留现有账户收益/回撤/Opt 排名口径，仅将 `PortfolioAnalyzer` 用于显式注册的补充指标。 |
 | **内置指标（`nautilus-indicators`）** | 40+ 原生 Rust 高性能指标 | 继续沿用 `crates/velo-ts-runtime/src/indicators.rs` 与自定义 `VeloIndicator`。 |
 
 ---
@@ -155,7 +155,7 @@ flowchart LR
        pub fault: Option<StrategyFault>,
    }
    ```
-   - `TsStrategyBridge` 通过 `TsExecutionDriver` trait（定义在 `crates/velo-engine-core`，由 `apps/velod` 注入具体实现）驱动 `TsStrategyCore`：
+   - `VeloStrategyBridge` 通过 `TsExecutionDriver` trait（定义在 `crates/velo-engine-core`，由 `apps/velod` 注入具体实现）驱动 `TsStrategyCore`：
      - **`SyncDirectDriver`（Backtest / Opt）**：同线程同步调用 `TsStrategyCore::step()`，冷查询直接同步读同版 `Cache`/`Portfolio` 快照。
      - **`ThreadIsolatedDriver`（Live / Paper）**：推送 `StrategyStepEnvelope` 至策略专属 OS 线程。
 
@@ -248,11 +248,11 @@ flowchart LR
 
 3. **资金费单一入账者（杜绝重复扣账）**：
    - 严格区分**行情通知**（`on_mark_funding` 给策略看）与**资金费账务结算**（修改账户余额），禁用或隔离原生 `FundingRate` 路径自动按 mark/mid 扣账的行为，确保全系统仅由单一模块入账；
-   - 延续 [funding.rs](../../crates/velo-engine-core/src/backtest_host/funding.rs) 契约：使用交易所实际结算时点、逐品种官方小时费率与独立结算预言机价（不假设恰好整点、不用 mark 替代预言机价）；按 `(account, venue, period, instrument)` 幂等，同刻全组校验通过后合成单笔账户调整，仅在 `SimulationModule` 的 `acknowledge` 确认成功后记录归因与残差；
+   - 延续 [funding.rs](../../crates/velo-venues-core/src/funding.rs) 契约：使用交易所实际结算时点、逐品种官方小时费率与独立结算预言机价（不假设恰好整点、不用 mark 替代预言机价）；按 `(account, venue, period, instrument)` 幂等，同刻全组校验通过后合成单笔账户调整，仅在 `SimulationModule` 的 `acknowledge` 确认成功后记录归因与残差；
    - 必测无行情跨小时、重复事件、缺价、错时与尾窗；缺证时禁止宣称全成本或进入 Opt 正式排名；Paper 缺结算源时必须明确阻断或显式标为未结算。
 
 4. **绩效统计与 `Opt` 排名口径**：
-   - 保留现有扣费与扣资金费后账户权益序列、桶宽、365 天按桶年化、逐事件最大回撤、样本不足原因及 `Opt` 排名确定性口径（[backtest_host.rs](../../crates/velo-engine-core/src/backtest_host.rs)），**绝不静默切换为 `PortfolioAnalyzer` 默认的 252 日采样 Sharpe**；
+   - 保留现有扣费与扣资金费后账户权益序列、桶宽、365 天按桶年化、逐事件最大回撤、样本不足原因及 `Opt` 排名确定性口径（[host.rs](../../crates/velo-backtest/src/execution/host.rs)），**绝不静默切换为 `PortfolioAnalyzer` 默认的 252 日采样 Sharpe**；
    - 可将 `PortfolioAnalyzer`（显式注册 `MaxDrawdown` 等所需统计项）作为附加统计补充，并叠加薄 `HftExecMetrics` 输出 Maker/Taker 占比、换手率、平均持仓时长、撤单成交比与 `--export-trades <CSV>`。
 
 ---
@@ -324,7 +324,7 @@ flowchart LR
 2. **双二进制、纯 C/S 与依赖门禁红线**：
    - 仅产出 **2 个二进制**：`velo`（纯客户端，保留 `backtest` 与 `bt` 入口）与 `velod`（统一服务端，无 `apps/velo-runner`）；
    - `cargo tree -e normal -p velo-cli` 零 V8 / 零 Parquet / 零引擎 / 零实盘客户端；
-   - `velo-engine-core`、`velo-ts-runtime`、`velo-replay`、`velo-venues-core` 均零 `nautilus-live` / `nautilus-hyperliquid`，且四者中**仅 `velo-ts-runtime` 允许依赖 V8**；
+   - `velo-engine-core`、`velo-backtest`、`velo-venues-core` 和 `velo-ts-runtime` 均无实盘依赖。`cargo tree -e normal -p velo-backtest --no-default-features` 不含 `velo-ts-runtime`、`deno_core` 或 `v8`。
    - `Cargo.lock` 零 `rusqlite` / `smart-orders`；Velo 自身 workspace 成员零直接 `rmp-serde` 依赖、零 `strategy_wire`；`.github/scripts/check-production-dependencies.sh` 及其自测脚本正反例全绿；
    - `velod --environment backtest` 严格禁止 `--live`/实时命令/实盘凭据/`LiveNode`，实时 `velod` 严格拒绝回测命令，且拉起回测服务采用最小环境变量白名单；通过 `DaemonInfo` 能力探测、单作业双向异步会话、协作取消与回收确认、大结果分块校验与原子落盘、同元数据换内容强哈希防脏读、慢读大结果、断连取消、双客户端并发互不干扰与连续作业 RSS 稳态验证。
 3. **有界线程隔离与实盘安全红线**：

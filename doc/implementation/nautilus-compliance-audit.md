@@ -4,7 +4,7 @@
 
 [TsExecutionDriver](../../crates/velo-engine-core/src/execution.rs) 只定义 `step`，由 [AsyncHost](../../apps/velod/src/strategies/async_host.rs) 和 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 实现。[VeloStrategyBridge::step](../../crates/velo-engine-core/src/bridge/step.rs) 逐项比对输入与返回结果的运行 ID、代次、序号、时间戳、参数版本和可见状态版本，拒绝标识不符的结果。
 
-`StrategyEventSink` 负责原生行情与执行通知，内部 `OrderSchedule` 负责订单调度。实盘与在线 Paper 通过 [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) 投递事件，宿主可按需启用 [StrategyOrderAcks](../../crates/velo-engine-core/src/execution/mailbox/acks.rs)。回测与寻优由[回测宿主](../../crates/velo-engine-core/src/backtest_host.rs) 控制各自的 [ReplayDriver](../../crates/velo-engine-core/src/execution/replay.rs) 会话。以下检查点保留当时的验证范围。
+`StrategyEventSink` 负责原生行情与执行通知，内部 `OrderSchedule` 负责订单调度。实盘与在线 Paper 通过 [MailboxDriver](../../crates/velo-engine-core/src/execution/mailbox.rs) 投递事件，宿主可按需启用 [StrategyOrderAcks](../../crates/velo-engine-core/src/execution/mailbox/acks.rs)。回测与寻优由[回测宿主](../../crates/velo-backtest/src/execution/host.rs) 控制各自的 [ReplayDriver](../../crates/velo-backtest/src/execution/driver.rs) 会话。以下检查点保留当时的验证范围。
 
 ## 2026-12-17 后续整改
 

@@ -179,7 +179,7 @@ fn check_fill_scan(
     Ok(())
 }
 
-pub(crate) fn order_to_status_report_at(
+pub fn order_to_status_report_at(
     order: &OrderAny,
     default_account: AccountId,
     ts_init: UnixNanos,

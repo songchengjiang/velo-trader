@@ -220,69 +220,14 @@ impl VeloStrategyBridge {
     }
 
     pub(super) fn dispatch_command(&mut self, scheduled: ReadyCommand) {
-        let current_ts_ns = scheduled.visible_ns;
-        let epoch = scheduled.halt_epoch;
-        let (lease, cmd) = match scheduled.command {
-            BufferedStrategyCommand::Leased { lease, command } => (Some(lease), *command),
-            other => (None, other),
+        let cmd = match scheduled.into_dispatch(&self.risk_gate, self.plan.strategy.instrument_id) {
+            Ok(Some(command)) => command,
+            Ok(None) => return,
+            Err(rejection) => {
+                self.notify_execution(ExecutionNotice::Rejected(rejection));
+                return;
+            }
         };
-        let blocked = match &cmd {
-            BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                !order.is_reduce_only()
-                    && !self.risk_gate.can_dispatch(&order.client_order_id(), epoch)
-            }
-            BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders.iter().any(|o| {
-                !o.is_reduce_only() && !self.risk_gate.can_dispatch(&o.client_order_id(), epoch)
-            }),
-            BufferedStrategyCommand::ModifyOrder {
-                client_order_id, ..
-            } => !self.risk_gate.can_dispatch(client_order_id, epoch),
-            BufferedStrategyCommand::BatchModify { updates, .. } => updates
-                .iter()
-                .any(|u| !self.risk_gate.can_dispatch(&u.0, epoch)),
-            _ => false,
-        };
-        if blocked || lease.is_some_and(|l| !l.valid(current_ts_ns)) {
-            let (inst, cids) = match &cmd {
-                BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                    (order.instrument_id(), vec![order.client_order_id()])
-                }
-                BufferedStrategyCommand::SubmitOrderList { orders, .. } => (
-                    orders
-                        .first()
-                        .map_or(self.plan.strategy.instrument_id, Order::instrument_id),
-                    orders.iter().map(Order::client_order_id).collect(),
-                ),
-                BufferedStrategyCommand::ModifyOrder {
-                    client_order_id, ..
-                } => {
-                    self.risk_gate.withdraw_queued_amend(client_order_id);
-                    return;
-                }
-                BufferedStrategyCommand::BatchModify { updates, .. } => {
-                    for u in updates {
-                        self.risk_gate.withdraw_queued_amend(&u.0);
-                    }
-                    return;
-                }
-                _ => (self.plan.strategy.instrument_id, Vec::new()),
-            };
-            for cid in &cids {
-                self.risk_gate.release(cid);
-            }
-            if !cids.is_empty() {
-                self.reject_command(
-                    inst,
-                    cids,
-                    if blocked {
-                        CommandError::new("order_denied", "Order no longer allowed at dispatch")
-                    } else {
-                        CommandError::new("stale_dependency", "Input lease expired before dispatch")
-                    },
-                );
-            }
-            return;
-        }
         match cmd {
             BufferedStrategyCommand::Leased { .. } => unreachable!(),
             BufferedStrategyCommand::SubmitOrder {

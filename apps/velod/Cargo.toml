@@ -6,7 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 sha2="0.10"
-velo-backtest={path="../../crates/velo-backtest"}
 ahash.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -32,10 +31,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "signal", "macros", "sync", "time", "process"] }
 ustr.workspace = true
+velo-backtest.workspace = true
 velo-command.workspace = true
 velo-ts-runtime.workspace = true
 velo-engine-core.workspace = true
-velo-replay.workspace = true
 velo-storage.workspace = true
 velo-venues.workspace = true
 velo-venues-core.workspace = true

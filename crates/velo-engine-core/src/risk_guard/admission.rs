@@ -226,7 +226,10 @@ impl VeloRiskGuard {
         }
         Ok(())
     }
-    pub(crate) fn has_exposure_limits(&self) -> bool {
+
+    /// Whether the host needs to maintain marked exposure for configured limits.
+    #[must_use]
+    pub fn has_exposure_limits(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         let cfg = &inner.config;
         cfg.max_account_exposure.is_some()

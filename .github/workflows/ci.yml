@@ -66,6 +66,9 @@ jobs:
           bash .github/scripts/test-production-dependencies.sh
           bash .github/scripts/check-production-dependencies.sh
 
+      - name: Test historical data and native backtests without V8
+        run: cargo test --locked --offline -p velo-backtest --no-default-features
+
       - name: Build velo and velod
         run: cargo build --locked -p velo-cli -p velod --bins
 

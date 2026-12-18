@@ -59,8 +59,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
 use velo_command::{manifest::BarSource, protocol::CommandError};
-use velo_engine_core::backtest_host::funding::{FundingClock, FundingWindow};
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
+use velo_venues_core::funding::{FundingClock, FundingWindow};
 
 #[derive(Clone, Debug)]
 pub struct VeloPaperExecConfig {
@@ -1399,7 +1399,7 @@ mod tests {
         .unwrap();
         engine
             .add_venue(
-                velo_engine_core::backtest_host::build_backtest_venue_config(
+                velo_backtest::execution::host::build_backtest_venue_config(
                     &spec,
                     engine.kernel().clock.clone(),
                     modules(),

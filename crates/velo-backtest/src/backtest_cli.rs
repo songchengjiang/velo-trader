@@ -10,8 +10,16 @@ use std::{
     },
 };
 
-use crate::replay_source::{
-    ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params, single_file_streams,
+use crate::execution::host::{
+    BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, MountedBacktestStrategy,
+    MountedHandler, validate_historical_instrument,
+};
+use crate::replay::MarketStreams;
+use crate::replay::single_file_streams;
+use crate::replay::{ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params};
+use crate::{
+    data::{Catalog, ReplayReader},
+    replay::{DEFAULT_CHUNK_FRAMES, Dataset},
 };
 use clap::{Args, Parser, Subcommand};
 use nautilus_model::{
@@ -29,15 +37,8 @@ use velo_command::{
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
-    backtest_host::{
-        BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, BacktestRunMode, MarketStreams,
-        MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
-    },
-    bridge::BridgeTelemetry,
-    risk_guard::VeloRiskGuard,
-    strategy_staging::stage_strategy_file,
+    bridge::BridgeTelemetry, risk_guard::VeloRiskGuard, strategy_staging::stage_strategy_file,
 };
-use velo_replay::{Catalog, DEFAULT_CHUNK_FRAMES, ReplayReader, run::Dataset};
 use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
@@ -59,7 +60,7 @@ enum Commands {
     /// Run a stateless in-process V8 backtest over historical market data.
     Run(RunArgs),
     /// Run a shared-memory in-process parallel parameter optimization over historical market data.
-    Opt(crate::opt::OptArgs),
+    Opt(crate::optimization::OptArgs),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -97,7 +98,7 @@ impl MarketArgs {
                 "market_data": { (id.to_string()): ["l2"] },
                 "execution_data": { (id.to_string()): ["l2"] },
                 "bar_source": self.bar_source,
-                "bar_plan": velo_replay::run::describe_bars(&streams),
+                "bar_plan": crate::replay::describe_bars(&streams),
             })
         });
         Ok((streams, manifest))
@@ -301,7 +302,7 @@ fn parse_raw_params(entries: &[String]) -> Result<BTreeMap<String, String>, Stri
 struct AccountingOutput {
     manifest: serde_json::Value,
     ledger: Vec<serde_json::Value>,
-    attribution: velo_engine_core::backtest_host::funding::Attribution,
+    attribution: velo_venues_core::funding::Attribution,
 }
 
 #[derive(Debug, Serialize)]
@@ -380,7 +381,7 @@ pub fn execute(
         }
         Commands::Opt(mut args) => {
             resolve_args!(args);
-            crate::opt::run_opt(&mut args, stop_flag, out, workers)
+            crate::optimization::run_opt(&mut args, stop_flag, out, workers)
         }
     }
 }
@@ -570,7 +571,7 @@ fn execute_run(
             .map(|p| (p, instrument.clone(), None))
             .collect()
     };
-    let catalog_resolver: Option<velo_engine_core::backtest_strategy_core::MarketResolver> =
+    let catalog_resolver: Option<crate::execution::strategy::MarketResolver> =
         dataset.as_ref().map(|ds| {
             let cat = Arc::clone(ds.catalog());
             Arc::new(move |s: &str| cat.lookup(s)) as _
@@ -658,9 +659,7 @@ fn execute_run(
         to_ms: to,
         initial_balance,
         latency_ms: 0, // Action delays are already resolved in the simulation parameters.
-        mode: BacktestRunMode::Batch {
-            chunk_frames: args.chunk_frames,
-        },
+        chunk_frames: args.chunk_frames,
         risk_gate,
         strategies: mounted,
     };
@@ -982,7 +981,7 @@ mod tests {
         );
         assert_eq!(
             manifest["bar_plan"],
-            json!(velo_replay::run::describe_bars(&streams))
+            json!(crate::replay::describe_bars(&streams))
         );
         market.bar_source = BarSource::External;
         assert!(plan(&market).is_err());

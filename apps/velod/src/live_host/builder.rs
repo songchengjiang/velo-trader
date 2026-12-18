@@ -18,6 +18,7 @@ use velo_storage::{AuditLog, PersistedRiskConfig, RiskConfigStore};
 use velo_venues::{
     HyperliquidAdapter, HyperliquidLiveOptions, OrderGate, SimulatedVenueOptions, VenueEnvironment,
 };
+use velo_venues_core::funding::FundingWindow;
 
 use crate::{
     manual_desk::{ManualDeskWaiters, VeloManualDesk},
@@ -150,8 +151,6 @@ fn add_fixture_data_client(
         }),
     )
 }
-
-use velo_engine_core::backtest_host::funding::FundingWindow;
 
 fn add_paper_exec_client(
     builder: LiveNodeBuilder,

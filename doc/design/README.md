@@ -21,7 +21,7 @@ flowchart LR
         SERVE --> NUKE["Stateless Nuke (账户级紧急处置)\n并发冻结 · 全域撤单 · 原归属强平"]
         SERVE --> GUARD["VeloRiskGuard (薄动态护栏 + OpenOrderReserve)\n直读 Portfolio/Cache · 派生汇总缓存"]
         MANUAL --> GUARD
-        TS_L["TsStrategyBridge (impl Strategy)\nThreadIsolatedDriver (全有界协议)"] --> GUARD
+        TS_L["VeloStrategyBridge (impl Strategy)\nThreadIsolatedDriver (全有界协议)"] --> GUARD
         TS_L <-->|"有界输入/输出/控制 Channel (零序列化)\n冷查询限时接收"| TS_THR["专属 OS 线程 velo-strat-N\nTsStrategyCore (V8 Isolate + Watchdog + OomGuard)"]
         GUARD --> NLIVE["Nautilus LiveNode\nDataEngine / RiskEngine / ExecEngine / Cache / Portfolio"]
         NLIVE <-->|"Live: HyperliquidAdapter\nMass-Status 对账 · 双队列 ActionWriter · DMS"| HL["vendor/nautilus-hyperliquid"]
@@ -30,9 +30,9 @@ flowchart LR
 
     subgraph BacktestPath["Backtest / Opt (独立 backtest velod 进程 · Nautilus BacktestEngine)"]
         BT_SRV --> JM["BacktestJobManager\n有界宿主预算 · 协作取消 · 强哈希只读 LRU 缓存"]
-        JM --> RPL["crates/replay (纯历史数据加载)\n单遍 RowGroup 裁剪 + L2 Diff"]
-        RPL --> BENG["Nautilus BacktestEngine\n(单作业隔离 · 回收后归还配额)"]
-        TS_B["同一份 TsStrategyBridge\nSyncDirectDriver (同线程同步)"] <--> BENG
+        JM --> RPL["velo-backtest · data → replay\nParquet 裁剪 · 多源归并 · L2 增量"]
+        RPL --> |"DataBatch"| BENG["velo-backtest · execution / Nautilus BacktestEngine\n(单作业隔离 · 回收后归还配额)"]
+        TS_B["同一份 VeloStrategyBridge\nSyncDirectDriver (同线程同步)"] <--> BENG
         BENG --> SIM_B["同一套共享配置/模块工厂\nSimulatedExchange + 单一资金费结算模块"]
     end
 ```
@@ -45,10 +45,10 @@ flowchart LR
 | `apps/velod` (`velod`) | 全仓唯一服务端与唯一链接 V8 的二进制：实时模式（Live/Paper + `VeloManualDesk` + 账户 `nuke` + 组装独立线程 TS 驱动）与物理独立的 `backtest` 回测服务端模式 | 实时与回测按进程、端点与最小环境变量白名单硬隔离；零交互式 Replay 状态机 |
 | `crates/velo-command` | 类型化 `clap` `Command`（无 Replay）、CLI IPC v8.0（`DaemonInfo` 能力协商与回测作业/流式/分块/取消消息）、`RolePlan`、`data_dir` 与工作区策略发现 | 零引擎、零 V8、零 `strategy_wire`、零直接 `rmp-serde` 依赖 |
 | `crates/velo-storage` | 极简无 SQLite 持久化：`risk-<env>.json`（原子覆写）+ 异步有界（8,192 槽非阻塞丢弃计数）`audit-<env>-YYYYMMDD.jsonl`（UTC 零点轮转） | 零 `rusqlite`、热路径零阻塞磁盘 I/O |
-| `crates/velo-engine-core` | 三模式共享引擎核心：`TsStrategyBridge`（仅依赖驱动 trait）、`VeloRiskGuard` + `OpenOrderReserve`、`VeloManualDesk` + `Amount` 换算、`BacktestRunner` + 单一资金费结算模块 | 零 `nautilus-live` / `nautilus-hyperliquid` / V8；零平行仓位账本 |
-| `crates/velo-ts-runtime` | `TsStrategyCore`（`deno_core` V8 + Oxc + `nautilus-indicators` + 自定义指标 + `OomGuard` + `ExecutionWatchdog` + 数值 V8 视图 + `DataView` 二进制 op） | 零 `nautilus-live` / `nautilus-hyperliquid`；仅由 `apps/velod` 组装 |
-| `crates/replay` | 纯历史数据加载器：Catalog v1、单遍 Parquet `RowGroup` 时间裁剪、预缓存列索引、可选 `--verify-hash`、多源归并与 L2 增量 Diff | 零 `nautilus-live` / `nautilus-hyperliquid` / V8；零交互回放状态机 |
-| `crates/velo-venues-core` | 零网络依赖的 `SimExecutionParams`、Paper/Backtest 共享 `SimulatedVenueConfig` 与模块构造工厂、Hyperliquid L2 Parquet 解码 | 零 `nautilus-live` / `nautilus-hyperliquid` / V8 |
+| `crates/velo-engine-core` | `VeloStrategyBridge`、会话订阅、交易规划、`VeloRiskGuard`、订单准入与发送前复核、`VeloManualDesk` | 无 V8、实盘适配器、Parquet 和回测引擎依赖 |
+| `crates/velo-ts-runtime` | `TsStrategyCore`（`deno_core` V8 + Oxc + `nautilus-indicators` + 自定义指标 + `OomGuard` + `ExecutionWatchdog` + 数值 V8 视图 + `DataView` 二进制 op） | 零 `nautilus-live` / `nautilus-hyperliquid`。实时由 `velod` 组装，回测由 `velo-backtest` 的 `ts` 特性组装 |
+| `crates/velo-backtest` | Catalog 校验、Parquet 时间裁剪、多源归并、L2 增量、回测宿主与同步策略、寻优及窗口缓存 | 无实盘适配器。默认开启 `ts`，`--no-default-features` 可独立读取数据和执行原生回测，无需 V8 |
+| `crates/velo-venues-core` | 零网络依赖的 `SimExecutionParams`、Paper/Backtest 共享 `SimulatedVenueConfig` 与模块构造工厂、Hyperliquid L2 Parquet 解码、Paper 与回测共用的资金费结算 | 零 `nautilus-live` / `nautilus-hyperliquid` / V8 |
 | `crates/velo-venues` | 极薄 `HyperliquidAdapter` + `CredentialsStore` + 账户余额规范化与同代校验 | 单所极薄适配，直接对接 `vendor/nautilus-hyperliquid` |
 | `vendor/nautilus-hyperliquid` | 锁定 `=0.69.0` 薄补丁：Mass-Status 对账、双队列 `ActionWriter`（Cancel/DMS/`reduce_only` 优先）、`BatchModify`、`ModifyChain`、可选 `scheduleCancel` DMS 与 `expiresAfter`、代次隔离异步 `recovery_gate` 重试 | 仅保留 HFT 必需底层补丁，不堆 Velo 业务状态机 |
 

@@ -3,7 +3,6 @@ members = [
     "apps/cli",
     "crates/velo-backtest",
     "apps/velod",
-    "crates/replay",
     "crates/velo-command",
     "crates/velo-engine-core",
     "crates/velo-storage",
@@ -48,9 +47,9 @@ tempfile = "3"
 thiserror = "2"
 tokio = "1"
 ustr = "1"
+velo-backtest = { path = "crates/velo-backtest" }
 velo-command = { path = "crates/velo-command" }
 velo-engine-core = { path = "crates/velo-engine-core" }
-velo-replay = { path = "crates/replay" }
 velo-storage = { path = "crates/velo-storage" }
 velo-ts-runtime = { path = "crates/velo-ts-runtime" }
 velo-venues = { path = "crates/velo-venues" }

@@ -5,16 +5,22 @@ gate="$(dirname "$0")/check-production-dependencies.sh"
 
 # Shadow Cargo in the child Bash so every failure exercises the complete gate.
 cargo() {
-  if [[ $# != 12 || $1 != tree || $2 != --locked || $3 != --edges || $4 != normal ||
+  if [[ $1 != tree || $2 != --locked || $3 != --edges || $4 != normal ||
         $5 != -p || $7 != --prefix || $8 != depth || $9 != --format ||
         ${10} != ' {p}' || ${11} != --color || ${12} != never ]]; then
     return 99
   fi
   local package=$6
+  if [[ $# == 13 && $package == velo-backtest && ${13} == --no-default-features ]]; then
+    package=velo-backtest-native
+  elif [[ $# != 12 ]]; then
+    return 99
+  fi
   if [[ $failure_package == "$package" ]]; then
     printf '%s' "$fixture"
     return "$cargo_status"
   fi
+  package=${package%-native}
   printf '0 %s v0.1.0 (D:/source with spaces/%s)\r\n' "$package" "$package"
   printf '%s\r\n' '1 3d-model v1.2.3-beta.1+build.5' '2 v8-helper v1.0.0' \
     '1 3d-model v1.2.3-beta.1+build.5 (*)' '1 nautilus-live-tools v1.0.0' \
@@ -35,21 +41,22 @@ check_case() {
 }
 
 check_case 'valid names, sources, deduplication and CRLF' '' 0 '' 0 'velo-venues-core passed'
-check_case 'Cargo failure with usable stdout' velo-replay 23 '0 velo-replay v0.1.0' 23 \
-  'Cargo could not list normal dependencies for velo-replay'
-check_case 'empty tree' velo-replay 0 '' 1 'Empty dependency tree for velo-replay'
-check_case 'wrong root' velo-replay 0 '0 velo-venues v0.1.0' 1 'Expected dependency root velo-replay'
-check_case 'malformed descendant' velo-replay 0 $'0 velo-replay v0.1.0\nnot a package' 1 \
-  'Malformed dependency tree for velo-replay at line 2'
-check_case 'invalid depth' velo-replay 0 $'0 velo-replay v0.1.0\n2 innocent v1.0.0' 1 \
-  'Malformed dependency depth for velo-replay at line 2'
-check_case 'unexpanded package' velo-replay 0 $'0 velo-replay v0.1.0\n1 innocent v1.0.0 (*)' 1 \
-  'Unexpanded dependency in velo-replay at line 2'
-check_case 'transitive Hyperliquid dependency' velo-replay 0 \
-  $'0 velo-replay v0.1.0\n1 intermediate v0.1.0\n2 nautilus-hyperliquid v0.69.0' 1 \
-  'velo-replay -> intermediate -> nautilus-hyperliquid'
-check_case 'reverse live plugin dependency' velo-replay 0 \
-  $'0 velo-replay v0.1.0\n1 velo-venues v0.1.0' 1 'velo-replay -> velo-venues'
+check_case 'native backtest is checked separately' '' 0 '' 0 'velo-backtest --no-default-features passed'
+check_case 'Cargo failure with usable stdout' velo-backtest 23 '0 velo-backtest v0.1.0' 23 \
+  'Cargo could not list normal dependencies for velo-backtest'
+check_case 'empty tree' velo-backtest 0 '' 1 'Empty dependency tree for velo-backtest'
+check_case 'wrong root' velo-backtest 0 '0 velo-venues v0.1.0' 1 'Expected dependency root velo-backtest'
+check_case 'malformed descendant' velo-backtest 0 $'0 velo-backtest v0.1.0\nnot a package' 1 \
+  'Malformed dependency tree for velo-backtest at line 2'
+check_case 'invalid depth' velo-backtest 0 $'0 velo-backtest v0.1.0\n2 innocent v1.0.0' 1 \
+  'Malformed dependency depth for velo-backtest at line 2'
+check_case 'unexpanded package' velo-backtest 0 $'0 velo-backtest v0.1.0\n1 innocent v1.0.0 (*)' 1 \
+  'Unexpanded dependency in velo-backtest at line 2'
+check_case 'transitive Hyperliquid dependency' velo-backtest 0 \
+  $'0 velo-backtest v0.1.0\n1 intermediate v0.1.0\n2 nautilus-hyperliquid v0.69.0' 1 \
+  'velo-backtest -> intermediate -> nautilus-hyperliquid'
+check_case 'reverse live plugin dependency' velo-backtest 0 \
+  $'0 velo-backtest v0.1.0\n1 velo-venues v0.1.0' 1 'velo-backtest -> velo-venues'
 for adapter in velo-venues nautilus-live nautilus-network nautilus-hyperliquid tokio-tungstenite; do
   check_case "transitive $adapter in core" velo-venues-core 0 \
     "$(printf '0 velo-venues-core v0.1.0\n1 offline-model v0.1.0\n2 %s v0.69.0' "$adapter")" 1 \
@@ -60,10 +67,15 @@ for package in velo-cli velo-engine-core; do
     "$(printf '0 %s v0.1.0\n1 offline-model v0.1.0\n2 v8 v142.2.0' "$package")" 1 \
     "$package -> offline-model -> v8"
 done
-check_case 'velo-backtest allows offline replay and venues-core' velo-backtest 0 \
-  $'0 velo-backtest v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-replay v0.1.0\n2 velo-venues-core v0.1.0' 0 \
+for dep in v8 deno_core velo-ts-runtime; do
+  check_case "no $dep in native backtest" velo-backtest-native 0 \
+    "$(printf '0 velo-backtest v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
+    "velo-backtest -> intermediate -> $dep"
+done
+check_case 'default backtest can use TS and venues-core' velo-backtest 0 \
+  $'0 velo-backtest v0.1.0\n1 velo-engine-core v0.1.0\n1 velo-ts-runtime v0.1.0\n1 velo-venues-core v0.1.0' 0 \
   'velo-backtest passed normal dependency checks (4 tree entries)'
-for dep in rusqlite smart-orders velo-venues velo-replay nautilus-live nautilus-network nautilus-hyperliquid; do
+for dep in rusqlite smart-orders velo-venues velo-backtest nautilus-backtest velo-venues-core parquet nautilus-live nautilus-network nautilus-hyperliquid; do
   check_case "transitive $dep in velo-engine-core" velo-engine-core 0 \
     "$(printf '0 velo-engine-core v0.1.0\n1 intermediate v0.1.0\n2 %s v0.1.0' "$dep")" 1 \
     "velo-engine-core -> intermediate -> $dep"

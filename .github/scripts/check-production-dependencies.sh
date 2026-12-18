@@ -4,8 +4,9 @@ export LC_ALL=C
 
 check_tree() {
   local package=$1 forbidden=$2 tree status
+  shift 2
   # Keep depth for dependency paths, and a separator for names beginning with a digit.
-  tree=$(cargo tree --locked --edges normal -p "$package" --prefix depth --format ' {p}' --color never) || {
+  tree=$(cargo tree --locked --edges normal -p "$package" --prefix depth --format ' {p}' --color never "$@") || {
     status=$?
     printf '::error::Cargo could not list normal dependencies for %s\n' "$package" >&2
     return "$status"
@@ -15,7 +16,7 @@ check_tree() {
     return 1
   fi
 
-  awk -v root="$package" -v blocked="$forbidden" '
+  awk -v root="$package" -v blocked="$forbidden" -v flags="$*" '
     BEGIN {
       package_line = "^(0|[1-9][0-9]*) [[:alnum:]_-]+ v[0-9]+\\.[0-9]+\\.[0-9]+" \
                      "(-[[:alnum:].-]+)?([+][[:alnum:].-]+)?( \\([^[:cntrl:]]+\\))*$"
@@ -59,7 +60,7 @@ check_tree() {
       previous_repeat = repeated
     }
     END {
-      if (!failed) printf "%s passed normal dependency checks (%d tree entries)\n", root, NR
+      if (!failed) printf "%s%s passed normal dependency checks (%d tree entries)\n", root, (flags ? " " flags : ""), NR
     }
   ' <<< "$tree"
 }
@@ -68,11 +69,11 @@ live_adapters='velo-venues nautilus-hyperliquid nautilus-live nautilus-network'
 v8='v8 deno_core velo-ts-runtime'
 removed='rusqlite smart-orders'
 network='hyper hyper-util hyper-rustls reqwest sockudo-ws tokio-tungstenite tungstenite'
-check_tree velo-cli "$removed $v8 $live_adapters parquet nautilus-backtest velo-engine-core velo-backtest velo-replay"
+check_tree velo-cli "$removed $v8 $live_adapters parquet nautilus-backtest velo-engine-core velo-backtest"
 check_tree velod "$removed"
-check_tree velo-replay "$removed $live_adapters $v8"
 check_tree velo-venues-core "$removed $live_adapters $network $v8"
-check_tree velo-engine-core "$removed $live_adapters $v8 velo-replay"
+check_tree velo-engine-core "$removed $live_adapters $v8 velo-backtest nautilus-backtest velo-venues-core parquet"
+check_tree velo-backtest "$removed $live_adapters $v8" --no-default-features
 check_tree velo-backtest "$removed $live_adapters"
 check_tree velo-command "$removed $live_adapters $v8 velo-engine-core"
 check_tree velo-ts-runtime "$removed $live_adapters"

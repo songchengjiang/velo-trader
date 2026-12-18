@@ -2,15 +2,12 @@
 //! A driver only borrows the current view. It cannot retain the native strategy
 //! or bypass its admission and order-ownership checks.
 
+mod admission;
 mod mailbox;
-mod replay;
+pub use admission::{AdmittedCommand, ReadyCommand};
 pub use mailbox::{
     DEFAULT_BOOK_SNAPSHOT_DEPTH, DEFAULT_MAILBOX_BAR_CAPACITY, DEFAULT_MAILBOX_TRADE_CAPACITY,
     MailboxDriver, MarketMailbox, StrategyOrderAcks,
-};
-pub use replay::{
-    BacktestStepHandler, BacktestStepHandlerFactory, BacktestStepInput, BacktestStepOutput,
-    DispatchDelays, ReplayDriver,
 };
 
 use crate::{
@@ -54,14 +51,6 @@ pub enum MarketEvent<'a> {
     MarkFunding(MarkFundingEvent, bool),
 }
 
-/// A command released by a driver. Revalidate each command immediately before
-/// dispatch, including changes caused by a preceding command in the same batch.
-pub struct ReadyCommand {
-    pub(crate) visible_ns: u64,
-    pub(crate) halt_epoch: u64,
-    pub(crate) command: BufferedStrategyCommand,
-}
-
 pub enum MarketPreparation {
     Consumed,
     Deliver(Vec<ReadyCommand>),
@@ -95,9 +84,9 @@ pub trait StrategyEventSink: 'static {
     fn on_execution(&mut self, ctx: &DriverContext<'_>, event: ExecutionNotice);
 }
 
-/// An order schedule has a separate lifetime from a worker. Only the engine
-/// can release risk-admitted commands to the native dispatch boundary.
-pub(crate) trait OrderSchedule {
+/// Schedules decide when an admitted command becomes visible. The bridge
+/// rechecks each command before sending it, after the schedule borrow ends.
+pub trait OrderSchedule: 'static {
     fn start(&mut self, ctx: &DriverContext<'_>);
     fn prepare(
         &mut self,
@@ -114,6 +103,17 @@ pub struct StrategyBinding {
     pub(crate) identity: std::rc::Rc<()>,
     pub(crate) events: Box<dyn StrategyEventSink>,
     pub(crate) schedule: Option<Box<dyn OrderSchedule>>,
+}
+
+impl StrategyBinding {
+    /// Bind the event sink and its optional pre-delivery work to one registration.
+    #[must_use]
+    pub fn scheduled(events: impl StrategyEventSink, schedule: impl OrderSchedule) -> Self {
+        Self {
+            schedule: Some(Box::new(schedule)),
+            ..Self::from(events)
+        }
+    }
 }
 
 impl<S: StrategyEventSink> From<S> for StrategyBinding {

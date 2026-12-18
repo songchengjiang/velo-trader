@@ -17,7 +17,7 @@ velo bt opt --parquet ./btc.parquet --funding-catalog ./evidence --from 3600001 
 
 该选项要求 `--parquet`，不能与 `--data-dir`、`--manifest` 混用。各分窗按解码器确定的场所、规范品种和精度核对目录，只载入相关期次的资金费证据。行情、策略、绑定、账户、窗口和运行配置仍由原入口指定。省略该选项时不会搜索同目录文件。即使整个窗口短于一小时，持仓期间仍可能遇到尚未证实的结算时点，正式运行会失败。
 
-单文件补证的 JSON 在 `summary.funding_catalog` 中返回 `manifest`、`ledger`、`attribution`。其中 `manifest.funding_catalog_sha256` 是包含各分片摘要的规范目录摘要。Opt 在各分窗的相同三个字段中保留这些信息。补证目录可以仅含资金费分片和对应的品种规格。例如 `crates/replay/tests/fixtures/short-funding` 中的合成费率事件证明 1704081600000 期次在 1704083260000 开窗前已经结算，无须为该期提供价格。
+单文件补证的 JSON 在 `summary.funding_catalog` 中返回 `manifest`、`ledger`、`attribution`。其中 `manifest.funding_catalog_sha256` 是包含各分片摘要的规范目录摘要。Opt 在各分窗的相同三个字段中保留这些信息。补证目录可以仅含资金费分片和对应的品种规格。例如 `crates/velo-backtest/tests/fixtures/short-funding` 中的合成费率事件证明 1704081600000 期次在 1704083260000 开窗前已经结算，无须为该期提供价格。
 
 ## 离线输入
 

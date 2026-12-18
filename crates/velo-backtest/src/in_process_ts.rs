@@ -8,6 +8,14 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+use crate::execution::driver::{
+    BacktestStepHandler, BacktestStepHandlerFactory, BacktestStepInput, BacktestStepOutput,
+};
+use crate::execution::strategy::{
+    BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver,
+    rejections_to_order_denied,
+};
+use crate::replay::{MarketStreams, timeframe};
 use nautilus_common::cache::Cache;
 use nautilus_model::{
     data::{BarType, Data},
@@ -26,18 +34,12 @@ use velo_command::{
         InputGap, Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
     },
 };
+use velo_engine_core::execution::{BufferedStrategyCommand, CommandRejection};
 use velo_engine_core::{
     StrategyStepOutcome, TsExecutionDriver,
-    backtest_host::{MarketStreams, timeframe},
-    backtest_strategy_core::{
-        BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver,
-        rejections_to_order_denied,
-    },
     bridge::{
-        BacktestCommandRejection, BacktestStepHandler, BacktestStepHandlerFactory,
-        BacktestStepInput, BacktestStepOutput, BridgeSubscriptions, BufferedStrategyCommand,
-        CompiledSession, DEFAULT_BOOK_SNAPSHOT_DEPTH, SessionConfig, SessionDelivery,
-        VeloStrategyBridge, capture_book_snapshot,
+        BridgeSubscriptions, CompiledSession, DEFAULT_BOOK_SNAPSHOT_DEPTH, SessionConfig,
+        SessionDelivery, VeloStrategyBridge, capture_book_snapshot,
     },
     strategy_staging::StagedStrategy,
     strategy_status::bounded_message,
@@ -827,7 +829,7 @@ impl BacktestStepHandler for SyncDirectDriver {
     fn on_finish_with_context(
         &mut self,
         trailing_exec_events: Vec<StrategyExecutionEvent>,
-        trailing_rejections: Vec<BacktestCommandRejection>,
+        trailing_rejections: Vec<CommandRejection>,
     ) {
         let _ = self.finish_inner(trailing_exec_events, trailing_rejections, None);
     }
@@ -835,7 +837,7 @@ impl BacktestStepHandler for SyncDirectDriver {
     fn on_finish_with_cache(
         &mut self,
         trailing_exec_events: Vec<StrategyExecutionEvent>,
-        trailing_rejections: Vec<BacktestCommandRejection>,
+        trailing_rejections: Vec<CommandRejection>,
         cache: &Cache,
     ) -> Vec<BufferedStrategyCommand> {
         self.finish_inner(trailing_exec_events, trailing_rejections, Some(cache))
@@ -846,7 +848,7 @@ impl SyncDirectDriver {
     fn finish_inner(
         &mut self,
         trailing_exec_events: Vec<StrategyExecutionEvent>,
-        trailing_rejections: Vec<BacktestCommandRejection>,
+        trailing_rejections: Vec<CommandRejection>,
         cache: Option<&Cache>,
     ) -> Vec<BufferedStrategyCommand> {
         if self.deferred_start_ns.is_some() {

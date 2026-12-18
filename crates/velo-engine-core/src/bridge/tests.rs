@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::BufferedStrategyCommand;
 use nautilus_model::data::BarType;
 
 use nautilus_model::types::{Price, Quantity};
@@ -309,11 +310,7 @@ fn schedule_can_consume_a_frame_before_event_delivery() {
         StrategyId::from("VELO-PROBE-1"),
         BridgeSubscriptions::single(id, true, false, false, vec![])
             .plan(|_, _| MarketInputs::default()),
-        StrategyBinding {
-            identity: Rc::new(()),
-            events: Box::new(Probe(trace.clone())),
-            schedule: Some(Box::new(Probe(trace.clone()))),
-        },
+        StrategyBinding::scheduled(Probe(trace.clone()), Probe(trace.clone())),
         VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
@@ -328,51 +325,48 @@ fn schedule_can_consume_a_frame_before_event_delivery() {
 }
 
 #[test]
-fn consumed_price_components_do_not_seed_the_trading_window() {
-    struct NoSteps;
-    impl BacktestStepHandler for NoSteps {
-        fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
-            panic!("no completed funding update has been received");
-        }
-    }
-    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
-    subs.mark_funding = true;
-    let (binding, session) = ReplayDriver::new(Box::new(NoSteps), DispatchDelays::default()).bind();
+fn split_cancellations_recheck_the_original_lease_on_each_dispatch() {
+    use crate::role_gate::RoleGate;
+    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+    let decl = StrategyIndicatorSubscriptions {
+        roles: serde_json::from_str(
+            r#"[
+            {"name":"first","permission":"trade","inputs":["quote"]},
+            {"name":"second","permission":"trade","inputs":["quote"]}
+        ]"#,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let bindings = [("first".to_owned(), btc), ("second".to_owned(), eth)].into();
+    let roles = RolePlan::compile(&decl, &bindings).unwrap().unwrap();
+    let gate = RoleGate::new(roles, vec![]);
     let mut bridge = VeloStrategyBridge::new(
-        StrategyId::from("VELO-WARMUP-1"),
-        subs.plan(|_, _| MarketInputs::default()),
-        binding,
+        StrategyId::from("VELO-CANCEL-1"),
+        gate.bridge_subscriptions(false, None)
+            .plan(|_, _| MarketInputs::default()),
+        MailboxDriver::new(MarketMailbox::new(vec![btc, eth])),
         VeloRiskGuard::in_memory(),
         BridgeTelemetry::default(),
     );
-    session.upgrade().unwrap().borrow_mut().begin_warmup();
-    bridge
-        .on_mark_price(&MarkPriceUpdate::new(
-            id,
-            Price::from("90.0"),
-            1.into(),
-            1.into(),
-        ))
+    let ctx = bridge.driver_context();
+    let command = BufferedStrategyCommand::Leased {
+        lease: gate.lease(btc, false, 1).unwrap(),
+        command: Box::new(BufferedStrategyCommand::CancelAllOwnedOrders),
+    };
+    assert_eq!(command.target_instrument(btc), None);
+    let admitted = ctx
+        .admit(command, |_, _| panic!("cancel needs no price"))
         .unwrap();
-    assert!(bridge.mark_funding_state.is_empty());
-    session
-        .upgrade()
-        .unwrap()
-        .borrow_mut()
-        .open_trading_window(&bridge.parts().1, 2.into())
-        .unwrap();
-    bridge
-        .on_index_price(&IndexPriceUpdate::new(
-            id,
-            Price::from("101.0"),
-            2.into(),
-            2.into(),
-        ))
-        .unwrap();
-    let update = &bridge.mark_funding_state[&id];
-    assert_eq!(update.mark_price, 0.0);
-    assert_eq!(update.index_price, 101.0);
-    drop(bridge);
-    assert!(session.upgrade().is_none());
+    let first = admitted.cancel_for(btc).unwrap().ready(2);
+    let second = admitted.cancel_for(eth).unwrap().ready(3);
+    assert!(matches!(
+        first.into_dispatch(ctx.risk_gate, btc).unwrap(),
+        Some(BufferedStrategyCommand::CancelAllOrders { instrument_id }) if instrument_id == btc
+    ));
+    gate.position_changed(btc);
+    assert!(second.into_dispatch(ctx.risk_gate, btc).unwrap().is_none());
 }

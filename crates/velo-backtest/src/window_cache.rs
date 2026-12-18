@@ -1,8 +1,10 @@
 //! Read-only, content-addressed incremental Parquet batches for optimization.
 //! Funding, strategy state, and catalog verification stay local to each job.
+use crate::data::{DecodeControl, ReplayReader, ReplaySnapshot};
+use crate::replay::DataBatch;
 use crate::{
     budget::{HostMemory, MemoryLease},
-    opt::TimeWindow,
+    optimization::TimeWindow,
 };
 use nautilus_model::{data::Data, identifiers::InstrumentId};
 use std::{
@@ -10,13 +12,8 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use velo_engine_core::backtest_host::BacktestDataBatch;
-use velo_replay::{
-    ReplayReader,
-    reader::{DecodeControl, ReplaySnapshot},
-};
 
-type Batches = Arc<Vec<BacktestDataBatch>>;
+type Batches = Arc<Vec<DataBatch>>;
 const MAX_ENTRIES: usize = 64;
 #[derive(Default)]
 pub(crate) struct WindowCache(Mutex<VecDeque<Entry>>);
@@ -36,12 +33,9 @@ struct Entry {
     charge: Arc<MemoryLease>,
 }
 
-pub(crate) fn retain_batch(
-    lease: &mut MemoryLease,
-    batch: &BacktestDataBatch,
-) -> Result<(), String> {
+pub(crate) fn retain_batch(lease: &mut MemoryLease, batch: &DataBatch) -> Result<(), String> {
     // Vec grows initially to four slots, then geometrically.
-    let mut bytes = 4 * size_of::<BacktestDataBatch>()
+    let mut bytes = 4 * size_of::<DataBatch>()
         + batch.data.capacity() * size_of::<Data>()
         + batch.quote_frames.capacity() * size_of::<(InstrumentId, u64)>();
     for item in &batch.data {
@@ -67,7 +61,7 @@ impl WindowCache {
         window: TimeWindow,
         instrument: InstrumentId,
         chunk: usize,
-        decode: impl FnOnce(ReplayReader, &mut MemoryLease) -> Result<Vec<BacktestDataBatch>, String>,
+        decode: impl FnOnce(ReplayReader, &mut MemoryLease) -> Result<Vec<DataBatch>, String>,
     ) -> Result<(Batches, Arc<MemoryLease>), String> {
         let _decoder = memory.decoder(chunk, 1)?;
         let mut charge = memory.reserve(size_of::<Entry>())?;
