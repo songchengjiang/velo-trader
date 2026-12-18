@@ -193,18 +193,21 @@ impl AsyncHost {
         &mut self,
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
+        state_version: u64,
     ) -> io::Result<Result<(u64, BTreeMap<String, Value>, Vec<String>), CommandError>> {
         let mut deadline = Instant::now() + CALLBACK_TIMEOUT;
         let mut query_budget = QUERY_BUDGET;
-        timeout_at(
-            deadline,
-            self.send_callback(StepRequest::UpdateParams {
+        // Match the state visible at the mailbox barrier even if account
+        // updates arrived while earlier market frames were being processed.
+        let sent = self.driver.send(
+            StepRequest::UpdateParams {
                 updates,
                 expected_version,
-            }),
-        )
-        .await
-        .map_err(callback_timed_out)??;
+            },
+            self.run_epoch,
+            state_version,
+        );
+        self.check_delivery(sent)?;
         loop {
             let reply = timeout_at(deadline, self.driver.receive())
                 .await

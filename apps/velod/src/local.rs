@@ -4,16 +4,28 @@
 //! Supports persistent multi-request connections so the CLI REPL reuses a single `LocalConnection`
 //! with zero per-command reconnect overhead.
 
-use std::{cell::RefCell, future::Future, io, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    io,
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use futures::Stream;
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::{Semaphore, mpsc, watch},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use velo_command::{
-    command::{Command, QueryTarget},
+    command::{Command, QueryTarget, StratCmd},
     ipc::{FrameError, LocalListener, read_frame, write_frame},
     protocol::{
         CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
@@ -188,26 +200,92 @@ pub async fn run_with_node_exit(
 
 // REPL and watch sessions can idle indefinitely between requests. Replay the
 // first byte into the shared v8 decoder so header and body share one deadline.
+#[cfg(test)]
 async fn read_request(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<Option<IpcRequest>, FrameError> {
+    Ok(read_timed_request(stream)
+        .await?
+        .map(|(_, request)| request))
+}
+
+type IncomingFrame = Result<Option<(Instant, IpcRequest)>, FrameError>;
+
+async fn read_timed_request(stream: &mut (impl AsyncRead + Unpin)) -> IncomingFrame {
     let mut first = [0];
     if stream.read(&mut first).await? == 0 {
         return Ok(None);
     }
+    let received = Instant::now();
     let mut frame = first.as_slice().chain(stream);
     tokio::select! {
         biased;
         // Treat expiry as a disconnect. An error reply could hold the slot
         // for another write timeout when the peer is no longer reading.
         () = tokio::time::sleep(FRAME_TIMEOUT) => Ok(None),
-        result = read_frame(&mut frame) => result,
+        result = read_frame(&mut frame) => result.map(|req| req.map(|req| (received, req))),
     }
+}
+
+// The same decoder owns any partial header/body across a parameter reply.
+// Read ahead to observe EOF, but never dispatch two commands concurrently.
+struct Incoming {
+    frames: Pin<Box<dyn Stream<Item = IncomingFrame>>>,
+    buffered: VecDeque<(Instant, IpcRequest)>,
+    closed: bool,
+}
+
+impl Incoming {
+    fn new(reader: impl AsyncRead + Unpin + 'static) -> Self {
+        Self {
+            frames: Box::pin(futures::stream::unfold(reader, |mut reader| async move {
+                let frame = read_timed_request(&mut reader).await;
+                Some((frame, reader))
+            })),
+            buffered: VecDeque::new(),
+            closed: false,
+        }
+    }
+
+    fn next(&mut self, cx: &mut Context<'_>) -> Poll<IncomingFrame> {
+        if let Some(frame) = self.buffered.pop_front() {
+            return Poll::Ready(Ok(Some(frame)));
+        }
+        self.frames
+            .as_mut()
+            .poll_next(cx)
+            .map(|frame| frame.unwrap_or(Ok(None)))
+    }
+
+    fn disconnected(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // Bound lookahead. A peer that exceeds this window must wait for
+        // a response before another update can safely be admitted.
+        while !self.closed && self.buffered.len() < 2 {
+            match self.frames.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(Some(frame)))) => self.buffered.push_back(frame),
+                Poll::Ready(_) => self.closed = true,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ParamLease {
+    pub deadline: Instant,
+    pub connected: Rc<dyn Fn() -> bool>,
+}
+
+tokio::task_local! {
+    // Scoped to this IPC dispatch only. Direct supervisor callers use their
+    // own oneshot lifetime and the normal control deadline.
+    pub(crate) static PARAM_LEASE: ParamLease;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn serve(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
@@ -218,15 +296,17 @@ async fn serve(
     mut stop_accepting: watch::Receiver<()>,
 ) {
     // Drop the session's subscription on every exit, including EOF and write failure.
+    let (reader, mut stream) = tokio::io::split(stream);
+    let incoming = Rc::new(RefCell::new(Incoming::new(reader)));
     let mut selected = None;
     loop {
         let next = tokio::select! {
             biased;
             _ = stop_accepting.changed() => break,
-            req = read_request(&mut stream) => req,
+            req = poll_fn(|cx| incoming.borrow_mut().next(cx)) => req,
         };
 
-        let ipc_req = match next {
+        let (received, ipc_req) = match next {
             Ok(Some(req)) => req,
             Ok(None) => break,
             Err(error) => {
@@ -282,9 +362,50 @@ async fn serve(
             continue;
         };
 
-        let reply = match dispatch_request(request, environment, backend, supervisor, &mut selected)
-            .await
-        {
+        let is_set = matches!(
+            &request.command,
+            Command::Strat {
+                cmd: StratCmd::Set { .. }
+            }
+        );
+        let dispatch =
+            || dispatch_request(request, environment, backend, supervisor, &mut selected);
+        let result = if is_set {
+            // Leave time to reply before the Paper CLI's 10 s deadline.
+            let budget = if environment == Environment::Paper {
+                9
+            } else {
+                15
+            };
+            let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+            let reader = Rc::downgrade(&incoming);
+            let lease = ParamLease {
+                deadline: received + Duration::from_secs(budget),
+                connected: Rc::new(move || {
+                    reader.upgrade().is_some_and(|reader| {
+                        reader
+                            .borrow_mut()
+                            .disconnected(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    })
+                }),
+            };
+            tokio::select! {
+                biased;
+                _ = stop_accepting.changed() => break,
+                _ = poll_fn(|cx| incoming.borrow_mut().disconnected(cx)) => {
+                    if incoming.borrow().closed { break; }
+                    Err(CommandError::new("strategy_control_unavailable",
+                        "Too many pipelined commands. Check 'strat status' with --json before retrying."))
+                }
+                // Keep the extra select future off the Windows LocalSet
+                // stack. Ordinary queries still await dispatch directly.
+                result = Box::pin(PARAM_LEASE.scope(lease, dispatch())) => result,
+            }
+        } else {
+            dispatch().await
+        };
+        let reply = match result {
             Ok((simulated, result)) => Reply::CommandResult { simulated, result },
             Err(error) => Reply::CommandError { error },
         };
@@ -609,5 +730,334 @@ fn frame_error(error: FrameError) -> CommandError {
             CommandError::new("invalid_frame", "IPC frame payload is malformed")
         }
         FrameError::Io(err) => CommandError::new("ipc_io_error", err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod param_tests {
+    use super::*;
+    use crate::reporting::Reporter;
+    use nautilus_common::msgbus::{publish_bar, switchboard::get_bars_topic};
+    use nautilus_model::{
+        data::{Bar, BarType},
+        identifiers::{TraderId, Venue},
+        types::{Money, Price, Quantity},
+    };
+    use tokio::io::AsyncWriteExt;
+    use velo_command::{
+        ipc::{Endpoint, LocalClient, connect},
+        strategy::{StrategyState, StrategyStatus},
+    };
+    use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+    fn command_request(expression: impl AsRef<str>) -> IpcRequest {
+        IpcRequest::Command(Request {
+            command: Command::parse_repl(expression.as_ref()).unwrap(),
+            instrument: None,
+            workdir: None,
+        })
+    }
+
+    fn paper_info() -> DaemonInfo {
+        DaemonInfo {
+            capabilities: Vec::new(),
+            server_instance_id: None,
+            pid: std::process::id(),
+            environment: Environment::Paper,
+            execute_enabled: false,
+            offline: false,
+            book_feed: "l2Book".into(),
+            log_path: Some("velod-paper.log".into()),
+            max_order_notional: None,
+            max_market_exposure: None,
+            max_account_exposure: None,
+            max_adverse_price_bps: None,
+            max_spread_bps: None,
+            max_order_submit_rate: Some("100/00:00:01".into()),
+            max_order_modify_rate: Some("100/00:00:01".into()),
+            ws_action_inflight: None,
+            dms_timeout_secs: None,
+        }
+    }
+
+    async fn read_status(peer: &mut LocalClient) -> StrategyStatus {
+        let reply: Reply = timeout(Duration::from_secs(12), read_frame(peer))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Reply::CommandResult {
+            result:
+                CommandResult {
+                    exchange: Some(ExchangeResult::StrategyRuns(mut runs)),
+                    ..
+                },
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}")
+        };
+        runs.remove(0)
+    }
+
+    async fn command(endpoint: &Endpoint, text: &str) -> StrategyStatus {
+        let mut peer = connect(endpoint).await.unwrap();
+        write_frame(&mut peer, &command_request(text))
+            .await
+            .unwrap();
+        read_status(&mut peer).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefetch_retains_partial_frames_without_extending_the_deadline() {
+        let (mut peer, reader) = tokio::io::duplex(4096);
+        let mut incoming = Incoming::new(reader);
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &command_request("strat status"))
+            .await
+            .unwrap();
+        peer.write_all(&bytes[..1]).await.unwrap();
+        assert!(futures::poll!(poll_fn(|cx| incoming.disconnected(cx))).is_pending());
+        tokio::time::advance(FRAME_TIMEOUT / 2).await;
+        peer.write_all(&bytes[1..]).await.unwrap();
+        assert!(matches!(
+            poll_fn(|cx| incoming.next(cx)).await.unwrap(),
+            Some((_, IpcRequest::Command(_)))
+        ));
+        peer.write_all(&bytes[..1]).await.unwrap();
+        assert!(futures::poll!(poll_fn(|cx| incoming.disconnected(cx))).is_pending());
+        tokio::time::advance(FRAME_TIMEOUT / 2).await;
+        peer.write_all(&bytes[1..10]).await.unwrap();
+        assert!(futures::poll!(poll_fn(|cx| incoming.next(cx))).is_pending());
+        tokio::time::advance(FRAME_TIMEOUT / 2).await;
+        assert!(poll_fn(|cx| incoming.next(cx)).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn paper_pipe_expires_or_withdraws_only_unsubmitted_updates() {
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("strategies")).unwrap();
+        std::fs::write(
+            dir.path().join("strategies/pcheck.ts"),
+            r#"export default {
+            params:{size:{type:"integer",default:1,min:1,max:9}},on_bar(c){c.log("B"+c.params.size)}
+        }"#,
+        )
+        .unwrap();
+        let exercise = |ctx: LiveNodeContext| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let environment = Environment::Paper;
+            let namespace = format!("pcheck-{}", std::process::id());
+            let endpoint = Endpoint::with_namespace(environment, &namespace)?;
+            let mut listener = LocalListener::bind(&endpoint)?;
+            let reporter = Reporter::start()?;
+            let reports = reporter.sender();
+            let state = new_shared_live_state(ctx, true, None);
+            let supervisor = Rc::new(VeloStrategySupervisor::new(SupervisorBackend::Live {
+                environment,
+                state: state.clone(),
+            }));
+            let server = tokio::task::spawn_local({
+                let supervisor = supervisor.clone();
+                async move {
+                    let (_accepting, stopped) = watch::channel(());
+                    loop {
+                        let stream = listener.accept().await.unwrap();
+                        let backend = LocalBackend::Live {
+                            state: state.clone(),
+                        };
+                        let supervisor = supervisor.clone();
+                        let stopped = stopped.clone();
+                        let reports = reports.clone();
+                        tokio::task::spawn_local(async move {
+                            serve(
+                                stream,
+                                environment,
+                                &backend,
+                                &reports,
+                                &supervisor,
+                                &RefCell::new(paper_info()),
+                                &Semaphore::new(MAX_CONNECTIONS),
+                                watch::channel(false).0,
+                                stopped,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            });
+            let mut main = connect(&endpoint).await?;
+            let IpcRequest::Command(mut start) = command_request(
+                "strat start pcheck --symbol BTC --candle 1m --bar-source external",
+            ) else {
+                unreachable!()
+            };
+            start.workdir = Some(dir.path().to_owned());
+            write_frame(&mut main, &IpcRequest::Command(start))
+                .await
+                .unwrap();
+            let id = read_status(&mut main).await.run_id;
+            let status = format!("strat status {id}");
+            let pause = format!("strat pause {id}");
+            let resume = format!("strat resume {id}");
+            let wait = |bars| {
+                let status = &status;
+                let endpoint = &endpoint;
+                async move {
+                    timeout(FRAME_TIMEOUT, async {
+                        loop {
+                            let s = command(endpoint, status).await;
+                            if s.state == StrategyState::Running && s.bars_processed == bars {
+                                break s;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            wait(0).await;
+            let publish = |n: u64| {
+                let bt = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+                let px = Price::from("50000.0");
+                let ts = (n * 60_000_000_000).into();
+                publish_bar(
+                    get_bars_topic(bt),
+                    &Bar::new(bt, px, px, px, px, Quantity::from("0.001"), ts, ts),
+                );
+            };
+            let set = |value| format!("strat set {id} -p size={value}");
+            let cli = |value| {
+                let test_bin = std::env::current_exe().unwrap();
+                let bin = test_bin
+                    .ancestors()
+                    .find(|p| p.ends_with("deps") || p.ends_with("build"))
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join(format!("velo{}", std::env::consts::EXE_SUFFIX));
+                let mut cmd = std::process::Command::new(bin);
+                cmd.env("VELO_IPC_NAMESPACE", &namespace)
+                    .env("VELO_DATA_DIR", dir.path())
+                    .args(["--environment", "paper", "--no-autostart", "--workdir"])
+                    .arg(dir.path())
+                    .arg(set(value));
+                tokio::task::spawn_blocking(move || {
+                    cmd.output().expect("build velo-cli before the IPC tests")
+                })
+            };
+            command(&endpoint, &pause).await;
+            publish(1);
+            let started = Instant::now();
+            let first = cli(2);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            publish(2);
+            let second = cli(3);
+            publish(3);
+            for _ in 0..10 {
+                let mut early = connect(&endpoint).await?;
+                write_frame(&mut early, &command_request(set(4)))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(early);
+            }
+            for result in [first.await?, second.await?] {
+                assert!(!result.status.success());
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains("expired before submission"),
+                    "{result:?}"
+                );
+            }
+            tokio::time::sleep_until(started + Duration::from_secs(11)).await;
+            assert_eq!(command(&endpoint, &status).await.param_version, 1);
+            publish(4);
+            command(&endpoint, &resume).await;
+            let s = wait(4).await;
+            assert_eq!(s.param_version, 1);
+            assert_eq!(s.recent_logs, ["B1"; 4]);
+            command(&endpoint, &pause).await;
+            publish(5);
+            let started = Instant::now();
+            assert!(!cli(5).await?.status.success());
+            tokio::time::sleep_until(started + Duration::from_secs(16)).await;
+            command(&endpoint, &resume).await;
+            assert_eq!(wait(5).await.param_version, 1);
+
+            // Resume on this pipe cannot overtake Set. Independent resume
+            // releases the barrier, and the prefetched command gets reply #2.
+            command(&endpoint, &pause).await;
+            publish(6);
+            for _ in 0..9 {
+                let mut early = connect(&endpoint).await?;
+                write_frame(&mut early, &command_request(set(4)))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            write_frame(&mut main, &command_request(set(6)))
+                .await
+                .unwrap();
+            write_frame(&mut main, &command_request(&resume))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                command(&endpoint, &status).await.state,
+                StrategyState::Paused
+            );
+            publish(7);
+            command(&endpoint, &resume).await;
+            let applied = read_status(&mut main).await;
+            assert_eq!(applied.param_version, 2);
+            assert_eq!(applied.bars_processed, 6);
+            assert!(matches!(
+                read_frame::<_, Reply>(&mut main).await.unwrap(),
+                Some(Reply::CommandError { .. })
+            ));
+            assert_eq!(
+                wait(7).await.recent_logs,
+                ["B1", "B1", "B1", "B1", "B1", "B1", "B6"]
+            );
+
+            // Lose the response after commitment. Do not roll back.
+            write_frame(&mut main, &command_request(set(7)))
+                .await
+                .unwrap();
+            timeout(FRAME_TIMEOUT, async {
+                while command(&endpoint, &status).await.param_version != 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            drop(main);
+            assert_eq!(command(&endpoint, &status).await.params["size"], 7);
+            server.abort();
+            supervisor.shutdown().await;
+            Ok(())
+        };
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            LiveNodeHost::build_paper(
+                TraderId::from("PAPER-RUN-001"),
+                Venue::from("HYPERLIQUID"),
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .run_hosted(exercise)
+            .await
+            .unwrap();
+        });
     }
 }

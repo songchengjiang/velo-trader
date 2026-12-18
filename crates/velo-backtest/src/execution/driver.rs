@@ -34,11 +34,107 @@ use velo_engine_core::{
     risk_guard::VeloRiskGuard,
 };
 
+pub(crate) const MAX_DENIAL_CALLBACKS: usize = 32;
+
+// Only descendants of the same original action share this counter. A
+// multi-leg refusal charges once per delivered leg, not once per batch.
+#[derive(Clone, Default)]
+pub(crate) struct DenialChain(#[cfg(feature = "ts")] Rc<Cell<usize>>);
+
+#[cfg(feature = "ts")]
+impl DenialChain {
+    pub(crate) fn charge(&self) -> io::Result<()> {
+        let n = self.0.get();
+        if n >= MAX_DENIAL_CALLBACKS {
+            return Err(io::Error::other("Local rejection callback limit exceeded"));
+        }
+        self.0.set(n + 1);
+        Ok(())
+    }
+}
+
+// A price-free cancel is planned and admitted once. The BBO step uses
+// this permit only to finish the unpriced prefix and any native dispatch.
+pub(crate) struct DeferredCancel {
+    pub(crate) command: BufferedStrategyCommand,
+    pub(crate) admitted: RefCell<Option<(velo_engine_core::execution::AdmittedCommand, bool)>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CommandOrigin {
+    pub(crate) chain: Option<DenialChain>,
+    // A deferred cancel already scanned the old schedule. When planning
+    // resumes, only the preceding prefix of this batch is still eligible.
+    pub(crate) early_cancel: Option<Rc<DeferredCancel>>,
+}
+
+// One per strategy, shared only on the engine thread. The queues track
+// actual decisions in FIFO order, never client IDs or time-based guesses.
+#[derive(Default)]
+pub struct ReceiptContext {
+    pub(crate) paired_quote: Option<(InstrumentId, u64, u64)>,
+    pub(crate) commands: VecDeque<CommandOrigin>,
+    pub(crate) rejections: VecDeque<DenialChain>,
+    pub(crate) withdrawals: Vec<(Rc<DeferredCancel>, Option<DenialChain>)>,
+}
+
+// Execution can precede the actor's book callback. A quote has no sequence
+// of its own, so validate both halves against the staged replay order.
+#[derive(Default)]
+struct ReceiptFrames {
+    // One immutable frame list per engine chunk, independent cursors for
+    // strategies subscribing to different sets of markets.
+    frames: Rc<Vec<(InstrumentId, u64, u64)>>,
+    next: usize,
+    saw_book: bool,
+}
+
+impl ReceiptFrames {
+    fn head(&self) -> Option<(InstrumentId, u64, u64)> {
+        self.frames.get(self.next).copied()
+    }
+
+    fn skip_unsubscribed(&mut self, ctx: &DriverContext<'_>) {
+        while let Some((id, _, _)) = self.head() {
+            if ctx.plan.inputs(id).is_some_and(|m| m.quotes) {
+                break;
+            }
+            self.next += 1;
+        }
+    }
+
+    fn book(&mut self, id: InstrumentId, sequence: u64, ts: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.saw_book && self.head() == Some((id, sequence, ts)),
+            "Unexpected L2 frame for {id} sequence {sequence}"
+        );
+        self.saw_book = true;
+        Ok(())
+    }
+
+    fn quote(&mut self, id: InstrumentId, ts: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.saw_book
+                && self
+                    .head()
+                    .is_some_and(|(expected, _, time)| expected == id && time == ts),
+            "Unpaired replay quote for {id}"
+        );
+        self.saw_book = false;
+        self.next += 1;
+        Ok(())
+    }
+}
+
 pub struct ReplayDriver {
+    receipt_steps: bool,
+    receipts: Rc<RefCell<ReceiptContext>>,
+    reservation_batch: u64,
+    receipt_frames: ReceiptFrames,
     handler: Box<dyn BacktestStepHandler>,
     streams: Option<Arc<MarketStreams>>,
     startup_decision: Option<UnixNanos>,
-    startup_orders: HashMap<InstrumentId, (u64, Vec<BufferedStrategyCommand>)>,
+    startup_orders: HashMap<InstrumentId, (u64, Vec<schedule::ReplayCommand>)>,
     delays: DispatchDelays,
     next_timer_ns: Option<u64>,
     next_frame_buffer: VecDeque<ScheduledCommand>,
@@ -52,7 +148,12 @@ pub struct ReplayDriver {
 
 impl ReplayDriver {
     pub fn new(handler: Box<dyn BacktestStepHandler>, delays: DispatchDelays) -> Self {
+        let mut receipts = Rc::default();
         Self {
+            receipt_steps: handler.step_on_execution(&mut receipts),
+            receipts,
+            reservation_batch: 0,
+            receipt_frames: ReceiptFrames::default(),
             handler,
             delays,
             streams: None,
@@ -73,6 +174,30 @@ impl ReplayDriver {
     pub fn with_streams(mut self, streams: Option<Arc<MarketStreams>>) -> Self {
         self.streams = streams;
         self
+    }
+
+    pub(crate) fn stage_receipts(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        frames: Rc<Vec<(InstrumentId, u64, u64)>>,
+    ) -> anyhow::Result<()> {
+        if self.receipt_steps && !self.faulted {
+            self.check_receipts()?;
+            self.receipt_frames = ReceiptFrames {
+                frames,
+                ..Default::default()
+            };
+            self.receipt_frames.skip_unsubscribed(ctx);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_receipts(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.faulted || self.receipt_frames.head().is_none(),
+            "Missing paired replay BBO"
+        );
+        Ok(())
     }
 
     fn source(&self, id: InstrumentId) -> Option<&HistoricalInputs> {
@@ -121,6 +246,18 @@ impl ReplayDriver {
             return;
         }
         self.drain_startup(ctx);
+        let timer = self.timer(ctx, ts_ns);
+        self.deliver(ctx, ts_ns, timer, populate);
+        self.deliver_rejections(ctx, ts_ns);
+    }
+
+    fn deliver(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        ts_ns: u64,
+        timer_now_ms: Option<u64>,
+        populate: impl FnOnce(&Cache, &mut BacktestStepInput),
+    ) {
         let mut input = BacktestStepInput {
             ts_event_ns: ts_ns,
             execution_events: std::mem::take(&mut self.pending_exec_events),
@@ -131,7 +268,7 @@ impl ReplayDriver {
             trade: None,
             bar: None,
             mark_funding: None,
-            timer_now_ms: self.timer(ctx, ts_ns),
+            timer_now_ms,
         };
         let output = {
             let cache_rc = ctx.core.cache_rc();
@@ -139,7 +276,33 @@ impl ReplayDriver {
             populate(&cache, &mut input);
             self.handler.on_step_with_cache(input, &cache)
         };
+        // Only schedule here. Actual dispatch waits for a later eligible
+        // market event, after both the Cache and ReplayPort borrows end.
         self.reserve(ctx, ts_ns, output);
+    }
+
+    fn deliver_rejections(&mut self, ctx: &DriverContext<'_>, ts_ns: u64) {
+        if !self.receipt_steps {
+            return;
+        }
+        // Each callback may itself be denied by reserve(). Stay in this
+        // event, without recursing, advancing the timer or spinning forever.
+        for _ in 0..=MAX_DENIAL_CALLBACKS {
+            if self.pending_command_rejections.is_empty() || self.faulted {
+                return;
+            }
+            self.deliver(ctx, ts_ns, None, |_, _| {});
+        }
+        if !self.pending_command_rejections.is_empty() {
+            self.reserve(
+                ctx,
+                ts_ns,
+                BacktestStepOutput {
+                    faulted: Some("Local rejection callback limit exceeded".into()),
+                    ..Default::default()
+                },
+            );
+        }
     }
 }
 
@@ -168,8 +331,14 @@ impl ReplayDriver {
             self.drain_startup(ctx);
         }
     }
-    fn on_rejection(&mut self, rejection: CommandRejection) {
+    fn on_rejection(&mut self, rejection: CommandRejection, chain: Option<DenialChain>) {
         if !self.faulted {
+            if self.receipt_steps {
+                self.receipts
+                    .borrow_mut()
+                    .rejections
+                    .push_back(chain.unwrap_or_default());
+            }
             self.pending_command_rejections.push(rejection);
         }
     }
@@ -186,6 +355,22 @@ impl ReplayDriver {
         if self.warming_up {
             self.warm(event)?;
             return Ok(Consumed);
+        }
+        if self.receipt_frames.head().is_some() {
+            match event {
+                MarketEvent::Book(d, inputs) if inputs.quotes => {
+                    self.receipt_frames
+                        .book(d.instrument_id, d.sequence, d.ts_init.as_u64())?;
+                }
+                MarketEvent::Quote(q, inputs)
+                    if inputs.quotes && !self.source(q.instrument_id).is_some_and(|s| s.quotes) =>
+                {
+                    self.receipt_frames
+                        .quote(q.instrument_id, q.ts_init.as_u64())?;
+                    self.receipt_frames.skip_unsubscribed(ctx);
+                }
+                _ => {}
+            }
         }
         let due = match event {
             // L2 changes precede the paired BBO. Never release twice.
@@ -379,15 +564,38 @@ impl StrategyEventSink for ReplayPort {
         self.0.borrow_mut().on_market(ctx, event)
     }
 
-    fn on_execution(&mut self, _ctx: &DriverContext<'_>, event: ExecutionNotice) {
+    fn on_execution(&mut self, ctx: &DriverContext<'_>, event: ExecutionNotice) {
         let mut session = self.0.borrow_mut();
         if session.faulted {
             return;
         }
         match event {
             ExecutionNotice::Report(report) => session.pending_exec_events.push(report),
-            ExecutionNotice::Rejected(rejection) => session.on_rejection(rejection),
-            ExecutionNotice::Submitted(_) | ExecutionNotice::PendingUpdate(_) => {}
+            ExecutionNotice::Rejected(rejection) => session.on_rejection(rejection, None),
+            ExecutionNotice::Submitted(_) | ExecutionNotice::PendingUpdate(_) => return,
+        }
+        if ctx.started && session.receipt_steps {
+            // A second receipt (even at the same timestamp) may already
+            // change positions, orders and fills. Read before returning to
+            // the native engine. Receipt steps never advance the TS timer.
+            let now = ctx.core.clock_rc().borrow().timestamp_ns().as_u64();
+            let owner = session
+                .pending_exec_events
+                .first()
+                .map(|event| event.owner().1)
+                .or_else(|| {
+                    session
+                        .pending_command_rejections
+                        .first()
+                        .map(|r| r.instrument_id)
+                });
+            let paired = session
+                .receipt_frames
+                .head()
+                .filter(|&(market, _, ts)| Some(market) == owner && ts == now);
+            session.receipts.borrow_mut().paired_quote = paired;
+            session.deliver(ctx, now, None, |_, _| {});
+            session.deliver_rejections(ctx, now);
         }
     }
 }
@@ -425,9 +633,51 @@ mod tests {
     };
 
     #[test]
+    fn receipt_pair_requires_the_exact_book_then_its_bbo() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut frames = ReceiptFrames {
+            frames: Rc::new(vec![(btc, 1, 10), (btc, 2, 10), (eth, 1, 10)]),
+            ..Default::default()
+        };
+        assert!(frames.quote(btc, 10).is_err());
+        assert!(frames.book(btc, 2, 10).is_err());
+        assert!(frames.book(eth, 1, 10).is_err());
+        for (id, seq) in [(btc, 1), (btc, 2), (eth, 1)] {
+            frames.book(id, seq, 10).unwrap();
+            assert!(frames.book(id, seq, 10).is_err());
+            assert!(frames.quote(id, 11).is_err());
+            assert!(frames.quote(if id == btc { eth } else { btc }, 10).is_err());
+            frames.quote(id, 10).unwrap();
+        }
+        assert!(frames.head().is_none());
+    }
+
+    #[test]
     fn zero_latency_still_needs_a_later_event() {
         assert_eq!(eligible_at(10, 0), 11);
         assert_eq!(eligible_at(10, 5), 15);
+    }
+
+    #[test]
+    fn replay_timer_skips_empty_intervals_and_never_catches_up_in_a_burst() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut subs = BridgeSubscriptions::single(id, true, false, false, vec![]);
+        subs.timer_ms = Some(10);
+        let (binding, session) =
+            ReplayDriver::new(Box::new(NoSteps), DispatchDelays::default()).bind();
+        let mut bridge = VeloStrategyBridge::new(
+            StrategyId::from("VELO-TIMER-1"),
+            subs.plan(|_, _| MarketInputs::default()),
+            binding,
+            VeloRiskGuard::in_memory(),
+            BridgeTelemetry::default(),
+        );
+        let ctx = bridge.driver_context();
+        let driver = session.upgrade().unwrap();
+        let mut driver = driver.borrow_mut();
+        let ticks = [1, 5, 105, 105, 114, 115].map(|ms| driver.timer(&ctx, ms * 1_000_000));
+        assert_eq!(ticks, [Some(1), None, Some(105), None, None, Some(115)]);
     }
 
     struct NoSteps;
@@ -435,6 +685,199 @@ mod tests {
         fn on_step(&mut self, _: BacktestStepInput) -> BacktestStepOutput {
             panic!("unexpected strategy step");
         }
+    }
+
+    #[test]
+    fn deferred_cancel_releases_exactly_its_own_matching_reservations_once() {
+        use crate::execution::strategy::plan_backtest_trade;
+        use nautilus_model::{
+            enums::OrderSide,
+            identifiers::TraderId,
+            instruments::InstrumentAny,
+            types::{Currency, Quantity},
+        };
+        use velo_command::strategy::StrategyTrade;
+        use velo_engine_core::test_support::test_perp_instrument;
+
+        let btc = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let eth = test_perp_instrument("ETH-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
+            max_cancel_rate: Some("1/00:00:10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let bind = |name: &str| {
+            let mut subs = BridgeSubscriptions::single(btc.id(), false, false, false, vec![]);
+            subs.extra_instruments.push(eth.id());
+            let (binding, session) =
+                ReplayDriver::new(Box::new(NoSteps), DispatchDelays::new(10, 1)).bind();
+            let mut bridge = VeloStrategyBridge::new(
+                StrategyId::from(name),
+                subs.plan(|_, _| MarketInputs::default()),
+                binding,
+                risk.clone(),
+                BridgeTelemetry::default(),
+            );
+            let mut cache = Cache::default();
+            for inst in [&btc, &eth] {
+                cache.add_instrument(inst.clone()).unwrap();
+                cache
+                    .add_quote(QuoteTick::new(
+                        inst.id(),
+                        Price::from("99.50"),
+                        Price::from("100.00"),
+                        Quantity::from("1.0000"),
+                        Quantity::from("1.0000"),
+                        10.into(),
+                        10.into(),
+                    ))
+                    .unwrap();
+            }
+            DataActorNative::core_mut(&mut bridge)
+                .register(
+                    TraderId::from("TRADER-BT"),
+                    Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new())),
+                    Rc::new(RefCell::new(cache)),
+                )
+                .unwrap();
+            (bridge, session.upgrade().unwrap())
+        };
+        let (mut left, a) = bind("OWNER-001");
+        let (mut right, b) = bind("OWNER-002");
+        let (x, y) = (left.driver_context(), right.driver_context());
+        let (mut a, mut b) = (a.borrow_mut(), b.borrow_mut());
+        let buy = |owner, inst: &InstrumentAny, cid: &str| {
+            plan_backtest_trade(
+                owner,
+                inst,
+                StrategyTrade::Limit {
+                    instrument_id: inst.id(),
+                    side: OrderSide::Buy,
+                    amount: "0.0100".into(),
+                    price: "99.00".into(),
+                    tif: None,
+                    reduce_only: false,
+                    sl: None,
+                    tp: None,
+                    ttl_ms: None,
+                    client_order_id: Some(cid.into()),
+                },
+                None,
+                10,
+            )
+            .unwrap()
+        };
+        let mut orders = vec![];
+        let mut risk_legs = vec![];
+        for cid in ["LEG1", "LEG2"] {
+            let BufferedStrategyCommand::SubmitOrder { order, risk, .. } =
+                buy(x.strategy_id, &btc, cid)
+            else {
+                panic!()
+            };
+            orders.push(order);
+            risk_legs.extend(risk);
+        }
+        let list = BufferedStrategyCommand::SubmitOrderList {
+            orders,
+            risk: risk_legs,
+            position_id: None,
+            params: None,
+        };
+        let emit = |commands| BacktestStepOutput {
+            commands,
+            faulted: None,
+        };
+        let order = |cid: &str| buy(x.strategy_id, &btc, cid);
+        a.reserve(&x, 10, emit(vec![list, buy(x.strategy_id, &eth, "ETH")]));
+        b.reserve(&y, 10, emit(vec![buy(y.strategy_id, &btc, "PEER")]));
+        assert_eq!(risk.status().open_orders_count, 4);
+        let cancel = || {
+            Rc::new(DeferredCancel {
+                command: BufferedStrategyCommand::CancelAllOrders {
+                    instrument_id: btc.id(),
+                },
+                admitted: RefCell::default(),
+            })
+        };
+        a.startup_orders.insert(
+            btc.id(),
+            (
+                9,
+                vec![
+                    (order("COLD"), CommandOrigin::default()),
+                    (buy(y.strategy_id, &btc, "OTHER"), CommandOrigin::default()),
+                ],
+            ),
+        );
+        a.startup_orders.insert(
+            eth.id(),
+            (
+                9,
+                vec![(
+                    buy(x.strategy_id, &eth, "OTHER-MARKET"),
+                    CommandOrigin::default(),
+                )],
+            ),
+        );
+        let marker = cancel();
+        a.receipts
+            .borrow_mut()
+            .withdrawals
+            .push((marker.clone(), None));
+        a.reserve(&x, 11, Default::default());
+        assert!(matches!(*marker.admitted.borrow(), Some((_, true))));
+        assert_eq!(risk.status().open_orders_count, 2);
+        assert_eq!(a.startup_orders[&btc.id()].1.len(), 1);
+        assert_eq!(a.startup_orders[&eth.id()].1.len(), 1);
+        assert_eq!(a.next_frame_buffer.len(), 1);
+        assert_eq!(b.next_frame_buffer.len(), 1);
+        // A new admission after the early scan must survive the deferred
+        // cancel. Only the prefix from the same BBO batch is withdrawn.
+        a.reserve(&x, 12, emit(vec![order("UNRELATED")]));
+        a.receipts.borrow_mut().commands.extend([
+            CommandOrigin::default(),
+            CommandOrigin {
+                chain: None,
+                early_cancel: Some(marker),
+            },
+            CommandOrigin::default(),
+        ]);
+        a.reserve(
+            &x,
+            13,
+            emit(vec![
+                order("BEFORE"),
+                BufferedStrategyCommand::CancelAllOrders {
+                    instrument_id: btc.id(),
+                },
+                order("AFTER"),
+            ]),
+        );
+        assert!(a.pending_command_rejections.is_empty());
+        // The deferred phase spent no second rate token. The next, denied
+        // cancel may not remove any pending admission.
+        a.receipts.borrow_mut().withdrawals.push((cancel(), None));
+        a.reserve(&x, 14, Default::default());
+        assert_eq!(
+            a.pending_command_rejections[0].error.code,
+            "cancel_rate_limited"
+        );
+        assert_eq!(a.next_frame_buffer.len(), 3);
+        assert_eq!(risk.status().open_orders_count, 4);
+        a.reserve(
+            &x,
+            14,
+            BacktestStepOutput {
+                faulted: Some("denial limit".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(risk.status().open_orders_count, 1);
+        a.release_pending(&risk);
+        assert_eq!(risk.status().open_orders_count, 1);
+        b.release_pending(&risk);
+        assert_eq!(risk.status().open_orders_count, 0);
     }
 
     #[test]

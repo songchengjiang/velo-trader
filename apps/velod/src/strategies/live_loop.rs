@@ -3,8 +3,9 @@ use super::{
     async_host::AsyncHost,
     driver::{ReadyStrategy, spawn_strategy_for_run},
     registry::{
-        Control, ControlAction, ControlReply, RunCounters, RunInterrupt, SupervisorBackend,
-        apply_bridge_drops, apply_run_counters, check_run_epoch, error, stop_outcome,
+        Control, ControlAction, ControlReply, ParamReply, RunCounters, RunInterrupt,
+        SupervisorBackend, apply_bridge_drops, apply_run_counters, check_run_epoch, error,
+        stop_outcome,
     },
 };
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -326,7 +327,7 @@ pub(super) async fn supervise_async(
                     None => break StartupOutcome::Stop(None),
                     Some(Control::Lifecycle { action: ControlAction::Stop, reply }) if !reply.is_closed() => break StartupOutcome::Stop(Some(reply)),
                     Some(Control::Lifecycle { action: ControlAction::Stop, .. }) => {}
-                    Some(Control::Lifecycle { reply, .. } | Control::UpdateParams { reply, .. }) => {
+                    Some(Control::Lifecycle { reply, .. } | Control::UpdateParams { reply: ParamReply{reply,..}, .. }) => {
                         let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
                     }
                 },
@@ -352,6 +353,7 @@ pub(super) async fn supervise_async(
         status,
         logs: VecDeque::new(),
         pending_denials: VecDeque::new(),
+        changes: VecDeque::new(),
     };
     if check_run_epoch(run_epoch, &epoch_gate).is_err() {
         detach_live(&backend, attached, strategy_id);
@@ -402,12 +404,15 @@ pub(super) async fn supervise_async(
                 _ = &mut stopping => return Ok(None),
                 control = commands.recv() => {
                     let Some(control) = control else { return Ok(None) };
-                    if let Some(reply) = lp.handle_control(control, run).await? {
+                    if let Some(reply) = lp.handle_control(control, run) {
                         return Ok(Some(reply));
                     }
                 }
                 exit = &mut lp.host.driver.exit => {
                     return Err(io::Error::other(format!("Strategy thread exited unexpectedly ({exit:?})")));
+                }
+                _ = std::future::ready(()), if lp.change_ready() => {
+                    lp.apply_change(run).await?;
                 }
                 _ = std::future::ready(()), if has_denials => {
                     lp.flush_batch(StepBatch::default(), false).await?;
@@ -449,6 +454,11 @@ pub(super) async fn supervise_async(
         outcome = callbacks => outcome,
     };
 
+    // Wake callers before the possibly slow graceful stop. On abort/drop
+    // the registry also maps a closed oneshot to control_unavailable.
+    commands.close();
+    lp.changes.clear();
+    drop(commands);
     let reply = match loop_result {
         Ok(r) => r,
         Err(e) => {
@@ -559,6 +569,18 @@ fn receive_lag(
     quote.max(book)
 }
 
+// Bound deferred controls independently of the 4096 data slots and the
+// eight-slot control channel, including during an arbitrarily long pause.
+const MAX_PARAM_CHANGES: usize = 8;
+
+struct ParamChange {
+    after: u64,
+    state_version: u64,
+    updates: BTreeMap<String, serde_json::Value>,
+    expected_version: Option<u64>,
+    reply: ParamReply,
+}
+
 struct LiveLoop<'a> {
     host: AsyncHost,
     processes_quotes: bool,
@@ -569,19 +591,16 @@ struct LiveLoop<'a> {
     status: &'a watch::Sender<StrategyStatus>,
     logs: VecDeque<String>,
     pending_denials: VecDeque<StrategyExecutionEvent>,
+    changes: VecDeque<ParamChange>,
 }
 
 impl LiveLoop<'_> {
-    async fn handle_control(
-        &mut self,
-        control: Control,
-        run: &RunInterrupt,
-    ) -> io::Result<Option<ControlReply>> {
+    fn handle_control(&mut self, control: Control, run: &RunInterrupt) -> Option<ControlReply> {
         let state = self.status.borrow().state;
         match control {
             Control::Lifecycle { action, reply } => {
                 if reply.is_closed() {
-                    return Ok(None);
+                    return None;
                 }
                 let next = match action {
                     ControlAction::Pause if state == StrategyState::Running => {
@@ -595,14 +614,14 @@ impl LiveLoop<'_> {
                         StrategyState::Running
                     }
                     ControlAction::Stop => {
-                        return Ok(Some(reply));
+                        return Some(reply);
                     }
                     _ => {
                         let _ = reply.send(Err(error(
                             "invalid_strategy_state",
                             "This control does not apply to the current strategy state",
                         )));
-                        return Ok(None);
+                        return None;
                     }
                 };
                 self.status.send_modify(|c| {
@@ -619,53 +638,85 @@ impl LiveLoop<'_> {
                 reply,
             } => {
                 if reply.is_closed() {
-                    return Ok(None);
+                    return None;
                 }
                 if !matches!(state, StrategyState::Running | StrategyState::Paused) {
-                    let _ = reply.send(Err(error(
+                    reply.send(Err(error(
                         "invalid_strategy_state",
                         "Parameters can only be updated while running or paused",
                     )));
-                    return Ok(None);
+                    return None;
                 }
-                // Parameters take effect after the previously queued frames only.
-                if state == StrategyState::Running
-                    && let MarketFeedStream::Mailbox { mailbox } = &self.feed
-                {
-                    let mailbox = mailbox.clone();
-                    for _ in 0..mailbox.seal_pending() {
-                        let mut batch = StepBatch::default();
-                        if !mailbox.drain_into_batch(&mut batch) {
-                            return Err(io::Error::other("Expired strategy frame"));
-                        }
-                        self.flush_batch(batch, true).await?;
-                    }
+                self.changes.retain(|change| !change.reply.is_closed());
+                if self.changes.len() == MAX_PARAM_CHANGES {
+                    reply.send(Err(error(
+                        "strategy_control_unavailable",
+                        "Too many pending parameter changes",
+                    )));
+                    return None;
                 }
-                match self.host.update_params(updates, expected_version).await {
-                    Ok(Ok((version, params, param_logs))) => {
-                        publish_strategy_status(self.status, &mut self.logs, param_logs, |c| {
-                            c.param_version = version;
-                            c.params = params;
-                            apply_bridge_drops(c, &self.telemetry);
-                            apply_run_counters(c, &self.counters);
-                        });
-                        run.record_status(&self.status.borrow());
-                        let _ = reply.send(Ok(self.status.borrow().clone()));
-                    }
-                    Ok(Err(cmd_err)) => {
-                        let _ = reply.send(Err(cmd_err));
-                    }
-                    Err(io_err) => {
-                        let _ = reply.send(Err(error(
-                            "strategy_control_failed",
-                            bounded_message(&io_err.to_string()),
-                        )));
-                        return Err(io_err);
-                    }
-                }
+                let (after, state_version) = match &self.feed {
+                    MarketFeedStream::Mailbox { mailbox } => mailbox.param_barrier(),
+                    MarketFeedStream::Fixture { .. } => (0, 0),
+                };
+                self.changes.push_back(ParamChange {
+                    after,
+                    state_version,
+                    updates,
+                    expected_version,
+                    reply,
+                });
             }
         }
-        Ok(None)
+        None
+    }
+
+    fn change_ready(&self) -> bool {
+        self.changes.front().is_some_and(|change| match &self.feed {
+            MarketFeedStream::Mailbox { mailbox } => mailbox.reached_barrier(change.after),
+            MarketFeedStream::Fixture { .. } => true,
+        })
+    }
+
+    async fn apply_change(&mut self, run: &RunInterrupt) -> io::Result<()> {
+        let ParamChange {
+            state_version,
+            updates,
+            expected_version,
+            reply,
+            ..
+        } = self.changes.pop_front().unwrap();
+        // No yield between checking the peer/deadline and enqueueing the worker request.
+        if !reply.begin() {
+            return Ok(());
+        }
+        match self
+            .host
+            .update_params(updates, expected_version, state_version)
+            .await
+        {
+            Ok(Ok((version, params, param_logs))) => {
+                publish_strategy_status(self.status, &mut self.logs, param_logs, |c| {
+                    c.param_version = version;
+                    c.params = params;
+                    apply_bridge_drops(c, &self.telemetry);
+                    apply_run_counters(c, &self.counters);
+                });
+                run.record_status(&self.status.borrow());
+                reply.send(Ok(self.status.borrow().clone()));
+            }
+            Ok(Err(cmd_err)) => {
+                reply.send(Err(cmd_err));
+            }
+            Err(io_err) => {
+                reply.send(Err(error(
+                    "strategy_control_failed",
+                    bounded_message(&io_err.to_string()),
+                )));
+                return Err(io_err);
+            }
+        }
+        Ok(())
     }
 
     fn dispatch_trades(&mut self, actions: &[StrategyTradeAction]) {
@@ -877,6 +928,150 @@ impl MarketFeedStream {
 mod market_tests {
     use super::*;
     use velo_command::strategy_step::build_bar_type_table;
+
+    #[test]
+    fn parameter_barrier_preserves_paused_bars_and_stop_preempts_backlog() {
+        use crate::{local::new_shared_live_state, strategies::VeloStrategySupervisor};
+        use nautilus_common::msgbus::{publish_bar, switchboard::get_bars_topic};
+        use nautilus_model::{
+            data::Bar,
+            identifiers::{TraderId, Venue},
+            types::{Money, Price, Quantity},
+        };
+        use tokio::time::timeout;
+        use velo_command::{command::StratCmd, protocol::Environment};
+        use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("strategies")).unwrap();
+        std::fs::write(
+            dir.path().join("strategies/barrier.ts"),
+            r#"
+            export default {
+                params: { size: { type: "integer", default: 1, min: 1, max: 3 } },
+                on_bar(ctx) { ctx.log("bar " + ctx.params.size); }
+            };
+        "#,
+        )
+        .unwrap();
+        let exercise = |ctx: velod::live_host::LiveNodeContext| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+                environment: Environment::Paper,
+                state: new_shared_live_state(ctx, true, None),
+            });
+            let start = StratCmd::Start {
+                name: "barrier".into(),
+                symbol: Some("BTC".into()),
+                bind: vec![],
+                candle: Some("1m".into()),
+                bar_source: Some(BarSource::External),
+                params: vec![],
+            };
+            let target = supervisor
+                .handle(&start, None, Some(dir.path()))
+                .await
+                .unwrap()
+                .remove(0)
+                .run_id;
+            let mut status = supervisor.runs.borrow().entries[0].status.clone();
+            let limit = Duration::from_secs(5);
+            timeout(
+                limit,
+                status.wait_for(|s| s.state == StrategyState::Running),
+            )
+            .await??;
+            let bt = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+            let publish = |n: u64| {
+                let px = Price::from("50000.0");
+                let ts = (n * 60_000_000_000).into();
+                publish_bar(
+                    get_bars_topic(bt),
+                    &Bar::new(bt, px, px, px, px, Quantity::from("0.001"), ts, ts),
+                );
+            };
+            supervisor
+                .handle(
+                    &StratCmd::Pause {
+                        target: target.clone(),
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            publish(1);
+            let params = ["size=2".parse().unwrap()];
+            let mut set = Box::pin(supervisor.set_params(&target, &params, Some(1)));
+            assert!(futures::poll!(&mut set).is_pending());
+            // A second control proves that the first was received. No sleeps
+            // or scheduling assumptions about when the supervisor ran.
+            let tx = supervisor.runs.borrow().entries[0].commands.clone();
+            assert!(
+                crate::strategies::registry::send_control(tx, ControlAction::Pause)
+                    .await
+                    .is_err()
+            );
+            assert!(futures::poll!(&mut set).is_pending());
+            publish(2);
+            supervisor
+                .handle(
+                    &StratCmd::Resume {
+                        target: target.clone(),
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let changed = timeout(limit, set).await?.unwrap();
+            assert_eq!(changed.param_version, 2);
+            assert_eq!(changed.recent_logs, ["bar 1"]);
+            timeout(limit, status.wait_for(|s| s.recent_logs.len() == 2)).await??;
+            assert_eq!(status.borrow().recent_logs, ["bar 1", "bar 2"]);
+
+            // Both requests reach the real control channel on this LocalSet
+            // before any of the queued callbacks can run.
+            for i in 3..1027 {
+                publish(i);
+            }
+            let params = ["size=3".parse().unwrap()];
+            let stop = StratCmd::Stop {
+                target: target.clone(),
+            };
+            let (set, stopped) = timeout(limit, async {
+                tokio::join!(biased;
+                    supervisor.set_params(&target, &params, Some(2)),
+                    supervisor.handle(&stop, None, None))
+            })
+            .await?;
+            assert_eq!(set.unwrap_err().code, "strategy_control_unavailable");
+            let stopped = stopped.unwrap().remove(0);
+            assert_eq!(stopped.param_version, 2);
+            assert_eq!(stopped.bars_processed, 2);
+            Ok(())
+        };
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let host = LiveNodeHost::build_paper(
+                TraderId::from("PAPER-RUN-001"),
+                Venue::from("HYPERLIQUID"),
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            host.run_hosted(exercise).await.unwrap();
+        });
+    }
 
     #[test]
     fn live_bar_selection_distinguishes_prices_and_shares_indicator_periods() {
