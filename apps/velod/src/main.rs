@@ -6,7 +6,7 @@ mod strategies;
 
 use std::{io, process::ExitCode, time::Duration};
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use nautilus_model::{
     identifiers::{AccountId, TraderId},
     types::Money,
@@ -34,7 +34,7 @@ use velo_venues::{
 use velod::{
     Environment, Service, ServiceError,
     live_host::{LiveNodeHost, LiveNodeHostConfig},
-    risk_guard::RiskLimitUpdate,
+    risk_guard::{RiskLimitUpdate, VeloRiskGuard},
 };
 
 use crate::{
@@ -53,6 +53,7 @@ struct Args {
     /// Select the isolated environment (backtest, paper, testnet, or mainnet).
     #[arg(long, default_value_t)]
     environment: Environment,
+    /// Stop the backtest service after this many idle seconds (0 disables).
     #[arg(long, default_value_t = 300)]
     idle_timeout_secs: u64,
     /// Enable live order execution on testnet or mainnet (omit for read-only market data).
@@ -112,9 +113,41 @@ struct Args {
     /// Use Hyperliquid Mainnet read-only public WebSocket market data for Paper mode.
     #[arg(long, conflicts_with = "offline")]
     mainnet_data: bool,
-    /// Stop when standard input closes, for use by a process supervisor.
+    /// Stop when standard input closes (paper, testnet and mainnet only).
     #[arg(long)]
     shutdown_on_stdin_eof: bool,
+}
+
+fn parse_service_args(
+    input: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+) -> Result<Args, clap::Error> {
+    let mut command = Args::command();
+    let matches = command.try_get_matches_from_mut(input)?;
+    let args = Args::from_arg_matches(&matches)?;
+    if args.environment == Environment::Backtest {
+        // The CLI starts this service with null stdin and manages it by IPC.
+        // Only accept options consumed by the backtest branch. In particular,
+        // an explicit --book-feed l2 is different from clap's implicit default.
+        let unsupported = command
+            .get_arguments()
+            .filter(|arg| {
+                matches.value_source(arg.get_id().as_str()) == Some(ValueSource::CommandLine)
+            })
+            .filter_map(|arg| arg.get_long())
+            .filter(|name| !matches!(*name, "environment" | "idle-timeout-secs"))
+            .map(|name| format!("--{name}"))
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "{} cannot be used with --environment backtest. Use --idle-timeout-secs or `velo stop --environment backtest` for shutdown.",
+                    unsupported.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(args)
 }
 
 fn positive_drawdown_pct(input: &str) -> Result<Decimal, String> {
@@ -362,7 +395,7 @@ fn resolve_testnet_override_url(
 }
 
 fn main() -> ExitCode {
-    let args = match Args::try_parse() {
+    let args = match parse_service_args(std::env::args_os()) {
         Ok(args) => args,
         Err(err) => {
             if !matches!(
@@ -403,9 +436,6 @@ fn main() -> ExitCode {
 
 fn run(args: Args) -> Result<(), RunError> {
     if args.environment == Environment::Backtest {
-        if args.live {
-            return Err(RunError::LiveEnvironment);
-        }
         return backtest_service::run(args.idle_timeout_secs).map_err(RunError::IpcSetup);
     }
     let primary_venue = HyperliquidAdapter::venue_id();
@@ -465,7 +495,7 @@ fn run(args: Args) -> Result<(), RunError> {
         .enable_all()
         .build()
         .map_err(RunError::ShutdownSetup)?;
-    let mut listener = {
+    let listener = {
         let _guard = runtime.enter();
         LocalListener::bind(
             &Endpoint::for_environment(args.environment).map_err(RunError::IpcSetup)?,
@@ -481,6 +511,10 @@ fn run(args: Args) -> Result<(), RunError> {
     let reporter = Reporter::start().map_err(RunError::Status)?;
     let reports = reporter.sender();
 
+    // AuditLogInner::drop joins its thread. Keep the original handle outside
+    // all gate/builder paths and drop it before releasing the IPC endpoint.
+    let mut writers = VeloRiskGuard::own_checkpoint_writers(runtime, (None, listener));
+    let (runtime, (service_audit, listener)) = writers.parts();
     let local_set = LocalSet::new();
     let result = runtime.block_on(local_set.run_until(async {
         let shutdown = wait_for_shutdown(
@@ -499,7 +533,7 @@ fn run(args: Args) -> Result<(), RunError> {
         if let Some(backend) = simple_backend {
             report(service.status()).map_err(RunError::Status)?;
             return local::run(
-                &mut listener,
+                listener,
                 args.environment,
                 shutdown,
                 backend,
@@ -580,7 +614,7 @@ fn run(args: Args) -> Result<(), RunError> {
                 .then(|| RiskConfigStore::for_environment(args.environment))
                 .transpose()
                 .map_err(|e| RunError::Execution(args.environment, e.into()))?;
-            let audit_log = args
+            *service_audit = args
                 .live
                 .then(|| AuditLog::for_environment(args.environment))
                 .transpose()
@@ -610,7 +644,7 @@ fn run(args: Args) -> Result<(), RunError> {
                     ..Default::default()
                 },
                 risk_config_store,
-                audit_log,
+                audit_log: service_audit.clone(),
                 max_order_notional: args.live.then_some(args.max_order_notional).flatten(),
                 max_market_exposure: args.live.then_some(args.max_market_exposure).flatten(),
                 max_account_exposure: args.live.then_some(args.max_account_exposure).flatten(),
@@ -639,7 +673,7 @@ fn run(args: Args) -> Result<(), RunError> {
 
         run_hosted_node(
             host,
-            &mut listener,
+            listener,
             args.environment,
             exec_enabled,
             ws_inflight,
@@ -652,8 +686,10 @@ fn run(args: Args) -> Result<(), RunError> {
     }));
 
     drop(local_set);
-    drop(listener);
-    drop(runtime);
+    let drained = writers
+        .shutdown()
+        .map_err(|err| RunError::Execution(args.environment, err.message.into()));
+    let result = result.and(drained);
     let output = reporter.finish(result.is_ok()).map_err(RunError::Status);
     result.and(output)
 }
@@ -672,43 +708,51 @@ async fn run_hosted_node(
 ) -> Result<(), RunError> {
     let (unexpected_exit_tx, unexpected_exit_rx) = mpsc::unbounded_channel();
     let (ctx, mut hosted) = host.spawn_hosted(Some(unexpected_exit_tx));
-    tokio::pin!(shutdown);
-    let ready_res = tokio::select! {
-        res = &mut shutdown => { drop(ctx); let _ = hosted.stop_and_dispose().await; return res.map_err(RunError::ShutdownSetup); }
-        res = hosted.wait_until_ready(&ctx, NODE_STARTUP_TIMEOUT) => res,
-    };
-    if let Err(err) = ready_res {
-        drop(ctx);
-        let _ = hosted.stop_and_dispose().await;
-        return Err(RunError::Execution(environment, err.into()));
+    let risk_gate = ctx.execution.risk_gate.clone();
+    let mut ready = false;
+    let service_result = async {
+        tokio::pin!(shutdown);
+        tokio::select! {
+            res = &mut shutdown => return res.map_err(RunError::ShutdownSetup),
+            res = hosted.wait_until_ready(&ctx, NODE_STARTUP_TIMEOUT) => {
+                res.map_err(|err| RunError::Execution(environment, err.into()))?;
+            }
+        }
+        report(service.status()).map_err(RunError::Status)?;
+        if execute_enabled {
+            let event = if environment == Environment::Mainnet {
+                "mainnet_execution_ready"
+            } else {
+                "testnet_execution_ready"
+            };
+            reports.send(Report::Event(serde_json::json!({ "event": event })));
+        }
+        let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
+        hosted.arm_unexpected_exit();
+        ready = true;
+        local::run_with_node_exit(
+            listener,
+            environment,
+            shutdown,
+            LocalBackend::Live { state },
+            reports,
+            daemon_info,
+            Some(unexpected_exit_rx),
+        )
+        .await
+        .map_err(RunError::Ipc)
     }
-    report(service.status()).map_err(RunError::Status)?;
-    if execute_enabled {
-        let event = if environment == Environment::Mainnet {
-            "mainnet_execution_ready"
-        } else {
-            "testnet_execution_ready"
-        };
-        reports.send(Report::Event(serde_json::json!({ "event": event })));
+    .await;
+    // Every path, including failed startup and IPC, waits for the final
+    // snapshot. An orderly node stop alone cannot certify the whole service.
+    if !ready || service_result.is_err() {
+        risk_gate.mark_abnormal_exit();
     }
-    let state = new_shared_live_state(ctx, execute_enabled, ws_action_inflight);
-    hosted.arm_unexpected_exit();
-    let ipc_res = local::run_with_node_exit(
-        listener,
-        environment,
-        shutdown,
-        LocalBackend::Live { state },
-        reports,
-        daemon_info,
-        Some(unexpected_exit_rx),
-    )
-    .await
-    .map_err(RunError::Ipc);
     let host_res = hosted
         .stop_and_dispose()
         .await
         .map_err(|err| RunError::Execution(environment, err.into()));
-    ipc_res.and(host_res)
+    service_result.and(host_res)
 }
 
 fn watch_stdin_eof() -> io::Result<oneshot::Receiver<io::Result<()>>> {
@@ -773,6 +817,63 @@ fn received_signal(event: Option<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backtest_rejects_each_unconsumed_option_before_run() {
+        let cases = [
+            "--live",
+            "--offline",
+            "--ws-action-inflight=64",
+            "--max-order-submit-rate=100/00:00:01",
+            "--max-order-modify-rate=100/00:00:01",
+            "--book-feed=l2",
+            "--max-order-notional=10",
+            "--max-market-exposure=10",
+            "--max-account-exposure=10",
+            "--max-adverse-price-bps=500",
+            "--max-spread-bps=200",
+            "--clear-risk-limits",
+            "--dms-timeout-secs=0",
+            "--max-daily-loss=10",
+            "--max-drawdown-pct=10",
+            "--max-open-orders=1",
+            "--max-cancel-rate=100/00:00:01",
+            "--default-order-ttl-ms=0",
+            "--mainnet-data",
+            "--shutdown-on-stdin-eof",
+        ];
+        for option in cases {
+            let Err(err) = parse_service_args(["velod", "--environment", "backtest", option])
+            else {
+                panic!("unexpectedly accepted {option}");
+            };
+            assert_ne!(err.exit_code(), 0);
+            let message = err.to_string();
+            assert!(
+                message.contains(option.split('=').next().unwrap()),
+                "{message}"
+            );
+            assert!(
+                message.contains("cannot be used with --environment backtest"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn backtest_accepts_implicit_defaults_and_explicit_idle_timeout() {
+        let base = ["velod", "--environment=backtest"];
+        assert_eq!(parse_service_args(base).unwrap().idle_timeout_secs, 300);
+        for seconds in ["0", "17", "300"] {
+            let args = parse_service_args(base.into_iter().chain(["--idle-timeout-secs", seconds]))
+                .unwrap();
+            assert_eq!(args.environment, Environment::Backtest);
+            assert_eq!(args.idle_timeout_secs, seconds.parse::<u64>().unwrap());
+        }
+        assert!(
+            parse_service_args(["velod", "--environment=paper", "--shutdown-on-stdin-eof"]).is_ok()
+        );
+    }
 
     #[test]
     fn compact_books_by_default_with_explicit_snapshot_opt_out() {
@@ -853,7 +954,6 @@ mod tests {
         let msg = removed_execute_message(Some(Environment::Testnet));
         assert!(msg.contains("--execute") && msg.contains("--live"), "{msg}");
 
-        use clap::CommandFactory;
         let help = Args::command().render_help().to_string();
         assert!(
             !help.contains("--execute"),

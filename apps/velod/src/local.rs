@@ -8,12 +8,13 @@ use std::{cell::RefCell, future::Future, io, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::{Semaphore, mpsc, watch},
     time::timeout,
 };
 use velo_command::{
     command::{Command, QueryTarget},
-    ipc::{FrameError, LocalConnection, LocalListener, read_frame, write_frame},
+    ipc::{FrameError, LocalListener, read_frame, write_frame},
     protocol::{
         CommandError, CommandResult, ControlRequest, DaemonInfo, Environment, ExchangeResult,
         InstrumentPage, IpcRequest, Reply, Request,
@@ -185,9 +186,28 @@ pub async fn run_with_node_exit(
     result
 }
 
+// REPL and watch sessions can idle indefinitely between requests. Replay the
+// first byte into the shared v8 decoder so header and body share one deadline.
+async fn read_request(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<IpcRequest>, FrameError> {
+    let mut first = [0];
+    if stream.read(&mut first).await? == 0 {
+        return Ok(None);
+    }
+    let mut frame = first.as_slice().chain(stream);
+    tokio::select! {
+        biased;
+        // Treat expiry as a disconnect. An error reply could hold the slot
+        // for another write timeout when the peer is no longer reading.
+        () = tokio::time::sleep(FRAME_TIMEOUT) => Ok(None),
+        result = read_frame(&mut frame) => result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve(
-    mut stream: LocalConnection,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
     environment: Environment,
     backend: &LocalBackend,
     reports: &Reports,
@@ -203,7 +223,7 @@ async fn serve(
         let next = tokio::select! {
             biased;
             _ = stop_accepting.changed() => break,
-            req = read_frame::<_, IpcRequest>(&mut stream) => req,
+            req = read_request(&mut stream) => req,
         };
 
         let ipc_req = match next {

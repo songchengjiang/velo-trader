@@ -186,7 +186,9 @@ fn startup_failed_final_override_disposes_host_and_preserves_pause() {
         .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let store = pending(&dir);
-    let error = local(async {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let mut service = VeloRiskGuard::own_checkpoint_writers(rt, ());
+    let error = LocalSet::new().block_on(service.parts().0, async {
         let host = LiveNodeHost::build_async(config(&store)).await.unwrap();
         host.with_startup_limits(RiskLimitUpdate {
             max_open_orders: Some(0),
@@ -201,7 +203,12 @@ fn startup_failed_final_override_disposes_host_and_preserves_pause() {
         "invalid max_open_orders (0): must be greater than zero"
     );
     assert!(actors::manual(|_| ()).is_none());
+    service.shutdown().unwrap();
     let cfg = store.load().unwrap();
     assert!(cfg.paused && cfg.max_open_orders.is_none());
-    assert!(store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    let restarted = VeloRiskGuard::with_store(std::sync::Arc::new(store), None).unwrap();
+    let status = restarted.status();
+    assert!(status.paused && status.recovering);
+    assert!(status.halt_reason.unwrap().contains("Unclean shutdown"));
 }

@@ -1,5 +1,5 @@
 use rust_decimal::Decimal;
-use tokio::task::LocalSet;
+use tokio::{io::AsyncWriteExt, task::LocalSet, time::advance};
 use velo_command::{
     command::Command,
     ipc::{Endpoint, connect},
@@ -15,6 +15,106 @@ fn command_request(expression: impl AsRef<str>) -> IpcRequest {
         instrument: None,
         workdir: None,
     })
+}
+
+fn paper_info() -> DaemonInfo {
+    DaemonInfo {
+        capabilities: Vec::new(),
+        server_instance_id: None,
+        pid: std::process::id(),
+        environment: Environment::Paper,
+        execute_enabled: false,
+        offline: false,
+        book_feed: "l2Book".into(),
+        log_path: Some("velod-paper.log".into()),
+        max_order_notional: None,
+        max_market_exposure: None,
+        max_account_exposure: None,
+        max_adverse_price_bps: None,
+        max_spread_bps: None,
+        max_order_submit_rate: Some("100/00:00:01".into()),
+        max_order_modify_rate: Some("100/00:00:01".into()),
+        ws_action_inflight: None,
+        dms_timeout_secs: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_header_disconnects_and_releases_the_connection_slot() {
+    let (mut client, stream) = tokio::io::duplex(512);
+    let slots = Semaphore::new(1);
+    let reporter = Reporter::start().unwrap();
+    let server = async {
+        let _slot = slots.try_acquire().unwrap();
+        let (_accepting, stopped) = watch::channel(());
+        serve(
+            stream,
+            Environment::Paper,
+            &LocalBackend::OfflinePaperFixture,
+            &reporter.sender(),
+            &Rc::new(VeloStrategySupervisor::new(
+                SupervisorBackend::OfflinePaperFixture,
+            )),
+            &RefCell::new(paper_info()),
+            &Semaphore::new(1),
+            watch::channel(false).0,
+            stopped,
+        )
+        .await;
+    };
+    tokio::pin!(server);
+    client.write_all(&[12, 0, 0, 0]).await.unwrap();
+    assert!(futures::poll!(&mut server).is_pending());
+    assert_eq!(slots.available_permits(), 0);
+    advance(FRAME_TIMEOUT).await;
+    assert!(futures::poll!(&mut server).is_ready());
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert!(slots.try_acquire().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn header_and_trickling_body_share_the_first_byte_deadline() {
+    let (mut client, mut stream) = tokio::io::duplex(512);
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &command_request("query instruments"))
+        .await
+        .unwrap();
+    let frame = read_request(&mut stream);
+    tokio::pin!(frame);
+    client.write_all(&bytes[..1]).await.unwrap();
+    assert!(futures::poll!(&mut frame).is_pending());
+    advance(FRAME_TIMEOUT / 2).await;
+    client.write_all(&bytes[1..9]).await.unwrap();
+    assert!(futures::poll!(&mut frame).is_pending());
+    advance(FRAME_TIMEOUT / 4).await;
+    client.write_all(&bytes[9..10]).await.unwrap();
+    assert!(futures::poll!(&mut frame).is_pending());
+    advance(FRAME_TIMEOUT / 4).await;
+    assert!(matches!(
+        futures::poll!(&mut frame),
+        std::task::Poll::Ready(Ok(None))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistent_connections_can_idle_before_each_frame() {
+    let (mut client, mut stream) = tokio::io::duplex(512);
+    for _ in 0..2 {
+        let frame = read_request(&mut stream);
+        tokio::pin!(frame);
+        assert!(futures::poll!(&mut frame).is_pending());
+        advance(FRAME_TIMEOUT * 10).await;
+        write_frame(
+            &mut client,
+            &IpcRequest::Control(ControlRequest::DaemonInfo),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            frame.await.unwrap(),
+            Some(IpcRequest::Control(ControlRequest::DaemonInfo))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -61,25 +161,7 @@ async fn daemon_info_and_shutdown_succeed_under_32_occupied_command_permits_with
             )
             .unwrap();
             let mut listener = LocalListener::bind(&endpoint).unwrap();
-            let expected_info = DaemonInfo {
-                capabilities: Vec::new(),
-                server_instance_id: None,
-                pid: std::process::id(),
-                environment,
-                execute_enabled: false,
-                offline: false,
-                book_feed: "l2Book".into(),
-                log_path: Some("velod-paper.log".into()),
-                max_order_notional: None,
-                max_market_exposure: None,
-                max_account_exposure: None,
-                max_adverse_price_bps: None,
-                max_spread_bps: None,
-                max_order_submit_rate: Some("100/00:00:01".into()),
-                max_order_modify_rate: Some("100/00:00:01".into()),
-                ws_action_inflight: None,
-                dms_timeout_secs: None,
-            };
+            let expected_info = paper_info();
 
             let (shutdown, mut ack_rx) = watch::channel(false);
             let (_accepting, stopped) = watch::channel(());
