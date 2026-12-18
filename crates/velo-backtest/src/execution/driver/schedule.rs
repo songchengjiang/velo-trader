@@ -5,7 +5,10 @@ use super::*;
 use nautilus_model::{enums::BookType, orders::Order};
 use velo_engine_core::{execution::AdmittedCommand, risk_guard::OrderBookFreshness};
 
+pub(super) type ReplayCommand = (BufferedStrategyCommand, CommandOrigin);
+
 pub(super) struct ScheduledCommand {
+    batch: u64,
     instrument_id: InstrumentId,
     eligible_ts_ns: u64,
     owned_submit: bool,
@@ -69,7 +72,37 @@ fn startup_quote(cache: &Cache, frame: &OrderBookDeltas) -> Option<QuoteTick> {
     .ok()
 }
 
+fn owned_submit(
+    ctx: &DriverContext<'_>,
+    cmd: &BufferedStrategyCommand,
+    target: Option<InstrumentId>,
+) -> bool {
+    let command = match cmd {
+        BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
+        other => other,
+    };
+    // Lists are atomic. Never withdraw a leg for a different owner
+    // or market, even if a custom native handler constructed the list.
+    match command {
+        BufferedStrategyCommand::SubmitOrder { order, .. } => {
+            order.strategy_id() == ctx.strategy_id && Some(order.instrument_id()) == target
+        }
+        BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders.iter().all(|order| {
+            order.strategy_id() == ctx.strategy_id && Some(order.instrument_id()) == target
+        }),
+        _ => false,
+    }
+}
+
 impl ReplayDriver {
+    fn tagged_commands(&self, commands: Vec<BufferedStrategyCommand>) -> Vec<ReplayCommand> {
+        let mut context = self.receipts.borrow_mut();
+        commands
+            .into_iter()
+            .map(|cmd| (cmd, context.commands.pop_front().unwrap_or_default()))
+            .collect()
+    }
+
     pub(super) fn drain_startup(&mut self, ctx: &DriverContext<'_>) {
         if self.faulted {
             return;
@@ -85,10 +118,10 @@ impl ReplayDriver {
         }
         let cache_rc = ctx.core.cache_rc();
         let mut ready = Vec::new();
-        for cmd in commands {
+        for (cmd, origin) in self.tagged_commands(commands) {
             // A strategy-wide cancellation needs no price from the primary.
             let Some(id) = cmd.target_instrument(ctx.plan.strategy().instrument_id) else {
-                ready.push(cmd);
+                ready.push((cmd, origin));
                 continue;
             };
             let cache = cache_rc.borrow();
@@ -99,24 +132,17 @@ impl ReplayDriver {
                 None => cache.quote(&id).is_some(),
             };
             if ready_price {
-                ready.push(cmd);
+                ready.push((cmd, origin));
                 continue;
             }
             self.startup_orders
                 .entry(id)
                 .or_insert_with(|| (decision.as_u64(), Vec::new()))
                 .1
-                .push(cmd);
+                .push((cmd, origin));
         }
         if !ready.is_empty() {
-            self.reserve(
-                ctx,
-                decision.as_u64(),
-                BacktestStepOutput {
-                    commands: ready,
-                    faulted: None,
-                },
-            );
+            self.reserve_at(ctx, decision.as_u64(), ready, None);
         }
     }
 
@@ -130,15 +156,7 @@ impl ReplayDriver {
         let Some((decision, commands)) = self.startup_orders.remove(&id) else {
             return;
         };
-        self.reserve_at(
-            ctx,
-            decision,
-            BacktestStepOutput {
-                commands,
-                faulted: None,
-            },
-            Some((now_ns, deltas)),
-        );
+        self.reserve_at(ctx, decision, commands, Some((now_ns, deltas)));
     }
 
     pub(super) fn due(
@@ -183,16 +201,6 @@ impl ReplayDriver {
         frame_ts_ns: u64,
         output: BacktestStepOutput,
     ) {
-        self.reserve_at(ctx, frame_ts_ns, output, None);
-    }
-
-    fn reserve_at(
-        &mut self,
-        ctx: &DriverContext<'_>,
-        frame_ts_ns: u64,
-        output: BacktestStepOutput,
-        startup_visible: Option<(u64, Option<&OrderBookDeltas>)>,
-    ) {
         if let Some(err) = output.faulted {
             *ctx.telemetry.fault.lock().unwrap() = Some(err);
             self.faulted = true;
@@ -208,42 +216,85 @@ impl ReplayDriver {
         if self.faulted {
             return;
         }
-        for cmd in output.commands {
+        // A fill can arrive before due() runs for this book. Withdraw
+        // existing reservations before it can drain them. Keep the original
+        // cancel in the ordered action list for its still unpriced prefix.
+        let withdrawals = std::mem::take(&mut self.receipts.borrow_mut().withdrawals);
+        if withdrawals.is_empty() && output.commands.is_empty() {
+            return;
+        }
+        for (cancel, chain) in withdrawals {
+            let target = cancel
+                .command
+                .target_instrument(ctx.plan.strategy().instrument_id);
+            match ctx.admit(cancel.command.clone(), |cache, id| {
+                self.price_guard(cache, id, frame_ts_ns, None)
+            }) {
+                Ok(permit) => {
+                    // Cold starts for other markets may still be waiting
+                    // for their first quote. They have no reservations yet.
+                    let mut withdrawn = self.withdraw_submits(ctx, target, None);
+                    for (&id, (_, pending)) in &mut self.startup_orders {
+                        if target.is_none_or(|market| market == id) && ctx.plan.inputs(id).is_some()
+                        {
+                            let before = pending.len();
+                            pending.retain(|(cmd, _)| !owned_submit(ctx, cmd, Some(id)));
+                            withdrawn |= pending.len() != before;
+                        }
+                    }
+                    *cancel.admitted.borrow_mut() = Some((permit, withdrawn));
+                }
+                Err(rejection) => self.on_rejection(rejection, chain),
+            }
+        }
+        ctx.telemetry
+            .pending_unsubmitted_commands
+            .store(self.next_frame_buffer.len() as u64, Ordering::Relaxed);
+        let commands = self.tagged_commands(output.commands);
+        self.reserve_at(ctx, frame_ts_ns, commands, None);
+    }
+
+    fn reserve_at(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        frame_ts_ns: u64,
+        commands: Vec<ReplayCommand>,
+        startup_visible: Option<(u64, Option<&OrderBookDeltas>)>,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        self.reservation_batch += 1;
+        for (cmd, origin) in commands {
             let target = cmd.target_instrument(ctx.plan.strategy().instrument_id);
             let command = match &cmd {
                 BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
                 other => other,
             };
-            // Lists are atomic. Never withdraw a leg for a different owner
-            // or market, even if a custom native handler constructed the list.
-            let owned_submit = match command {
-                BufferedStrategyCommand::SubmitOrder { order, .. } => {
-                    order.strategy_id() == ctx.strategy_id
-                }
-                BufferedStrategyCommand::SubmitOrderList { orders, .. } => {
-                    orders.iter().all(|order| {
-                        order.strategy_id() == ctx.strategy_id
-                            && Some(order.instrument_id()) == target
-                    })
-                }
-                _ => false,
-            };
+            let owned_submit = owned_submit(ctx, &cmd, target);
             let cancel_all = matches!(
                 command,
                 BufferedStrategyCommand::CancelAllOrders { .. }
                     | BufferedStrategyCommand::CancelAllOwnedOrders
             );
-            let admission = match ctx.admit(cmd, |cache, id| {
-                self.price_guard(cache, id, frame_ts_ns, startup_visible)
-            }) {
-                Ok(admission) => admission,
-                Err(rejection) => {
-                    eprintln!(
-                        "replay driver: strategy {} command denied by VeloRiskGuard: {}",
-                        ctx.strategy_id, rejection.error.message
-                    );
-                    self.on_rejection(rejection);
-                    continue;
+            let (admission, early_withdrawn) = if let Some(cancel) = &origin.early_cancel {
+                cancel
+                    .admitted
+                    .take()
+                    .expect("one permit per deferred cancel")
+            } else {
+                match ctx.admit(cmd, |cache, id| {
+                    self.price_guard(cache, id, frame_ts_ns, startup_visible)
+                }) {
+                    Ok(admission) => (admission, false),
+                    Err(rejection) => {
+                        eprintln!(
+                            "replay driver: strategy {} command denied by VeloRiskGuard: {}",
+                            ctx.strategy_id, rejection.error.message
+                        );
+                        self.on_rejection(rejection, origin.chain);
+                        continue;
+                    }
                 }
             };
             let eligible_ts_ns = self.delays.eligible(frame_ts_ns, admission.is_submit());
@@ -251,7 +302,8 @@ impl ReplayDriver {
                 // A ReplayDriver belongs to exactly one strategy binding. At
                 // this point only earlier admissions are in its local queue,
                 // irrespective of latency or the queue's eligibility order.
-                let withdrawn = self.withdraw_submits(ctx, target);
+                let batch = origin.early_cancel.as_ref().map(|_| self.reservation_batch);
+                let withdrawn = self.withdraw_submits(ctx, target, batch) || early_withdrawn;
                 let owner = Some(&ctx.strategy_id);
                 let native = |id: &InstrumentId| {
                     let cache = ctx.core.cache_rc();
@@ -286,12 +338,18 @@ impl ReplayDriver {
         }
     }
 
-    fn withdraw_submits(&mut self, ctx: &DriverContext<'_>, target: Option<InstrumentId>) -> bool {
+    fn withdraw_submits(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        target: Option<InstrumentId>,
+        batch: Option<u64>,
+    ) -> bool {
         let mut withdrawn = false;
         let queue = &mut self.next_frame_buffer;
         for _ in 0..queue.len() {
             let pending = queue.pop_front().expect("original queue length");
             if pending.owned_submit
+                && batch.is_none_or(|expected| expected == pending.batch)
                 && target.is_none_or(|id| id == pending.instrument_id)
                 && ctx.plan.inputs(pending.instrument_id).is_some()
             {
@@ -317,6 +375,7 @@ impl ReplayDriver {
         self.next_frame_buffer.insert(
             index,
             ScheduledCommand {
+                batch: self.reservation_batch,
                 instrument_id,
                 eligible_ts_ns,
                 admission,

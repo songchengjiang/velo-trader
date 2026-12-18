@@ -368,7 +368,8 @@ async fn serve(
                 cmd: StratCmd::Set { .. }
             }
         );
-        let dispatch = dispatch_request(request, environment, backend, supervisor, &mut selected);
+        let dispatch =
+            || dispatch_request(request, environment, backend, supervisor, &mut selected);
         let result = if is_set {
             // Leave time to reply before the Paper CLI's 10 s deadline.
             let budget = if environment == Environment::Paper {
@@ -397,10 +398,12 @@ async fn serve(
                     Err(CommandError::new("strategy_control_unavailable",
                         "Too many pipelined commands. Check 'strat status' with --json before retrying."))
                 }
-                result = PARAM_LEASE.scope(lease, dispatch) => result,
+                // Keep the extra select future off the Windows LocalSet
+                // stack. Ordinary queries still await dispatch directly.
+                result = Box::pin(PARAM_LEASE.scope(lease, dispatch())) => result,
             }
         } else {
-            dispatch.await
+            dispatch().await
         };
         let reply = match result {
             Ok((simulated, result)) => Reply::CommandResult { simulated, result },

@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
@@ -10,6 +10,7 @@ use std::{
 
 use crate::execution::driver::{
     BacktestStepHandler, BacktestStepHandlerFactory, BacktestStepInput, BacktestStepOutput,
+    CommandOrigin, DeferredCancel, DenialChain, ReceiptContext,
 };
 use crate::execution::strategy::{
     BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver,
@@ -28,7 +29,8 @@ use velo_command::{
     binding::RolePlan,
     strategy::{
         StrategyExecutionEvent, StrategyIndicatorSubscriptions, StrategyMarketCallbacks,
-        StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus, coerce_cli_params,
+        StrategyQuery, StrategyQueryResult, StrategyState, StrategyStatus, StrategyTrade,
+        coerce_cli_params,
     },
     strategy_step::{
         InputGap, Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
@@ -408,7 +410,8 @@ impl SyncDirectDriverFactory {
             runtime,
             emitted_trades,
             awaiting_quote: None,
-            denial_callbacks: 0,
+            receipts: Rc::default(),
+            held_origins: VecDeque::new(),
             tokio_rt: Rc::new(tokio_rt),
             stamp: StepStamp {
                 run_id: session.session_id,
@@ -496,13 +499,16 @@ enum QuoteBook {
     AtStop,
 }
 
+type ReceiptQueue = VecDeque<(StrategyExecutionEvent, Option<DenialChain>)>;
+
 pub struct SyncDirectDriver {
     deferred_start_ns: Option<u64>,
     _staged: Arc<StagedStrategy>,
     runtime: TsStrategyCore,
     emitted_trades: SharedTrades,
     awaiting_quote: Option<(InstrumentId, u64, u64)>,
-    denial_callbacks: usize,
+    receipts: Rc<RefCell<ReceiptContext>>,
+    held_origins: VecDeque<CommandOrigin>,
     tokio_rt: Rc<tokio::runtime::Runtime>,
     stamp: StepStamp,
     core: BacktestStrategyCore,
@@ -535,18 +541,67 @@ impl SyncDirectDriver {
         ts_event_ns: u64,
         logs: &mut Vec<String>,
     ) -> io::Result<Vec<BufferedStrategyCommand>> {
-        let actions = self.drain_emitted_trades();
-        self.plan_actions(actions, cache, ts_event_ns, logs)
+        // Startup and shutdown have no market step. Use the same ordered
+        // planner and budget as receipt steps, without recursively invoking it.
+        let mut queue = ReceiptQueue::new();
+        let mut commands = self.plan_actions(
+            self.drain_emitted_trades(),
+            cache,
+            ts_event_ns,
+            None,
+            &mut queue,
+        );
+        while let Some((denial, chain)) = queue.pop_front() {
+            if let Some(chain) = &chain {
+                chain.charge()?;
+            }
+            logs.extend(
+                self.tokio_rt
+                    .block_on(self.runtime.invoke_execution(&denial))
+                    .map_err(io::Error::other)?,
+            );
+            commands.extend(self.plan_actions(
+                self.drain_emitted_trades(),
+                cache,
+                ts_event_ns,
+                chain,
+                &mut queue,
+            ));
+        }
+        Ok(commands)
     }
 
-    // Charge each synthetic event, including fan-out from multi-leg
-    // orders and denials raised by planning a denial callback's commands.
-    fn charge_denials(&mut self, count: usize) -> io::Result<()> {
-        self.denial_callbacks = self.denial_callbacks.saturating_add(count);
-        if self.denial_callbacks > crate::execution::driver::MAX_DENIAL_CALLBACKS {
-            return Err(io::Error::other("Local rejection callback limit exceeded"));
+    fn hold_actions(&mut self, chain: Option<DenialChain>, ts: u64) {
+        let trades = self.emitted_trades.borrow();
+        for action in &trades.actions[self.held_origins.len()..] {
+            let early_cancel = if matches!(
+                action.trade,
+                StrategyTrade::CancelAll { .. } | StrategyTrade::CancelAllOwned {}
+            ) {
+                // Run the regular binding checks before the price-free
+                // withdrawal. Keep the action charged until the BBO arrives.
+                let (mut commands, _) =
+                    self.core
+                        .plan_fire_and_forget_trades(vec![action.clone()], None, ts);
+                commands.pop().map(|command| {
+                    let cancel = Rc::new(DeferredCancel {
+                        command,
+                        admitted: RefCell::default(),
+                    });
+                    self.receipts
+                        .borrow_mut()
+                        .withdrawals
+                        .push((cancel.clone(), chain.clone()));
+                    cancel
+                })
+            } else {
+                None
+            };
+            self.held_origins.push_back(CommandOrigin {
+                chain: chain.clone(),
+                early_cancel,
+            });
         }
-        Ok(())
     }
 
     fn plan_actions(
@@ -554,35 +609,49 @@ impl SyncDirectDriver {
         actions: Vec<StrategyTradeAction>,
         cache: Option<&Cache>,
         ts_event_ns: u64,
-        logs: &mut Vec<String>,
-    ) -> io::Result<Vec<BufferedStrategyCommand>> {
-        if actions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (mut commands, denials) =
-            self.core
-                .plan_fire_and_forget_trades(actions, cache, ts_event_ns);
-        if self.execution_callbacks {
-            self.charge_denials(denials.len())?;
-            let mut pending = std::collections::VecDeque::from(denials);
-            while let Some(denial) = pending.pop_front() {
-                logs.extend(
-                    self.tokio_rt
-                        .block_on(self.runtime.invoke_execution(&denial))
-                        .map_err(io::Error::other)?,
-                );
-                let follow_up = self.drain_emitted_trades();
-                if !follow_up.is_empty() {
-                    let (planned, rejected) =
-                        self.core
-                            .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns);
-                    self.charge_denials(rejected.len())?;
-                    commands.extend(planned);
-                    pending.extend(rejected);
+        parent: Option<DenialChain>,
+        queue: &mut ReceiptQueue,
+    ) -> Vec<BufferedStrategyCommand> {
+        let mut commands = Vec::new();
+        for action in actions {
+            let origin = self
+                .held_origins
+                .pop_front()
+                .unwrap_or_else(|| CommandOrigin {
+                    chain: parent.clone(),
+                    early_cancel: None,
+                });
+            if let Some(cancel) = &origin.early_cancel {
+                // An empty permit means admission already rejected this
+                // cancel. Do not retry it or deliver a second denial.
+                if cancel.admitted.borrow().is_some() {
+                    commands.push(cancel.command.clone());
+                    self.receipts.borrow_mut().commands.push_back(origin);
+                }
+                continue;
+            }
+            let (planned, denials) =
+                self.core
+                    .plan_fire_and_forget_trades(vec![action], cache, ts_event_ns);
+            if self.execution_callbacks {
+                // One metadata entry per planned command. Lists retain one
+                // origin and all denied legs share the same chain counter.
+                self.receipts
+                    .borrow_mut()
+                    .commands
+                    .extend(std::iter::repeat_n(origin.clone(), planned.len()));
+                if !denials.is_empty() {
+                    let chain = origin.chain.unwrap_or_default();
+                    queue.extend(
+                        denials
+                            .into_iter()
+                            .map(|event| (event, Some(chain.clone()))),
+                    );
                 }
             }
+            commands.extend(planned);
         }
-        Ok(commands)
+        commands
     }
 
     fn run_start(
@@ -671,9 +740,9 @@ impl TsExecutionDriver for SyncDirectDriver {
 }
 
 impl BacktestStepHandler for SyncDirectDriver {
-    fn step_on_execution(&mut self, paired_quote: Option<(InstrumentId, u64, u64)>) -> bool {
-        if self.execution_callbacks && self.awaiting_quote.is_none() {
-            self.awaiting_quote = paired_quote;
+    fn step_on_execution(&self, context: &mut Rc<RefCell<ReceiptContext>>) -> bool {
+        if self.execution_callbacks {
+            *context = self.receipts.clone();
         }
         self.execution_callbacks
     }
@@ -736,29 +805,44 @@ impl BacktestStepHandler for SyncDirectDriver {
         let mut all_commands = self.core.take_startup_commands();
         let ts = input.ts_event_ns;
         let mut step_logs = Vec::new();
-        // Fills can re-enter during the L2 half of a frame. Run the callback
-        // against the current Cache immediately, but never price its actions
-        // with the previous BBO. Plan them before this frame's quote callback.
-        if input.rejected_commands.is_empty() {
-            self.denial_callbacks = 0;
-        } else if self.execution_callbacks
-            && let Err(err) = self.charge_denials(
+        let mut events = ReceiptQueue::new();
+        if self.execution_callbacks {
+            let mut context = self.receipts.borrow_mut();
+            // The scheduler consumes origins with each returned command batch.
+            // A standalone handler may have no scheduler between calls.
+            if all_commands.is_empty() {
+                context.commands.clear();
+            }
+            self.awaiting_quote = self.awaiting_quote.or(context.paired_quote.take());
+            for rejection in &input.rejected_commands {
+                let chain = context.rejections.pop_front().unwrap_or_default();
+                let denied = rejections_to_order_denied(
+                    self.core.strategy_id(),
+                    self.core.instrument().id(),
+                    std::slice::from_ref(rejection),
+                    ts,
+                );
+                events.extend(denied.into_iter().map(|event| (event, Some(chain.clone()))));
+            }
+            events.extend(
                 input
-                    .rejected_commands
-                    .iter()
-                    .map(|r| r.client_order_ids.len())
-                    .sum(),
-            )
-        {
-            return self.fault_step(all_commands, err);
+                    .execution_events
+                    .into_iter()
+                    .map(|event| (event, None)),
+            );
         }
+        // Fills can re-enter during the L2 half of a frame. Preserve the
+        // originating denial chain until the matching BBO prices the action.
         if let Some((id, sequence, at)) = self.awaiting_quote {
             if ts == at && input.quote.is_some_and(|q| q.instrument_id == id) {
                 self.awaiting_quote = None;
-                match self.plan_emitted(Some(cache), ts, &mut step_logs) {
-                    Ok(commands) => all_commands.extend(commands),
-                    Err(err) => return self.fault_step(all_commands, err),
-                }
+                all_commands.extend(self.plan_actions(
+                    self.drain_emitted_trades(),
+                    Some(cache),
+                    ts,
+                    None,
+                    &mut events,
+                ));
             } else if ts != at || input.quote.is_some() {
                 return self.fault_step(
                     all_commands,
@@ -766,22 +850,6 @@ impl BacktestStepHandler for SyncDirectDriver {
                 );
             }
         }
-        // The replay port delivers a native report immediately. Any local
-        // admission failures already pending when it arrived precede it.
-        let events = if !self.execution_callbacks {
-            Vec::new()
-        } else if input.rejected_commands.is_empty() {
-            input.execution_events
-        } else {
-            let mut ordered = rejections_to_order_denied(
-                self.core.strategy_id(),
-                self.core.instrument().id(),
-                &input.rejected_commands,
-                ts,
-            );
-            ordered.extend(input.execution_events);
-            ordered
-        };
         let cb = self.callbacks;
         let (mut book_inc, mut quote_inc, mut trade_inc, mut bar_inc) = (0, 0, 0, 0);
         // One engine dispatch can carry older receipts, a book/quote pair
@@ -789,43 +857,63 @@ impl BacktestStepHandler for SyncDirectDriver {
         // update can authorize its actions. All share the same cache borrow.
         let rt = self.tokio_rt.clone();
         let result = (|| -> io::Result<()> {
-            let mut deliver = |request: StepBatch| -> io::Result<()> {
-                let seq = self.stamp.seq + 1;
-                let stamp = StepStamp {
-                    seq,
-                    ts_ns: request.event_time_ns().unwrap_or(ts),
-                    param_version: self.runtime.param_version(),
-                    state_version: seq,
-                    ..self.stamp
-                };
-                let outcome = rt.block_on(VeloStrategyBridge::step(
-                    self,
-                    StrategyStepEnvelope { stamp, request },
-                ))?;
-                step_logs.extend(outcome.logs);
-                all_commands.extend(self.plan_actions(
-                    outcome.actions,
-                    Some(cache),
-                    ts,
-                    &mut step_logs,
-                )?);
-                Ok(())
+            let mut deliver = |mut market: Option<StepBatch>| -> io::Result<()> {
+                // Decisions already in the FIFO precede any planning
+                // failures created by their callbacks. Drain before exposing
+                // the next market component or advancing the timer.
+                loop {
+                    let (request, chain) = if let Some((event, chain)) = events.pop_front() {
+                        if let Some(chain) = &chain {
+                            chain.charge()?;
+                        }
+                        (
+                            StepBatch {
+                                execution_events: vec![event],
+                                ..Default::default()
+                            },
+                            chain,
+                        )
+                    } else if let Some(request) = market.take() {
+                        (request, None)
+                    } else {
+                        return Ok(());
+                    };
+                    let seq = self.stamp.seq + 1;
+                    let stamp = StepStamp {
+                        seq,
+                        ts_ns: request.event_time_ns().unwrap_or(ts),
+                        param_version: self.runtime.param_version(),
+                        state_version: seq,
+                        ..self.stamp
+                    };
+                    let outcome = rt.block_on(VeloStrategyBridge::step(
+                        self,
+                        StrategyStepEnvelope { stamp, request },
+                    ))?;
+                    step_logs.extend(outcome.logs);
+                    if self.awaiting_quote.is_some() {
+                        self.hold_actions(chain, ts);
+                    } else {
+                        all_commands.extend(self.plan_actions(
+                            outcome.actions,
+                            Some(cache),
+                            ts,
+                            chain,
+                            &mut events,
+                        ));
+                    }
+                }
             };
-            for event in events {
-                deliver(StepBatch {
-                    execution_events: vec![event],
-                    ..Default::default()
-                })?;
-            }
+            deliver(None)?;
             if let Some(event) = input.mark_funding.filter(|_| cb.mark_funding) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     mark_funding: vec![event],
                     ..Default::default()
-                })?;
+                }))?;
             }
             let mut snapshot: Vec<_> = input.book_snapshot.into_iter().collect();
             if let Some(book) = input.book_deltas.filter(|_| cb.book_deltas) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     book_deltas: vec![*book],
                     book_snapshots: if cb.quote && input.quote.is_some() {
                         snapshot.clone()
@@ -833,44 +921,45 @@ impl BacktestStepHandler for SyncDirectDriver {
                         std::mem::take(&mut snapshot)
                     },
                     ..Default::default()
-                })?;
+                }))?;
                 book_inc = 1;
             }
             if let Some(trade) = input.trade.filter(|_| cb.trade) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     trades: vec![trade],
                     book_snapshots: std::mem::take(&mut snapshot),
                     ..Default::default()
-                })?;
+                }))?;
                 trade_inc = 1;
             }
             if let Some(quote) = input.quote.filter(|_| cb.quote) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     quotes: vec![quote],
                     book_snapshots: std::mem::take(&mut snapshot),
                     ..Default::default()
-                })?;
+                }))?;
                 quote_inc = 1;
             }
             if let Some(bar) = input.bar.filter(|_| cb.bar) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     bars: vec![bar],
                     book_snapshots: std::mem::take(&mut snapshot),
                     ..Default::default()
-                })?;
+                }))?;
                 bar_inc = 1;
             }
             let timer_now_ms = input.timer_now_ms.filter(|_| cb.timer_ms.is_some());
             if timer_now_ms.is_some() || (book_inc == 0 && !snapshot.is_empty()) {
-                deliver(StepBatch {
+                deliver(Some(StepBatch {
                     timer_now_ms,
                     book_snapshots: snapshot,
                     ..Default::default()
-                })?;
+                }))?;
             }
             Ok(())
         })();
         if let Err(e) = result {
+            self.core.publish_status(&self.status_tx, step_logs, |_| {});
             return self.fault_step(all_commands, e);
         }
         if self.emitted_trades.borrow().actions.is_empty() {
@@ -931,6 +1020,7 @@ impl SyncDirectDriver {
         self.finished = true;
         if self.awaiting_quote.take().is_some() {
             let _ = self.drain_emitted_trades();
+            self.held_origins.clear();
         }
         self.core.clear_startup_commands();
         let fault = |tx: &watch::Sender<StrategyStatus>, msg: &str| {
@@ -974,9 +1064,14 @@ impl SyncDirectDriver {
         }
         match self.tokio_rt.block_on(self.runtime.invoke("on_stop", None)) {
             Ok(mut stop_logs) => {
-                let stop_cmds = self
-                    .plan_emitted(cache, 0, &mut stop_logs)
-                    .unwrap_or_default();
+                let stop_cmds = match self.plan_emitted(cache, 0, &mut stop_logs) {
+                    Ok(commands) => commands,
+                    Err(err) => {
+                        self.core.publish_status(&self.status_tx, stop_logs, |_| {});
+                        fault(&self.status_tx, &err.to_string());
+                        return Vec::new();
+                    }
+                };
                 self.core.publish_status(&self.status_tx, stop_logs, |_| {});
                 if self.runtime.is_oom() || self.runtime.guard_fault().is_some() {
                     let msg = self
@@ -1071,7 +1166,7 @@ mod receipt_tests {
         stop: Arc<AtomicBool>,
         workers: &crate::WorkerBudget,
     ) -> (u8, Vec<u8>) {
-        run_probe(mode, source, stop, workers, &[], 1)
+        run_probe(mode, source, stop, workers, &[], 1, 0)
     }
 
     fn run_probe(
@@ -1081,10 +1176,12 @@ mod receipt_tests {
         workers: &crate::WorkerBudget,
         rows: &[(i64, &str, &str)],
         chunk: usize,
+        latency: u64,
     ) -> (u8, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("probe.ts"), source).unwrap();
         let chunk = chunk.to_string();
+        let latency = latency.to_string();
         let mut args = vec![
             mode,
             "--parquet",
@@ -1109,7 +1206,7 @@ mod receipt_tests {
         if !rows.is_empty() {
             write_l2_parquet(&dir.path().join("rows.parquet"), rows);
             args[2] = "rows.parquet";
-            args.extend(["--submit-latency-ms", "0"]);
+            args.extend(["--submit-latency-ms", &latency]);
         }
         if mode == "opt" {
             args.extend(["--param", "size=1,2,3", "--jobs", "1"]);
@@ -1134,6 +1231,257 @@ mod receipt_tests {
         (50, "98.5", "99.0"),
         (100, "99.0", "99.5"),
     ];
+    fn replay(script: &str, rows: &[(i64, &str, &str)], latency: u64) -> (u8, Value) {
+        let (code, out) = run_probe(
+            "run",
+            script,
+            Arc::default(),
+            &crate::WorkerBudget::for_host(1),
+            rows,
+            1,
+            latency,
+        );
+        (code, serde_json::from_slice(&out).unwrap())
+    }
+
+    #[test]
+    fn fill_withdraws_pending_orders_before_book_release_and_preserves_later_submits() {
+        let same = [
+            REST[0],
+            (0, "96.5", "97.0"),
+            (0, "96.7", "97.2"),
+            REST[2],
+            REST[3],
+        ];
+        let script = r#"
+            let sent=false;
+            function buy(c,price){c.trade.limit({side:"BUY",amount:"0.01000",price})}
+            export default {
+                on_start(c){buy(c,"98.0")},
+                on_quote(c){if(!sent){sent=true;SECOND}},
+                on_order_event(c,e){
+                    if(e.type==="OrderAccepted") c.log(c.query.orders().map(o=>o.price).join(","));
+                    if(e.type==="OrderFilled" && c.query.fills().length===1){CANCEL}
+                }
+            }"#;
+        let single = r#"buy(c,"102.0")"#;
+        let list = r#"c.trade.batch({orders:["101.0","102.0"].map(price=>({
+            kind:"limit",side:"BUY",amount:"0.01000",price
+        }))})"#;
+        for rows in [REST, &same[..]] {
+            for latency in [9, 10, 11] {
+                for (cancel, fills) in [("c.trade.cancelAll({all_owned:true})", 1), ("", 2)] {
+                    let src = script.replace("SECOND", single).replace("CANCEL", cancel);
+                    let (code, r) = replay(&src, rows, latency);
+                    assert_eq!(code, 0, "{r}");
+                    assert_eq!(r["summary"]["fill_count"], fills, "{latency} {cancel} {r}");
+                    assert_eq!(
+                        r["strategies"][0]["recent_logs"].as_array().unwrap().len(),
+                        fills,
+                        "{r}"
+                    );
+                }
+            }
+        }
+        for (cancel, fills) in [
+            ("", 3),
+            ("c.trade.cancelAll({})", 1),
+            (
+                r#"buy(c,"101.0");c.trade.cancelAll({all_owned:true});buy(c,"100.0")"#,
+                2,
+            ),
+        ] {
+            let src = script.replace("SECOND", list).replace("CANCEL", cancel);
+            let (code, r) = replay(&src, REST, 10);
+            assert_eq!(code, 0, "{r}");
+            assert_eq!(r["summary"]["fill_count"], fills, "{r}");
+            if fills == 2 {
+                assert_eq!(
+                    r["strategies"][0]["recent_logs"],
+                    serde_json::json!(["98.0", "100.0"]),
+                    "{r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_cancel_still_counts_toward_the_action_limit() {
+        for n in [8, 9] {
+            let script = r#"export default {
+                on_start(c){c.trade.limit({side:"BUY",amount:"0.01000",price:"98.0"})},
+                on_order_event(c,e){
+                    if(e.type==="OrderFilled")
+                        for(let i=0;i<COUNT;++i)c.trade.cancelAll({all_owned:true});
+                }
+            }"#
+            .replace("COUNT", &n.to_string());
+            let (code, r) = replay(&script, REST, 10);
+            assert_eq!(code, u8::from(n > 8), "{r}");
+            if n > 8 {
+                assert!(
+                    r["strategies"][0]["last_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("pending trade limit exceeded"),
+                    "{r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn already_decided_denials_precede_new_planning_or_admission_failures() {
+        let script = r#"
+            let q=0,d=0;
+            function refuse(c,price){c.trade.limit({side:"BUY",amount:"1.00000",price})}
+            function bogus(c){c.trade.cancel({order_id:"bogus"})}
+            export default {
+                on_quote(c){if(++q===START){FIRST}},
+                on_order_event(c,e){
+                    if(e.type!=="OrderDenied")return;
+                    c.log(e.client_order_id.split("-").slice(1).join("-")+"|"+e.reason.split(":")[0]+"|"+e.ts_event);
+                    if(++d===1){NEXT}
+                    if(TRAP && d===2 && e.reason.includes("order_not_owned"))
+                        c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100});
+                }
+            }"#;
+        let risk = r#"refuse(c,"101.0");refuse(c,"102.0")"#;
+        let batch = r#"c.trade.batch({orders:["101.0","102.0"].map(price=>({
+            kind:"limit",side:"BUY",amount:"1.00000",price
+        }))})"#;
+        let r = "risk_order_limit";
+        let p = "order_not_owned";
+        for (first, next, ids, reasons) in [
+            (risk, "bogus(c)", ["1", "2", "3"], [r, r, p]),
+            (risk, r#"refuse(c,"103.0")"#, ["1", "2", "3"], [r, r, r]),
+            ("bogus(c);bogus(c)", "bogus(c)", ["1", "2", "3"], [p, p, p]),
+            (batch, "bogus(c)", ["1-0", "1-1", "2"], [r, r, p]),
+        ] {
+            for (start, ts) in [("1", "1704083260000000000"), ("4", "1704083260100000000")] {
+                let src = script
+                    .replace("FIRST", first)
+                    .replace("NEXT", next)
+                    .replace("START", start)
+                    .replace("TRAP", if reasons[1] == r { "true" } else { "false" });
+                let (code, report) = replay(&src, REST, 0);
+                assert_eq!(code, 0, "{report}");
+                let expected: Vec<_> = ids
+                    .into_iter()
+                    .zip(reasons)
+                    .map(|(id, reason)| format!("{id}|{reason}|{ts}"))
+                    .collect();
+                assert_eq!(
+                    report["strategies"][0]["recent_logs"],
+                    serde_json::json!(expected),
+                    "{report}"
+                );
+                assert_eq!(report["summary"]["fill_count"], 0, "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn denial_chain_budget_survives_book_quote_split_and_intervening_fills() {
+        for (price, mixed) in [("90.0", false), ("102.0", false), ("90.0", true)] {
+            for n in [32, 33, 34, 1000] {
+                let src=r#"
+                    let d=0,cid;
+                    function bad(c){cid=c.trade.limit({side:"BUY",amount:"1.00000",price:"102.0"})}
+                    export default {
+                        on_start(c){bad(c);c.trade.limit({side:"BUY",amount:"0.01000",price:"PRICE"})},
+                        on_order_event(c,e){
+                            if(e.type!=="OrderDenied")return;
+                            if(e.client_order_id!==cid || String(e.ts_event)!=="1704083260000000000")
+                                throw Error("wrong denial");
+                            if(++d>=32)c.log("D"+d);
+                            if(d<LIMIT){
+                                if(MIX && d%2)cid=c.trade.cancel({order_id:"bogus"});
+                                else bad(c);
+                            }else c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100});
+                        }
+                    }"#.replace("PRICE",price).replace("LIMIT",&n.to_string()).replace("MIX",&mixed.to_string());
+                let (code, r) = replay(&src, REST, 0);
+                let status = &r["strategies"][0];
+                assert_eq!(code, u8::from(n > 32), "{r}");
+                assert_eq!(status["recent_logs"], serde_json::json!(["D32"]), "{r}");
+                assert_eq!(
+                    r["summary"]["fill_count"],
+                    u8::from(price == "102.0") + u8::from(n == 32),
+                    "{r}"
+                );
+                if n > 32 {
+                    assert_eq!(
+                        status["last_error"], "Local rejection callback limit exceeded",
+                        "{r}"
+                    );
+                    assert_eq!(r["summary"]["pending_unsubmitted_commands"], 0, "{r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_legs_share_the_denial_budget_of_the_original_action() {
+        for n in [32, 33] {
+            let src = r#"
+                let sent=false,d=0;
+                export default {
+                    on_quote(c){
+                        if(sent)return;
+                        sent=true;
+                        c.trade.batch({orders:["101.0","102.0"].map(price=>({
+                            kind:"limit",side:"BUY",amount:"1.00000",price
+                        }))});
+                    },
+                    on_order_event(c,e){
+                        if(e.type!=="OrderDenied")return;
+                        if(++d>=32)c.log("D"+d);
+                        if(d===2)return;
+                        if(d<LIMIT)c.trade.cancel({order_id:"bogus"});
+                        else c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100});
+                    }
+                }"#
+            .replace("LIMIT", &n.to_string());
+            let (code, r) = replay(&src, REST, 0);
+            assert_eq!(code, u8::from(n > 32), "{r}");
+            assert_eq!(
+                r["strategies"][0]["recent_logs"],
+                serde_json::json!(["D32"]),
+                "{r}"
+            );
+            assert_eq!(r["summary"]["fill_count"], u8::from(n == 32), "{r}");
+        }
+    }
+
+    #[test]
+    fn independent_denial_roots_each_have_a_full_budget() {
+        let (code, r) = replay(
+            r#"
+            let counts=[0,0],ids=[];
+            function bad(c,i){ids[i]=c.trade.limit({side:"BUY",amount:"1.00000",price:"102.0"})}
+            export default {
+                on_start(c){bad(c,0);bad(c,1);c.trade.limit({side:"BUY",amount:"0.01000",price:"90.0"})},
+                on_order_event(c,e){
+                    if(e.type!=="OrderDenied")return;
+                    let i=ids.indexOf(e.client_order_id);
+                    if(i<0)throw Error("lost chain");
+                    if(++counts[i]<32)bad(c,i);
+                    else {c.log("done "+i);c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100})}
+                }
+            }"#,
+            REST,
+            0,
+        );
+        assert_eq!(code, 0, "{r}");
+        assert_eq!(
+            r["strategies"][0]["recent_logs"],
+            serde_json::json!(["done 0", "done 1"]),
+            "{r}"
+        );
+        assert_eq!(r["summary"]["fill_count"], 2, "{r}");
+    }
+
     #[test]
     fn resting_fill_prices_only_at_its_own_bbo_including_equal_timestamps() {
         let same = [
@@ -1172,6 +1520,7 @@ mod receipt_tests {
                     &crate::WorkerBudget::for_host(1),
                     rows,
                     if quote.is_empty() { 1 } else { 16 },
+                    0,
                 );
                 let r: Value = serde_json::from_slice(&out).unwrap();
                 assert_eq!(code, 0, "{r}");
@@ -1215,6 +1564,7 @@ mod receipt_tests {
                 &crate::WorkerBudget::for_host(1),
                 REST,
                 1,
+                0,
             );
             let r: Value = serde_json::from_slice(&out).unwrap();
             let status = &r["strategies"][0];
