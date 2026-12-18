@@ -1,7 +1,7 @@
-# Velo Trader — Nautilus-Native 高频量化 TS 引擎框架约束设计规格（v1.0）
+# Velo Trader — Nautilus-Native 高频量化 TS 引擎框架约束设计规格（v1.1）
 
 > [!IMPORTANT]
-> **文档状态**　**正式生效架构约束规格**（已获老板批准并经 `Architect-Gemini` 与 `Architect-Codex` 双架构师联合评审通过。基线 `main @ 0163b2a`，锁定 `nautilus-* = "=0.69.0"` `high-precision`）。Phase 0 已建立 Windows 基线，Phase 1 仿真和 Phase 2 账户恢复、紧急处置已有部分实现。实际进度及未通过项见 [迁移验收记录](../implementation/nautilus-native-validation.md)。
+> **文档状态**　v1.1 在 v1.0 架构约束上补充原生 TWAP、风控恢复、有序回调与作业取消契约。迁移基线为 `0163b2a`，锁定 `nautilus-* = "=0.69.0"` 和 `high-precision`。下文区分现行实现与验收目标，实测范围和历史口径见[进度表](../implementation/nautilus-progress.md)。
 >
 > **核心定位**：**“Nautilus 为核、TS 为壳、CLI 为纯客户端、`velod` 为统一服务端”**。最大化复用锁定版本 **NautilusTrader `=0.69.0`（`high-precision`）** 原生引擎能力，Velo 仅在其上构建**极薄纯客户端 CLI**、**Live/Paper 手动交易桌**、**安全合规的薄风控/资金费扩展**与**同进程独立线程隔离的同构 TypeScript/V8 策略层**。
 
@@ -73,14 +73,14 @@ flowchart LR
 
 - **删除成员**：`apps/velo-runner`（回测与寻优引擎迁入 `apps/velod` 的独立 `backtest` 环境服务，`strategy-host` 子进程模式彻底移除）。
 - **删除直接依赖**：Velo workspace 成员零 `rmp-serde`、`rusqlite`、`smart-orders`。
-- **规模追踪方式**：以基线 `0163b2a`（`scripts/production_loc.py` 实测估算 **44,959 LOC**，其中 `risk_gate.rs` 生产部分约 2,158 行）为起点，下列行数均为**分阶段优化目标**（同 `cargo fmt`、同脚本、同测试排除规则复算，安全与一致性门禁优先）：
+- **规模追踪方式**：以基线 `0163b2a`（`scripts/production_loc.py` 实测估算 **44,505 LOC**，其中 `risk_gate.rs` 生产部分约 2,158 行）为起点，下列行数均为**分阶段优化目标**（同 `cargo fmt`、同脚本、同测试排除规则复算，安全与一致性门禁优先）：
 
 | Crate / App | 核心职责 | 严格依赖红线 | 分阶段优化目标（参考） |
 | --- | --- | --- | --- |
 | `apps/cli` (`velo`) | 100% 纯客户端：统一托管 4 类环境 `velod`（`mainnet`/`testnet`/`paper`/`backtest`）、持久 CLI IPC v8.0、REPL、`--watch`、发起 `backtest`/`bt` 流式作业与 `Ctrl-C` 取消、原子落盘分块导出 | 零 V8、零 Parquet、零引擎、零交易所 SDK | 瘦身至 ~2,500–3,000 |
 | `apps/velod` (`velod`) | 全仓唯一服务端（含引擎与 V8）：实时模式（Live/Paper + 组装 TS 驱动 + `VeloManualDesk` + 账户 `nuke`）与物理独立的 `backtest` 服务端模式（作业管理/协作取消/分块导出/只读缓存） | 零交互式 Replay 状态机、零策略子进程管理；实时与回测按进程、端点与环境变量白名单硬隔离 | 较现状削减 ≥ 50% |
 | `crates/velo-command` | `clap` 强类型 `Command`（无 Replay）、CLI IPC v8.0（含 `DaemonInfo` 能力协商与回测作业/流式/分块/取消消息）、`RolePlan`、策略发现、数据目录 | 零引擎、零 V8、零 `strategy_wire`、零 `rmp-serde` | 削减 ~2,200+（删 `strategy_wire`） |
-| `crates/velo-storage` | 原子覆写 `risk-<env>.json` + 8,192 槽非阻塞每日轮转 `audit-<env>-YYYYMMDD.jsonl` | 零 `rusqlite`、热路径零磁盘阻塞 | 保持 ~300–400 |
+| `crates/velo-storage` | 原子覆写操作员配置、限制性风控检查点 + 8,192 槽非阻塞每日轮转 `audit-<env>-YYYYMMDD.jsonl` | 零 `rusqlite`、热路径零磁盘阻塞 | 保持 ~300–400 |
 | `crates/velo-engine-core` | `VeloStrategyBridge`、会话订阅、交易规划、`VeloRiskGuard`、订单准入与发送前复核、`VeloManualDesk` | 无 V8、实盘适配器、Parquet 和回测引擎依赖 | 较现状削减 ≥ 50% |
 | `crates/velo-ts-runtime` | `TsStrategyCore`（`deno_core` V8 + Oxc + `nautilus-indicators` + 自定义指标 + `OomGuard` + `ExecutionWatchdog` + 数值 V8 视图 + `DataView` 二进制 op） | **零 `nautilus-live` / `nautilus-hyperliquid`**。实时由 `velod` 组装，回测由 `velo-backtest` 的 `ts` 特性组装 | 保持精简 ~2,500–3,200 |
 | `crates/velo-backtest` | Catalog 校验、Parquet 时间裁剪、多源归并、L2 增量、回测宿主与同步策略、寻优及窗口缓存 | 无实盘适配器。默认开启 `ts`，`--no-default-features` 可独立读取数据和执行原生回测，无需 V8 | 统一流式回放与批次接口 |
@@ -119,48 +119,39 @@ flowchart LR
    - 跨线程仅传递 `Send + 'static` 的 owned 数据与线程安全句柄（`v8::IsolateHandle`、原子代次与通道端点）。
 
 2. **单一统一有序事件流与单可见版本契约**：
+   [协议定义](../../crates/velo-command/src/strategy_step.rs)和[驱动返回值](../../crates/velo-engine-core/src/lib.rs)采用以下结构。单步失败由 `io::Result` 返回。
+
    ```rust
-   pub struct StrategyStepEnvelope {
+   pub struct StrategyStepEnvelope<T = StepBatch> {
+       pub stamp: StepStamp,
+       pub request: T,
+   }
+
+   pub struct StepStamp {
        pub run_id: u64,
        pub generation: u64,
        pub seq: u64,
        pub ts_ns: u64,
        pub param_version: u64,
-       /// 单个 envelope 仅对应一个一致的可见状态版本；若打包多版本事件则必须改为逐事件绑定
-       /// `(state_version, book_snapshot)`，严禁批首事件看到批尾状态。
        pub state_version: u64,
-       pub events: Vec<OrderedStrategyEvent>,
-       pub book_snapshots: Vec<(u16, BookSnapshot)>,
-   }
-
-   pub enum OrderedStrategyEvent {
-       Order(StrategyOrderEvent),
-       Position(StrategyPositionEvent),
-       Timer { now_ms: u64 },
-       /// 改参控制消息可优先接收，但生效必须按 seq 进入统一有序事件流
-       ParamChange { version: u64, params: BTreeMap<String, Value> },
-       MarkFunding(MarkFundingEvent),          // 仅通知，不触发账务结算
-       Quote(QuoteTick),
-       Trade(TradeTick),
-       BookDeltas(OrderBookDeltas),            // 原始增量必须逐条有序应用，断序重同步
-       Bar(Bar),
    }
 
    pub struct StrategyStepOutcome {
-       pub run_id: u64,
-       pub generation: u64,
-       pub seq: u64,
-       pub actions: Vec<StrategyTradeAction>,  // 受每步动作数与字节上限约束
-       pub logs: Vec<String>,                  // 受每步条数与字节上限约束
-       pub fault: Option<StrategyFault>,
+       pub stamp: StepStamp,
+       pub actions: Vec<StrategyTradeAction>,
+       pub logs: Vec<String>,
    }
    ```
-   - `VeloStrategyBridge` 通过 `TsExecutionDriver` trait（定义在 `crates/velo-engine-core`，由 `apps/velod` 注入具体实现）驱动 `TsStrategyCore`：
-     - **`SyncDirectDriver`（Backtest / Opt）**：同线程同步调用 `TsStrategyCore::step()`，冷查询直接同步读同版 `Cache`/`Portfolio` 快照。
-     - **`ThreadIsolatedDriver`（Live / Paper）**：推送 `StrategyStepEnvelope` 至策略专属 OS 线程。
+
+   - `TsExecutionDriver::step` 接受 `StrategyStepEnvelope<StepBatch>`。首步从 1 开始，后续同一运行与代次内严格递增 1，参数版本必须与运行时相符。`ts_ns` 取事件时间（定时器毫秒转纳秒），不代替顺序号。盘口快照随对应输入传递，缺口由 `gaps` 显式标记。
+   - Live / Paper 的 [ThreadIsolatedDriver](../../crates/velo-ts-runtime/src/driver.rs) 在线程边界传 `StrategyStepEnvelope<StepRequest>`，覆盖启动、行情步、改参和停止。冷查询复用原步戳。行情步的 `state_version` 来自入队时的账户修订号，冷读需命中同版快照或在读取前后验证版本与来源，冲突拒绝。该字段不表示已复制整份 Cache。
+   - Backtest / Opt 的 [SyncDirectDriver](../../crates/velo-backtest/src/in_process_ts.rs) 以步序号标识同步可见版本，回调期间直接借用引擎 Cache。启用执行回调的 TS 策略在每次原生回报到达时处理，按发生顺序交付拒绝与成交。首笔回调不能读取随后才入账的成交。L2 半帧回报仍即时调用策略。若同帧配对报价尚未到达，回调动作保留条数和字节预算，在该报价的行情回调前按配对价格规划。指令经准入后缓冲，等后续合格行情再派发。原生处理器默认维持行情步节奏。
+   - [回放驱动](../../crates/velo-backtest/src/execution/driver.rs) 在可见行情步检查策略 `timer_ms`，首次及到期时各触发一次。空窗不造行情、不补发错过的周期，下一次从实际触发时刻起算。独立的成交回报不驱动该定时器。交易所改撤到期、聚合 Bar 和资金费时钟各按自己的调度规则执行。
 
 3. **全链路有界通信与防阻塞协议（Live / Paper）**：
    - **全部通道有界**：输入通道（默认 4,096 帧）、**输出通道有界**（默认 1,024 帧，且 `LocalSet` 每轮事件循环限制最大消费批数防单策略饿死其他任务）、冷查询通道有界（每策略最多 1 个在途同步查询）、单步动作数/字节数与日志条数/字节数设硬上限；**仅封禁/停止与故障上报走独立抢占控制通道**，改参控制消息虽可优先接收，但必须按 `seq` 入流生效，不与数据面乱序。
+   - [改参屏障](../../apps/velod/src/strategies/live_loop.rs)在有序邮箱的生产者锁内记录队尾序号并截断报价合并。每轮最多处理一帧或一次改参，优先轮询控制。通道 8 槽，另限 8 个待生效屏障，拒绝超额请求。暂停过滤临时帧，保留已收及暂停期间收到的 Bar、Gap 和屏障次序。保留队列上限 4,096 帧，超额 Bar 按原有策略计入丢弃计数。屏障前仍有保留帧时等恢复，先按旧参数处理，再提交 `StepRequest::UpdateParams`，校验预期版本，收到 `ParamsUpdated` 才发布新版本并应答。排队中调用者超时则跳过，已提交者以策略状态为准。
+   - 独立 IPC 连接可在改参应答未到时送入 Pause、Resume、Stop，同一连接仍串行。控制无需等待队列排空，正在执行的单个回调仍受自身超时约束。停止或故障关闭未完成的改参应答，调用者得到控制不可用错误。紧急撤销走独立唤醒。
    - **主线程零等待与即时封禁**：`LocalSet` 永不 `join` 策略线程、永不阻塞等待策略输出；向策略输入通道投递使用非阻塞 `try_send`，一旦检测到输入队列满载或队头事件过龄（滞后超阈），**主线程立即就地原子递增代次并封禁该实例**（绝不试图把故障消息塞进已满队列或等待策略线程回应），随后走 §3.3 策略故障撤单流程。
    - **冷查询限时可取消（严禁使用 `tokio::sync::oneshot::blocking_recv`）**：
      - 热路径 `ctx.book()`、`ctx.query.quote()`、`ctx.query.instrument()` 读策略线程本地同版只读缓存，零跨线程等待；
@@ -233,12 +224,19 @@ flowchart LR
 
 ---
 
+### 3.3.1 Hyperliquid 原生 TWAP 的有限例外
+
+- 仅允许 Live 通过[原生计划接口](../../apps/velod/src/live_host/twap.rs)向交易所一次提交整份 TWAP，分片调度归交易所。禁止恢复客户端 `smart-orders`、TWAP 拆单器、Chase、Grid 或同类本地循环。Paper、Backtest、Opt 不模拟此接口。
+- 提交前校验账户权限、代次、报价有效期、数量步长和减仓方向，以计划总量一次准入和预占。本地 `TWAP-<UUID>` 仅关联尝试、审计与额度，不作为交易所客户端单号。成功 ACK 绑定账户下的 `twap_id`、品种和预占键。明确拒绝释放，未知 ACK 保留 pending 与预占，阻止新计划，禁止自动重提。操作员需核对历史与仓位，必要时重启对账。
+- 启动及[重连](../../apps/velod/src/live_host/reconciliation.rs)用同代账户状态和计划历史恢复活跃计划，以精确市场和新鲜报价重建整笔预占。已跟踪计划不重复计费，历史缺行不证明终态。终态与持仓采样可能同秒竞态时要求更新仓位，确认终态后才能释放对应额度。
+- [nuke](../../apps/velod/src/nuke_manager.rs) 单独查询及取消计划，普通挂单快照无法覆盖 TWAP。范围内尚未确认的提交标记为 ACK 后补撤。撤单 ACK 不等于终态，须核对 ID、市场、方向、数量、减仓标记和启动时间，更新时间及累计成交量不得倒退。历史缺失、仍活跃或结果未知时不能报告成功或贸然强平，迟到分片成交须反映在净仓复核中。
+
 ### 3.4 共享仿真配置、单一资金费入账与绩效口径契约（Paper / Backtest / Opt）
 
 1. **共享配置与模块工厂，分别驱动内核**：
    - `crates/velo-venues-core/src/simulation.rs` 定义唯一 `SimExecutionParams` 与共享 `build_simulated_venue_config()` / 模块工厂；
    - **Backtest / Opt**：将共享 `SimulatedVenueConfig` 交给 `BacktestEngine::add_venue`（由其内部构建 `SimulatedExchange`）；
-   - **Paper**：沿用 `LiveNodeBuilder::add_simulated_exec_client` + kernel `Cache` + 专属 `VirtualClock`；
+   - **Paper** 使用 [VeloPaperExecClientFactory](../../apps/velod/src/paper_sim.rs)、kernel Cache 与独立虚拟时钟。工厂构造时要求 `latency_insert_ms == 0`，正插入延迟直接报错。当前工厂选择 `InsertDelay::Exchange`。开放正插入延迟前须接入可撤回预占缓冲和到期复核，并切换到 [`InsertDelay::Buffered`](../../crates/velo-venues-core/src/simulation.rs)，防止重复计时或失去故障撤回能力。Backtest 已使用 Buffered。
    - **必须 100% 对齐的配置与驱动项**：`use_message_queue = true`、Maker/Taker 费率（含负 Rebate）、随机种子、`FillModel`、各动作净延迟、`book_type`、`bar_execution`、`trade_execution`、`liquidity_consumption`、`queue_position`（明确后两项与 `trade_execution` 独立，不可互相替代）。
    - **Paper 驱动补齐与调度等价证明**：补齐 Paper 对 `TradeTick`、资金费结算与**无行情时段定时到期唤醒**的驱动（因 `StaticLatencyModel` 仅计算到达时刻，不负责唤醒）；Paper 同刻先排空命令与回报再调用一次 `process_modules` 并正确处理账户调整回报与错误。鉴于原生回测在普通行情步按品种处理到期命令而 Paper 公共 `process` 按全场结算，**必须新增“标的 A 于 `t0` 发单在 `t5` 到期、仅标的 B 在 `t6` 有行情”的跨品种差分用例，证明调度等价后再删除旧 Paper/Backtest 驱动**。
 
@@ -271,12 +269,13 @@ flowchart LR
    - 写通道为**控制、心跳与终态帧预留容量**，仅允许合并覆盖中间进度帧；慢读写超时即断连并触发作业清理。
    - **三类超时严格分离**：保活心跳间隔（如 2s）、单帧读写与半帧超时（半帧超时立即关闭连接，不假设 2s 心跳等价于整帧 5s 到达）、以及取消排空期限。
    - `BacktestAccepted` 返回前仅执行轻量校验与资源准入；按 `(server_instance_id, session_id, request_id)` 去重，**禁止结果不明时自动重提**；取消请求仅作用于归属作业。
+   - [服务实例](../../apps/velod/src/backtest_service.rs)内的键为 `(session_id, job_id)`，`job_id = request_id`。验证和资源拒绝不占键。准入后即使 Accepted 写失败、EOF、超时、取消或工作线程失败，连接和执行端最后一个持有者退出后才转入历史。在途上限 64，绝不淘汰。最多保留 256 个会话，各保留最近完成的 256 个 ID。新会话满额时只轮换最早空闲的会话。同一会话按完成顺序滚动，活跃键独立保留。重复优先于容量错误。窗口外及重启后无去重保证，不得以此自动重试。
    - 完整定义取消状态机：**`Accepted` 前 `Ctrl-C`、排队中取消、重复取消、完成与取消竞争**；严格区分“取消受理确认（`CancelAck`）”与最终终态（`BacktestCanceled`），**服务端每个作业只能提交唯一一个终态**。
 
 3. **协作式取消、确定性回收与退出排空**：
    - 回测取消语义为 **“立即请求，协作停止，回收后确认”**（鉴于 Nautilus `0.69.0` `kernel.rs:674` 的 `shutdown_flag` 为 `!Send` 的 `Rc<Cell<bool>>`，跨线程 `AtomicBool` 不会自动中断 `BacktestEngine::run`）。
    - 协作取消标志必须在 **数据解码、预热、完整同刻批次边界、trial 调度与结果导出** 五处显式检查，由引擎所属工作线程执行停机，V8 回调则由 `ExecutionWatchdog` 打断。
-   - 规避 `BacktestEngine::shutdown` 自动调用 `end()` 并排空在途单的陷阱（`engine.rs:769-777, 1216-1240, 1455`）：禁止二次 `end()`，取消后严禁输出 Opt 排名或误报成功。
+   - [回测宿主](../../crates/velo-backtest/src/execution/host.rs) 观察到取消后跳过尾部推进，已启动则由 `kernel_mut().stop_trader()` 触发 `on_stop`，释放本地未发预占，在当前虚拟时刻截取 partial，再 `dispose()`。0.69.0 的 `end()` 会推进到最晚在途改撤时刻，仅正常收尾可调用。流式运行遇原生 shutdown 可能已自行结束，禁止再次 end。取消与正常 end 竞态不得把尾部结算冒充取消前快照。Opt 取消不发布排名，禁止误报成功。
    - 所有终态路径（成功/失败/取消）必须完成 `engine.dispose()`、释放 `v8::Isolate`（遵循 `GuardedJsRuntime` `enter`/`exit`/`drop` 顺序）并回收子线程后，才归还并发配额；**移除现 `opt.rs:1060` 逐作业注册进程级 `Ctrl-C` 监听的做法**；超时未能回收的作业必须**上报错误并隔离该槽位**，严禁假称额度已释放。
    - 服务端 `Shutdown` 按序执行：**停接新作业 → 取消全部排队作业 → 限时排空运行中与回收中作业**；`--idle-timeout-secs` 空闲判定必须排除**排队中、导出中与回收中**的作业；必测“作业 A 取消或失败绝不干扰并发作业 B”。
 
@@ -298,7 +297,9 @@ flowchart LR
 ### 3.6 Hyperliquid 薄执行底座与存储契约
 
 - **Hyperliquid 薄执行底座**：完整保留 `0163b2a` 已验证能力——Nautilus 原生 mass-status 对账、带 `connection.generation` 校验的异步指数退避 `recovery_gate`、双队列 `ActionWriter`（16 槽优先撤单/`reduce_only`）、`BatchModify` + `ModifyChain`、默认关闭/显式 ≥15s 必确认且不降级的 `scheduleCancel` DMS、`expiresAfter`、静态 `perpDexs`/`userAbstraction` 缓存与策略热路径 0 REST 回退。
-- **极简存储（`crates/velo-storage`）**：维持原子覆写 `risk-<env>.json`（仅操作员配置）+ 8,192 槽非阻塞每日轮转 `audit-<env>-YYYYMMDD.jsonl`。
+- **限制性持久化**分离操作员配置 `risk-<env>.json`、[RiskCheckpoint](../../crates/velo-storage/src/risk_config.rs) 和 8,192 槽非阻塞每日轮转审计。实盘检查点按环境和规范化账户钱包地址哈希隔离（`risk-<env>.<hash>.state.json`），无钱包作用域时使用 `risk-<env>.state.json`。只保存版本、干净退出位、UTC 日索引、日初与峰值权益、账户采样时间、熔断原因及已配置策略的风险状态，不保存持仓账本、订单所有权或可自动续办意图。
+- [恢复与写盘](../../crates/velo-engine-core/src/risk_guard/checkpoint.rs)必须防止重启重置熔断或水位。启动校验并恢复限制，立即写入 dirty，等新权益样本。非正常退出触发保护性熔断，损坏或写入失败不得放开新仓。仅业务正常结束、未锁存异常且最终检查点刷盘成功、获宿主确认并原子发布后才可标记 `clean_shutdown = true`。清理线程退出本身不足以证明业务成功，clean 也不解除已存在的熔断。
+- [恢复否决标记](../../crates/velo-engine-core/src/risk_guard/controls.rs) `risk-<env>.resume-pending` 属于整个环境，切换钱包不得绕过。存在时按暂停恢复并修复配置，检查出错时禁止放行。
 
 ---
 
@@ -308,7 +309,7 @@ flowchart LR
 
 | 阶段 | 核心目标 | 关键执行动作 | 阶段验收标准 |
 | --- | --- | --- | --- |
-| **Phase 0 · 基线实测固化与 Windows IPC 根因修复** | 重新测定当前 `HEAD` 真实基线并清零本地通信阻塞 | 1. 基于当前 `HEAD` 重新实测并固化全量测试失败清单（历史验收记录 [lean-hft-validation.md](../implementation/lean-hft-validation.md) 中的 63 例仅作历史参照，不得直接标成 `0163b2a` 已复现）、行为夹具、同机配对性能基线、LOC（`0163b2a` 为 44,959）与依赖树；<br>2. **不预设错误 5 单一归因**：分别验证管道创建、打开、服务端身份验证与续接，保留同用户与拒远程约束，定位并清零 Windows 本地通信、子进程启动、超时与断言失败。 | Windows 管道专项与全量测试失败根因定位清零；当前 `HEAD` 基线夹具与配对基准固化。 |
+| **Phase 0 · 基线实测固化与 Windows IPC 根因修复** | 重新测定当前 `HEAD` 真实基线并清零本地通信阻塞 | 1. 基于当前 `HEAD` 重新实测并固化全量测试失败清单（历史验收记录 [lean-hft-validation.md](../implementation/lean-hft-validation.md) 中的 63 例仅作历史参照，不得直接标成 `0163b2a` 已复现）、行为夹具、同机配对性能基线、LOC（`0163b2a` 为 44,505）与依赖树；<br>2. **不预设错误 5 单一归因**：分别验证管道创建、打开、服务端身份验证与续接，保留同用户与拒远程约束，定位并清零 Windows 本地通信、子进程启动、超时与断言失败。 | Windows 管道专项与全量测试失败根因定位清零；当前 `HEAD` 基线夹具与配对基准固化。 |
 | **Phase 1 · 剥离交互 Replay & 统一仿真/资金费内核** | 砍掉交互回放，先证等价再删旧驱动 | 1. 先迁移 Replay 集成测试中仍适用于 Backtest/Paper 的回归用例，再删除 `replay_manager.rs`、`backtest_handler.rs` 及 Replay CLI/协议字段；<br>2. 前置验证事件全序、风控模拟时钟、单一资金费入账者（含无行情跨小时/缺证阻断/Paper 未结算标记）与共享仿真配置/模块工厂；<br>3. 补齐 Paper `TradeTick`/结算/无行情唤醒，跑通“A `t0→t5`、仅 B `t6` 更新”跨品种调度等价差分用例后再移除旧驱动；保持单次计延迟（缓冲计时则底层 `insert = 0`）与现有账户收益/365d/Opt 排名口径。 | Backtest 与 Paper 共享配置/模块工厂差分等价全绿；资金费无重复入账；无交互 Replay 残留。 |
 | **Phase 2 · 风控与手动桌收敛至 Nautilus 底座** | 新旧离线对账通过后再删旧账本 | 1. 在同一事件流上离线差分对比新 `VeloRiskGuard`（含动态限额/按腿限频/回撤自动熔断、`OpenOrderReserve`、派生汇总缓存、HL 余额规范化同代校验）与旧 `risk_gate.rs`（对已知旧缺陷按本规格契约单列预期差异表）；<br>2. 覆盖未知归属恢复、减仓限价单 STP、`batchModify` 组合与逐腿失败、`normalTpsl` 原子校验、按实例代次锁定的单策略故障撤单与账户 `nuke`（原归属 `position_id` 强平）；<br>3. 核验全绿后替换旧 `risk_gate.rs`、精简 `order_planner.rs`/`manual_desk.rs`/`live_host/manual.rs`/`nuke_manager.rs`。 | 新旧离线差分除单列预期修复外 0 偏差；多策略同品种、外部残仓、断连、限频耗尽及全部复审回归全绿。 |
 | **Phase 3 · 同进程独立线程策略核、纯 C/S 回测服务端与双二进制收敛** | 先证双驱动等价，再切纯 C/S 回测服务端与双二进制产物 | 1. 实现统一有序单可见版本 `StrategyStepEnvelope`、`TsStrategyCore`、`SyncDirectDriver` 与 `ThreadIsolatedDriver`（`init_platform` 一次初始化、全有界输入/输出/控制/冷查询、限时同步冷查询、主线程即时封禁、改参按 `seq` 生效、`StrictOrdered` 默认 + 显式受限 `conflate_quotes`）；<br>2. 落地独立 `velod --environment backtest` 服务端（`DaemonInfo` 能力探测与防误拉起、单作业双向异步会话、三类超时分离、协作取消与回收后归还配额、统一分块流与原子落盘、最小白名单环境变量、强内容缓存键与全宿主资源预算），将 `velo backtest|bt run/opt` 改造为 100% 纯 C/S 客户端；<br>3. 跑通双驱动确定性夹具等价、死循环/OOM/满载故障隔离压测及回测 C/S 全套契约测试后，删除 `apps/velo-runner`、`strategy_wire.rs`、`strategy_supervisor/` 与 Velo 直接 `rmp-serde` 依赖；<br>4. 同步更新 `.github/scripts/{check,test}-production-dependencies.sh`、两条 GitHub Actions workflow、安装脚本、相邻二进制查找与基准入口。 | 双二进制 `velo`/`velod` 三平台编译、依赖门禁与全量测试全绿；独立回测服务端隔离、取消回收、大结果分块、强缓存一致性与双客户端并发全绿；死循环/OOM 0 阻塞主线程。 |

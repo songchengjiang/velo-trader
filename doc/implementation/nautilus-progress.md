@@ -1,5 +1,34 @@
 # Velo Trader 开发进度
 
+## 2026-12-19　[规格 v1.1](../design/nautilus-native-hft-ts-engine-spec.md)
+
+| 主线节点或本次代码树 | 生产 Rust LOC | 改动 |
+| --- | ---: | --- |
+| `0163b2a` | 44,505 | 迁移起点，按修正后的脚本复算 |
+| `063dca4` | 48,753 | 历史数据与原生回测合并至同一库，工作区 9 个成员 |
+| #60 · `fa404e3` | 49,352 | nuke、恢复放行和策略故障订单处置 |
+| #62 · `b51c17c` | 49,548 | IPC 半帧超时、CLI 参数校验、退出时排空风控写入 |
+| #61 · `89f3c89` | 50,349 | 资金费与 Paper 事件顺序、跨队列风险复核及冷查询上限 |
+| #64 · `3ad6eaf` | 50,374 | NETTING 平均持仓时间、九包生产依赖检查和 Paper 正插入延迟护栏 |
+| B2 · `f6bd2f76bc3d60aad3374b8102b1eec5ef2eebdc` | 50,629 | 实例去重窗口、改参屏障、回测取消和逐回报可见性 |
+
+从仓库根目录用本次的 [production_loc.py](../../scripts/production_loc.py) 同时读取各 Git 树。最后一项为当前 HEAD，文档提交未改变生产 Rust 树。
+
+```sh
+python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf f6bd2f76bc3d60aad3374b8102b1eec5ef2eebdc HEAD
+```
+
+- 只估算 `apps/*/src/**/*.rs` 与 `crates/*/src/**/*.rs`（含直接位于 src 下的文件）。排除测试文件及目录、空行、独立注释和脚本识别的 `#[cfg(test)]`、`#[test]` 块。不计 vendor、独立集成测试、构建脚本或 TS。按文本行匹配，不能代替 Rust 语法分析。
+- 修正 `*_tests/` 排除后，`0163b2a` 剔除 `return_stats_tests/replay.rs` 454 行，原值 44,959。#61 剔除 `return_stats_tests/batch.rs` 291 行，原值 50,640。下方 `4c512c7` 的 41,668 行保留为当时记录，该本地检查点未在当前 Git 对象库中找到，不纳入本次同口径差值。
+- 本次代码树比迁移基线增加 6,124 行，比直接基线 #64 `3ad6eaf` 增加 255 行。仍高于阶段目标 24,000 行。安全与一致性门禁优先。
+
+### 实现与验收边界
+
+- Hyperliquid 只豁免交易所原生 TWAP，整笔预占，未知 ACK 保留限制，重连与 nuke 单独复核计划和仓位。客户端 `smart-orders` 拆单器仍禁用。
+- 钱包隔离的 `RiskCheckpoint` 保留熔断和权益水位，环境级 `.resume-pending` 否决恢复。规格要求业务正常退出且最终刷盘发布成功才允许 clean。
+- `StrategyStepEnvelope<StepBatch>` 携带 `StepStamp`。改参按序生效，暂停保留 Bar、Gap，独立控制无需等积压帧排空。TS 按单条原生回报读当前 Cache，原生处理器保留行情步。策略 timer 空窗跳过，不追补。
+- 回测服务活跃键由管道和工作线程共同持有，完成记录按会话有界轮换。取消先停策略释放预占，跳过交易所尾部清算，不发布 Opt 排名。Paper 的正插入延迟仍未开放，开放前必须接入 `InsertDelay::Buffered`。
+
 ## 2026-12-18 历史数据与回测合并
 
 - 工作区合并为 9 个成员。[历史数据与回测](08-historical-replay.md)统一文件、目录和寻优缓存的流式接口，保留 L2 配对顺序、预热窗口、协作取消及内存预算。
