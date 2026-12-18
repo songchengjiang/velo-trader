@@ -569,6 +569,7 @@ async fn cancel_twaps(
         .await
         .map_err(|_| "TWAP history timed out".to_owned())?
         .map_err(|e| format!("TWAP history unavailable: {e}"))
+        .inspect(|rows| ctx.record_twap_evidence(rows))
     };
     let initial = history(false).await?;
     // A successful submission can precede its first history row. Preserve

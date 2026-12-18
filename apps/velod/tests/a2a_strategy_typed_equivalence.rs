@@ -459,6 +459,10 @@ async fn spawn_minimal_mock_http(
                                     "coin":"BTC", "szi":qty, "entryPx":"50000",
                                     "positionValue": match qty.trim_start_matches('-') {
                                         "0.001" => "50",
+                                        "0.0015" => "75",
+                                        "0.004" => "200",
+                                        "0.008" => "400",
+                                        "0.010" => "500",
                                         "0.01165" => "582.5",
                                         _ => "100",
                                     },
@@ -505,7 +509,15 @@ async fn spawn_minimal_mock_http(
                             ]
                         }),
                         "spotClearinghouseState" => json!({ "balances": [] }),
-                        "userAbstraction" => json!("disabled"),
+                        "userAbstraction" => {
+                            // AccountSnapshot has collected both orders and positions by now.
+                            let pause = state.native_twap.lock().unwrap().pause.take();
+                            if let Some((ready, resume)) = pause {
+                                ready.send(()).unwrap();
+                                resume.await.unwrap();
+                            }
+                            json!("disabled")
+                        }
                         // Only the closing fill survives in a bounded history window.
                         "historicalOrders" if btc_position.is_some() => json!([{
                             "order":{"coin":"BTC","side":"A","limitPx":"50000","sz":"0.001",
@@ -747,6 +759,11 @@ async fn spawn_minimal_mock_ws(
                                     json!({"type":"twapOrder","data":{"status":{"running":{"twapId":42}}}})
                                 }
                                 "twapCancel" => {
+                                    let mut plans = state.native_twap.lock().unwrap();
+                                    plans.cancels += 1;
+                                    if plans.terminate_on_cancel {
+                                        plans.rows = Some(vec![(42, "terminated")]);
+                                    }
                                     json!({"type":"twapCancel", "data":{"status":"success"}})
                                 }
                                 "modify" if state.fill_both_legs.load(Ordering::Acquire) => {

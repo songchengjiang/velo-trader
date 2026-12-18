@@ -289,7 +289,7 @@ impl LiveNodeContext {
         let revision = self.execution.execution_revision.get();
         let private = gates.private_revision();
         // A plan's terminal event must precede the position snapshot that releases its hold.
-        let twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
+        let mut twaps = self.twap_snapshot().await.map_err(|e| e.message)?;
         let initial = initial.filter(|(_, snapshot)| {
             !twaps.needs_fresh_positions(snapshot.mass.ts_init.as_millis())
         });
@@ -377,6 +377,7 @@ impl LiveNodeContext {
         {
             return Err("Invalid current account snapshot".into());
         }
+        self.verify_twap_positions(&mut twaps, mass)?;
         // A reused startup snapshot can predate this collection. Keep a
         // report newer than either boundary only when all values agree.
         let newer = self
@@ -451,6 +452,7 @@ impl LiveNodeContext {
                 return Err("Waiting for Nautilus account balances".into());
             }
             if !current()
+                || !self.twap_snapshot_current(&twaps)
                 || (newer.is_some() && gates.latest_equity_usdc() != Some(snapshot.equity))
             {
                 return Err("Account changed during risk initialization".into());
@@ -482,8 +484,10 @@ impl LiveNodeContext {
         }
         // A concurrent corrective cancel can revoke the snapshot while this
         // task is committing it. Keep risk blocked and repeat verification.
-        if !gates.confirm_account_snapshot_if_current(generation, private)
+        if !self.twap_snapshot_current(&twaps)
+            || !gates.confirm_account_snapshot_if_current(generation, private)
             || !current()
+            || !self.twap_snapshot_current(&twaps)
             || !gates.opening.account_snapshot_current()
         {
             return Err("Execution changed while confirming account snapshot".into());

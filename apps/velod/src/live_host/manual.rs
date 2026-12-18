@@ -12,7 +12,7 @@ use nautilus_common::{
 use nautilus_core::{Params, UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
-    enums::{OrderSide, OrderStatus},
+    enums::{ContingencyType, OrderSide, OrderStatus},
     events::OrderEventAny,
     identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -1237,6 +1237,64 @@ impl LiveNodeContext {
             .collect()
     }
 
+    // Paper's matching engine cancels the sibling on an OCO fill.
+    // A venue order report cannot prove that grouping survived a live
+    // submission or replacement. Keep both reservations in that case.
+    fn paper_oco_sibling(
+        &self,
+        cache: &nautilus_common::cache::Cache,
+        cid: ClientOrderId,
+    ) -> Option<ClientOrderId> {
+        if self.venue.live_execution_enabled {
+            return None;
+        }
+        let order = cache.order(&cid)?;
+        let account = Some(self.account_id);
+        let id = order.instrument_id();
+        let exit = order.order_side();
+        let &[other] = order.linked_order_ids()? else {
+            return None;
+        };
+        let sibling = cache.order(&other)?;
+        let parent_id = order.parent_order_id()?;
+        let list = order.order_list_id()?;
+        let pid = order.position_id()?;
+        let parent = cache.order(&parent_id)?;
+        let owner = order.strategy_id();
+        let matches = |o: &OrderAny, partner| {
+            o.status() == OrderStatus::Accepted
+                && o.is_reduce_only()
+                && !o.init_event().reconciliation
+                && o.contingency_type() == Some(ContingencyType::Oco)
+                && o.order_list_id() == Some(list)
+                && o.parent_order_id() == Some(parent_id)
+                && o.position_id() == Some(pid)
+                && o.linked_order_ids() == Some(&[partner])
+                && o.strategy_id() == owner
+                && o.account_id() == account
+                && o.instrument_id() == id
+                && o.order_side() == exit
+        };
+        (cid != other
+            && matches(&order, other)
+            && matches(&sibling, cid)
+            && parent.contingency_type() == Some(ContingencyType::Oto)
+            && parent.order_list_id() == Some(list)
+            && parent.strategy_id() == owner
+            && parent.account_id() == account
+            && parent.instrument_id() == id
+            && !parent.init_event().reconciliation
+            && parent.status() == OrderStatus::Filled
+            && parent.order_side() != exit
+            && parent.linked_order_ids().is_some_and(|children| {
+                children.len() == 2 && children.contains(&cid) && children.contains(&other)
+            })
+            && cache
+                .position(&pid)
+                .is_some_and(|p| p.opening_order_id == parent_id))
+        .then_some(other)
+    }
+
     // Independent exits may be visible in three places at once. Join by
     // local order identity and keep the largest possible leaves (including
     // an unacknowledged amendment). Never charge another owner's position.
@@ -1377,7 +1435,16 @@ impl LiveNodeContext {
             )?;
         }
         let mut account_free: Decimal = positions.values().map(|(_, qty)| *qty).sum();
-        for (owner, qty) in reserved.into_values() {
+        for (&cid, &(owner, mut qty)) in &reserved {
+            if let Some(other) = self.paper_oco_sibling(&cache, cid)
+                && let Some(&(other_owner, other_qty)) = reserved.get(&other)
+                && other_owner == owner
+            {
+                if cid > other {
+                    continue;
+                }
+                qty = qty.max(other_qty);
+            }
             let (_, left) = positions.get_mut(&owner).expect("verified exit owner");
             *left -= qty;
             account_free -= qty;

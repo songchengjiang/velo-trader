@@ -576,3 +576,128 @@ fn competing_close_reservations_limit_both_commands_in_active_and_reducing() {
         }
     }
 }
+
+fn paper_exit_pair(oco: bool) {
+    run_isolated_local_test(move || async move {
+        let host = LiveNodeHost::build_paper(
+            TraderId::from("TRADER-CLOSE"),
+            Venue::from("HYPERLIQUID"),
+            Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let _sub = ctx.subscribe_manual_market(id).unwrap();
+            timeout(Duration::from_secs(3), async {
+                while ctx.node.cache.borrow().quote(&id).is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            let cmd = |s| Command::parse_repl(s).unwrap();
+            let commands: &[&str] = if oco {
+                &["buy 0.01 --sl 40000 --tp 60000", "buy 0.01"]
+            } else {
+                &[
+                    "buy 0.02",
+                    "limit sell 0.01 60000 --reduce-only",
+                    "limit sell 0.01 61000 --reduce-only",
+                ]
+            };
+            for &text in commands {
+                ctx.execute_manual_command(&cmd(text), Some("BTC"))
+                    .await
+                    .unwrap();
+            }
+            let pid = {
+                let cache = ctx.node.cache.borrow();
+                let positions =
+                    cache.positions_open_refs(None, Some(&id), None, Some(&ctx.account_id), None);
+                assert_eq!(positions.len(), 1);
+                let pos = &positions[0];
+                assert_eq!(pos.quantity.as_decimal(), Decimal::new(2, 2));
+                let orders =
+                    cache.orders_open_refs(None, Some(&id), None, Some(&ctx.account_id), None);
+                for o in &orders {
+                    eprintln!(
+                        "OCO cid={} pid={:?} parent={:?} qty={} link={:?} status={:?}",
+                        o.client_order_id(),
+                        o.position_id(),
+                        o.parent_order_id(),
+                        o.leaves_qty(),
+                        o.linked_order_ids(),
+                        o.status()
+                    );
+                }
+                assert_eq!(orders.len(), 2);
+                for o in &orders {
+                    if !oco {
+                        assert!(o.parent_order_id().is_none() && o.is_reduce_only());
+                        assert_eq!(o.leaves_qty().as_decimal(), Decimal::new(1, 2));
+                        continue;
+                    }
+                    assert_eq!(
+                        o.contingency_type(),
+                        Some(nautilus_model::enums::ContingencyType::Oco)
+                    );
+                    assert_eq!(o.position_id(), Some(pos.id));
+                    let sibling = orders
+                        .iter()
+                        .find(|s| s.client_order_id() != o.client_order_id())
+                        .unwrap();
+                    assert_eq!(o.linked_order_ids().unwrap(), &[sibling.client_order_id()]);
+                    assert_eq!(o.parent_order_id(), Some(pos.opening_order_id));
+                    assert_eq!(o.leaves_qty().as_decimal(), Decimal::new(1, 2));
+                }
+                pos.id
+            };
+            let result = ctx.execute_manual_command(&cmd("close -s BTC"), None).await;
+            eprintln!("OCO close error={:?}", result.as_ref().err());
+            if !oco {
+                let err = result.unwrap_err();
+                assert!(err.message.contains("no uncommitted position"), "{err}");
+                let cache = ctx.node.cache.borrow();
+                assert_eq!(
+                    cache.position(&pid).unwrap().quantity.as_decimal(),
+                    Decimal::new(2, 2)
+                );
+                assert_eq!(
+                    cache.orders_open_count(None, Some(&id), None, Some(&ctx.account_id), None),
+                    2
+                );
+                return Ok(());
+            }
+            let Some(ExchangeResult::Order(order)) = result.unwrap().exchange else {
+                panic!("missing close order")
+            };
+            assert_eq!(order.quantity.as_decimal(), Decimal::new(1, 2));
+            assert!(order.reduce_only);
+            let cache = ctx.node.cache.borrow();
+            assert_eq!(
+                cache.position(&pid).unwrap().quantity.as_decimal(),
+                Decimal::new(1, 2)
+            );
+            assert_eq!(
+                cache.orders_open_count(None, Some(&id), None, Some(&ctx.account_id), None),
+                2
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn paper_close_counts_mutually_linked_oco_children_once() {
+    paper_exit_pair(true);
+}
+#[test]
+fn paper_close_keeps_independent_exit_reservations_separate() {
+    paper_exit_pair(false);
+}
