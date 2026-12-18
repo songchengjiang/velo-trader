@@ -298,7 +298,7 @@ impl LiveNodeHost {
         if cfg.live_options.connect_execution {
             risk_gate.set_reconcile_blocking(true);
         }
-        let node_cfg = base_node_config(
+        let mut node_cfg = base_node_config(
             cfg.trader_id,
             cfg.live_options.connect_execution,
             &submit_rate,
@@ -310,6 +310,10 @@ impl LiveNodeHost {
                 Duration::from_millis(250),
             ),
         )?;
+        // A cancel-replace can fill on both venue IDs. Preserve the original
+        // target and book every distinct trade (including its fee) while the
+        // adapter fences openings and requests an account verification.
+        node_cfg.exec_engine.allow_overfills = cfg.live_options.connect_execution;
         let builder = LiveNodeBuilder::from_config(node_cfg)?.with_name("VeloLiveNode");
         let reg = HyperliquidAdapter::register_live_clients(
             builder,

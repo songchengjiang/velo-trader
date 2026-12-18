@@ -951,6 +951,21 @@ pub struct ScheduledCommand {
     pub command: BufferedStrategyCommand,
 }
 
+fn unleased(command: &BufferedStrategyCommand) -> &BufferedStrategyCommand {
+    match command {
+        BufferedStrategyCommand::Leased { command, .. } => command,
+        other => other,
+    }
+}
+
+fn is_submit(command: &BufferedStrategyCommand) -> bool {
+    matches!(
+        unleased(command),
+        BufferedStrategyCommand::SubmitOrder { .. }
+            | BufferedStrategyCommand::SubmitOrderList { .. }
+    )
+}
+
 pub enum BridgeMode {
     Live {
         mailbox: Arc<MarketMailbox>,
@@ -1601,11 +1616,12 @@ impl VeloStrategyBridge {
             return;
         };
         for cmd in commands {
-            let inner = match &cmd {
-                BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
-                other => other,
-            };
-            let id = match inner {
+            let id = match unleased(&cmd) {
+                // A strategy-wide cancellation needs no price from the primary.
+                BufferedStrategyCommand::CancelAllOwnedOrders => {
+                    ready.push(cmd);
+                    continue;
+                }
                 BufferedStrategyCommand::SubmitOrder { order, .. } => order.instrument_id(),
                 BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders
                     .first()
@@ -1948,18 +1964,8 @@ impl VeloStrategyBridge {
         };
         let delays = *delays;
         for cmd in output.commands {
-            let inner = match &cmd {
-                BufferedStrategyCommand::Leased { command, .. } => command.as_ref(),
-                other => other,
-            };
-            let eligible_ts_ns = delays.eligible(
-                frame_ts_ns,
-                matches!(
-                    inner,
-                    BufferedStrategyCommand::SubmitOrder { .. }
-                        | BufferedStrategyCommand::SubmitOrderList { .. }
-                ),
-            );
+            let inner = unleased(&cmd);
+            let eligible_ts_ns = delays.eligible(frame_ts_ns, is_submit(&cmd));
             let admit =
                 |orders: &[OrderAny], params: Option<&Params>, risk: &[ProposedRiskOrder]| {
                     let cache_rc = DataActorNative::cache_rc(self);
@@ -2082,17 +2088,53 @@ impl VeloStrategyBridge {
                 next_frame_buffer, ..
             } = &mut self.mode
             {
-                let index =
-                    next_frame_buffer.partition_point(|c| c.eligible_ts_ns <= eligible_ts_ns);
-                next_frame_buffer.insert(
-                    index,
-                    ScheduledCommand {
-                        instrument_id: cmd_inst,
-                        eligible_ts_ns,
-                        halt_epoch: self.risk_gate.dispatch_epoch(),
-                        command: cmd,
-                    },
-                );
+                let halt_epoch = self.risk_gate.dispatch_epoch();
+                let schedule = |queue: &mut VecDeque<ScheduledCommand>, instrument_id, command| {
+                    let index = queue.partition_point(|c| c.eligible_ts_ns <= eligible_ts_ns);
+                    queue.insert(
+                        index,
+                        ScheduledCommand {
+                            instrument_id,
+                            eligible_ts_ns,
+                            halt_epoch,
+                            command,
+                        },
+                    );
+                };
+                if matches!(inner, BufferedStrategyCommand::CancelAllOwnedOrders) {
+                    // One admission, one release per affected market. A quiet binding
+                    // with no orders must neither delay nor leave a pending cancel.
+                    let cache = self.core.cache_rc();
+                    let cache = cache.borrow();
+                    let owner = Some(&self.strategy_id);
+                    for id in self.plan.strategy.all_instruments() {
+                        let queued = next_frame_buffer.iter().any(|c| {
+                            c.instrument_id == id
+                                && c.eligible_ts_ns <= eligible_ts_ns
+                                && is_submit(&c.command)
+                        });
+                        if !queued
+                            && !cache.has_orders_open(None, Some(&id), owner, None, None)
+                            && !cache.has_orders_inflight(None, Some(&id), owner, None, None)
+                            && !cache.has_orders_active_local(None, Some(&id), owner, None, None)
+                        {
+                            continue;
+                        }
+                        let cancel = BufferedStrategyCommand::CancelAllOrders { instrument_id: id };
+                        let command = match &cmd {
+                            BufferedStrategyCommand::Leased { lease, .. } => {
+                                BufferedStrategyCommand::Leased {
+                                    lease: lease.clone(),
+                                    command: Box::new(cancel),
+                                }
+                            }
+                            _ => cancel,
+                        };
+                        schedule(next_frame_buffer, id, command);
+                    }
+                } else {
+                    schedule(next_frame_buffer, cmd_inst, cmd);
+                }
                 self.telemetry
                     .pending_unsubmitted_commands
                     .store(next_frame_buffer.len() as u64, Ordering::Relaxed);

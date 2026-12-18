@@ -44,7 +44,7 @@ fn pending_exits_and_amendments_share_the_strategy_position() {
     let mut cache = Cache::default();
     seed_long(&mut cache, &btc, sid);
     let gate = VeloRiskGuard::in_memory();
-    let plan = |qty: &str, cache: &Cache| {
+    let submit = |qty: &str, cache: &Cache, reduce_only: bool| {
         let trade = StrategyTrade::Limit {
             instrument_id: id,
             side: OrderSide::Sell,
@@ -53,7 +53,7 @@ fn pending_exits_and_amendments_share_the_strategy_position() {
             tif: Some(StrategyTimeInForce::Gtc),
             sl: None,
             tp: None,
-            reduce_only: true,
+            reduce_only,
             ttl_ms: None,
             client_order_id: None,
         };
@@ -66,14 +66,40 @@ fn pending_exits_and_amendments_share_the_strategy_position() {
         else {
             panic!("expected sell")
         };
-        assert_eq!(position_id, Some(PositionId::from("P-1")));
-        gate.strategy_exit_position(cache, sid, id, None, std::slice::from_ref(&order))?;
+        assert_eq!(position_id, reduce_only.then_some(PositionId::from("P-1")));
+        let bound =
+            gate.strategy_exit_position(cache, sid, id, None, std::slice::from_ref(&order))?;
+        assert_eq!(bound, position_id);
         gate.admit(&risk)?;
         Ok::<_, velo_command::protocol::CommandError>(order)
     };
+    let plan = |qty: &str, cache: &Cache| submit(qty, cache, true);
+    let ordinary = submit("0.006", &cache, false).unwrap();
+    let cid = ordinary.client_order_id();
+    assert_eq!(plan("0.005", &cache).unwrap_err().code, "invalid_input");
+    let fitting = plan("0.004", &cache).unwrap();
+    cache.add_order(ordinary, None, None, false).unwrap();
+    assert_eq!(
+        gate.check_strategy_amendments(
+            &cache,
+            sid,
+            id,
+            None,
+            &[(cid, None, Some(Decimal::new(7, 3)))]
+        )
+        .unwrap_err()
+        .code,
+        "invalid_input"
+    );
+    gate.on_order_canceled(&cid);
+    gate.on_order_canceled(&fitting.client_order_id());
     let first = plan("0.006", &cache).unwrap();
     let a = first.client_order_id();
     // Not yet acknowledged or even present in the order cache.
+    assert_eq!(
+        submit("0.005", &cache, false).unwrap_err().code,
+        "invalid_input"
+    );
     assert_eq!(plan("0.005", &cache).unwrap_err().code, "invalid_input");
     let second = plan("0.004", &cache).unwrap();
     let b = second.client_order_id();

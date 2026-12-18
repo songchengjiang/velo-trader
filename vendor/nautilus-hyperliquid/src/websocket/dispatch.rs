@@ -167,8 +167,8 @@ struct Replacement {
     correcting: bool,
 }
 
-/// A canceled leg's cumulative quantity is evidence of exposure, never a
-/// substitute for trade IDs, prices or fees. Keep the evidence across promotion.
+/// A cancel can precede its trades, or a trade can precede both the cancel
+/// and the replacement. Keep the opening fence across either ordering.
 #[derive(Debug)]
 struct MissingCancelFills {
     reported: AHashMap<VenueOrderId, Quantity>,
@@ -687,11 +687,43 @@ impl WsDispatchState {
         {
             return;
         }
+        self.track_leg_fills(cid, oid, report.filled_qty, None);
+        maybe_queue_corrective_reduce(self, cid);
+    }
+
+    /// A distinct trade on the current leg may invalidate an already sized
+    /// replacement before any orderUpdates arrive. Fence it until promotion
+    /// can check the actual leaves or the existing cancel timeout expires.
+    fn track_leg_fills(
+        &self,
+        cid: ClientOrderId,
+        oid: VenueOrderId,
+        leg_qty: Quantity,
+        cumulative: Option<Quantity>,
+    ) {
         let mut gaps = self.missing_cancel_fills.lock();
-        let Some(request) = self
+        let request = if let Some(total) = cumulative {
+            let Some(chain) = self.pending_modify_chains.get(&cid) else {
+                return;
+            };
+            let Some(intent) = chain.intents.front() else {
+                return;
+            };
+            let Some(request) = &intent.sent_request else {
+                return;
+            };
+            if intent.old_venue_order_id != Some(oid)
+                || total.as_decimal() + request.size <= intent.target_qty.as_decimal()
+            {
+                return;
+            }
+            request.clone()
+        } else if let Some(request) = self
             .modify_request(&cid)
             .or_else(|| self.replacements.get(&cid).map(|leg| leg.request.clone()))
-        else {
+        {
+            request
+        } else {
             return;
         };
         let gap = gaps.entry(cid).or_insert_with(|| MissingCancelFills {
@@ -711,10 +743,8 @@ impl WsDispatchState {
         // Replays must neither add the quantity again nor extend the deadline.
         gap.reported
             .entry(oid)
-            .and_modify(|q| *q = (*q).max(report.filled_qty))
-            .or_insert(report.filled_qty);
-        drop(gaps);
-        maybe_queue_corrective_reduce(self, cid);
+            .and_modify(|q| *q = (*q).max(leg_qty))
+            .or_insert(leg_qty);
     }
 
     /// Wait for actual trades before resizing. A full target can be canceled
@@ -789,7 +819,23 @@ impl WsDispatchState {
             if now < gap.deadline {
                 return true;
             }
-            if let Some(cancel) = gap.cancel.take() {
+            if let Some(mut cancel) = gap.cancel.take() {
+                // A definitive amend rejection leaves the original order live.
+                // There is nothing to cancel if every reported trade arrived.
+                if !self.has_pending_modify(&cid)
+                    && self
+                        .cached_venue_order_id(&cid)
+                        .is_some_and(|oid| gap.reported.contains_key(&oid))
+                    && gap
+                        .reported
+                        .iter()
+                        .all(|(&oid, &qty)| filled_qty_for_venue(self, cid, oid) >= qty)
+                {
+                    if let Some(hold) = &mut cancel.hold {
+                        hold.confirmed = true;
+                    }
+                    return false;
+                }
                 log::warn!("Unresolved cancel-replace fills for {cid}; canceling and verifying");
                 self.queue_corrective(cid, cancel);
             }
@@ -1116,7 +1162,8 @@ pub fn dispatch_order_fill(
     // strand it (see module docs).
     // An older leg's fill must not move the binding back to that leg
     let _handover;
-    if state.has_pending_modify(&client_order_id)
+    let pending_modify = state.has_pending_modify(&client_order_id);
+    if pending_modify
         && let Some(cached_voi) = state.cached_venue_order_id(&client_order_id)
         && report.venue_order_id != cached_voi
         && venue_oid(report.venue_order_id) >= venue_oid(cached_voi)
@@ -1167,6 +1214,24 @@ pub fn dispatch_order_fill(
         .previous_filled_qty(&client_order_id)
         .unwrap_or_else(|| Quantity::zero(report.last_qty.precision));
     let cumulative = previous + report.last_qty;
+
+    if pending_modify {
+        let oid = report.venue_order_id;
+        let leg_qty = filled_qty_for_venue(state, client_order_id, oid) + report.last_qty;
+        state.track_leg_fills(client_order_id, oid, leg_qty, Some(cumulative));
+    }
+    // A replacement may have fully traded already, leaving nothing for
+    // maybe_queue_corrective_reduce to cancel. Fence before publishing the
+    // trade and require a fresh snapshot that reflects the actual position.
+    if cumulative > context.quantity {
+        log::warn!(
+            "Overfill for {client_order_id}: cumulative={cumulative}, target={}; verifying account",
+            context.quantity,
+        );
+        if let Some(gates) = &state.gates {
+            gates.note_overfill(client_order_id, cumulative);
+        }
+    }
 
     let is_terminal_fill = cumulative >= context.quantity;
     if is_terminal_fill && !claim_terminal_order(client_order_id, state, OrderStatus::Filled) {

@@ -172,7 +172,10 @@ fn subscribe_order_audit_and_equity(
                     return;
                 }
                 if ctx_fill.live_execution_enabled && ctx_fill.require_current_account().is_ok() {
-                    if risk.on_live_fill(&cache.borrow(), e) {
+                    let top = ctx_fill
+                        .current_top(e.instrument_id)
+                        .filter(|q| ctx_fill.fresh_for_valuation(q));
+                    if risk.on_live_fill_with_quote(&cache.borrow(), e, top.as_ref()) {
                         if risk.reconcile_blocking() {
                             *ctx_fill.last_reconcile_error.borrow_mut() = Some(format!(
                                 "Fill {} for {} did not match the cached position change; verifying account",

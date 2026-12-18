@@ -730,6 +730,59 @@ fn mark_revalues_all_owners_and_rejects_older_ticks() {
 }
 
 #[test]
+fn offsetting_strategies_keep_their_mark_until_both_positions_close() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.on_equity_at(1000.into(), 1);
+    let market = "BTC-USD-PERP.HYPERLIQUID";
+    let id = InstrumentId::from(market);
+    let fill = |cid, sid, side, px, reduce_only| {
+        let o = prop(cid, market, Some(sid), side, px, "1", reduce_only);
+        gate.admit(std::slice::from_ref(&o)).unwrap();
+        gate.on_order_filled(
+            &o.client_order_id,
+            id,
+            side,
+            Decimal::ONE,
+            o.price.as_decimal(),
+            true,
+        );
+    };
+    for (sid, side) in [("LONG-1", OrderSide::Buy), ("SHORT-2", OrderSide::Sell)] {
+        gate.configure(
+            RiskLimitUpdate {
+                strategy: Some(sid.into()),
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        fill(sid, sid, side, "100", false);
+    }
+    assert!(gate.has_positions());
+    assert!(!gate.on_mark(id, 111.into(), 2_000_000));
+    assert!(!gate.on_mark(id, 111.into(), 3_000_000));
+    let status = gate.status();
+    assert_eq!(status.current_equity, Some(1000.into()));
+    assert_eq!(status.per_strategy["LONG-1"].daily_pnl, 11.into());
+    assert_eq!(status.per_strategy["SHORT-2"].daily_pnl, (-11).into());
+    assert!(status.per_strategy["SHORT-2"].paused);
+    assert!(!status.per_strategy["LONG-1"].paused);
+    fill("C1", "SHORT-2", OrderSide::Buy, "111", true);
+    fill("C2", "LONG-1", OrderSide::Sell, "111", true);
+    assert!(!gate.has_positions());
+    assert!(
+        !gate
+            .inner
+            .lock()
+            .unwrap()
+            .ledger
+            .position_mark_px
+            .contains_key(&id)
+    );
+}
+
+#[test]
 fn queued_amend_rollback_preserves_newer_plan_and_original_reservation() {
     let gate = VeloRiskGuard::in_memory();
     let a = prop(

@@ -32,7 +32,7 @@ use nautilus_model::{
     data::MarkPriceUpdate,
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
     events::AccountState,
-    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, OrderStatusReport},
@@ -88,9 +88,8 @@ pub const PARAMS_GROUPING: &str = "grouping";
 /// Optional per-order market slippage map (`{ "<client_order_id>": <bps> }`) for `SubmitOrderList`.
 pub const PARAMS_ORDER_SLIPPAGE_BPS: &str = "market_order_slippage_bps_by_client_order_id";
 
-/// Optional per-order maximum outbound BUY limit price cap (`{ "<client_order_id>": "<decimal>" }`)
-/// approved by the risk gate so signed wire prices for market / stop-market / take-profit-market
-/// orders can never exceed their risk-approved exposure budget even if quotes move before signing.
+/// Approved BUY ceiling or SELL floor per market leg (`{ "<client_order_id>": "<decimal>" }`).
+/// Execution may tighten this price but must never widen it after admission.
 pub const PARAMS_ORDER_LIMIT_PRICE_CAP: &str = "velo_order_limit_price_cap";
 
 /// Optional exact decimal percentage override for trailing stop retracement (e.g. `"1.25"`).
@@ -280,6 +279,8 @@ pub struct HyperliquidExecutionGates {
 struct CorrectionState {
     active: usize,
     verify: bool,
+    overfills: HashMap<ClientOrderId, Quantity>,
+    overfills_checked: Option<u64>,
 }
 
 /// Opening permits acquired before an oversized replacement must not survive
@@ -504,12 +505,17 @@ impl HyperliquidExecutionGates {
     /// never release the opening fence, even for a single writer poll.
     pub fn confirm_account_snapshot_if_current(&self, generation: u64, revision: u64) -> bool {
         let mut state = self.corrections.lock();
-        if self.private_revision() != revision || self.connection.state().generation != generation {
+        if self.private_revision() != revision
+            || self.connection.state().generation != generation
+            || (!state.overfills.is_empty() && state.overfills_checked != Some(revision))
+        {
             return false;
         }
         *self.startup.write() = None;
         self.opening.confirm_account_snapshot(generation);
         if state.verify {
+            state.overfills.clear();
+            state.overfills_checked = None;
             state.verify = false;
             if state.active == 0 {
                 self.correction_gate
@@ -517,6 +523,56 @@ impl HyperliquidExecutionGates {
             }
         }
         true
+    }
+
+    pub(crate) fn note_overfill(&self, cid: ClientOrderId, cumulative: Quantity) {
+        let mut state = self.corrections.lock();
+        self.correction_gate.close();
+        state.verify = true;
+        state.overfills.insert(cid, cumulative);
+        state.overfills_checked = None;
+        self.request_order_verification();
+    }
+
+    /// Check actual executions before Nautilus infers any position adjustments.
+    /// A stale flat snapshot must never synthesize a counter-trade to an overfill.
+    /// Other instruments can still use ordinary reconnect reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while a reported trade or its venue position is missing.
+    pub fn check_overfilled_positions(
+        &self,
+        cache: &Cache,
+        mass: &ExecutionMassStatus,
+        revision: u64,
+    ) -> anyhow::Result<()> {
+        let mut state = self.corrections.lock();
+        if state.overfills.is_empty() {
+            return Ok(());
+        }
+        state.overfills_checked = None;
+        anyhow::ensure!(
+            self.private_revision() == revision,
+            "Stale overfill snapshot"
+        );
+        let deltas = position_deltas(cache, mass);
+        for (&cid, &quantity) in &state.overfills {
+            let order = cache.order(&cid).context("Missing overfilled order")?;
+            anyhow::ensure!(
+                order.account_id() == Some(mass.account_id)
+                    && order.instrument_id().venue == mass.venue
+                    && order.filled_qty() >= quantity,
+                "Waiting for overfill on {cid}"
+            );
+            let id = order.instrument_id();
+            anyhow::ensure!(
+                deltas.get(&id).is_none_or(Decimal::is_zero),
+                "Waiting for position {id} to reflect the overfill on {cid}"
+            );
+        }
+        state.overfills_checked = Some(revision);
+        Ok(())
     }
 
     pub(crate) fn begin_correction(&self) -> CorrectionHold {
@@ -685,7 +741,7 @@ impl HyperliquidExecutionGates {
         for (sid, created, params) in legs {
             guard.bind_strategy(&self.opening, sid.as_str(), created.as_u64())?;
             if let Some(market) = market {
-                guard = guard.bind_admission(market, params)?;
+                guard = guard.bind_admission(market, &self.opening, params)?;
             }
         }
         guard.check()?;
@@ -715,6 +771,20 @@ pub struct HyperliquidExecutionHandle {
     pub account_address: String,
     pub account_id: AccountId,
     pub environment: HyperliquidEnvironment,
+}
+
+fn position_deltas(cache: &Cache, mass: &ExecutionMassStatus) -> HashMap<InstrumentId, Decimal> {
+    let mut net = HashMap::<_, Decimal>::new();
+    for p in cache.positions_open_refs(Some(&mass.venue), None, None, Some(&mass.account_id), None)
+    {
+        *net.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
+    }
+    for (id, rows) in mass.position_reports() {
+        for row in rows {
+            *net.entry(id).or_default() -= row.signed_decimal_qty;
+        }
+    }
+    net
 }
 
 impl HyperliquidExecutionHandle {
@@ -771,16 +841,7 @@ impl HyperliquidExecutionHandle {
             orders.is_empty(),
             "Open orders missing from execution cache"
         );
-        let mut net = std::collections::HashMap::<_, Decimal>::new();
-        for p in cache.positions_open_refs(venue, None, None, account, None) {
-            *net.entry(p.instrument_id).or_default() += p.signed_decimal_qty();
-        }
-        for (id, rows) in mass.position_reports() {
-            for row in rows {
-                *net.entry(id).or_default() -= row.signed_decimal_qty;
-            }
-        }
-        for (id, delta) in net {
+        for (id, delta) in position_deltas(cache, mass) {
             if !delta.is_zero() {
                 let instrument = cache
                     .instrument(&id)

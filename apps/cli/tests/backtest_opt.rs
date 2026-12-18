@@ -53,7 +53,8 @@ export default VeloStrategy({
     entered = true;
     const b = ctx.params.bias as number;
     if (b > 0) {
-      void ctx.trade.market({ side: "BUY", amount: (b * 0.01).toFixed(5) });
+      // The validation window opens at 120.5 and the next ask is 123.5.
+      void ctx.trade.market({ side: "BUY", amount: (b * 0.01).toFixed(5), slippage_bps: 250 });
     } else if (b < 0) {
       void ctx.trade.market({ side: "SELL", amount: (Math.abs(b) * 0.01).toFixed(5) });
     }
@@ -277,7 +278,7 @@ export default VeloStrategy({
     if (entered) return;
     entered = true;
     const amt = ctx.params.mode === "good_high" ? "0.03000" : "0.01000";
-    void ctx.trade.market({ side: "BUY", amount: amt });
+    void ctx.trade.market({ side: "BUY", amount: amt, slippage_bps: 250 });
   },
 });
 "#,
@@ -470,7 +471,7 @@ export default VeloStrategy({{
     if (entered) return;
     entered = true;
     const b = ctx.params.bias as number;
-    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5) }});
+    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5), slippage_bps: 250 }});
   }},
 }});
 "#
@@ -600,7 +601,7 @@ export default VeloStrategy({{
     }}
     if (entered) return;
     entered = true;
-    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5) }});
+    void ctx.trade.market({{ side: "BUY", amount: (b * 0.01).toFixed(5), slippage_bps: 250 }});
   }},
 }});
 "#

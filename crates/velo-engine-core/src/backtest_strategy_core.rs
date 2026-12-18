@@ -4,15 +4,15 @@
 use std::{collections::VecDeque, fmt, sync::Arc};
 
 use nautilus_common::cache::Cache;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     accounts::Account,
     data::QuoteTick,
-    enums::{OrderSide, PositionSide, PriceType},
+    enums::{OrderSide, OrderType, PositionSide, PriceType, TimeInForce},
     events::{AccountState, OrderDenied, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny},
+    orders::{LimitOrder, Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Price, Quantity},
 };
@@ -34,6 +34,7 @@ use crate::{
         capture_book_snapshot,
     },
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
+    params::approved_order_price,
     risk_guard::OrderBookFreshness,
     role_gate::RoleGate,
 };
@@ -528,31 +529,65 @@ fn plan_backtest_trades_for_inputs(
         }
         PlannedStrategyTrade::Submit(sub) => match *sub {
             PlannedSubmission::Single {
-                order,
+                mut order,
                 params,
                 risk,
-            } => Ok(vec![BufferedStrategyCommand::SubmitOrder {
-                position_id: order.is_reduce_only().then_some(position_id).flatten(),
-                order,
-                params,
-                risk,
-            }]),
+            } => {
+                apply_replay_market_limit(&mut order, params.as_ref(), instrument)?;
+                Ok(vec![BufferedStrategyCommand::SubmitOrder {
+                    position_id: order.is_reduce_only().then_some(position_id).flatten(),
+                    order,
+                    params,
+                    risk,
+                }])
+            }
             PlannedSubmission::List {
-                orders,
+                mut orders,
                 params,
                 risk,
-            } => Ok(vec![BufferedStrategyCommand::SubmitOrderList {
-                position_id: orders
-                    .iter()
-                    .any(|o| o.is_reduce_only() && o.parent_order_id().is_none())
-                    .then_some(position_id)
-                    .flatten(),
-                orders,
-                params,
-                risk,
-            }]),
+            } => {
+                for order in &mut orders {
+                    apply_replay_market_limit(order, params.as_ref(), instrument)?;
+                }
+                Ok(vec![BufferedStrategyCommand::SubmitOrderList {
+                    position_id: orders
+                        .iter()
+                        .any(|o| o.is_reduce_only() && o.parent_order_id().is_none())
+                        .then_some(position_id)
+                        .flatten(),
+                    orders,
+                    params,
+                    risk,
+                }])
+            }
         },
     }
+}
+
+/// The simulated exchange forwards orders without submission params to the
+/// matcher. Encode each approved boundary as the same IOC limit used on wire.
+fn apply_replay_market_limit(
+    order: &mut OrderAny,
+    params: Option<&Params>,
+    instrument: &InstrumentAny,
+) -> Result<(), CommandError> {
+    if !matches!(order, OrderAny::Market(_)) {
+        return Ok(());
+    }
+    let mut init = order.init_event().clone();
+    let bound = approved_order_price(params, init.client_order_id.as_str())
+        .ok_or_else(|| CommandError::new("invalid_input", "Missing market order price bound"))?;
+    init.price = Some(
+        Price::from_decimal_dp(bound, instrument.price_precision())
+            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?,
+    );
+    init.order_type = OrderType::Limit;
+    init.time_in_force = TimeInForce::Ioc;
+    *order = OrderAny::Limit(
+        LimitOrder::try_from(init)
+            .map_err(|e| CommandError::new("invalid_input", e.to_string()))?,
+    );
+    Ok(())
 }
 
 fn resolve_amendment(
@@ -962,6 +997,59 @@ mod tests {
     };
 
     #[test]
+    fn sell_market_bracket_keeps_its_floor_and_native_contingencies() {
+        let inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let id = inst.id();
+        let mut cache = Cache::default();
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                Price::from("50000.00"),
+                Price::from("50001.00"),
+                Quantity::from("1.0000"),
+                Quantity::from("1.0000"),
+                10.into(),
+                10.into(),
+            ))
+            .unwrap();
+        let trade = StrategyTrade::Market {
+            instrument_id: id,
+            side: OrderSide::Sell,
+            amount: "0.01".into(),
+            slippage_bps: Some(1),
+            sl: Some("51000".into()),
+            tp: Some("49000".into()),
+            reduce_only: false,
+            ttl_ms: None,
+            client_order_id: Some("SELL-1".into()),
+        };
+        let BufferedStrategyCommand::SubmitOrderList { orders, risk, .. } = plan_backtest_trade(
+            StrategyId::from("VELO-TEST-1"),
+            &inst,
+            trade,
+            Some(&cache),
+            10,
+        )
+        .unwrap() else {
+            panic!("expected a market bracket");
+        };
+        assert_eq!(orders.len(), 3);
+        let entry = &orders[0];
+        assert_eq!(entry.order_type(), OrderType::Limit);
+        assert_eq!(entry.time_in_force(), TimeInForce::Ioc);
+        assert_eq!(entry.price(), Some(Price::from("49995.00")));
+        assert_eq!(entry.client_order_id(), ClientOrderId::from("SELL-1"));
+        assert!(!risk[0].is_resting_limit);
+        assert_eq!(risk[0].price, Price::from("50000.00"));
+        for child in &orders[1..] {
+            assert_eq!(child.parent_order_id(), Some(entry.client_order_id()));
+            assert_eq!(child.order_list_id(), entry.order_list_id());
+            assert!(child.is_reduce_only());
+            assert!(child.trigger_price().is_some());
+        }
+    }
+
+    #[test]
     fn history_uses_only_the_selected_visible_execution_price() {
         let inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
         let id = inst.id();
@@ -1022,10 +1110,12 @@ mod tests {
         assert_eq!(plan(12).1.len(), 1);
         let (commands, denials) = plan(13);
         assert!(denials.is_empty());
-        let [BufferedStrategyCommand::SubmitOrder { risk, .. }] = commands.as_slice() else {
+        let [BufferedStrategyCommand::SubmitOrder { order, risk, .. }] = commands.as_slice() else {
             panic!("expected a single market order");
         };
         assert_eq!(risk[0].price, close);
+        assert_eq!(order.price(), Some(Price::from("100.50")));
+        assert_eq!(order.time_in_force(), TimeInForce::Ioc);
         let query = StrategyQuery::Quote { instrument_id: id };
         assert_eq!(
             core.answer_query(query, Some(&cache)).unwrap_err().code,

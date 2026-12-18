@@ -153,6 +153,15 @@ impl LiveNodeContext {
         Ok(quote)
     }
 
+    pub(super) fn fresh_for_valuation(&self, quote: &QuoteTick) -> bool {
+        let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+        quote.ts_event.as_u64() <= now
+            && self
+                .risk_gate
+                .price_freshness_budget()
+                .is_none_or(|b| quote_is_fresh(quote, now, b))
+    }
+
     /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
         let cached = self.current_top(instrument.id());
@@ -175,6 +184,15 @@ impl LiveNodeContext {
             return Ok(newer);
         }
         let _ = self.cache.borrow_mut().add_quote(quote);
+        // REST bypasses the market-data bus. Apply its winning snapshot
+        // before returning to either order or amendment admission.
+        if self.live_execution_enabled
+            && quote.instrument_id == instrument.id()
+            && self.fresh_for_valuation(&quote)
+            && self.risk_gate.on_quote(&quote)
+        {
+            self.risk_gate.sync_to_risk_engine(&self.risk_engine);
+        }
         Ok(quote)
     }
 

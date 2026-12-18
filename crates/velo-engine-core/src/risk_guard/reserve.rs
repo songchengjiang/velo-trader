@@ -6,7 +6,8 @@ pub(super) struct OpenOrderReserve {
     pub(super) market_open_notional: HashMap<InstrumentId, Decimal>,
     pub(super) strategy_open_notional: HashMap<StrategyId, Decimal>,
     pub(super) strategy_open_orders: HashMap<StrategyId, usize>,
-    reductions: HashMap<(StrategyId, InstrumentId), HashSet<ClientOrderId>>,
+    // Index both kinds of order, keeping the no-reductions check constant-time.
+    strategy_orders: HashMap<(StrategyId, InstrumentId, bool), HashSet<ClientOrderId>>,
     pub(super) total_open_notional: Decimal,
     pub(super) open_orders_count: usize,
     pub(super) resting_bids: HashMap<InstrumentId, BTreeMap<Price, usize>>,
@@ -15,11 +16,9 @@ pub(super) struct OpenOrderReserve {
 impl OpenOrderReserve {
     pub(super) fn insert_open_order(&mut self, cid: ClientOrderId, entry: OpenOrderEntry) {
         self.remove_open_order(&cid);
-        if entry.reduce_only
-            && let Some(sid) = entry.strategy_id
-        {
-            self.reductions
-                .entry((sid, entry.instrument_id))
+        if let Some(sid) = entry.strategy_id {
+            self.strategy_orders
+                .entry((sid, entry.instrument_id, entry.reduce_only))
                 .or_default()
                 .insert(cid);
         }
@@ -58,14 +57,12 @@ impl OpenOrderReserve {
 
     pub(super) fn remove_open_order(&mut self, cid: &ClientOrderId) -> Option<OpenOrderEntry> {
         let entry = self.open_order_notional.remove(cid)?;
-        if entry.reduce_only
-            && let Some(sid) = entry.strategy_id
-        {
-            let key = (sid, entry.instrument_id);
-            if let Some(ids) = self.reductions.get_mut(&key) {
+        if let Some(sid) = entry.strategy_id {
+            let key = (sid, entry.instrument_id, entry.reduce_only);
+            if let Some(ids) = self.strategy_orders.get_mut(&key) {
                 ids.remove(cid);
                 if ids.is_empty() {
-                    self.reductions.remove(&key);
+                    self.strategy_orders.remove(&key);
                 }
             }
         }
@@ -120,6 +117,14 @@ impl OpenOrderReserve {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PositionLeg {
+    replacing: Option<ClientOrderId>,
+    side: OrderSide,
+    quantity: Decimal,
+    reduce_only: bool,
+}
+
 impl VeloRiskGuard {
     pub fn strategy_exit_position(
         &self,
@@ -129,11 +134,16 @@ impl VeloRiskGuard {
         account: Option<&AccountId>,
         orders: &[OrderAny],
     ) -> Result<Option<PositionId>, CommandError> {
-        let exits = orders
+        let legs = orders
             .iter()
-            .filter(|o| o.is_reduce_only() && o.parent_order_id().is_none())
-            .map(|o| (None, o.order_side(), o.quantity().as_decimal()));
-        self.check_strategy_reductions(cache, sid, id, account, exits)
+            .filter(|o| o.parent_order_id().is_none())
+            .map(|o| PositionLeg {
+                replacing: None,
+                side: o.order_side(),
+                quantity: o.quantity().as_decimal(),
+                reduce_only: o.is_reduce_only(),
+            });
+        self.check_strategy_reductions(cache, sid, id, account, legs)
     }
 
     pub fn check_strategy_amendments(
@@ -144,7 +154,7 @@ impl VeloRiskGuard {
         account: Option<&AccountId>,
         legs: &[(ClientOrderId, Option<Price>, Option<Decimal>)],
     ) -> Result<(), CommandError> {
-        let mut exits = Vec::new();
+        let mut changes = Vec::with_capacity(legs.len());
         for &(cid, _, qty) in legs {
             let order = cache
                 .order(&cid)
@@ -158,15 +168,14 @@ impl VeloRiskGuard {
                     "Order outside the strategy binding",
                 ));
             }
-            if order.is_reduce_only() {
-                exits.push((
-                    Some(cid),
-                    order.order_side(),
-                    qty.unwrap_or_else(|| order.leaves_qty().as_decimal()),
-                ));
-            }
+            changes.push(PositionLeg {
+                replacing: Some(cid),
+                side: order.order_side(),
+                quantity: qty.unwrap_or_else(|| order.leaves_qty().as_decimal()),
+                reduce_only: order.is_reduce_only(),
+            });
         }
-        self.check_strategy_reductions(cache, sid, id, account, exits.into_iter())
+        self.check_strategy_reductions(cache, sid, id, account, changes.iter().copied())
             .map(|_| ())
     }
 
@@ -178,11 +187,34 @@ impl VeloRiskGuard {
         sid: StrategyId,
         id: InstrumentId,
         account: Option<&AccountId>,
-        mut exits: impl Iterator<Item = (Option<ClientOrderId>, OrderSide, Decimal)>,
+        legs: impl Iterator<Item = PositionLeg> + Clone,
     ) -> Result<Option<PositionId>, CommandError> {
-        let Some(first) = exits.next() else {
-            return Ok(None);
+        let inner = self.inner.lock().unwrap();
+        let reserve = &inner.ledger.reserve;
+        let pending = |reduce_only| {
+            reserve
+                .strategy_orders
+                .get(&(sid, id, reduce_only))
+                .into_iter()
+                .flatten()
         };
+        let independent = |cid| {
+            cache
+                .order(cid)
+                .is_none_or(|o| o.parent_order_id().is_none())
+        };
+        let has_exit = legs.clone().any(|l| l.reduce_only);
+        // A new ordinary order also competes with an earlier pending exit.
+        if !has_exit
+            && !pending(true).any(|cid| {
+                independent(cid)
+                    && legs
+                        .clone()
+                        .any(|l| l.side == reserve.open_order_notional[cid].side)
+            })
+        {
+            return Ok(None);
+        }
         let positions = cache.positions_open_refs(None, Some(&id), Some(&sid), account, None);
         let [pos] = positions.as_slice() else {
             return Err(rerr(
@@ -198,12 +230,16 @@ impl VeloRiskGuard {
         let held = Some((side, pos.quantity.as_decimal()));
         let mut replacing = HashMap::new();
         let mut requested = Decimal::ZERO;
-        for (cid, exit_side, qty) in std::iter::once(first).chain(exits) {
+        for leg in legs {
+            if !leg.reduce_only && leg.side == side {
+                continue;
+            }
+            let qty = leg.quantity;
             crate::order_planner::OrderPlanner::validate_strategy_reductions(
                 held,
-                [(exit_side, qty)],
+                [(leg.side, qty)],
             )?;
-            if let Some(cid) = cid {
+            if let Some(cid) = leg.replacing {
                 let order = cache
                     .order(&cid)
                     .ok_or_else(|| rerr("order_not_found", "Unknown order"))?;
@@ -224,16 +260,12 @@ impl VeloRiskGuard {
             }
             requested += qty;
         }
+        let position_id = has_exit.then_some(pos.id);
         if requested.is_zero() {
-            return Ok(Some(pos.id));
+            return Ok(position_id);
         }
-        let inner = self.inner.lock().unwrap();
-        let reserve = &inner.ledger.reserve;
-        for cid in reserve.reductions.get(&(sid, id)).into_iter().flatten() {
-            if cache
-                .order(cid)
-                .is_some_and(|o| o.parent_order_id().is_some())
-            {
+        for cid in pending(true).chain(pending(false)) {
+            if !independent(cid) {
                 continue;
             }
             let prior = &reserve.open_order_notional[cid];
@@ -253,9 +285,9 @@ impl VeloRiskGuard {
         if requested > pos.quantity.as_decimal() {
             return Err(rerr(
                 "invalid_input",
-                "Combined reduce-only orders exceed the strategy position",
+                "Combined orders competing with reduce-only exits exceed the strategy position",
             ));
         }
-        Ok(Some(pos.id))
+        Ok(position_id)
     }
 }
