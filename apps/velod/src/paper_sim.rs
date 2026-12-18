@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,7 +51,9 @@ use nautilus_model::{
         OrderSide, PriceType, RecordFlag,
     },
     events::{AccountState, OrderCancelDenied, OrderDenied, OrderEventAny, OrderModifyDenied},
-    identifiers::{AccountId, ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
+    identifiers::{
+        AccountId, ClientId, InstrumentId, StrategyId, Symbol, TradeId, TraderId, Venue,
+    },
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::Order,
@@ -186,21 +188,29 @@ impl OpeningGate for PaperOpenings {
 }
 
 impl PaperOpenings {
-    fn generations(&self, command: &TradingCommand) -> Option<(u64, u64)> {
-        // Preserve native list atomicity. Pure reductions and cancels have
-        // no opening permission to invalidate.
-        let sid = match command {
-            TradingCommand::SubmitOrder(c) if !c.order_init.reduce_only => c.strategy_id,
+    fn opening_owner(command: &TradingCommand) -> Option<StrategyId> {
+        // Preserve native list atomicity. Amendments are checked separately
+        // for each child. Pure reductions and cancels need no opening gate.
+        match command {
+            TradingCommand::SubmitOrder(c) if !c.order_init.reduce_only => Some(c.strategy_id),
             TradingCommand::SubmitOrderList(c) if c.order_inits.iter().any(|o| !o.reduce_only) => {
-                c.strategy_id
+                Some(c.strategy_id)
             }
-            _ => return Some((0, 0)),
-        };
+            _ => None,
+        }
+    }
+
+    fn generations(&self, command: &TradingCommand) -> Option<(u64, u64)> {
+        Self::opening_owner(command).map_or(Some((0, 0)), |owner| {
+            self.for_owner(owner, command.ts_init())
+        })
+    }
+
+    fn for_owner(&self, sid: StrategyId, created: UnixNanos) -> Option<(u64, u64)> {
         let generation = |gate: &OrderGate| {
             let state = gate.state();
             // Also cover commands still in Nautilus's queue during a halt.
-            (state.ready
-                && (state.generation == 0 || command.ts_init().as_u64() >= state.opened_ns))
+            (state.ready && (state.generation == 0 || created.as_u64() >= state.opened_ns))
                 .then_some(state.generation)
         };
         let account = generation(&self.account)?;
@@ -210,9 +220,85 @@ impl PaperOpenings {
     }
 }
 
+// A strategy fault revokes the callback epoch, independently of risk pauses.
+// Attach once through the local node bus. Only that Paper account's active
+// strategies occupy the map. Already queued commands retain their own stamp.
+type Runs = Rc<RefCell<HashMap<StrategyId, Rc<RunEpoch>>>>;
+
+struct RunEpoch {
+    generation: u64,
+    current: Arc<AtomicU64>,
+    started: UnixNanos,
+}
+
+struct RunRequest {
+    cache: Rc<RefCell<Cache>>,
+    response: RefCell<Option<Runs>>,
+}
+
+/// Kept by the strategy host for the lifetime of one Paper run.
+pub struct PaperRun {
+    strategy: StrategyId,
+    epoch: Rc<RunEpoch>,
+    runs: Runs,
+}
+
+impl PaperRun {
+    pub fn bind(
+        ctx: &crate::live_host::LiveNodeContext,
+        strategy: StrategyId,
+        generation: u64,
+        current: Arc<AtomicU64>,
+    ) -> Result<Self, CommandError> {
+        let request = RunRequest {
+            cache: ctx.node.cache.clone(),
+            response: RefCell::default(),
+        };
+        msgbus::send_any(
+            format!("velo.paper.runs.{}", ctx.account_id).into(),
+            &request,
+        );
+        let runs = request.response.into_inner().ok_or_else(|| {
+            CommandError::new("paper_unavailable", "Paper strategy run gate unavailable")
+        })?;
+        let epoch = Rc::new(RunEpoch {
+            generation,
+            current,
+            started: get_atomic_clock_realtime().get_time_ns(),
+        });
+        runs.borrow_mut().insert(strategy, epoch.clone());
+        Ok(Self {
+            strategy,
+            epoch,
+            runs,
+        })
+    }
+}
+
+impl Drop for PaperRun {
+    fn drop(&mut self) {
+        let mut runs = self.runs.borrow_mut();
+        if runs
+            .get(&self.strategy)
+            .is_some_and(|e| Rc::ptr_eq(e, &self.epoch))
+        {
+            runs.remove(&self.strategy);
+        }
+    }
+}
+
+struct AmendStamp {
+    owner: StrategyId,
+    increases: bool,
+    generations: Option<(u64, u64)>,
+    run: Option<Rc<RunEpoch>>,
+}
+
 struct PaperCommand {
     command: TradingCommand,
     generations: Option<(u64, u64)>,
+    run: Option<Rc<RunEpoch>>,
+    amendments: Vec<AmendStamp>,
     delay_ms: u64,
     quote: Option<QuoteTick>,
 }
@@ -233,6 +319,7 @@ struct PaperSimState {
     stopping: Rc<Cell<bool>>,
     risk_gate: VeloRiskGuard,
     openings: Arc<PaperOpenings>,
+    runs: Runs,
     report_failure_logged: Rc<Cell<bool>>,
     host_error: Rc<RefCell<Option<String>>>,
     overflows: Rc<Cell<u64>>,
@@ -289,6 +376,7 @@ impl PaperSimState {
             stopping: Rc::default(),
             risk_gate,
             openings,
+            runs: Rc::default(),
             report_failure_logged: Rc::default(),
             host_error: Rc::default(),
             overflows: Rc::default(),
@@ -475,6 +563,58 @@ impl PaperSimState {
         self.ready.notify_one();
     }
 
+    fn amendment_risk(&self, cmd: &ModifyOrder) -> (StrategyId, bool) {
+        let cache = self.cache.borrow();
+        let Some(order) = cache.order_ref(&cmd.client_order_id) else {
+            return (cmd.strategy_id, true);
+        };
+        let owner = order.strategy_id();
+        if order.is_reduce_only() {
+            return (owner, false);
+        }
+        // Nautilus sends total quantity. Use confirmed leaves, not the
+        // reservation inflated by this or another pending amendment.
+        let leaves = order.leaves_qty().as_decimal();
+        let next = cmd
+            .quantity
+            .map_or(leaves, |q| q.as_decimal() - order.filled_qty().as_decimal());
+        let increases = next > leaves
+            || order
+                .price()
+                .or_else(|| order.trigger_price())
+                .is_none_or(|px| {
+                    let price = cmd.price.or(cmd.trigger_price).unwrap_or(px);
+                    next * price.as_decimal() > leaves * px.as_decimal()
+                });
+        (owner, increases)
+    }
+
+    fn stamp_amend(&self, cmd: &ModifyOrder) -> AmendStamp {
+        let (owner, increases) = self.amendment_risk(cmd);
+        AmendStamp {
+            owner,
+            increases,
+            generations: self.openings.for_owner(owner, cmd.ts_init),
+            run: self.runs.borrow().get(&owner).cloned(),
+        }
+    }
+
+    fn valid_amend(&self, cmd: &ModifyOrder, stamp: &AmendStamp) -> bool {
+        // An earlier FIFO update may have shrunk the confirmed order.
+        let (owner, increases) = self.amendment_risk(cmd);
+        owner == stamp.owner
+            && ((!stamp.increases && !increases)
+                || (stamp.generations.is_some()
+                    && stamp.generations == self.openings.for_owner(owner, cmd.ts_init)
+                    && Self::run_current(stamp.run.as_deref(), cmd.ts_init)))
+    }
+
+    fn run_current(run: Option<&RunEpoch>, created: UnixNanos) -> bool {
+        run.is_none_or(|r| {
+            created >= r.started && r.current.load(Ordering::Acquire) == r.generation
+        })
+    }
+
     fn queue_command(&self, command: TradingCommand, delay_ms: u64) -> anyhow::Result<()> {
         if delay_ms != 0 && self.arrivals.borrow().len() >= PAPER_QUEUE_CAPACITY {
             self.overflow("arrival table");
@@ -483,9 +623,20 @@ impl PaperSimState {
         // already be newer than the earlier events still waiting in the FIFO.
         let quote = self.cache.borrow().quote(&command.instrument_id()).copied();
         let generations = self.openings.generations(&command);
+        let run = PaperOpenings::opening_owner(&command)
+            .and_then(|sid| self.runs.borrow().get(&sid).cloned());
+        let amendments = match &command {
+            TradingCommand::ModifyOrder(c) => vec![self.stamp_amend(c)],
+            TradingCommand::ModifyOrders(c) => {
+                c.modifies.iter().map(|m| self.stamp_amend(m)).collect()
+            }
+            _ => Vec::new(),
+        };
         self.enqueue(PaperEvent::Command(Box::new(PaperCommand {
             command,
             generations,
+            run,
+            amendments,
             delay_ms,
             quote,
         })));
@@ -546,6 +697,8 @@ impl PaperSimState {
         let PaperCommand {
             command,
             generations,
+            run,
+            amendments,
             delay_ms,
             quote,
         } = queued;
@@ -586,13 +739,34 @@ impl PaperSimState {
         }
         // Clock advancement and quote processing may themselves close a gate.
         // The unsent guard denies every child without faulting the consumer.
-        if generations.is_none()
+        if !Self::run_current(run.as_deref(), sent)
+            || generations.is_none()
             || generations
                 != self
                     .openings
                     .generations(pending.1.as_ref().expect("unsent Paper command"))
         {
             return Ok(());
+        }
+        match pending.1.as_mut().expect("unsent Paper command") {
+            TradingCommand::ModifyOrder(cmd) if !self.valid_amend(cmd, &amendments[0]) => {
+                return Ok(());
+            }
+            TradingCommand::ModifyOrders(batch) => {
+                let mut stamps = amendments.iter();
+                batch.modifies.retain(|cmd| {
+                    if self.valid_amend(cmd, stamps.next().expect("one stamp per amendment")) {
+                        true
+                    } else {
+                        self.reject_unsent(&TradingCommand::ModifyOrder(cmd.clone()), true);
+                        false
+                    }
+                });
+                if batch.modifies.is_empty() {
+                    return Ok(());
+                }
+            }
+            _ => {}
         }
         self.schedule_arrival(sent, delay_ms);
         // Crossing this line transfers ownership to the native exchange.
@@ -1066,6 +1240,16 @@ impl ExecutionClient for LiveSimulatedPaperClient {
             self.consumer = Some(self.sim.spawn_consumer());
         }
         if !self.quote_subscription_active {
+            let runs = self.sim.runs.clone();
+            let cache = self.sim.cache.clone();
+            msgbus::register_any(
+                format!("velo.paper.runs.{}", self.account_id).into(),
+                msgbus::ShareableMessageHandler::from_typed(move |request: &RunRequest| {
+                    if Rc::ptr_eq(&request.cache, &cache) {
+                        request.response.replace(Some(runs.clone()));
+                    }
+                }),
+            );
             let sim = self.sim.clone();
             let pattern = MStr::<Pattern>::from(format!("data.quotes.{}.*", self.venue));
             let handler = TypedHandler::from(move |quote: &QuoteTick| {
@@ -1727,7 +1911,15 @@ mod tests {
         cid: &str,
         now: UnixNanos,
     ) -> SubmitOrder {
-        let p = proposal(cid);
+        limit_plan(cache, trader, &proposal(cid), now)
+    }
+
+    fn limit_plan(
+        cache: &Rc<RefCell<Cache>>,
+        trader: TraderId,
+        p: &ProposedRiskOrder,
+        now: UnixNanos,
+    ) -> SubmitOrder {
         let order = OrderAny::Limit(LimitOrder::new(
             trader,
             p.strategy_id.unwrap(),
@@ -1739,7 +1931,7 @@ mod tests {
             TimeInForce::Gtc,
             None,
             false,
-            false,
+            p.reduce_only,
             false,
             None,
             None,
@@ -1977,21 +2169,13 @@ mod tests {
         assert_eq!(status(), expected, "{cid}");
     }
 
-    async fn nuke_queued_openings(ctx: LiveNodeContext, resume: bool) {
+    async fn freeze_queued_openings(ctx: LiveNodeContext, resume: bool, nuke: bool) {
         use nautilus_model::{identifiers::OrderListId, orders::OrderList};
         use velo_command::protocol::NukeTaskState;
         let gate = ctx.risk_gate();
         let now = get_atomic_clock_realtime().get_time_ns();
         let ids = ["SINGLE", "LIST-A", "LIST-B"];
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let observed = events.clone();
-        msgbus::subscribe_order_events(
-            "events.order.*".into(),
-            TypedHandler::from(move |ev: &OrderEventAny| {
-                observed.borrow_mut().push(ev.clone());
-            }),
-            None,
-        );
+        let events = observe_orders();
         let [single, a, b] = ids.map(|id| limit(&ctx.node.cache, ctx.trader_id, id, now));
         let list = SubmitOrderList::new(
             ctx.trader_id,
@@ -2034,15 +2218,26 @@ mod tests {
                 OrderStatus::Initialized
             );
         }
-        let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
-            .await
-            .unwrap();
-        assert_eq!(report.state, NukeTaskState::CompletedLatched);
-        assert!(gate.is_paused());
-        assert!(events.borrow().is_empty());
-        if resume {
-            // No yield between halt and reopening: the worker only sees the new generation.
+        if nuke {
+            let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
+                .await
+                .unwrap();
+            assert_eq!(report.state, NukeTaskState::CompletedLatched);
+            assert!(gate.is_paused());
+            assert!(events.borrow().is_empty());
+            if resume {
+                // An emergency latch can only be cleared by the host's resume protocol.
+                ctx.execute_manual_command(&velo_command::command::Command::Resume, None)
+                    .await
+                    .unwrap();
+                assert!(!gate.is_paused());
+            }
+        } else {
+            // No yield: the consumer sees an open gate with a different generation.
+            gate.set_paused_in_memory(true, Some(&ctx.node.risk_engine));
             gate.set_paused_in_memory(false, Some(&ctx.node.risk_engine));
+            assert!(!gate.is_paused());
+            assert!(events.borrow().is_empty());
         }
         for cid in ids.map(ClientOrderId::from) {
             wait_for_order(&ctx, cid, OrderStatus::Denied).await;
@@ -2083,12 +2278,17 @@ mod tests {
 
     #[test]
     fn paper_nuke_denies_queued_single_and_list_before_submitted() {
-        paper_host_case(|ctx| nuke_queued_openings(ctx, false));
+        paper_host_case(|ctx| freeze_queued_openings(ctx, false, true));
     }
 
     #[test]
     fn paper_nuke_immediate_resume_only_permits_new_openings() {
-        paper_host_case(|ctx| nuke_queued_openings(ctx, true));
+        paper_host_case(|ctx| freeze_queued_openings(ctx, true, true));
+    }
+
+    #[test]
+    fn paper_same_turn_pause_and_reopen_invalidates_single_and_list() {
+        paper_host_case(|ctx| freeze_queued_openings(ctx, true, false));
     }
 
     #[test]
@@ -2147,6 +2347,347 @@ mod tests {
         assert!(sim.openings.generations(&peer).is_none());
         assert_eq!(sim.openings.generations(&reduce), Some(reduction));
         assert_eq!(sim.openings.generations(&cancel), Some(cancellation));
+    }
+
+    async fn resting_at(ctx: &LiveNodeContext, id: &str, owner: StrategyId) -> SubmitOrder {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let p = ProposedRiskOrder {
+            price: Price::from("49999.0"),
+            strategy_id: Some(owner),
+            ..proposal(id)
+        };
+        let order = limit_plan(&ctx.node.cache, ctx.trader_id, &p, now);
+        let q = FixtureDataClient::fixture_quote(order.instrument_id, 0.0, now);
+        ctx.node.cache.borrow_mut().add_quote(q).unwrap();
+        publish_quotes(q, 1);
+        ctx.risk_gate().admit(&[p]).unwrap();
+        ctx.node
+            .exec_engine
+            .borrow()
+            .execute(TradingCommand::SubmitOrder(order.clone()));
+        wait_for_order(ctx, order.client_order_id, OrderStatus::Accepted).await;
+        order
+    }
+
+    fn observe_orders() -> Rc<RefCell<Vec<OrderEventAny>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |ev: &OrderEventAny| observed.borrow_mut().push(ev.clone())),
+            None,
+        );
+        events
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Freeze {
+        None,
+        Halt,
+        Reopen,
+        Strategy,
+        Nuke,
+    }
+
+    async fn queued_amend(ctx: LiveNodeContext, freeze: Freeze) {
+        use velo_command::command::Command;
+        let order = resting_at(&ctx, "REST", StrategyId::from("PROBE-001")).await;
+        let cid = order.client_order_id;
+        let risk = ctx.risk_gate();
+        assert_eq!(risk.status().total_open_notional, Decimal::new(49999, 2));
+        let events = observe_orders();
+        let id = Rc::new(Cell::new(None));
+        let captured = id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queued = RefCell::new(Some(tx));
+        let host = ctx.clone();
+        msgbus::register_trading_command_endpoint(
+            msgbus::MessagingSwitchboard::exec_engine_execute(),
+            msgbus::TypedIntoHandler::from(move |cmd: TradingCommand| {
+                if let TradingCommand::ModifyOrder(m) = &cmd {
+                    captured.set(Some(m.command_id));
+                    let q = FixtureDataClient::fixture_quote(m.instrument_id, 0.0, m.ts_init);
+                    publish_quotes(q, 1024);
+                    host.node.exec_engine.borrow().execute(cmd);
+                    let gate = host.risk_gate();
+                    assert_eq!(gate.status().total_open_notional, Decimal::new(50002, 2));
+                    match freeze {
+                        Freeze::Halt => {
+                            // The operator's persistence thread can complete before Paper
+                            // gets another turn on the LocalSet.
+                            futures::executor::block_on(
+                                host.execute_manual_command(&Command::Halt, None),
+                            )
+                            .unwrap();
+                            assert!(gate.is_paused());
+                        }
+                        Freeze::Reopen => {
+                            gate.set_paused_in_memory(true, None);
+                            gate.set_paused_in_memory(false, None);
+                        }
+                        Freeze::Strategy => {
+                            gate.set_strategy_paused(order.strategy_id.as_str(), true)
+                                .unwrap();
+                            gate.set_strategy_paused(order.strategy_id.as_str(), false)
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    queued.borrow_mut().take().unwrap().send(()).unwrap();
+                } else {
+                    host.node.exec_engine.borrow().execute(cmd);
+                }
+            }),
+        );
+        let amend = Command::Amend {
+            order_id: cid.to_string(),
+            price: Some(Decimal::from(50002)),
+            amount: None,
+            symbol: None,
+        };
+        let (receipt, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(ctx.execute_manual_command(&amend, None), async {
+                rx.await.unwrap();
+                if freeze == Freeze::Nuke {
+                    let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        report.state,
+                        velo_command::protocol::NukeTaskState::CompletedLatched
+                    );
+                }
+            })
+        })
+        .await
+        .unwrap();
+        if freeze == Freeze::None {
+            receipt.unwrap();
+            wait_for_order(&ctx, cid, OrderStatus::Filled).await;
+            assert!(
+                events
+                    .borrow()
+                    .iter()
+                    .any(|e| matches!(e, OrderEventAny::Updated(_)))
+            );
+            return;
+        }
+        assert_eq!(receipt.unwrap_err().code, "amend_rejected", "{freeze:?}");
+        let events = events.borrow();
+        let denials = events
+            .iter()
+            .filter_map(|e| match e {
+                OrderEventAny::ModifyDenied(d) => Some((d.client_order_id, d.causation_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(denials, [(cid, Some(id.get().unwrap()))]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, OrderEventAny::Updated(_) | OrderEventAny::Filled(_)))
+        );
+        let cache = ctx.node.cache.borrow();
+        let original = cache.order_ref(&cid).unwrap();
+        assert!(original.filled_qty().is_zero());
+        assert_eq!(original.price(), Some(Price::from("49999.0")));
+        if freeze == Freeze::Nuke {
+            assert_eq!(original.status(), OrderStatus::Canceled);
+            assert_eq!(risk.status().total_open_notional, Decimal::ZERO);
+        } else {
+            assert_eq!(original.status(), OrderStatus::Accepted);
+            assert_eq!(risk.status().total_open_notional, Decimal::new(49999, 2));
+        }
+    }
+
+    #[test]
+    fn paper_amend_halt_blocks_queued_risk_increase() {
+        paper_host_case(|ctx| queued_amend(ctx, Freeze::Halt));
+    }
+
+    #[test]
+    fn paper_amend_permitted_update_crosses_the_book() {
+        paper_host_case(|ctx| queued_amend(ctx, Freeze::None));
+    }
+
+    #[test]
+    fn paper_amend_cannot_survive_reopen_strategy_freeze_or_nuke() {
+        for freeze in [Freeze::Reopen, Freeze::Strategy, Freeze::Nuke] {
+            paper_host_case(move |ctx| queued_amend(ctx, freeze));
+        }
+    }
+
+    fn amend_to(order: &SubmitOrder, price: &str) -> ModifyOrder {
+        ModifyOrder::new(
+            order.trader_id,
+            None,
+            order.strategy_id,
+            order.instrument_id,
+            order.client_order_id,
+            None,
+            None,
+            Some(Price::from(price)),
+            None,
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn paper_amend_mixed_batch_fences_only_stale_increases_by_child_owner_and_uuid() {
+        paper_host_case(|ctx| async move {
+            let owner = StrategyId::from("PROBE-001");
+            let stale = resting_at(&ctx, "STALE", owner).await;
+            let shrink = resting_at(&ctx, "SHRINK", owner).await;
+            let peer = resting_at(&ctx, "PEER", StrategyId::from("PEER-002")).await;
+            let risk = ctx.risk_gate();
+            let previous = UUID4::new();
+            risk.admit_amend(
+                &stale.client_order_id,
+                Some(Price::from("49999.5")),
+                None,
+                None,
+            )
+            .unwrap();
+            risk.bind_amend(&stale.client_order_id, previous);
+            let changes = [
+                amend_to(&stale, "50002.0"),
+                amend_to(&shrink, "49998.0"),
+                amend_to(&peer, "50000.0"),
+            ];
+            let legs = changes
+                .each_ref()
+                .map(|c| (c.client_order_id, c.price, None));
+            risk.admit_batch_amend(&legs, None).unwrap();
+            for c in &changes {
+                risk.bind_amend(&c.client_order_id, c.command_id);
+            }
+            assert_eq!(risk.status().total_open_notional, Decimal::new(150001, 2));
+            let ids = changes.each_ref().map(|c| c.command_id);
+            let events = observe_orders();
+            let now = get_atomic_clock_realtime().get_time_ns();
+            publish_quotes(
+                FixtureDataClient::fixture_quote(peer.instrument_id, 0.0, now),
+                128,
+            );
+            let batch = BatchModifyOrders::new(
+                ctx.trader_id,
+                None,
+                peer.strategy_id,
+                peer.instrument_id,
+                changes.into(),
+                UUID4::new(),
+                now,
+                None,
+                None,
+            );
+            ctx.node
+                .exec_engine
+                .borrow()
+                .execute(TradingCommand::ModifyOrders(batch));
+            risk.set_strategy_paused(owner.as_str(), true).unwrap();
+            risk.set_strategy_paused(owner.as_str(), false).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events.borrow().len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let events = events.borrow();
+            assert_eq!(events.len(), 3, "{events:?}");
+            for (i, o) in [&stale, &shrink, &peer].into_iter().enumerate() {
+                let event = events
+                    .iter()
+                    .find(|e| e.client_order_id() == o.client_order_id)
+                    .unwrap();
+                assert_eq!(event.strategy_id(), o.strategy_id);
+                match event {
+                    OrderEventAny::ModifyDenied(e) if i == 0 => {
+                        assert_eq!(e.causation_id, Some(ids[i]))
+                    }
+                    OrderEventAny::Updated(e) if i != 0 => assert_eq!(e.causation_id, Some(ids[i])),
+                    other => panic!("unexpected child receipt {other:?}"),
+                }
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order_ref(&o.client_order_id).unwrap();
+                assert_eq!(
+                    order.price(),
+                    Some(Price::from(["49999.0", "49998.0", "50000.0"][i]))
+                );
+                assert_eq!(order.status(), OrderStatus::Accepted);
+            }
+            // The unrelated earlier pending version still reserves 499.995.
+            assert_eq!(risk.status().total_open_notional, Decimal::new(1499975, 3));
+            risk.reject_amend(&stale.client_order_id, Some(previous));
+            assert_eq!(risk.status().total_open_notional, Decimal::new(149997, 2));
+        });
+    }
+
+    #[test]
+    fn paper_amend_reduce_only_is_not_an_opening() {
+        let sim = order_sim(0);
+        let p = ProposedRiskOrder {
+            reduce_only: true,
+            ..proposal("EXIT")
+        };
+        let order = limit_plan(
+            &sim.cache,
+            TraderId::from("QUEUE-001"),
+            &p,
+            get_atomic_clock_realtime().get_time_ns(),
+        );
+        let cmd = amend_to(&order, "1010.0");
+        let stamp = sim.stamp_amend(&cmd);
+        sim.risk_gate.set_paused_in_memory(true, None);
+        assert!(sim.valid_amend(&cmd, &stamp));
+    }
+
+    #[test]
+    fn paper_fault_withdraws_dispatched_opening_before_venue_id() {
+        paper_host_case(|ctx| async move {
+            let generation = 7;
+            let epoch = Arc::new(AtomicU64::new(generation));
+            let run = PaperRun::bind(
+                &ctx,
+                StrategyId::from("PROBE-001"),
+                generation,
+                epoch.clone(),
+            )
+            .unwrap();
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let cmd = limit(&ctx.node.cache, ctx.trader_id, "RUN", now);
+            let (sid, cid) = (cmd.strategy_id, cmd.client_order_id);
+            let events = observe_orders();
+            ctx.risk_gate().admit(&[proposal("RUN")]).unwrap();
+            let PaperEvent::Quote(q) = ask(100.0, now) else {
+                unreachable!()
+            };
+            publish_quotes(q, 256);
+            ctx.node
+                .exec_engine
+                .borrow()
+                .execute(TradingCommand::SubmitOrder(cmd));
+            assert!(ctx.node.cache.borrow().is_order_dispatched(&cid));
+            // Same revocation and sweep as the callback error in live_loop.
+            epoch
+                .compare_exchange(
+                    generation,
+                    generation + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .unwrap();
+            ctx.cancel_strategy_orders_on_fault(sid, generation);
+            drop(run);
+            wait_for_order(&ctx, cid, OrderStatus::Denied).await;
+            assert_eq!(ctx.risk_gate().status().total_open_notional, Decimal::ZERO);
+            assert!(
+                matches!(events.borrow().as_slice(),[OrderEventAny::Denied(d)] if d.client_order_id==cid)
+            );
+        });
     }
 
     async fn resting_gtc(ctx: &LiveNodeContext) -> SubmitOrder {

@@ -127,6 +127,7 @@ fn cached_open_orders(
 
 pub(super) struct AsyncHost {
     snapshots: AccountSnapshots,
+    paper_run: Result<Option<velod::paper_sim::PaperRun>, CommandError>,
     metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
     pub(super) ingress: Option<std::time::Instant>,
     pub(super) driver: ThreadIsolatedDriver,
@@ -152,7 +153,21 @@ impl AsyncHost {
         epoch_gate: Arc<AtomicU64>,
         metrics: Arc<velo_engine_core::strategy_metrics::RunMetrics>,
     ) -> Self {
+        let paper_run = match &backend {
+            SupervisorBackend::Live {
+                environment: velo_command::protocol::Environment::Paper,
+                state,
+            } => velod::paper_sim::PaperRun::bind(
+                &state.borrow().ctx,
+                strategy_id,
+                run_epoch,
+                epoch_gate.clone(),
+            )
+            .map(Some),
+            _ => Ok(None),
+        };
         Self {
+            paper_run,
             snapshots: AccountSnapshots::default(),
             metrics,
             ingress: None,
@@ -423,6 +438,16 @@ impl AsyncHost {
                 .trade
                 .target()
                 .unwrap_or_else(|| self.instruments[0].id());
+            if let Err(err) = &self.paper_run
+                && (action.trade.is_opening()
+                    || matches!(
+                        action.trade,
+                        StrategyTrade::Amend { .. } | StrategyTrade::BatchModify { .. }
+                    ))
+            {
+                denials.push((action.cloid.clone(), target_id, err.clone()));
+                continue;
+            }
             if let Some(sess) = session
                 && !sess.authorize(&action.trade)
             {
@@ -560,6 +585,175 @@ impl TsExecutionDriver for AsyncHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_fault_revokes_an_earlier_paper_opening_in_the_fifo() {
+        use crate::{local::new_shared_live_state, strategies::VeloStrategySupervisor};
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, switchboard::get_quotes_topic},
+        };
+        use nautilus_model::{events::OrderEventAny, identifiers::TraderId, types::Money};
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+            time::Duration,
+        };
+        use tokio::time::timeout;
+        use velo_command::{command::StratCmd, protocol::Environment, strategy::StrategyState};
+        use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("strategies")).unwrap();
+        std::fs::write(
+            dir.path().join("strategies/revoke.ts"),
+            r#"
+                let sent = false;
+                export default {
+                    on_quote(ctx, quote) {
+                        if (Number(quote.bid_price) === 49998 && sent) throw Error("next callback failed");
+                        if (sent) return;
+                        sent = true;
+                        ctx.trade.market({ side: "BUY", amount: "0.01" });
+                    }
+                };
+            "#,
+        ).unwrap();
+        let exercise = |ctx: velod::live_host::LiveNodeContext| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+                environment: Environment::Paper,
+                state: new_shared_live_state(ctx.clone(), true, None),
+            });
+            let (btc, eth) = timeout(Duration::from_secs(2), async {
+                loop {
+                    let quote = |symbol: &str| {
+                        ctx.node
+                            .cache
+                            .borrow()
+                            .quote(&InstrumentId::from(symbol))
+                            .copied()
+                    };
+                    if let (Some(a), Some(b)) = (
+                        quote("BTC-USD-PERP.HYPERLIQUID"),
+                        quote("ETH-USD-PERP.HYPERLIQUID"),
+                    ) {
+                        break (a, b);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let observed = events.clone();
+            msgbus::subscribe_order_events(
+                "events.order.*".into(),
+                msgbus::TypedHandler::from(move |e: &OrderEventAny| {
+                    if !matches!(e, OrderEventAny::Initialized(_)) {
+                        observed.borrow_mut().push(e.clone());
+                    }
+                }),
+                None,
+            );
+            let queued = Rc::new(Cell::new(None));
+            let captured = queued.clone();
+            let engine = Rc::downgrade(&ctx.node.exec_engine);
+            msgbus::register_trading_command_endpoint(
+                msgbus::MessagingSwitchboard::exec_engine_execute(),
+                msgbus::TypedIntoHandler::from(move |cmd: TradingCommand| {
+                    let engine = engine.upgrade().unwrap();
+                    if let TradingCommand::SubmitOrder(order) = &cmd {
+                        // Queue a different market so it exercises the real consumer's
+                        // 64-event yield without overloading this BTC strategy's inbox.
+                        for _ in 0..3900 {
+                            msgbus::publish_quote(get_quotes_topic(eth.instrument_id), &eth);
+                        }
+                        captured.set(Some(order.client_order_id));
+                        engine.borrow().execute(cmd);
+                        let next = QuoteTick {
+                            bid_price: nautilus_model::types::Price::from("49998.0"),
+                            ..btc
+                        };
+                        msgbus::publish_quote(get_quotes_topic(btc.instrument_id), &next);
+                    } else {
+                        engine.borrow().execute(cmd);
+                    }
+                }),
+            );
+            supervisor
+                .handle(
+                    &StratCmd::Start {
+                        name: "revoke".into(),
+                        symbol: Some("BTC".into()),
+                        bind: vec![],
+                        candle: None,
+                        bar_source: None,
+                        params: vec![],
+                    },
+                    None,
+                    Some(dir.path()),
+                )
+                .await
+                .unwrap();
+            let mut status = supervisor.runs.borrow().entries[0].status.clone();
+            timeout(
+                Duration::from_secs(5),
+                status.wait_for(|s| s.state != StrategyState::Starting),
+            )
+            .await??;
+            if queued.get().is_none() {
+                msgbus::publish_quote(get_quotes_topic(btc.instrument_id), &btc);
+            }
+            let failed = timeout(
+                Duration::from_secs(3),
+                status.wait_for(|s| s.state == StrategyState::Faulted),
+            )
+            .await??;
+            assert!(
+                failed
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|s| s.contains("next callback failed")),
+                "{failed:?}"
+            );
+            let cid = queued
+                .get()
+                .expect("successful first callback dispatched an opening");
+            timeout(Duration::from_secs(2), async {
+                while events.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            assert!(
+                matches!(events.borrow().as_slice(), [OrderEventAny::Denied(e)] if e.client_order_id == cid),
+                "{:?}",
+                events.borrow()
+            );
+            assert_eq!(ctx.risk_gate().status().open_orders_count, 0);
+            Ok(())
+        };
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let host = LiveNodeHost::build_paper(
+                TraderId::from("PAPER-RUN-001"),
+                Venue::from("HYPERLIQUID"),
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            host.run_hosted(exercise).await.unwrap();
+        });
+    }
 
     #[test]
     fn cold_orders_bound_real_cache_candidates_history_and_sparse_buckets() {
