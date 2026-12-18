@@ -69,6 +69,7 @@ fn restart_restores_daily_limit_and_latch_but_requires_current_account() {
     .unwrap();
     assert!(gate.is_paused());
     assert!(!std::fs::read_to_string(&path).unwrap().contains("equity"));
+    gate.flush_risk_state().unwrap();
     drop(gate);
     let reopened = VeloRiskGuard::with_store(store.clone(), None).unwrap();
     assert!(reopened.is_paused());
@@ -83,6 +84,7 @@ fn restart_restores_daily_limit_and_latch_but_requires_current_account() {
     reopened.reset_drawdown_watermarks().unwrap();
     assert!(reopened.is_paused());
     reopened.set_paused(false, None).unwrap();
+    reopened.flush_risk_state().unwrap();
     drop(reopened);
     let gate = VeloRiskGuard::with_store(store, None).unwrap();
     assert!(!gate.is_paused());
@@ -127,6 +129,7 @@ fn restart_checks_fresh_equity_and_keeps_peak_across_utc_midnight() {
     gate.on_equity_at(90.into(), 86_400_001);
     gate.on_equity_at(100.into(), 86_400_002);
     gate.set_paused_in_memory(true, None);
+    gate.flush_risk_state().unwrap();
     drop(gate);
     let gate = VeloRiskGuard::with_store(store, None).unwrap();
     let opening_gate = Arc::new(MockGate::default());
@@ -484,6 +487,7 @@ fn strategy_rejection_streak_is_idempotent_persistent_and_manually_resettable() 
     let mut sibling = buy("sibling");
     sibling.strategy_id = Some(StrategyId::from("STRAT-2"));
     gate.admit(&[sibling]).unwrap();
+    gate.flush_risk_state().unwrap();
     drop(gate);
     let gate = VeloRiskGuard::with_store(store, None).unwrap();
     gate.on_equity_update(101.into());

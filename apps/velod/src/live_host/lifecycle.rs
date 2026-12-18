@@ -705,15 +705,13 @@ impl LiveNodeHost {
                 let mut node_fut = Box::pin(self.node.run_with_mode(NodeRunMode::Hosted));
                 tokio::select! { biased; () = wait_watcher_cancel(&mut abort_rx) => Ok(()), res = &mut node_fut => res }
             };
+            // Capture the reason before yielding: a concurrent stop during
+            // watcher teardown must not legitimize an unexpected node exit.
+            let requested = stopping_inner.load(Ordering::Acquire) && !*abort_rx.borrow();
             watcher.finish(&cancel_inner).await;
             tokio::task::yield_now().await;
-            let flushed = self
-                .ctx
-                .execution
-                .risk_gate
-                .flush_risk_state()
-                .map_err(|e| anyhow::anyhow!("{}", e.message));
-            let node_result = node_result.and(flushed);
+            let node_result =
+                finish_session(&self.ctx.execution.risk_gate, node_result, requested).await;
             drop(self);
             if armed_inner.load(Ordering::Acquire)
                 && !stopping_inner.load(Ordering::Acquire)
@@ -760,8 +758,8 @@ impl LiveNodeHost {
                 tokio::task::yield_now().await;
                 drop(host_fut);
                 drop(node_fut);
-                let flushed = self.ctx.execution.risk_gate.flush_risk_state().map_err(|e| anyhow::anyhow!("{}", e.message));
-                return node_res.and(flushed);
+                // The host future did not complete, even if the node returned Ok.
+                return finish_session(&self.ctx.execution.risk_gate, node_res, false).await;
             }
             host_res = &mut host_fut => host_res,
         };
@@ -770,13 +768,26 @@ impl LiveNodeHost {
         stop_handle.stop();
         let node_result = node_fut.await;
         drop(host_fut);
-        let flushed = self
-            .ctx
-            .execution
-            .risk_gate
-            .flush_risk_state()
-            .map_err(|e| anyhow::anyhow!("{}", e.message));
-        host_result?;
-        node_result.and(flushed)
+        finish_session(
+            &self.ctx.execution.risk_gate,
+            host_result.and(node_result),
+            true,
+        )
+        .await
+    }
+}
+
+async fn finish_session(
+    gate: &VeloRiskGuard,
+    result: anyhow::Result<()>,
+    orderly_stop: bool,
+) -> anyhow::Result<()> {
+    let flushed = gate
+        .finish_live_session(orderly_stop && result.is_ok(), Duration::from_secs(30))
+        .await;
+    match (result, flushed) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(error)) => anyhow::bail!("{}", error.message),
+        (Err(err), Err(error)) => Err(err.context(format!("Risk flush failed: {}", error.message))),
     }
 }

@@ -9,7 +9,7 @@ use std::{
 use velo_storage::risk_config::{RiskCheckpoint, RiskWatermarks};
 
 impl GateInner {
-    fn checkpoint(&self, clean_shutdown: bool) -> RiskCheckpoint {
+    fn checkpoint(&self) -> RiskCheckpoint {
         let v = &self.ledger;
         let watermarks = v
             .day_utc_index
@@ -25,7 +25,7 @@ impl GateInner {
             );
         RiskCheckpoint {
             version: RiskCheckpoint::VERSION,
-            clean_shutdown,
+            clean_shutdown: false,
             watermarks,
             breach: self.breach.as_ref().map(|e| e.message.clone()),
             per_strategy: self.strategy_state.clone(),
@@ -54,7 +54,7 @@ impl GateInner {
             }
         }
         self.awaiting_equity = true;
-        store.save_checkpoint(&self.checkpoint(false))
+        store.save_checkpoint(&self.checkpoint())
     }
 
     fn checkpoint_failed(&mut self, error: CommandError, version: &AtomicU64) {
@@ -67,7 +67,7 @@ impl GateInner {
     }
 }
 
-type WriteResult = Result<(), CommandError>;
+type WriteResult<T = ()> = Result<T, CommandError>;
 enum Request {
     Dirty,
     Flush(SyncSender<WriteResult>),
@@ -76,11 +76,24 @@ enum Request {
 
 pub(super) struct RiskWriter {
     tx: SyncSender<Request>,
-    task: Mutex<Option<JoinHandle<WriteResult>>>,
+    task: Mutex<Option<JoinHandle<WriteResult<RiskCheckpoint>>>>,
+    abnormal_exit: AtomicBool,
 }
 
 fn stopped() -> CommandError {
     rerr("risk_persist_failed", "Risk checkpoint writer stopped")
+}
+
+fn persist_failed(error: impl fmt::Display) -> CommandError {
+    rerr("risk_persist_failed", format!("{error:#}"))
+}
+
+fn stop_and_join(
+    tx: &SyncSender<Request>,
+    handle: JoinHandle<WriteResult<RiskCheckpoint>>,
+) -> WriteResult<RiskCheckpoint> {
+    let _ = tx.send(Request::Shutdown);
+    handle.join().map_err(|_| stopped())?
 }
 
 impl RiskWriter {
@@ -118,11 +131,11 @@ impl RiskWriter {
                             gate.shutting_down = true;
                             gate.close_opening_gates();
                         }
-                        gate.checkpoint(shutdown)
+                        // Even the last snapshot is dirty until the writer has
+                        // successfully persisted it AND the host confirms exit.
+                        gate.checkpoint()
                     };
-                    let result = store
-                        .save_checkpoint(&state)
-                        .map_err(|e| rerr("risk_persist_failed", format!("{e:#}")));
+                    let result = store.save_checkpoint(&state).map_err(persist_failed);
                     if let Err(ref error) = result {
                         inner
                             .lock()
@@ -141,7 +154,7 @@ impl RiskWriter {
                     }
                     result?;
                     if shutdown {
-                        return Ok(());
+                        return Ok(state);
                     }
                     next_write = Instant::now() + Duration::from_millis(50);
                 }
@@ -150,24 +163,55 @@ impl RiskWriter {
         Ok(Self {
             tx,
             task: Mutex::new(Some(task)),
+            abnormal_exit: AtomicBool::new(false),
         })
-    }
-
-    fn shutdown(&self) -> WriteResult {
-        let mut task = self.task.lock().unwrap();
-        if let Some(handle) = task.take() {
-            let _ = self.tx.send(Request::Shutdown);
-            handle.join().map_err(|_| stopped())??;
-        }
-        Ok(())
     }
 }
 
 impl Drop for RiskWriter {
     fn drop(&mut self) {
-        if !thread::panicking() {
-            let _ = self.shutdown();
+        // A dropped/aborted host never authorizes a clean checkpoint. Neither
+        // a full request queue nor a slow fsync may block the LocalSet here.
+        let Some(handle) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let drain = move || {
+            let _ = stop_and_join(&tx, handle);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(drain);
+        } else {
+            drain();
         }
+    }
+}
+
+// Stage the clean copy of the already validated, durable final snapshot on
+// the same filesystem. A failed write or sync can only affect this temp file.
+struct CleanCheckpoint {
+    file: tempfile::NamedTempFile,
+    path: std::path::PathBuf,
+}
+
+impl CleanCheckpoint {
+    fn stage(path: std::path::PathBuf, mut state: RiskCheckpoint) -> WriteResult<Self> {
+        state.clean_shutdown = true;
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(persist_failed)?;
+        serde_json::to_writer_pretty(&mut file, &state).map_err(persist_failed)?;
+        file.as_file().sync_all().map_err(persist_failed)?;
+        Ok(Self { file, path })
+    }
+
+    fn publish(self) -> WriteResult {
+        self.file.persist(self.path).map_err(persist_failed)?;
+        Ok(())
     }
 }
 
@@ -195,16 +239,187 @@ impl VeloRiskGuard {
         Ok(())
     }
 
-    /// Finish a live session after event delivery has stopped. This is terminal
-    /// for live admissions, even if the host retains callback references.
-    pub fn flush_risk_state(&self) -> WriteResult {
+    /// Latch a service failure before requesting an otherwise orderly node stop.
+    pub fn mark_abnormal_exit(&self) {
         if let Some(writer) = &self.writer {
-            let _persist = self.persist_lock.lock().unwrap();
-            writer.shutdown()?;
-            if let Some(error) = &self.inner.lock().unwrap().persistence_error {
-                return Err(error.clone());
-            }
+            writer.abnormal_exit.store(true, Ordering::Release);
+        }
+    }
+
+    fn drain_writer(&self, normal_exit: bool) -> WriteResult<Option<CleanCheckpoint>> {
+        let (Some(writer), Some(store)) = (&self.writer, &self.store) else {
+            return Ok(None);
+        };
+        let _persist = self.persist_lock.lock().unwrap();
+        let handle = writer.task.lock().unwrap().take().ok_or_else(stopped)?;
+        let state = stop_and_join(&writer.tx, handle)?;
+        if normal_exit && !writer.abnormal_exit.load(Ordering::Acquire) {
+            return CleanCheckpoint::stage(store.checkpoint_path(), state).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Synchronous normal close for non-async callers (including simulation
+    /// handoff). Live hosts must use `finish_live_session` after event delivery.
+    pub fn flush_risk_state(&self) -> WriteResult {
+        if let Some(checkpoint) = self.drain_writer(true)? {
+            checkpoint.publish()?;
         }
         Ok(())
+    }
+
+    /// Always drain on exit, including failures. Cancelling the wait cannot
+    /// cancel spawn_blocking. Grant permission to publish only after the
+    /// worker has staged the file in time, then await its atomic rename.
+    pub async fn finish_live_session(&self, normal_exit: bool, budget: Duration) -> WriteResult {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        let gate = self.clone();
+        let (prepared, ready) = tokio::sync::oneshot::channel();
+        let drain = tokio::task::spawn_blocking(move || {
+            if let Some(checkpoint) = gate.drain_writer(normal_exit)? {
+                let (publish, authorized) = tokio::sync::oneshot::channel();
+                if prepared.send(publish).is_ok() && authorized.blocking_recv().is_ok() {
+                    checkpoint.publish()?;
+                }
+            }
+            Ok(())
+        });
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(budget) => {
+                self.mark_abnormal_exit();
+                return Err(persist_failed("Timed out flushing risk checkpoint"));
+            }
+            permission = ready => {
+                // Dirty stops and failures close this channel without a request.
+                if let Ok(publish) = permission {
+                    let _ = publish.send(());
+                }
+            }
+        }
+        drain.await.map_err(persist_failed)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{runtime::Builder, task::LocalSet};
+
+    const BUDGET: Duration = Duration::from_secs(5);
+
+    fn session() -> (tempfile::TempDir, Arc<RiskConfigStore>, VeloRiskGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
+        let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+        gate.on_equity_update(123.into());
+        (dir, store, gate)
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_normal_stop_restores_without_acknowledgement() {
+        for (normal, ipc_failed) in [(true, false), (false, false), (true, true)] {
+            let (_dir, store, gate) = session();
+            if ipc_failed {
+                gate.mark_abnormal_exit();
+            }
+            gate.finish_live_session(normal, BUDGET).await.unwrap();
+            let checkpoint = store.load_checkpoint().unwrap().unwrap();
+            let clean = normal && !ipc_failed;
+            assert_eq!(checkpoint.clean_shutdown, clean);
+            assert_eq!(checkpoint.watermarks.unwrap().peak_equity, 123.into());
+            let restarted = VeloRiskGuard::with_store(store, None).unwrap();
+            assert_eq!(restarted.is_paused(), !clean);
+            restarted.finish_live_session(false, BUDGET).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_final_write_reports_failure_and_cannot_be_retried_as_clean() {
+        let (_dir, store, gate) = session();
+        gate.sync_checkpoint().unwrap();
+        let path = store.checkpoint_path();
+        let saved = path.with_extension("old");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = gate.finish_live_session(true, BUDGET).await.unwrap_err();
+        assert_eq!(error.code, "risk_persist_failed");
+        assert!(gate.is_paused());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+        assert!(gate.finish_live_session(true, BUDGET).await.is_err());
+        assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+    }
+
+    #[test]
+    fn timed_out_or_cancelled_drain_finishes_dirty_after_the_waiter_has_returned() {
+        for cancel in [false, true] {
+            let (_dir, store, gate) = session();
+            let runtime = Builder::new_current_thread()
+                .enable_time()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+            // Occupy the only blocking thread until the waiter is gone.
+            let (release, wait) = mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(BUDGET).unwrap();
+            });
+            ready.await.unwrap();
+            if cancel {
+                tokio::select! {
+                    biased;
+                    _ = gate.finish_live_session(true, BUDGET) => panic!("writer should be queued"),
+                    () = std::future::ready(()) => {}
+                }
+            } else {
+                let error = gate.finish_live_session(true, Duration::ZERO).await.unwrap_err();
+                assert!(error.message.contains("Timed out"));
+            }
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+            drop(runtime); // join the late blocking job before inspecting disk
+            assert!(gate.inner.lock().unwrap().shutting_down);
+            assert!(!store.load_checkpoint().unwrap().unwrap().clean_shutdown);
+            assert!(VeloRiskGuard::with_store(store, None).unwrap().is_paused());
+        }
+    }
+
+    #[test]
+    fn local_set_can_release_a_blocked_writer_during_explicit_shutdown_and_drop() {
+        for explicit in [true, false] {
+            let (_dir, store, gate) = session();
+            let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+            LocalSet::new().block_on(&runtime, async move {
+                let inner = gate.inner.clone();
+                let (release, wait) = mpsc::channel();
+                let (locked, ready) = tokio::sync::oneshot::channel();
+                let holder = tokio::task::spawn_blocking(move || {
+                    let _lock = inner.lock().unwrap();
+                    locked.send(()).unwrap();
+                    wait.recv_timeout(BUDGET).unwrap();
+                });
+                ready.await.unwrap();
+                // A synchronous send/join would prevent the LocalSet from
+                // ever polling this task while the final snapshot is blocked.
+                let resume = tokio::task::spawn_local(async move { release.send(()).unwrap() });
+                if explicit {
+                    gate.finish_live_session(true, BUDGET).await.unwrap();
+                }
+                drop(gate);
+                resume.await.unwrap();
+                holder.await.unwrap();
+            });
+            drop(runtime);
+            let checkpoint = store.load_checkpoint().unwrap().unwrap();
+            assert_eq!(checkpoint.clean_shutdown, explicit);
+            assert_eq!(checkpoint.watermarks.unwrap().peak_equity, 123.into());
+        }
     }
 }
