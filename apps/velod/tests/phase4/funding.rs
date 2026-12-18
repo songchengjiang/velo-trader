@@ -129,6 +129,52 @@ fn strategy_logs(report: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn funding_before_first_tick_keeps_the_first_two_hour_close_at_utc_midnight_origin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(
+        root,
+        &[T + 50, T + 250],
+        2 * H + 1,
+        &[(T, "0.001", "0.002")],
+    );
+    revise(&root.join("run.json"), |v| {
+        v["bars"] = json!(["2h:mid"]);
+        v["warmup_ms"] = json!(0);
+        v["symbols"] = json!(["BTC"]);
+    });
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_quote(ctx,q) { ctx.log("quote/" + q.ts_event); },
+            on_mark_funding(ctx,e) {
+                ctx.log([e.ts_event, e.mark_price, e.funding_rate].join("/"));
+            },
+            on_bar(ctx,b) { ctx.log(["bar", b.ts_event, b.close].join("/")); }
+        };
+    "#,
+    )
+    .unwrap();
+    for chunk in ["1", "128"] {
+        let report = run(root, chunk);
+        assert_eq!(
+            strategy_logs(&report),
+            [
+                "quote/3600056",
+                "3600106/51000/0",
+                "3600206/51000/0.001",
+                "quote/3600256",
+                "bar/7200000/50000",
+            ],
+            "chunk {chunk}"
+        );
+        assert_eq!(report["strategies"][0]["bars_processed"], 1);
+        assert_eq!(report["summary"]["funding_cashflow"], "0");
+    }
+}
+
+#[test]
 fn settlement_precedes_independently_visible_mark_and_rate() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

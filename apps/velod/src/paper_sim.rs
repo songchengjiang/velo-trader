@@ -50,7 +50,7 @@ use nautilus_model::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, OmsType,
         OrderSide, PriceType, RecordFlag,
     },
-    events::{AccountState, OrderCancelRejected, OrderDenied, OrderEventAny, OrderModifyRejected},
+    events::{AccountState, OrderCancelDenied, OrderDenied, OrderEventAny, OrderModifyDenied},
     identifiers::{AccountId, ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -60,8 +60,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::{sync::Notify, task::JoinHandle};
 use velo_command::{manifest::BarSource, protocol::CommandError};
-use velo_engine_core::risk_guard::VeloRiskGuard;
-use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
+use velo_engine_core::risk_guard::{OpeningGate, VeloRiskGuard};
+use velo_venues::{OrderDenial, OrderGate, SimulatedVenueConfig as VeloSimulatedVenueConfig};
 use velo_venues_core::funding::{FundingClock, FundingWindow};
 
 #[derive(Clone, Debug)]
@@ -117,9 +117,14 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             velo_venues_core::InsertDelay::Exchange,
             modules,
         )?;
-        let mut sim = PaperSimState::new(trader_id, cfg.account_id, cache, nautilus_cfg)?;
+        let mut sim = PaperSimState::new(
+            trader_id,
+            cfg.account_id,
+            cache,
+            nautilus_cfg,
+            cfg.risk_gate.clone(),
+        )?;
         sim.funding = funding;
-        sim.risk_gate = cfg.risk_gate.clone();
         sim.host_error = cfg.failure.clone();
         Ok(Box::new(LiveSimulatedPaperClient {
             venue: cfg.sim_venue.venue,
@@ -151,12 +156,73 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
 // produce a false fill, so exhaustion permanently fails this simulation.
 const PAPER_QUEUE_CAPACITY: usize = 4096;
 
+// The execution engine marks a queued submit as dispatched while the cache
+// still says Initialized. The emergency sweep cannot see it in open/inflight.
+// Capture both gate generations here, independently of the consumer task.
+#[derive(Debug)]
+struct PaperOpenings {
+    account: OrderGate,
+    strategies: std::sync::Mutex<HashMap<String, OrderGate>>,
+}
+
+impl OpeningGate for PaperOpenings {
+    fn close(&self) {
+        self.account.close();
+    }
+    fn open(&self) {
+        self.account.open(self.account.state().generation);
+    }
+    fn set_strategy_paused(&self, sid: &str, paused: bool) {
+        let mut strategies = self.strategies.lock().unwrap();
+        if paused {
+            strategies
+                .entry(sid.to_owned())
+                .or_insert_with(|| OrderGate::new(OrderDenial::StrategyInvalidated))
+                .close();
+        } else if let Some(gate) = strategies.get(sid) {
+            gate.open(gate.state().generation);
+        }
+    }
+}
+
+impl PaperOpenings {
+    fn generations(&self, command: &TradingCommand) -> Option<(u64, u64)> {
+        // Preserve native list atomicity. Pure reductions and cancels have
+        // no opening permission to invalidate.
+        let sid = match command {
+            TradingCommand::SubmitOrder(c) if !c.order_init.reduce_only => c.strategy_id,
+            TradingCommand::SubmitOrderList(c) if c.order_inits.iter().any(|o| !o.reduce_only) => {
+                c.strategy_id
+            }
+            _ => return Some((0, 0)),
+        };
+        let generation = |gate: &OrderGate| {
+            let state = gate.state();
+            // Also cover commands still in Nautilus's queue during a halt.
+            (state.ready
+                && (state.generation == 0 || command.ts_init().as_u64() >= state.opened_ns))
+                .then_some(state.generation)
+        };
+        let account = generation(&self.account)?;
+        let strategies = self.strategies.lock().unwrap();
+        let strategy = strategies.get(sid.as_str()).map_or(Some(0), generation)?;
+        Some((account, strategy))
+    }
+}
+
+struct PaperCommand {
+    command: TradingCommand,
+    generations: Option<(u64, u64)>,
+    delay_ms: u64,
+    quote: Option<QuoteTick>,
+}
+
 enum PaperEvent {
     Quote(QuoteTick),
     Depth(OrderBookDeltas, Option<QuoteTick>),
     Mark(MarkPriceUpdate),
     Trade(TradeTick),
-    Command(Box<TradingCommand>, u64, Option<QuoteTick>),
+    Command(Box<PaperCommand>),
     Funding(UnixNanos),
 }
 
@@ -166,6 +232,8 @@ struct PaperSimState {
     ready: Rc<Notify>,
     stopping: Rc<Cell<bool>>,
     risk_gate: VeloRiskGuard,
+    openings: Arc<PaperOpenings>,
+    report_failure_logged: Rc<Cell<bool>>,
     host_error: Rc<RefCell<Option<String>>>,
     overflows: Rc<Cell<u64>>,
     funding: Option<(Rc<FundingClock>, Arc<AtomicBool>)>,
@@ -189,6 +257,7 @@ impl PaperSimState {
         account_id: AccountId,
         cache: Rc<RefCell<Cache>>,
         nautilus_cfg: nautilus_backtest::config::SimulatedVenueConfig,
+        risk_gate: VeloRiskGuard,
     ) -> anyhow::Result<Self> {
         let virtual_clock = Rc::new(RefCell::new(VirtualClock::new()));
         let clock: Rc<RefCell<dyn Clock>> = virtual_clock.clone();
@@ -209,11 +278,18 @@ impl PaperSimState {
         exchange
             .borrow_mut()
             .register_client(Rc::new(inner.clone()));
+        let openings = Arc::new(PaperOpenings {
+            account: OrderGate::new(OrderDenial::RiskPaused),
+            strategies: std::sync::Mutex::default(),
+        });
+        risk_gate.register_opening_gate(openings.clone());
         Ok(Self {
             events: Rc::default(),
             ready: Rc::default(),
             stopping: Rc::default(),
-            risk_gate: VeloRiskGuard::in_memory(),
+            risk_gate,
+            openings,
+            report_failure_logged: Rc::default(),
             host_error: Rc::default(),
             overflows: Rc::default(),
             cache,
@@ -242,26 +318,37 @@ impl PaperSimState {
         if let Some((_, unsettled)) = &self.funding {
             unsettled.store(true, Ordering::Release);
         }
-        eprintln!("velod: {reason}; orders already sent to the exchange require reconciliation");
+        const SAMPLE_SIZE: usize = 8;
+        let mut sample = Vec::with_capacity(SAMPLE_SIZE);
+        let mut unresolved = 0usize;
         // Only commands still owned by this FIFO are provably unsent. Native
         // in-flight orders and all their reservations remain untouched.
-        if let Ok(cache) = self.cache.try_borrow() {
+        let pending_count = if let Ok(cache) = self.cache.try_borrow() {
             let account = self.inner.account_id();
             for id in cache
                 .iter_client_order_ids_inflight(None, None, None, Some(&account))
+                .filter(|cid| !cache.is_order_open(cid))
                 .chain(cache.iter_client_order_ids_open(None, None, None, Some(&account)))
             {
-                eprintln!(
-                    "velod: Paper order {id} pending verification, retaining its reservation"
-                );
+                unresolved += 1;
+                if sample.len() < SAMPLE_SIZE {
+                    sample.push(id);
+                }
+            }
+            unresolved.to_string()
+        } else {
+            "unknown number of".to_owned()
+        };
+        let mut unsent = 0usize;
+        for event in self.events.take() {
+            if let PaperEvent::Command(cmd) = event {
+                unsent += 1;
+                self.reject_unsent(&cmd.command, true);
             }
         }
-        let pending = self.events.take();
-        for event in pending {
-            if let PaperEvent::Command(cmd, _, _) = event {
-                self.reject_unsent(&cmd, true);
-            }
-        }
+        eprintln!(
+            "velod: {reason}; {unsent} queued commands not sent, {pending_count} open/inflight orders require verification, reservations retained (sample {sample:?})"
+        );
         self.ready.notify_one();
     }
 
@@ -269,27 +356,24 @@ impl PaperSimState {
         let now = get_atomic_clock_realtime().get_time_ns();
         let account = self.inner.account_id();
         let publish = |event: OrderEventAny| {
-            eprintln!("velod: Paper command not dispatched: {event}");
-            if let Some(sender) = nautilus_common::live::runner::try_get_exec_event_sender() {
-                if let Err(err) = sender.send(ExecutionEvent::Order(event)) {
-                    eprintln!("velod: Paper rejection delivery failed: {err}");
-                }
-            } else {
-                eprintln!("velod: Paper execution event channel unavailable");
+            let delivered = nautilus_common::live::runner::try_get_exec_event_sender()
+                .is_some_and(|sender| sender.send(ExecutionEvent::Order(event)).is_ok());
+            if !delivered && !self.report_failure_logged.replace(true) {
+                eprintln!("velod: Paper rejection channel unavailable, verify unsent orders");
             }
         };
-        let deny = |trader, strategy, cid| {
-            self.risk_gate.release(&cid);
+        let deny = |init: &nautilus_model::events::OrderInitialized| {
+            self.risk_gate.release(&init.client_order_id);
             // A synchronous submit error is denied by ExecutionEngine. An
             // earlier accepted submit needs its own asynchronous receipt.
             if !accepted {
                 return;
             }
             publish(OrderEventAny::Denied(OrderDenied::new(
-                trader,
-                strategy,
-                command.instrument_id(),
-                cid,
+                init.trader_id,
+                init.strategy_id,
+                init.instrument_id,
+                init.client_order_id,
                 "Paper submit not dispatched".into(),
                 UUID4::new(),
                 now,
@@ -299,7 +383,7 @@ impl PaperSimState {
         let modify = |cmd: &ModifyOrder| {
             self.risk_gate
                 .reject_amend(&cmd.client_order_id, Some(cmd.command_id));
-            publish(OrderEventAny::ModifyRejected(OrderModifyRejected::new(
+            let mut event = OrderModifyDenied::new(
                 cmd.trader_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
@@ -308,47 +392,46 @@ impl PaperSimState {
                 UUID4::new(),
                 now,
                 now,
-                false,
                 cmd.venue_order_id,
                 Some(account),
-            )));
+            );
+            event.causation_id = Some(cmd.command_id);
+            publish(OrderEventAny::ModifyDenied(event));
         };
-        let cancel = |trader, strategy, cid, vid| {
-            publish(OrderEventAny::CancelRejected(OrderCancelRejected::new(
+        let cancel = |trader, strategy, instrument, cid, vid, command_id| {
+            let mut event = OrderCancelDenied::new(
                 trader,
                 strategy,
-                command.instrument_id(),
+                instrument,
                 cid,
                 "Paper cancel not dispatched".into(),
                 UUID4::new(),
                 now,
                 now,
-                false,
                 vid,
                 Some(account),
-            )));
+            );
+            event.causation_id = Some(command_id);
+            publish(OrderEventAny::CancelDenied(event));
         };
         let cancel_one = |cmd: &CancelOrder| {
             cancel(
                 cmd.trader_id,
                 cmd.strategy_id,
+                cmd.instrument_id,
                 cmd.client_order_id,
                 cmd.venue_order_id,
+                cmd.command_id,
             )
         };
         match command {
-            TradingCommand::SubmitOrder(c) => deny(c.trader_id, c.strategy_id, c.client_order_id),
-            TradingCommand::SubmitOrderList(c) => {
-                for &cid in &c.order_list.client_order_ids {
-                    deny(c.trader_id, c.strategy_id, cid);
-                }
-            }
+            TradingCommand::SubmitOrder(c) => deny(&c.order_init),
+            TradingCommand::SubmitOrderList(c) => c.order_inits.iter().for_each(deny),
             TradingCommand::ModifyOrder(c) => modify(c),
             TradingCommand::ModifyOrders(c) => c.modifies.iter().for_each(modify),
             TradingCommand::CancelOrder(c) => cancel_one(c),
             TradingCommand::CancelOrders(c) => c.cancels.iter().for_each(cancel_one),
             TradingCommand::CancelAllOrders(c) => {
-                eprintln!("velod: Paper cancel-all not dispatched: {c}");
                 let cache = self.cache.borrow();
                 for order in cache.orders_open_refs(
                     None,
@@ -360,8 +443,10 @@ impl PaperSimState {
                     cancel(
                         c.trader_id,
                         c.strategy_id,
+                        order.instrument_id(),
                         order.client_order_id(),
                         order.venue_order_id(),
+                        c.command_id,
                     );
                 }
             }
@@ -381,8 +466,8 @@ impl PaperSimState {
             self.overflow("queue");
         }
         if self.failure.borrow().is_some() {
-            if let PaperEvent::Command(cmd, _, _) = event {
-                self.reject_unsent(&cmd, false);
+            if let PaperEvent::Command(cmd) = event {
+                self.reject_unsent(&cmd.command, false);
             }
             return;
         }
@@ -397,7 +482,13 @@ impl PaperSimState {
         // Only seed an unobserved market. A cache quote captured here may
         // already be newer than the earlier events still waiting in the FIFO.
         let quote = self.cache.borrow().quote(&command.instrument_id()).copied();
-        self.enqueue(PaperEvent::Command(Box::new(command), delay_ms, quote));
+        let generations = self.openings.generations(&command);
+        self.enqueue(PaperEvent::Command(Box::new(PaperCommand {
+            command,
+            generations,
+            delay_ms,
+            quote,
+        })));
         self.check()
     }
 
@@ -451,12 +542,13 @@ impl PaperSimState {
         }
     }
 
-    fn dispatch(
-        &self,
-        command: TradingCommand,
-        delay_ms: u64,
-        quote: Option<QuoteTick>,
-    ) -> anyhow::Result<()> {
+    fn dispatch(&self, queued: PaperCommand) -> anyhow::Result<()> {
+        let PaperCommand {
+            command,
+            generations,
+            delay_ms,
+            quote,
+        } = queued;
         // A panic during registration or clock advancement is still before
         // handoff. Keep that command covered by the same rejection rule.
         struct Unsent<'a>(&'a PaperSimState, Option<TradingCommand>);
@@ -492,6 +584,16 @@ impl PaperSimState {
             self.overflow("arrival table");
             self.check()?;
         }
+        // Clock advancement and quote processing may themselves close a gate.
+        // The unsent guard denies every child without faulting the consumer.
+        if generations.is_none()
+            || generations
+                != self
+                    .openings
+                    .generations(pending.1.as_ref().expect("unsent Paper command"))
+        {
+            return Ok(());
+        }
         self.schedule_arrival(sent, delay_ms);
         // Crossing this line transfers ownership to the native exchange.
         // On any error we keep the risk reservation until reconciliation.
@@ -510,15 +612,15 @@ impl PaperSimState {
     }
 
     fn process_event(&self, event: PaperEvent) -> anyhow::Result<()> {
-        if let PaperEvent::Command(command, delay, quote) = event {
-            return self.dispatch(*command, delay, quote);
+        if let PaperEvent::Command(command) = event {
+            return self.dispatch(*command);
         }
         let (id, time) = match &event {
             PaperEvent::Quote(q) => (Some(q.instrument_id), q.ts_init),
             PaperEvent::Depth(d, _) => (Some(d.instrument_id), d.ts_init),
             PaperEvent::Mark(m) => (Some(m.instrument_id), m.ts_init),
             PaperEvent::Trade(t) => (Some(t.instrument_id), t.ts_init),
-            PaperEvent::Command(_, _, _) => unreachable!(),
+            PaperEvent::Command(_) => unreachable!(),
             PaperEvent::Funding(due) => {
                 let ts = self.advance_clock(*due);
                 self.settle(ts);
@@ -562,7 +664,7 @@ impl PaperSimState {
                     ex.process_mark_price(&update)?;
                 }
                 PaperEvent::Trade(trade) => ex.process_trade_tick(&trade)?,
-                PaperEvent::Command(_, _, _) => unreachable!(),
+                PaperEvent::Command(_) => unreachable!(),
                 PaperEvent::Funding(_) => unreachable!(),
             }
         }
@@ -1589,6 +1691,7 @@ mod tests {
                 vec![SimulationModuleHandle::from_rc(probe)],
             )
             .unwrap(),
+            VeloRiskGuard::in_memory(),
         )
         .unwrap();
         for inst in FixtureDataClient::default_instruments(spec.venue) {
@@ -1671,6 +1774,7 @@ mod tests {
             AccountId::from("HYPERLIQUID-001"),
             Rc::default(),
             build_simulated_venue_config(&spec, InsertDelay::Exchange, vec![]).unwrap(),
+            VeloRiskGuard::in_memory(),
         )
         .unwrap();
         // The consumer must register dynamically discovered instruments before sending.
@@ -1811,6 +1915,392 @@ mod tests {
         }
     }
 
+    use crate::live_host::LiveNodeContext;
+
+    fn paper_host_case<F>(case: impl FnOnce(LiveNodeContext) -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        use crate::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(tokio::task::LocalSet::new().run_until(async {
+                let host = LiveNodeHost::build_paper(
+                    TraderId::from("PAPER-QUEUE-001"),
+                    Venue::from("HYPERLIQUID"),
+                    Money::from("100000 USDC"),
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                host.run_hosted(move |ctx| async move {
+                    ctx.wait_until_running(Duration::from_secs(5)).await?;
+                    case(ctx).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn publish_quotes(q: QuoteTick, count: usize) {
+        let topic = msgbus::switchboard::get_quotes_topic(q.instrument_id);
+        for _ in 0..count {
+            msgbus::publish_quote(topic, &q);
+        }
+    }
+
+    async fn wait_for_order(ctx: &LiveNodeContext, cid: ClientOrderId, expected: OrderStatus) {
+        let status = || ctx.node.cache.borrow().order_ref(&cid).unwrap().status();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = status();
+                if current == expected || current.is_closed() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{cid} still {:?}, expected {expected:?}", status()));
+        assert_eq!(status(), expected, "{cid}");
+    }
+
+    async fn nuke_queued_openings(ctx: LiveNodeContext, resume: bool) {
+        use nautilus_model::{identifiers::OrderListId, orders::OrderList};
+        use velo_command::protocol::NukeTaskState;
+        let gate = ctx.risk_gate();
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let ids = ["SINGLE", "LIST-A", "LIST-B"];
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
+        msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            TypedHandler::from(move |ev: &OrderEventAny| {
+                observed.borrow_mut().push(ev.clone());
+            }),
+            None,
+        );
+        let [single, a, b] = ids.map(|id| limit(&ctx.node.cache, ctx.trader_id, id, now));
+        let list = SubmitOrderList::new(
+            ctx.trader_id,
+            None,
+            a.strategy_id,
+            OrderList::new(
+                OrderListId::from("LIST-001"),
+                a.instrument_id,
+                a.strategy_id,
+                vec![a.client_order_id, b.client_order_id],
+                now,
+            ),
+            vec![a.order_init, b.order_init],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            now,
+            None,
+        );
+        gate.admit(&ids.map(proposal)).unwrap();
+        let PaperEvent::Quote(q) = ask(100.0, now) else {
+            unreachable!()
+        };
+        publish_quotes(q, 1);
+        ctx.node
+            .exec_engine
+            .borrow()
+            .execute(TradingCommand::SubmitOrder(single));
+        ctx.node
+            .exec_engine
+            .borrow()
+            .execute(TradingCommand::SubmitOrderList(list));
+        assert_eq!(gate.status().open_orders_count, 3);
+        for cid in ids.map(ClientOrderId::from) {
+            let cache = ctx.node.cache.borrow();
+            assert!(cache.is_order_dispatched(&cid));
+            assert_eq!(
+                cache.order_ref(&cid).unwrap().status(),
+                OrderStatus::Initialized
+            );
+        }
+        let report = crate::nuke_manager::execute_kill_switch(&ctx, None, false)
+            .await
+            .unwrap();
+        assert_eq!(report.state, NukeTaskState::CompletedLatched);
+        assert!(gate.is_paused());
+        assert!(events.borrow().is_empty());
+        if resume {
+            // No yield between halt and reopening: the worker only sees the new generation.
+            gate.set_paused_in_memory(false, Some(&ctx.node.risk_engine));
+        }
+        for cid in ids.map(ClientOrderId::from) {
+            wait_for_order(&ctx, cid, OrderStatus::Denied).await;
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order_ref(&cid).unwrap();
+            assert!(order.filled_qty().is_zero());
+            let events = events.borrow();
+            let mut receipts = events.iter().filter(|e| e.client_order_id() == cid);
+            assert!(matches!(receipts.next(), Some(OrderEventAny::Denied(_))));
+            assert!(receipts.next().is_none());
+        }
+        assert_eq!(gate.status().open_orders_count, 0);
+        assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+        assert_eq!(
+            ctx.node
+                .cache
+                .borrow()
+                .positions_open_count(None, None, None, None, None),
+            0
+        );
+        if resume {
+            // The hosted fixture can publish its own quotes while we await the denials.
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let PaperEvent::Quote(q) = ask(100.0, now) else {
+                unreachable!()
+            };
+            publish_quotes(q, 1);
+            let cmd = limit(&ctx.node.cache, ctx.trader_id, "FRESH", now);
+            let cid = cmd.client_order_id;
+            gate.admit(&[proposal("FRESH")]).unwrap();
+            ctx.node
+                .exec_engine
+                .borrow()
+                .execute(TradingCommand::SubmitOrder(cmd));
+            wait_for_order(&ctx, cid, OrderStatus::Filled).await;
+        }
+    }
+
+    #[test]
+    fn paper_nuke_denies_queued_single_and_list_before_submitted() {
+        paper_host_case(|ctx| nuke_queued_openings(ctx, false));
+    }
+
+    #[test]
+    fn paper_nuke_immediate_resume_only_permits_new_openings() {
+        paper_host_case(|ctx| nuke_queued_openings(ctx, true));
+    }
+
+    #[test]
+    fn paper_strategy_freeze_retires_only_its_generation_and_releases_once() {
+        let sim = order_sim(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_exec_event_sender(tx);
+        let risk = &sim.risk_gate;
+        // A future timestamp cannot substitute for the captured generation.
+        let t =
+            UnixNanos::from(get_atomic_clock_realtime().get_time_ns().as_u64() + 60_000_000_000);
+        let cmd = limit(&sim.cache, TraderId::from("QUEUE-001"), "STALE", t);
+        let cid = cmd.client_order_id;
+        let sid = cmd.strategy_id;
+        let mut peer = cmd.clone();
+        peer.strategy_id = StrategyId::from("PEER-002");
+        peer.order_init.strategy_id = peer.strategy_id;
+        let peer = TradingCommand::SubmitOrder(peer);
+        let peer_stamp = sim.openings.generations(&peer).unwrap();
+        let cancel = TradingCommand::CancelOrder(CancelOrder::new(
+            cmd.trader_id,
+            None,
+            sid,
+            cmd.instrument_id,
+            cid,
+            None,
+            UUID4::new(),
+            t,
+            None,
+            None,
+        ));
+        let mut reduce = cmd.clone();
+        reduce.order_init.reduce_only = true;
+        let reduce = TradingCommand::SubmitOrder(reduce);
+        let reduction = sim.openings.generations(&reduce).unwrap();
+        let cancellation = sim.openings.generations(&cancel).unwrap();
+        risk.admit(&[proposal("STALE")]).unwrap();
+        sim.queue_command(TradingCommand::SubmitOrder(cmd), 0)
+            .unwrap();
+        risk.set_strategy_paused(sid.as_str(), true).unwrap();
+        assert_eq!(sim.openings.generations(&peer), Some(peer_stamp));
+        risk.set_strategy_paused(sid.as_str(), false).unwrap();
+        let revision = risk.state_version();
+        let before = revision.load(Ordering::Acquire);
+        let event = sim.events.borrow_mut().pop_front().unwrap();
+        sim.process_event(event).unwrap();
+        assert_eq!(revision.load(Ordering::Acquire), before + 1);
+        assert_eq!(risk.status().open_orders_count, 0);
+        assert!(
+            matches!(rx.try_recv(),Ok(ExecutionEvent::Order(OrderEventAny::Denied(e))) if e.client_order_id == cid)
+        );
+        assert!(rx.try_recv().is_err());
+        risk.on_order_denied(&cid);
+        assert_eq!(revision.load(Ordering::Acquire), before + 1);
+        risk.set_paused_in_memory(true, None);
+        assert!(sim.openings.generations(&peer).is_none());
+        assert_eq!(sim.openings.generations(&reduce), Some(reduction));
+        assert_eq!(sim.openings.generations(&cancel), Some(cancellation));
+    }
+
+    async fn resting_gtc(ctx: &LiveNodeContext) -> SubmitOrder {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let cmd = limit(&ctx.node.cache, ctx.trader_id, "REST", now);
+        let cid = cmd.client_order_id;
+        ctx.risk_gate().admit(&[proposal("REST")]).unwrap();
+        publish_quotes(
+            FixtureDataClient::fixture_quote(cmd.instrument_id, 0.0, now),
+            1,
+        );
+        ctx.node
+            .exec_engine
+            .borrow()
+            .execute(TradingCommand::SubmitOrder(cmd.clone()));
+        wait_for_order(ctx, cid, OrderStatus::Accepted).await;
+        cmd
+    }
+
+    #[test]
+    fn paper_batch_cancel_overflow_reports_not_sent_to_manual_waiter() {
+        use velo_command::{command::Command, protocol::ExchangeResult};
+        paper_host_case(|ctx| async move {
+            let order = resting_gtc(&ctx).await;
+            let cid = order.client_order_id;
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let q = FixtureDataClient::fixture_quote(order.instrument_id, 0.0, now);
+            let engine = Rc::downgrade(&ctx.node.exec_engine);
+            let gate = ctx.risk_gate();
+            let guard = gate.clone();
+            // Surround the real engine dispatch with a synchronous market burst,
+            // leaving no yield point for Paper to consume the final queue slot.
+            msgbus::register_trading_command_endpoint(
+                msgbus::MessagingSwitchboard::exec_engine_execute(),
+                msgbus::TypedIntoHandler::from(move |cmd: TradingCommand| {
+                    let TradingCommand::CancelOrders(batch) = &cmd else {
+                        panic!("expected batch cancel")
+                    };
+                    assert_eq!(batch.cancels.len(), 1);
+                    assert_ne!(batch.cancels[0].command_id, batch.command_id);
+                    publish_quotes(q, PAPER_QUEUE_CAPACITY - 1);
+                    engine.upgrade().unwrap().borrow().execute(cmd);
+                    assert!(!guard.is_paused());
+                    publish_quotes(q, 1);
+                    assert!(guard.is_paused());
+                }),
+            );
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                ctx.execute_manual_command(&Command::CancelAll { symbol: None }, None),
+            )
+            .await
+            .expect("local cancellation did not resolve promptly")
+            .unwrap();
+            let Some(ExchangeResult::CancelBatch(result)) = outcome.exchange else {
+                panic!("no batch result")
+            };
+            assert_eq!(
+                (
+                    result.not_sent,
+                    result.unknown,
+                    result.rejected,
+                    result.canceled
+                ),
+                (1, 0, 0, 0)
+            );
+            assert_eq!(
+                ctx.node.cache.borrow().order_ref(&cid).unwrap().status(),
+                OrderStatus::Accepted
+            );
+            assert_eq!(gate.status().open_orders_count, 1);
+            assert_eq!(gate.status().total_open_notional, Decimal::new(105, 2));
+        });
+    }
+
+    #[test]
+    fn paper_batch_modify_denial_only_rolls_back_the_matching_version() {
+        paper_host_case(|ctx| async move {
+            let order = resting_gtc(&ctx).await;
+            let cid = order.client_order_id;
+            let gate = ctx.risk_gate();
+            let first = UUID4::new();
+            let second = UUID4::new();
+            for (id, qty) in [(first, 2), (second, 3)] {
+                gate.admit_amend(&cid, None, Some(Decimal::new(qty, 2)), None)
+                    .unwrap();
+                gate.bind_amend(&cid, id);
+            }
+            assert_eq!(gate.status().total_open_notional, Decimal::new(315, 2));
+            let denied = Rc::new(RefCell::new(Vec::new()));
+            let receipts = denied.clone();
+            msgbus::subscribe_order_events(
+                "events.order.*".into(),
+                TypedHandler::from(move |ev: &OrderEventAny| {
+                    if let OrderEventAny::ModifyDenied(e) = ev {
+                        receipts
+                            .borrow_mut()
+                            .push((e.client_order_id, e.causation_id));
+                    }
+                }),
+                None,
+            );
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let change = ModifyOrder::new(
+                ctx.trader_id,
+                None,
+                order.strategy_id,
+                order.instrument_id,
+                cid,
+                None,
+                Some(Quantity::from("0.03000")),
+                None,
+                None,
+                second,
+                now,
+                None,
+                None,
+            );
+            let batch = BatchModifyOrders::new(
+                ctx.trader_id,
+                None,
+                order.strategy_id,
+                order.instrument_id,
+                vec![change],
+                UUID4::new(),
+                now,
+                None,
+                None,
+            );
+            let q = FixtureDataClient::fixture_quote(order.instrument_id, 0.0, now);
+            publish_quotes(q, PAPER_QUEUE_CAPACITY - 1);
+            ctx.node
+                .exec_engine
+                .borrow()
+                .execute(TradingCommand::ModifyOrders(batch));
+            publish_quotes(q, 1);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while denied.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("missing correlated local modification denial");
+            assert_eq!(*denied.borrow(), [(cid, Some(second))]);
+            assert_eq!(
+                ctx.node.cache.borrow().order_ref(&cid).unwrap().status(),
+                OrderStatus::Accepted
+            );
+            assert_eq!(gate.status().total_open_notional, Decimal::new(210, 2));
+            gate.reject_amend(&cid, Some(first));
+            assert_eq!(gate.status().total_open_notional, Decimal::new(105, 2));
+        });
+    }
+
     #[test]
     fn paper_host_reports_overflow_and_closes_actual_opening_gate_with_or_without_funding() {
         use crate::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
@@ -1913,6 +2403,7 @@ mod tests {
                     assert_eq!(sim.risk_gate.status().open_orders_count,2);
                     let cancel = CancelOrder::new(trader,None,later.strategy_id,later.instrument_id,prior_id,None,UUID4::new(),now,None,None);
                     let modify = ModifyOrder::new(trader,None,later.strategy_id,later.instrument_id,prior_id,None,None,Some(Price::from("102.0")),None,UUID4::new(),now,None,None);
+                    let (modify_id,cancel_id) = (modify.command_id,cancel.command_id);
                     sim.queue_command(TradingCommand::ModifyOrder(modify),0).unwrap();
                     sim.queue_command(TradingCommand::CancelOrder(cancel),0).unwrap();
                     if fault == "queue overflow" {
@@ -1939,8 +2430,8 @@ mod tests {
                     assert_eq!(sim.risk_gate.status().open_orders_count,1);
                     assert!(sim.events.borrow().is_empty());
                     if let Some((_,unsettled)) = &sim.funding { assert!(unsettled.load(Ordering::Acquire)); }
-                    assert!(matches!(rx.try_recv(),Ok(ExecutionEvent::Order(OrderEventAny::ModifyRejected(e))) if e.client_order_id == prior_id));
-                    assert!(matches!(rx.try_recv(),Ok(ExecutionEvent::Order(OrderEventAny::CancelRejected(e))) if e.client_order_id == prior_id));
+                    assert!(matches!(rx.try_recv(),Ok(ExecutionEvent::Order(OrderEventAny::ModifyDenied(e))) if e.client_order_id == prior_id && e.causation_id == Some(modify_id)));
+                    assert!(matches!(rx.try_recv(),Ok(ExecutionEvent::Order(OrderEventAny::CancelDenied(e))) if e.client_order_id == prior_id && e.causation_id == Some(cancel_id)));
                     let ExecutionEvent::Order(event @ OrderEventAny::Denied(_)) = rx.try_recv().unwrap() else {panic!("missing denial")};
                     sim.cache.borrow_mut().update_order(&event).unwrap();
                     assert_eq!(sim.cache.borrow().order_ref(&later_id).unwrap().status(),OrderStatus::Denied);
@@ -2123,6 +2614,7 @@ mod tests {
                 AccountId::from("HYPERLIQUID-001"),
                 Rc::new(RefCell::new(Cache::default())),
                 build_simulated_venue_config(&spec, InsertDelay::Exchange, modules()).unwrap(),
+                VeloRiskGuard::in_memory(),
             )
             .unwrap();
             for inst in &instruments {

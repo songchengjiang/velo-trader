@@ -643,12 +643,14 @@ fn replay_through(
         let split = data
             .as_slice()
             .partition_point(|d| d.ts_init().as_millis() < ms);
+        let interval = std::mem::take(initial_interval);
         if split != 0 {
-            run_chunk(
-                engine,
-                data.by_ref().take(split).collect(),
-                std::mem::take(initial_interval),
-            )?;
+            run_chunk(engine, data.by_ref().take(split).collect(), interval)?;
+        } else if ms != 0 && ms.saturating_mul(1_000_000) <= interval {
+            // The first empty run also starts the trader and installs bar timers.
+            // Anchor a zero UTC origin before advancing to the funding edge,
+            // just as run_chunk does when the first input is a market tick.
+            advance_bar_clock(engine, 0)?;
         }
         advance_bar_clock(engine, ms)?;
         sampler
