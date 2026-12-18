@@ -1012,7 +1012,7 @@ fn run_engine_thread(
                 run_error = Some(err);
                 break;
             }
-            if let Err(err) = stage_quote_frames(&mounted, &batch.quote_frames) {
+            if let Err(err) = stage_quote_frames(&mounted, &batch.quote_frames, &batch.data) {
                 run_error = Some(err);
                 break;
             }
@@ -1024,6 +1024,13 @@ fn run_engine_thread(
                 batch.data,
                 batch.last_time_ms,
             ) {
+                run_error = Some(err);
+                break;
+            }
+            if let Err(err) = mounted
+                .iter()
+                .try_for_each(|binding| binding.session()?.borrow().check_receipts())
+            {
                 run_error = Some(err);
                 break;
             }
@@ -1184,16 +1191,34 @@ fn open_trading_window(mounted: &[MountedReplay], start: UnixNanos) -> anyhow::R
 fn stage_quote_frames(
     mounted: &[MountedReplay],
     frames: &[(InstrumentId, u64)],
+    data: &[Data],
 ) -> anyhow::Result<()> {
+    let mut pairs = Vec::with_capacity(frames.len());
+    if !frames.is_empty() {
+        for (index, event) in data.iter().enumerate() {
+            let Data::BookDeltas(book) = event else {
+                continue;
+            };
+            let id = book.instrument_id;
+            anyhow::ensure!(
+                frames.get(pairs.len()) == Some(&(id, book.sequence))
+                    && matches!(data.get(index + 1), Some(Data::Quote(q)) if q.instrument_id == id && q.ts_init == book.ts_init && q.ts_event == book.ts_event),
+                "Missing or mismatched BBO for {id} sequence {}",
+                book.sequence
+            );
+            pairs.push((id, book.sequence, book.ts_init.as_u64()));
+        }
+        anyhow::ensure!(pairs.len() == frames.len(), "Incomplete replay frame keys");
+    }
+    let pairs = Rc::new(pairs);
     for binding in mounted {
         let mut actor = try_get_actor_unchecked::<VeloStrategyBridge>(&binding.id.inner())
             .ok_or_else(|| anyhow::anyhow!("missing strategy {} at chunk boundary", binding.id))?;
         let ctx = actor.driver_context();
-        binding
-            .session()?
-            .borrow_mut()
-            .frames
-            .stage(ctx.plan, frames);
+        let session = binding.session()?;
+        let mut driver = session.borrow_mut();
+        driver.frames.stage(ctx.plan, frames);
+        driver.stage_receipts(&ctx, pairs.clone())?;
     }
     Ok(())
 }

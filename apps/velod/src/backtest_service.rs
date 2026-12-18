@@ -128,11 +128,12 @@ struct State {
     workers: Arc<velo_backtest::WorkerBudget>,
     history: Arc<Mutex<JobHistory>>,
 }
-async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
+fn service_state(
+    shutdown: watch::Sender<bool>,
+    workers: Arc<velo_backtest::WorkerBudget>,
+) -> Rc<State> {
     let job_slots = workers.job_slots();
-    let mut listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
-    let (shutdown, mut shutting_down) = watch::channel(false);
-    let state = Rc::new(State {
+    Rc::new(State {
         info: DaemonInfo {
             server_instance_id: Some(nautilus_core::UUID4::new().to_string()),
             capabilities: vec![CAPABILITY.into()],
@@ -156,7 +157,13 @@ async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io:
         permits: Arc::new(Semaphore::new(job_slots)),
         workers,
         history: Arc::default(),
-    });
+    })
+}
+async fn serve(idle_secs: u64, workers: Arc<velo_backtest::WorkerBudget>) -> io::Result<()> {
+    let job_slots = workers.job_slots();
+    let mut listener = LocalListener::bind(&Endpoint::for_environment(Environment::Backtest)?)?;
+    let (shutdown, mut shutting_down) = watch::channel(false);
+    let state = service_state(shutdown, workers);
     let mut connections = JoinSet::new();
     let mut last = Instant::now();
     let mut tick = interval(Duration::from_secs(1));
@@ -486,6 +493,119 @@ impl Write for ChunkWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_cancellation_omits_settlement_but_preserves_frame_progress() {
+        use velo_command::ipc::connect;
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::with_namespace(
+            Environment::Backtest,
+            &format!("bt-partial-{}", std::process::id()),
+        )
+        .unwrap();
+        let mut listener = LocalListener::bind(&endpoint).unwrap();
+        let state = service_state(
+            watch::channel(false).0,
+            Arc::new(velo_backtest::WorkerBudget::for_host(1)),
+        );
+        // Warm the actual service and prove that the same fixture fills an
+        // order and finishes seven frames before testing both cancel points.
+        for (id, callback) in [(1, ""), (2, "on_stop"), (3, "on_order_event")] {
+            let script = r#"export default {
+                on_start(c){c.trade.limit({side:"BUY",amount:"0.01000",price:"102.0"})},
+                on_quote(){}, CALLBACK
+            }"#
+            .replace(
+                "CALLBACK",
+                &if callback.is_empty() {
+                    String::new()
+                } else {
+                    format!("{callback}(c){{if(c.query.fills().length===1)while(true){{}}}}")
+                },
+            );
+            std::fs::write(dir.path().join("race.ts"), script).unwrap();
+            let request = IpcRequest::Backtest(JobRequest {
+                server_instance_id: state.info.server_instance_id.clone().unwrap(),
+                session_id: "partial".into(),
+                request_id: id,
+                cwd: dir.path().to_owned(),
+                args: [
+                    "run",
+                    "--parquet",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../cli/tests/fixtures/opt_l2.parquet"
+                    ),
+                    "--funding-catalog",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../crates/velo-backtest/tests/fixtures/short-funding"
+                    ),
+                    "--strategy",
+                    "race.ts",
+                    "--from",
+                    "1704083260000",
+                    "--to",
+                    "1704083267000",
+                    "--chunk-frames",
+                    "1",
+                    "--submit-latency-ms",
+                    "0",
+                    "--max-order-notional",
+                    "10",
+                    "--json",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            });
+            let mut peer = connect(&endpoint).await.unwrap();
+            let stream = listener.accept().await.unwrap();
+            let client = async {
+                send(&mut peer, &request).await.unwrap();
+                let mut data = Vec::new();
+                let mut acknowledged = false;
+                loop {
+                    let event: JobEvent = read_frame(&mut peer).await.unwrap().unwrap();
+                    match event {
+                        JobEvent::BacktestAccepted { job_id } if id != 1 => {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            send(&mut peer, &JobControl::Cancel { job_id })
+                                .await
+                                .unwrap();
+                        }
+                        JobEvent::Heartbeat | JobEvent::BacktestAccepted { .. } => {}
+                        JobEvent::CancelAck { job_id } if job_id == id && !acknowledged => {
+                            acknowledged = true
+                        }
+                        JobEvent::Chunk { data: chunk, .. } if id == 1 => data.extend(chunk),
+                        JobEvent::End { .. } if id == 1 => {}
+                        JobEvent::Finished { code: 0, .. } if id == 1 => {
+                            let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                            assert_eq!(value["summary"]["frames"], 7);
+                            assert_eq!(value["summary"]["fill_count"], 1);
+                            break;
+                        }
+                        JobEvent::BacktestCanceled { job_id, partial }
+                            if acknowledged && id == job_id =>
+                        {
+                            if id == 2 {
+                                assert!(partial.is_none(), "{partial:?}");
+                            } else {
+                                let partial = partial.unwrap();
+                                assert_eq!(partial["summary"]["frames"], 1);
+                                assert_eq!(partial["summary"]["fill_count"], 1);
+                            }
+                            break;
+                        }
+                        _ => panic!("unexpected job event {event:?}"),
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(session(stream, state.clone()), client);
+            result.unwrap();
+        }
+    }
 
     #[test]
     fn active_tickets_survive_pipe_loss_and_rotation() {

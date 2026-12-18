@@ -155,6 +155,11 @@ impl StrictOrdered {
                 return Delivery::Queued;
             }
             if queue.frames.len() >= DEFAULT_MAILBOX_BAR_CAPACITY {
+                // A dropped bar is counted. Losing an invalidation would
+                // let the worker reuse a withdrawn book after resume.
+                if !batch.gaps.is_empty() {
+                    self.revoke();
+                }
                 return Delivery::Dropped;
             }
         } else {
@@ -541,15 +546,17 @@ impl MarketMailbox {
         Ok(conflated)
     }
 
-    fn invalidate_book(&self, id: InstrumentId) {
-        let Some(idx) = self.index(id) else { return };
+    fn invalidate_book(&self, id: InstrumentId) -> bool {
+        let Some(idx) = self.index(id) else {
+            return false;
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.latest_books[idx] = None;
         inner.latest_book_snapshots[idx] = None;
         let gap = (id, InputGap::BookDeltas);
         if self.ordered.is_some() {
             drop(inner);
-            self.enqueue(StepBatch {
+            return self.enqueue(StepBatch {
                 gaps: vec![gap],
                 ..Default::default()
             });
@@ -559,6 +566,7 @@ impl MarketMailbox {
             }
             self.notify.notify_one();
         }
+        false
     }
 
     pub fn push_book_snapshot(&self, snapshot: BookSnapshot) {
@@ -766,8 +774,8 @@ impl MailboxDriver {
             if deliver_deltas && let Some(gate) = &ctx.plan.strategy.role_gate {
                 gate.invalidate_book(deltas.instrument_id, deltas.ts_init.as_u64());
             }
-            if deliver_deltas || inputs.quotes {
-                mailbox.invalidate_book(deltas.instrument_id);
+            if (deliver_deltas || inputs.quotes) && mailbox.invalidate_book(deltas.instrument_id) {
+                Self::record_market_event_drop(ctx, "book gap");
             }
             return Ok(());
         }
@@ -932,6 +940,80 @@ mod barrier_tests {
         assert!(mailbox.reached_barrier(cut));
         assert!(mailbox.drain_into_batch(&mut frame));
         assert_eq!(frame.quotes, [quote(4)]);
+    }
+
+    #[test]
+    fn paused_bridge_delivers_clear_before_barrier_or_revokes_the_generation() {
+        use crate::{
+            bridge::{BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+            risk_guard::VeloRiskGuard,
+        };
+        use nautilus_common::actor::DataActor;
+        use nautilus_model::{
+            data::{BarType, OrderBookDelta},
+            types::{Price, Quantity},
+        };
+
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let bt = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        for bars in [4095u64, 4096, 4120] {
+            let epoch = Arc::new(AtomicU64::new(7));
+            let mailbox =
+                MarketMailbox::strict_ordered(vec![id], epoch.clone(), 7, Arc::default(), false);
+            let telemetry = BridgeTelemetry::default();
+            let mut bridge = VeloStrategyBridge::new(
+                StrategyId::from("VELO-TEST-1"),
+                BridgeSubscriptions::single(id, true, false, true, vec![bt]).with_l2_frames(),
+                MailboxDriver::new(mailbox.clone()),
+                VeloRiskGuard::in_memory(),
+                telemetry.clone(),
+            );
+            mailbox.set_paused(true);
+            let px = Price::from("100.0");
+            for t in 1..=bars {
+                bridge
+                    .on_bar(&Bar::new(
+                        bt,
+                        px,
+                        px,
+                        px,
+                        px,
+                        Quantity::from("1.0"),
+                        t.into(),
+                        t.into(),
+                    ))
+                    .unwrap();
+            }
+            let overflow = bars.saturating_sub(4096);
+            assert_eq!(telemetry.bars_dropped.load(Ordering::Acquire), overflow);
+            assert_eq!(epoch.load(Ordering::Acquire), 7);
+            let mut clear = OrderBookDelta::clear(id, 1, 5000.into(), 5000.into());
+            clear.flags = nautilus_model::enums::RecordFlag::F_LAST as u8;
+            bridge
+                .on_book_deltas(&OrderBookDeltas::new(id, vec![clear]))
+                .unwrap();
+            let (cut, _) = mailbox.param_barrier();
+            assert!(!mailbox.reached_barrier(cut));
+            assert_eq!(
+                telemetry.market_events_dropped.load(Ordering::Acquire),
+                overflow + u64::from(bars >= 4096)
+            );
+            if bars >= 4096 {
+                assert_eq!(epoch.load(Ordering::Acquire), 8);
+                continue;
+            }
+            assert_eq!(epoch.load(Ordering::Acquire), 7);
+            mailbox.set_paused(false);
+            let mut frame = StepBatch::default();
+            for t in 1..=bars {
+                assert!(mailbox.drain_into_batch(&mut frame));
+                assert_eq!(frame.bars[0].ts_init.as_u64(), t);
+            }
+            assert!(!mailbox.reached_barrier(cut));
+            assert!(mailbox.drain_into_batch(&mut frame));
+            assert_eq!(frame.gaps, [(id, InputGap::BookDeltas)]);
+            assert!(mailbox.reached_barrier(cut));
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::{CONTROL_TIMEOUT, history::HistoryWriter};
-use crate::local::{LiveBackendSlot, SharedLiveState};
+use crate::local::{LiveBackendSlot, PARAM_LEASE, ParamLease, SharedLiveState};
 use nautilus_model::identifiers::{InstrumentId, StrategyId};
 use serde_json::Value;
 use std::{
@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 use velo_command::{
     manifest::BarSource,
@@ -274,7 +274,7 @@ pub(super) fn apply_run_counters(s: &mut StrategyStatus, c: &RunCounters) {
     s.bars_processed = c.bars_processed.load(Ordering::Relaxed);
 }
 
-pub(super) enum Control {
+pub(super) enum Control<R = ParamReply> {
     Lifecycle {
         action: ControlAction,
         reply: ControlReply,
@@ -282,8 +282,39 @@ pub(super) enum Control {
     UpdateParams {
         updates: BTreeMap<String, Value>,
         expected_version: Option<u64>,
-        reply: ControlReply,
+        reply: R,
     },
+}
+
+pub(super) struct ParamReply {
+    pub reply: ControlReply,
+    deadline: Instant,
+    lease: Option<ParamLease>,
+    submitted: Rc<std::cell::Cell<bool>>,
+}
+
+impl ParamReply {
+    pub fn is_closed(&self) -> bool {
+        self.reply.is_closed() || Instant::now() >= self.deadline
+    }
+
+    // Last local check, in the same poll as the synchronous worker send.
+    pub fn begin(&self) -> bool {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| !(lease.connected)())
+            || self.is_closed()
+        {
+            return false;
+        }
+        self.submitted.set(true);
+        true
+    }
+
+    pub fn send(self, result: Result<StrategyStatus, CommandError>) {
+        let _ = self.reply.send(result);
+    }
 }
 
 pub(super) type ControlReply = oneshot::Sender<Result<StrategyStatus, CommandError>>;
@@ -336,22 +367,63 @@ pub(super) fn select_run<'a>(
 
 pub(super) async fn send_control_request(
     commands: mpsc::Sender<Control>,
-    msg: Control,
+    msg: Control<ControlReply>,
     completion: oneshot::Receiver<Result<StrategyStatus, CommandError>>,
     wait: Duration,
     timeout_msg: &'static str,
     closed_msg: &'static str,
 ) -> Result<StrategyStatus, CommandError> {
+    let mut deadline = Instant::now() + wait;
+    let mut submitted = None;
+    let msg = match msg {
+        Control::Lifecycle { action, reply } => Control::Lifecycle { action, reply },
+        Control::UpdateParams {
+            updates,
+            expected_version,
+            reply,
+        } => {
+            let lease = PARAM_LEASE.try_with(Clone::clone).ok();
+            if let Some(lease) = &lease {
+                deadline = deadline.min(lease.deadline);
+            }
+            let flag = Rc::new(std::cell::Cell::new(false));
+            submitted = Some(flag.clone());
+            let reply = ParamReply {
+                reply,
+                deadline,
+                lease,
+                submitted: flag,
+            };
+            if reply.is_closed() {
+                return Err(error(
+                    "strategy_control_timeout",
+                    "Parameter update expired before submission.",
+                ));
+            }
+            Control::UpdateParams {
+                updates,
+                expected_version,
+                reply,
+            }
+        }
+    };
     commands.try_send(msg).map_err(|_| {
         error(
             "strategy_control_unavailable",
             "The strategy is stopped or processing too many controls. Run 'strat status'.",
         )
     })?;
-    timeout(wait, completion)
+    let reason = |fallback| match &submitted {
+        Some(flag) if flag.get() => {
+            "Parameter update submitted, outcome unknown. Check 'strat status' with --json before retrying."
+        }
+        Some(_) if Instant::now() >= deadline => "Parameter update expired before submission.",
+        _ => fallback,
+    };
+    timeout_at(deadline, completion)
         .await
-        .map_err(|_| error("strategy_control_timeout", timeout_msg))?
-        .map_err(|_| error("strategy_control_unavailable", closed_msg))?
+        .map_err(|_| error("strategy_control_timeout", reason(timeout_msg)))?
+        .map_err(|_| error("strategy_control_unavailable", reason(closed_msg)))?
 }
 
 pub(super) async fn send_control(

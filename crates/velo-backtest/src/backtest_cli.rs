@@ -693,6 +693,8 @@ fn execute_run(
             + snapshot.positions.capacity()
                 * size_of::<nautilus_model::reports::PositionStatusReport>(),
     )?;
+    // A cancellation racing normal settlement intentionally has no snapshot.
+    let has_partial = final_status.summary.is_some();
     let summary = final_status.summary.unwrap_or(snapshot.summary);
     let return_stats = args.return_bucket_ms.and(snapshot.return_stats);
     let strategies: Vec<StrategyStatus> = status_receivers
@@ -710,7 +712,7 @@ fn execute_run(
             .map(|s| s.chars().take(8192).collect());
     }
     if stop_flag.load(Ordering::Acquire) {
-        if args.json {
+        if args.json && has_partial {
             // No report or CSV may be published after cancellation. Keep the terminal diagnostics bounded.
             let states: Vec<_>=strategies.iter().take(64).map(|s|serde_json::json!({"state":s.state,"last_error":s.last_error.as_deref().map(|e|e.chars().take(256).collect::<String>())})).collect();
             diagnostics.partial =

@@ -408,6 +408,7 @@ impl SyncDirectDriverFactory {
             runtime,
             emitted_trades,
             awaiting_quote: None,
+            denial_callbacks: 0,
             tokio_rt: Rc::new(tokio_rt),
             stamp: StepStamp {
                 run_id: session.session_id,
@@ -500,7 +501,8 @@ pub struct SyncDirectDriver {
     _staged: Arc<StagedStrategy>,
     runtime: TsStrategyCore,
     emitted_trades: SharedTrades,
-    awaiting_quote: Option<(InstrumentId, u64)>,
+    awaiting_quote: Option<(InstrumentId, u64, u64)>,
+    denial_callbacks: usize,
     tokio_rt: Rc<tokio::runtime::Runtime>,
     stamp: StepStamp,
     core: BacktestStrategyCore,
@@ -537,6 +539,16 @@ impl SyncDirectDriver {
         self.plan_actions(actions, cache, ts_event_ns, logs)
     }
 
+    // Charge each synthetic event, including fan-out from multi-leg
+    // orders and denials raised by planning a denial callback's commands.
+    fn charge_denials(&mut self, count: usize) -> io::Result<()> {
+        self.denial_callbacks = self.denial_callbacks.saturating_add(count);
+        if self.denial_callbacks > crate::execution::driver::MAX_DENIAL_CALLBACKS {
+            return Err(io::Error::other("Local rejection callback limit exceeded"));
+        }
+        Ok(())
+    }
+
     fn plan_actions(
         &mut self,
         actions: Vec<StrategyTradeAction>,
@@ -550,20 +562,23 @@ impl SyncDirectDriver {
         let (mut commands, denials) =
             self.core
                 .plan_fire_and_forget_trades(actions, cache, ts_event_ns);
-        if self.execution_callbacks && !denials.is_empty() {
-            for denial in &denials {
+        if self.execution_callbacks {
+            self.charge_denials(denials.len())?;
+            let mut pending = std::collections::VecDeque::from(denials);
+            while let Some(denial) = pending.pop_front() {
                 logs.extend(
                     self.tokio_rt
-                        .block_on(self.runtime.invoke_execution(denial))
+                        .block_on(self.runtime.invoke_execution(&denial))
                         .map_err(io::Error::other)?,
                 );
                 let follow_up = self.drain_emitted_trades();
                 if !follow_up.is_empty() {
-                    commands.extend(
+                    let (planned, rejected) =
                         self.core
-                            .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns)
-                            .0,
-                    );
+                            .plan_fire_and_forget_trades(follow_up, cache, ts_event_ns);
+                    self.charge_denials(rejected.len())?;
+                    commands.extend(planned);
+                    pending.extend(rejected);
                 }
             }
         }
@@ -656,7 +671,10 @@ impl TsExecutionDriver for SyncDirectDriver {
 }
 
 impl BacktestStepHandler for SyncDirectDriver {
-    fn step_on_execution(&self) -> bool {
+    fn step_on_execution(&mut self, paired_quote: Option<(InstrumentId, u64, u64)>) -> bool {
+        if self.execution_callbacks && self.awaiting_quote.is_none() {
+            self.awaiting_quote = paired_quote;
+        }
         self.execution_callbacks
     }
 
@@ -721,7 +739,20 @@ impl BacktestStepHandler for SyncDirectDriver {
         // Fills can re-enter during the L2 half of a frame. Run the callback
         // against the current Cache immediately, but never price its actions
         // with the previous BBO. Plan them before this frame's quote callback.
-        if let Some((id, at)) = self.awaiting_quote {
+        if input.rejected_commands.is_empty() {
+            self.denial_callbacks = 0;
+        } else if self.execution_callbacks
+            && let Err(err) = self.charge_denials(
+                input
+                    .rejected_commands
+                    .iter()
+                    .map(|r| r.client_order_ids.len())
+                    .sum(),
+            )
+        {
+            return self.fault_step(all_commands, err);
+        }
+        if let Some((id, sequence, at)) = self.awaiting_quote {
             if ts == at && input.quote.is_some_and(|q| q.instrument_id == id) {
                 self.awaiting_quote = None;
                 match self.plan_emitted(Some(cache), ts, &mut step_logs) {
@@ -731,31 +762,8 @@ impl BacktestStepHandler for SyncDirectDriver {
             } else if ts != at || input.quote.is_some() {
                 return self.fault_step(
                     all_commands,
-                    io::Error::other("Missing paired quote for execution callback"),
+                    io::Error::other(format!("Missing paired quote for {id} sequence {sequence}")),
                 );
-            }
-        }
-        if self.execution_callbacks
-            && input.quote.is_none()
-            && let Some(event) = input.execution_events.first()
-        {
-            let (_, id) = event.owner();
-            // In a single-market session execution callbacks subscribe to
-            // quotes even without on_quote. Role sessions opt in per market.
-            let has_quotes = self
-                .core
-                .role_gate()
-                .is_none_or(|gate| gate.plan.session.index(id, |inputs| inputs.quote).is_ok());
-            if has_quotes
-                && let Some(book) = cache.order_book(&id)
-                && book.ts_last.as_u64() == ts
-                && cache.quote(&id).is_none_or(|q| {
-                    q.ts_init.as_u64() < ts
-                        || book.best_bid_price() != Some(q.bid_price)
-                        || book.best_ask_price() != Some(q.ask_price)
-                })
-            {
-                self.awaiting_quote = Some((id, ts));
             }
         }
         // The replay port delivers a native report immediately. Any local
@@ -1008,14 +1016,75 @@ mod receipt_tests {
         time::{Duration, Instant},
     };
 
+    fn write_l2_parquet(path: &std::path::Path, rows: &[(i64, &str, &str)]) {
+        use arrow_array::{
+            Int64Array, RecordBatch,
+            builder::{Int32Builder, ListBuilder, StringBuilder, StructBuilder},
+        };
+        use arrow_schema::{DataType, Field};
+        use parquet::arrow::ArrowWriter;
+        use std::fs;
+        let times: Vec<i64> = rows.iter().map(|(t, _, _)| 1704083260000 + *t).collect();
+        let mut levels = ListBuilder::new(ListBuilder::new(StructBuilder::from_fields(
+            vec![
+                Field::new("px", DataType::Utf8, false),
+                Field::new("sz", DataType::Utf8, false),
+                Field::new("n", DataType::Int32, false),
+            ],
+            rows.len() * 2,
+        )));
+        for &(_, bid, ask) in rows {
+            for px in [bid, ask] {
+                let sides = levels.values();
+                let level = sides.values();
+                level
+                    .field_builder::<StringBuilder>(0)
+                    .unwrap()
+                    .append_value(px);
+                level
+                    .field_builder::<StringBuilder>(1)
+                    .unwrap()
+                    .append_value("2.00000");
+                level
+                    .field_builder::<Int32Builder>(2)
+                    .unwrap()
+                    .append_value(1);
+                level.append(true);
+                sides.append(true);
+            }
+            levels.append(true);
+        }
+        let batch = RecordBatch::try_from_iter([
+            ("time", Arc::new(Int64Array::from(times)) as _),
+            ("levels", Arc::new(levels.finish()) as _),
+        ])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
     fn job(
         mode: &str,
         source: &str,
         stop: Arc<AtomicBool>,
         workers: &crate::WorkerBudget,
     ) -> (u8, Vec<u8>) {
+        run_probe(mode, source, stop, workers, &[], 1)
+    }
+
+    fn run_probe(
+        mode: &str,
+        source: &str,
+        stop: Arc<AtomicBool>,
+        workers: &crate::WorkerBudget,
+        rows: &[(i64, &str, &str)],
+        chunk: usize,
+    ) -> (u8, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("probe.ts"), source).unwrap();
+        let chunk = chunk.to_string();
         let mut args = vec![
             mode,
             "--parquet",
@@ -1032,11 +1101,16 @@ mod receipt_tests {
             "--to",
             "1704083290000",
             "--chunk-frames",
-            "1",
+            &chunk,
             "--max-order-notional",
             "10",
             "--json",
         ];
+        if !rows.is_empty() {
+            write_l2_parquet(&dir.path().join("rows.parquet"), rows);
+            args[2] = "rows.parquet";
+            args.extend(["--submit-latency-ms", "0"]);
+        }
         if mode == "opt" {
             args.extend(["--param", "size=1,2,3", "--jobs", "1"]);
         }
@@ -1052,6 +1126,110 @@ mod receipt_tests {
         )
         .unwrap();
         (code, out)
+    }
+
+    const REST: &[(i64, &str, &str)] = &[
+        (0, "100.0", "100.5"),
+        (10, "96.5", "97.0"),
+        (50, "98.5", "99.0"),
+        (100, "99.0", "99.5"),
+    ];
+    #[test]
+    fn resting_fill_prices_only_at_its_own_bbo_including_equal_timestamps() {
+        let same = [
+            REST[0],
+            (0, "96.5", "97.0"),
+            (0, "96.7", "97.2"),
+            REST[2],
+            REST[3],
+        ];
+        let cold = [
+            REST[0],
+            same[1],
+            (50, "100.7", "101.2"),
+            (100, "105.5", "106.0"),
+        ];
+        for (rows, initial, next, fills) in [
+            (REST, "98.0", "98.0", 1),
+            (&same[..], "98.0", "98.0", 1),
+            (&cold[..], "102.0", "101.5", 2),
+        ] {
+            for quote in ["", "on_quote(){},"] {
+                let script=r#"export default {
+                    QUOTE
+                    on_start(c){ c.trade.limit({side:"BUY",amount:"0.01000",price:"INITIAL"}); },
+                    on_order_event(c,e){
+                        if(e.type==="OrderAccepted") c.log(c.query.orders().map(o=>o.price)+":"+e.ts_event);
+                        if(e.type==="OrderCanceled") c.log("canceled");
+                        if(e.type==="OrderFilled" && c.query.fills().length===1)
+                            c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100});
+                    }
+                }"#.replace("QUOTE",quote).replace("INITIAL",initial);
+                let (code, out) = run_probe(
+                    "run",
+                    &script,
+                    Arc::default(),
+                    &crate::WorkerBudget::for_host(1),
+                    rows,
+                    if quote.is_empty() { 1 } else { 16 },
+                );
+                let r: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(code, 0, "{r}");
+                assert_eq!(r["summary"]["fill_count"], fills, "{r}");
+                let logs = &r["strategies"][0]["recent_logs"];
+                assert_eq!(logs[1], format!("{next}:1704083260050000000"), "{r}");
+                if fills == 1 {
+                    assert_eq!(logs[2], "canceled");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_local_denials_keep_event_time_and_are_bounded() {
+        for (n, when, count) in [
+            (1, "1704083260000000000@100.5", 1),
+            (4, "1704083260100000000@99.5", 0),
+            (0, "", 0),
+        ] {
+            let script = r#"
+                let q=0,deny=0;
+                function bad(c){c.trade.limit({side:"BUY",amount:"1.00000",price:"102.0"})}
+                export default {
+                    on_quote(c){if(++q===START)bad(c)},
+                    on_order_event(c,e){
+                        if(e.type==="OrderDenied"){
+                            c.log(e.ts_event+"@"+c.query.quote().ask_price);
+                            if(++deny===1 || LOOP)bad(c);
+                            else c.trade.market({side:"BUY",amount:"0.01000",slippage_bps:100});
+                        }
+                    }
+                }
+            "#
+            .replace("START", &n.max(1).to_string())
+            .replace("LOOP", if n == 0 { "true" } else { "false" });
+            let (code, out) = run_probe(
+                "run",
+                &script,
+                Arc::default(),
+                &crate::WorkerBudget::for_host(1),
+                REST,
+                1,
+            );
+            let r: Value = serde_json::from_slice(&out).unwrap();
+            let status = &r["strategies"][0];
+            if n == 0 {
+                assert_ne!(code, 0, "{r}");
+                assert_eq!(
+                    status["last_error"],
+                    "Local rejection callback limit exceeded"
+                );
+            } else {
+                assert_eq!(code, 0, "{r}");
+                assert_eq!(status["recent_logs"], serde_json::json!([when, when]));
+                assert_eq!(r["summary"]["fill_count"], count);
+            }
+        }
     }
 
     #[test]

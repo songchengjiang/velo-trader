@@ -36,7 +36,12 @@ pub struct BacktestStepOutput {
 pub trait BacktestStepHandler: 'static {
     /// Opt into receipt-only steps while the native event's Cache is still
     /// current. Native market-driven handlers keep their existing cadence.
-    fn step_on_execution(&self) -> bool {
+    /// During an L2 frame, identify its still pending BBO by instrument,
+    /// replay sequence and visibility time, even before the book is updated.
+    fn step_on_execution(
+        &mut self,
+        _paired_quote: Option<(nautilus_model::identifiers::InstrumentId, u64, u64)>,
+    ) -> bool {
         false
     }
 

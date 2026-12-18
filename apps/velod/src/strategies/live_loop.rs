@@ -3,8 +3,9 @@ use super::{
     async_host::AsyncHost,
     driver::{ReadyStrategy, spawn_strategy_for_run},
     registry::{
-        Control, ControlAction, ControlReply, RunCounters, RunInterrupt, SupervisorBackend,
-        apply_bridge_drops, apply_run_counters, check_run_epoch, error, stop_outcome,
+        Control, ControlAction, ControlReply, ParamReply, RunCounters, RunInterrupt,
+        SupervisorBackend, apply_bridge_drops, apply_run_counters, check_run_epoch, error,
+        stop_outcome,
     },
 };
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -326,7 +327,7 @@ pub(super) async fn supervise_async(
                     None => break StartupOutcome::Stop(None),
                     Some(Control::Lifecycle { action: ControlAction::Stop, reply }) if !reply.is_closed() => break StartupOutcome::Stop(Some(reply)),
                     Some(Control::Lifecycle { action: ControlAction::Stop, .. }) => {}
-                    Some(Control::Lifecycle { reply, .. } | Control::UpdateParams { reply, .. }) => {
+                    Some(Control::Lifecycle { reply, .. } | Control::UpdateParams { reply: ParamReply{reply,..}, .. }) => {
                         let _ = reply.send(Err(error("invalid_strategy_state", "The strategy is still starting")));
                     }
                 },
@@ -577,7 +578,7 @@ struct ParamChange {
     state_version: u64,
     updates: BTreeMap<String, serde_json::Value>,
     expected_version: Option<u64>,
-    reply: ControlReply,
+    reply: ParamReply,
 }
 
 struct LiveLoop<'a> {
@@ -640,7 +641,7 @@ impl LiveLoop<'_> {
                     return None;
                 }
                 if !matches!(state, StrategyState::Running | StrategyState::Paused) {
-                    let _ = reply.send(Err(error(
+                    reply.send(Err(error(
                         "invalid_strategy_state",
                         "Parameters can only be updated while running or paused",
                     )));
@@ -648,7 +649,7 @@ impl LiveLoop<'_> {
                 }
                 self.changes.retain(|change| !change.reply.is_closed());
                 if self.changes.len() == MAX_PARAM_CHANGES {
-                    let _ = reply.send(Err(error(
+                    reply.send(Err(error(
                         "strategy_control_unavailable",
                         "Too many pending parameter changes",
                     )));
@@ -685,8 +686,8 @@ impl LiveLoop<'_> {
             reply,
             ..
         } = self.changes.pop_front().unwrap();
-        // A timed-out caller must not change parameters after a later resume.
-        if reply.is_closed() {
+        // No yield between checking the peer/deadline and enqueueing the worker request.
+        if !reply.begin() {
             return Ok(());
         }
         match self
@@ -702,13 +703,13 @@ impl LiveLoop<'_> {
                     apply_run_counters(c, &self.counters);
                 });
                 run.record_status(&self.status.borrow());
-                let _ = reply.send(Ok(self.status.borrow().clone()));
+                reply.send(Ok(self.status.borrow().clone()));
             }
             Ok(Err(cmd_err)) => {
-                let _ = reply.send(Err(cmd_err));
+                reply.send(Err(cmd_err));
             }
             Err(io_err) => {
-                let _ = reply.send(Err(error(
+                reply.send(Err(error(
                     "strategy_control_failed",
                     bounded_message(&io_err.to_string()),
                 )));

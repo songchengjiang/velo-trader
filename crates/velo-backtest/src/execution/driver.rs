@@ -34,7 +34,59 @@ use velo_engine_core::{
     risk_guard::VeloRiskGuard,
 };
 
+pub(crate) const MAX_DENIAL_CALLBACKS: usize = 32;
+
+// Execution can precede the actor's book callback. A quote has no sequence
+// of its own, so validate both halves against the staged replay order.
+#[derive(Default)]
+struct ReceiptFrames {
+    // One immutable frame list per engine chunk, independent cursors for
+    // strategies subscribing to different sets of markets.
+    frames: Rc<Vec<(InstrumentId, u64, u64)>>,
+    next: usize,
+    saw_book: bool,
+}
+
+impl ReceiptFrames {
+    fn head(&self) -> Option<(InstrumentId, u64, u64)> {
+        self.frames.get(self.next).copied()
+    }
+
+    fn skip_unsubscribed(&mut self, ctx: &DriverContext<'_>) {
+        while let Some((id, _, _)) = self.head() {
+            if ctx.plan.inputs(id).is_some_and(|m| m.quotes) {
+                break;
+            }
+            self.next += 1;
+        }
+    }
+
+    fn book(&mut self, id: InstrumentId, sequence: u64, ts: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.saw_book && self.head() == Some((id, sequence, ts)),
+            "Unexpected L2 frame for {id} sequence {sequence}"
+        );
+        self.saw_book = true;
+        Ok(())
+    }
+
+    fn quote(&mut self, id: InstrumentId, ts: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.saw_book
+                && self
+                    .head()
+                    .is_some_and(|(expected, _, time)| expected == id && time == ts),
+            "Unpaired replay quote for {id}"
+        );
+        self.saw_book = false;
+        self.next += 1;
+        Ok(())
+    }
+}
+
 pub struct ReplayDriver {
+    receipt_steps: bool,
+    receipt_frames: ReceiptFrames,
     handler: Box<dyn BacktestStepHandler>,
     streams: Option<Arc<MarketStreams>>,
     startup_decision: Option<UnixNanos>,
@@ -51,8 +103,10 @@ pub struct ReplayDriver {
 }
 
 impl ReplayDriver {
-    pub fn new(handler: Box<dyn BacktestStepHandler>, delays: DispatchDelays) -> Self {
+    pub fn new(mut handler: Box<dyn BacktestStepHandler>, delays: DispatchDelays) -> Self {
         Self {
+            receipt_steps: handler.step_on_execution(None),
+            receipt_frames: ReceiptFrames::default(),
             handler,
             delays,
             streams: None,
@@ -73,6 +127,30 @@ impl ReplayDriver {
     pub fn with_streams(mut self, streams: Option<Arc<MarketStreams>>) -> Self {
         self.streams = streams;
         self
+    }
+
+    pub(crate) fn stage_receipts(
+        &mut self,
+        ctx: &DriverContext<'_>,
+        frames: Rc<Vec<(InstrumentId, u64, u64)>>,
+    ) -> anyhow::Result<()> {
+        if self.receipt_steps && !self.faulted {
+            self.check_receipts()?;
+            self.receipt_frames = ReceiptFrames {
+                frames,
+                ..Default::default()
+            };
+            self.receipt_frames.skip_unsubscribed(ctx);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_receipts(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.faulted || self.receipt_frames.head().is_none(),
+            "Missing paired replay BBO"
+        );
+        Ok(())
     }
 
     fn source(&self, id: InstrumentId) -> Option<&HistoricalInputs> {
@@ -157,8 +235,26 @@ impl ReplayDriver {
     }
 
     fn deliver_rejections(&mut self, ctx: &DriverContext<'_>, ts_ns: u64) {
-        if !self.pending_command_rejections.is_empty() && self.handler.step_on_execution() {
+        if !self.receipt_steps {
+            return;
+        }
+        // Each callback may itself be denied by reserve(). Stay in this
+        // event, without recursing, advancing the timer or spinning forever.
+        for _ in 0..=MAX_DENIAL_CALLBACKS {
+            if self.pending_command_rejections.is_empty() || self.faulted {
+                return;
+            }
             self.deliver(ctx, ts_ns, None, |_, _| {});
+        }
+        if !self.pending_command_rejections.is_empty() {
+            self.reserve(
+                ctx,
+                ts_ns,
+                BacktestStepOutput {
+                    faulted: Some("Local rejection callback limit exceeded".into()),
+                    ..Default::default()
+                },
+            );
         }
     }
 }
@@ -206,6 +302,22 @@ impl ReplayDriver {
         if self.warming_up {
             self.warm(event)?;
             return Ok(Consumed);
+        }
+        if self.receipt_frames.head().is_some() {
+            match event {
+                MarketEvent::Book(d, inputs) if inputs.quotes => {
+                    self.receipt_frames
+                        .book(d.instrument_id, d.sequence, d.ts_init.as_u64())?;
+                }
+                MarketEvent::Quote(q, inputs)
+                    if inputs.quotes && !self.source(q.instrument_id).is_some_and(|s| s.quotes) =>
+                {
+                    self.receipt_frames
+                        .quote(q.instrument_id, q.ts_init.as_u64())?;
+                    self.receipt_frames.skip_unsubscribed(ctx);
+                }
+                _ => {}
+            }
         }
         let due = match event {
             // L2 changes precede the paired BBO. Never release twice.
@@ -409,11 +521,26 @@ impl StrategyEventSink for ReplayPort {
             ExecutionNotice::Rejected(rejection) => session.on_rejection(rejection),
             ExecutionNotice::Submitted(_) | ExecutionNotice::PendingUpdate(_) => return,
         }
-        if ctx.started && session.handler.step_on_execution() {
+        if ctx.started && session.receipt_steps {
             // A second receipt (even at the same timestamp) may already
             // change positions, orders and fills. Read before returning to
             // the native engine. Receipt steps never advance the TS timer.
             let now = ctx.core.clock_rc().borrow().timestamp_ns().as_u64();
+            let owner = session
+                .pending_exec_events
+                .first()
+                .map(|event| event.owner().1)
+                .or_else(|| {
+                    session
+                        .pending_command_rejections
+                        .first()
+                        .map(|r| r.instrument_id)
+                });
+            let paired = session
+                .receipt_frames
+                .head()
+                .filter(|&(market, _, ts)| Some(market) == owner && ts == now);
+            session.handler.step_on_execution(paired);
             session.deliver(ctx, now, None, |_, _| {});
             session.deliver_rejections(ctx, now);
         }
@@ -451,6 +578,27 @@ mod tests {
     use velo_engine_core::bridge::{
         BridgeSubscriptions, BridgeTelemetry, MarketInputs, VeloStrategyBridge,
     };
+
+    #[test]
+    fn receipt_pair_requires_the_exact_book_then_its_bbo() {
+        let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let eth = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let mut frames = ReceiptFrames {
+            frames: Rc::new(vec![(btc, 1, 10), (btc, 2, 10), (eth, 1, 10)]),
+            ..Default::default()
+        };
+        assert!(frames.quote(btc, 10).is_err());
+        assert!(frames.book(btc, 2, 10).is_err());
+        assert!(frames.book(eth, 1, 10).is_err());
+        for (id, seq) in [(btc, 1), (btc, 2), (eth, 1)] {
+            frames.book(id, seq, 10).unwrap();
+            assert!(frames.book(id, seq, 10).is_err());
+            assert!(frames.quote(id, 11).is_err());
+            assert!(frames.quote(if id == btc { eth } else { btc }, 10).is_err());
+            frames.quote(id, 10).unwrap();
+        }
+        assert!(frames.head().is_none());
+    }
 
     #[test]
     fn zero_latency_still_needs_a_later_event() {
