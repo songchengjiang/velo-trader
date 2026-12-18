@@ -95,6 +95,13 @@ impl SimulatedExecutionClientFactory for VeloPaperExecClientFactory {
             .as_any()
             .downcast_ref::<VeloPaperExecConfig>()
             .ok_or_else(|| anyhow::anyhow!("Invalid config type for VeloPaperExecClientFactory"))?;
+        anyhow::ensure!(
+            cfg.sim_venue.latency_insert_ms == 0,
+            "Paper currently requires latency_insert_ms == 0 (got {} ms). \
+             Positive insert latency requires InsertDelay::Buffered so pending orders \
+             can be withdrawn before dispatch.",
+            cfg.sim_venue.latency_insert_ms
+        );
         let funding = cfg
             .funding
             .as_ref()
@@ -1873,6 +1880,52 @@ mod tests {
         InsertDelay, SimExecutionParams, SimulatedVenueOptions, build_hyperliquid_simulated_venue,
         build_simulated_venue_config,
     };
+
+    fn create_paper_client(
+        execution: SimExecutionParams,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let config = VeloPaperExecConfig {
+            account_id: AccountId::from("HYPERLIQUID-001"),
+            sim_venue: build_hyperliquid_simulated_venue(&SimulatedVenueOptions {
+                execution,
+                ..Default::default()
+            })?,
+            funding: None,
+            risk_gate: VeloRiskGuard::in_memory(),
+            failure: Rc::default(),
+        };
+        VeloPaperExecClientFactory.create(
+            TraderId::from("PAPER-001"),
+            "HYPERLIQUID",
+            &config,
+            Rc::default(),
+        )
+    }
+
+    #[test]
+    fn paper_factory_rejects_positive_insert_latency() {
+        for delay in [1, u64::MAX] {
+            let execution = SimExecutionParams::default().with_latencies(delay, Some(0), Some(0));
+            let error = create_paper_client(execution)
+                .err()
+                .expect("positive insert latency must fail during construction")
+                .to_string();
+            assert!(
+                error.contains("Paper currently requires latency_insert_ms == 0"),
+                "{error}"
+            );
+            assert!(error.contains("InsertDelay::Buffered"), "{error}");
+            assert!(error.contains("withdrawn before dispatch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn paper_factory_accepts_delayed_cancel_with_immediate_insert() -> anyhow::Result<()> {
+        let execution = SimExecutionParams::default().with_latencies(0, None, Some(5));
+        let client = create_paper_client(execution)?;
+        assert_eq!(client.account_id(), AccountId::from("HYPERLIQUID-001"));
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Probe(RefCell<Vec<UnixNanos>>);
