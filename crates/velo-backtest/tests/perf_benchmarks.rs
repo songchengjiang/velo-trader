@@ -497,6 +497,7 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
             strategies: Vec::new(),
         };
         let src = velo_engine_core::backtest_host::InMemoryDataSource {
+            market_streams: None,
             instruments: vec![inst],
             warmup_batches: std::sync::Arc::new(Vec::new()),
             batches: std::sync::Arc::new(batches),
@@ -518,6 +519,9 @@ fn bench_100k_l2_catalog_backtest_speedup_4x() {
             funding: velo_command::manifest::FundingMode::Disabled,
             version: 1,
             data_dir: dir.path().to_path_buf(),
+            market_data: Vec::new(),
+            bars: Vec::new(),
+            bar_source: velo_command::manifest::BarSource::Auto,
             strategy: strat_path.clone(),
             symbols: Some(vec!["BTC".to_owned()]),
             bind: None,

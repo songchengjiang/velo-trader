@@ -19,6 +19,7 @@ use tokio::{
     time::timeout,
 };
 use velo_command::{
+    manifest::BarSource,
     protocol::{CommandError, Environment},
     strategy::{
         LIVE_PENDING_TRADES, SIMULATED_PENDING_TRADES, STRATEGY_STOP_TIMEOUT, StrategyQueryResult,
@@ -146,7 +147,7 @@ impl RunRegistry {
             run_id: status.run_id.clone(),
             name: status.name.clone(),
             instrument_id: status.instrument_id,
-            candle_interval: run.candle_interval,
+            bars: run.bars,
             workdir: run.workdir,
             historical_status: keep_status.then(|| status.clone()),
         });
@@ -163,12 +164,29 @@ impl RunRegistry {
     }
 }
 
+/// A restart by run ID inherits omitted options. Explicit `auto` resets a
+/// previously forced source even when the candle period stays unchanged.
+#[derive(Clone, Default)]
+pub(super) struct RunBars {
+    pub(super) candle: Option<String>,
+    pub(super) source: Option<BarSource>,
+}
+
+impl RunBars {
+    pub(super) fn inherit(self, previous: Self) -> Self {
+        Self {
+            candle: self.candle.or(previous.candle),
+            source: self.source.or(previous.source),
+        }
+    }
+}
+
 pub(super) struct StoppedRun {
     pub(super) started: u128,
     pub(super) run_id: String,
     pub(super) name: String,
     pub(super) instrument_id: Option<InstrumentId>,
-    pub(super) candle_interval: Option<String>,
+    pub(super) bars: RunBars,
     pub(super) workdir: Option<PathBuf>,
     pub(super) historical_status: Option<StrategyStatus>,
 }
@@ -183,7 +201,7 @@ pub(super) struct RunCounters {
 
 pub(super) struct ManagedRun {
     pub(super) started: u128,
-    pub(super) candle_interval: Option<String>,
+    pub(super) bars: RunBars,
     pub(super) workdir: Option<PathBuf>,
     pub(super) status: watch::Receiver<StrategyStatus>,
     pub(super) telemetry: Option<BridgeTelemetry>,

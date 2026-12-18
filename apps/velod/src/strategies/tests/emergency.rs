@@ -37,6 +37,7 @@ fn start(name: &str) -> StratCmd {
         symbol: Some("BTC".into()),
         bind: vec![],
         candle: None,
+        bar_source: None,
         params: vec![],
     }
 }

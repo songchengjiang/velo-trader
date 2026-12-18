@@ -220,6 +220,19 @@ impl Session {
                 expected.mark_funding = actual.mark_funding;
                 expected.timer_ms = actual.timer_ms;
             }
+            // Declarations pin the instrument and period. The host selects
+            // the source and price before starting the worker.
+            let resolved = plan
+                .bars
+                .iter()
+                .filter_map(|(key, original)| inputs.get(key).map(|value| (*original, *value)))
+                .collect::<BTreeMap<_, _>>();
+            plan.map_bars(|bt| {
+                resolved
+                    .get(&bt)
+                    .copied()
+                    .ok_or_else(|| "missing role bar".into())
+            })?;
             if *self != plan.session || *inputs != plan.bars || main.is_some() {
                 return Err("Start does not match role declarations".into());
             }

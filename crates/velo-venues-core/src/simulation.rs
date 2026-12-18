@@ -25,6 +25,7 @@ pub struct SimExecutionParams {
     pub maker_fee: Decimal,
     pub taker_fee: Decimal,
     pub default_leverage: Decimal,
+    pub bar_execution: bool,
     pub trade_execution: bool,
     pub liquidity_consumption: bool,
     pub queue_position: bool,
@@ -53,6 +54,7 @@ impl Default for SimExecutionParams {
             maker_fee: HYPERLIQUID_MAKER_FEE,
             taker_fee: HYPERLIQUID_TAKER_FEE,
             default_leverage: Decimal::ONE,
+            bar_execution: false,
             trade_execution: true,
             liquidity_consumption: true,
             queue_position: false,
@@ -98,6 +100,7 @@ pub struct SimulatedVenueConfig {
     pub latency_insert_ms: u64,
     pub latency_update_ms: u64,
     pub latency_cancel_ms: u64,
+    pub bar_execution: bool,
     pub trade_execution: bool,
     pub liquidity_consumption: bool,
     pub queue_position: bool,
@@ -145,7 +148,7 @@ pub fn build_simulated_venue_config(
         .maybe_base_currency(cfg.base_currency)
         .default_leverage(cfg.default_leverage)
         .use_message_queue(true)
-        .bar_execution(false)
+        .bar_execution(cfg.bar_execution)
         .trade_execution(cfg.trade_execution)
         .liquidity_consumption(cfg.liquidity_consumption)
         .queue_position(cfg.queue_position)
@@ -214,6 +217,7 @@ pub fn build_hyperliquid_simulated_venue(
         latency_insert_ms: opts.execution.latency_insert_ms,
         latency_update_ms: opts.execution.latency_update_ms,
         latency_cancel_ms: opts.execution.latency_cancel_ms,
+        bar_execution: opts.execution.bar_execution,
         trade_execution: opts.execution.trade_execution,
         liquidity_consumption: opts.execution.liquidity_consumption,
         queue_position: opts.execution.queue_position,
@@ -239,6 +243,21 @@ mod tests {
             build_hyperliquid_simulated_venue(&options),
             Err(InvalidSimulatedVenue::QueueWithoutTrades)
         ));
+    }
+
+    #[test]
+    fn bar_matching_is_explicit_in_both_simulation_drivers() {
+        let mut options = SimulatedVenueOptions {
+            book_type: BookType::L1_MBP,
+            ..Default::default()
+        };
+        options.execution.bar_execution = true;
+        let cfg = build_hyperliquid_simulated_venue(&options).unwrap();
+        for mode in [InsertDelay::Exchange, InsertDelay::Buffered] {
+            let native = build_simulated_venue_config(&cfg, mode, vec![]).unwrap();
+            assert_eq!(native.book_type, BookType::L1_MBP);
+            assert!(native.bar_execution);
+        }
     }
 
     #[test]

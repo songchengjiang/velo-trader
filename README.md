@@ -54,6 +54,10 @@ strat resume <run-id>
 strat stop <run-id>
 ```
 
+### 策略行情
+
+Live 与在线 Paper 通过 `strat start alpha --symbol BTC --candle 1m` 订阅交易所的成交价 K 线。加上 `--bar-source internal` 后，Nautilus 用逐笔成交聚合。报价 K 线可用 `--candle 1m:mid`、`1m:bid` 或 `1m:ask`。多品种策略在角色中声明周期。只订阅 Bar 时，聚合所需的原始 Tick 不会额外触发策略的逐笔回调。
+
 ## 高速回测与共享内存参数寻优
 
 ### 单次回测（支持真实撮合/延迟/负 Maker 返佣与 CSV 导出）
@@ -68,7 +72,31 @@ strat stop <run-id>
   --export-trades trades.csv --json
 ```
 
-正式多品种或含 K 线（`on_bar`）的跨小时回测请使用 `--data-dir <dir>`（或 `--manifest run.json`），默认单遍增量 Parquet 解码并跳过磁盘哈希（需要校验时加 `--verify-hash`）。
+### 选择行情和 Bar 来源
+
+`bt run` 和 `bt opt` 共用行情参数。目录中用 `catalog.json` 记录 Parquet 分片。单文件 `--parquet` 仍读 L2，可以加 `--bars 1m:mid` 从顶档报价聚合。用 `--verify-hash` 校验选中分片的内容。
+
+```sh
+velo bt run --data-dir ./history --symbols BTC --data trades --bars 1m,5m --strategy ./alpha.ts --json
+velo bt run --data-dir ./history --symbols BTC --data l2,trades --bars 1m:last,5m:mid --bar-source internal --strategy ./alpha.ts --json
+velo bt run --data-dir ./history --symbols BTC --data quotes --bars 1m:bid --strategy ./alpha.ts --json
+velo bt run --data-dir ./history --symbols BTC --data bar:1m --bar-source external --strategy ./alpha.ts --json
+```
+
+- `--data` 筛选原始行情。省略时使用绑定品种可用的流。L2 已含顶档报价，目录同时提供独立报价时默认用 L2，单独选 `quotes` 可改用独立报价。
+- `--bars` 指定所需周期和可选的价格口径，同一周期只能选一种口径。省略时可接收选中的外部 Bar。仅实现 `on_bar` 且未给出周期、目录也没有 Bar 时，不会猜测聚合周期。指标和角色中声明的周期也可触发聚合。
+- `--bar-source auto` 默认优先使用已选的同口径外部 Bar，否则聚合 Tick。`external` 要求有对应 Bar，`internal` 强制在引擎内聚合。来源在启动时确定，运行中不切换。
+- 逐笔成交可聚合 LAST，报价或 L2 顶档可聚合 MID、BID、ASK。仅有报价时未指定口径默认 MID。显式要求 LAST 却没有成交或对应的外部 Bar 会报错。报价 Bar 的量来自报价挂量，不能当作成交量。
+- `--manifest` 文件中的对应字段为 `"market_data":["l2","trades"]`、`"bars":["1m:last","5m:mid"]` 和 `"bar_source":"internal"`。资金费结算仍独立校验，单次实验可显式使用 `--funding disabled`。
+
+| 选中的原始行情 | 可触发的原始回调 | 可用的 Bar |
+| --- | --- | --- |
+| `l2` | `on_book_deltas`、`on_quote` | 顶档 BID、ASK、MID |
+| `quotes` | `on_quote` | BID、ASK、MID |
+| `trades` | `on_trade` | LAST |
+| `bar:1m` 等 | 无逐笔或盘口回调 | 对应周期的外部 LAST |
+
+策略只接收已实现且有输入的回调。内部聚合的 Bar 用于 `on_bar` 和指标，不参与二次撮合。使用场景、时间窗口和报价文件格式见[多源行情与 Bar 聚合](doc/design/market-data-and-execution.md)。
 
 ### 共享内存进程内寻优（`velo bt opt`）
 

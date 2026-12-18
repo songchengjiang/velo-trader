@@ -404,8 +404,13 @@ pub enum StratCmd {
         symbol: Option<String>,
         #[arg(long, value_delimiter = ',')]
         bind: Vec<BindSpec>,
+        /// Main candle period and optional price, e.g. 1m, 5m:mid, 1h:bid, 1m:ask, 1m:last.
         #[arg(long)]
         candle: Option<String>,
+        /// Auto uses exchange candles for LAST and internal aggregation for quotes.
+        #[arg(long, value_enum)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bar_source: Option<crate::manifest::BarSource>,
         #[arg(short = 'p', long = "param")]
         params: Vec<ParamAssignment>,
     },
@@ -984,6 +989,9 @@ mod tests {
             "query risk",
             "query status",
             "strat start mm --bind leg1=BTC,leg2=ETH --candle 1m -p spread=2 -p active=true",
+            "strat start mm --symbol BTC --candle 1m:mid --bar-source auto",
+            "strat start mm --symbol BTC --candle 1m --bar-source external",
+            "strat start mm --bind leg1=BTC,leg2=ETH --bar-source internal",
             "strat set run-1 -p spread=3",
             "strat status --watch",
             "risk set --strategy VELO-STRAT-1 --max-daily-loss 50 --max-consecutive-rejections 3",

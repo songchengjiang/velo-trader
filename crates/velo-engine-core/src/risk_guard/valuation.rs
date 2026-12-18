@@ -27,6 +27,12 @@ impl VeloRiskGuard {
         self.on_price(id, price, ts_ns, true)
     }
 
+    /// A historical execution price can revalue positions, but it is not
+    /// the venue's liquidation mark.
+    pub(crate) fn on_historical_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64) -> bool {
+        self.on_price(id, price, ts_ns, false)
+    }
+
     fn on_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64, venue_mark: bool) -> bool {
         if !self.has_positions() {
             return false;

@@ -42,7 +42,7 @@ use velo_ts_runtime::RuntimeGuardConfig;
 use velo_venues_core::{SimExecutionParams, default_decoder_for_venue};
 
 use crate::{
-    backtest_cli::{SimArgs, positive_decimal},
+    backtest_cli::{MarketArgs, SimArgs, positive_decimal},
     budget::{HostMemory, JobHistory, MemoryLease, lane_bytes},
     in_process_ts::SyncDirectDriverFactory,
 };
@@ -90,6 +90,8 @@ pub struct OptArgs {
     pub funding_catalog: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["parquet", "symbol"])]
     pub data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub market: MarketArgs,
     #[arg(long, requires = "data_dir", conflicts_with = "bind")]
     pub symbols: Option<String>,
     #[arg(long, requires = "data_dir")]
@@ -822,6 +824,7 @@ struct OptContext {
     strategy_hash: String,
     input_path: PathBuf,
     data_dir: Option<PathBuf>,
+    market: MarketArgs,
     parquet: Option<PathBuf>,
     funding_catalog: Option<PathBuf>,
     symbols: Option<Vec<String>>,
@@ -845,7 +848,7 @@ struct DecodedWindow {
     window: TimeWindow,
     source: InMemoryDataSource,
     dataset: Option<Dataset>,
-    funding_manifest: Option<serde_json::Value>,
+    single_file_manifest: Option<serde_json::Value>,
     total_frames: u64,
     _memory: Arc<MemoryLease>,
 }
@@ -866,6 +869,9 @@ fn decode_window(
             funding: FundingMode::Required,
             version: 1,
             data_dir: dir.clone(),
+            market_data: ctx.market.market_data.clone(),
+            bars: ctx.market.bars.clone(),
+            bar_source: ctx.market.bar_source,
             strategy: ctx.strategy_path.clone(),
             symbols: ctx.symbols.clone(),
             bind: ctx.bind.clone(),
@@ -896,6 +902,7 @@ fn decode_window(
         let funding = ds.funding().map_err(|e| e.to_string())?;
         let ds_check = ds.clone();
         let source = InMemoryDataSource {
+            market_streams: ds.market_streams().map_err(|e| e.to_string())?,
             instruments: ds.instruments.clone(),
             warmup_batches: Arc::new(warmup),
             batches: Arc::new(active),
@@ -909,7 +916,7 @@ fn decode_window(
             window,
             source,
             dataset: Some(ds),
-            funding_manifest: None,
+            single_file_manifest: None,
             total_frames,
         })
     } else {
@@ -925,6 +932,12 @@ fn decode_window(
         if let Some(sym) = ctx.symbol.as_deref() {
             validate_historical_instrument(&instrument, sym).map_err(|e| e.to_string())?;
         }
+        let (streams, mut single_file_manifest) = ctx.market.single_file_plan(
+            &instrument,
+            FundingMode::Required,
+            window.from_ms,
+            window.to_ms,
+        )?;
         let (active, memory) = workers.cache.read(
             &workers.memory,
             control.clone(),
@@ -967,28 +980,31 @@ fn decode_window(
             },
         )?;
         let total_frames = active.iter().map(|b| b.frames).sum();
-        let (funding, funding_manifest) = if let Some(dir) = &ctx.funding_catalog {
+        let funding = if let Some(dir) = &ctx.funding_catalog {
             let catalog = Catalog::load_controlled(&dir.join("catalog.json"), control)
                 .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
             let (plan, hash) = catalog
                 .funding_for_instrument(&instrument, window.from_ms, window.to_ms)
                 .map_err(|e| format!("Invalid --funding-catalog: {e}"))?;
-            (
-                Some(plan),
-                Some(
-                    serde_json::json!({ "version": 1, "funding": FundingMode::Required, "funding_catalog_sha256": hash, "instrument": instrument.id(), "from": window.from_ms, "to": window.to_ms }),
-                ),
-            )
+            let manifest = single_file_manifest.get_or_insert_with(|| {
+                serde_json::json!({
+                    "version": 1, "funding": FundingMode::Required, "instrument": instrument.id(),
+                    "from": window.from_ms, "to": window.to_ms,
+                })
+            });
+            manifest["funding_catalog_sha256"] = serde_json::json!(hash);
+            Some(plan)
         } else {
-            (Some(FundingPlan::default()), None)
+            Some(FundingPlan::default())
         };
         let source = InMemoryDataSource {
+            market_streams: Some(streams),
             instruments: vec![instrument],
             warmup_batches: Arc::new(Vec::new()),
             batches: active,
             funding,
             binding_ids: Vec::new(),
-            record_ledger: funding_manifest.is_some(),
+            record_ledger: ctx.funding_catalog.is_some(),
             validator: None,
         };
         Ok(DecodedWindow {
@@ -996,7 +1012,7 @@ fn decode_window(
             window,
             source,
             dataset: None,
-            funding_manifest,
+            single_file_manifest,
             total_frames,
         })
     }
@@ -1092,13 +1108,6 @@ fn run_in_memory_window(
         let mut guard_config =
             RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&ctx.stop_flag));
         guard_config.historical_seed = Some(ctx.seed);
-        let bars = decoded
-            .dataset
-            .as_ref()
-            .map(|ds| ds.bars(instrument.id()))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
         let factory = match role_bindings {
             Some(roles) => SyncDirectDriverFactory::new_multi(
                 Arc::clone(&ctx.staged),
@@ -1122,7 +1131,6 @@ fn run_in_memory_window(
         .with_prepared(ctx.prepared.clone())
         .with_raw_params(params.clone())
         .with_catalog_start(decoded.dataset.as_ref().map(|ds| ds.from))
-        .with_catalog_bars(bars)
         .with_market_resolver(catalog_resolver.clone());
         mounted.push(MountedBacktestStrategy {
             strategy_id,
@@ -1197,14 +1205,22 @@ fn run_in_memory_window(
             serde_json::json!({"binding_id": id, "instrument": inst_val, "strategy": s.name, "strategy_hash": s.version, "params": s.params})
         }).collect();
         metrics.manifest = Some(serde_json::json!({
-            "version": 1, "catalog_sha256": ds.catalog_hash, "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
+            "version": 1, "catalog_sha256": ds.catalog_hash, "market_data": ds.market_data(),
+            "execution_data": ds.execution_data(ctx.sim_params.trade_execution),
+            "bar_source": ctx.market.bar_source, "bar_plan": ds.bar_plan(),
+            "funding": FundingMode::Required, "from": decoded.window.from_ms, "to": decoded.window.to_ms,
             "warmup_ms": ds.warmup_ms, "latency_ms": ctx.latency_ms, "queue_position": ctx.sim_params.queue_position, "clock": "event/visible-ms", "seed": ctx.seed,
             "balance": ctx.balance.normalize(), "max_order_notional": ctx.max_order_notional, "max_market_exposure": ctx.max_market_exposure, "bindings": bindings
         }));
-        metrics.ledger = Some(snapshot.ledger);
-        metrics.attribution = serde_json::to_value(&snapshot.attribution).ok();
-    } else if let Some(fm) = &decoded.funding_manifest {
-        metrics.manifest = Some(fm.clone());
+    } else {
+        metrics.manifest = decoded.single_file_manifest.clone();
+    }
+    crate::backtest_cli::record_bar_subscriptions(
+        &mut metrics.manifest,
+        &snapshot.bar_subscriptions,
+        ctx.market.bar_source,
+    );
+    if decoded.source.record_ledger {
         metrics.ledger = Some(snapshot.ledger);
         metrics.attribution = serde_json::to_value(&snapshot.attribution).ok();
     }
@@ -1360,6 +1376,11 @@ pub(crate) fn run_opt(
         args.params.extend(run.params);
         args.funding = run.funding;
         args.data_dir = Some(run.data_dir);
+        args.market = MarketArgs {
+            market_data: run.market_data,
+            bars: run.bars,
+            bar_source: run.bar_source,
+        };
         args.symbols = run.symbols.map(|s| s.join(","));
         args.bind = run.bind;
         args.seed = run.seed;
@@ -1440,6 +1461,7 @@ pub(crate) fn run_opt(
         strategy_hash,
         input_path: input_path.clone(),
         data_dir: args.data_dir.clone(),
+        market: args.market.clone(),
         parquet: args.parquet.clone(),
         funding_catalog: args.funding_catalog.clone(),
         symbols: args

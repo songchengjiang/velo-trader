@@ -9,6 +9,7 @@ anyhow.workspace = true
 nautilus-backtest.workspace = true
 nautilus-common.workspace = true
 nautilus-core.workspace = true
+nautilus-data.workspace = true
 nautilus-execution = { workspace = true, features = ["simulation"] }
 nautilus-model.workspace = true
 nautilus-risk.workspace = true

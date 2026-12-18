@@ -489,6 +489,13 @@ fn decode_side(
 
 #[derive(Clone, Copy)]
 enum RowCols {
+    Quotes {
+        time: usize,
+        bid_px: usize,
+        ask_px: usize,
+        bid_sz: usize,
+        ask_sz: usize,
+    },
     Trades {
         time: usize,
         tid: usize,
@@ -588,42 +595,40 @@ impl Rows {
             }
         };
         use DataType::{Boolean, Int64, Utf8};
-        let (cols, selected_rgs) = match source {
-            Source::Trades => {
-                let cols = RowCols::Trades {
-                    time: col("time", Int64)?,
-                    tid: col("tid", Utf8)?,
-                    px: col("px", Utf8)?,
-                    sz: col("sz", Utf8)?,
-                    side: col("side", Utf8)?,
-                };
-                let rgs = if from >= 0 && to > from {
-                    select_row_groups(&metadata, "time", from as u64, to as u64).0
-                } else {
-                    (0..metadata.metadata().num_row_groups()).collect()
-                };
-                (cols, rgs)
-            }
-            Source::Bars => {
-                let cols = RowCols::Bars {
-                    t: col("t", Int64)?,
-                    t_end: col("T", Int64)?,
-                    ts_visible: col("ts_visible", Int64)?,
-                    closed: col("closed", Boolean)?,
-                    o: col("o", Utf8)?,
-                    h: col("h", Utf8)?,
-                    l: col("l", Utf8)?,
-                    c: col("c", Utf8)?,
-                    v: col("v", Utf8)?,
-                };
-                let rgs = if from >= 0 && to > from {
-                    select_bar_row_groups(&metadata, from as u64, to as u64)
-                } else {
-                    (0..metadata.metadata().num_row_groups()).collect()
-                };
-                (cols, rgs)
-            }
+        let cols = match source {
+            Source::Quotes => RowCols::Quotes {
+                time: col("time", Int64)?,
+                bid_px: col("bid_px", Utf8)?,
+                ask_px: col("ask_px", Utf8)?,
+                bid_sz: col("bid_sz", Utf8)?,
+                ask_sz: col("ask_sz", Utf8)?,
+            },
+            Source::Trades => RowCols::Trades {
+                time: col("time", Int64)?,
+                tid: col("tid", Utf8)?,
+                px: col("px", Utf8)?,
+                sz: col("sz", Utf8)?,
+                side: col("side", Utf8)?,
+            },
+            Source::Bars => RowCols::Bars {
+                t: col("t", Int64)?,
+                t_end: col("T", Int64)?,
+                ts_visible: col("ts_visible", Int64)?,
+                closed: col("closed", Boolean)?,
+                o: col("o", Utf8)?,
+                h: col("h", Utf8)?,
+                l: col("l", Utf8)?,
+                c: col("c", Utf8)?,
+                v: col("v", Utf8)?,
+            },
             _ => return Err(invalid("invalid source")),
+        };
+        let selected_rgs = if from < 0 || to <= from {
+            (0..metadata.metadata().num_row_groups()).collect()
+        } else if source == Source::Bars {
+            select_bar_row_groups(&metadata, from as u64, to as u64)
+        } else {
+            select_row_groups(&metadata, "time", from as u64, to as u64).0
         };
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
             .with_row_groups(selected_rgs)
@@ -661,7 +666,11 @@ impl Rows {
 impl Row<'_> {
     fn col_idx(&self, k: &str) -> Result<usize, ReplayError> {
         match (self.2, k) {
-            (RowCols::Trades { time, .. }, "time") => Ok(time),
+            (RowCols::Quotes { time, .. } | RowCols::Trades { time, .. }, "time") => Ok(time),
+            (RowCols::Quotes { bid_px, .. }, "bid_px") => Ok(bid_px),
+            (RowCols::Quotes { ask_px, .. }, "ask_px") => Ok(ask_px),
+            (RowCols::Quotes { bid_sz, .. }, "bid_sz") => Ok(bid_sz),
+            (RowCols::Quotes { ask_sz, .. }, "ask_sz") => Ok(ask_sz),
             (RowCols::Trades { tid, .. }, "tid") => Ok(tid),
             (RowCols::Trades { px, .. }, "px") => Ok(px),
             (RowCols::Trades { sz, .. }, "sz") => Ok(sz),

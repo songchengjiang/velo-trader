@@ -11,7 +11,11 @@ use nautilus_model::identifiers::InstrumentId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ReplayError, batch::MarketMerge, decode::SourceStream};
+use crate::{
+    ReplayError,
+    batch::MarketMerge,
+    decode::{Key, SourceStream},
+};
 
 mod funding;
 
@@ -23,6 +27,8 @@ pub(crate) fn invalid(reason: impl ToString) -> ReplayError {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     L2Book,
+    /// Independent top-of-book feed. L2-derived quotes stay in the L2 frame.
+    Quotes,
     Trades,
     Bars,
     Funding,
@@ -43,6 +49,19 @@ struct Entry {
     aliases: Vec<String>,
     specs: Vec<Spec>,
     shards: Vec<Shard>,
+}
+
+impl Entry {
+    // Catalog loading sorts by source, interval and start time. Keep planning
+    // and decoding on the same exact stream, including the bar interval.
+    fn stream_shards(&self, req: &RequiredSource) -> &[Shard] {
+        let key = (req.source, req.interval_ms);
+        let start = self
+            .shards
+            .partition_point(|s| (s.source, s.interval_ms) < key);
+        let rest = &self.shards[start..];
+        &rest[..rest.partition_point(|s| (s.source, s.interval_ms) == key)]
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -226,16 +245,47 @@ impl Catalog {
             .ok_or_else(|| invalid(format!("unknown instrument {id}")))
     }
 
-    pub(crate) fn bounds(&self, id: InstrumentId) -> Result<(i64, i64), ReplayError> {
-        let entry = self.entry(id)?;
-        let books = || entry.shards.iter().filter(|s| s.source == Source::L2Book);
-        Ok((
-            books()
-                .map(|s| s.from)
-                .min()
-                .ok_or_else(|| invalid("missing L2 source"))?,
-            books().map(|s| s.to).max().unwrap(),
-        ))
+    fn market_key(
+        &self,
+        req: &RequiredSource,
+        seen: &mut BTreeSet<Key>,
+    ) -> Result<Key, ReplayError> {
+        self.control.check()?;
+        let key = (req.source, self.resolve(&req.instrument)?, req.interval_ms);
+        if matches!(req.source, Source::Funding | Source::SettlementOracle) || !seen.insert(key) {
+            return Err(invalid("invalid source requirement"));
+        }
+        Ok(key)
+    }
+
+    /// Intersect the outer metadata bounds of exactly the requested market
+    /// streams. Validate the chosen window (including warm-up) separately with
+    /// [`Self::validate_coverage`] or [`Self::open`] to check interior gaps.
+    pub fn common_bounds<'a>(
+        &self,
+        required: impl IntoIterator<Item = &'a RequiredSource>,
+    ) -> Result<(i64, i64), ReplayError> {
+        let mut seen = BTreeSet::new();
+        let (mut from, mut to) = (0, i64::MAX);
+        for req in required {
+            let (_, id, _) = self.market_key(req, &mut seen)?;
+            let shards = self.entry(id)?.stream_shards(req);
+            let Some(first) = shards.first() else {
+                return Err(invalid(format!(
+                    "missing required source for {id}: {:?}, interval_ms={:?}",
+                    req.source, req.interval_ms
+                )));
+            };
+            from = from.max(first.from);
+            to = to.min(shards.iter().fold(first.to, |end, s| end.max(s.to)));
+        }
+        if seen.is_empty() {
+            return Err(invalid("no sources"));
+        }
+        if from >= to {
+            return Err(invalid("empty trading window"));
+        }
+        Ok((from, to))
     }
 
     pub(crate) fn streams(
@@ -312,39 +362,35 @@ impl Catalog {
             Vec::with_capacity(required.len()),
         );
         for req in required {
-            self.control.check()?;
-            let id = self.resolve(&req.instrument)?;
-            let key = (req.source, id, req.interval_ms);
-            if matches!(req.source, Source::Funding | Source::SettlementOracle)
-                || !seen.insert(key)
-                || req.points_ms.iter().any(|p| !(from..to).contains(p))
-            {
+            let key = self.market_key(req, &mut seen)?;
+            if req.points_ms.iter().any(|p| !(from..to).contains(p)) {
                 return Err(invalid("invalid source requirement"));
             }
-            let e = self.entry(id)?;
-            let mut shards: Vec<_> = e
-                .shards
+            let e = self.entry(key.1)?;
+            let stream = e.stream_shards(req);
+            let coverage_error = |reason: &str, start: i64, end: i64| {
+                let (source, id, interval) = key;
+                let period = interval.map_or_else(String::new, |ms| format!(" ({ms} ms)"));
+                invalid(format!(
+                    "{reason} for {id} {source:?}{period} in [{start}, {end}) ms"
+                ))
+            };
+            let mut shards: Vec<_> = stream
                 .iter()
-                .filter(|s| {
-                    s.source == req.source
-                        && s.interval_ms == req.interval_ms
-                        && s.from < to
-                        && (s.source == Source::Bars || s.to >= from)
-                })
+                .filter(|s| s.from < to && (s.source == Source::Bars || s.to >= from))
                 .cloned()
-                .collect();
-            shards.sort_by_key(|s| s.from);
-            let starts: BTreeSet<_> = e
-                .shards
-                .iter()
-                .filter(|n| n.source == req.source && n.interval_ms == req.interval_ms)
-                .map(|s| s.from)
                 .collect();
             let (mut edge, mut prior_end) = (from, None);
             for s in &mut shards {
-                s.boundary = starts.contains(&s.to) && s.source != Source::Bars;
-                if prior_end.is_some_and(|t| t > s.from) || s.from > edge {
-                    return Err(invalid("gap or overlap in coverage"));
+                s.boundary = s.source != Source::Bars
+                    && stream
+                        .binary_search_by_key(&s.to, |shard| shard.from)
+                        .is_ok();
+                if let Some(end) = prior_end.filter(|&t| t > s.from) {
+                    return Err(coverage_error("overlapping shards", s.from, s.to.min(end)));
+                }
+                if s.from > edge {
+                    return Err(coverage_error("gap in coverage", edge, s.from));
                 }
                 prior_end = Some(s.to);
                 edge = edge.max(s.to);
@@ -355,7 +401,7 @@ impl Catalog {
                     }
                 }
                 if pos < s.to.min(to) {
-                    return Err(invalid("missing effective spec"));
+                    return Err(coverage_error("missing effective spec", pos, s.to.min(to)));
                 }
                 s.path = self.root.join(&s.path).canonicalize()?;
                 if !s.path.starts_with(&self.root) || !files.insert(s.path.clone()) {
@@ -370,7 +416,7 @@ impl Catalog {
                 }
             }
             if edge < to {
-                return Err(invalid("missing required source"));
+                return Err(coverage_error("missing required source", edge, to));
             }
             streams.push(SourceStream::new(
                 key,

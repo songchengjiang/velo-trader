@@ -131,7 +131,22 @@ fn try_backtest_passthrough(
         }
         Some(sub) if sub == "-h" || sub == "--help" => {
             println!(
-                "Run a stateless headless backtest or parallel parameter optimization via the backtest service.\n\nUsage:\n  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]\n  velo bt run --manifest run.json [--json]\n  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]\n  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]\n  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]"
+                "Run a headless backtest or parallel parameter optimization via the backtest service.
+
+Usage
+  velo bt run --data-dir <dir> --strategy <file.ts> --symbols BTC,ETH [OPTIONS]
+  velo bt opt --data-dir <dir> --strategy <file.ts> --symbols BTC --from <ms> --to <ms> --param <k=spec> [OPTIONS]
+  velo bt run --manifest run.json [--json]
+  velo bt opt --manifest run.json --param <k=spec> [OPTIONS]
+  velo backtest run --parquet <path> --from <ms> --to <ms> --strategy <file.ts> [OPTIONS]
+  velo backtest opt --parquet <path> --from <ms> --to <ms> --strategy <file.ts> --param <k=spec> [OPTIONS]
+
+Market data for run and opt
+  --data <streams>                     Select l2, quotes, trades or bar:1m from --data-dir (all by default)
+  --bars 1m,5m:mid,15m:last            Request intervals with optional last, mid, bid or ask prices
+  --bar-source auto|external|internal   Auto prefers matching external bars, then aggregates ticks
+
+Use --bars 1m:mid with a single L2 --parquet file. In a manifest, use market_data, bars and bar_source."
             );
             Ok(Some(0))
         }

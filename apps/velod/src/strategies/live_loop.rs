@@ -10,6 +10,7 @@ use super::{
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
     data::BarType,
+    enums::AggregationSource,
     identifiers::{InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
@@ -25,6 +26,7 @@ use tokio::{
 };
 use velo_command::{
     binding::RolePlan,
+    manifest::BarSource,
     strategy::{
         BookSnapshot, StrategyExecutionEvent, StrategyMarketCallbacks, StrategyState,
         StrategyStatus,
@@ -42,7 +44,25 @@ use velo_engine_core::{
     role_gate::{PendingProgress, RoleGate},
     strategy_staging::StagedStrategy,
 };
-use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type};
+use velod::paper_sim::{offline_paper_fixture_ticks, parse_candle_bar_type_with_source};
+
+fn indicator_bar(
+    id: InstrumentId,
+    timeframe: &str,
+    source: BarSource,
+    main: Option<BarType>,
+) -> io::Result<BarType> {
+    let input = parse_candle_bar_type_with_source(id, timeframe, source)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+    // An indicator specifying the main period shares its selected price.
+    Ok(main
+        .filter(|bt| {
+            bt.instrument_id() == id
+                && bt.spec().step == input.spec().step
+                && bt.spec().aggregation == input.spec().aggregation
+        })
+        .unwrap_or(input))
+}
 
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn supervise_async(
@@ -50,6 +70,7 @@ pub(super) async fn supervise_async(
     instruments: Vec<InstrumentAny>,
     roles: Vec<(String, InstrumentId)>,
     bar_type: Option<BarType>,
+    bar_source: BarSource,
     backend: SupervisorBackend,
     run: &RunInterrupt,
     telemetry: BridgeTelemetry,
@@ -113,12 +134,22 @@ pub(super) async fn supervise_async(
                     live_subs,
                     subscribed,
                     mailbox_ids,
-                ) = if let Some(plan) = plan {
+                ) = if let Some(mut plan) = plan {
                     if bar_type.is_some() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "Role strategies declare bars per role, not via --candle",
                         ));
+                    }
+                    if bar_source == BarSource::Internal {
+                        plan.map_bars(|bt| {
+                            Ok(BarType::new(
+                                bt.instrument_id(),
+                                bt.spec(),
+                                AggregationSource::Internal,
+                            ))
+                        })
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                     }
                     let ordered: Vec<InstrumentAny> = plan
                         .session
@@ -184,8 +215,7 @@ pub(super) async fn supervise_async(
                     }
                     let mut indicator_bars = BTreeMap::new();
                     for tf in indicators.timeframes {
-                        let bt = parse_candle_bar_type(primary_id, &tf)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))?;
+                        let bt = indicator_bar(primary_id, &tf, bar_source, bar_type)?;
                         indicator_bars.insert(tf, bt);
                     }
                     let subscribed = StrategyMarketCallbacks {
@@ -235,7 +265,7 @@ pub(super) async fn supervise_async(
                         all_instrument_ids.clone(),
                     )
                 };
-                let all_bars = bar_type_table.clone();
+                let mut fixture_bars = bar_type_table.clone();
                 // Pin Form A's feed before the snapshot and on_start. Form B
                 // owns the same connection check in its RoleGate.
                 if host.role_gate.is_none()
@@ -303,9 +333,9 @@ pub(super) async fn supervise_async(
                                 }),
                             )?;
                         }
-                        let bridge = VeloStrategyBridge::new_live(
+                        let bridge = VeloStrategyBridge::new_live_with_plan(
                             strategy_id,
-                            live_subs,
+                            live_subs.with_quote_depth(),
                             Arc::clone(&mailbox),
                             None,
                             BridgeLiveWaiters::new(),
@@ -322,20 +352,23 @@ pub(super) async fn supervise_async(
                         MarketFeedStream::Mailbox { mailbox }
                     }
                     SupervisorBackend::OfflinePaperFixture => {
+                        // The three-second fixture never reaches an internal
+                        // candle boundary. Its canned bars are external only.
+                        fixture_bars.retain(BarType::is_externally_aggregated);
                         let events: VecDeque<_> =
-                            offline_paper_fixture_ticks(primary_id, &all_bars)
+                            offline_paper_fixture_ticks(primary_id, &fixture_bars)
                                 .into_iter()
                                 .filter(|ev| match ev {
                                     BridgeMarketEvent::Quote(_) => subscribed.quote,
                                     BridgeMarketEvent::Trade(_) => subscribed.trade,
                                     BridgeMarketEvent::BookDeltas(_) => subscribed.book_deltas,
-                                    BridgeMarketEvent::Bar(_) => !all_bars.is_empty(),
+                                    BridgeMarketEvent::Bar(_) => true,
                                 })
                                 .collect();
                         let group_size = (subscribed.quote as usize)
                             + (subscribed.trade as usize)
                             + (subscribed.book_deltas as usize)
-                            + all_bars.len();
+                            + fixture_bars.len();
                         MarketFeedStream::Fixture {
                             events,
                             group_size: group_size.max(1),
@@ -919,6 +952,34 @@ impl MarketFeedStream {
 #[cfg(test)]
 mod market_tests {
     use super::*;
+
+    #[test]
+    fn live_bar_selection_distinguishes_prices_and_shares_indicator_periods() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let parse = |period, source| parse_candle_bar_type_with_source(id, period, source);
+        for (period, source, expected) in [
+            ("1m", BarSource::Auto, "LAST-EXTERNAL"),
+            ("1m:last", BarSource::External, "LAST-EXTERNAL"),
+            ("1m", BarSource::Internal, "LAST-INTERNAL"),
+            ("1m:bid", BarSource::Auto, "BID-INTERNAL"),
+            ("1m:ask", BarSource::Internal, "ASK-INTERNAL"),
+            ("1m:mid", BarSource::Auto, "MID-INTERNAL"),
+        ] {
+            let main = parse(period, source).unwrap();
+            assert_eq!(main.to_string(), format!("{id}-1-MINUTE-{expected}"));
+            let input = indicator_bar(id, "1m", source, Some(main)).unwrap();
+            let table = build_bar_type_table(Some(main), &BTreeMap::from([("1m".into(), input)]));
+            assert_eq!(table, [main]);
+        }
+        assert!(
+            indicator_bar(id, "5m", BarSource::Internal, None)
+                .unwrap()
+                .is_internally_aggregated()
+        );
+        assert!(parse("1m:mid", BarSource::External).is_err());
+        assert!(parse("1m:mark", BarSource::Auto).is_err());
+        assert!(parse("1m:mid:bid", BarSource::Internal).is_err());
+    }
 
     #[test]
     fn receive_metrics_use_local_times_and_skip_missing_or_future_stamps() {

@@ -124,6 +124,8 @@ fn base_node_config(
         delay_post_stop: post_stop,
         ..LiveNodeConfig::default()
     };
+    // Match replay: no internal bar without raw updates in the interval.
+    cfg.data_engine.time_bars_build_with_no_updates = false;
     cfg.risk_engine.max_order_submit_rate = submit_rate.to_owned();
     if let Some(rate) = modify_rate {
         cfg.risk_engine.max_order_modify_rate =

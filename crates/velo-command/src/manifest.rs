@@ -26,6 +26,19 @@ impl std::str::FromStr for FundingMode {
     }
 }
 
+/// How to resolve each requested price and interval at the start of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum BarSource {
+    /// Prefer a matching external bar, otherwise aggregate matching ticks.
+    #[default]
+    Auto,
+    /// Require an existing bar stream.
+    External,
+    /// Aggregate ticks even when a matching bar stream is available.
+    Internal,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunFile {
@@ -33,6 +46,14 @@ pub struct RunFile {
     pub funding: FundingMode,
     pub version: u32,
     pub data_dir: PathBuf,
+    /// Raw catalog streams to read, or all available streams when omitted.
+    #[serde(default)]
+    pub market_data: Vec<String>,
+    /// Requested strategy bars, e.g. 1m, 5m:mid or 15m:last.
+    #[serde(default)]
+    pub bars: Vec<String>,
+    #[serde(default)]
+    pub bar_source: BarSource,
     pub strategy: PathBuf,
     pub symbols: Option<Vec<String>>,
     pub bind: Option<String>,
@@ -97,5 +118,30 @@ impl RunFile {
             (None, Some(bind)) => Ok(vec![BindingSpec::parse(bind)?]),
             _ => Err("specify exactly one of --symbols or --bind".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_manifest_keeps_raw_inputs_and_requested_bars_separate() {
+        let mut file = serde_json::json!({
+            "version": 1, "data_dir": ".", "strategy": "alpha.ts", "symbols": ["BTC"]
+        });
+        let defaults: RunFile = serde_json::from_value(file.clone()).unwrap();
+        assert!(defaults.market_data.is_empty() && defaults.bars.is_empty());
+        assert_eq!(defaults.bar_source, BarSource::Auto);
+
+        file["market_data"] = serde_json::json!(["trades", "quotes"]);
+        file["bars"] = serde_json::json!(["1m", "5m:mid"]);
+        file["bar_source"] = serde_json::json!("internal");
+        let run: RunFile = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(run.market_data, ["trades", "quotes"]);
+        assert_eq!(run.bars, ["1m", "5m:mid"]);
+        assert_eq!(run.bar_source, BarSource::Internal);
+        file["bar_source"] = serde_json::json!("unknown");
+        assert!(serde_json::from_value::<RunFile>(file).is_err());
     }
 }

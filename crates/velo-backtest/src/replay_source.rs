@@ -3,10 +3,12 @@
 use std::path::Path;
 
 use nautilus_model::{enums::BookType, instruments::InstrumentAny, types::Money};
+use velo_command::manifest::BarSource;
 use velo_engine_core::backtest_host::{
-    BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame,
+    BacktestDataBatch, BacktestDataSource, BacktestDataStream, BacktestDecodedFrame, MarketStreams,
     SimulatedVenueSpec, funding::FundingPlan,
 };
+pub(crate) use velo_replay::run::single_file_streams;
 use velo_replay::{
     HistoricalDataDecoder, ReplayReader, StreamingDataBatcher, frame_to_nautilus_data,
 };
@@ -38,6 +40,7 @@ pub fn hyperliquid_simulated_venue_spec_with_params(
 /// Wraps any [`HistoricalDataDecoder`] as a [`BacktestDataSource`] for `BacktestHostHandle`.
 pub struct ReplayBacktestSource<D> {
     decoder: D,
+    streams: Option<MarketStreams>,
     funding: bool,
     settlements: Option<FundingPlan>,
     control: Option<velo_replay::reader::DecodeControl>,
@@ -48,11 +51,17 @@ impl<D: HistoricalDataDecoder + 'static> ReplayBacktestSource<D> {
     pub const fn new(decoder: D) -> Self {
         Self {
             decoder,
+            streams: None,
             funding: true,
             settlements: None,
             control: None,
         }
     }
+    pub(crate) fn with_market_streams(mut self, streams: MarketStreams) -> Self {
+        self.streams = Some(streams);
+        self
+    }
+
     pub(crate) fn with_control(mut self, control: velo_replay::reader::DecodeControl) -> Self {
         self.control = Some(control);
         self
@@ -108,6 +117,13 @@ impl<D: HistoricalDataDecoder> BacktestDataStream for ReplayBacktestStream<D> {
 }
 
 impl<D: HistoricalDataDecoder + 'static> BacktestDataSource for ReplayBacktestSource<D> {
+    fn market_streams(&self) -> anyhow::Result<Option<MarketStreams>> {
+        match &self.streams {
+            Some(streams) => Ok(Some(streams.clone())),
+            None => single_file_streams(self.instrument(), &[], BarSource::Auto).map(Some),
+        }
+    }
+
     fn funding(&self) -> anyhow::Result<Option<FundingPlan>> {
         Ok(self
             .funding

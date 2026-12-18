@@ -85,6 +85,7 @@ struct CandleVenue {
     ws_addr: SocketAddr,
     ws_sender: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<String>>>>>,
     subscribed: Arc<Notify>,
+    bar_sources: mpsc::UnboundedReceiver<(String, String)>,
     http_task: tokio::task::JoinHandle<()>,
     ws_task: tokio::task::JoinHandle<()>,
 }
@@ -195,11 +196,13 @@ impl CandleVenue {
         let subscribed = Arc::new(Notify::new());
         let ws_sender_bg = Arc::clone(&ws_sender);
         let subscribed_bg = Arc::clone(&subscribed);
+        let (source_tx, bar_sources) = mpsc::unbounded_channel();
 
         let ws_task = tokio::spawn(async move {
             while let Ok((stream, _)) = ws_listener.accept().await {
                 let ws_sender_conn = Arc::clone(&ws_sender_bg);
                 let subscribed_conn = Arc::clone(&subscribed_bg);
+                let source_tx = source_tx.clone();
                 tokio::spawn(async move {
                     let Ok(ws) = accept_async(stream).await else {
                         return;
@@ -244,6 +247,9 @@ impl CandleVenue {
                                         let feed = sub.get("type").and_then(Value::as_str).unwrap_or("");
                                         let coin = sub.get("coin").and_then(Value::as_str).unwrap_or("");
                                         let interval = sub.get("interval").and_then(Value::as_str).unwrap_or("");
+                                        if coin == "BTC" && matches!(feed, "trades" | "candle") {
+                                            let _ = source_tx.send((method.to_owned(), feed.to_owned()));
+                                        }
                                         if feed == "candle" && coin == "BTC" && interval == "1m" {
                                             if method == "subscribe" {
                                                 *ws_sender_conn.lock().unwrap() = Some(push_tx.clone());
@@ -279,9 +285,18 @@ impl CandleVenue {
             ws_addr,
             ws_sender,
             subscribed,
+            bar_sources,
             http_task,
             ws_task,
         }
+    }
+
+    async fn expect_source(&mut self, action: &str, feed: &str) {
+        let (method, channel) = timeout(WAIT, self.bar_sources.recv())
+            .await
+            .expect("timed out waiting for candle or trade subscription")
+            .expect("test venue closed");
+        assert_eq!((method.as_str(), channel.as_str()), (action, feed));
     }
 
     async fn wait_candle_subscribed(&self) {
@@ -542,6 +557,32 @@ fn parse_bar_perf(logs: &[String]) -> Value {
         .find_map(|entry| entry.strip_prefix("BAR_PERF "))
         .unwrap_or_else(|| panic!("missing BAR_PERF log in {logs:?}"));
     serde_json::from_str(line).expect("parse BAR_PERF json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_bar_subscribes_to_trades_and_retains_source_on_restart() {
+    let mut venue = CandleVenue::start().await;
+    let daemon = RunningTestnetVelod::spawn("internal", &venue);
+    daemon.write_strategy("candle_perf", CANDLE_PERF_TS);
+    let mut target = "candle_perf".to_owned();
+    for (args, feed) in [
+        (" --symbol BTC --candle 1m --bar-source internal", "trades"),
+        ("", "trades"),
+        (" --bar-source auto", "candle"),
+    ] {
+        let cmd = format!("strat start {target}{args}");
+        let run_id = daemon.send_runs(&cmd).await[0].run_id.clone();
+        let running = daemon
+            .wait_status(&run_id, |st| st.state == StrategyState::Running)
+            .await;
+        assert_eq!(running.candle_interval.as_deref(), Some("1m"));
+        venue.expect_source("subscribe", feed).await;
+        let stopped = daemon.send_runs(&format!("strat stop {run_id}")).await;
+        assert_eq!(stopped[0].state, StrategyState::Stopped);
+        venue.expect_source("unsubscribe", feed).await;
+        target = run_id;
+    }
+    daemon.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

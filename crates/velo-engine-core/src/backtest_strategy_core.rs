@@ -7,7 +7,8 @@ use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::Account,
-    enums::{OrderSide, PositionSide},
+    data::QuoteTick,
+    enums::{OrderSide, PositionSide, PriceType},
     events::{AccountState, OrderDenied, OrderEventAny},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -27,12 +28,13 @@ use velo_command::{
 };
 
 use crate::{
-    backtest_host::validate_historical_instrument,
+    backtest_host::{HistoricalInputs, MarketStreams, validate_historical_instrument},
     bridge::{
         BacktestCommandRejection, BufferedStrategyCommand, DEFAULT_BOOK_SNAPSHOT_DEPTH,
         capture_book_snapshot,
     },
     order_planner::{OrderPlanner, PlanContext, PlannedStrategyTrade, PlannedSubmission},
+    risk_guard::OrderBookFreshness,
     role_gate::RoleGate,
 };
 
@@ -73,6 +75,56 @@ pub fn publish_strategy_status(
 pub type MarketResolverFn = dyn Fn(&str) -> Option<InstrumentId> + Send + Sync;
 pub type MarketResolver = Arc<MarketResolverFn>;
 
+impl HistoricalInputs {
+    /// Return the price and its visibility time. L2 orders still use the
+    /// executable side of the quote, not the midpoint.
+    #[must_use]
+    pub fn reference_price(&self, cache: &Cache, id: InstrumentId) -> Option<(Price, u64)> {
+        if self.has_quotes() {
+            let q = cache.quote(&id)?;
+            return Some((cache.price(&id, PriceType::Mid)?, q.ts_init.as_u64()));
+        }
+        if self.trades {
+            let tick = cache.trade(&id)?;
+            return Some((tick.price, tick.ts_init.as_u64()));
+        }
+        let bt = self.execution_bar()?;
+        if bt.instrument_id() != id {
+            return None;
+        }
+        let bar = cache.bar(&bt)?;
+        (bar.ts_event <= bar.ts_init).then_some((bar.close, bar.ts_init.as_u64()))
+    }
+
+    fn visible_price(&self, cache: &Cache, id: InstrumentId, now_ns: u64) -> Option<(Price, u64)> {
+        self.reference_price(cache, id)
+            .filter(|(_, visible)| *visible <= now_ns)
+    }
+
+    /// An internal zero-spread reference for the historical price guard.
+    /// It never enters Cache, the data engine, the exchange or a strategy.
+    pub(crate) fn risk_reference(
+        &self,
+        cache: &Cache,
+        id: InstrumentId,
+        now_ns: u64,
+    ) -> OrderBookFreshness {
+        let quote = if self.has_quotes() {
+            cache
+                .quote(&id)
+                .copied()
+                .filter(|q| q.ts_init.as_u64() <= now_ns)
+        } else {
+            self.visible_price(cache, id, now_ns)
+                .map(|(price, visible)| {
+                    let zero = Quantity::zero(0);
+                    QuoteTick::new(id, price, price, zero, zero, visible.into(), visible.into())
+                })
+        };
+        OrderBookFreshness::healthy(quote, now_ns)
+    }
+}
+
 /// Transport-agnostic backtest/replay strategy state machine shared across `velod` and `velo-backtest`.
 pub struct BacktestStrategyCore {
     strategy_id: StrategyId,
@@ -80,6 +132,7 @@ pub struct BacktestStrategyCore {
     instruments: Vec<InstrumentAny>,
     role_gate: Option<RoleGate>,
     market_resolver: Option<MarketResolver>,
+    market_streams: Option<Arc<MarketStreams>>,
     recent_logs: VecDeque<String>,
     pending_startup_commands: Vec<BufferedStrategyCommand>,
 }
@@ -112,6 +165,7 @@ impl BacktestStrategyCore {
             instruments,
             role_gate: None,
             market_resolver: None,
+            market_streams: None,
             recent_logs: VecDeque::new(),
             pending_startup_commands: Vec::new(),
         }
@@ -127,6 +181,10 @@ impl BacktestStrategyCore {
     pub fn with_market_resolver(mut self, resolver: Option<MarketResolver>) -> Self {
         self.market_resolver = resolver;
         self
+    }
+
+    pub fn configure_market_streams(&mut self, streams: Arc<MarketStreams>) {
+        self.market_streams = Some(streams);
     }
 
     #[must_use]
@@ -181,12 +239,13 @@ impl BacktestStrategyCore {
                     if let Some(gate) = &self.role_gate {
                         gate.check(inst.id(), opening, ts_event_ns)?;
                     }
-                    let cmds = plan_backtest_trades(
+                    let cmds = plan_backtest_trades_for_inputs(
                         self.strategy_id,
                         inst,
                         action.trade,
                         cache,
                         ts_event_ns,
+                        self.market_streams.as_ref().and_then(|s| s.get(&inst.id())),
                     )?;
                     let Some(gate) = &self.role_gate else {
                         return Ok(cmds);
@@ -338,10 +397,32 @@ pub fn plan_backtest_trades(
     cache: Option<&Cache>,
     ts_event_ns: u64,
 ) -> Result<Vec<BufferedStrategyCommand>, CommandError> {
+    plan_backtest_trades_for_inputs(strategy_id, instrument, trade, cache, ts_event_ns, None)
+}
+
+fn plan_backtest_trades_for_inputs(
+    strategy_id: StrategyId,
+    instrument: &InstrumentAny,
+    trade: StrategyTrade,
+    cache: Option<&Cache>,
+    ts_event_ns: u64,
+    inputs: Option<&HistoricalInputs>,
+) -> Result<Vec<BufferedStrategyCommand>, CommandError> {
     let inst_id = instrument.id();
-    let quote = cache
-        .and_then(|c| c.quote(&inst_id).copied())
-        .filter(|q| q.ts_init.as_u64() <= ts_event_ns);
+    let (quote, mark_price) = match inputs {
+        Some(inputs) if !inputs.has_quotes() => (
+            None,
+            cache
+                .and_then(|c| inputs.visible_price(c, inst_id, ts_event_ns))
+                .map(|(px, _)| px),
+        ),
+        _ => (
+            cache
+                .and_then(|c| c.quote(&inst_id).copied())
+                .filter(|q| q.ts_init.as_u64() <= ts_event_ns),
+            None,
+        ),
+    };
     let (avail_balance, open_pos, position_id) = cache
         .map(|c| {
             let bal = c
@@ -370,7 +451,7 @@ pub fn plan_backtest_trades(
             strategy_id,
             instrument,
             quote,
-            mark_price: None,
+            mark_price,
             available_quote_balance: avail_balance,
             open_position_qty: open_pos,
             ts_init: ts_event_ns.into(),
@@ -868,3 +949,105 @@ pub fn validate_query_range(
 }
 
 pub use velo_command::strategy::normalize_strategy_data;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backtest_host::return_stats_tests::test_perp_instrument;
+    use nautilus_model::{
+        data::{Bar, BarType, TradeTick},
+        enums::AggressorSide,
+        identifiers::TradeId,
+        types::Currency,
+    };
+
+    #[test]
+    fn history_uses_only_the_selected_visible_execution_price() {
+        let inst = test_perp_instrument("BTC-USD-PERP.HYPERLIQUID", Currency::USDC());
+        let id = inst.id();
+        let minute = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let hour = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-HOUR-LAST-EXTERNAL");
+        let mut inputs = HistoricalInputs {
+            bars: vec![hour, minute],
+            ..Default::default()
+        };
+        let mut cache = Cache::default();
+        let closed = |bt, px, visible: u64| {
+            Bar::new(
+                bt,
+                px,
+                px,
+                px,
+                px,
+                Quantity::from("2.0000"),
+                10.into(),
+                visible.into(),
+            )
+        };
+        cache
+            .add_bar(closed(hour, Price::from("96.00"), 10))
+            .unwrap();
+        assert!(inputs.reference_price(&cache, id).is_none());
+        let close = Price::from("100.00");
+        cache.add_bar(closed(minute, close, 13)).unwrap();
+        assert!(inputs.risk_reference(&cache, id, 12).quote.is_none());
+        assert_eq!(
+            inputs
+                .risk_reference(&cache, id, 13)
+                .quote
+                .unwrap()
+                .bid_price,
+            close
+        );
+
+        let mut core = BacktestStrategyCore::new(StrategyId::from("VELO-TEST-1"), inst);
+        core.configure_market_streams(Arc::new([(id, inputs.clone())].into()));
+        let plan = |now| {
+            let action = StrategyTradeAction {
+                cloid: "test".into(),
+                trade: StrategyTrade::Market {
+                    instrument_id: id,
+                    side: OrderSide::Buy,
+                    amount: "1.0000".into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
+                },
+            };
+            core.plan_fire_and_forget_trades(vec![action], Some(&cache), now)
+        };
+        assert_eq!(plan(12).1.len(), 1);
+        let (commands, denials) = plan(13);
+        assert!(denials.is_empty());
+        let [BufferedStrategyCommand::SubmitOrder { risk, .. }] = commands.as_slice() else {
+            panic!("expected a single market order");
+        };
+        assert_eq!(risk[0].price, close);
+        let query = StrategyQuery::Quote { instrument_id: id };
+        assert_eq!(
+            core.answer_query(query, Some(&cache)).unwrap_err().code,
+            "market_data_unavailable"
+        );
+
+        inputs.trades = true;
+        assert!(inputs.reference_price(&cache, id).is_none());
+        let print = Price::from("101.00");
+        cache
+            .add_trade(TradeTick::new(
+                id,
+                print,
+                Quantity::from("1.0000"),
+                AggressorSide::Buy,
+                TradeId::from("1"),
+                14.into(),
+                14.into(),
+            ))
+            .unwrap();
+        assert_eq!(inputs.reference_price(&cache, id), Some((print, 14)));
+        inputs.l2 = true;
+        assert!(inputs.reference_price(&cache, id).is_none());
+    }
+}

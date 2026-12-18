@@ -12,7 +12,7 @@ use crate::{
 };
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{Bar, BarType, TradeTick},
+    data::{Bar, BarType, QuoteTick, TradeTick},
     enums::AggressorSide,
     identifiers::{InstrumentId, TradeId},
     types::{Price, Quantity},
@@ -229,6 +229,24 @@ impl SourceStream {
                             size(&r, "v", sz)?,
                             ts,
                             nanos(visible)?,
+                        )
+                        .map_err(invalid)?,
+                    )
+                } else if source == Source::Quotes {
+                    let bid = price(&r, "bid_px", sz)?;
+                    let ask = price(&r, "ask_px", sz)?;
+                    if ask < bid {
+                        return Err(invalid(format!("crossed {id} quote at {time} ms")));
+                    }
+                    Payload::Quote(
+                        QuoteTick::new_checked(
+                            id,
+                            bid,
+                            ask,
+                            size(&r, "bid_sz", sz)?,
+                            size(&r, "ask_sz", sz)?,
+                            ts,
+                            ts,
                         )
                         .map_err(invalid)?,
                     )

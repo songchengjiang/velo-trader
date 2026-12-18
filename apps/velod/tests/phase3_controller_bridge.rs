@@ -40,7 +40,9 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use velo_command::strategy::StrategyExecutionEvent;
 use velo_venues::{BookFeedMode, HyperliquidLiveOptions, VenueCredentials, VenueEnvironment};
 use velod::{
-    bridge::{BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, VeloStrategyBridge},
+    bridge::{
+        BridgeLiveWaiters, BridgeSubscriptions, BridgeTelemetry, MarketInputs, VeloStrategyBridge,
+    },
     live_host::{LiveNodeHost, LiveNodeHostConfig},
 };
 
@@ -435,7 +437,8 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             let mb_e = velod::bridge::MarketMailbox::new(vec![eth_id]);
             let (exec_tx_e, _exec_rx_e) = mpsc::unbounded_channel();
             let tel_e = BridgeTelemetry::default();
-            let bridge_e = VeloStrategyBridge::new_live(
+            // ETH requires trades internally but has no strategy trade callback.
+            let bridge_e = VeloStrategyBridge::new_live_with_plan(
                 sid_e,
                 BridgeSubscriptions {
                     instrument_id: eth_id,
@@ -447,7 +450,12 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                     mark_funding: false,
                     timer_ms: None,
                     role_gate: None,
-                },
+                }
+                .plan(|_, inputs| MarketInputs {
+                    book_deltas: inputs.quotes,
+                    trades: true,
+                    ..Default::default()
+                }),
                 mb_e.clone(),
                 exec_tx_e,
                 BridgeLiveWaiters::new(),
@@ -462,8 +470,23 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 ctrl.create_strategy(bridge_e, true).unwrap();
             }
 
-            // Allow subscriptions to propagate to mock WS
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let count = |log: &Mutex<Vec<Value>>, coin: &str, feed: &str| {
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s["type"] == feed && s["coin"] == coin)
+                    .count()
+            };
+            timeout(Duration::from_secs(3), async {
+                while count(&state.subscriptions, "ETH", "trades") == 0
+                    || count(&state.subscriptions, "BTC", "bbo") == 0
+                    || count(&state.subscriptions, "ETH", "bbo") == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("requested native feeds were not attached");
 
             // Push live BBO quotes for BTC and ETH over mock WS
             let live_ms = std::time::SystemTime::now()
@@ -519,6 +542,8 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
             assert_eq!(qa.instrument_id, btc_id);
             assert_eq!(qb.instrument_id, btc_id);
             assert_eq!(qe.instrument_id, eth_id);
+            assert_eq!(count(&state.subscriptions, "ETH", "trades"), 1);
+            assert_eq!(count(&state.subscriptions, "BTC", "trades"), 0);
 
             // Submit orders simultaneously from BOTH BTC strategies (A1 buys, B1 sells)
             let order_a = OrderAny::Limit(LimitOrder::new(
@@ -699,6 +724,15 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 ctrl.stop_strategy(&sid_e).unwrap();
                 ctrl.remove_strategy(&sid_e).unwrap();
             }
+
+            timeout(Duration::from_secs(3), async {
+                while count(&state.unsubscriptions, "ETH", "trades") == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("internal feed was not released");
+            assert_eq!(count(&state.unsubscriptions, "ETH", "trades"), 1);
 
             Ok(())
         })

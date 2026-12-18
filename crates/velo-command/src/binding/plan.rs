@@ -48,7 +48,45 @@ pub struct RolePlan {
     pub required: BTreeMap<InstrumentId, Requirements>,
 }
 
+fn same_bar_period(declared: BarType, resolved: BarType) -> bool {
+    use nautilus_model::enums::PriceType;
+    declared == resolved
+        || (resolved.is_internally_aggregated()
+            && !resolved.is_composite()
+            && resolved.instrument_id() == declared.instrument_id()
+            && declared.spec().aggregation == resolved.spec().aggregation
+            && declared.spec().step == resolved.spec().step
+            && matches!(
+                resolved.spec().price_type,
+                PriceType::Last | PriceType::Mid | PriceType::Ask | PriceType::Bid
+            ))
+}
+
 impl RolePlan {
+    /// Keep the session and dependency leases on the same resolved BarType.
+    pub fn map_bars(
+        &mut self,
+        mut resolve: impl FnMut(BarType) -> Result<BarType, String>,
+    ) -> Result<(), String> {
+        let mut mapping = BTreeMap::new();
+        for value in self.bars.values_mut() {
+            let resolved = resolve(*value)?;
+            if !same_bar_period(*value, resolved) {
+                return Err("bar source changed the bound instrument or timeframe".into());
+            }
+            mapping.insert(*value, resolved);
+            *value = resolved;
+        }
+        for required in self.required.values_mut() {
+            for (_, input) in &mut required.feeds {
+                if let InputGap::Bar(bt) = input {
+                    *bt = *mapping.get(bt).ok_or("unbound bar dependency")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn compile(
         decl: &StrategyIndicatorSubscriptions,
         bindings: &BTreeMap<String, InstrumentId>,

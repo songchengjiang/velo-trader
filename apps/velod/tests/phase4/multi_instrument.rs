@@ -3,8 +3,16 @@ use arrow_array::{BooleanArray, StringArray};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+#[path = "multi_instrument/aggregation.rs"]
+mod aggregation;
 mod boundaries;
+#[path = "multi_instrument/callbacks.rs"]
+mod callbacks;
+#[path = "multi_instrument/execution.rs"]
+mod execution;
 mod funding;
+#[path = "multi_instrument/market_fixture.rs"]
+mod market_fixture;
 
 const SOURCE: &str = r#"
 let sent = false;
@@ -196,23 +204,7 @@ fn btc_eth_catalog_permutations_chunk_sizes_and_opt_jobs() {
             "matching must skip same-ms books, trades and bars"
         );
     }
-    let opt = |args: &[&str], jobs: &str| {
-        let out = background_command(velo_cli_bin())
-            .args(["bt", "opt"])
-            .args(args)
-            .args(["--param", "qty=0.01,0.02", "--jobs", jobs, "--json"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["completed_trials"], 2, "{report}");
-        report["trials"].clone()
-    };
+    use market_fixture::opt;
     assert_eq!(opt(&reversed, "1"), opt(&["--manifest", manifest], "2"));
     let mut single = shorthand;
     single[9] = "ETH";
@@ -223,9 +215,38 @@ fn btc_eth_catalog_permutations_chunk_sizes_and_opt_jobs() {
         run_headless_backtest_json(&binding)
     );
     assert_eq!(opt(&single, "1"), opt(&binding, "2"));
+    // A narrower selection must apply equally to run, optimizer trials and manifest input.
+    let mut spec: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    spec["market_data"] = json!(["l2"]);
+    fs::write(manifest, spec.to_string()).unwrap();
+    let flags = [&shorthand[..], &["--data", "l2"]].concat();
+    let file = ["--manifest", manifest];
+    let l2 = run_headless_backtest_json(&flags);
+    assert_eq!(l2, run_headless_backtest_json(&file));
+    assert_eq!(
+        l2["manifest"]["market_data"],
+        json!({"BTC-USD-PERP.HYPERLIQUID": ["l2"], "ETH-USD-PERP.HYPERLIQUID": ["l2"]})
+    );
+    assert_eq!(
+        l2["summary"]["frames"].as_u64().unwrap() + 4,
+        a["summary"]["frames"].as_u64().unwrap(),
+        "one trade and one bar per instrument must be excluded"
+    );
+    let trials = opt(&flags, "1");
+    assert_eq!(trials, opt(&file, "2"));
+    for trial in trials.as_array().unwrap() {
+        assert_eq!(
+            trial["train"]["manifest"]["market_data"],
+            l2["manifest"]["market_data"]
+        );
+        assert_eq!(trial["train"]["frames"], l2["summary"]["frames"]);
+    }
     for extra in [
         "--symbols",
         "--data-dir",
+        "--data",
+        "--bars",
+        "--bar-source",
         "--strategy",
         "--balance",
         "--from",

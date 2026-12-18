@@ -60,9 +60,14 @@ pub use velo_venues_core::SimulatedVenueConfig as SimulatedVenueSpec;
 pub type SubscriptionValidator =
     Arc<dyn Fn(&BridgeSubscriptions) -> anyhow::Result<()> + Send + Sync>;
 
+mod market;
+use market::configure_execution;
+pub use market::{ExecutionFeed, HistoricalInputs, MarketStreams, timeframe};
+
 /// Shared read-only in-memory dataset for zero-I/O parallel parameter optimization.
 #[derive(Clone)]
 pub struct InMemoryDataSource {
+    pub market_streams: Option<MarketStreams>,
     pub instruments: Vec<InstrumentAny>,
     pub warmup_batches: Arc<Vec<BacktestDataBatch>>,
     pub batches: Arc<Vec<BacktestDataBatch>>,
@@ -100,6 +105,9 @@ impl BacktestDataStream for InMemoryDataStream {
 }
 
 impl BacktestDataSource for InMemoryDataSource {
+    fn market_streams(&self) -> anyhow::Result<Option<MarketStreams>> {
+        Ok(self.market_streams.clone())
+    }
     fn instrument(&self) -> &InstrumentAny {
         &self.instruments[0]
     }
@@ -163,6 +171,10 @@ pub trait BacktestDataStream {
 }
 
 pub trait BacktestDataSource: Send + 'static {
+    /// Legacy book decoders and custom test sources use the original L2 driver.
+    fn market_streams(&self) -> anyhow::Result<Option<MarketStreams>> {
+        Ok(None)
+    }
     fn instrument(&self) -> &InstrumentAny;
     fn instruments(&self) -> Vec<InstrumentAny> {
         vec![self.instrument().clone()]
@@ -432,6 +444,8 @@ impl ReturnBucketAccumulator {
 
 #[derive(Clone, Debug, Default)]
 pub struct BacktestSnapshot {
+    /// Native bar subscriptions, including periods inferred from indicators and roles.
+    pub bar_subscriptions: BTreeMap<InstrumentId, Vec<String>>,
     pub instrument: Option<InstrumentAny>,
     pub quote: Option<QuoteTick>,
     pub quotes: BTreeMap<InstrumentId, QuoteTick>,
@@ -716,28 +730,52 @@ fn build_mounted_handler(
     handler: MountedHandler,
     engine: &BacktestEngine,
     stop_flag: &Arc<AtomicBool>,
+    streams: Option<&Arc<MarketStreams>>,
 ) -> std::io::Result<(Box<dyn BacktestStepHandler>, BridgeSubscriptions)> {
     match handler {
         MountedHandler::Ready {
             subscriptions,
             handler,
         } => Ok((handler as Box<dyn BacktestStepHandler>, subscriptions)),
-        MountedHandler::Factory(f) => f.build_on_engine_thread_with_stop_flag(
-            engine.kernel().cache.clone(),
-            Arc::clone(stop_flag),
-        ),
+        MountedHandler::Factory(mut f) => {
+            if let Some(streams) = streams {
+                f.configure_market_streams(Arc::clone(streams));
+            }
+            f.build_on_engine_thread_with_stop_flag(
+                engine.kernel().cache.clone(),
+                Arc::clone(stop_flag),
+            )
+        }
     }
 }
 
-fn run_chunk(engine: &mut BacktestEngine, data: Vec<Data>) -> anyhow::Result<()> {
+/// Streaming chunks only advance timers to the last observed tick. Finish the
+/// exclusive window on the same virtual clock without inventing a closing tick.
+fn advance_bar_clock(engine: &mut BacktestEngine, end_ms: u64) -> anyhow::Result<()> {
+    let edge = UnixNanos::from(end_ms.saturating_mul(1_000_000).saturating_sub(1));
+    engine.run(Some(edge), Some(edge), None, true)
+}
+
+fn run_chunk(
+    engine: &mut BacktestEngine,
+    data: Vec<Data>,
+    initial_interval: u64,
+) -> anyhow::Result<()> {
     // The native venue can debit FundingRate before simulation modules run.
     // Only FundingPlan carries the independent settlement oracle and receipt.
     anyhow::ensure!(
         !data.iter().any(|row| matches!(row, Data::FundingRate(_))),
         "Raw FundingRate would bypass the single funding settlement path"
     );
+    // Nautilus treats a fixed timer origin of zero as "now". When a replay
+    // starts inside the first UTC bucket, initialize at epoch zero explicitly,
+    // otherwise every close is shifted by the first tick's offset.
+    let start = data
+        .first()
+        .filter(|d| d.ts_init().as_u64() < initial_interval)
+        .map(|_| UnixNanos::default());
     engine.add_data(data, None, false, true)?;
-    engine.run(None, None, None, true)?;
+    engine.run(start, None, None, true)?;
     engine.clear_data();
     Ok(())
 }
@@ -747,7 +785,7 @@ fn run_chunk(engine: &mut BacktestEngine, data: Vec<Data>) -> anyhow::Result<()>
     reason = "move the run inputs and borrowed status channels into one engine thread"
 )]
 fn run_engine_thread(
-    sim_cfg: SimulatedVenueSpec,
+    mut sim_cfg: SimulatedVenueSpec,
     source: Box<dyn BacktestDataSource>,
     cfg: BacktestRunConfig,
     status_tx: &watch::Sender<BacktestRunStatus>,
@@ -757,8 +795,18 @@ fn run_engine_thread(
     return_bucket_ms: Option<u64>,
     mut meter: Option<HistoryMeter>,
 ) -> anyhow::Result<()> {
+    let streams = source.market_streams()?.map(Arc::new);
+    if let Some(feeds) = streams.as_deref() {
+        configure_execution(feeds, &mut sim_cfg)?;
+    }
     let mut engine = BacktestEngine::new(
         BacktestEngineConfig::builder()
+            .data_engine(
+                nautilus_data::engine::config::DataEngineConfig::builder()
+                    .time_bars_build_with_no_updates(false)
+                    .time_bars_timestamp_on_close(true)
+                    .build(),
+            )
             .trader_id(cfg.trader_id)
             .load_state(false)
             .save_state(false)
@@ -785,7 +833,7 @@ fn run_engine_thread(
         .map(|s| s.strategy_id)
         .zip(source.binding_ids())
         .collect();
-    let equity = Rc::new(PortfolioSampler::new(
+    let mut sampler = PortfolioSampler::new(
         &engine,
         venue,
         cfg.initial_balance.as_decimal(),
@@ -793,7 +841,9 @@ fn run_engine_thread(
         cfg.from_ms,
         funding,
         &cfg,
-    ));
+    );
+    sampler.streams = streams.clone();
+    let equity = Rc::new(sampler);
     engine.add_venue(build_backtest_venue_config(
         &sim_cfg,
         engine.kernel().clock.clone(),
@@ -809,12 +859,22 @@ fn run_engine_thread(
     let window_open = UnixNanos::from(cfg.from_ms.saturating_mul(1_000_000));
     // Pre-mount all strategies BEFORE feeding any data -> ZERO missed frames (including Frame 0).
     let mut telemetries = Vec::with_capacity(cfg.strategies.len());
+    let mut initial_interval = 0u64;
+    let mut bar_subscriptions = BTreeMap::<InstrumentId, Vec<String>>::new();
     let mut mounted_strategy_ids = Vec::with_capacity(cfg.strategies.len());
     let mut strategies_iter = cfg.strategies.into_iter();
     while let Some(strat) = strategies_iter.next() {
-        let built =
-            build_mounted_handler(strat.handler, &engine, stop_flag).and_then(|(mut h, subs)| {
-                if let Err(e) = source.validate_subscription(&subs) {
+        let built = build_mounted_handler(strat.handler, &engine, stop_flag, streams.as_ref())
+            .and_then(|(mut h, subs)| {
+                let validated = source.validate_subscription(&subs).and_then(|()| {
+                    if let Some(feeds) = &streams {
+                        for id in subs.all_instruments() {
+                            anyhow::ensure!(feeds.contains_key(&id), "no selected data for {id}");
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(e) = validated {
                     h.on_finish_with_context(Vec::new(), Vec::new());
                     return Err(std::io::Error::other(e.to_string()));
                 }
@@ -822,9 +882,23 @@ fn run_engine_thread(
             });
         let mount_res: anyhow::Result<()> = match built {
             Ok((handler, subs)) => {
+                for bt in &subs.bar_types {
+                    let list = bar_subscriptions.entry(bt.instrument_id()).or_default();
+                    let name = bt.to_string();
+                    if !list.contains(&name) {
+                        list.push(name);
+                    }
+                    if bt.is_internally_aggregated() {
+                        initial_interval = initial_interval
+                            .max(nautilus_model::data::bar::get_bar_interval_ns(bt).as_u64());
+                    }
+                }
                 let bridge = VeloStrategyBridge::new_backtest_with_delays(
                     strat.strategy_id,
-                    subs,
+                    match &streams {
+                        Some(feeds) => subs.with_historical_streams(Arc::clone(feeds)),
+                        None => subs.with_l2_frames(),
+                    },
                     handler,
                     delays,
                     cfg.risk_gate.clone(),
@@ -901,6 +975,7 @@ fn run_engine_thread(
             None,
         );
     }
+    let aggregate_bars = initial_interval > 0;
     let mut batcher =
         match source.open_stream(&cfg.parquet_path, cfg.from_ms, cfg.to_ms, chunk_size) {
             Ok(stream) => stream,
@@ -933,11 +1008,18 @@ fn run_engine_thread(
             for id in &mounted_strategy_ids {
                 try_get_actor_unchecked::<VeloStrategyBridge>(&id.inner())
                     .ok_or_else(|| anyhow::anyhow!("missing warmup strategy {id}"))?
-                    .warmup(&batch.data)?;
+                    .begin_warmup();
             }
-            run_chunk(&mut engine, batch.data)?;
+            run_chunk(
+                &mut engine,
+                batch.data,
+                std::mem::take(&mut initial_interval),
+            )?;
             ran_any_chunk = true;
             check_history()?;
+        }
+        if aggregate_bars && ran_any_chunk && !was_stopped {
+            advance_bar_clock(&mut engine, cfg.from_ms)?;
         }
         Ok(())
     })();
@@ -970,7 +1052,11 @@ fn run_engine_thread(
                 break;
             }
             stage_quote_frames(&mounted_strategy_ids, &batch.quote_frames);
-            if let Err(err) = run_chunk(&mut engine, batch.data) {
+            if let Err(err) = run_chunk(
+                &mut engine,
+                batch.data,
+                std::mem::take(&mut initial_interval),
+            ) {
                 run_error = Some(err);
                 break;
             }
@@ -987,6 +1073,19 @@ fn run_engine_thread(
     }
 
     was_stopped |= stop_flag.load(Ordering::Acquire);
+    if ran_any_chunk && aggregate_bars && !was_stopped && run_error.is_none() {
+        // A bucket seeded during pre-roll may close in an otherwise idle window.
+        let finish = (|| -> anyhow::Result<()> {
+            if total_frames == 0 {
+                open_trading_window(&mounted_strategy_ids, window_open)?;
+            }
+            advance_bar_clock(&mut engine, cfg.to_ms)?;
+            check_history()
+        })();
+        if let Err(err) = finish {
+            run_error = Some(err);
+        }
+    }
     if ran_any_chunk
         && !was_stopped
         && run_error.is_none()
@@ -1025,6 +1124,7 @@ fn run_engine_thread(
         equity.record(ts, closing.as_decimal());
         final_snap.summary.max_drawdown = equity.max_drawdown.get().normalize();
     }
+    final_snap.bar_subscriptions = bar_subscriptions;
     final_snap.return_stats = equity.returns.take().map(|mut t| t.finalize(None));
     let funding_total = equity.funding.total.get().normalize();
     final_snap.summary.funding_cashflow = funding_total;
@@ -1077,6 +1177,7 @@ fn stage_quote_frames(ids: &[StrategyId], frames: &[(InstrumentId, u64)]) {
 }
 
 struct PortfolioSampler {
+    streams: Option<Arc<MarketStreams>>,
     funding: FundingClock,
     from_ms: u64,
     pending_ts: Cell<Option<UnixNanos>>,
@@ -1119,6 +1220,7 @@ impl PortfolioSampler {
             Some(balance + unreal)
         };
         Self {
+            streams: None,
             funding,
             from_ms,
             pending_ts: Cell::new(None),
@@ -1170,6 +1272,33 @@ impl SimulationModule for PortfolioSampler {
             return Ok(());
         }
         match data {
+            Data::Trade(t)
+                if self
+                    .streams
+                    .as_ref()
+                    .and_then(|s| s.get(&t.instrument_id))
+                    .is_some_and(|f| f.execution() == Some(ExecutionFeed::Trades)) =>
+            {
+                self.risk_gate.on_historical_price(
+                    t.instrument_id,
+                    t.price.as_decimal(),
+                    next.as_u64(),
+                );
+            }
+            Data::Bar(b)
+                if self
+                    .streams
+                    .as_ref()
+                    .and_then(|s| s.get(&b.bar_type.instrument_id()))
+                    .and_then(HistoricalInputs::execution_bar)
+                    == Some(b.bar_type) =>
+            {
+                self.risk_gate.on_historical_price(
+                    b.bar_type.instrument_id(),
+                    b.close.as_decimal(),
+                    next.as_u64(),
+                );
+            }
             Data::Quote(q) => {
                 self.risk_gate.on_quote(q);
             }
@@ -1393,6 +1522,7 @@ fn capture_snapshot(
         order_to_trade_ratio,
     };
     BacktestSnapshot {
+        bar_subscriptions: Default::default(),
         instrument: Some(instrument.clone()),
         quote,
         quotes,
@@ -1457,7 +1587,7 @@ pub(crate) mod return_stats_tests {
             1.into(),
             1.into(),
         );
-        let error = run_chunk(&mut engine, vec![Data::FundingRate(rate)]).unwrap_err();
+        let error = run_chunk(&mut engine, vec![Data::FundingRate(rate)], 0).unwrap_err();
         assert!(error.to_string().contains("single funding settlement path"));
         engine.dispose();
     }
@@ -1726,6 +1856,7 @@ pub(crate) mod return_stats_tests {
             latency_insert_ms: 0,
             latency_update_ms: 0,
             latency_cancel_ms: 0,
+            bar_execution: false,
             trade_execution: false,
             liquidity_consumption: false,
             queue_position: false,

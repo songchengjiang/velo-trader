@@ -54,10 +54,16 @@ fn write_fixture(path: &Path, rows: &[FixtureRow<'_>]) {
 }
 
 use arrow_array::{BooleanArray, StringArray};
-use nautilus_model::enums::AggressorSide;
+use nautilus_model::{
+    data::{BarType, Data},
+    enums::AggressorSide,
+    identifiers::InstrumentId,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use velo_replay::{Catalog, Payload, RequiredSource, Source};
+use velo_command::manifest::RunFile;
+use velo_engine_core::{backtest_host::BacktestDataSource, bridge::BridgeSubscriptions};
+use velo_replay::{Catalog, Payload, RequiredSource, Source, run::Dataset};
 
 fn write(path: &Path, b: RecordBatch) {
     let mut w = ArrowWriter::try_new(File::create(path).unwrap(), b.schema(), None).unwrap();
@@ -142,6 +148,276 @@ fn load(root: &Path, v: &Value) -> Result<Catalog, velo_replay::ReplayError> {
     std::fs::write(&p, v.to_string()).unwrap();
     Catalog::load(&p)
 }
+
+fn run_for(symbols: &[&str], market_data: &[&str]) -> RunFile {
+    serde_json::from_value(json!({
+        "version": 1, "strategy": "signals.ts", "data_dir": ".", "funding": "disabled",
+        "symbols": symbols, "market_data": market_data
+    }))
+    .unwrap()
+}
+
+#[test]
+fn bar_only_dataset_uses_exact_intervals_without_creating_quotes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut doc = fixture(root);
+    doc["instruments"].as_array_mut().unwrap().truncate(1);
+    let btc = &mut doc["instruments"][0];
+    btc["specs"][0]["to"] = json!(600_000);
+    let shards = btc["shards"].as_array_mut().unwrap();
+    shards.retain(|s| s["source"] == "bars");
+    let path = root.join("five-minute.pq");
+    bar(&path, true, 299_999, 300_004);
+    shards.push(json!({
+        "source":"bars", "interval_ms":300000, "time_unit":"ms", "from":1, "to":600000,
+        "path":"five-minute.pq", "sha256":hash(&path)
+    }));
+    let cat = load(root, &doc).unwrap();
+    let five = RequiredSource {
+        interval_ms: Some(300_000),
+        ..req("BTC", Source::Bars)
+    };
+    let selected = std::slice::from_ref(&five);
+    let (from, to) = cat.common_bounds(selected).unwrap();
+    assert_eq!((from, to), (1, 600_000));
+    cat.validate_coverage(from, to, selected, true).unwrap();
+    let mut stream = cat.open(from, to, selected).unwrap();
+    let event = stream.next_event().unwrap().unwrap();
+    assert_eq!((event.time_ms, event.visible_ms), (300_000, 300_004));
+    let Payload::Bar(b) = event.payload else {
+        panic!("expected only a bar")
+    };
+    assert_eq!(b.ts_init.as_u64(), 300_004_000_000);
+    assert!(stream.next_event().unwrap().is_none());
+    assert_eq!(
+        cat.common_bounds(&[req("BTC", Source::Bars), five])
+            .unwrap(),
+        (1, 120_000)
+    );
+    let missing = RequiredSource {
+        interval_ms: Some(900_000),
+        ..req("BTC", Source::Bars)
+    };
+    let error = cat.common_bounds(&[missing]).unwrap_err().to_string();
+    assert!(error.contains("BTC") && error.contains("900000"));
+    assert!(cat.common_bounds(&[req("BTC", Source::L2Book)]).is_err());
+    let btc = cat.resolve("BTC").unwrap();
+    let auto = Dataset::load(root, None).unwrap();
+    assert_eq!((auto.from, auto.to), (1, 120_000));
+    assert_eq!(auto.market_data()[&btc], ["bar:1m", "bar:5m"]);
+    let run = run_for(&["BTC"], &["bar:5m"]);
+    let ds = Dataset::load_with_options(root, Some(&run), true).unwrap();
+    assert_eq!((ds.from, ds.to, ds.source_count()), (1, 600_000, 1));
+    assert_eq!(ds.market_data()[&btc], ["bar:5m"]);
+    let bars = ds.bars(btc).unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars["5m"], b.bar_type);
+    let streams = ds.market_streams().unwrap().unwrap();
+    let inputs = &streams[&btc];
+    assert!(!inputs.l2 && !inputs.trades);
+    assert_eq!(inputs.bars, [b.bar_type]);
+    // A strategy can implement all callbacks even if only one input exists.
+    let minute = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    ds.check_inputs(&BridgeSubscriptions::single(
+        btc,
+        true,
+        true,
+        true,
+        vec![b.bar_type, minute],
+    ))
+    .unwrap();
+    let (warm, active) = ds.decode_all_batches(1).unwrap();
+    assert!(warm.is_empty());
+    assert_eq!(active.len(), 1);
+    assert_eq!(
+        (active[0].first_time_ms, active[0].last_time_ms),
+        (300_004, 300_004)
+    );
+    assert!(active[0].quote_frames.is_empty());
+    assert!(matches!(active[0].data.as_slice(), [Data::Bar(bar)] if *bar == b));
+}
+
+#[test]
+fn selected_trades_skip_unselected_files_and_keep_visible_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut doc = fixture(root);
+    doc["instruments"][0]["shards"][4]["path"] = json!("missing-depth.pq");
+    doc["instruments"][1]["shards"][0]["sha256"] = json!("0".repeat(64));
+    let cat = load(root, &doc).unwrap();
+    let mut run = run_for(&["BTC", "ETH"], &["trades"]);
+    run.warmup_ms = 59_999;
+    let ds = Dataset::load_with_options(root, Some(&run), true).unwrap();
+    assert_eq!((ds.from, ds.to, ds.source_count()), (60_000, 120_000, 2));
+    for id in [cat.resolve("BTC").unwrap(), cat.resolve("ETH").unwrap()] {
+        assert!(ds.has_trades(id) && !ds.has_l2(id));
+        assert!(ds.bars(id).unwrap().is_empty());
+        assert_eq!(ds.market_data()[&id], ["trades"]);
+    }
+    let (warm, active) = ds.decode_all_batches(1).unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(active.len(), 2);
+    for (batch, time) in warm
+        .iter()
+        .chain(active.iter())
+        .zip([59_999, 60_000, 60_001])
+    {
+        assert_eq!(
+            (batch.first_time_ms, batch.last_time_ms, batch.frames),
+            (time, time, 2)
+        );
+        assert!(batch.quote_frames.is_empty());
+        assert!(matches!(
+            batch.data.as_slice(),
+            [Data::Trade(_), Data::Trade(_)]
+        ));
+    }
+
+    run.queue_position = true;
+    assert!(
+        Dataset::load(root, Some(&run))
+            .unwrap_err()
+            .to_string()
+            .contains("queue_position")
+    );
+    for selector in ["", "bar:5m", "bar:60s", "unknown"] {
+        let bad = run_for(&["BTC"], &[selector]);
+        let error = Dataset::load(root, Some(&bad)).unwrap_err().to_string();
+        assert!(
+            error.contains("selector") && error.contains(selector),
+            "{error}"
+        );
+    }
+    let duplicate = run_for(&["BTC"], &["trades", "trades"]);
+    assert!(
+        Dataset::load(root, Some(&duplicate))
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+}
+
+#[test]
+fn automatic_selection_tracks_inputs_per_instrument_and_checks_dependencies() {
+    use velo_command::{binding::RolePlan, strategy::StrategyIndicatorSubscriptions};
+    use velo_engine_core::role_gate::RoleGate;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut doc = fixture(root);
+    for (index, source) in ["trades", "bars"].into_iter().enumerate() {
+        doc["instruments"][index]["shards"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["source"] == source);
+    }
+    let cat = load(root, &doc).unwrap();
+    let btc = cat.resolve("BTC").unwrap();
+    let eth = cat.resolve("ETH").unwrap();
+    let ds = Dataset::load(root, None).unwrap();
+    assert_eq!(ds.market_data()[&btc], ["trades"]);
+    assert_eq!(ds.market_data()[&eth], ["bar:1m"]);
+    let (_, active) = ds.decode_all_batches(1).unwrap();
+    assert_eq!(active.len(), 3);
+    assert!(active.iter().all(|b| b.quote_frames.is_empty()));
+    assert!(
+        matches!(active[2].data.as_slice(), [Data::Trade(t), Data::Bar(b)] if t.instrument_id == btc && b.bar_type.instrument_id() == eth)
+    );
+
+    let bindings = [("leader".to_owned(), btc), ("target".to_owned(), eth)].into();
+    let mut decl = StrategyIndicatorSubscriptions {
+        roles: serde_json::from_value(json!([
+            {"name":"leader","permission":"observe","inputs":["quote","trade","bar:5m"]},
+            {"name":"target","permission":"trade","inputs":["bar:1m","book_deltas"]}
+        ]))
+        .unwrap(),
+        ..Default::default()
+    };
+    let check = |decl: &StrategyIndicatorSubscriptions| {
+        let plan = RolePlan::compile(decl, &bindings).unwrap().unwrap();
+        ds.check_inputs(
+            &RoleGate::new(plan, ds.instruments.clone()).bridge_subscriptions(false, None),
+        )
+    };
+    check(&decl).unwrap();
+    decl.roles[1].depends_on = vec!["leader/trade".into()];
+    check(&decl).unwrap();
+    decl.roles[1].depends_on = vec!["leader/quote".into()];
+    assert!(check(&decl).unwrap_err().to_string().contains("dependency"));
+    decl.roles[1].depends_on.clear();
+    decl.indicator_inputs =
+        serde_json::from_value(json!({"ema":[{"role":"leader","input":"bar:5m"}]})).unwrap();
+    assert!(check(&decl).unwrap_err().to_string().contains("indicator"));
+}
+
+#[test]
+fn mixed_stream_bounds_are_canonical_and_explicit_coverage_stays_strict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut doc = fixture(root);
+    let btc = &mut doc["instruments"][0];
+    btc["shards"][3]["from"] = json!(59_995); // first BTC trades shard
+    doc["instruments"][1]["shards"][0]["to"] = json!(61_000); // ETH minute bars
+    let cat = load(root, &doc).unwrap();
+    let mut inputs = [
+        req("BTC", Source::L2Book),
+        req("BTC", Source::Trades),
+        req("ETH", Source::Bars),
+    ];
+    assert_eq!(cat.common_bounds(&inputs[..1]).unwrap(), (1, 120_000));
+    assert_eq!(cat.common_bounds(&inputs).unwrap(), (59_995, 61_000));
+    inputs.reverse();
+    assert_eq!(cat.common_bounds(&inputs).unwrap(), (59_995, 61_000));
+    cat.validate_coverage(59_995, 61_000, &inputs, true)
+        .unwrap();
+    let error = cat
+        .validate_coverage(1, 120_000, &inputs, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ETH-USD-PERP.HYPERLIQUID Bars (60000 ms)"));
+    assert!(error.contains("[61000, 120000)"));
+    let error = cat
+        .validate_coverage(1, 120_000, &inputs[1..], false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("BTC-USD-PERP.HYPERLIQUID Trades"));
+    assert!(error.contains("[1, 59995)"));
+    let all = Dataset::load(root, None).unwrap();
+    assert_eq!((all.from, all.to, all.source_count()), (59_995, 61_000, 6));
+    let mut run = run_for(&["BTC", "ETH"], &["bar:1m", "trades"]);
+    let ds = Dataset::load(root, Some(&run)).unwrap();
+    assert_eq!((ds.from, ds.to, ds.source_count()), (59_995, 61_000, 4));
+    assert!(
+        ds.market_data()
+            .values()
+            .all(|v| v == &["trades", "bar:1m"])
+    );
+    run.from = Some(1);
+    assert!(Dataset::load(root, Some(&run)).is_err());
+    run.market_data = vec!["l2".into()];
+    let only_depth = Dataset::load(root, Some(&run)).unwrap();
+    assert_eq!((only_depth.from, only_depth.to), (1, 120_000));
+    assert!(
+        only_depth
+            .bars(cat.resolve("BTC").unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(cat.common_bounds(&[]).is_err());
+    assert!(cat.common_bounds(&[req("ETH", Source::Funding)]).is_err());
+    assert!(
+        cat.common_bounds(&[
+            req("BTC", Source::Trades),
+            req("BTC-USD-PERP.HYPERLIQUID", Source::Trades),
+        ])
+        .is_err()
+    );
+    doc["instruments"][1]["shards"][0]["to"] = json!(59_995);
+    let cat = load(root, &doc).unwrap();
+    assert!(cat.common_bounds(&inputs).is_err());
+}
+
 #[test]
 fn single_file_cancel_interrupts_an_open_arrow_batch_and_snapshot_hashing() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,7 +450,7 @@ fn single_file_cancel_interrupts_an_open_arrow_batch_and_snapshot_hashing() {
 #[test]
 fn directory_decode_limits_preserve_timestamp_groups_and_cancel_pre_roll() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use velo_replay::{reader::DecodeControl, run::Dataset};
+    use velo_replay::reader::DecodeControl;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -221,9 +497,7 @@ fn directory_decode_limits_preserve_timestamp_groups_and_cancel_pre_roll() {
 
 #[test]
 fn alias_only_id_cannot_rebind_a_subscription_or_index_a_missing_market() {
-    use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
-    use velo_engine_core::bridge::BridgeSubscriptions;
-    use velo_replay::run::Dataset;
+    use nautilus_model::instruments::Instrument;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -283,6 +557,7 @@ fn stable_merge_at_shard_boundary() {
                     );
                     format!("L{}", f.sequence)
                 }
+                Payload::Quote(_) => panic!("no independent quote shard selected"),
                 Payload::Trade(t) => {
                     assert_eq!(
                         t.aggressor_side,

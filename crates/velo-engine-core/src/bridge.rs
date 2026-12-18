@@ -1,5 +1,5 @@
 //! Unified Nautilus [`Strategy`] + [`DataActor`] bridge (`VeloStrategyBridge`) shared
-//! isomorphically across Live, Paper, Backtest, and Replay.
+//! across Live, Paper, Backtest, and Opt.
 
 use std::{
     cell::RefCell,
@@ -19,7 +19,7 @@ use nautilus_common::{
 use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     data::{
-        Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
+        Bar, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
         QuoteTick, TradeTick,
     },
     enums::{BookAction, BookType, OrderStatus, TimeInForce},
@@ -30,6 +30,7 @@ use nautilus_model::{
         PositionChanged, PositionClosed, PositionOpened,
     },
     identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId},
+    instruments::Instrument,
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
     types::{Price, Quantity},
@@ -52,118 +53,12 @@ use crate::{
     risk_guard::{
         OrderBookFreshness, ProposedRiskOrder, VeloRiskGuard, extract_opening_price_checks,
     },
-    role_gate::{DispatchLease, RoleGate},
+    role_gate::DispatchLease,
 };
 
-/// Market data subscriptions declared by a TS strategy instance.
-#[derive(Clone, Debug)]
-pub struct BridgeSubscriptions {
-    pub instrument_id: InstrumentId,
-    pub extra_instruments: Vec<InstrumentId>,
-    pub quotes: bool,
-    pub trades: bool,
-    pub book_deltas: bool,
-    pub mark_funding: bool,
-    pub timer_ms: Option<u64>,
-    pub bar_types: Vec<BarType>,
-    pub role_gate: Option<RoleGate>,
-}
-
-impl BridgeSubscriptions {
-    #[must_use]
-    pub fn single(
-        instrument_id: InstrumentId,
-        quotes: bool,
-        trades: bool,
-        book_deltas: bool,
-        bar_types: Vec<BarType>,
-    ) -> Self {
-        Self {
-            instrument_id,
-            extra_instruments: Vec::new(),
-            quotes,
-            trades,
-            book_deltas,
-            mark_funding: false,
-            timer_ms: None,
-            bar_types,
-            role_gate: None,
-        }
-    }
-
-    #[must_use]
-    pub fn from_role_gate(gate: RoleGate, mark_funding: bool, timer_ms: Option<u64>) -> Self {
-        let table = &gate.plan.session.instrument_table;
-        let instrument_id = table[0];
-        let extra_instruments = table[1..].to_vec();
-        let quotes = gate.plan.session.subscriptions.iter().any(|s| s.quote);
-        let trades = gate.plan.session.subscriptions.iter().any(|s| s.trade);
-        let book_deltas = gate
-            .plan
-            .session
-            .subscriptions
-            .iter()
-            .any(|s| s.book_deltas);
-        let bar_types = gate.plan.bars.values().copied().collect();
-        Self {
-            instrument_id,
-            extra_instruments,
-            quotes,
-            trades,
-            book_deltas,
-            mark_funding,
-            timer_ms,
-            bar_types,
-            role_gate: Some(gate),
-        }
-    }
-
-    #[must_use]
-    pub fn all_instruments(&self) -> Vec<InstrumentId> {
-        let mut out = Vec::with_capacity(1 + self.extra_instruments.len());
-        out.push(self.instrument_id);
-        for &id in &self.extra_instruments {
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        }
-        out
-    }
-
-    #[must_use]
-    pub fn contains_instrument(&self, id: InstrumentId) -> bool {
-        id == self.instrument_id || self.extra_instruments.contains(&id)
-    }
-
-    #[must_use]
-    pub fn wants_quotes(&self, id: InstrumentId) -> bool {
-        match &self.role_gate {
-            Some(g) => g.plan.session.index(id, |s| s.quote).is_ok(),
-            None => self.quotes && self.contains_instrument(id),
-        }
-    }
-
-    #[must_use]
-    pub fn wants_trades(&self, id: InstrumentId) -> bool {
-        match &self.role_gate {
-            Some(g) => g.plan.session.index(id, |s| s.trade).is_ok(),
-            None => self.trades && self.contains_instrument(id),
-        }
-    }
-
-    #[must_use]
-    pub fn wants_book_deltas(&self, id: InstrumentId) -> bool {
-        match &self.role_gate {
-            Some(g) => g.plan.session.index(id, |s| s.book_deltas).is_ok(),
-            None => self.book_deltas && self.contains_instrument(id),
-        }
-    }
-
-    // A quote callback can read ctx.book even without an on_book_deltas callback.
-    fn needs_managed_book(&self, id: InstrumentId) -> bool {
-        self.wants_quotes(id) || self.wants_book_deltas(id)
-    }
-}
+mod subscriptions;
+use subscriptions::Stream;
+pub use subscriptions::{BridgeSubscriptions, MarketInputs, SubscriptionPlan};
 
 pub const DEFAULT_MAILBOX_TRADE_CAPACITY: usize = 1_024;
 pub const DEFAULT_MAILBOX_BAR_CAPACITY: usize = 4_096;
@@ -988,6 +883,8 @@ pub trait BacktestStepHandler: 'static {
 }
 
 pub trait BacktestStepHandlerFactory: Send + 'static {
+    fn configure_market_streams(&mut self, _streams: Arc<crate::backtest_host::MarketStreams>) {}
+
     fn build_on_engine_thread(
         self: Box<Self>,
         cache_rc: Rc<RefCell<Cache>>,
@@ -1048,6 +945,7 @@ impl fmt::Debug for BridgeTelemetry {
 pub type BridgeLiveWaiters = ManualDeskWaiters;
 
 pub struct ScheduledCommand {
+    pub instrument_id: InstrumentId,
     pub eligible_ts_ns: u64,
     pub halt_epoch: u64,
     pub command: BufferedStrategyCommand,
@@ -1078,7 +976,7 @@ pub enum BridgeMode {
 pub struct VeloStrategyBridge {
     core: StrategyCore,
     strategy_id: StrategyId,
-    subscriptions: BridgeSubscriptions,
+    plan: SubscriptionPlan,
     warming_up: bool,
     started: bool,
     mode: BridgeMode,
@@ -1092,7 +990,7 @@ impl fmt::Debug for VeloStrategyBridge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VeloStrategyBridge")
             .field("strategy_id", &self.strategy_id)
-            .field("subscriptions", &self.subscriptions)
+            .field("plan", &self.plan)
             .field("telemetry", &self.telemetry)
             .finish()
     }
@@ -1109,6 +1007,27 @@ impl VeloStrategyBridge {
         risk_gate: VeloRiskGuard,
         telemetry: BridgeTelemetry,
     ) -> Self {
+        Self::new_live_with_plan(
+            strategy_id,
+            subscriptions.with_quote_depth(),
+            mailbox,
+            exec_tx,
+            waiters,
+            risk_gate,
+            telemetry,
+        )
+    }
+
+    #[must_use]
+    pub fn new_live_with_plan(
+        strategy_id: StrategyId,
+        plan: SubscriptionPlan,
+        mailbox: Arc<MarketMailbox>,
+        exec_tx: impl Into<Option<mpsc::UnboundedSender<StrategyExecutionEvent>>>,
+        waiters: BridgeLiveWaiters,
+        risk_gate: VeloRiskGuard,
+        telemetry: BridgeTelemetry,
+    ) -> Self {
         let config = StrategyConfig {
             strategy_id: Some(strategy_id),
             order_id_tag: None,
@@ -1117,7 +1036,7 @@ impl VeloStrategyBridge {
         Self {
             core: StrategyCore::new(config),
             strategy_id,
-            subscriptions,
+            plan,
             warming_up: false,
             started: false,
             mode: BridgeMode::Live {
@@ -1143,7 +1062,7 @@ impl VeloStrategyBridge {
     ) -> Self {
         Self::new_backtest_with_delays(
             strategy_id,
-            subscriptions,
+            subscriptions.with_l2_frames(),
             handler,
             DispatchDelays::new(latency_ms, latency_ms),
             risk_gate,
@@ -1153,7 +1072,7 @@ impl VeloStrategyBridge {
 
     pub(crate) fn new_backtest_with_delays(
         strategy_id: StrategyId,
-        subscriptions: BridgeSubscriptions,
+        plan: SubscriptionPlan,
         handler: Box<dyn BacktestStepHandler>,
         delays: DispatchDelays,
         risk_gate: VeloRiskGuard,
@@ -1167,7 +1086,7 @@ impl VeloStrategyBridge {
         Self {
             core: StrategyCore::new(config),
             strategy_id,
-            subscriptions,
+            plan,
             warming_up: false,
             started: false,
             mode: BridgeMode::Backtest {
@@ -1228,23 +1147,15 @@ impl VeloStrategyBridge {
         }
     }
 
-    pub(crate) fn warmup(&mut self, data: &[Data]) -> io::Result<()> {
+    pub(crate) fn begin_warmup(&mut self) {
         self.warming_up = true;
-        let BridgeMode::Backtest { handler, .. } = &mut self.mode else {
-            unreachable!()
-        };
-        let sub = &self.subscriptions;
-        for event in data {
-            let subscribed = match event {
-                Data::BookDeltas(d) => sub.wants_book_deltas(d.instrument_id),
-                Data::Quote(q) => sub.wants_quotes(q.instrument_id),
-                Data::Trade(t) => sub.wants_trades(t.instrument_id),
-                Data::Bar(b) => sub.bar_types.contains(&b.bar_type),
-                _ => false,
-            };
-            if subscribed {
-                handler.warmup(event)?;
-            }
+    }
+
+    // Warm-up consumes the native event order too. Pre-reading a batch would
+    // feed later ticks to indicators before the timer that closes a short bar.
+    fn warm_input(&mut self, event: &Data) -> anyhow::Result<()> {
+        if let BridgeMode::Backtest { handler, .. } = &mut self.mode {
+            handler.warmup(event)?;
         }
         Ok(())
     }
@@ -1273,7 +1184,7 @@ impl VeloStrategyBridge {
     }
 
     pub(crate) fn stage_quote_frames(&mut self, frames: &[(InstrumentId, u64)]) {
-        if self.subscriptions.book_deltas
+        if self.plan.strategy.book_deltas
             && let BridgeMode::Backtest {
                 quote_frames,
                 pending_deltas,
@@ -1286,7 +1197,7 @@ impl VeloStrategyBridge {
                 frames
                     .iter()
                     .copied()
-                    .filter(|(id, _)| self.subscriptions.wants_book_deltas(*id)),
+                    .filter(|(id, _)| self.plan.inputs(*id).is_some_and(|i| i.book_deltas)),
             );
         }
     }
@@ -1303,7 +1214,7 @@ impl VeloStrategyBridge {
     }
 
     fn owns_order(&self, id: InstrumentId, cid: ClientOrderId) -> bool {
-        self.subscriptions.contains_instrument(id)
+        self.plan.inputs(id).is_some()
             && DataActorNative::cache_rc(self)
                 .borrow()
                 .order(&cid)
@@ -1505,7 +1416,7 @@ impl VeloStrategyBridge {
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.subscriptions.contains_instrument(instrument_id),
+            self.plan.inputs(instrument_id).is_some(),
             "Instrument outside the strategy binding"
         );
         Strategy::cancel_all_orders(self, instrument_id, None, client_id, true, None)
@@ -1515,7 +1426,7 @@ impl VeloStrategyBridge {
         &mut self,
         client_id: Option<ClientId>,
     ) -> anyhow::Result<()> {
-        for inst in self.subscriptions.all_instruments() {
+        for inst in self.plan.strategy.all_instruments() {
             Strategy::cancel_all_orders(self, inst, None, client_id, true, None)?;
         }
         Ok(())
@@ -1698,14 +1609,21 @@ impl VeloStrategyBridge {
                 BufferedStrategyCommand::SubmitOrder { order, .. } => order.instrument_id(),
                 BufferedStrategyCommand::SubmitOrderList { orders, .. } => orders
                     .first()
-                    .map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                    .map_or(self.plan.strategy.instrument_id, Order::instrument_id),
                 BufferedStrategyCommand::ModifyOrder { instrument_id, .. }
                 | BufferedStrategyCommand::BatchModify { instrument_id, .. }
                 | BufferedStrategyCommand::CancelOrder { instrument_id, .. }
                 | BufferedStrategyCommand::CancelAllOrders { instrument_id } => *instrument_id,
-                _ => self.subscriptions.instrument_id,
+                _ => self.plan.strategy.instrument_id,
             };
-            if cache_rc.borrow().quote(&id).is_some() {
+            let cache = cache_rc.borrow();
+            let ready_price = match self.plan.single_price(id) {
+                Some(inputs) => inputs
+                    .reference_price(&cache, id)
+                    .is_some_and(|(_, ts)| ts <= decision.as_u64()),
+                None => cache.quote(&id).is_some(),
+            };
+            if ready_price {
                 ready.push(cmd);
                 continue;
             }
@@ -1726,8 +1644,12 @@ impl VeloStrategyBridge {
         }
     }
 
-    fn admit_startup_orders(&mut self, deltas: &OrderBookDeltas) {
-        let id = deltas.instrument_id;
+    fn admit_startup_orders(
+        &mut self,
+        id: InstrumentId,
+        now_ns: u64,
+        deltas: Option<&OrderBookDeltas>,
+    ) {
         let BridgeMode::Backtest {
             startup_orders,
             faulted: false,
@@ -1748,28 +1670,40 @@ impl VeloStrategyBridge {
                 commands,
                 faulted: None,
             },
-            Some(deltas),
+            Some((now_ns, deltas)),
         );
     }
 
     /// Phase A (`BridgeMode::Backtest`): flushes eligible commands from `next_frame_buffer`.
-    fn flush_backtest_next_frame_buffer(&mut self, deltas: &OrderBookDeltas) {
-        let current_ts_ns = deltas.ts_init.as_u64();
+    fn flush_backtest_next_frame_buffer(
+        &mut self,
+        id: InstrumentId,
+        current_ts_ns: u64,
+        execution_ts_ns: u64,
+        deltas: Option<&OrderBookDeltas>,
+    ) {
         self.drain_committed_startup_commands();
         if self.is_backtest_paused() {
             return;
         }
-        self.admit_startup_orders(deltas);
+        self.admit_startup_orders(id, current_ts_ns, deltas);
         let mut due = Vec::new();
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
         } = &mut self.mode
         {
+            // Use the price's event time for eligibility and the visibility
+            // clock for dispatch checks. A late close cannot fill a newer order.
+            let mut i = 0;
             while next_frame_buffer
-                .front()
-                .is_some_and(|f| f.eligible_ts_ns <= current_ts_ns)
+                .get(i)
+                .is_some_and(|f| f.eligible_ts_ns <= execution_ts_ns)
             {
-                due.push(next_frame_buffer.pop_front().unwrap());
+                if next_frame_buffer[i].instrument_id == id {
+                    due.push(next_frame_buffer.remove(i).unwrap());
+                } else {
+                    i += 1;
+                }
             }
             self.telemetry
                 .pending_unsubmitted_commands
@@ -1805,7 +1739,7 @@ impl VeloStrategyBridge {
                     BufferedStrategyCommand::SubmitOrderList { orders, .. } => (
                         orders
                             .first()
-                            .map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                            .map_or(self.plan.strategy.instrument_id, Order::instrument_id),
                         orders.iter().map(Order::client_order_id).collect(),
                     ),
                     BufferedStrategyCommand::ModifyOrder {
@@ -1820,7 +1754,7 @@ impl VeloStrategyBridge {
                         }
                         continue;
                     }
-                    _ => (self.subscriptions.instrument_id, Vec::new()),
+                    _ => (self.plan.strategy.instrument_id, Vec::new()),
                 };
                 for cid in &cids {
                     self.risk_gate.release(cid);
@@ -1869,7 +1803,7 @@ impl VeloStrategyBridge {
                 } => {
                     let inst = orders
                         .first()
-                        .map_or(self.subscriptions.instrument_id, Order::instrument_id);
+                        .map_or(self.plan.strategy.instrument_id, Order::instrument_id);
                     let cids: Vec<ClientOrderId> =
                         orders.iter().map(Order::client_order_id).collect();
                     if let Err(err) =
@@ -1904,7 +1838,7 @@ impl VeloStrategyBridge {
                     });
                 }
                 BufferedStrategyCommand::CancelAllOrders { instrument_id } => {
-                    if self.subscriptions.contains_instrument(instrument_id)
+                    if self.plan.inputs(instrument_id).is_some()
                         && let Err(err) = self.cancel_all_strategy_orders(instrument_id, None)
                     {
                         eprintln!(
@@ -1981,7 +1915,7 @@ impl VeloStrategyBridge {
         &mut self,
         frame_ts_ns: u64,
         output: BacktestStepOutput,
-        startup_visible: Option<&OrderBookDeltas>,
+        startup_visible: Option<(u64, Option<&OrderBookDeltas>)>,
     ) {
         if let Some(err) = output.faulted {
             *self.telemetry.fault.lock().unwrap() = Some(err);
@@ -2044,22 +1978,15 @@ impl VeloStrategyBridge {
                         None,
                         orders,
                     )?;
-                    let quote = match startup_visible {
-                        Some(frame) => startup_quote(&cache, frame),
-                        None => cache.quote(&id).copied(),
-                    };
-                    let checks = extract_opening_price_checks(orders, params, inst, quote);
-                    let book = OrderBookFreshness::healthy(
-                        quote,
-                        startup_visible.map_or(frame_ts_ns, |d| d.ts_init.as_u64()),
-                    );
+                    let book = self.backtest_price_guard(&cache, id, frame_ts_ns, startup_visible);
+                    let checks = extract_opening_price_checks(orders, params, inst, book.quote);
                     self.risk_gate
                         .admit_with_price_guard(risk, &checks, Some(&book), orders.len())
                 };
             let amend = |id: InstrumentId, updates: &[BatchModifyOrder]| {
                 let cache_rc = DataActorNative::cache_rc(self);
                 let cache = cache_rc.borrow();
-                let book = OrderBookFreshness::healthy(cache.quote(&id).copied(), frame_ts_ns);
+                let book = self.backtest_price_guard(&cache, id, frame_ts_ns, startup_visible);
                 let legs: Vec<_> = updates
                     .iter()
                     .map(|&(cid, qty, px, _)| {
@@ -2099,7 +2026,7 @@ impl VeloStrategyBridge {
                     admit(orders, params.as_ref(), risk),
                     orders
                         .first()
-                        .map_or(self.subscriptions.instrument_id, Order::instrument_id),
+                        .map_or(self.plan.strategy.instrument_id, Order::instrument_id),
                     orders.iter().map(Order::client_order_id).collect(),
                 ),
                 BufferedStrategyCommand::ModifyOrder {
@@ -2138,10 +2065,10 @@ impl VeloStrategyBridge {
                 }
                 BufferedStrategyCommand::CancelAllOwnedOrders => (
                     self.risk_gate.admit_cancel(1),
-                    self.subscriptions.instrument_id,
+                    self.plan.strategy.instrument_id,
                     Vec::new(),
                 ),
-                _ => (Ok(()), self.subscriptions.instrument_id, Vec::new()),
+                _ => (Ok(()), self.plan.strategy.instrument_id, Vec::new()),
             };
             if let Err(err) = risk_check {
                 eprintln!(
@@ -2160,6 +2087,7 @@ impl VeloStrategyBridge {
                 next_frame_buffer.insert(
                     index,
                     ScheduledCommand {
+                        instrument_id: cmd_inst,
                         eligible_ts_ns,
                         halt_epoch: self.risk_gate.dispatch_epoch(),
                         command: cmd,
@@ -2170,6 +2098,24 @@ impl VeloStrategyBridge {
                     .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    fn backtest_price_guard(
+        &self,
+        cache: &Cache,
+        id: InstrumentId,
+        decision: u64,
+        startup: Option<(u64, Option<&OrderBookDeltas>)>,
+    ) -> OrderBookFreshness {
+        let now = startup.map_or(decision, |(ts, _)| ts);
+        if let Some(inputs) = self.plan.single_price(id) {
+            return inputs.risk_reference(cache, id, now);
+        }
+        let quote = match startup {
+            Some((_, Some(frame))) => startup_quote(cache, frame),
+            _ => cache.quote(&id).copied(),
+        };
+        OrderBookFreshness::healthy(quote, now)
     }
 
     fn release_buffered_backtest_reservations(&mut self) {
@@ -2249,7 +2195,7 @@ impl VeloStrategyBridge {
     }
 
     fn maybe_backtest_timer(&mut self, ts_ns: u64) -> Option<u64> {
-        let interval_ms = self.subscriptions.timer_ms.filter(|&ms| ms > 0)?;
+        let interval_ms = self.plan.strategy.timer_ms.filter(|&ms| ms > 0)?;
         let interval_ns = interval_ms.saturating_mul(1_000_000);
         let BridgeMode::Backtest { next_timer_ns, .. } = &mut self.mode else {
             return None;
@@ -2332,7 +2278,7 @@ impl VeloStrategyBridge {
         defer_in_backtest: bool,
         f: impl FnOnce(&mut MarkFundingEvent),
     ) {
-        if self.warming_up || !self.subscriptions.contains_instrument(id) {
+        if self.warming_up || self.plan.inputs(id).is_none() {
             return;
         }
         if defer_in_backtest
@@ -2356,7 +2302,7 @@ impl VeloStrategyBridge {
         f(entry);
         entry.ts_event_ns = ts_ns;
         let ev = *entry;
-        if !self.subscriptions.mark_funding {
+        if !self.plan.strategy.mark_funding {
             return;
         }
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
@@ -2472,27 +2418,18 @@ fn take_frame(
 impl DataActor for VeloStrategyBridge {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.started = true;
-        let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
-        for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.needs_managed_book(inst) {
-                // Own the cache updater for the lifetime of this strategy,
-                // independently of a manual desk or another strategy.
-                self.subscribe_book_deltas(inst, BookType::L2_MBP, None, None, true, None);
+        for index in 0..self.plan.streams.len() {
+            match self.plan.streams[index] {
+                Stream::ManagedBook(id, book_type) => {
+                    self.subscribe_book_deltas(id, book_type, None, None, true, None)
+                }
+                Stream::Quotes(id) => self.subscribe_quotes(id, None, None),
+                Stream::Trades(id) => self.subscribe_trades(id, None, None),
+                Stream::Mark(id) => self.subscribe_mark_prices(id, None, None),
+                Stream::Index(id) => self.subscribe_index_prices(id, None, None),
+                Stream::Funding(id) => self.subscribe_funding_rates(id, None, None),
+                Stream::Bar(bt) => self.subscribe_bars(bt, None, None),
             }
-            if is_bt || self.subscriptions.wants_quotes(inst) {
-                self.subscribe_quotes(inst, None, None);
-            }
-            if self.subscriptions.wants_trades(inst) {
-                self.subscribe_trades(inst, None, None);
-            }
-            if self.subscriptions.mark_funding {
-                self.subscribe_mark_prices(inst, None, None);
-                self.subscribe_index_prices(inst, None, None);
-                self.subscribe_funding_rates(inst, None, None);
-            }
-        }
-        for bar_type in self.subscriptions.bar_types.clone() {
-            self.subscribe_bars(bar_type, None, None);
         }
         if !self.warming_up {
             self.drain_committed_startup_commands();
@@ -2501,10 +2438,9 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
-        if let Some(gate) = &self.subscriptions.role_gate {
+        if let Some(gate) = &self.plan.strategy.role_gate {
             gate.stop();
         }
-        let is_bt = matches!(self.mode, BridgeMode::Backtest { .. });
         if let BridgeMode::Backtest {
             next_frame_buffer, ..
         } = &mut self.mode
@@ -2515,24 +2451,16 @@ impl DataActor for VeloStrategyBridge {
                 .store(next_frame_buffer.len() as u64, Ordering::Relaxed);
         }
         self.release_buffered_backtest_reservations();
-        for inst in self.subscriptions.all_instruments() {
-            if is_bt || self.subscriptions.needs_managed_book(inst) {
-                self.unsubscribe_book_deltas(inst, None, None);
+        for index in 0..self.plan.streams.len() {
+            match self.plan.streams[index] {
+                Stream::ManagedBook(id, _) => self.unsubscribe_book_deltas(id, None, None),
+                Stream::Quotes(id) => self.unsubscribe_quotes(id, None, None),
+                Stream::Trades(id) => self.unsubscribe_trades(id, None, None),
+                Stream::Mark(id) => self.unsubscribe_mark_prices(id, None, None),
+                Stream::Index(id) => self.unsubscribe_index_prices(id, None, None),
+                Stream::Funding(id) => self.unsubscribe_funding_rates(id, None, None),
+                Stream::Bar(bt) => self.unsubscribe_bars(bt, None, None),
             }
-            if is_bt || self.subscriptions.wants_quotes(inst) {
-                self.unsubscribe_quotes(inst, None, None);
-            }
-            if self.subscriptions.wants_trades(inst) {
-                self.unsubscribe_trades(inst, None, None);
-            }
-            if self.subscriptions.mark_funding {
-                self.unsubscribe_mark_prices(inst, None, None);
-                self.unsubscribe_index_prices(inst, None, None);
-                self.unsubscribe_funding_rates(inst, None, None);
-            }
-        }
-        for bar_type in self.subscriptions.bar_types.clone() {
-            self.unsubscribe_bars(bar_type, None, None);
         }
         let cache_rc = self.core.cache_rc();
         let stop_cmds = if let BridgeMode::Backtest {
@@ -2580,28 +2508,32 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(deltas.instrument_id) {
+        let Some(inputs) = self.plan.inputs(deltas.instrument_id) else {
+            return Ok(());
+        };
+        if self.warming_up {
+            if inputs.book_deltas {
+                self.warm_input(&Data::BookDeltas(Box::new(deltas.clone())))?;
+            }
             return Ok(());
         }
         self.telemetry
             .book_deltas_seen
             .fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            let deliver_deltas = self.subscriptions.wants_book_deltas(deltas.instrument_id);
+            let deliver_deltas = inputs.book_deltas;
             // An isolated CLEAR withdraws the last image. It is not a new
             // snapshot and must not satisfy a strategy's depth dependency.
             if deltas.deltas.len() == 1 && deltas.deltas[0].action == BookAction::Clear {
-                if deliver_deltas && let Some(gate) = &self.subscriptions.role_gate {
+                if deliver_deltas && let Some(gate) = &self.plan.strategy.role_gate {
                     gate.invalidate_book(deltas.instrument_id, deltas.ts_init.as_u64());
                 }
-                if deliver_deltas || self.subscriptions.wants_quotes(deltas.instrument_id) {
+                if deliver_deltas || inputs.quotes {
                     mailbox.invalidate_book(deltas.instrument_id);
                 }
                 return Ok(());
             }
-            if self.started
-                && (deliver_deltas || self.subscriptions.wants_quotes(deltas.instrument_id))
-            {
+            if self.started && (deliver_deltas || inputs.quotes) {
                 let cache = self.core.cache_rc();
                 let cache = cache.borrow();
                 let id = deltas.instrument_id;
@@ -2629,8 +2561,13 @@ impl DataActor for VeloStrategyBridge {
             return Ok(());
         }
         // Phase A: flush prior-frame commands against frame k's newly applied book.
-        self.flush_backtest_next_frame_buffer(deltas);
-        if self.subscriptions.wants_book_deltas(deltas.instrument_id)
+        self.flush_backtest_next_frame_buffer(
+            deltas.instrument_id,
+            deltas.ts_init.as_u64(),
+            deltas.ts_init.as_u64(),
+            Some(deltas),
+        );
+        if inputs.book_deltas
             && let BridgeMode::Backtest {
                 pending_deltas,
                 quote_frames,
@@ -2647,13 +2584,19 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(quote.instrument_id) {
+        let Some(inputs) = self.plan.inputs(quote.instrument_id) else {
+            return Ok(());
+        };
+        if self.warming_up {
+            if inputs.quotes {
+                self.warm_input(&Data::Quote(*quote))?;
+            }
             return Ok(());
         }
         self.telemetry.quotes_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             if self.started
-                && self.subscriptions.wants_quotes(quote.instrument_id)
+                && inputs.quotes
                 && let Some(s) = capture_book_snapshot(
                     &self.core.cache_rc().borrow(),
                     quote.instrument_id,
@@ -2663,7 +2606,7 @@ impl DataActor for VeloStrategyBridge {
             {
                 mailbox.push_book_snapshot(s);
             }
-            if self.subscriptions.wants_quotes(quote.instrument_id) {
+            if inputs.quotes {
                 match mailbox.deliver_quote(*quote) {
                     Delivery::Queued => {}
                     Delivery::Merged => {
@@ -2680,8 +2623,21 @@ impl DataActor for VeloStrategyBridge {
             }
             return Ok(());
         }
-        let wants_deltas = self.subscriptions.wants_book_deltas(quote.instrument_id);
-        let wants_quotes = self.subscriptions.wants_quotes(quote.instrument_id);
+        if self
+            .plan
+            .source(quote.instrument_id)
+            .is_some_and(|s| s.quotes)
+        {
+            // Independent BBO frames have no pending depth pair.
+            self.flush_backtest_next_frame_buffer(
+                quote.instrument_id,
+                quote.ts_init.as_u64(),
+                quote.ts_event.as_u64(),
+                None,
+            );
+        }
+        let wants_deltas = inputs.book_deltas;
+        let wants_quotes = inputs.quotes;
         let paired = if wants_deltas
             && let BridgeMode::Backtest {
                 pending_deltas,
@@ -2705,7 +2661,7 @@ impl DataActor for VeloStrategyBridge {
             BridgeMode::Backtest { pending_exec_events, pending_command_rejections, .. }
             if !pending_exec_events.is_empty() || !pending_command_rejections.is_empty()
         );
-        if !wants_deltas && !wants_quotes && !has_pending && self.subscriptions.timer_ms.is_none() {
+        if !wants_deltas && !wants_quotes && !has_pending && self.plan.strategy.timer_ms.is_none() {
             self.flush_pending_backtest_mark_funding();
             return Ok(());
         }
@@ -2726,15 +2682,36 @@ impl DataActor for VeloStrategyBridge {
     }
 
     fn on_trade(&mut self, tick: &TradeTick) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.contains_instrument(tick.instrument_id) {
+        let Some(inputs) = self.plan.inputs(tick.instrument_id) else {
+            return Ok(());
+        };
+        if self.warming_up {
+            if inputs.trades {
+                self.warm_input(&Data::Trade(*tick))?;
+            }
             return Ok(());
         }
         self.telemetry.trades_seen.fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
-            if self.subscriptions.wants_trades(tick.instrument_id) && mailbox.push_trade(*tick) {
+            if inputs.trades && mailbox.push_trade(*tick) {
                 self.record_market_event_drop("trade");
             }
-        } else if self.subscriptions.wants_trades(tick.instrument_id) {
+        } else {
+            let drives = self
+                .plan
+                .single_price(tick.instrument_id)
+                .is_some_and(|f| f.trades);
+            if drives {
+                self.flush_backtest_next_frame_buffer(
+                    tick.instrument_id,
+                    tick.ts_init.as_u64(),
+                    tick.ts_event.as_u64(),
+                    None,
+                );
+            }
+            if !inputs.trades && !drives {
+                return Ok(());
+            }
             self.dispatch_backtest_step(tick.ts_init.as_u64(), |cache, i| {
                 i.book_snapshot = capture_book_snapshot(
                     cache,
@@ -2742,14 +2719,27 @@ impl DataActor for VeloStrategyBridge {
                     DEFAULT_BOOK_SNAPSHOT_DEPTH,
                     cache.quote(&tick.instrument_id),
                 );
-                i.trade = Some(*tick);
+                i.trade = inputs.trades.then_some(*tick);
             });
         }
         Ok(())
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
-        if self.warming_up || !self.subscriptions.bar_types.contains(&bar.bar_type) {
+        let deliver = self.plan.strategy.bar_types.contains(&bar.bar_type);
+        let inst_id = bar.bar_type.instrument_id();
+        let drives = self
+            .plan
+            .single_price(inst_id)
+            .and_then(|f| f.execution_bar())
+            == Some(bar.bar_type);
+        if self.warming_up {
+            if deliver {
+                self.warm_input(&Data::Bar(*bar))?;
+            }
+            return Ok(());
+        }
+        if !deliver && !drives {
             return Ok(());
         }
         self.telemetry.bars_seen.fetch_add(1, Ordering::Relaxed);
@@ -2758,7 +2748,26 @@ impl DataActor for VeloStrategyBridge {
                 self.record_bar_drop();
             }
         } else if bar.ts_init >= bar.ts_event {
-            let inst_id = bar.bar_type.instrument_id();
+            // Nautilus 0.69 BarTickSizes assigns no volume to the close
+            // for bars with zero, two or three size increments. A previously
+            // buffered order must not consume a stale intrabar price.
+            if drives
+                && self
+                    .core
+                    .cache_rc()
+                    .borrow()
+                    .instrument(&inst_id)
+                    .is_some_and(|inst| {
+                        matches!(bar.volume.raw() / inst.size_increment().raw(), 1 | 4..)
+                    })
+            {
+                self.flush_backtest_next_frame_buffer(
+                    inst_id,
+                    bar.ts_init.as_u64(),
+                    bar.ts_event.as_u64(),
+                    None,
+                );
+            }
             self.dispatch_backtest_step(bar.ts_init.as_u64(), |cache, i| {
                 i.book_snapshot = capture_book_snapshot(
                     cache,
@@ -2766,7 +2775,7 @@ impl DataActor for VeloStrategyBridge {
                     DEFAULT_BOOK_SNAPSHOT_DEPTH,
                     cache.quote(&inst_id),
                 );
-                i.bar = Some(*bar);
+                i.bar = deliver.then_some(*bar);
             });
         }
         Ok(())
@@ -2992,19 +3001,19 @@ nautilus_strategy!(VeloStrategyBridge, {
         self.push_execution_event(StrategyExecutionEvent::OrderModifyDenied(e));
     }
     fn on_position_opened(&mut self, e: PositionOpened) {
-        if let Some(g) = &self.subscriptions.role_gate {
+        if let Some(g) = &self.plan.strategy.role_gate {
             g.position_changed(e.instrument_id);
         }
         self.push_execution_event(StrategyExecutionEvent::PositionOpened(e));
     }
     fn on_position_changed(&mut self, e: PositionChanged) {
-        if let Some(g) = &self.subscriptions.role_gate {
+        if let Some(g) = &self.plan.strategy.role_gate {
             g.position_changed(e.instrument_id);
         }
         self.push_execution_event(StrategyExecutionEvent::PositionChanged(e));
     }
     fn on_position_closed(&mut self, e: PositionClosed) {
-        if let Some(g) = &self.subscriptions.role_gate {
+        if let Some(g) = &self.plan.strategy.role_gate {
             g.position_changed(e.instrument_id);
         }
         self.push_execution_event(StrategyExecutionEvent::PositionClosed(e));
@@ -3020,6 +3029,7 @@ impl Drop for VeloStrategyBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::data::BarType;
 
     #[test]
     fn interleaved_quote_cannot_consume_another_instruments_sequence() {
@@ -3200,6 +3210,56 @@ mod tests {
         assert_eq!(boundary["to_seq"], 2);
         assert_eq!(boundary["state_version"], 42);
         assert_eq!(epoch.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn internal_market_data_does_not_wake_a_bar_only_worker() {
+        use nautilus_model::{data::OrderBookDelta, enums::AggressorSide, identifiers::TradeId};
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let minute = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+        let plan =
+            BridgeSubscriptions::single(id, false, false, false, vec![minute]).plan(|_, _| {
+                MarketInputs {
+                    quotes: true,
+                    trades: true,
+                    book_deltas: true,
+                }
+            });
+        let mailbox = MarketMailbox::new(vec![id]);
+        let telemetry = BridgeTelemetry::default();
+        let mut bridge = VeloStrategyBridge::new_live_with_plan(
+            StrategyId::from("VELO-TEST-1"),
+            plan,
+            mailbox.clone(),
+            None,
+            BridgeLiveWaiters::new(),
+            VeloRiskGuard::in_memory(),
+            telemetry.clone(),
+        );
+        let clear = OrderBookDelta::clear(id, 1, 10.into(), 10.into());
+        bridge
+            .on_book_deltas(&OrderBookDeltas::new(id, vec![clear]))
+            .unwrap();
+        bridge.on_quote(&sample_quote(id, 10)).unwrap();
+        bridge
+            .on_trade(&TradeTick::new(
+                id,
+                Price::from("101.0"),
+                Quantity::from("1.0"),
+                AggressorSide::Buy,
+                TradeId::from("1"),
+                10.into(),
+                10.into(),
+            ))
+            .unwrap();
+        assert_eq!(telemetry.book_deltas_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.quotes_seen.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.trades_seen.load(Ordering::Relaxed), 1);
+        let mut batch = StepBatch::default();
+        assert!(!mailbox.drain_into_batch(&mut batch));
+        bridge.on_bar(&sample_bar(minute, 11)).unwrap();
+        assert!(mailbox.drain_into_batch(&mut batch));
+        assert_eq!(batch.bars.len(), 1);
     }
 
     #[test]

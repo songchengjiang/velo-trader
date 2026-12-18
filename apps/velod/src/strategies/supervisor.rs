@@ -3,7 +3,7 @@ use super::{
     driver::{ReadyStrategy, spawn_strategy_for_run},
     live_loop::supervise_async,
     registry::{
-        Control, ControlAction, ControlReply, ManagedRun, RunCounters, RunRegistry,
+        Control, ControlAction, ControlReply, ManagedRun, RunBars, RunCounters, RunRegistry,
         SupervisorBackend, apply_bridge_drops, apply_run_counters, error, instrument_required,
         is_active, looks_like_run_id, matches_target, select_run, send_control,
         send_control_request, summarize_runs,
@@ -41,7 +41,7 @@ use velo_engine_core::{
     backtest_strategy_core::bounded_message,
     strategy_staging::{resolve_start_workdir, stage_source},
 };
-use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type};
+use velod::{bridge::BridgeTelemetry, paper_sim::parse_candle_bar_type_with_source};
 
 /// Unified Nautilus-native TS strategy supervisor.
 pub struct VeloStrategySupervisor {
@@ -99,6 +99,7 @@ impl VeloStrategySupervisor {
                 symbol,
                 bind,
                 candle,
+                bar_source,
                 params,
             } => {
                 if symbol.is_some() && !bind.is_empty() {
@@ -112,7 +113,11 @@ impl VeloStrategySupervisor {
                 } else {
                     None
                 };
-                self.start_target(name, explicit, bind, params, candle.as_deref(), workdir)
+                let bars = RunBars {
+                    candle: candle.clone(),
+                    source: *bar_source,
+                };
+                self.start_target(name, explicit, bind, params, bars, workdir)
                     .await
                     .map(|s| vec![s])
             }
@@ -194,7 +199,7 @@ impl VeloStrategySupervisor {
         explicit_instrument: Option<&str>,
         bind: &[BindSpec],
         params: &[ParamAssignment],
-        candle_interval: Option<&str>,
+        bars: RunBars,
         workdir: Option<&Path>,
     ) -> Result<StrategyStatus, CommandError> {
         let resolved_bind = self.resolve_bindings(bind)?;
@@ -209,7 +214,7 @@ impl VeloStrategySupervisor {
                             s.name.clone(),
                             s.instrument_id,
                             s.state,
-                            r.candle_interval.clone(),
+                            r.bars.clone(),
                             r.workdir.clone(),
                         )
                     })
@@ -220,14 +225,14 @@ impl VeloStrategySupervisor {
                             r.name.clone(),
                             r.instrument_id,
                             StrategyState::Stopped,
-                            r.candle_interval.clone(),
+                            r.bars.clone(),
                             r.workdir.clone(),
                         )
                     })
                 })
         };
-        let (start_name, bound, prev_iv, start_wd) =
-            if let Some((name, inst, state, prev_iv, prev_wd)) = previous {
+        let (start_name, bound, prev_bars, start_wd) =
+            if let Some((name, inst, state, prev_bars, prev_wd)) = previous {
                 if is_active(state) {
                     return Err(error(
                         "invalid_strategy_state",
@@ -240,7 +245,7 @@ impl VeloStrategySupervisor {
                 (
                     name,
                     inst,
-                    prev_iv,
+                    prev_bars,
                     prev_wd.or_else(|| workdir.map(Path::to_path_buf)),
                 )
             } else if looks_like_run_id(target) {
@@ -252,7 +257,7 @@ impl VeloStrategySupervisor {
                 (
                     target.to_owned(),
                     None,
-                    None,
+                    RunBars::default(),
                     workdir.map(Path::to_path_buf),
                 )
             };
@@ -277,7 +282,7 @@ impl VeloStrategySupervisor {
             &start_name,
             instruments,
             roles,
-            candle_interval.or(prev_iv.as_deref()),
+            bars.inherit(prev_bars),
             start_wd,
             params,
         )
@@ -386,13 +391,16 @@ impl VeloStrategySupervisor {
         target: &str,
         instruments: Vec<InstrumentAny>,
         roles: Vec<(String, InstrumentId)>,
-        candle_interval: Option<&str>,
+        bars: RunBars,
         workdir: Option<PathBuf>,
         params: &[ParamAssignment],
     ) -> Result<StrategyStatus, CommandError> {
         let instrument_id = instruments[0].id();
-        let bar_type = candle_interval
-            .map(|iv| parse_candle_bar_type(instrument_id, iv))
+        let bar_source = bars.source.unwrap_or_default();
+        let bar_type = bars
+            .candle
+            .as_deref()
+            .map(|iv| parse_candle_bar_type_with_source(instrument_id, iv, bar_source))
             .transpose()?;
         let name = target.strip_suffix(".ts").unwrap_or(target);
         if !valid_strategy_name(name) {
@@ -472,7 +480,7 @@ impl VeloStrategySupervisor {
             market_events_dropped: 0,
             conflated_quotes: 0,
             bars_dropped: 0,
-            candle_interval: candle_interval.map(str::to_owned),
+            candle_interval: bars.candle.clone(),
             recent_logs: Vec::new(),
             last_error: None,
             param_version: 1,
@@ -501,6 +509,7 @@ impl VeloStrategySupervisor {
                         instruments,
                         roles,
                         bar_type,
+                        bar_source,
                         backend,
                         &run,
                         sup_telemetry.clone(),
@@ -520,7 +529,7 @@ impl VeloStrategySupervisor {
 
                 self.runs.borrow_mut().entries.push_front(ManagedRun {
                     started,
-                    candle_interval: candle_interval.map(str::to_owned),
+                    bars,
                     workdir: resolved_workdir,
                     status: status_rx,
                     telemetry: Some(telemetry),

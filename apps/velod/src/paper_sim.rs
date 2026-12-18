@@ -61,6 +61,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio::task::JoinHandle;
 use ustr::Ustr;
+use velo_command::{manifest::BarSource, protocol::CommandError};
 use velo_engine_core::backtest_host::funding::{FundingClock, FundingWindow};
 use velo_venues::SimulatedVenueConfig as VeloSimulatedVenueConfig;
 
@@ -1139,12 +1140,46 @@ impl DataClient for FixtureDataClient {
     }
 }
 
-/// Venue-agnostic candle timeframe parser (`1m`..`1M`).
+/// Resolve the live candle interval using the default source selection.
 pub fn parse_candle_bar_type(
     instrument_id: InstrumentId,
     interval: &str,
-) -> Result<BarType, velo_command::protocol::CommandError> {
+) -> Result<BarType, CommandError> {
+    parse_candle_bar_type_with_source(instrument_id, interval, BarSource::Auto)
+}
+
+/// Hyperliquid publishes LAST candles. All other price types require the
+/// DataEngine's quote aggregator. Internal LAST uses its trade aggregator.
+pub fn parse_candle_bar_type_with_source(
+    instrument_id: InstrumentId,
+    candle: &str,
+    source: BarSource,
+) -> Result<BarType, CommandError> {
     use BarAggregation::{Day, Hour, Minute, Month, Week};
+    let (interval, price) = candle.split_once(':').unwrap_or((candle, "last"));
+    let price_type = match price {
+        "last" => PriceType::Last,
+        "mid" => PriceType::Mid,
+        "bid" => PriceType::Bid,
+        "ask" => PriceType::Ask,
+        _ => {
+            return Err(CommandError::new(
+                "invalid_candle_price",
+                "Candle price must be last, mid, bid or ask",
+            ));
+        }
+    };
+    let aggregation_source = match (source, price_type) {
+        (BarSource::Internal, _) => AggregationSource::Internal,
+        (_, PriceType::Last) => AggregationSource::External,
+        (BarSource::Auto, _) => AggregationSource::Internal,
+        (BarSource::External, _) => {
+            return Err(CommandError::new(
+                "invalid_bar_source",
+                "Hyperliquid external candles require last price",
+            ));
+        }
+    };
     let (step, agg) = match interval {
         "1m" => (1, Minute),
         "3m" => (3, Minute),
@@ -1161,7 +1196,7 @@ pub fn parse_candle_bar_type(
         "1w" => (1, Week),
         "1M" => (1, Month),
         other => {
-            return Err(velo_command::protocol::CommandError::new(
+            return Err(CommandError::new(
                 "invalid_candle_interval",
                 format!("Unsupported candle interval {other:?}"),
             ));
@@ -1169,8 +1204,8 @@ pub fn parse_candle_bar_type(
     };
     Ok(BarType::new(
         instrument_id,
-        BarSpecification::new(step, agg, PriceType::Last),
-        AggregationSource::External,
+        BarSpecification::new(step, agg, price_type),
+        aggregation_source,
     ))
 }
 

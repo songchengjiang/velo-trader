@@ -7,6 +7,8 @@ Velo 采用面向 Hyperliquid 高频量化与回测强一致的**双二进制纯
 
 详细执行约束与验收红线见：[Nautilus-Native 高频量化 TS 引擎框架约束设计规格（v1.0）](nautilus-native-hft-ts-engine-spec.md)。
 
+[多源行情与 Bar 聚合](market-data-and-execution.md) 说明原始流选择、策略订阅、聚合时钟和撮合来源。
+
 ## 进程拓扑与依赖边界
 
 ```mermaid

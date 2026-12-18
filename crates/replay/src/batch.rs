@@ -134,13 +134,14 @@ pub fn frame_to_nautilus_data(frame: DecodedFrame) -> Vec<Data> {
 
 use crate::decode::SourceStream;
 use nautilus_model::{
-    data::{Bar, TradeTick},
+    data::{Bar, QuoteTick, TradeTick},
     identifiers::InstrumentId,
 };
 
 #[derive(Debug, Clone)]
 pub enum Payload {
     L2(Box<DecodedFrame>),
+    Quote(QuoteTick),
     Trade(TradeTick),
     Bar(Bar),
 }
@@ -154,7 +155,7 @@ pub struct MarketEvent {
     pub payload: Payload,
 }
 
-/// Visibility first. Ties use L2, trades, bars, then canonical instrument
+/// Visibility first. Ties use L2, quotes, trades, bars, then canonical instrument
 /// and interval. One cursor per key preserves physical order within a key.
 pub struct MarketMerge {
     streams: Vec<(SourceStream, Option<MarketEvent>)>,

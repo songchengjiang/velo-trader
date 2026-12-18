@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use crate::replay_source::{ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params};
+use crate::replay_source::{
+    ReplayBacktestSource, hyperliquid_simulated_venue_spec_with_params, single_file_streams,
+};
 use clap::{Args, Parser, Subcommand};
 use nautilus_model::{
     identifiers::{StrategyId, TraderId},
@@ -22,13 +24,13 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use tokio::sync::watch;
 use velo_command::{
-    manifest::{FundingMode, RunFile},
+    manifest::{BarSource, FundingMode, RunFile},
     protocol::{BacktestState, BacktestSummary},
     strategy::{StrategyState, StrategyStatus},
 };
 use velo_engine_core::{
     backtest_host::{
-        BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, BacktestRunMode,
+        BacktestHostHandle, BacktestReturnStats, BacktestRunConfig, BacktestRunMode, MarketStreams,
         MountedBacktestStrategy, MountedHandler, validate_historical_instrument,
     },
     bridge::BridgeTelemetry,
@@ -54,10 +56,83 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a stateless in-process V8 backtest over historical L2 Parquet data and exit.
+    /// Run a stateless in-process V8 backtest over historical market data.
     Run(RunArgs),
-    /// Run a shared-memory in-process parallel parameter optimization over historical L2 data.
+    /// Run a shared-memory in-process parallel parameter optimization over historical market data.
     Opt(crate::opt::OptArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct MarketArgs {
+    /// Raw catalog streams (e.g. l2,trades or quotes,bar:1m). Defaults to all available streams.
+    #[arg(long = "data", requires = "data_dir", conflicts_with_all = ["manifest", "parquet", "symbol", "funding_catalog"],
+          value_name = "STREAMS", value_delimiter = ',', value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub market_data: Vec<String>,
+    /// Bar intervals with optional last, mid, bid or ask prices (e.g. 1m,5m:mid,15m:last).
+    #[arg(long, conflicts_with = "manifest", value_name = "INTERVALS", value_delimiter = ',',
+          value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub bars: Vec<String>,
+    /// Choose how to resolve requested bars for the entire run.
+    #[arg(long, conflicts_with = "manifest", value_enum, default_value_t = BarSource::Auto)]
+    pub bar_source: BarSource,
+}
+
+impl MarketArgs {
+    /// A single-file cache holds only raw L2. Resolve derived inputs per run or
+    /// optimization window, independently of any previously cached window.
+    pub(crate) fn single_file_plan(
+        &self,
+        instrument: &InstrumentAny,
+        funding: FundingMode,
+        from: u64,
+        to: u64,
+    ) -> Result<(MarketStreams, Option<serde_json::Value>), String> {
+        let streams = single_file_streams(instrument, &self.bars, self.bar_source)
+            .map_err(|e| e.to_string())?;
+        // Keep the original single-file report schema for jobs without bar options.
+        let manifest = (!self.bars.is_empty() || self.bar_source != BarSource::Auto).then(|| {
+            let id = instrument.id();
+            serde_json::json!({
+                "version": 1, "instrument": id, "funding": funding, "from": from, "to": to,
+                "market_data": { (id.to_string()): ["l2"] },
+                "execution_data": { (id.to_string()): ["l2"] },
+                "bar_source": self.bar_source,
+                "bar_plan": velo_replay::run::describe_bars(&streams),
+            })
+        });
+        Ok((streams, manifest))
+    }
+}
+
+/// Merge implicit indicator and role periods after the strategies have
+/// been loaded. Never execute a module a second time just to obtain metadata.
+pub(crate) fn record_bar_subscriptions(
+    manifest: &mut Option<serde_json::Value>,
+    subscriptions: &BTreeMap<nautilus_model::identifiers::InstrumentId, Vec<String>>,
+    mode: BarSource,
+) {
+    if subscriptions.is_empty() {
+        return;
+    }
+    let details=manifest.get_or_insert_with(|| serde_json::json!({"version":1,"bar_source":mode,"market_data":{},"execution_data":{},"bar_plan":{}}));
+    for (id, sources) in subscriptions {
+        let symbol = id.to_string();
+        if details["market_data"][&symbol].is_null() {
+            // An implicit period in a single-file job (L2 only).
+            details["market_data"][&symbol] = serde_json::json!(["l2"]);
+            details["execution_data"][&symbol] = serde_json::json!(["l2"]);
+        }
+        let list = &mut details["bar_plan"][&symbol];
+        if let Some(bars) = list.as_array_mut() {
+            for name in sources {
+                if !bars.iter().any(|v| v == name) {
+                    bars.push(serde_json::json!(name));
+                }
+            }
+        } else {
+            *list = serde_json::json!(sources);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Args)]
@@ -133,6 +208,8 @@ pub struct RunArgs {
     funding_catalog: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["parquet", "symbol"])]
     data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    market: MarketArgs,
     #[arg(long, requires = "data_dir", conflicts_with = "bind")]
     symbols: Option<String>,
     #[arg(long, requires = "data_dir")]
@@ -239,6 +316,8 @@ struct JsonSummary {
 struct BacktestJsonOutput {
     #[serde(flatten)]
     accounting: Option<AccountingOutput>,
+    #[serde(rename = "manifest", skip_serializing_if = "Option::is_none")]
+    single_file_manifest: Option<serde_json::Value>,
     status: &'static str,
     summary: JsonSummary,
     strategies: Vec<StrategyStatus>,
@@ -338,6 +417,9 @@ fn execute_run(
             funding: args.funding,
             version: 1,
             data_dir: dir,
+            market_data: args.market.market_data.clone(),
+            bars: args.market.bars.clone(),
+            bar_source: args.market.bar_source,
             strategy: args.strategies[0].clone(),
             symbols: args
                 .symbols
@@ -411,6 +493,7 @@ fn execute_run(
     )
     .map_err(|e| format!("Failed to configure simulated venue: {e}"))?;
     let venue = sim_venue.venue;
+    let trade_execution = sim_venue.trade_execution;
     let decoder = default_decoder_for_venue(venue)
         .map_err(|e| format!("Failed to initialize historical decoder: {e}"))?;
     let instrument = decoder.instrument().clone();
@@ -421,6 +504,14 @@ fn execute_run(
     let mut single_file = ReplayBacktestSource::new(decoder)
         .with_control(control.clone())
         .with_funding(args.funding == FundingMode::Required);
+    let mut single_file_manifest = None;
+    if dataset.is_none() {
+        let (streams, manifest) =
+            args.market
+                .single_file_plan(&instrument, args.funding, from, to)?;
+        single_file = single_file.with_market_streams(streams);
+        single_file_manifest = manifest;
+    }
     let mut funding_manifest = None;
     if let Some(dir) = &args.funding_catalog
         && args.funding == FundingMode::Required
@@ -528,12 +619,6 @@ fn execute_run(
         status_receivers.push(status_rx);
         let mut guard_config = RuntimeGuardConfig::default().with_stop_flag(Arc::clone(&stop_flag));
         guard_config.historical_seed = Some(args.seed);
-        let bars = dataset
-            .as_ref()
-            .map(|ds| ds.bars(inst.id()))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
         let factory = match role_bindings {
             Some(roles) => SyncDirectDriverFactory::new_multi(
                 staged,
@@ -556,7 +641,6 @@ fn execute_run(
         }
         .with_raw_params(raw_params.clone())
         .with_catalog_start(dataset.as_ref().map(|ds| ds.from))
-        .with_catalog_bars(bars)
         .with_market_resolver(catalog_resolver.clone());
         mounted.push(MountedBacktestStrategy {
             strategy_id,
@@ -640,7 +724,7 @@ fn execute_run(
             .map_err(|e| format!("Failed to export trades: {e}"))?;
     }
     if args.json {
-        let manifest = dataset.as_ref().map(|ds| {
+        let mut manifest = dataset.as_ref().map(|ds| {
             let bindings: Vec<_> = ds.bindings.iter().zip(&strategies).map(|((id, targets), s)| {
                 let inst_val = match targets {
                     velo_command::binding::Targets::Single(inst) => serde_json::json!(inst),
@@ -648,8 +732,26 @@ fn execute_run(
                 };
                 serde_json::json!({"binding_id": id, "instrument": inst_val, "strategy": s.name, "strategy_hash": s.version, "params": s.params})
             }).collect();
-            serde_json::json!({"version":1,"catalog_sha256":ds.catalog_hash,"funding":args.funding,"from":from,"to":to,"warmup_ms":ds.warmup_ms,"latency_ms":args.latency_ms,"queue_position":args.sim.queue_position,"clock":"event/visible-ms","seed":args.seed,"balance":args.balance.normalize(),"max_order_notional":args.max_order_notional,"max_market_exposure":args.max_market_exposure,"bindings":bindings})
+            serde_json::json!({
+                "version": 1, "catalog_sha256": ds.catalog_hash, "market_data": ds.market_data(),
+                "execution_data": ds.execution_data(trade_execution),
+                "bar_source": run.as_ref().map(|r| r.bar_source), "bar_plan": ds.bar_plan(),
+                "funding": args.funding, "from": from, "to": to, "warmup_ms": ds.warmup_ms,
+                "latency_ms": args.latency_ms, "queue_position": args.sim.queue_position,
+                "clock": "event/visible-ms", "seed": args.seed, "balance": args.balance.normalize(),
+                "max_order_notional": args.max_order_notional, "max_market_exposure": args.max_market_exposure,
+                "bindings": bindings
+            })
         });
+        record_bar_subscriptions(
+            if dataset.is_some() {
+                &mut manifest
+            } else {
+                &mut single_file_manifest
+            },
+            &snapshot.bar_subscriptions,
+            args.market.bar_source,
+        );
         let mk_acc = |m| AccountingOutput {
             manifest: m,
             ledger: snapshot.ledger,
@@ -661,6 +763,7 @@ fn execute_run(
         };
         let payload = BacktestJsonOutput {
             accounting,
+            single_file_manifest,
             status: status_label,
             summary: JsonSummary {
                 metrics: summary,
@@ -811,6 +914,82 @@ mod tests {
     use super::*;
     use serde_json::json;
     use velo_command::strategy::{StrategyParamSpec, StrategyParamType, coerce_cli_params};
+
+    #[test]
+    fn run_and_opt_share_input_and_bar_flags() {
+        for mode in ["run", "opt"] {
+            let param = if mode == "opt" { "--param qty=1" } else { "" };
+            let parse = |flags: &str| {
+                let command = format!("velo-bt {mode} {param} {flags}");
+                Cli::try_parse_from(command.split_whitespace()).map(|cli| match cli.command {
+                    Commands::Run(args) => args.market,
+                    Commands::Opt(args) => args.market,
+                })
+            };
+            let catalog = "--data-dir . --strategy alpha.ts --symbols BTC";
+            let single = "--strategy alpha.ts --parquet BTC.pq";
+            for input in [catalog, single, "--manifest run.json"] {
+                let market = parse(input).unwrap();
+                assert!(market.market_data.is_empty() && market.bars.is_empty());
+                assert_eq!(market.bar_source, BarSource::Auto);
+            }
+            let market = parse(&format!(
+                "{catalog} --data quotes,trades,bar:1m --bars 1m,5m:mid,15m:last"
+            ))
+            .unwrap();
+            assert_eq!(market.market_data, ["quotes", "trades", "bar:1m"]);
+            assert_eq!(market.bars, ["1m", "5m:mid", "15m:last"]);
+            assert_eq!(
+                parse(&format!("{catalog} --data l2")).unwrap().market_data,
+                ["l2"]
+            );
+
+            let market = parse(&format!(
+                "{single} --bars 1m:bid,5m:ask --bar-source internal"
+            ))
+            .unwrap();
+            assert_eq!(market.bar_source, BarSource::Internal);
+            assert_eq!(market.bars, ["1m:bid", "5m:ask"]);
+            for bad in ["--data l2,,trades", "--bars 1m,", "--bar-source some"] {
+                assert!(parse(&format!("{catalog} {bad}")).is_err());
+            }
+            for flag in ["--data bar:1m", "--bars 1m", "--bar-source external"] {
+                assert!(parse(&format!("--manifest run.json {flag}")).is_err());
+            }
+            assert!(parse(&format!("{single} --data bar:1m")).is_err());
+        }
+    }
+
+    #[test]
+    fn single_l2_file_can_request_quote_bars_without_changing_the_execution_source() {
+        let decoder = default_decoder_for_venue("HYPERLIQUID".into()).unwrap();
+        let instrument = decoder.instrument();
+        let mut market = MarketArgs {
+            market_data: vec![],
+            bars: vec![],
+            bar_source: BarSource::Auto,
+        };
+        let plan = |market: &MarketArgs| {
+            market.single_file_plan(instrument, FundingMode::Required, 0, 120_000)
+        };
+        assert!(plan(&market).unwrap().1.is_none());
+        market.bars.push("1m:mid".into());
+        let (streams, manifest) = plan(&market).unwrap();
+        let manifest = manifest.unwrap();
+        assert_eq!(
+            manifest["execution_data"][instrument.id().to_string()],
+            json!(["l2"])
+        );
+        assert_eq!(
+            manifest["bar_plan"],
+            json!(velo_replay::run::describe_bars(&streams))
+        );
+        market.bar_source = BarSource::External;
+        assert!(plan(&market).is_err());
+        market.bar_source = BarSource::Internal;
+        market.bars = vec!["1m:last".into()];
+        assert!(plan(&market).is_err());
+    }
 
     #[test]
     fn legacy_latency_and_explicit_zero_use_the_same_venue_model() {

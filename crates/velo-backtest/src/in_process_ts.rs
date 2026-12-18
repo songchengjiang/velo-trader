@@ -23,12 +23,13 @@ use velo_command::{
         StrategyState, StrategyStatus, coerce_cli_params,
     },
     strategy_step::{
-        Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
+        InputGap, Session, StepBatch, StepStamp, StrategyStepEnvelope, StrategyTradeAction,
         build_bar_type_table,
     },
 };
 use velo_engine_core::{
     StrategyStepOutcome, TsExecutionDriver,
+    backtest_host::{MarketStreams, timeframe},
     backtest_strategy_core::{
         BacktestStrategyCore, MarketResolver, answer_backtest_query_with_resolver, bounded_message,
         rejections_to_order_denied,
@@ -104,7 +105,7 @@ pub struct SyncDirectDriverFactory {
     bar_type: Option<BarType>,
     indicator_bars: BTreeMap<String, BarType>,
     initial_raw_params: BTreeMap<String, String>,
-    catalog_bars: BTreeMap<String, BarType>,
+    market_streams: Option<Arc<MarketStreams>>,
     market_resolver: Option<MarketResolver>,
     guard_config: RuntimeGuardConfig,
     deferred_start_ns: Option<u64>,
@@ -130,7 +131,7 @@ impl SyncDirectDriverFactory {
             bar_type,
             indicator_bars,
             initial_raw_params: BTreeMap::new(),
-            catalog_bars: BTreeMap::new(),
+            market_streams: None,
             market_resolver: None,
             deferred_start_ns: None,
             guard_config,
@@ -162,7 +163,7 @@ impl SyncDirectDriverFactory {
             bar_type,
             indicator_bars,
             initial_raw_params: BTreeMap::new(),
-            catalog_bars: BTreeMap::new(),
+            market_streams: None,
             market_resolver: None,
             deferred_start_ns: None,
             guard_config,
@@ -178,10 +179,6 @@ impl SyncDirectDriverFactory {
     #[must_use]
     pub fn with_raw_params(mut self, raw_params: BTreeMap<String, String>) -> Self {
         self.initial_raw_params = raw_params;
-        self
-    }
-    pub fn with_catalog_bars(mut self, bars: BTreeMap<String, BarType>) -> Self {
-        self.catalog_bars = bars;
         self
     }
     pub fn with_catalog_start(mut self, from_ms: Option<u64>) -> Self {
@@ -268,116 +265,162 @@ impl SyncDirectDriverFactory {
         })?;
 
         let execution_callbacks = runtime.execution_callbacks;
-        let (session, bar_type, indicator_bars, subscribed, subscriptions, core) =
-            if let Some(plan) = plan {
-                if self.bar_type.is_some() {
-                    let msg = "Role strategies declare bars per role, not via global bar_type";
-                    Self::record_fault(&self.status_tx, msg);
-                    return Err(io::Error::other(msg));
-                }
-                let ordered_instruments: Vec<InstrumentAny> = plan
-                    .session
-                    .instrument_table
-                    .iter()
-                    .map(|id| {
-                        self.instruments
-                            .iter()
-                            .find(|i| i.id() == *id)
-                            .cloned()
-                            .ok_or_else(|| {
-                                io::Error::other(format!("missing bound instrument {id}"))
-                            })
-                    })
-                    .collect::<io::Result<_>>()?;
-                let role_gate = RoleGate::new(plan, ordered_instruments.clone());
-                let session = role_gate.plan.session.clone();
-                let indicator_bars = role_gate.plan.bars.clone();
-                let subscriptions =
-                    role_gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
-                let subscribed = StrategyMarketCallbacks {
-                    quote: subscriptions.quotes,
-                    trade: subscriptions.trades,
-                    book_deltas: subscriptions.book_deltas,
-                    bar: !subscriptions.bar_types.is_empty(),
-                    mark_funding: callbacks.mark_funding,
-                    timer_ms: callbacks.timer_ms,
-                };
-                let core = BacktestStrategyCore::new_multi(self.strategy_id, ordered_instruments)
-                    .with_role_gate(Some(role_gate))
-                    .with_market_resolver(self.market_resolver);
-                (
-                    session,
-                    None,
-                    indicator_bars,
-                    subscribed,
-                    subscriptions,
-                    core,
-                )
-            } else {
-                for period in &indicators.timeframes {
-                    if let Some(bt) = self.catalog_bars.get(period) {
-                        self.indicator_bars.insert(period.clone(), *bt);
-                    } else if !self.indicator_bars.contains_key(period) {
-                        return Err(io::Error::other(format!(
-                            "missing required bar input {period}"
-                        )));
+        let (session, bar_type, indicator_bars, subscribed, subscriptions, mut core) = if let Some(
+            mut plan,
+        ) = plan
+        {
+            if self.bar_type.is_some() {
+                let msg = "Role strategies declare bars per role, not via global bar_type";
+                Self::record_fault(&self.status_tx, msg);
+                return Err(io::Error::other(msg));
+            }
+            let ordered_instruments: Vec<InstrumentAny> = plan
+                .session
+                .instrument_table
+                .iter()
+                .map(|id| {
+                    self.instruments
+                        .iter()
+                        .find(|i| i.id() == *id)
+                        .cloned()
+                        .ok_or_else(|| io::Error::other(format!("missing bound instrument {id}")))
+                })
+                .collect::<io::Result<_>>()?;
+            // The live role compiler requires a two-sided book to open.
+            // A historical single-price venue validates its own execution
+            // reference at admission. Keep every declared role dependency.
+            if let Some(streams) = &self.market_streams {
+                plan.map_bars(|declared| {
+                    let id = declared.instrument_id();
+                    let feeds = streams
+                        .get(&id)
+                        .ok_or_else(|| format!("missing data for {id}"))?;
+                    feeds
+                        .strategy_bar(id, &timeframe(&declared))
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(io::Error::other)?;
+                for (&target, needs) in &mut plan.required {
+                    if streams.get(&target).is_some_and(|f| !f.has_quotes()) {
+                        needs.feeds.retain(|&(id, input)| {
+                            id != target || !matches!(input, InputGap::Quote)
+                        });
                     }
                 }
-                if (callbacks.bar || indicators.inputs.bar) && self.bar_type.is_none() {
-                    if self.catalog_bars.len() != 1 {
+            }
+            let role_gate = RoleGate::new(plan, ordered_instruments.clone());
+            let session = role_gate.plan.session.clone();
+            let indicator_bars = role_gate.plan.bars.clone();
+            let subscriptions =
+                role_gate.bridge_subscriptions(callbacks.mark_funding, callbacks.timer_ms);
+            let subscribed = StrategyMarketCallbacks {
+                quote: subscriptions.quotes,
+                trade: subscriptions.trades,
+                book_deltas: subscriptions.book_deltas,
+                bar: !subscriptions.bar_types.is_empty(),
+                mark_funding: callbacks.mark_funding,
+                timer_ms: callbacks.timer_ms,
+            };
+            let core = BacktestStrategyCore::new_multi(self.strategy_id, ordered_instruments)
+                .with_role_gate(Some(role_gate))
+                .with_market_resolver(self.market_resolver);
+            (
+                session,
+                None,
+                indicator_bars,
+                subscribed,
+                subscriptions,
+                core,
+            )
+        } else {
+            let id = self.instruments[0].id();
+            let feeds = self.market_streams.as_ref().and_then(|s| s.get(&id));
+            let mut periods = BTreeMap::new();
+            if let Some(feeds) = feeds {
+                if indicators.inputs.quote && !feeds.has_quotes() {
+                    return Err(io::Error::other("missing required indicator input: quote"));
+                }
+                if indicators.inputs.book_deltas && !feeds.l2 {
+                    return Err(io::Error::other(
+                        "missing required indicator input: L2 depth",
+                    ));
+                }
+                if indicators.inputs.trade && !feeds.trades {
+                    return Err(io::Error::other("missing required indicator input: trades"));
+                }
+                periods.extend(feeds.bars.iter().map(|bt| (timeframe(bt), *bt)));
+            }
+            for period in &indicators.timeframes {
+                if let Some(feeds) = feeds {
+                    let bt = feeds.strategy_bar(id, period).map_err(io::Error::other)?;
+                    self.indicator_bars.insert(period.clone(), bt);
+                    periods.insert(period.clone(), bt);
+                } else if !self.indicator_bars.contains_key(period) {
+                    return Err(io::Error::other(format!(
+                        "missing required bar input {period}"
+                    )));
+                }
+            }
+            if (callbacks.bar || indicators.inputs.bar) && self.bar_type.is_none() {
+                match periods.len() {
+                    1 => self.bar_type = periods.values().next().copied(),
+                    _ if indicators.inputs.bar => {
                         return Err(io::Error::other(
-                            "on_bar requires one unambiguous catalog bar interval",
+                            "a bar indicator without a timeframe requires exactly one selected bar interval",
                         ));
                     }
-                    self.bar_type = self.catalog_bars.values().next().copied();
+                    _ => self.indicator_bars.extend(periods),
                 }
-                let subscribed = StrategyMarketCallbacks {
-                    quote: callbacks.quote || indicators.inputs.quote,
-                    trade: callbacks.trade || indicators.inputs.trade,
-                    book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
-                    bar: callbacks.bar
-                        || indicators.inputs.bar
-                        || !indicators.timeframes.is_empty(),
-                    mark_funding: callbacks.mark_funding,
-                    timer_ms: callbacks.timer_ms,
-                };
-                let session_sub = StrategyMarketCallbacks {
-                    bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
-                    ..subscribed
-                };
-                let primary_id = self.instruments[0].id();
-                let extra_instruments: Vec<InstrumentId> = self
-                    .instruments
-                    .iter()
-                    .skip(1)
-                    .map(Instrument::id)
-                    .collect();
-                let session = Session::single(primary_id, session_sub);
-                let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
-                let subscriptions = BridgeSubscriptions {
-                    instrument_id: primary_id,
-                    extra_instruments,
-                    // Receipts and funding updates run before the next quote
-                    // and may read the previously delivered book.
-                    quotes: subscribed.quote || execution_callbacks || subscribed.mark_funding,
-                    trades: subscribed.trade,
-                    book_deltas: subscribed.book_deltas,
-                    bar_types,
-                    mark_funding: subscribed.mark_funding,
-                    timer_ms: subscribed.timer_ms,
-                    role_gate: None,
-                };
-                let core = BacktestStrategyCore::new_multi(self.strategy_id, self.instruments)
-                    .with_market_resolver(self.market_resolver);
-                (
-                    session,
-                    self.bar_type,
-                    self.indicator_bars,
-                    subscribed,
-                    subscriptions,
-                    core,
-                )
+            }
+            let subscribed = StrategyMarketCallbacks {
+                quote: callbacks.quote || indicators.inputs.quote,
+                trade: callbacks.trade || indicators.inputs.trade,
+                book_deltas: callbacks.book_deltas || indicators.inputs.book_deltas,
+                bar: callbacks.bar || indicators.inputs.bar || !indicators.timeframes.is_empty(),
+                mark_funding: callbacks.mark_funding,
+                timer_ms: callbacks.timer_ms,
             };
+            let session_sub = StrategyMarketCallbacks {
+                bar: self.bar_type.is_some() || !self.indicator_bars.is_empty(),
+                ..subscribed
+            };
+            let primary_id = self.instruments[0].id();
+            let extra_instruments: Vec<InstrumentId> = self
+                .instruments
+                .iter()
+                .skip(1)
+                .map(Instrument::id)
+                .collect();
+            let session = Session::single(primary_id, session_sub);
+            let bar_types = build_bar_type_table(self.bar_type, &self.indicator_bars);
+            let subscriptions = BridgeSubscriptions {
+                instrument_id: primary_id,
+                extra_instruments,
+                // Receipts and funding updates run before the next quote
+                // and may read the previously delivered book.
+                quotes: subscribed.quote || execution_callbacks || subscribed.mark_funding,
+                trades: subscribed.trade,
+                book_deltas: subscribed.book_deltas,
+                bar_types,
+                mark_funding: subscribed.mark_funding,
+                timer_ms: subscribed.timer_ms,
+                role_gate: None,
+            };
+            let core = BacktestStrategyCore::new_multi(self.strategy_id, self.instruments)
+                .with_market_resolver(self.market_resolver);
+            (
+                session,
+                self.bar_type,
+                self.indicator_bars,
+                subscribed,
+                subscriptions,
+                core,
+            )
+        };
+
+        if let Some(streams) = self.market_streams {
+            core.configure_market_streams(streams);
+        }
 
         // Only a synchronous, single-market quote stream can read the current
         // cache lazily. Earlier receipts and other inputs need their own frame.
@@ -458,6 +501,9 @@ impl SyncDirectDriverFactory {
 }
 
 impl BacktestStepHandlerFactory for SyncDirectDriverFactory {
+    fn configure_market_streams(&mut self, streams: Arc<MarketStreams>) {
+        self.market_streams = Some(streams);
+    }
     fn build_on_engine_thread(
         self: Box<Self>,
         cache_rc: Rc<RefCell<Cache>>,
