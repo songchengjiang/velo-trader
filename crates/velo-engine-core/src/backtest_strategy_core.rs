@@ -463,7 +463,7 @@ pub fn plan_backtest_trades(
             } => Ok(vec![BufferedStrategyCommand::SubmitOrderList {
                 position_id: orders
                     .iter()
-                    .all(Order::is_reduce_only)
+                    .any(|o| o.is_reduce_only() && o.parent_order_id().is_none())
                     .then_some(position_id)
                     .flatten(),
                 orders,

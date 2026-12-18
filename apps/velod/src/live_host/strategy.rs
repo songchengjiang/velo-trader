@@ -4,11 +4,10 @@ use nautilus_common::actor::registry::try_get_actor_unchecked;
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
-    data::QuoteTick,
     enums::{OrderSide, PositionSide},
-    identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId},
+    identifiers::{ClientOrderId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny},
+    orders::Order,
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -21,7 +20,7 @@ use crate::{
         OrderPlanner, PlanContext, PlannedAmendLeg, PlannedStrategyTrade, PlannedSubmission,
     },
     params::PARAMS_EXPIRES_AFTER_MS,
-    risk_guard::{ProposedRiskOrder, extract_opening_price_checks},
+    risk_guard::ProposedRiskOrder,
 };
 
 use super::{LiveNodeContext, release_risk_orders};
@@ -32,11 +31,7 @@ struct PreparedAmendLeg {
     price: Option<Price>,
 }
 
-struct CachedSizing(
-    Option<Decimal>,
-    Option<(OrderSide, Decimal)>,
-    Option<PositionId>,
-);
+struct CachedSizing(Option<Decimal>, Option<(OrderSide, Decimal)>);
 
 fn ttl_params(ttl_ms: Option<u64>) -> Option<Params> {
     let ttl = ttl_ms.filter(|&v| v > 0)?;
@@ -77,34 +72,9 @@ impl LiveNodeContext {
                 } else {
                     OrderSide::Buy
                 };
-                ((side, p.quantity.as_decimal().abs()), p.id)
+                (side, p.quantity.as_decimal().abs())
             });
-        CachedSizing(balance, local.map(|(q, _)| q), local.map(|(_, id)| id))
-    }
-
-    fn admit_strategy_sync(
-        &self,
-        inst: &InstrumentAny,
-        orders: &[OrderAny],
-        params: Option<&Params>,
-        quote: Option<QuoteTick>,
-        risk: &[ProposedRiskOrder],
-        leg_count: usize,
-    ) -> Result<(), CommandError> {
-        if self
-            .connection_gate
-            .as_ref()
-            .is_some_and(|g| !g.state().ready)
-        {
-            return Err(CommandError::new(
-                "execution_disconnected",
-                "Execution client is disconnected; refusing order submission.",
-            ));
-        }
-        let price_checks = extract_opening_price_checks(orders, params, inst, quote);
-        let book = self.order_book_freshness(inst.id(), quote);
-        self.risk_gate
-            .admit_with_price_guard(risk, &price_checks, Some(&book), leg_count)
+        CachedSizing(balance, local)
     }
 
     fn with_strategy_bridge<T>(
@@ -129,12 +99,12 @@ impl LiveNodeContext {
         strategy_id: StrategyId,
         instrument: &InstrumentAny,
         legs: &[PlannedAmendLeg],
+        params: &mut Option<Params>,
     ) -> Result<Vec<PreparedAmendLeg>, CommandError> {
-        let amend_quote = Some(self.cached_quote(instrument)?);
-        let book = self.order_book_freshness(instrument.id(), amend_quote);
         let cache = self.cache.borrow();
         let mut prepared = Vec::with_capacity(legs.len());
         let mut risk_legs = Vec::with_capacity(legs.len());
+        let mut opens_exposure = false;
         for leg in legs {
             let order = cache.order(&leg.client_order_id).ok_or_else(|| {
                 CommandError::new(
@@ -162,6 +132,7 @@ impl LiveNodeContext {
                     ),
                 ));
             }
+            opens_exposure |= !order.is_reduce_only();
             let plan = OrderPlanner::resolve_amendment(&order, leg.price, leg.remaining_quantity)?;
             risk_legs.push((
                 leg.client_order_id,
@@ -174,7 +145,21 @@ impl LiveNodeContext {
                 price: plan.price,
             });
         }
+        self.risk_gate.check_strategy_amendments(
+            &cache,
+            strategy_id,
+            instrument.id(),
+            Some(&self.account_id),
+            &risk_legs,
+        )?;
         drop(cache);
+        let amend_quote = opens_exposure
+            .then(|| self.cached_quote(instrument))
+            .transpose()?;
+        if opens_exposure {
+            self.bind_opening_quote(params, amend_quote)?;
+        }
+        let book = self.order_book_freshness(instrument.id(), amend_quote);
         self.risk_gate.admit_batch_amend(&risk_legs, Some(&book))?;
         Ok(prepared)
     }
@@ -202,10 +187,10 @@ impl LiveNodeContext {
         let quote = is_submission
             .then(|| self.cached_quote(instrument))
             .transpose()?;
-        let CachedSizing(balance, position, open_pos_id) = if is_submission {
+        let CachedSizing(balance, position) = if is_submission {
             self.cached_strategy_sizing(instrument, strategy_id)
         } else {
-            CachedSizing(None, None, None)
+            CachedSizing(None, None)
         };
         let planned = OrderPlanner::plan_strategy_trade(
             trade,
@@ -225,18 +210,24 @@ impl LiveNodeContext {
             PlannedStrategyTrade::Submit(sub) => match *sub {
                 PlannedSubmission::Single {
                     order,
-                    params,
+                    mut params,
                     risk,
                 } => {
-                    self.admit_strategy_sync(
+                    let pos_id = self.risk_gate.strategy_exit_position(
+                        &self.cache.borrow(),
+                        strategy_id,
+                        instrument.id(),
+                        Some(&self.account_id),
+                        std::slice::from_ref(&order),
+                    )?;
+                    self.admit_with_price_guard(
                         instrument,
                         std::slice::from_ref(&order),
-                        params.as_ref(),
+                        &mut params,
                         quote,
                         &risk,
                         1,
                     )?;
-                    let pos_id = order.is_reduce_only().then_some(open_pos_id).flatten();
                     self.with_strategy_bridge(strategy_id, &risk, |b| {
                         b.submit_strategy_order_ff(order, pos_id, None, params)
                             .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
@@ -244,22 +235,24 @@ impl LiveNodeContext {
                 }
                 PlannedSubmission::List {
                     orders,
-                    params,
+                    mut params,
                     risk,
                 } => {
-                    self.admit_strategy_sync(
+                    let pos_id = self.risk_gate.strategy_exit_position(
+                        &self.cache.borrow(),
+                        strategy_id,
+                        instrument.id(),
+                        Some(&self.account_id),
+                        &orders,
+                    )?;
+                    self.admit_with_price_guard(
                         instrument,
                         &orders,
-                        params.as_ref(),
+                        &mut params,
                         quote,
                         &risk,
                         orders.len(),
                     )?;
-                    let pos_id = orders
-                        .iter()
-                        .all(Order::is_reduce_only)
-                        .then_some(open_pos_id)
-                        .flatten();
                     self.with_strategy_bridge(strategy_id, &risk, |b| {
                         b.submit_strategy_order_list_ff(orders, pos_id, None, params)
                             .map_err(|e| CommandError::new("order_submit_failed", e.to_string()))
@@ -338,6 +331,7 @@ impl LiveNodeContext {
                 remaining_quantity,
                 ttl_ms,
             } => {
+                let mut params = ttl_params(ttl_ms);
                 let prepared = self.prepare_batch_modify(
                     strategy_id,
                     instrument,
@@ -346,9 +340,9 @@ impl LiveNodeContext {
                         price,
                         remaining_quantity,
                     }],
+                    &mut params,
                 )?;
                 let leg = &prepared[0];
-                let params = ttl_params(ttl_ms);
                 self.with_strategy_bridge(strategy_id, &[], |b| {
                     b.modify_strategy_order_ff(
                         instrument.id(),
@@ -365,12 +359,13 @@ impl LiveNodeContext {
                 })?;
             }
             PlannedStrategyTrade::BatchModify { legs, ttl_ms } => {
-                let prepared = self.prepare_batch_modify(strategy_id, instrument, &legs)?;
+                let mut params = ttl_params(ttl_ms);
+                let prepared =
+                    self.prepare_batch_modify(strategy_id, instrument, &legs, &mut params)?;
                 let updates = prepared
                     .iter()
                     .map(|l| (l.client_order_id, l.total_qty, l.price, None))
                     .collect();
-                let params = ttl_params(ttl_ms);
                 self.with_strategy_bridge(strategy_id, &[], |b| {
                     b.modify_strategy_orders_ff(instrument.id(), updates, None, params)
                         .map_err(|e| CommandError::new("modify_failed", e.to_string()))

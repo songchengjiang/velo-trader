@@ -32,7 +32,7 @@ use nautilus_model::{
     data::MarkPriceUpdate,
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
     events::AccountState,
-    identifiers::{AccountId, ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, OrderStatusReport},
@@ -266,6 +266,7 @@ pub struct HyperliquidExecutionGates {
     pub dms_rearm: Arc<tokio::sync::Notify>,
     pub(crate) dms_refresh_failures: Arc<AtomicU64>,
     pub(crate) address_quota: Arc<address_quota::AddressQuota>,
+    market: Option<OrderGate>,
     correction_gate: OrderGate,
     corrections: Arc<parking_lot::Mutex<CorrectionState>>,
     recovering_since_ms: Arc<AtomicU64>,
@@ -330,6 +331,7 @@ impl HyperliquidExecutionGates {
             dms_rearm: Arc::default(),
             dms_refresh_failures: Arc::default(),
             address_quota: Arc::default(),
+            market: None,
             correction_gate,
             corrections: Arc::default(),
             recovering_since_ms: Arc::new(AtomicU64::new(
@@ -626,20 +628,30 @@ impl HyperliquidExecutionGates {
         self.recovery.close();
     }
 
+    /// Velo pairs the execution client with its data connection at registration.
+    /// Standalone upstream clients have no Velo market or admission metadata.
+    #[must_use]
+    pub fn with_market_gate(mut self, market: OrderGate) -> Self {
+        self.market = Some(market);
+        self
+    }
+
     /// Acquires an [`OrderGuard`] for an order submission or modification.
     ///
-    /// Checks `connection`, `recovery`, and (when `opens_exposure` is `true`) `opening`.
+    /// All orders need a recovered execution connection. Openings additionally
+    /// need account, amendment and (for Velo) market readiness.
     ///
     /// # Errors
     ///
     /// Returns the first closed [`OrderDenial`].
     pub fn acquire_order_guard(&self, opens_exposure: bool) -> Result<OrderGuard, OrderDenial> {
-        let mut gates = Vec::with_capacity(4);
+        let mut gates = Vec::with_capacity(5);
         gates.push(self.connection.clone());
         gates.push(self.recovery.clone());
         if opens_exposure {
             gates.push(self.opening.clone());
             gates.push(self.correction_gate.clone());
+            gates.extend(self.market.iter().cloned());
         }
         OrderGuard::acquire(gates)
     }
@@ -648,12 +660,33 @@ impl HyperliquidExecutionGates {
     /// A pure reduction has no opening legs and needs only connection and recovery.
     pub fn acquire_strategy_order_guard(
         &self,
-        openings: impl IntoIterator<Item = (nautilus_model::identifiers::StrategyId, UnixNanos)>,
+        openings: impl IntoIterator<Item = (StrategyId, UnixNanos)>,
+    ) -> Result<OrderGuard, OrderDenial> {
+        self.acquire_command_guard_inner(
+            openings.into_iter().map(|(sid, at)| (sid, at, None)),
+            None,
+        )
+    }
+
+    pub(crate) fn acquire_command_guard<'a>(
+        &self,
+        openings: impl IntoIterator<Item = (StrategyId, UnixNanos, Option<&'a Params>)>,
+    ) -> Result<OrderGuard, OrderDenial> {
+        self.acquire_command_guard_inner(openings, self.market.as_ref())
+    }
+
+    fn acquire_command_guard_inner<'a>(
+        &self,
+        openings: impl IntoIterator<Item = (StrategyId, UnixNanos, Option<&'a Params>)>,
+        market: Option<&OrderGate>,
     ) -> Result<OrderGuard, OrderDenial> {
         let mut legs = openings.into_iter().peekable();
         let mut guard = self.acquire_order_guard(legs.peek().is_some())?;
-        for (sid, created) in legs {
+        for (sid, created, params) in legs {
             guard.bind_strategy(&self.opening, sid.as_str(), created.as_u64())?;
+            if let Some(market) = market {
+                guard = guard.bind_admission(market, params)?;
+            }
         }
         guard.check()?;
         Ok(guard)

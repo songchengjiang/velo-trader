@@ -1618,7 +1618,9 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
     let current = VeloRiskGuard::in_memory();
     let reference = VeloRiskGuard::in_memory();
     let live = VeloRiskGuard::in_memory();
-    live.on_equity_at(100.into(), 1);
+    // A matched flat image was published in the same millisecond as the
+    // following fills. Each new trade must be accounted for exactly once.
+    assert!(live.on_account_valuation(100.into(), 2_000_000, &HashMap::new()));
     let mut expected_equity = Decimal::from(100);
     for (key, side, qty) in [
         ("1", OrderSide::Buy, 3),
@@ -1644,7 +1646,7 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
             UUID4::new(),
             ts,
             ts,
-            true,
+            false,
             Some(PositionId::from(key)),
             None,
             None,
@@ -1663,7 +1665,8 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
         fill.commission = Some(nautilus_model::types::Money::new(0.25, Currency::USDC()));
         expected_equity -= Decimal::new(25, 2);
         for _ in 0..2 {
-            live.on_live_fill(&cache, &fill);
+            assert!(!live.on_live_fill(&cache, &fill));
+            assert!(!live.reconcile_blocking());
             assert_eq!(live.status().current_equity, Some(expected_equity));
             current.on_cached_fill(&cache, &fill);
             let a = reference.inner.lock().unwrap();
@@ -1679,6 +1682,18 @@ fn cache_projection_matches_fill_deltas_and_ignores_duplicate_callbacks() {
             current.inner.lock().unwrap().ledger.account_exposure(),
             reference.inner.lock().unwrap().ledger.account_exposure()
         );
+        if key == "4" {
+            // A distinct execution without a corresponding cache movement
+            // must not be mistaken for the duplicate above.
+            fill.trade_id = TradeId::from("MISSING");
+            assert!(live.on_live_fill(&cache, &fill));
+            assert!(live.reconcile_blocking());
+            let next = prop("NEXT", market, None, OrderSide::Buy, "10", "1", false);
+            assert_eq!(
+                live.admit(&[next]).unwrap_err().code,
+                "recovery_in_progress"
+            );
+        }
     }
 }
 
@@ -1732,6 +1747,59 @@ fn account_equity_and_marks_rebase_as_one_sample_in_both_arrival_orders() {
             assert_eq!(g.status().current_equity, Some(next.into()));
         }
     }
+}
+
+#[test]
+fn delayed_account_debit_preserves_newer_marks_for_each_side_and_strategy() {
+    let gate = VeloRiskGuard::in_memory();
+    let sid = "STRAT-1";
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some(sid.into()),
+            max_daily_loss: Some(10.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let btc = "BTC-USD-PERP.HYPERLIQUID";
+    let eth = "ETH-USD-PERP.HYPERLIQUID";
+    gate.on_equity_at(1000.into(), 1);
+    for (market, side) in [(btc, OrderSide::Buy), (eth, OrderSide::Sell)] {
+        let entry = prop(market, market, Some(sid), side, "100", "1", false);
+        gate.admit(std::slice::from_ref(&entry)).unwrap();
+        gate.on_order_filled(
+            &entry.client_order_id,
+            entry.instrument_id,
+            side,
+            1.into(),
+            100.into(),
+            true,
+        );
+    }
+    let btc = InstrumentId::from(btc);
+    let eth = InstrumentId::from(eth);
+    gate.on_mark(btc, 96.into(), 4_000_000);
+    gate.on_mark(eth, 98.into(), 3_000_000);
+    // -5 funding, +10 BTC and +5 ETH at the earlier account marks. The
+    // +15 is already in the report and must not create an artificial peak.
+    let marks = HashMap::from([(btc, 110.into()), (eth, 95.into())]);
+    assert!(gate.on_account_valuation(1010.into(), 2_000_000, &marks));
+    let status = gate.status();
+    assert_eq!(status.current_equity, Some(993.into()));
+    assert_eq!(status.peak_equity, Some(1000.into()));
+    assert_eq!(status.per_strategy[sid].daily_pnl, Decimal::from(-2));
+    assert!(!status.per_strategy[sid].paused);
+    assert!(!gate.on_account_valuation(1200.into(), 1_000_000, &marks));
+    gate.on_mark(btc, 150.into(), 3_500_000);
+    gate.on_mark(eth, 99.into(), 5_000_000);
+    assert_eq!(gate.status().current_equity, Some(992.into()));
+    assert_eq!(gate.status().per_strategy[sid].daily_pnl, Decimal::from(-3));
+    // A second debit can use the same cached position image. Replaying the
+    // previous balance at that timestamp must not refund the debit.
+    assert!(gate.on_account_valuation(1009.into(), 2_000_000, &marks));
+    assert!(!gate.on_account_valuation(1010.into(), 2_000_000, &marks));
+    assert_eq!(gate.status().current_equity, Some(991.into()));
 }
 
 #[test]

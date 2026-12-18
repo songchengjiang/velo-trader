@@ -2037,6 +2037,13 @@ impl VeloStrategyBridge {
                     let inst = cache.instrument(&id).ok_or_else(|| {
                         CommandError::new("instrument_required", "Unregistered instrument")
                     })?;
+                    self.risk_gate.strategy_exit_position(
+                        &cache,
+                        self.strategy_id,
+                        id,
+                        None,
+                        orders,
+                    )?;
                     let quote = match startup_visible {
                         Some(frame) => startup_quote(&cache, frame),
                         None => cache.quote(&id).copied(),
@@ -2063,6 +2070,13 @@ impl VeloStrategyBridge {
                         (cid, px, qty.map(|q| q.as_decimal() - filled))
                     })
                     .collect();
+                self.risk_gate.check_strategy_amendments(
+                    &cache,
+                    self.strategy_id,
+                    id,
+                    None,
+                    &legs,
+                )?;
                 self.risk_gate.admit_batch_amend(&legs, Some(&book))
             };
             let (risk_check, cmd_inst, cmd_cids) = match inner {

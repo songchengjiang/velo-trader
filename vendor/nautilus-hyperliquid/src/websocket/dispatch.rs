@@ -72,7 +72,9 @@
 
 use std::{
     collections::VecDeque,
+    ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
 
 use ahash::AHashMap;
@@ -92,6 +94,7 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 use parking_lot::Mutex;
+use tokio::time::Instant;
 use ustr::Ustr;
 
 use crate::{
@@ -163,6 +166,19 @@ struct Replacement {
     request: HyperliquidExchangePlaceOrderRequest,
     correcting: bool,
 }
+
+/// A canceled leg's cumulative quantity is evidence of exposure, never a
+/// substitute for trade IDs, prices or fees. Keep the evidence across promotion.
+#[derive(Debug)]
+struct MissingCancelFills {
+    reported: AHashMap<VenueOrderId, Quantity>,
+    deadline: Instant,
+    // The hold moves to the protective cancel on exhaustion or timeout.
+    // None suppresses duplicate cancels while the actual trades catch up.
+    cancel: Option<CorrectiveReduce>,
+}
+
+const CANCEL_FILL_GRACE: Duration = Duration::from_millis(200);
 
 /// Bounded FIFO chain of in-flight modify intents for one order.
 ///
@@ -261,6 +277,7 @@ pub struct WsDispatchState {
     pending_modify_chains: DashMap<ClientOrderId, ModifyChain>,
     next_modify_generation: AtomicU64,
     replacements: DashMap<ClientOrderId, Replacement>,
+    missing_cancel_fills: Mutex<AHashMap<ClientOrderId, MissingCancelFills>>,
     gates: Option<HyperliquidExecutionGates>,
     pub(crate) query_corrections: tokio::sync::Notify,
     pub(crate) modify_progress: tokio::sync::Notify,
@@ -300,6 +317,7 @@ impl Default for WsDispatchState {
             pending_modify_chains: DashMap::new(),
             next_modify_generation: AtomicU64::new(1),
             replacements: DashMap::new(),
+            missing_cancel_fills: Mutex::default(),
             gates: None,
             query_corrections: tokio::sync::Notify::new(),
             modify_progress: tokio::sync::Notify::new(),
@@ -661,6 +679,124 @@ impl WsDispatchState {
             .map(|(_, v)| v)
     }
 
+    /// A pending modify and a promoted replacement may both receive the
+    /// old leg's cancel before its trades. Do not treat the summary as a fill.
+    fn note_cancel_fills(&self, cid: ClientOrderId, report: &OrderStatusReport) {
+        let oid = report.venue_order_id;
+        if report.filled_qty.is_zero() || filled_qty_for_venue(self, cid, oid) >= report.filled_qty
+        {
+            return;
+        }
+        let mut gaps = self.missing_cancel_fills.lock();
+        let Some(request) = self
+            .modify_request(&cid)
+            .or_else(|| self.replacements.get(&cid).map(|leg| leg.request.clone()))
+        else {
+            return;
+        };
+        let gap = gaps.entry(cid).or_insert_with(|| MissingCancelFills {
+            reported: AHashMap::new(),
+            deadline: Instant::now() + CANCEL_FILL_GRACE,
+            cancel: Some(CorrectiveReduce {
+                oid: venue_oid(oid),
+                generation: 0,
+                request,
+                cancel_only: true,
+                hold: self
+                    .gates
+                    .as_ref()
+                    .map(HyperliquidExecutionGates::begin_correction),
+            }),
+        });
+        // Replays must neither add the quantity again nor extend the deadline.
+        gap.reported
+            .entry(oid)
+            .and_modify(|q| *q = (*q).max(report.filled_qty))
+            .or_insert(report.filled_qty);
+        drop(gaps);
+        maybe_queue_corrective_reduce(self, cid);
+    }
+
+    /// Wait for actual trades before resizing. A full target can be canceled
+    /// immediately by stable CLOID, even before the replacement OID arrives.
+    fn check_cancel_fills(&self, cid: ClientOrderId) -> ControlFlow<(), Option<CorrectionHold>> {
+        let mut gaps = self.missing_cancel_fills.lock();
+        let Some(gap) = gaps.get_mut(&cid) else {
+            return ControlFlow::Continue(None);
+        };
+        let Some(cancel) = gap.cancel.as_mut() else {
+            return ControlFlow::Break(());
+        };
+        let current = self.cached_venue_order_id(&cid);
+        let awaiting_promotion = current.is_some_and(|id| gap.reported.contains_key(&id));
+        if let Some(oid) = current {
+            cancel.oid = venue_oid(oid);
+        }
+        let mut missing = rust_decimal::Decimal::ZERO;
+        for (&oid, qty) in &gap.reported {
+            let actual = filled_qty_for_venue(self, cid, oid);
+            if actual < *qty {
+                missing += qty.as_decimal() - actual.as_decimal();
+            }
+        }
+        if missing.is_zero() && !awaiting_promotion && self.replacements.contains_key(&cid) {
+            let mut hold = cancel.hold.take();
+            if let Some(h) = &mut hold {
+                // Retain the fence until the caller has queued any needed shrink.
+                h.confirmed = true;
+            }
+            gaps.remove(&cid);
+            return ControlFlow::Continue(hold);
+        }
+        let target = if awaiting_promotion {
+            self.pending_modify_target_qty(&cid)
+        } else {
+            self.replacements.get(&cid).map(|leg| leg.target)
+        };
+        if let Some(target) = target {
+            let filled = self
+                .previous_filled_qty(&cid)
+                .map_or_default(|q| q.as_decimal());
+            if filled + missing >= target.as_decimal()
+                && (!awaiting_promotion || cancel.request.cloid.is_some())
+            {
+                self.queue_corrective(cid, gap.cancel.take().expect("unsent cancel"));
+            }
+        }
+        ControlFlow::Break(())
+    }
+
+    /// The stream can fall silent after the cancel. A finite grace period
+    /// allows reordered fills to arrive before falling back to cancel + verify.
+    pub(crate) async fn wait_for_corrections(&self) {
+        let deadline = self
+            .missing_cancel_fills
+            .lock()
+            .values()
+            .map(|g| g.deadline)
+            .min();
+        let Some(deadline) = deadline else {
+            return self.query_corrections.notified().await;
+        };
+        tokio::select! {
+            () = self.query_corrections.notified() => {},
+            () = tokio::time::sleep_until(deadline) => self.expire_cancel_fills(Instant::now()),
+        }
+    }
+
+    fn expire_cancel_fills(&self, now: Instant) {
+        self.missing_cancel_fills.lock().retain(|&cid, gap| {
+            if now < gap.deadline {
+                return true;
+            }
+            if let Some(cancel) = gap.cancel.take() {
+                log::warn!("Unresolved cancel-replace fills for {cid}; canceling and verifying");
+                self.queue_corrective(cid, cancel);
+            }
+            false
+        });
+    }
+
     /// Returns whether any modify intent is queued for the client order id.
     #[must_use]
     pub fn has_pending_modify(&self, client_order_id: &ClientOrderId) -> bool {
@@ -823,6 +959,7 @@ impl WsDispatchState {
         self.pending_submission_rejections.remove(client_order_id);
         self.cached_venue_order_ids.remove(client_order_id);
         self.pending_modify_chains.remove(client_order_id);
+        self.missing_cancel_fills.lock().remove(client_order_id);
         if self.replacements.remove(client_order_id).is_some() {
             self.modify_progress.notify_waiters();
         }
@@ -1090,6 +1227,11 @@ pub fn dispatch_order_fill(
         // report. Local cleanup would discard the outstanding intent and
         // suppress later reports, so cancel the chain by its stable CLOID.
         if !state.pending_corrective.contains_key(&client_order_id)
+            && state
+                .missing_cancel_fills
+                .lock()
+                .get(&client_order_id)
+                .is_none_or(|gap| gap.cancel.is_some())
             && let Some(request) = state.modify_request(&client_order_id)
             && request.cloid.is_some()
         {
@@ -1253,6 +1395,9 @@ fn promote_cancel_replace(
             hold
         })
     });
+    // A concurrent query promotion must not expose an empty slot between
+    // claiming the modify request and installing it on the new leg.
+    let promotion = state.missing_cancel_fills.lock();
     state.record_venue_order_id(client_order_id, venue_order_id);
     state.update_context_quantity(&client_order_id, quantity);
     state.update_context_price(&client_order_id, Some(price));
@@ -1271,6 +1416,7 @@ fn promote_cancel_replace(
     } else {
         state.replacements.remove(&client_order_id);
     }
+    drop(promotion);
 
     let mut updated = OrderUpdated::new(
         emitter.trader_id(),
@@ -1379,6 +1525,9 @@ pub fn promote_replacement_from_query(
 }
 
 fn maybe_queue_corrective_reduce(state: &WsDispatchState, client_order_id: ClientOrderId) {
+    let ControlFlow::Continue(_handover) = state.check_cancel_fills(client_order_id) else {
+        return;
+    };
     let Some(mut leg) = state.replacements.get_mut(&client_order_id) else {
         return;
     };
@@ -1514,6 +1663,9 @@ fn handle_canceled(
         if !state.has_pending_modify(&client_order_id)
             || venue_oid(venue_order_id) <= venue_oid(cached_voi)
         {
+            if venue_oid(venue_order_id) < venue_oid(cached_voi) {
+                state.note_cancel_fills(client_order_id, report);
+            }
             log::debug!(
                 "Skipping stale CANCELED for {venue_order_id} (cached {cached_voi}) on {client_order_id}",
             );
@@ -1555,6 +1707,7 @@ fn handle_canceled(
     // failure) holds that cancel so the later ACCEPTED routes through
     // OrderUpdated, and a failed modify releases it. See GH-3827.
     if state.hold_cancel(&client_order_id, report) {
+        state.note_cancel_fills(client_order_id, report);
         log::debug!(
             "Holding cancel-before-accept leg for {client_order_id}: venue_order_id={venue_order_id}",
         );

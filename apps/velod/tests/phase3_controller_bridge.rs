@@ -576,18 +576,31 @@ fn controller_hot_swaps_concurrent_bridges_with_isolated_positions_and_refcounte
                 UnixNanos::from(1_700_000_000_000_000_000u64),
             ));
 
+            // Direct bridge submissions bypass the host's normal admission step.
+            let quote = ctx.cache.borrow().quote(&btc_id).copied().unwrap();
+            let mut params = None;
+            ctx.market_gate
+                .as_ref()
+                .unwrap()
+                .bind_opening_quote(
+                    &mut params,
+                    quote.ts_init,
+                    quote.ts_event,
+                    ctx.risk_gate.price_freshness_budget(),
+                )
+                .unwrap();
             let rx_a = {
                 let mut bridge =
                     try_get_actor_unchecked::<VeloStrategyBridge>(&sid_a.inner()).unwrap();
                 bridge
-                    .submit_strategy_order(order_a, None, None, None)
+                    .submit_strategy_order(order_a, None, None, params.clone())
                     .unwrap()
             };
             let rx_b = {
                 let mut bridge =
                     try_get_actor_unchecked::<VeloStrategyBridge>(&sid_b.inner()).unwrap();
                 bridge
-                    .submit_strategy_order(order_b, None, None, None)
+                    .submit_strategy_order(order_b, None, None, params)
                     .unwrap()
             };
 

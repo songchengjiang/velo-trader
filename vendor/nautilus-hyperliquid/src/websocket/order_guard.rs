@@ -1,10 +1,15 @@
 // Copyright (C) 2026 Velo contributors. Licensed under LGPL-3.0-or-later.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use nautilus_core::{Params, UnixNanos};
 use parking_lot::RwLock;
 use tokio::sync::watch;
+
+// Private command metadata, never part of the exchange payload.
+const MARKET_GENERATION: &str = "velo.market_generation";
+const QUOTE_DEADLINE_NS: &str = "velo.quote_deadline_ns";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OrderDenial {
@@ -82,6 +87,36 @@ pub struct OrderGate {
 }
 
 impl OrderGate {
+    /// Pin the connection on which this quote arrived and its original event-time
+    /// deadline. Reopening the market cannot make an old command valid again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a denial for a closed feed or a quote from a previous connection.
+    pub fn bind_opening_quote(
+        &self,
+        params: &mut Option<Params>,
+        received: UnixNanos,
+        event: UnixNanos,
+        budget: Option<Duration>,
+    ) -> Result<(), OrderDenial> {
+        let market = self.state();
+        if !market.ready || received.as_u64() < market.opened_ns {
+            return Err(OrderDenial::MarketDisconnected);
+        }
+        let deadline_ns = budget
+            .and_then(|b| u64::try_from(b.as_nanos()).ok())
+            .map_or(u64::MAX, |ns| event.as_u64().saturating_add(ns));
+        let mut entries = params
+            .as_ref()
+            .map(Params::to_shared_map)
+            .unwrap_or_default();
+        entries.insert(MARKET_GENERATION.into(), Arc::new(market.generation.into()));
+        entries.insert(QUOTE_DEADLINE_NS.into(), Arc::new(deadline_ns.into()));
+        *params = Some(Params::from_shared(entries));
+        Ok(())
+    }
+
     pub fn new(denial: OrderDenial) -> Self {
         Self {
             state: watch::Sender::new(OrderGateState {
@@ -206,6 +241,32 @@ pub struct OrderGuard {
 }
 
 impl OrderGuard {
+    /// The market gate is already held by this guard. Match it to the
+    /// original admission, then charge queue time against the quote budget.
+    pub(crate) fn bind_admission(
+        self,
+        market: &OrderGate,
+        params: Option<&Params>,
+    ) -> Result<Self, OrderDenial> {
+        let params = params.ok_or(OrderDenial::BookInvalidated)?;
+        if params.get_u64(MARKET_GENERATION) != Some(market.state().generation) {
+            return Err(OrderDenial::MarketDisconnected);
+        }
+        let deadline_ns = params
+            .get_u64(QUOTE_DEADLINE_NS)
+            .ok_or(OrderDenial::BookInvalidated)?;
+        if deadline_ns == u64::MAX {
+            return Ok(self);
+        }
+        let start = tokio::time::Instant::now();
+        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+        let remaining = deadline_ns.saturating_sub(now.as_u64());
+        let deadline = start
+            .checked_add(Duration::from_nanos(remaining))
+            .ok_or(OrderDenial::QuoteStale)?;
+        self.with_pre_send_deadline(deadline, OrderDenial::QuoteStale)
+    }
+
     pub(crate) fn bind_strategy(
         &mut self,
         opening: &OrderGate,
@@ -371,6 +432,72 @@ impl GuardedPost {
     pub(super) fn deny(self, denial: OrderDenial) {
         let _ = self.denied.send(denial);
     }
+}
+
+#[test]
+fn opening_requires_the_admitted_market_generation_even_after_reconnect() {
+    use nautilus_model::identifiers::StrategyId;
+
+    let market = OrderGate::new(OrderDenial::MarketDisconnected);
+    market.open(0);
+    let gates = crate::velo::HyperliquidExecutionGates::new().with_market_gate(market.clone());
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    let sid = StrategyId::from("RUN-1");
+    let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let mut params = None;
+    market
+        .bind_opening_quote(&mut params, at, at, None)
+        .unwrap();
+    let acquire = || gates.acquire_command_guard([(sid, at, params.as_ref())]);
+    let queued = acquire().unwrap();
+    assert!(matches!(
+        gates.acquire_command_guard([(sid, at, None)]),
+        Err(OrderDenial::BookInvalidated)
+    ));
+    market.close();
+    assert!(gates.acquire_command_guard([]).is_ok());
+    assert!(gates.acquire_cancel_guard().is_ok());
+    market.open(market.state().generation);
+    assert_eq!(queued.check(), Err(OrderDenial::MarketDisconnected));
+    assert!(matches!(acquire(), Err(OrderDenial::MarketDisconnected)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_openings_expire_on_the_earliest_original_quote_deadline() {
+    use nautilus_model::identifiers::StrategyId;
+
+    let market = OrderGate::new(OrderDenial::MarketDisconnected);
+    market.open(0);
+    let gates = crate::velo::HyperliquidExecutionGates::new().with_market_gate(market.clone());
+    gates.mark_connected();
+    gates.mark_recovery_ready();
+    let sid = StrategyId::from("RUN-1");
+    let at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let bind = |age_secs: u64| {
+        let mut params = None;
+        let event = UnixNanos::from(at.as_u64() - age_secs * 1_000_000_000);
+        market
+            .bind_opening_quote(&mut params, at, event, Some(Duration::from_secs(10)))
+            .unwrap();
+        params
+    };
+    let early = bind(6);
+    let later = bind(1);
+    let batch = gates
+        .acquire_command_guard([(sid, at, early.as_ref()), (sid, at, later.as_ref())])
+        .unwrap();
+    let fresh = gates
+        .acquire_command_guard([(sid, at, later.as_ref())])
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(batch.check(), Err(OrderDenial::QuoteStale));
+    assert!(fresh.check().is_ok());
+    let stale = bind(11);
+    assert!(matches!(
+        gates.acquire_command_guard([(sid, at, stale.as_ref())]),
+        Err(OrderDenial::QuoteStale)
+    ));
 }
 
 #[test]

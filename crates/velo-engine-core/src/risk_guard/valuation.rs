@@ -4,11 +4,14 @@
 use super::*;
 
 impl VeloRiskGuard {
+    /// Avoid reading the managed L2 book when there is nothing to revalue.
+    pub fn has_positions(&self) -> bool {
+        self.signals.has_positions.load(Ordering::Acquire)
+    }
+
     /// Returns true once, on the transition to a new risk halt.
     pub fn on_quote(&self, quote: &QuoteTick) -> bool {
-        if !self.signals.has_positions.load(Ordering::Acquire)
-            || quote.bid_price.raw() <= 0
-            || quote.ask_price < quote.bid_price
+        if !self.has_positions() || quote.bid_price.raw() <= 0 || quote.ask_price < quote.bid_price
         {
             return false;
         }
@@ -25,7 +28,7 @@ impl VeloRiskGuard {
     }
 
     fn on_price(&self, id: InstrumentId, price: Decimal, ts_ns: u64, venue_mark: bool) -> bool {
-        if !self.signals.has_positions.load(Ordering::Acquire) {
+        if !self.has_positions() {
             return false;
         }
         let mut inner = self.inner.lock().unwrap();
@@ -79,8 +82,11 @@ impl VeloRiskGuard {
         let Some(equity) = inner.ledger.current_equity else {
             return false;
         };
+        // A matched account image had the previous quantity. A non-zero,
+        // exact cache delta proves this fill was not included in that image,
+        // even if the venue timestamp has the very same millisecond.
         if inner.reconcile_blocking
-            || ts <= inner.ledger.account_sample_ms
+            || ts < inner.ledger.account_sample_ms
             || change.is_zero()
             || change.abs() != fill.last_qty.as_decimal()
             || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy)
@@ -91,6 +97,7 @@ impl VeloRiskGuard {
             .commission
             .filter(|f| f.currency == nautilus_model::types::Currency::USDC())
             .map_or(Decimal::ZERO, |f| f.as_decimal());
+        inner.ledger.last_fill_ms = inner.ledger.last_fill_ms.max(ts);
         inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(ts);
         let next = equity + change * (mark - fill.last_px.as_decimal()) - fee;
         self.record_equity(inner, next, ts / 1000 / SECS_PER_DAY)
@@ -100,9 +107,9 @@ impl VeloRiskGuard {
         self.record_equity(&mut self.inner.lock().unwrap(), equity, utc_day_index());
     }
 
-    /// A live account report includes the mark-to-market PnL of the supplied
-    /// positions. Replace both sides of the valuation under one lock. A
-    /// partial or older report cannot reset the estimate under newer quotes.
+    /// The adapter has verified these quantities against Cache. A later
+    /// quote must not discard account-only changes such as funding debits.
+    /// Carry the report forward to each newer mark without replaying fills.
     pub fn on_account_valuation(
         &self,
         equity: Decimal,
@@ -114,20 +121,41 @@ impl VeloRiskGuard {
         let day = event_ms / 1000 / SECS_PER_DAY;
         let view = &inner.ledger;
         if inner.recovering()
-            || event_ms < view.last_valuation_ms.max(view.account_sample_ms)
+            || event_ms < view.account_sample_ms.max(view.last_fill_ms)
             || view.day_utc_index.is_some_and(|d| d > day)
-            || view.net_position_qty.keys().any(|id| {
-                marks.get(id).is_none_or(|p| *p <= Decimal::ZERO)
-                    || view.last_price_ns.get(id).is_some_and(|&t| t > event_ns)
-            })
         {
             return false;
         }
-        self.value_strategy_snapshot(&mut inner, day, marks, None);
+        let mut effective = std::borrow::Cow::Borrowed(marks);
+        let mut adjusted = equity;
+        for (id, qty) in &view.net_position_qty {
+            let Some(&basis) = marks.get(id).filter(|&&p| p > Decimal::ZERO) else {
+                return false;
+            };
+            if view.last_price_ns.get(id).is_some_and(|&t| t > event_ns) {
+                let Some(&latest) = view.position_mark_px.get(id) else {
+                    return false;
+                };
+                adjusted += *qty * (latest - basis);
+                effective.to_mut().insert(*id, latest);
+            }
+        }
+        // Collateral can change without advancing the venue's position stamp.
+        // On a tied stamp behind a newer valuation, apply debits but never
+        // restore headroom from a possible replay of the earlier balance.
+        if event_ms == view.account_sample_ms
+            && event_ms < view.last_valuation_ms
+            && view
+                .current_equity
+                .is_some_and(|current| adjusted >= current)
+        {
+            return false;
+        }
+        self.value_strategy_snapshot(&mut inner, day, &effective, None);
         for (&id, &price) in marks {
             inner.ledger.mark_market(id, price, event_ns);
         }
-        self.replace_equity_sample(&mut inner, equity, event_ms);
+        self.replace_equity_sample(&mut inner, adjusted, event_ms);
         true
     }
 
@@ -152,7 +180,7 @@ impl VeloRiskGuard {
         event_ms: u64,
     ) {
         inner.ledger.account_sample_ms = event_ms;
-        inner.ledger.last_valuation_ms = event_ms;
+        inner.ledger.last_valuation_ms = inner.ledger.last_valuation_ms.max(event_ms);
         self.record_equity(inner, equity, event_ms / 1000 / SECS_PER_DAY);
     }
 

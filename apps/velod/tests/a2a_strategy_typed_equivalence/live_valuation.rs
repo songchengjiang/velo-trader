@@ -1,0 +1,193 @@
+use super::*;
+use nautilus_core::time::get_atomic_clock_realtime;
+use velo_engine_core::risk_guard::RiskLimitUpdate;
+
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Funding,
+    Depth,
+    Fill { delay_ms: u64 },
+}
+
+fn report(time: u64, debit: Decimal) -> Value {
+    json!({
+        "time": time,
+        "assetPositions":[{"type":"oneWay","position":{
+            "coin":"BTC","szi":"0.001","entryPx":"50000","positionValue":"50",
+            "unrealizedPnl":"0","returnOnEquity":"0","marginUsed":"10",
+            "leverage":{"type":"cross","value":5},
+            "cumFunding":{"allTime":debit,"sinceOpen":debit,"sinceChange":debit}
+        }}],
+        "withdrawable":(Decimal::from(99950)-debit).to_string(),
+        "crossMarginSummary":{"accountValue":(Decimal::from(100000)-debit).to_string(),
+            "totalRawUsd":(Decimal::from(99950)-debit).to_string(),
+            "totalNtlPos":"50","totalMarginUsed":"10"}
+    })
+}
+
+#[test]
+fn daily_loss_handles_late_debits_newer_depth_and_same_ms_fills() {
+    for loss in [
+        Loss::Funding,
+        Loss::Depth,
+        Loss::Fill { delay_ms: 0 },
+        Loss::Fill { delay_ms: 1 },
+    ] {
+        run_isolated_local_test(move || async move {
+            let (host, _dir, http, ws, state) = mock_host(
+                Some("0.001"),
+                false,
+                None,
+                None,
+                false,
+                BookFeedMode::Compact,
+            )
+            .await;
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+                let inst = ctx.resolve_instrument("BTC").unwrap();
+                let id = inst.id();
+                let _owner = ctx.subscribe_manual_market(id).unwrap();
+                let gate = ctx.risk_gate();
+                let sid = StrategyId::from("VELO-VALUATION");
+                let (tx, _rx) = mpsc::unbounded_channel();
+                ctx.attach_strategy(VeloStrategyBridge::new_live(
+                    sid,
+                    BridgeSubscriptions {
+                        instrument_id: id,
+                        extra_instruments: vec![],
+                        quotes: true,
+                        trades: false,
+                        book_deltas: true,
+                        bar_types: vec![],
+                        mark_funding: false,
+                        timer_ms: None,
+                        role_gate: None,
+                    },
+                    velod::bridge::MarketMailbox::new(vec![id]),
+                    tx,
+                    BridgeLiveWaiters::new(),
+                    gate.clone(),
+                    BridgeTelemetry::default(),
+                ))
+                .unwrap();
+                let wait = Duration::from_secs(5);
+                let tick = || tokio::time::sleep(Duration::from_millis(5));
+                let now = || get_atomic_clock_realtime().get_time_ms();
+                timeout(wait, async {
+                    while !handle.gates.recovery.state().ready
+                        || state.btc_l2_subscriptions.load(Ordering::SeqCst) == 0
+                    {
+                        tick().await;
+                    }
+                })
+                .await?;
+                gate.configure(
+                    RiskLimitUpdate {
+                        max_daily_loss: Some(Decimal::new(
+                            if matches!(loss, Loss::Fill { .. }) {
+                                1
+                            } else {
+                                10
+                            },
+                            2,
+                        )),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                tick().await;
+                let before_quote = now();
+                tick().await;
+                state.btc_tick(50_001, true);
+                timeout(wait, async {
+                    while gate.status().current_equity != Some(Decimal::new(1_000_000_005, 4))
+                        || ctx.cached_quote(&inst).is_err()
+                    {
+                        tick().await;
+                    }
+                })
+                .await?;
+                let buy = |price: &str, tif| StrategyTrade::Limit {
+                    instrument_id: id,
+                    side: OrderSide::Buy,
+                    amount: "0.00100".into(),
+                    price: price.into(),
+                    tif: Some(tif),
+                    sl: None,
+                    tp: None,
+                    reduce_only: false,
+                    ttl_ms: None,
+                    client_order_id: None,
+                };
+                tick().await;
+                let expected = match loss {
+                    Loss::Funding => {
+                        state
+                            .settlement
+                            .send_replace(report(before_quote, Decimal::new(12, 2)));
+                        Decimal::new(999_998_805, 4)
+                    }
+                    Loss::Depth => {
+                        let stamp = now();
+                        state.btc_book.send_replace((49_891, stamp));
+                        timeout(wait, async {
+                            while !ctx
+                                .cached_quote(&inst)
+                                .is_ok_and(|q| q.ts_event.as_millis() == stamp)
+                            {
+                                tick().await;
+                            }
+                        })
+                        .await?;
+                        Decimal::new(999_998_905, 4)
+                    }
+                    Loss::Fill { delay_ms } => {
+                        let stamp = now();
+                        state.settlement.send_replace(report(stamp, Decimal::ZERO));
+                        timeout(wait, async {
+                            while gate.status().current_equity != Some(100_000.into()) {
+                                tick().await;
+                            }
+                        })
+                        .await?;
+                        state.charge_taker.store(true, Ordering::Release);
+                        state.ioc_time_ms.store(stamp + delay_ms, Ordering::Release);
+                        ctx.dispatch_strategy_trade_fire_and_forget(
+                            sid,
+                            &buy("50001", StrategyTimeInForce::Ioc),
+                            &inst,
+                        )
+                        .unwrap();
+                        // 0.001 adverse execution plus 0.02500050 taker fee.
+                        Decimal::new(9_999_997_399_950, 8)
+                    }
+                };
+                timeout(wait, async {
+                    while !gate.is_paused() {
+                        tick().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("missing halt for {loss:?}: {:?}", gate.status()));
+                assert_eq!(gate.status().current_equity, Some(expected), "{loss:?}");
+                assert!(!handle.gates.opening.state().ready);
+                let err = ctx
+                    .dispatch_strategy_trade_fire_and_forget(
+                        sid,
+                        &buy("49888", StrategyTimeInForce::Gtc),
+                        &inst,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.code, "risk_breach_halted");
+                Ok(())
+            })
+            .await
+            .unwrap();
+            http.abort();
+            ws.abort();
+        });
+    }
+}

@@ -212,7 +212,7 @@ impl HyperliquidAdapter {
         )?;
 
         let (exec_gates, exec_handle_slot) = (
-            HyperliquidExecutionGates::new(),
+            HyperliquidExecutionGates::new().with_market_gate(data_gates.market.clone()),
             HyperliquidExecutionHandleSlot::new(),
         );
         let mut resolved_account_address = None;

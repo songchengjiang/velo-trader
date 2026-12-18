@@ -37,16 +37,42 @@ pub(crate) fn compute_effective_reconcile_grace(
 }
 
 impl LiveNodeContext {
+    /// Carry the admission quote through Nautilus's command queue. This local
+    /// guard is independent of the venue's expiresAfter and order time in force.
+    pub(super) fn bind_opening_quote(
+        &self,
+        params: &mut Option<Params>,
+        quote: Option<QuoteTick>,
+    ) -> Result<(), CommandError> {
+        if !self.live_execution_enabled {
+            return Ok(());
+        }
+        if let Some(market) = &self.market_gate {
+            let quote = quote.ok_or_else(|| {
+                CommandError::new("quote_unavailable", "Opening requires a current quote")
+            })?;
+            market
+                .bind_opening_quote(
+                    params,
+                    quote.ts_init,
+                    quote.ts_event,
+                    self.risk_gate.price_freshness_budget(),
+                )
+                .map_err(|err| CommandError::new(err.code(), err.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_with_price_guard(
         &self,
         inst: &InstrumentAny,
         orders: &[OrderAny],
-        params: Option<&Params>,
+        params: &mut Option<Params>,
         quote: Option<QuoteTick>,
         risk: &[ProposedRiskOrder],
         leg_count: usize,
     ) -> Result<(), CommandError> {
-        let price_checks = extract_opening_price_checks(orders, params, inst, quote);
+        let price_checks = extract_opening_price_checks(orders, params.as_ref(), inst, quote);
         if self
             .connection_gate
             .as_ref()
@@ -56,6 +82,9 @@ impl LiveNodeContext {
                 "execution_disconnected",
                 "Execution client is disconnected; refusing order submission.",
             ));
+        }
+        if orders.iter().any(|o| !o.is_reduce_only()) {
+            self.bind_opening_quote(params, quote)?;
         }
         let book = self.order_book_freshness(inst.id(), quote);
         self.risk_gate

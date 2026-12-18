@@ -87,11 +87,22 @@ fn subscribe_order_audit_and_equity(
     });
     msgbus::subscribe_quotes(QUOTES.into(), quote_fn.clone(), Some(1));
     msgbus::subscribe_mark_prices(MARKS.into(), mark_fn.clone(), Some(1));
-    let receipts = ctx.book_receipts.clone();
+    let depth = ctx.clone();
     let book_fn = TypedHandler::from(move |book: &OrderBookDeltas| {
-        receipts
+        depth
+            .book_receipts
             .borrow_mut()
             .insert(book.instrument_id, (book.ts_event, book.ts_init));
+        // Use the same connection and BBO tie-break as order admission.
+        // Do not replay a cached BBO on a CLEAR or a lagging L2 update.
+        if depth.risk_gate.has_positions()
+            && let Some(top) = depth.current_top(book.instrument_id)
+            && top.ts_event == book.ts_event
+            && top.ts_init == book.ts_init
+            && depth.risk_gate.on_quote(&top)
+        {
+            depth.risk_gate.sync_to_risk_engine(&depth.risk_engine);
+        }
     });
     msgbus::subscribe_book_deltas(BOOKS.into(), book_fn.clone(), Some(1));
     let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn, book_fn);
@@ -162,6 +173,17 @@ fn subscribe_order_audit_and_equity(
                 }
                 if ctx_fill.live_execution_enabled && ctx_fill.require_current_account().is_ok() {
                     if risk.on_live_fill(&cache.borrow(), e) {
+                        if risk.reconcile_blocking() {
+                            *ctx_fill.last_reconcile_error.borrow_mut() = Some(format!(
+                                "Fill {} for {} did not match the cached position change; verifying account",
+                                e.trade_id, e.instrument_id
+                            ));
+                            if let Some(handle) =
+                                ctx_fill.adapter.as_ref().and_then(|a| a.execution_handle())
+                            {
+                                handle.gates.account_activity.notify_one();
+                            }
+                        }
                         risk.sync_to_risk_engine(&ctx_fill.risk_engine);
                     }
                 } else {

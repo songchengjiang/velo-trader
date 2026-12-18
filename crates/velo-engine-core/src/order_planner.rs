@@ -114,6 +114,38 @@ pub struct ResolvedAmendment {
 }
 
 impl OrderPlanner {
+    /// Independent exits in a single submission share the strategy's net position.
+    /// Contingent bracket children are sized from their parent instead.
+    pub(crate) fn validate_strategy_reductions(
+        position: Option<(OrderSide, Decimal)>,
+        exits: impl IntoIterator<Item = (OrderSide, Decimal)>,
+    ) -> Result<(), CommandError> {
+        let mut remaining = position.map_or(Decimal::ZERO, |(_, qty)| qty);
+        for (side, qty) in exits {
+            let Some((held, _)) = position.filter(|(_, q)| *q > Decimal::ZERO) else {
+                return Err(CommandError::new(
+                    "no_open_position",
+                    "A reduce-only order requires an open position owned by this strategy",
+                ));
+            };
+            if !matches!(
+                (held, side),
+                (OrderSide::Buy, OrderSide::Sell) | (OrderSide::Sell, OrderSide::Buy)
+            ) {
+                return Err(invalid(
+                    "Reduce-only side must oppose the strategy position",
+                ));
+            }
+            if qty <= Decimal::ZERO || qty > remaining {
+                return Err(invalid(
+                    "Reduce-only quantity exceeds the available strategy position",
+                ));
+            }
+            remaining -= qty;
+        }
+        Ok(())
+    }
+
     pub fn plan_command(
         command: &Command,
         ctx: &PlanContext<'_>,
@@ -230,7 +262,16 @@ impl OrderPlanner {
     ) -> Result<PlannedStrategyTrade, CommandError> {
         trade.check_target(ctx.instrument.id())?;
         let wrap = |r: Result<PlannedSubmission, CommandError>| {
-            r.map(Box::new).map(PlannedStrategyTrade::Submit)
+            let submission = r?;
+            if let PlannedSubmission::Single { order, .. } = &submission
+                && order.is_reduce_only()
+            {
+                Self::validate_strategy_reductions(
+                    ctx.open_position_qty,
+                    [(order.order_side(), order.quantity().as_decimal())],
+                )?;
+            }
+            Ok(PlannedStrategyTrade::Submit(Box::new(submission)))
         };
         match trade {
             StrategyTrade::Market {
@@ -297,7 +338,21 @@ impl OrderPlanner {
                 client_order_id,
                 ..
             } => {
-                let amt = amount.as_deref().map(parse_amount).transpose()?;
+                // A venue-wide close-position trigger would also close sibling
+                // strategies. Bind a strategy stop to its current owned size.
+                let amt = match amount.as_deref() {
+                    Some(a) => parse_amount(a)?,
+                    None => Amount::Base(
+                        ctx.open_position_qty
+                            .ok_or_else(|| {
+                                CommandError::new(
+                                    "no_open_position",
+                                    "Whole-position stop requires a strategy position",
+                                )
+                            })?
+                            .1,
+                    ),
+                };
                 let trig = parse_positive_decimal(trigger, "trigger")?;
                 let lim = limit_price
                     .as_deref()
@@ -306,9 +361,9 @@ impl OrderPlanner {
                 wrap(Self::plan_trigger(
                     ctx,
                     *side,
-                    amt,
+                    Some(amt),
                     (trig, lim, true),
-                    *reduce_only,
+                    *reduce_only || amount.is_none(),
                     *ttl_ms,
                     client_order_id.as_deref(),
                 ))
@@ -583,6 +638,12 @@ impl OrderPlanner {
             }
         }
 
+        Self::validate_strategy_reductions(
+            ctx.open_position_qty,
+            risk.iter()
+                .filter(|r| r.reduce_only)
+                .map(|r| (r.side, r.quantity)),
+        )?;
         let mut params_obj = Map::new();
         params_obj.insert(PARAMS_GROUPING.to_owned(), json!("na"));
         if !slippage_by_cid.is_empty() {
@@ -1552,6 +1613,91 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn strategy_reductions_require_owned_size_after_conversion_and_across_legs() {
+        let inst = btc_inst();
+        let mut ctx = PlanContext {
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("STRATEGY-001"),
+            instrument: &inst,
+            quote: None,
+            mark_price: Some(Price::from("50000.00")),
+            available_quote_balance: Some(Decimal::from(10_000)),
+            open_position_qty: None,
+            ts_init: UnixNanos::from(1),
+        };
+        let plan = |ctx: &PlanContext<'_>, side, amount: &str| {
+            OrderPlanner::plan_strategy_trade(
+                &StrategyTrade::Market {
+                    instrument_id: inst.id(),
+                    side,
+                    amount: amount.into(),
+                    slippage_bps: None,
+                    sl: None,
+                    tp: None,
+                    reduce_only: true,
+                    ttl_ms: None,
+                    client_order_id: None,
+                },
+                ctx,
+            )
+        };
+        for amount in ["0.01", "500$", "100%"] {
+            assert_eq!(
+                plan(&ctx, OrderSide::Sell, amount).unwrap_err().code,
+                "no_open_position"
+            );
+        }
+        ctx.open_position_qty = Some((OrderSide::Buy, Decimal::new(1, 2)));
+        for amount in ["0.01", "500$", "100%"] {
+            assert_eq!(
+                plan(&ctx, OrderSide::Buy, amount).unwrap_err().code,
+                "invalid_input"
+            );
+            plan(&ctx, OrderSide::Sell, amount).unwrap();
+        }
+        for amount in ["0.011", "550$"] {
+            assert_eq!(
+                plan(&ctx, OrderSide::Sell, amount).unwrap_err().code,
+                "invalid_input"
+            );
+        }
+        let leg = |amount: &str| StrategyBatchOrder::Market {
+            side: OrderSide::Sell,
+            amount: amount.into(),
+            slippage_bps: None,
+            reduce_only: true,
+        };
+        OrderPlanner::plan_batch(&[leg("50%"), leg("250$")], &ctx).unwrap();
+        assert_eq!(
+            OrderPlanner::plan_batch(&[leg("50%"), leg("0.006")], &ctx)
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        let stop = StrategyTrade::Stop {
+            instrument_id: inst.id(),
+            side: OrderSide::Sell,
+            amount: None,
+            trigger: "49000".into(),
+            limit_price: None,
+            reduce_only: false,
+            ttl_ms: None,
+            client_order_id: None,
+        };
+        let PlannedStrategyTrade::Submit(sub) =
+            OrderPlanner::plan_strategy_trade(&stop, &ctx).unwrap()
+        else {
+            panic!("expected submit")
+        };
+        let PlannedSubmission::Single { order, params, .. } = *sub else {
+            panic!("expected stop")
+        };
+        assert!(order.is_reduce_only());
+        assert_eq!(order.quantity(), Quantity::from("0.0100"));
+        assert!(!params.is_some_and(|p| p.get(PARAMS_CLOSE_POSITION).is_some()));
     }
 
     #[test]

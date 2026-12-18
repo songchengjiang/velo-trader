@@ -344,6 +344,8 @@ struct ExposureView {
     strategy_pos_notional: HashMap<(StrategyId, InstrumentId), Decimal>,
     strategy_total_pos_notional: HashMap<StrategyId, Decimal>,
     account_sample_ms: u64,
+    // Unlike a market tick, a later execution changes the cash/position basis.
+    last_fill_ms: u64,
     last_valuation_ms: u64,
     day_start_equity: Option<Decimal>,
     day_utc_index: Option<u64>,
@@ -1786,8 +1788,7 @@ impl VeloRiskGuard {
         self.project_fill(cache, fill, false);
     }
 
-    /// Live account snapshots are absolute. Do not replay the previous account
-    /// value on a fill while waiting for the next private account update.
+    /// True if a new halt or an unprojected execution needs host attention.
     pub fn on_live_fill(&self, cache: &Cache, fill: &OrderFilled) -> bool {
         self.project_fill(cache, fill, true)
     }
@@ -1796,6 +1797,7 @@ impl VeloRiskGuard {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
+        let verify_fill = live && !inner.recovering() && !fill.reconciliation;
         let check_recovery = inner.reconcile_blocking
             && !inner.strategy_state.is_empty()
             && inner.ledger.day_utc_index == Some(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
@@ -1823,6 +1825,33 @@ impl VeloRiskGuard {
             .copied()
             .unwrap_or_else(|| fill.last_px.as_decimal());
         let previous_net = view.net_position_qty.get(&id).copied().unwrap_or_default();
+        let change = net - previous_net;
+        if verify_fill
+            && (change.abs() != fill.last_qty.as_decimal()
+                || (change > Decimal::ZERO) != (fill.order_side == OrderSide::Buy))
+        {
+            // A repeated callback has no net movement, but the position (even
+            // after a close) already contains its trade. A Filled order alone
+            // proves nothing when Nautilus failed to assign the position.
+            let already_applied = change.is_zero()
+                && fill
+                    .position_id
+                    .as_ref()
+                    .and_then(|id| cache.position(id))
+                    .or_else(|| cache.position_for_order_ref(cid))
+                    .is_some_and(|p| {
+                        p.account_id == fill.account_id
+                            && p.instrument_id == id
+                            && p.trade_ids.contains(&fill.trade_id)
+                    });
+            if !already_applied {
+                inner.reconcile_blocking = true;
+                inner.invalidate_openings();
+                inner.close_opening_gates();
+                self.publish_change();
+                return true;
+            }
+        }
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {

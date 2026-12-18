@@ -66,6 +66,12 @@ use velod::{
 
 #[path = "phase4/job_control.rs"]
 mod job_control;
+#[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
+mod live_valuation;
+#[path = "a2a_strategy_typed_equivalence/market_guard.rs"]
+mod market_guard;
+#[path = "a2a_strategy_typed_equivalence/reduce_scope.rs"]
+mod reduce_scope;
 #[path = "phase4/settlement_parity.rs"]
 mod settlement_parity;
 const TEST_PRIVATE_KEY: &str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -302,6 +308,7 @@ struct MockLiveState {
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     charge_taker: std::sync::atomic::AtomicBool,
+    ioc_time_ms: AtomicU64,
     next_oid: AtomicU64,
     order_snapshots: AtomicUsize,
     missing_order: AtomicUsize,
@@ -752,6 +759,7 @@ async fn spawn_minimal_mock_ws(
                                             o.pointer("/t/limit/tif").and_then(Value::as_str)
                                                 == Some("Ioc");
                                         if is_ioc {
+                                            let fill_ms = state.ioc_time_ms.load(Ordering::Acquire);
                                             let mut filled = json!({
                                                 "totalSz": sz,
                                                 "avgPx": limit_px,
@@ -767,7 +775,7 @@ async fn spawn_minimal_mock_ws(
                                                 "limitPx": limit_px,
                                                 "sz": "0.0",
                                                 "oid": oid,
-                                                "timestamp": 1_700_000_000_000u64,
+                                                "timestamp": fill_ms,
                                                 "origSz": sz,
                                             });
                                             if let Some(ref c) = cloid {
@@ -776,7 +784,7 @@ async fn spawn_minimal_mock_ws(
                                             updates.push(json!({
                                                 "order": order_obj,
                                                 "status": "filled",
-                                                "statusTimestamp": 1_700_000_000_000u64,
+                                                "statusTimestamp": fill_ms,
                                             }));
                                             let fee = if state.charge_taker.load(Ordering::Acquire)
                                             {
@@ -793,7 +801,7 @@ async fn spawn_minimal_mock_ws(
                                                 "px": limit_px,
                                                 "sz": sz,
                                                 "side": side_str,
-                                                "time": 1_700_000_000_000u64,
+                                                "time": fill_ms,
                                                 "startPosition": "0.0",
                                                 "dir": "Open Long",
                                                 "closedPnl": "0.0",
@@ -990,6 +998,27 @@ fn invalid_trade_suite() -> Vec<(&'static str, StrategyTrade, &'static str)> {
     ]
 }
 
+fn historical_btc() -> InstrumentAny {
+    InstrumentAny::CryptoPerpetual(
+        CryptoPerpetual::builder()
+            .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+            .raw_symbol(Symbol::from("BTC"))
+            .base_currency(Currency::BTC())
+            .quote_currency(Currency::USDC())
+            .settlement_currency(Currency::USDC())
+            .is_inverse(false)
+            .price_precision(1)
+            .size_precision(5)
+            .price_increment(Price::from("0.1"))
+            .size_increment(Quantity::from("0.00001"))
+            .margin_init(Decimal::ONE)
+            .ts_event(0.into())
+            .ts_init(0.into())
+            .build()
+            .unwrap(),
+    )
+}
+
 fn valid_equivalence_trades() -> Vec<StrategyTrade> {
     vec![
         // 1. High-precision ALO limit order (tests exact Decimal quantization, post_only, TIF)
@@ -1135,6 +1164,7 @@ async fn mock_host(
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
+        ioc_time_ms: AtomicU64::new(1_700_000_000_000),
         next_oid: AtomicU64::new(90_000),
         order_snapshots: AtomicUsize::new(0),
         missing_order: AtomicUsize::new(0),
@@ -2842,25 +2872,8 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
     }
 
     // ---- Historical Core (shared by Backtest) direct plan + VeloRiskGuard check ----
-    let btc_hist = InstrumentAny::CryptoPerpetual(
-        CryptoPerpetual::builder()
-            .instrument_id(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-            .raw_symbol(Symbol::from("BTC"))
-            .base_currency(Currency::BTC())
-            .quote_currency(Currency::USDC())
-            .settlement_currency(Currency::USDC())
-            .is_inverse(false)
-            .price_precision(1)
-            .size_precision(5)
-            .price_increment(Price::from("0.1"))
-            .size_increment(Quantity::from("0.00001"))
-            .margin_init(Decimal::ONE)
-            .ts_event(0.into())
-            .ts_init(0.into())
-            .build()
-            .unwrap(),
-    );
-    let hist_cache = nautilus_common::cache::Cache::default();
+    let btc_hist = historical_btc();
+    let mut hist_cache = nautilus_common::cache::Cache::default();
     let hist_risk = VeloRiskGuard::in_memory_with_config(velo_storage::PersistedRiskConfig {
         max_order_notional,
         max_market_exposure,
@@ -2957,6 +2970,7 @@ fn three_mode_typed_strategy_equivalence_plans_precision_validation_and_risk() {
             .unwrap_err();
         hist_risk_codes.push(("max_market_exposure", err.code));
     }
+    reduce_scope::seed_long(&mut hist_cache, &btc_hist, hist_sid);
     hist_risk.set_paused(true, None).unwrap();
     {
         let BufferedStrategyCommand::SubmitOrder { risk, .. } = plan_backtest_trade(

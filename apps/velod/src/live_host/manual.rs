@@ -404,7 +404,7 @@ impl LiveNodeContext {
         match OrderPlanner::plan_command(&canonical, &plan_ctx)? {
             PlannedSubmission::Single {
                 order,
-                params,
+                mut params,
                 risk,
             } => {
                 if live_close
@@ -420,7 +420,7 @@ impl LiveNodeContext {
                 self.admit_with_price_guard(
                     &inst,
                     std::slice::from_ref(&order),
-                    params.as_ref(),
+                    &mut params,
                     quote,
                     &risk,
                     1,
@@ -444,13 +444,13 @@ impl LiveNodeContext {
             }
             PlannedSubmission::List {
                 orders,
-                params,
+                mut params,
                 risk,
             } => {
                 self.admit_with_price_guard(
                     &inst,
                     &orders,
-                    params.as_ref(),
+                    &mut params,
                     quote,
                     &risk,
                     orders.len(),
@@ -1062,6 +1062,10 @@ impl LiveNodeContext {
             .transpose()?;
         let plan = OrderPlanner::resolve_amendment(&order, new_price, remaining)?;
         let amend_cid = order.client_order_id();
+        let mut params = None;
+        if !order.is_reduce_only() {
+            self.bind_opening_quote(&mut params, quote)?;
+        }
         let book = self.order_book_freshness(instrument.id(), quote);
         self.risk_gate.admit_amend(
             &amend_cid,
@@ -1113,7 +1117,7 @@ impl LiveNodeContext {
                 None,
                 command_id,
                 now,
-                None,
+                params,
                 None,
             )),
         );

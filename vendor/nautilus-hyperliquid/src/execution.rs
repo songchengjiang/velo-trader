@@ -891,8 +891,8 @@ impl HyperliquidExecutionClient {
         let openings = valid_legs
             .iter()
             .filter(|leg| !leg.reduce_only)
-            .map(|leg| (leg.owner, leg.cmd.ts_init));
-        let order_guard = match self.velo_gates.acquire_strategy_order_guard(openings) {
+            .map(|leg| (leg.owner, leg.cmd.ts_init, leg.cmd.params.as_ref()));
+        let order_guard = match self.velo_gates.acquire_command_guard(openings) {
             Ok(guard) => guard,
             Err(denial) => {
                 let reason = denial.to_string();
@@ -1640,8 +1640,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
 
         let opens_exposure = !order.is_reduce_only();
-        let opening = opens_exposure.then_some((order.strategy_id(), cmd.ts_init));
-        let order_guard = match self.velo_gates.acquire_strategy_order_guard(opening) {
+        let opening =
+            opens_exposure.then_some((order.strategy_id(), cmd.ts_init, cmd.params.as_ref()));
+        let order_guard = match self.velo_gates.acquire_command_guard(opening) {
             Ok(guard) => guard,
             Err(denial) => {
                 self.emitter.emit_order_denied(&order, &denial.to_string());
@@ -1993,8 +1994,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let openings = orders
             .iter()
             .filter(|o| !o.is_closed() && !o.is_reduce_only())
-            .map(|o| (o.strategy_id(), cmd.ts_init));
-        let order_guard = match self.velo_gates.acquire_strategy_order_guard(openings) {
+            .map(|o| (o.strategy_id(), cmd.ts_init, cmd.params.as_ref()));
+        let order_guard = match self.velo_gates.acquire_command_guard(openings) {
             Ok(guard) => guard,
             Err(denial) => {
                 let reason = denial.to_string();
@@ -2220,8 +2221,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
 
         let opens_exposure = !order.is_reduce_only();
-        let opening = opens_exposure.then_some((order.strategy_id(), cmd.ts_init));
-        let order_guard = match self.velo_gates.acquire_strategy_order_guard(opening) {
+        let opening =
+            opens_exposure.then_some((order.strategy_id(), cmd.ts_init, cmd.params.as_ref()));
+        let order_guard = match self.velo_gates.acquire_command_guard(opening) {
             Ok(guard) => guard,
             Err(denial) => {
                 emit_modify_failure(
@@ -4202,8 +4204,8 @@ impl HyperliquidExecutionClient {
                         &http_client,
                         &dispatch_state,
                     ) => event,
-                    () = dispatch_state.query_corrections.notified() => {
-                        // Query promotions have no incoming WS report to drive the drain.
+                    () = dispatch_state.wait_for_corrections() => {
+                        // Query promotions and missing-fill deadlines have no incoming WS report.
                         let ids: Vec<_> = dispatch_state.pending_corrective.iter()
                             .map(|c| *c.key()).collect();
                         for cid in ids {
@@ -9717,13 +9719,14 @@ mod tests {
         let dispatch = |report| {
             handle_execution_report(report, &state, &emitter, &ws, &http, UnixNanos::default()).1
         };
-        let mut canceled = make_status_report_with_quantity(
+        // A venue cancel with no fill evidence is not a reason to block.
+        // A late trade must still trigger a correction on its own.
+        let canceled = make_status_report_with_quantity(
             Some(cid.as_str()),
             "100",
             OrderStatus::Canceled,
             context.quantity,
         );
-        canceled.filled_qty = Quantity::from(size);
         assert!(dispatch(ExecutionReport::Order(canceled)).is_none());
         let accepted = make_status_report_with_quantity(
             Some(cid.as_str()),
@@ -9784,6 +9787,182 @@ mod tests {
         next.hold.as_mut().unwrap().confirmed = true;
         drop(next);
         assert!(gates.acquire_order_guard(true).is_ok());
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReplacementAck {
+        BeforeCancel,
+        AfterCancel,
+        AfterTrades,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum CancelFills {
+        Partial,
+        Full,
+        AcrossBothLegs,
+        Missing,
+    }
+
+    #[rstest]
+    #[case::early_cancel(ReplacementAck::AfterCancel, CancelFills::Partial)]
+    #[case::late_cancel(ReplacementAck::BeforeCancel, CancelFills::Partial)]
+    #[case::late_accept(ReplacementAck::AfterTrades, CancelFills::Partial)]
+    #[case::target_already_filled(ReplacementAck::AfterCancel, CancelFills::Full)]
+    #[case::late_full_cancel(ReplacementAck::BeforeCancel, CancelFills::Full)]
+    #[case::combined_target(ReplacementAck::AfterCancel, CancelFills::AcrossBothLegs)]
+    #[case::missing_trades(ReplacementAck::AfterCancel, CancelFills::Missing)]
+    #[tokio::test]
+    async fn test_cancel_replace_fences_missing_trades(
+        #[case] accept_at: ReplacementAck,
+        #[case] fills: CancelFills,
+    ) {
+        let ws = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let gates = super::HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let conn = gates.connection.state().generation;
+        gates.confirm_account_snapshot(conn);
+        let state = WsDispatchState::with_gates(gates.clone());
+        let cid = ClientOrderId::from("O-CANCEL-BEFORE-TRADE");
+        let mut context = test_context(cid);
+        context.quantity = Quantity::from("2.000");
+        state.register_context(context);
+        state.insert_accepted(cid);
+        let old = VenueOrderId::new("100");
+        state.record_venue_order_id(cid, old);
+        let target = Quantity::from("1.000");
+        let mut request = limit_request(Decimal::ONE);
+        request.cloid = Some(Cloid::from_client_order_id(cid));
+        state.register_modify(cid, old, target, None, Some(request));
+        let dispatch = |report| {
+            handle_execution_report(report, &state, &emitter, &ws, &http, UnixNanos::default()).1
+        };
+        let accepted = |oid, qty: &str| {
+            ExecutionReport::Order(make_status_report_with_quantity(
+                Some(cid.as_str()),
+                oid,
+                OrderStatus::Accepted,
+                Quantity::from(qty),
+            ))
+        };
+        let mut canceled = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "100",
+            OrderStatus::Canceled,
+            context.quantity,
+        );
+        let (reported, first, second, remaining) = if accept_at == ReplacementAck::BeforeCancel {
+            // 0.500 is already part of 0.600. Adding both would spuriously cancel.
+            ("0.600", "0.500", "0.100", "0.400")
+        } else {
+            ("0.165", "0.100", "0.065", "0.835")
+        };
+        canceled.filled_qty = if fills == CancelFills::Full {
+            target
+        } else {
+            Quantity::from(reported)
+        };
+        let old_filled = canceled.filled_qty;
+        let queued = gates.acquire_order_guard(true).unwrap();
+        if accept_at == ReplacementAck::BeforeCancel {
+            assert!(dispatch(accepted("101", "1.000")).is_none());
+        }
+        let action = dispatch(ExecutionReport::Order(canceled.clone()));
+        assert!(queued.check().is_err());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+        assert!(gates.acquire_cancel_guard().is_ok());
+        assert!(dispatch(ExecutionReport::Order(canceled)).is_none());
+        if accept_at == ReplacementAck::AfterCancel {
+            assert!(dispatch(accepted("101", "1.000")).is_none());
+        }
+        assert!(state.previous_filled_qty(&cid).is_none());
+        assert!(
+            drain_events(&mut rx)
+                .iter()
+                .all(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Updated(_))))
+        );
+        assert!(gates.acquire_order_guard(true).is_err());
+        if fills != CancelFills::Partial {
+            let (_, cancel) = if fills == CancelFills::Missing {
+                assert!(action.is_none());
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    state.wait_for_corrections(),
+                )
+                .await
+                .expect("missing trades must not block openings indefinitely");
+                (cid, state.take_corrective(&cid).unwrap())
+            } else if fills == CancelFills::AcrossBothLegs {
+                assert!(action.is_none());
+                let trade = make_fill_report_with_qty(
+                    Some(cid.as_str()),
+                    "101",
+                    "NEW",
+                    Quantity::from(remaining),
+                );
+                dispatch(ExecutionReport::Fill(trade)).expect("combined target reached")
+            } else {
+                action.expect("cancel by CLOID before the actual trade arrives")
+            };
+            assert!(cancel.cancel_only);
+            assert!(matches!(
+                super::protective_cancel(&cancel),
+                HyperliquidExchangeAction::CancelByCloid { cancels, .. }
+                    if cancels[0].cloid == Cloid::from_client_order_id(cid)
+            ));
+            if fills != CancelFills::Missing {
+                let trade = make_fill_report_with_qty(Some(cid.as_str()), "100", "OLD", old_filled);
+                assert!(dispatch(ExecutionReport::Fill(trade)).is_none());
+                assert!(state.filled_orders.contains(&cid));
+            }
+            drop(cancel);
+            assert!(!gates.opening.account_snapshot_current());
+            gates.confirm_account_snapshot(conn);
+        } else {
+            assert!(action.is_none());
+            let trade = |id, qty: &str| {
+                ExecutionReport::Fill(make_fill_report_with_qty(
+                    Some(cid.as_str()),
+                    "100",
+                    id,
+                    Quantity::from(qty),
+                ))
+            };
+            assert!(dispatch(trade("T1", first)).is_none());
+            assert!(dispatch(trade("T1", first)).is_none());
+            assert!(gates.acquire_order_guard(true).is_err());
+            let action = dispatch(trade("T2", second));
+            let (_, mut resize) = if accept_at != ReplacementAck::AfterTrades {
+                action.unwrap()
+            } else {
+                assert!(action.is_none());
+                assert!(gates.acquire_order_guard(true).is_err());
+                dispatch(accepted("101", "1.000")).unwrap()
+            };
+            assert_eq!(resize.request.size, Quantity::from(remaining).as_decimal());
+            assert!(!resize.cancel_only);
+            assert_eq!(
+                drain_events(&mut rx)
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        ExecutionEvent::Order(OrderEventAny::Filled(_))
+                    ))
+                    .count(),
+                2
+            );
+            assert!(gates.acquire_order_guard(true).is_err());
+            assert!(dispatch(accepted("102", remaining)).is_none());
+            resize.hold.as_mut().unwrap().confirmed = true;
+            drop(resize);
+        }
+        assert!(gates.acquire_order_guard(true).is_ok());
+        assert!(queued.check().is_err());
     }
 
     #[tokio::test]
