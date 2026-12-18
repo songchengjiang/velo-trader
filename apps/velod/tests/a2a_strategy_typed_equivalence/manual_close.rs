@@ -1,0 +1,397 @@
+//! Manual account closes against native Paper and the loopback live adapter.
+use super::*;
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    enums::{LiquiditySide, OmsType, TradingState},
+    events::OrderFilled,
+    identifiers::{ClientOrderId, PositionId, TradeId, VenueOrderId},
+    position::Position,
+};
+use std::collections::HashMap;
+use velo_command::{
+    command::{Amount, Command},
+    protocol::{CloseBatchOutcome, ExchangeResult},
+};
+use velod::{
+    bridge::MarketMailbox, live_host::LiveNodeContext, manual_desk::MANUAL_DESK_STRATEGY_ID,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Case {
+    Manual,
+    Strategy,
+    Short,
+    VenueMismatch,
+    Mixed,
+    Opposing,
+    External,
+    Conflicting,
+    Partial,
+}
+
+fn seed_unverified(ctx: &LiveNodeContext, inst: &InstrumentAny, external: bool) {
+    let ts = get_atomic_clock_realtime().get_time_ns();
+    let fill = OrderFilled::new(
+        ctx.trader_id,
+        StrategyId::from(if external {
+            "EXTERNAL"
+        } else {
+            MANUAL_DESK_STRATEGY_ID
+        }),
+        inst.id(),
+        ClientOrderId::from("UNVERIFIED"),
+        VenueOrderId::from("123"),
+        ctx.account_id,
+        TradeId::from("123"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("0.04000"),
+        Price::from("50000.0"),
+        inst.quote_currency(),
+        LiquiditySide::Maker,
+        UUID4::new(),
+        ts,
+        ts,
+        true,
+        Some(PositionId::from("P-UNKNOWN")),
+        None,
+        None,
+    );
+    ctx.node
+        .cache
+        .borrow_mut()
+        .add_position_without_order(&Position::new(inst, fill), OmsType::Netting)
+        .unwrap();
+}
+
+async fn exercise(
+    ctx: LiveNodeContext,
+    case: Case,
+    state: Option<Arc<MockLiveState>>,
+    paused: bool,
+    all: bool,
+) -> anyhow::Result<()> {
+    ctx.wait_until_running(Duration::from_secs(5)).await?;
+    let inst = ctx.resolve_instrument("BTC").unwrap();
+    let id = inst.id();
+    let _sub = ctx.subscribe_manual_market(id).unwrap();
+    if let Some(state) = &state {
+        timeout(Duration::from_secs(5), async {
+            while ctx.require_current_account().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        state
+            .ioc_time_ms
+            .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
+        state.btc_tick(50001, true);
+        let ts = get_atomic_clock_realtime().get_time_ns();
+        ctx.node
+            .cache
+            .borrow_mut()
+            .add_quote(QuoteTick::new(
+                id,
+                Price::from("50000.0"),
+                Price::from("50001.0"),
+                Quantity::from("1.00000"),
+                Quantity::from("1.00000"),
+                ts,
+                ts,
+            ))
+            .unwrap();
+    }
+    timeout(Duration::from_secs(3), async {
+        while ctx.node.cache.borrow().quote(&id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let manual = |s| Command::parse_repl(s).unwrap();
+    ctx.execute_manual_command(&manual("limit buy 0.01 40000"), Some("BTC"))
+        .await
+        .unwrap();
+    let mut count = 0;
+    if matches!(case, Case::Manual | Case::Mixed | Case::Partial) {
+        ctx.execute_manual_command(&manual("buy 0.01"), Some("BTC"))
+            .await
+            .unwrap();
+        count += 1;
+    }
+    let mut open = |owner: &str, amount: &str, side| {
+        count += 1;
+        let sid = StrategyId::from(owner);
+        ctx.attach_strategy(VeloStrategyBridge::new(
+            sid,
+            BridgeSubscriptions {
+                instrument_id: id,
+                extra_instruments: vec![],
+                quotes: false,
+                trades: false,
+                book_deltas: false,
+                bar_types: vec![],
+                mark_funding: false,
+                timer_ms: None,
+                role_gate: None,
+            }
+            .with_quote_depth(),
+            MailboxDriver::new(MarketMailbox::new(vec![id])),
+            ctx.risk_gate(),
+            BridgeTelemetry::default(),
+        ))
+        .unwrap();
+        ctx.dispatch_strategy_trade_fire_and_forget(
+            sid,
+            &StrategyTrade::Market {
+                instrument_id: id,
+                side,
+                amount: amount.into(),
+                slippage_bps: None,
+                sl: None,
+                tp: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
+            },
+            &inst,
+        )
+        .unwrap();
+    };
+    if case != Case::Manual {
+        open(
+            "VELO-FIRST",
+            "0.02",
+            if case == Case::Short {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+        );
+    }
+    if matches!(case, Case::Mixed | Case::Opposing | Case::Partial) {
+        open(
+            "VELO-SECOND",
+            "0.03",
+            if case == Case::Opposing {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+        );
+    }
+    timeout(Duration::from_secs(3), async {
+        while ctx.node.cache.borrow().positions_open_count(
+            None,
+            Some(&id),
+            None,
+            Some(&ctx.account_id),
+            None,
+        ) != count
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    if matches!(case, Case::External | Case::Conflicting) {
+        seed_unverified(&ctx, &inst, case == Case::External);
+    }
+    if let Some(state) = &state {
+        *state.current_qty.lock().unwrap() = Some(match case {
+            Case::Manual => "0.01",
+            Case::Strategy => "0.02",
+            Case::Short => "-0.02",
+            Case::VenueMismatch => "0.005",
+            Case::Opposing => "-0.01",
+            Case::Mixed | Case::Partial | Case::External | Case::Conflicting => "0.06",
+        });
+        state
+            .ioc_time_ms
+            .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
+    }
+    let gate = ctx.risk_gate();
+    gate.set_paused_in_memory(paused, Some(&ctx.node.risk_engine));
+    let expected_state = if paused {
+        TradingState::Reducing
+    } else {
+        TradingState::Active
+    };
+    assert_eq!(
+        ctx.node.risk_engine.borrow().trading_state(),
+        expected_state
+    );
+    let before: HashMap<_, _> = ctx
+        .node
+        .cache
+        .borrow()
+        .positions_open_refs(None, Some(&id), None, Some(&ctx.account_id), None)
+        .iter()
+        .map(|p| (p.id, (p.strategy_id, p.quantity)))
+        .collect();
+    let cmd = Command::Close {
+        all,
+        symbol: (!all).then(|| "BTC".into()),
+        amount: (case == Case::Partial).then_some(Amount::Percent(Decimal::from(50))),
+        ttl_ms: None,
+    };
+    let result = ctx.execute_manual_command(&cmd, None).await;
+    let unsafe_group = matches!(
+        case,
+        Case::External | Case::Conflicting | Case::Opposing | Case::VenueMismatch
+    );
+    if unsafe_group {
+        let e = if all {
+            let Some(ExchangeResult::CloseBatch(mut batch)) = result.unwrap().exchange else {
+                panic!("missing batch")
+            };
+            assert_eq!(batch.items.len(), 1);
+            let CloseBatchOutcome::Failed(e) = batch.items.pop().unwrap().outcome else {
+                panic!("unsafe close accepted")
+            };
+            e
+        } else {
+            result.unwrap_err()
+        };
+        assert_eq!(e.code, "invalid_close_target");
+        let (reason, residual) = match case {
+            Case::Opposing => ("opposing", "-0.01"),
+            Case::VenueMismatch => ("disagree", "0.005"),
+            _ => ("unverified", "0.06"),
+        };
+        assert!(e.message.contains(reason), "{e}");
+        assert!(
+            e.message.contains(&format!("residual net={residual}")),
+            "{e}"
+        );
+    } else {
+        match result.unwrap().exchange {
+            Some(ExchangeResult::Order(r)) if !all => assert!(r.reduce_only),
+            Some(ExchangeResult::CloseBatch(batch)) => {
+                assert_eq!(
+                    batch.items.len(),
+                    if case == Case::Partial {
+                        2
+                    } else {
+                        before.len()
+                    }
+                );
+                for item in batch.items {
+                    assert!(
+                        matches!(item.outcome, CloseBatchOutcome::Submitted(_)),
+                        "{item:?}"
+                    );
+                }
+            }
+            other => panic!("missing close receipts: {other:?}"),
+        }
+    }
+    let cache = ctx.node.cache.borrow();
+    let orders = cache.orders(None, Some(&id), None, None, None);
+    let closes: Vec<_> = orders.iter().filter(|o| o.is_reduce_only()).collect();
+    if unsafe_group {
+        assert!(closes.is_empty());
+        assert_eq!(
+            cache.positions_open_count(None, Some(&id), None, None, None),
+            before.len()
+        );
+    } else {
+        let mut total = Decimal::ZERO;
+        for order in &closes {
+            let (owner, qty) = before[&order.position_id().expect("original PID")];
+            assert_eq!(order.strategy_id(), owner);
+            assert_eq!(
+                order.order_side(),
+                if case == Case::Short {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                }
+            );
+            assert_eq!(order.filled_qty(), order.quantity());
+            assert!(order.quantity() <= qty);
+            if case != Case::Partial {
+                assert_eq!(order.quantity(), qty);
+            }
+            total += order.quantity().as_decimal();
+        }
+        let gross: Decimal = before.values().map(|(_, qty)| qty.as_decimal()).sum();
+        assert_eq!(
+            total,
+            if case == Case::Partial {
+                gross / Decimal::TWO
+            } else {
+                gross
+            }
+        );
+        if case != Case::Partial {
+            assert_eq!(
+                cache.positions_open_count(None, Some(&id), None, None, None),
+                0
+            );
+        }
+    }
+    assert_eq!(
+        cache.orders_open_count(None, Some(&id), None, None, None),
+        1,
+        "unrelated limit order must remain open"
+    );
+    assert_eq!(gate.is_paused(), paused);
+    assert_eq!(
+        ctx.node.risk_engine.borrow().trading_state(),
+        expected_state
+    );
+    assert!(!ctx.is_nuke_in_progress() && ctx.latest_nuke_report().is_none());
+    Ok(())
+}
+
+#[test]
+fn account_close_routes_each_owner_or_reports_residuals() {
+    for live in [false, true] {
+        for paused in [false, true] {
+            for all in [false, true] {
+                for case in [
+                    Case::Manual,
+                    Case::Strategy,
+                    Case::Short,
+                    Case::VenueMismatch,
+                    Case::Mixed,
+                    Case::Opposing,
+                    Case::External,
+                    Case::Conflicting,
+                    Case::Partial,
+                ] {
+                    if (all && case == Case::Partial) || (!live && case == Case::VenueMismatch) {
+                        continue;
+                    }
+                    run_isolated_local_test(move || async move {
+                        eprintln!("{case:?}, live={live}, paused={paused}, all={all}");
+                        if live {
+                            let (host, _dir, http, ws, state) =
+                                mock_live_host(None, false, None, None).await;
+                            host.run_hosted(move |ctx| {
+                                exercise(ctx, case, Some(state), paused, all)
+                            })
+                            .await
+                            .unwrap();
+                            http.abort();
+                            ws.abort();
+                        } else {
+                            let host = LiveNodeHost::build_paper(
+                                TraderId::from("TRADER-CLOSE"),
+                                Venue::from("HYPERLIQUID"),
+                                Money::from("100000 USDC"),
+                                true,
+                                None,
+                                None,
+                                None,
+                            )
+                            .unwrap();
+                            host.run_hosted(move |ctx| exercise(ctx, case, None, paused, all))
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+            }
+        }
+    }
+}

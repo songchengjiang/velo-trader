@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use futures_util::future::join_all;
 use nautilus_common::{
@@ -8,7 +12,7 @@ use nautilus_common::{
 use nautilus_core::{Params, UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::Account,
-    enums::{OrderSide, OrderStatus, PositionSide},
+    enums::{OrderSide, OrderStatus},
     events::OrderEventAny,
     identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -40,6 +44,7 @@ use super::{
 };
 use crate::{
     manual_desk::{MANUAL_DESK_STRATEGY_ID, ManualActionAck, ManualOrderAck},
+    nuke_manager::{AccountGeneration, CloseTarget, allocate_close_target, read_close_snapshot},
     order_planner::{OrderPlanner, PlanContext, PlannedSubmission},
 };
 
@@ -144,7 +149,7 @@ impl LiveNodeContext {
         &self,
         command: &Command,
         instrument_query: Option<&str>,
-        mut cancel: Option<watch::Receiver<bool>>,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> Result<CommandResult, CommandError> {
         let mut result = CommandResult {
             command: command.clone(),
@@ -304,12 +309,45 @@ impl LiveNodeContext {
                 return Ok(result);
             }
             Command::Close {
-                all: true, symbol, ..
+                all,
+                symbol,
+                amount,
+                ttl_ms,
             } => {
-                let inst = self.resolve_opt_instrument(symbol.as_deref())?;
-                result.exchange = Some(ExchangeResult::CloseBatch(
-                    self.close_all_positions(inst.as_ref(), cancel).await?,
-                ));
+                let inst = if *all {
+                    self.resolve_opt_instrument(symbol.as_deref())?
+                } else {
+                    let inst = self.resolve_instrument(
+                        symbol.as_deref().or(instrument_query).unwrap_or("BTC"),
+                    )?;
+                    if self.market.paper_manual_quotes {
+                        with_manual_desk(|desk| {
+                            desk.pin_paper_quotes(inst.id());
+                            Ok(())
+                        })?;
+                    }
+                    Some(inst)
+                };
+                let mut batch = self
+                    .close_positions(inst.as_ref(), *amount, *ttl_ms, cancel)
+                    .await?;
+                // Preserve the single-order reply for single-leg symbol closes.
+                result.exchange = Some(if !all && batch.items.len() <= 1 {
+                    match batch.items.pop().map(|item| item.outcome) {
+                        Some(CloseBatchOutcome::Submitted(report)) => ExchangeResult::Order(report),
+                        Some(CloseBatchOutcome::Failed(err) | CloseBatchOutcome::Unknown(err)) => {
+                            return Err(err);
+                        }
+                        _ => {
+                            return Err(CommandError::new(
+                                "no_open_position",
+                                "No open position to close",
+                            ));
+                        }
+                    }
+                } else {
+                    ExchangeResult::CloseBatch(batch)
+                });
                 return Ok(result);
             }
             _ => {}
@@ -328,12 +366,6 @@ impl LiveNodeContext {
                 Ok(())
             })?;
         }
-        let live_close =
-            self.venue.live_execution_enabled && matches!(canonical, Command::Close { .. });
-        if live_close && is_cancelled(&cancel) {
-            return Err(close_disconnected_error());
-        }
-
         let (percent, reduce_only) = match &canonical {
             Command::Market {
                 amount,
@@ -358,31 +390,15 @@ impl LiveNodeContext {
                 matches!(amount, Some(Amount::Percent(_))),
                 *reduce_only || amount.is_none(),
             ),
-            Command::Close { amount, .. } => (matches!(amount, Some(Amount::Percent(_))), true),
             _ => (false, false),
         };
         self.check_manual_opening(reduce_only)?;
-        let needs_position = live_close
-            || (self.venue.live_execution_enabled
-                && (matches!(
-                    canonical,
-                    Command::Stop { amount: None, .. } | Command::Take { amount: None, .. }
-                ) || (percent && reduce_only)));
-
-        let quote = if live_close {
-            let cached = self.node.cache.borrow().quote(&inst.id()).copied();
-            match cached {
-                Some(q) => Some(q),
-                None => tokio::select! {
-                    biased;
-                    () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
-                    quote = self.query_quote(&inst) => quote.ok(),
-                },
-            }
-        } else {
-            self.query_quote(&inst).await.ok()
-        };
-
+        let needs_position = self.venue.live_execution_enabled
+            && (matches!(
+                canonical,
+                Command::Stop { amount: None, .. } | Command::Take { amount: None, .. }
+            ) || (percent && reduce_only));
+        let quote = self.query_quote(&inst).await.ok();
         if needs_position && is_cancelled(&cancel) {
             return Err(close_disconnected_error());
         }
@@ -404,16 +420,6 @@ impl LiveNodeContext {
                 mut params,
                 risk,
             } => {
-                if live_close
-                    && sizing
-                        .position
-                        .is_some_and(|(_, qty)| order.quantity().as_decimal() > qty)
-                {
-                    return Err(CommandError::new(
-                        "invalid_input",
-                        "Close quantity exceeds the current venue position",
-                    ));
-                }
                 self.check_manual_opening(order.is_reduce_only())?;
                 self.admit_with_price_guard(
                     &inst,
@@ -423,10 +429,6 @@ impl LiveNodeContext {
                     &risk,
                     1,
                 )?;
-                if live_close && is_cancelled(&cancel) {
-                    release_risk_orders(&self.execution.risk_gate, &risk);
-                    return Err(close_disconnected_error());
-                }
                 let cid = order.client_order_id();
                 let rx = self
                     .submit_via_manual_desk(order, params)
@@ -434,11 +436,7 @@ impl LiveNodeContext {
                 let ack = timeout(ORDER_ACK_TIMEOUT, rx).await
                     .map_err(|_| CommandError::new("order_outcome_unknown", format!("Order submission timed out waiting for acknowledgment (client_order_id={cid})")))?
                     .map_err(|_| CommandError::new("order_outcome_unknown", format!("Order acknowledgment channel closed (client_order_id={cid})")))?;
-                result.exchange = Some(if live_close {
-                    ExchangeResult::Order(self.close_receipt_until(ack, None, &mut cancel).await?)
-                } else {
-                    ack_to_exchange_result(ack)?
-                });
+                result.exchange = Some(ack_to_exchange_result(ack)?);
             }
             PlannedSubmission::List {
                 orders,
@@ -1164,118 +1162,240 @@ impl LiveNodeContext {
         }
     }
 
+    // Keep the account view separate from query output. Aggregated reports
+    // have lost the PIDs and can hide a pair of offsetting positions.
     fn close_targets(
         &self,
-        instrument: Option<&InstrumentAny>,
-    ) -> Result<Vec<(InstrumentAny, OrderSide, Decimal)>, CommandError> {
-        let positions = self.query_positions_from_cache(instrument.map(Instrument::id))?;
+        scope: Option<InstrumentId>,
+        venue: Option<HashMap<InstrumentId, Decimal>>,
+    ) -> BTreeMap<InstrumentId, Result<Vec<CloseTarget>, CommandError>> {
         let cache = self.node.cache.borrow();
-        positions
+        let mut groups = BTreeMap::new();
+        for p in cache.positions_open_refs(
+            Some(&self.primary_venue),
+            scope.as_ref(),
+            None,
+            Some(&self.account_id),
+            None,
+        ) {
+            if self.venue.live_execution_enabled
+                && scope.is_none()
+                && matches!(
+                    cache.instrument(&p.instrument_id),
+                    Some(InstrumentAny::CurrencyPair(_))
+                )
+            {
+                continue;
+            }
+            groups
+                .entry(p.instrument_id)
+                .or_insert_with(Vec::new)
+                .push(p);
+        }
+        if let Some(net) = &venue {
+            for (&id, qty) in net {
+                if !qty.is_zero() {
+                    groups.entry(id).or_default();
+                }
+            }
+        }
+        groups
             .into_iter()
-            .filter(|p| !p.quantity.is_zero())
-            .filter(|p| {
-                !self.venue.live_execution_enabled
-                    || matches!(
-                        cache.instrument(&p.instrument_id),
-                        Some(InstrumentAny::CryptoPerpetual(_))
-                    )
-            })
-            .map(|p| {
-                let inst = cache.instrument(&p.instrument_id).ok_or_else(|| {
+            .map(|(id, mut positions)| {
+                positions.sort_by_key(|p| (p.strategy_id, p.id));
+                let local: Decimal = positions.iter().map(|p| p.signed_decimal_qty()).sum();
+                let net = venue
+                    .as_ref()
+                    .map_or(local, |v| v.get(&id).copied().unwrap_or_default());
+                let gross: Decimal = positions.iter().map(|p| p.quantity.as_decimal()).sum();
+                let reject = |reason: &str| {
                     CommandError::new(
-                        "unknown_instrument",
-                        format!("No instrument for position {}", p.instrument_id),
+                        "invalid_close_target",
+                        format!(
+                            "{id}: {reason}; residual net={net}, local net={local}, gross={gross}"
+                        ),
                     )
-                })?;
-                let side = match p.position_side {
-                    PositionSide::Short => OrderSide::Sell,
-                    PositionSide::Long => OrderSide::Buy,
-                    _ => {
-                        return Err(CommandError::new(
-                            "invalid_snapshot",
-                            format!("Invalid position side for {}", p.instrument_id),
-                        ));
-                    }
                 };
-                Ok((inst.clone(), side, p.quantity.as_decimal().abs()))
+                let mut remaining = net;
+                // Reject the entire market before sending even its first leg.
+                let targets = if net != local {
+                    Err(reject("venue and local positions disagree"))
+                } else if gross != net.abs() {
+                    Err(reject("opposing positions cannot be safely allocated"))
+                } else {
+                    positions
+                        .iter()
+                        .map(|p| {
+                            allocate_close_target(&cache, p, &mut remaining).map_err(|reason| {
+                                reject(&format!("{reason} (owner={}, pid={})", p.strategy_id, p.id))
+                            })
+                        })
+                        .collect()
+                };
+                (id, targets)
             })
             .collect()
     }
 
-    async fn close_receipt_until(
+    fn validate_close_leg(
         &self,
-        ack: ManualOrderAck,
-        deadline: Option<Instant>,
+        target: &CloseTarget,
+        order: &OrderAny,
+        generation: AccountGeneration,
+    ) -> Result<(), CommandError> {
+        let id = target.inst.id();
+        if !generation.current(self) {
+            return Err(CommandError::new(
+                "recovery_in_progress",
+                "Account generation changed before close",
+            ));
+        }
+        let cache = self.node.cache.borrow();
+        let positions = cache.positions_open_refs(
+            Some(&self.primary_venue),
+            Some(&id),
+            None,
+            Some(&self.account_id),
+            None,
+        );
+        if !positions.iter().any(|p| {
+            p.id == target.position_id
+                && p.strategy_id == target.owner
+                && p.opening_order_id == target.opening_order_id
+                && p.quantity.as_decimal() >= target.qty
+        }) || positions.iter().any(|p| {
+            (p.signed_decimal_qty().is_sign_positive() != (target.side == OrderSide::Buy))
+                || !velo_engine_core::risk_guard::verified_position_owner(&cache, p)
+        }) {
+            return Err(CommandError::new(
+                "invalid_close_target",
+                "Position changed or owner unknown",
+            ));
+        }
+        // Include pre-dispatch orders and pending amendments which are not
+        // necessarily visible in the native open-order cache yet.
+        let pid = self.execution.risk_gate.strategy_exit_position(
+            &cache,
+            target.owner,
+            id,
+            Some(&self.account_id),
+            std::slice::from_ref(order),
+        )?;
+        if pid != Some(target.position_id) {
+            return Err(CommandError::new(
+                "invalid_close_target",
+                "Conflicting position ID",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn submit_close_leg(
+        &self,
+        target: &CloseTarget,
+        plan: PlannedSubmission,
+        generation: AccountGeneration,
+        deadline: Instant,
         cancel: &mut Option<watch::Receiver<bool>>,
     ) -> Result<OrderStatusReport, CommandError> {
-        let (cid, report) = match ack {
-            ManualOrderAck::Accepted {
-                client_order_id,
-                report,
-                ..
-            }
-            | ManualOrderAck::Filled {
-                client_order_id,
-                report,
-                ..
-            }
-            | ManualOrderAck::Canceled {
-                client_order_id,
-                report,
-                ..
-            } => (client_order_id, report),
-            ManualOrderAck::Denied { reason, .. } => return Err(denial_reason_to_cmd(&reason)),
-            ManualOrderAck::Rejected { reason, .. } => {
-                return Err(CommandError::new("order_rejected", reason));
-            }
+        let PlannedSubmission::Single {
+            order,
+            mut params,
+            risk,
+        } = plan
+        else {
+            return Err(CommandError::new("internal", "Unexpected close plan shape"));
         };
-        let current = || {
-            self.node
+        self.validate_close_leg(target, &order, generation)?;
+        if order.quantity().as_decimal() != target.qty {
+            return Err(CommandError::new(
+                "invalid_close_target",
+                "Quantity is off the size grid",
+            ));
+        }
+        let cid = order.client_order_id();
+        // The owner bridge dispatches fire-and-forget. Listen before submission
+        // so synchronous denials and immediate paper fills are also delivered.
+        let (tx, mut rx) = watch::channel(None);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if event.client_order_id() != cid {
+                return;
+            }
+            let ack = match event {
+                OrderEventAny::Denied(e) => Err(denial_reason_to_cmd(e.reason.as_str())),
+                OrderEventAny::Rejected(e) => {
+                    Err(CommandError::new("order_rejected", e.reason.to_string()))
+                }
+                OrderEventAny::Accepted(_)
+                | OrderEventAny::Filled(_)
+                | OrderEventAny::Canceled(_)
+                | OrderEventAny::Expired(_) => Ok(()),
+                _ => return,
+            };
+            let _ = tx.send(Some(ack));
+        });
+        msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
+        let _sub = OrderEventSubscription(handler);
+        self.admit_with_price_guard(
+            &target.inst,
+            std::slice::from_ref(&order),
+            &mut params,
+            None,
+            &risk,
+            1,
+        )?;
+        if let Some(reason) = close_stop_reason(cancel, deadline) {
+            release_risk_orders(&self.execution.risk_gate, &risk);
+            return Err(reason);
+        }
+        // This shared helper only routes a validated PID to its owner.
+        // It neither starts an emergency sweep nor changes trading state.
+        self.submit_emergency_close_order(order, target.position_id, params)
+            .inspect_err(|_| release_risk_orders(&self.execution.risk_gate, &risk))?;
+        let unknown = |detail| {
+            CommandError::new(
+                "order_outcome_unknown",
+                format!("Close order {cid} {detail}; verify with 'query order {cid}'"),
+            )
+        };
+        let ack_deadline = deadline.min(Instant::now() + ORDER_ACK_TIMEOUT);
+        tokio::select! {
+            biased;
+            () = wait_cancelled(cancel) => return Err(unknown("was submitted before client disconnected")),
+            res = timeout_at(ack_deadline, rx.changed()) => match res {
+                Ok(Ok(())) => rx.borrow_and_update().clone().expect("ack received")?,
+                Ok(Err(_)) => return Err(unknown("acknowledgment channel closed")),
+                Err(_) => return Err(unknown("timed out awaiting confirmation")),
+            }
+        }
+        let wait_until = deadline.min(Instant::now() + self.timeouts.close_receipt_wait);
+        loop {
+            let report = self
+                .node
                 .cache
                 .borrow()
                 .order(&cid)
                 .map(|o| super::order_to_status_report(&o, self.account_id))
-        };
-        if let Some(done) = &report
-            && (done.order_status.is_closed() || !self.venue.live_execution_enabled)
-        {
-            return Ok(done.clone());
-        }
-        if self.venue.live_execution_enabled {
-            if let Some(done) = current().filter(|r| r.order_status.is_closed()) {
-                return Ok(done);
+                .ok_or_else(|| unknown("is missing from cache"))?;
+            if report.order_status.is_closed() || !self.venue.live_execution_enabled {
+                return Ok(report);
             }
-            let wait_until = deadline.map_or_else(
-                || Instant::now() + self.timeouts.close_receipt_wait,
-                |d| d.min(Instant::now() + self.timeouts.close_receipt_wait),
-            );
-            if !is_cancelled(cancel) && wait_until > Instant::now() {
-                let (tx, rx) = oneshot::channel();
-                let (tx, cache) = (RefCell::new(Some(tx)), Rc::clone(&self.node.cache));
-                let handler = TypedHandler::from(move |event: &OrderEventAny| {
-                    if event.client_order_id() == cid
-                        && cache.borrow().order(&cid).is_some_and(|o| o.is_closed())
-                        && let Some(tx) = tx.borrow_mut().take()
-                    {
-                        let _ = tx.send(());
-                    }
-                });
-                msgbus::subscribe_order_events(ORDER_EVENT_PATTERN.into(), handler.clone(), None);
-                let _sub = OrderEventSubscription(handler);
-                tokio::select! { biased; () = wait_cancelled(cancel) => {} _ = timeout_at(wait_until, rx) => {} }
+            tokio::select! {
+                biased;
+                () = wait_cancelled(cancel) => return Ok(report),
+                res = timeout_at(wait_until, rx.changed()) => {
+                    if !matches!(res, Ok(Ok(()))) {return Ok(report);}
+                    rx.borrow_and_update().clone().expect("ack received")?;
+                }
             }
         }
-        current().or(report).ok_or_else(|| {
-            CommandError::new(
-                "order_outcome_unknown",
-                format!("Missing close order report for {cid}"),
-            )
-        })
     }
 
-    async fn close_all_positions(
+    async fn close_positions(
         &self,
         instrument: Option<&InstrumentAny>,
+        amount: Option<Amount>,
+        ttl_ms: Option<u64>,
         mut cancel: Option<watch::Receiver<bool>>,
     ) -> Result<CloseBatchResult, CommandError> {
         let deadline = Instant::now() + self.timeouts.close_batch_budget;
@@ -1288,141 +1408,129 @@ impl LiveNodeContext {
                 "Close batch deadline expired before reading positions; no close orders were submitted",
             ));
         }
-        let open_positions = self.close_targets(instrument)?;
-
-        let mut items = Vec::with_capacity(open_positions.len());
-        let mut targets = open_positions.into_iter();
-        while let Some((inst, pos_side, size)) = targets.next() {
-            if let Some(reason) = close_stop_reason(&cancel, deadline) {
-                mark_unsubmitted(&mut items, Some(inst.id()), targets, reason);
-                break;
-            }
-            let cached = self.node.cache.borrow().quote(&inst.id()).copied();
-            let quote = match cached {
-                Some(q) => Some(q),
-                None => {
-                    let fetched = tokio::select! {
-                        biased;
-                        () = wait_cancelled(&mut cancel) => Err(close_disconnected_error()),
-                        res = timeout_at(deadline, self.query_quote(&inst)) => match res {
-                            Ok(Ok(q)) => Ok(Some(q)),
-                            Ok(Err(_)) => Ok(None),
-                            Err(_) => Err(close_deadline_error()),
-                        },
-                    };
-                    match fetched {
-                        Ok(q) => q,
-                        Err(stop) => {
-                            mark_unsubmitted(&mut items, Some(inst.id()), targets, stop);
-                            break;
-                        }
-                    }
+        self.require_current_account()?;
+        let generation = AccountGeneration::capture(self);
+        let scope = instrument.map(Instrument::id);
+        let venue = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel) => return Err(close_disconnected_error()),
+            res = read_close_snapshot(self, scope, generation, deadline, false) =>
+                res.map_err(|e| CommandError::new("invalid_snapshot", format!("{e}; residual unknown, no orders submitted")))?,
+        };
+        let mut items = Vec::new();
+        for (id, group) in self.close_targets(scope, venue) {
+            let failed = |e| CloseBatchItem {
+                instrument: id,
+                outcome: CloseBatchOutcome::Failed(e),
+            };
+            let mut legs = match group {
+                Ok(legs) => legs,
+                Err(e) => {
+                    items.push(failed(e));
+                    continue;
                 }
             };
-            if let Some(reason) = close_stop_reason(&cancel, deadline) {
-                mark_unsubmitted(&mut items, Some(inst.id()), targets, reason);
-                break;
-            }
-            let close_cmd = Command::Close {
-                amount: None,
-                symbol: Some(inst.id().to_string()),
-                all: false,
-                ttl_ms: None,
+            let Some(first) = legs.first() else { continue };
+            let cached = self.node.cache.borrow().quote(&id).copied();
+            let quote = match cached {
+                Some(q) => Ok(q),
+                None => tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel) => Err(close_disconnected_error()),
+                    res = timeout_at(deadline, self.query_quote(&first.inst)) =>
+                        res.unwrap_or_else(|_| Err(close_deadline_error())),
+                },
             };
-            let plan_ctx = PlanContext {
-                trader_id: self.trader_id,
-                strategy_id: StrategyId::from(MANUAL_DESK_STRATEGY_ID),
-                instrument: &inst,
-                quote,
-                mark_price: None,
-                available_quote_balance: None,
-                open_position_qty: Some((pos_side, size)),
-                ts_init: get_atomic_clock_realtime().get_time_ns(),
+            let quote = match quote {
+                Ok(q) => q,
+                Err(mut err) => {
+                    let residual: Decimal = legs.iter().map(|t| t.qty).sum();
+                    err.message
+                        .push_str(&format!(" ({id}, residual={residual})"));
+                    items.push(failed(err));
+                    continue;
+                }
             };
-            match OrderPlanner::plan_command(&close_cmd, &plan_ctx) {
-                Ok(PlannedSubmission::Single {
-                    order,
-                    params,
-                    risk,
-                }) => {
-                    if let Err(err) =
-                        self.execution
-                            .risk_gate
-                            .admit_with_price_guard(&risk, &[], None, 1)
-                    {
-                        items.push(CloseBatchItem {
-                            instrument: inst.id(),
-                            outcome: CloseBatchOutcome::Failed(err),
-                        });
+            let plan = |target: &CloseTarget, size, amount| {
+                OrderPlanner::plan_command(
+                    &Command::Close {
+                        amount,
+                        symbol: Some(id.to_string()),
+                        all: false,
+                        ttl_ms,
+                    },
+                    &PlanContext {
+                        trader_id: self.trader_id,
+                        strategy_id: target.owner,
+                        instrument: &target.inst,
+                        quote: Some(quote),
+                        mark_price: None,
+                        available_quote_balance: None,
+                        open_position_qty: Some((target.side, size)),
+                        ts_init: get_atomic_clock_realtime().get_time_ns(),
+                    },
+                )
+            };
+            // Normalize percentages and USD once on the account net. Never
+            // spend the requested amount independently on every owner.
+            let mut remaining: Decimal = legs.iter().map(|t| t.qty).sum();
+            if amount.is_some() && close_stop_reason(&cancel, deadline).is_none() {
+                match plan(first, remaining, amount) {
+                    Ok(PlannedSubmission::Single { order, .. }) => {
+                        remaining = order.quantity().as_decimal()
+                    }
+                    Ok(_) => {
+                        return Err(CommandError::new("internal", "Unexpected close plan shape"));
+                    }
+                    Err(e) => {
+                        items.push(failed(e));
                         continue;
                     }
-                    if let Some(reason) = close_stop_reason(&cancel, deadline) {
-                        release_risk_orders(&self.execution.risk_gate, &risk);
-                        mark_unsubmitted(&mut items, Some(inst.id()), targets, reason);
-                        break;
-                    }
-                    let (cid, mut stop_reason) = (order.client_order_id(), None);
-                    let outcome = match self.submit_via_manual_desk(order, params) {
-                        Ok(rx) => {
-                            let ack_deadline = deadline.min(Instant::now() + ORDER_ACK_TIMEOUT);
-                            tokio::select! {
-                                biased;
-                                () = wait_cancelled(&mut cancel) => {
-                                    stop_reason = Some(close_disconnected_error());
-                                    close_unknown(cid, "was submitted before client disconnected")
-                                }
-                                ack_res = timeout_at(ack_deadline, rx) => {
-                                    let out = match ack_res {
-                                        Ok(Ok(ack)) => match self.close_receipt_until(ack, Some(deadline), &mut cancel).await {
-                                            Ok(r) => CloseBatchOutcome::Submitted(r),
-                                            Err(e) if e.code == "order_outcome_unknown" => CloseBatchOutcome::Unknown(e),
-                                            Err(e) => CloseBatchOutcome::Failed(e),
-                                        },
-                                        Ok(Err(_)) => close_unknown(cid, "acknowledgment channel closed"),
-                                        Err(_) => close_unknown(cid, "timed out awaiting confirmation"),
-                                    };
-                                    stop_reason = close_stop_reason(&cancel, deadline);
-                                    out
-                                }
-                            }
+                }
+            }
+            for target in &mut legs {
+                if remaining.is_zero() {
+                    break;
+                }
+                target.qty = target.qty.min(remaining);
+                remaining -= target.qty;
+                let result = if let Some(reason) = close_stop_reason(&cancel, deadline) {
+                    Err(reason)
+                } else {
+                    match plan(target, target.qty, None) {
+                        Ok(order) => {
+                            self.submit_close_leg(target, order, generation, deadline, &mut cancel)
+                                .await
                         }
-                        Err(e) => {
-                            release_risk_orders(&self.execution.risk_gate, &risk);
+                        Err(e) => Err(e),
+                    }
+                };
+                let outcome = match result {
+                    Ok(report) => CloseBatchOutcome::Submitted(report),
+                    Err(mut e) => {
+                        let unknown = e.code == "order_outcome_unknown";
+                        let label = if unknown { "unconfirmed" } else { "residual" };
+                        e.message.push_str(&format!(
+                            " (owner={}, pid={}, {label}={})",
+                            target.owner, target.position_id, target.qty
+                        ));
+                        if unknown {
+                            CloseBatchOutcome::Unknown(e)
+                        } else {
                             CloseBatchOutcome::Failed(e)
                         }
-                    };
-                    items.push(CloseBatchItem {
-                        instrument: inst.id(),
-                        outcome,
-                    });
-                    if let Some(reason) = stop_reason {
-                        mark_unsubmitted(&mut items, None, targets, reason);
-                        break;
                     }
-                }
-                Ok(_) => items.push(CloseBatchItem {
-                    instrument: inst.id(),
-                    outcome: CloseBatchOutcome::Failed(CommandError::new(
-                        "internal",
-                        "Unexpected close plan shape",
-                    )),
-                }),
-                Err(e) => items.push(CloseBatchItem {
-                    instrument: inst.id(),
-                    outcome: CloseBatchOutcome::Failed(e),
-                }),
+                };
+                items.push(CloseBatchItem {
+                    instrument: id,
+                    outcome,
+                });
             }
         }
         Ok(CloseBatchResult::from_items(items))
     }
 }
 
-fn close_unknown(cid: ClientOrderId, detail: &str) -> CloseBatchOutcome {
-    CloseBatchOutcome::Unknown(CommandError::new(
-        "order_outcome_unknown",
-        format!("Close order {cid} {detail}; verify with 'query order {cid}'"),
-    ))
-}
 fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
     cancel.as_ref().is_some_and(|rx| *rx.borrow())
 }
@@ -1456,17 +1564,4 @@ fn close_disconnected_error() -> CommandError {
         CLOSE_UNSUBMITTED_DISCONNECTED_CODE,
         "Client disconnected before submission; order was not submitted",
     )
-}
-fn mark_unsubmitted(
-    items: &mut Vec<CloseBatchItem>,
-    first: Option<InstrumentId>,
-    rest: impl Iterator<Item = (InstrumentAny, OrderSide, Decimal)>,
-    reason: CommandError,
-) {
-    for inst_id in first.into_iter().chain(rest.map(|(i, _, _)| i.id())) {
-        items.push(CloseBatchItem {
-            instrument: inst_id,
-            outcome: CloseBatchOutcome::unsubmitted(reason.clone()),
-        });
-    }
 }

@@ -138,7 +138,10 @@ impl VeloRiskGuard {
             let Some(&basis) = marks.get(id).filter(|&&p| p > Decimal::ZERO) else {
                 return false;
             };
-            if view.last_price_ns.get(id).is_some_and(|&t| t > event_ns) {
+            if view
+                .last_valuation_price_ns(id)
+                .is_some_and(|t| t > event_ns)
+            {
                 let Some(&latest) = view.position_mark_px.get(id) else {
                     return false;
                 };

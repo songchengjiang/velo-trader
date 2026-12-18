@@ -71,8 +71,12 @@ mod amend_overfill;
 mod job_control;
 #[path = "a2a_strategy_typed_equivalence/live_valuation.rs"]
 mod live_valuation;
+#[path = "a2a_strategy_typed_equivalence/manual_close.rs"]
+mod manual_close;
 #[path = "a2a_strategy_typed_equivalence/market_guard.rs"]
 mod market_guard;
+#[path = "a2a_strategy_typed_equivalence/native_twap.rs"]
+mod native_twap;
 #[path = "a2a_strategy_typed_equivalence/reduce_scope.rs"]
 mod reduce_scope;
 #[path = "phase4/settlement_parity.rs"]
@@ -318,6 +322,7 @@ struct MockLiveState {
     missing_order: AtomicUsize,
     status_reads: AtomicUsize,
     history_reads: AtomicUsize,
+    native_twap: Mutex<Option<(u64, &'static str)>>,
     current_qty: std::sync::Mutex<Option<&'static str>>,
     report_flat: tokio::sync::Notify,
 }
@@ -538,7 +543,8 @@ async fn spawn_minimal_mock_http(
                             }])
                         }
                         "frontendOpenOrders" | "openOrders" | "userFills" | "userFillsByTime"
-                        | "historicalOrders" | "twapHistory" | "userFunding" => json!([]),
+                        | "historicalOrders" | "userFunding" => json!([]),
+                        "twapHistory" => native_twap::history(&state, &req_json["user"]),
                         _ => json!({}),
                     }
                 };
@@ -723,6 +729,18 @@ async fn spawn_minimal_mock_ws(
                             let mut updates = Vec::new();
                             let mut ws_pushes = Vec::new();
                             let response_payload = match action_type {
+                                "twapOrder" => {
+                                    // The venue created the plan but its acknowledgement was lost.
+                                    *state.native_twap.lock().unwrap() = Some((
+                                        nautilus_core::time::get_atomic_clock_realtime()
+                                            .get_time_ms(),
+                                        "activated",
+                                    ));
+                                    continue;
+                                }
+                                "twapCancel" => {
+                                    json!({"type":"twapCancel", "data":{"status":"success"}})
+                                }
                                 "modify" if state.fill_both_legs.load(Ordering::Acquire) => {
                                     let (first, reply, last) = amend_overfill::replace(
                                         &state,
@@ -1195,6 +1213,7 @@ async fn mock_host(
         missing_order: AtomicUsize::new(0),
         status_reads: AtomicUsize::new(0),
         history_reads: AtomicUsize::new(0),
+        native_twap: Mutex::new(None),
         current_qty: std::sync::Mutex::new(btc_position),
         report_flat: tokio::sync::Notify::new(),
     });

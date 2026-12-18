@@ -474,7 +474,6 @@ impl LiveNodeContext {
         self.execution
             .risk_gate
             .set_liquidation_prices(snapshot.liquidation_prices);
-        self.apply_twap_snapshot(twaps);
         if !current() {
             return Err("Execution changed before confirming account snapshot".into());
         }
@@ -486,6 +485,9 @@ impl LiveNodeContext {
         {
             return Err("Execution changed while confirming account snapshot".into());
         }
+        // Keep the previous reservations intact on every failed verification.
+        // Opening risk remains blocked until this commit returns.
+        self.apply_twap_snapshot(twaps);
         Ok(())
     }
 }

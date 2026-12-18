@@ -1,8 +1,11 @@
 //! Native plans execute on Hyperliquid, independently of the daemon and ordinary order cache.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
@@ -27,13 +30,42 @@ fn invalid(reason: impl std::fmt::Display) -> CommandError {
 
 #[derive(Default)]
 pub(super) struct TwapBook {
-    // These are local reservation keys, never sent as exchange client IDs.
+    // Local reservation keys never go on the wire. Keep the original key
+    // through recovery, even when the first venue ID arrives via history.
     pending: Option<PendingTwap>,
-    live: HashMap<u64, (ClientOrderId, InstrumentId)>,
+    live: HashMap<u64, TwapHold>,
+    terminal: HashMap<u64, u64>,
+}
+
+struct TwapHold {
+    order: ProposedRiskOrder,
+    coin: String,
+    minutes: u32,
+    randomize: bool,
+    last: Option<VenueTwap>,
+}
+
+impl TwapHold {
+    fn matches(&self, row: &VenueTwap) -> bool {
+        row.coin == self.coin
+            && row.quantity == self.order.quantity
+            && row.side == self.order.side
+            && row.reduce_only == self.order.reduce_only
+            && row.minutes == self.minutes
+            && row.randomize == self.randomize
+            && self.last.as_ref().is_none_or(|prev| {
+                prev.started_at_ms == row.started_at_ms
+                    && prev.updated_at_ms <= row.updated_at_ms
+                    && prev.executed_quantity <= row.executed_quantity
+            })
+    }
 }
 
 struct PendingTwap {
-    instrument: InstrumentId,
+    hold: TwapHold,
+    before: HashSet<u64>,
+    submitted_ms: u64,
+    unknown_ms: Option<u64>,
     cancel_on_ack: bool,
 }
 
@@ -44,7 +76,7 @@ impl TwapBook {
 
     fn mark_for_cancel(&mut self, scope: Option<InstrumentId>) -> bool {
         if let Some(pending) = &mut self.pending
-            && scope.is_none_or(|id| id == pending.instrument)
+            && scope.is_none_or(|id| id == pending.hold.order.instrument_id)
         {
             pending.cancel_on_ack = true;
             return true;
@@ -52,16 +84,45 @@ impl TwapBook {
         false
     }
 
+    // Hyperliquid has no TWAP CLOID. Never match on market, price or quantity
+    // alone. Only consider IDs new to this serialized submission, with every
+    // immutable request field and venue start inside the dispatch interval.
+    fn recovery_binding(&self, history: &[VenueTwap]) -> Option<(ClientOrderId, u64)> {
+        let pending = self.pending.as_ref()?;
+        let until = pending.unknown_ms?;
+        let mut candidates = history.iter().filter(|row| {
+            row.twap_id != 0
+                && !pending.before.contains(&row.twap_id)
+                && !self.live.contains_key(&row.twap_id)
+                && !self.terminal.contains_key(&row.twap_id)
+                && (pending.submitted_ms..=until).contains(&row.started_at_ms)
+                && pending.hold.matches(row)
+        });
+        let row = candidates.next()?;
+        candidates
+            .next()
+            .is_none()
+            .then_some((pending.hold.order.client_order_id, row.twap_id))
+    }
+
     fn changed(&self, history: &[VenueTwap]) -> bool {
-        history
-            .iter()
-            .any(|row| self.live.contains_key(&row.twap_id) != row.is_active())
+        self.recovery_binding(history).is_some()
+            || history.iter().any(|row| {
+                if let Some(&start) = self.terminal.get(&row.twap_id) {
+                    return start != row.started_at_ms;
+                }
+                self.live.get(&row.twap_id).map_or_else(
+                    || row.is_active(),
+                    |hold| !row.is_active() || !hold.matches(row),
+                )
+            })
     }
 }
 
 pub(super) struct TwapSnapshot {
     history: Vec<VenueTwap>,
-    restored: Vec<(u64, ProposedRiskOrder)>,
+    restored: HashMap<u64, ProposedRiskOrder>,
+    binding: Option<(ClientOrderId, u64)>,
 }
 
 impl TwapSnapshot {
@@ -279,6 +340,37 @@ impl LiveNodeContext {
         }
     }
 
+    fn admit_twap(
+        &self,
+        quote: QuoteTick,
+        request: VenueTwapRequest,
+        book: &velo_engine_core::risk_guard::OrderBookFreshness,
+    ) -> Result<ProposedRiskOrder, CommandError> {
+        let risk = proposed(quote, request)?;
+        let check = OpeningPriceCheck {
+            instrument_id: risk.instrument_id,
+            side: risk.side,
+            quantity: request.quantity,
+            reduce_only: request.reduce_only,
+            worst_exec_price: risk.price.as_decimal()
+                * Decimal::new(
+                    if request.side == OrderSide::Buy {
+                        103
+                    } else {
+                        97
+                    },
+                    2,
+                ),
+        };
+        self.execution.risk_gate.admit_with_price_guard(
+            std::slice::from_ref(&risk),
+            &[check],
+            Some(book),
+            1,
+        )?;
+        Ok(risk)
+    }
+
     async fn place_twap(
         &self,
         inst: &InstrumentAny,
@@ -310,6 +402,16 @@ impl LiveNodeContext {
                 "Unconfirmed TWAP submission. Check query twap and positions, then restart the daemon to reconcile. Do not resubmit automatically.",
             ));
         }
+        let history = self.twap_history().await?;
+        self.observe_twap_history(&history);
+        let before = history.into_iter().map(|r| r.twap_id).collect();
+        self.require_current_account()?;
+        if self.is_nuke_in_progress() {
+            return Err(CommandError::new(
+                "nuke_in_progress",
+                "Emergency stop in progress",
+            ));
+        }
         let book = self.order_book_freshness(inst.id(), Some(quote));
         let remaining = check_quote(
             quote,
@@ -336,26 +438,24 @@ impl LiveNodeContext {
             minutes: args.minutes,
             randomize: args.randomize,
         };
-        let risk = proposed(quote, request)?;
-        let cid = risk.client_order_id;
-        let check = OpeningPriceCheck {
-            instrument_id: inst.id(),
-            side: risk.side,
-            quantity: size,
-            reduce_only: args.reduce_only,
-            worst_exec_price: risk.price.as_decimal()
-                * Decimal::new(if side == Side::Buy { 103 } else { 97 }, 2),
-        };
         let guard = handle
             .gates
             .acquire_order_guard(!args.reduce_only)
             .and_then(|guard| guard.with_pre_send_deadline(deadline, OrderDenial::QuoteStale))
             .map_err(|e| venue_err_to_cmd(e.into()))?;
-        self.execution
-            .risk_gate
-            .admit_with_price_guard(&[risk], &[check], Some(&book), 1)?;
+        let risk = self.admit_twap(quote, request, &book)?;
+        let cid = risk.client_order_id;
         self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
-            instrument: inst.id(),
+            hold: TwapHold {
+                order: risk,
+                coin: inst.raw_symbol().to_string(),
+                minutes: args.minutes,
+                randomize: args.randomize,
+                last: None,
+            },
+            before,
+            submitted_ms: get_atomic_clock_realtime().get_time_ms(),
+            unknown_ms: None,
             cancel_on_ack: false,
         });
         let audit = |action: &str, id| {
@@ -378,7 +478,15 @@ impl LiveNodeContext {
             Ok(id) => id,
             Err(err) => {
                 if matches!(err, VenueError::OutcomeUnknown { .. }) {
+                    self.execution
+                        .twaps
+                        .borrow_mut()
+                        .pending
+                        .as_mut()
+                        .expect("serialized TWAP")
+                        .unknown_ms = Some(get_atomic_clock_realtime().get_time_ms());
                     audit("unknown", None);
+                    self.request_twap_sync();
                 } else {
                     self.execution.twaps.borrow_mut().pending = None;
                     self.execution.risk_gate.release(&cid);
@@ -389,8 +497,21 @@ impl LiveNodeContext {
         };
         let canceled_during_submission = {
             let mut book = self.execution.twaps.borrow_mut();
-            book.live.insert(id, (cid, inst.id()));
-            book.pending.take().is_some_and(|p| p.cancel_on_ack)
+            let pending = book.pending.take().expect("serialized TWAP");
+            if book.live.contains_key(&id)
+                || book.terminal.contains_key(&id)
+                || pending.before.contains(&id)
+            {
+                book.pending = Some(pending);
+                audit("conflicting_ack", Some(id));
+                self.request_twap_sync();
+                return Err(CommandError::new(
+                    "twap_unconfirmed",
+                    "Venue returned an already known TWAP ID",
+                ));
+            }
+            book.live.insert(id, pending.hold);
+            pending.cancel_on_ack
         };
         audit("accepted", Some(id));
         // The emergency sweep may predate the first visible history row, or
@@ -430,8 +551,14 @@ impl LiveNodeContext {
         if id == 0 {
             return Err(invalid("TWAP ID must be positive"));
         }
-        let local = self.execution.twaps.borrow().live.get(&id).copied();
-        let matches_market = if let Some((_, instrument)) = local {
+        let local = self
+            .execution
+            .twaps
+            .borrow()
+            .live
+            .get(&id)
+            .map(|hold| hold.order.instrument_id);
+        let matches_market = if let Some(instrument) = local {
             instrument == inst.id()
         } else {
             let history = self.twap_history().await?;
@@ -478,8 +605,10 @@ impl LiveNodeContext {
             .borrow()
             .live
             .iter()
-            .filter_map(|(id, (_, instrument))| {
-                scope.is_none_or(|s| s == *instrument).then_some(*id)
+            .filter_map(|(id, hold)| {
+                scope
+                    .is_none_or(|s| s == hold.order.instrument_id)
+                    .then_some(*id)
             })
             .collect()
     }
@@ -505,7 +634,7 @@ impl LiveNodeContext {
     pub(super) async fn monitor_twaps(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            if self.execution.twaps.borrow().live.is_empty()
+            if (self.execution.twaps.borrow().live.is_empty() && !self.twap_in_flight())
                 || self.execution.risk_gate.reconcile_blocking()
                 || self.is_nuke_in_progress()
             {
@@ -519,17 +648,36 @@ impl LiveNodeContext {
     }
 
     pub(super) async fn twap_snapshot(&self) -> Result<TwapSnapshot, CommandError> {
-        let history = self.twap_history().await?;
-        let mut restored = Vec::new();
-        for row in history.iter().filter(|t| t.is_active()) {
-            if self
-                .execution
-                .twaps
-                .borrow()
-                .live
-                .contains_key(&row.twap_id)
+        self.prepare_twap_snapshot(self.twap_history().await?).await
+    }
+
+    async fn prepare_twap_snapshot(
+        &self,
+        history: Vec<VenueTwap>,
+    ) -> Result<TwapSnapshot, CommandError> {
+        let binding = self.execution.twaps.borrow().recovery_binding(&history);
+        let mut restored = HashMap::new();
+        for row in &history {
             {
-                continue;
+                let book = self.execution.twaps.borrow();
+                if let Some(hold) = book.live.get(&row.twap_id) {
+                    if !hold.matches(row) {
+                        return Err(invalid(format!(
+                            "Conflicting or stale TWAP history for {}",
+                            row.twap_id
+                        )));
+                    }
+                    continue;
+                }
+                if let Some(&start) = book.terminal.get(&row.twap_id) {
+                    if row.started_at_ms != start {
+                        return Err(invalid(format!("Reused TWAP ID {}", row.twap_id)));
+                    }
+                    continue;
+                }
+                if !row.is_active() || binding.is_some_and(|(_, id)| id == row.twap_id) {
+                    continue;
+                }
             }
             let inst = self.resolve_instrument(&row.coin)?;
             if inst.raw_symbol().as_str() != row.coin {
@@ -553,23 +701,83 @@ impl LiveNodeContext {
                 randomize: row.randomize,
                 reduce_only: row.reduce_only,
             };
-            restored.push((row.twap_id, proposed(quote, request)?));
+            restored.insert(row.twap_id, proposed(quote, request)?);
         }
-        Ok(TwapSnapshot { history, restored })
+        Ok(TwapSnapshot {
+            history,
+            restored,
+            binding,
+        })
     }
 
-    pub(super) fn apply_twap_snapshot(&self, snapshot: TwapSnapshot) {
+    // Called under reconcile_lock only after the causal account snapshot was
+    // verified. Missing rows in bounded history cannot release any reservation.
+    pub(super) fn apply_twap_snapshot(&self, mut snapshot: TwapSnapshot) {
         let mut book = self.execution.twaps.borrow_mut();
-        for (id, order) in snapshot.restored {
-            self.execution.risk_gate.restore_native_reservation(&order);
-            book.live
-                .insert(id, (order.client_order_id, order.instrument_id));
+        if let Some((cid, id)) = snapshot.binding
+            && book.recovery_binding(&snapshot.history) == Some((cid, id))
+            && let Some(pending) = book.pending.take()
+        {
+            let hold = pending.hold;
+            self.execution
+                .audit_log
+                .record(AuditRecord::now(AuditEvent::NativeTwap {
+                    action: "recovered".into(),
+                    attempt_id: Some(cid.to_string()),
+                    twap_id: Some(id),
+                    instrument_id: hold.order.instrument_id.to_string(),
+                    side: if hold.order.side == OrderSide::Buy {
+                        Side::Buy
+                    } else {
+                        Side::Sell
+                    }
+                    .to_string(),
+                    qty: hold.order.quantity.to_string(),
+                    minutes: hold.minutes,
+                    randomize: hold.randomize,
+                    reduce_only: hold.order.reduce_only,
+                }));
+            book.live.insert(id, hold);
         }
-        // Absence from a bounded history is never proof of cancellation.
-        for row in snapshot.history.into_iter().filter(|t| !t.is_active()) {
-            if let Some((cid, _)) = book.live.remove(&row.twap_id) {
-                self.execution.risk_gate.release(&cid);
+        for row in snapshot.history {
+            let id = row.twap_id;
+            if book.terminal.contains_key(&id) {
+                continue;
             }
+            if !row.is_active() {
+                if let Some(hold) = book.live.remove(&id) {
+                    self.execution
+                        .risk_gate
+                        .release(&hold.order.client_order_id);
+                }
+                book.terminal.insert(id, row.started_at_ms);
+                continue;
+            }
+            if let Some(hold) = book.live.get_mut(&id) {
+                hold.last = Some(row);
+            } else if let Some(order) = snapshot.restored.remove(&id) {
+                book.live.insert(
+                    id,
+                    TwapHold {
+                        order,
+                        coin: row.coin.clone(),
+                        minutes: row.minutes,
+                        randomize: row.randomize,
+                        last: Some(row),
+                    },
+                );
+            }
+        }
+        // Re-key by the original attempt, including after a cold projection
+        // rebuild. Re-inserting an existing CID replaces its entry atomically.
+        for hold in book
+            .live
+            .values()
+            .chain(book.pending.iter().map(|p| &p.hold))
+        {
+            self.execution
+                .risk_gate
+                .restore_native_reservation(&hold.order);
         }
     }
 }
@@ -665,15 +873,297 @@ mod tests {
         guard.admit(&[proposed(q, request).unwrap()]).unwrap();
     }
 
+    fn pending(id: InstrumentId) -> PendingTwap {
+        let request = VenueTwapRequest {
+            side: OrderSide::Buy,
+            quantity: Decimal::new(2, 3),
+            minutes: 5,
+            randomize: false,
+            reduce_only: false,
+        };
+        PendingTwap {
+            hold: TwapHold {
+                order: proposed(quote(id), request).unwrap(),
+                coin: "BTC".into(),
+                minutes: request.minutes,
+                randomize: request.randomize,
+                last: None,
+            },
+            before: HashSet::from([7]),
+            submitted_ms: 1000,
+            unknown_ms: None,
+            cancel_on_ack: false,
+        }
+    }
+
+    fn active(id: u64) -> VenueTwap {
+        VenueTwap {
+            twap_id: id,
+            coin: "BTC".into(),
+            side: OrderSide::Buy,
+            quantity: Decimal::new(2, 3),
+            executed_quantity: Decimal::ZERO,
+            executed_notional: Decimal::ZERO,
+            reduce_only: false,
+            minutes: 5,
+            randomize: false,
+            started_at_ms: 1050,
+            updated_at_ms: 1000,
+            status: "activated".into(),
+        }
+    }
+
+    fn paper() -> crate::live_host::LiveNodeHost {
+        crate::live_host::LiveNodeHost::build_paper(
+            nautilus_model::identifiers::TraderId::from("TRADER-TWAP"),
+            HyperliquidAdapter::venue_id(),
+            nautilus_model::types::Money::from("100000 USDC"),
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unknown_ack_reuses_original_reservation_until_verified_terminal_snapshot() {
+        let _lock = crate::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(tokio::task::LocalSet::new().run_until(async {
+            let host = paper();
+            let ctx = &host.ctx;
+            let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let gate = ctx.risk_gate();
+            let verify = |n: u32| {
+                let status = gate.status();
+                assert_eq!(status.total_open_notional, Decimal::from(103 * n));
+                assert_eq!(status.open_orders_count as u32, n);
+            };
+            for (n, status) in [(8, "terminated"), (9, "finished")] {
+                let mut attempt = pending(id);
+                let cid = attempt.hold.order.client_order_id;
+                gate.admit(std::slice::from_ref(&attempt.hold.order))
+                    .unwrap();
+                attempt.unknown_ms = Some(1100);
+                ctx.execution.twaps.borrow_mut().pending = Some(attempt);
+                verify(1);
+                let row = active(n);
+                let staged = ctx.prepare_twap_snapshot(vec![row.clone()]).await.unwrap();
+                assert!(
+                    ctx.twap_in_flight(),
+                    "discarding a failed account sync must not consume the attempt"
+                );
+                drop(staged);
+                for _ in 0..3 {
+                    let staged = ctx.prepare_twap_snapshot(vec![row.clone()]).await.unwrap();
+                    gate.sync_account_from_cache(
+                        &ctx.node.cache.borrow(),
+                        &ctx.primary_venue,
+                        &ctx.account_id,
+                    )
+                    .unwrap();
+                    ctx.apply_twap_snapshot(staged);
+                    assert!(!ctx.twap_in_flight());
+                    assert_eq!(
+                        ctx.execution.twaps.borrow().live[&n].order.client_order_id,
+                        cid
+                    );
+                    assert_eq!(ctx.tracked_twap_ids(None), [n]);
+                    verify(1);
+                }
+                ctx.apply_twap_snapshot(ctx.prepare_twap_snapshot(vec![]).await.unwrap());
+                verify(1);
+                let end = VenueTwap {
+                    status: status.into(),
+                    updated_at_ms: 2000,
+                    ..row.clone()
+                };
+                for conflict in [
+                    VenueTwap {
+                        started_at_ms: 1049,
+                        ..end.clone()
+                    },
+                    VenueTwap {
+                        randomize: true,
+                        ..end.clone()
+                    },
+                    VenueTwap {
+                        minutes: 10,
+                        ..end.clone()
+                    },
+                ] {
+                    assert!(ctx.prepare_twap_snapshot(vec![conflict]).await.is_err());
+                    verify(1);
+                }
+                let terminal = ctx.prepare_twap_snapshot(vec![end.clone()]).await.unwrap();
+                assert!(terminal.needs_fresh_positions(2999));
+                verify(1);
+                ctx.apply_twap_snapshot(terminal);
+                verify(0);
+                for replay in [end, row] {
+                    ctx.apply_twap_snapshot(ctx.prepare_twap_snapshot(vec![replay]).await.unwrap());
+                    verify(0);
+                    assert!(ctx.tracked_twap_ids(None).is_empty());
+                }
+            }
+        }));
+    }
+
+    #[test]
+    fn recovery_does_not_merge_distinct_or_ambiguous_requests() {
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let mut book = TwapBook {
+            pending: Some(pending(id)),
+            ..Default::default()
+        };
+        let row = active(8);
+        assert!(book.recovery_binding(std::slice::from_ref(&row)).is_none());
+        book.pending.as_mut().unwrap().unknown_ms = Some(1100);
+        for other in [
+            active(7),
+            VenueTwap {
+                started_at_ms: 999,
+                ..row.clone()
+            },
+            VenueTwap {
+                started_at_ms: 1101,
+                ..row.clone()
+            },
+            VenueTwap {
+                quantity: Decimal::ONE,
+                ..row.clone()
+            },
+            VenueTwap {
+                coin: "ETH".into(),
+                ..row.clone()
+            },
+            VenueTwap {
+                side: OrderSide::Sell,
+                ..row.clone()
+            },
+            VenueTwap {
+                minutes: 10,
+                ..row.clone()
+            },
+            VenueTwap {
+                randomize: true,
+                ..row.clone()
+            },
+            VenueTwap {
+                reduce_only: true,
+                ..row.clone()
+            },
+        ] {
+            assert!(book.recovery_binding(&[other]).is_none());
+        }
+        assert!(book.recovery_binding(&[row.clone(), active(9)]).is_none());
+        assert_eq!(book.recovery_binding(&[row, active(7)]).unwrap().1, 8);
+    }
+
+    fn assert_twap_mark_halt(daily: bool) {
+        use nautilus_common::msgbus;
+        use nautilus_model::{data::MarkPriceUpdate, enums::TradingState};
+        use velo_engine_core::risk_guard::RiskLimitUpdate;
+        let _lock = crate::live_host::LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(tokio::task::LocalSet::new().run_until(async {
+            let host = paper();
+            host.run_hosted(move |ctx| async move {
+                ctx.wait_until_running(Duration::from_secs(5)).await?;
+                let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+                let gate = ctx.risk_gate();
+                // Running can precede the host watcher installing its bus
+                // subscriptions. Wait for that installation, not a fixed delay.
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !gate.has_global_event_sync() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await?;
+                gate.configure(
+                    RiskLimitUpdate {
+                        max_daily_loss: daily.then_some(Decimal::from(100)),
+                        max_drawdown_pct: (!daily).then_some(Decimal::ONE),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+                let t2 = get_atomic_clock_realtime().get_time_ns().as_u64();
+                let t0 = t2 - 2;
+                gate.sync_from_snapshot(&[(id, Decimal::ONE, 50000.into())], &[]);
+                gate.on_equity_at(100000.into(), t0 / 1_000_000);
+                let mark = |value: &str, t: u64| {
+                    msgbus::publish_mark_price(
+                        msgbus::switchboard::get_mark_price_topic(id),
+                        &MarkPriceUpdate::new(id, Price::from(value), t.into(), t.into()),
+                    )
+                };
+                mark("50000", t0);
+                let mut q = quote(id);
+                q.ts_event = t2.into();
+                q.ts_init = t2.into();
+                let request = VenueTwapRequest {
+                    side: OrderSide::Buy,
+                    quantity: Decimal::new(2, 3),
+                    minutes: 5,
+                    randomize: false,
+                    reduce_only: false,
+                };
+                ctx.admit_twap(q, request, &ctx.order_book_freshness(id, Some(q)))
+                    .unwrap();
+                assert_eq!(gate.status().total_open_notional, Decimal::from(103));
+                assert_eq!(
+                    ctx.node.risk_engine.borrow().trading_state(),
+                    TradingState::Active
+                );
+                mark("48000", t2 - 1);
+                let risk = gate.status();
+                assert_eq!(risk.current_equity, Some(98000.into()));
+                assert!(risk.paused);
+                assert!(risk.halt_reason.unwrap().contains(if daily {
+                    "max_daily_loss"
+                } else {
+                    "max_drawdown_pct"
+                }));
+                assert_eq!(
+                    ctx.node.risk_engine.borrow().trading_state(),
+                    TradingState::Reducing
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }));
+    }
+
+    #[test]
+    fn native_twap_admission_does_not_hide_daily_loss() {
+        assert_twap_mark_halt(true);
+    }
+
+    #[test]
+    fn native_twap_admission_does_not_hide_drawdown() {
+        assert_twap_mark_halt(false);
+    }
+
     #[test]
     fn twap_emergency_stop_marks_only_the_matching_inflight_submission() {
         let mut book = TwapBook::default();
         assert!(!book.mark_for_cancel(None));
         let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-        book.pending = Some(PendingTwap {
-            instrument: btc,
-            cancel_on_ack: false,
-        });
+        book.pending = Some(pending(btc));
         assert_eq!(book.unconfirmed_count(), 1);
         assert!(!book.mark_for_cancel(Some(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))));
         assert!(!book.pending.as_ref().unwrap().cancel_on_ack);

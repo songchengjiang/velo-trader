@@ -49,13 +49,13 @@ const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 const VENUE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Default, PartialEq)]
-struct AccountGeneration {
+pub(crate) struct AccountGeneration {
     connection: Option<u64>,
     recovery: Option<u64>,
 }
 
 impl AccountGeneration {
-    fn capture(ctx: &LiveNodeContext) -> Self {
+    pub(crate) fn capture(ctx: &LiveNodeContext) -> Self {
         Self {
             connection: ctx
                 .venue
@@ -70,7 +70,7 @@ impl AccountGeneration {
         }
     }
 
-    fn current(self, ctx: &LiveNodeContext) -> bool {
+    pub(crate) fn current(self, ctx: &LiveNodeContext) -> bool {
         self == Self::capture(ctx) && ctx.require_current_account().is_ok()
     }
 }
@@ -791,6 +791,7 @@ async fn run_kill_switch_inner(
                 qty,
                 owner,
                 position_id,
+                ..
             } = target;
             let (inst_id, side_s) = (inst.id(), format!("{side:?}").to_lowercase());
             match submit_reduce_only_close(ctx, &inst, side, qty, owner, position_id) {
@@ -1001,12 +1002,13 @@ async fn run_kill_switch_inner(
     Ok(report)
 }
 
-struct CloseTarget {
-    inst: InstrumentAny,
-    side: OrderSide,
-    qty: Decimal,
-    owner: StrategyId,
-    position_id: PositionId,
+pub(crate) struct CloseTarget {
+    pub(crate) inst: InstrumentAny,
+    pub(crate) side: OrderSide,
+    pub(crate) qty: Decimal,
+    pub(crate) owner: StrategyId,
+    pub(crate) position_id: PositionId,
+    pub(crate) opening_order_id: ClientOrderId,
 }
 
 impl CloseTarget {
@@ -1021,12 +1023,13 @@ impl CloseTarget {
 }
 
 // A failed live read can never yield executable targets from Cache. The same
-// account-wide read proves both the absence of resting orders and the net size.
-async fn read_close_snapshot(
+// account-wide read also verifies cancellations for an emergency sweep only.
+pub(crate) async fn read_close_snapshot(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
     generation: AccountGeneration,
     deadline: Instant,
+    require_cancelled: bool,
 ) -> Result<Option<HashMap<InstrumentId, Decimal>>, String> {
     if !generation.current(ctx) {
         return Err(STALE_ACCOUNT.into());
@@ -1060,10 +1063,10 @@ async fn read_close_snapshot(
     {
         return Err("venue_positions_incomplete: invalid account snapshot".into());
     }
-    if mass
-        .order_reports()
-        .values()
-        .any(|row| scope.is_none_or(|s| s == row.instrument_id) && !row.order_status.is_closed())
+    if require_cancelled
+        && mass.order_reports().values().any(|row| {
+            scope.is_none_or(|s| s == row.instrument_id) && !row.order_status.is_closed()
+        })
     {
         return Err("unconfirmed venue cancellation".into());
     }
@@ -1081,6 +1084,43 @@ async fn read_close_snapshot(
     Ok(Some(net))
 }
 
+// A reconstructed trade may route to the manual desk without being owned
+// by it. Prove every opening/fill against local orders before spending net.
+pub(crate) fn allocate_close_target(
+    cache: &nautilus_common::cache::Cache,
+    p: &nautilus_model::position::Position,
+    remaining: &mut Decimal,
+) -> Result<CloseTarget, String> {
+    let signed = p.signed_decimal_qty();
+    if !velo_engine_core::risk_guard::verified_position_owner(cache, p)
+        || signed.is_zero()
+        || signed.is_sign_positive() != remaining.is_sign_positive()
+        || signed.abs() > remaining.abs()
+    {
+        return Err(format!(
+            "unverified position owner or quantity on {}",
+            p.instrument_id
+        ));
+    }
+    let inst = cache
+        .instrument(&p.instrument_id)
+        .cloned()
+        .ok_or_else(|| format!("missing instrument {}", p.instrument_id))?;
+    *remaining -= signed;
+    Ok(CloseTarget {
+        inst,
+        side: if signed.is_sign_positive() {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        },
+        qty: signed.abs(),
+        owner: p.strategy_id,
+        position_id: p.id,
+        opening_order_id: p.opening_order_id,
+    })
+}
+
 async fn collect_close_targets(
     ctx: &LiveNodeContext,
     scope: Option<InstrumentId>,
@@ -1089,7 +1129,7 @@ async fn collect_close_targets(
     failures: &mut Vec<String>,
     residuals: &mut Vec<NukeResidualPosition>,
 ) -> Vec<CloseTarget> {
-    let venue = match read_close_snapshot(ctx, scope, generation, deadline).await {
+    let venue = match read_close_snapshot(ctx, scope, generation, deadline, true).await {
         Ok(snapshot) => snapshot,
         Err(reason) => {
             failures.push(reason);
@@ -1113,39 +1153,11 @@ async fn collect_close_targets(
     });
     let mut targets = Vec::new();
     for p in positions {
-        let signed = p.signed_decimal_qty();
         let remaining = net.entry(p.instrument_id).or_default();
-        // Nautilus can assign reconstructed trades to the manual desk. That
-        // routing claim doesn't prove the desk (or a TS strategy) opened them.
-        let owned = velo_engine_core::risk_guard::verified_position_owner(&cache, &p);
-        if p.strategy_id.is_external()
-            || !owned
-            || signed.is_zero()
-            || signed.is_sign_positive() != remaining.is_sign_positive()
-            || signed.abs() > remaining.abs()
-        {
-            failures.push(format!(
-                "unverified position owner or quantity on {}",
-                p.instrument_id
-            ));
-            continue;
+        match allocate_close_target(&cache, &p, remaining) {
+            Ok(target) => targets.push(target),
+            Err(reason) => failures.push(reason),
         }
-        let Some(inst) = cache.instrument(&p.instrument_id).cloned() else {
-            failures.push(format!("missing instrument {}", p.instrument_id));
-            continue;
-        };
-        *remaining -= signed;
-        targets.push(CloseTarget {
-            inst,
-            side: if signed.is_sign_positive() {
-                OrderSide::Buy
-            } else {
-                OrderSide::Sell
-            },
-            qty: signed.abs(),
-            owner: p.strategy_id,
-            position_id: p.id,
-        });
     }
     for (id, signed) in net.into_iter().filter(|(_, q)| !q.is_zero()) {
         failures.push(format!("unattributed venue position on {id}"));
