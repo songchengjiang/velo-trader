@@ -11,24 +11,12 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use velo_command::protocol::{CommandError, RecoveryState, RecoveryStatus, RiskStatus};
-use velo_engine_core::risk_guard::PreparedResume;
+use velo_engine_core::risk_guard::{PreparedResume, ResumeEpoch};
 use velo_venues::HyperliquidAdapter;
 
 use crate::{manual_desk::MANUAL_DESK_STRATEGY_ID, risk_guard::VeloRiskGuard};
 
 use super::LiveNodeContext;
-
-// Dropping a command future does not cancel its blocking task. Keep ownership
-// of rollback across the handoff, including a dropped JoinHandle.
-struct PendingResume(Option<PreparedResume>);
-
-impl Drop for PendingResume {
-    fn drop(&mut self) {
-        if let Some(staged) = self.0.take() {
-            tokio::task::spawn_blocking(move || staged.rollback());
-        }
-    }
-}
 
 fn persistence_error(error: tokio::task::JoinError) -> CommandError {
     CommandError::new(
@@ -67,49 +55,82 @@ impl LiveNodeContext {
         Ok(())
     }
 
-    pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
-        let gate = self.execution.risk_gate.clone();
-        if paused {
-            gate.set_paused_in_memory(true, Some(&self.node.risk_engine));
-            return tokio::task::spawn_blocking(move || gate.set_paused(true, None))
-                .await
-                .map_err(persistence_error)?;
-        }
-        let result = self.resume_trading(gate).await;
-        if result.is_err()
-            && (self.execution.risk_gate.is_paused() || self.execution.nuke_state.blocks_opening())
+    fn sync_current_trading_state(&self) {
+        // A late receipt may belong to a previous command. Never project the
+        // requested state or release a report latch from a receipt.
+        let state = if self.execution.risk_gate.is_paused()
+            || self.execution.nuke_state.blocks_opening()
+            || self.execution.risk_gate.reconcile_blocking()
+            || self.require_current_account().is_err()
         {
-            self.node
-                .risk_engine
-                .borrow_mut()
-                .set_trading_state(TradingState::Reducing);
+            TradingState::Reducing
+        } else {
+            TradingState::Active
+        };
+        let mut engine = self.node.risk_engine.borrow_mut();
+        if engine.trading_state() != state {
+            engine.set_trading_state(state);
         }
+    }
+
+    pub async fn set_risk_paused_async(&self, paused: bool) -> Result<RiskStatus, CommandError> {
+        let result = if paused {
+            self.halt_trading().await
+        } else {
+            self.resume_trading().await
+        };
+        self.sync_current_trading_state();
         result
     }
 
-    async fn resume_trading(&self, gate: VeloRiskGuard) -> Result<RiskStatus, CommandError> {
+    async fn halt_trading(&self) -> Result<RiskStatus, CommandError> {
+        let halt = self
+            .execution
+            .risk_gate
+            .begin_halt(Some(&self.node.risk_engine));
+        #[cfg(test)]
+        let mut hook = super::tests::resume_races::take_hook();
+        #[cfg(test)]
+        let sync_hook = hook.take_if(|h| h.before_sync());
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(h) = hook {
+                return h.run_blocked(|| halt.persist());
+            }
+            halt.persist()
+        })
+        .await
+        .map_err(persistence_error)?;
+        #[cfg(test)]
+        if let Some(h) = sync_hook {
+            h.wait().await;
+        }
+        result.map(|_| self.execution.risk_gate.status())
+    }
+
+    async fn resume_trading(&self) -> Result<RiskStatus, CommandError> {
         // No yield between sampling, account checks and accepting the command.
-        let expected = gate.resume_epoch();
+        let gate = self.execution.risk_gate.clone();
+        let expected = gate.resume_epoch()?;
         self.check_resume()?;
         #[cfg(test)]
         let mut hook = super::tests::resume_races::take_hook();
         #[cfg(test)]
         let sync_hook = hook.take_if(|h| h.before_sync());
-        let mut pending = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let publish_hook = hook.take_if(|h| h.before_publish());
+        let mut staged = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(h) = hook.take_if(|h| h.before_persist()) {
-                h.block();
+                h.run_blocked(|| ());
             }
             let staged = gate.prepare_resume(expected)?;
             #[cfg(test)]
             if let Some(h) = hook {
-                h.block();
+                h.run_blocked(|| ());
             }
-            if let Err(error) = staged.verify() {
-                staged.rollback()?;
-                return Err(error);
-            }
-            Ok(PendingResume(Some(staged)))
+            staged.verify()?;
+            Ok::<_, CommandError>(staged)
         })
         .await
         .map_err(persistence_error)??;
@@ -118,36 +139,60 @@ impl LiveNodeContext {
             h.wait().await;
         }
 
-        // Commit on the LocalSet. There is no await between the final checks,
-        // opening the gates, publishing Active and retiring the report latch.
-        let mut staged = pending.0.take().unwrap();
-        let status = match self.check_resume().and_then(|()| staged.commit()) {
-            Ok(status) => status,
-            Err(error) => {
-                tokio::task::spawn_blocking(move || staged.rollback())
-                    .await
-                    .map_err(persistence_error)??;
-                return Err(error);
+        self.check_resume()?;
+        staged.commit()?;
+        // Before commit, cancellation just drops the staged state. Afterwards
+        // the node owns publication and its LocalSet acknowledgement, even if
+        // the IPC client disconnects. Never hold a slow lock on this thread.
+        let ctx = self.clone();
+        let status = tokio::task::spawn_local(async move {
+            #[cfg(test)]
+            let done = match publish_hook {
+                Some(h) => Some(h.wait().await),
+                None => None,
+            };
+            let result = ctx.publish_resume(staged, expected).await;
+            ctx.sync_current_trading_state();
+            #[cfg(test)]
+            if let Some(done) = done {
+                let _ = done.send(());
             }
-        };
-        if status.paused
-            || !self.execution.risk_gate.resume_is_current(expected)
-            || self.is_nuke_in_progress()
-            || self.execution.nuke_state.blocks_resume()
-        {
-            self.node
-                .risk_engine
-                .borrow_mut()
-                .set_trading_state(TradingState::Reducing);
+            result
+        })
+        .await
+        .map_err(persistence_error)??;
+        if !self.execution.risk_gate.resume_is_current(expected) {
             return Err(CommandError::new(
                 "resume_superseded",
                 "Trading was paused again during resume",
             ));
         }
-        self.node
-            .risk_engine
-            .borrow_mut()
-            .set_trading_state(TradingState::Active);
+        Ok(status)
+    }
+
+    async fn publish_resume(
+        &self,
+        mut staged: PreparedResume,
+        expected: ResumeEpoch,
+    ) -> Result<RiskStatus, CommandError> {
+        let staged = tokio::task::spawn_blocking(move || {
+            staged.publish()?;
+            Ok::<_, CommandError>(staged)
+        })
+        .await
+        .map_err(persistence_error)??;
+        self.check_resume()?;
+        let status = staged.finish()?;
+        if status.paused
+            || !self.execution.risk_gate.resume_is_current(expected)
+            || self.is_nuke_in_progress()
+            || self.execution.nuke_state.blocks_resume()
+        {
+            return Err(CommandError::new(
+                "resume_superseded",
+                "Trading was paused again during resume",
+            ));
+        }
         self.execution.nuke_state.sync_latched_flag(false);
         Ok(status)
     }

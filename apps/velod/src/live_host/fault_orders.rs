@@ -11,7 +11,11 @@ use nautilus_model::{
     identifiers::{ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
     orders::Order,
 };
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    time::Duration,
+};
 use tokio::{sync::Notify, time::Instant};
 use velo_command::protocol::CommandError;
 use velo_storage::{AuditEvent, AuditRecord};
@@ -26,8 +30,7 @@ const WINDOW: Duration = Duration::from_millis(100);
 pub(super) struct FaultOrders {
     sweeps: HashMap<StrategyId, Sweep>,
     wake: Rc<Notify>,
-    budget: usize,
-    refill: Option<Instant>,
+    sent_at: VecDeque<Instant>,
 }
 
 struct Sweep {
@@ -52,8 +55,15 @@ impl FaultOrders {
         self.sweeps.values().map(|s| s.targets.len()).sum()
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        let refill = self.refill.filter(|_| self.budget == 0);
+    fn available(&mut self, now: Instant) -> usize {
+        while self.sent_at.front().is_some_and(|&at| at + WINDOW <= now) {
+            self.sent_at.pop_front();
+        }
+        BURST - self.sent_at.len()
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        let refill = (self.sent_at.len() == BURST).then(|| self.sent_at[0] + WINDOW);
         self.sweeps
             .values()
             .filter_map(|s| {
@@ -247,11 +257,7 @@ impl LiveNodeContext {
             return;
         }
         let now = Instant::now();
-        if pending.refill.is_none_or(|at| at <= now) {
-            pending.budget = BURST;
-            pending.refill = Some(now + WINDOW);
-        }
-        let mut budget = pending.budget;
+        let budget = pending.available(now);
         let mut sends = Vec::new();
         let cache = self.node.cache.borrow();
         pending.sweeps.retain(|&id, sweep| {
@@ -280,13 +286,8 @@ impl LiveNodeContext {
                 if reconciled || target.sent != Some(vid) {
                     target.due = Some(now);
                 }
-                if budget > 0 && target.due.is_some_and(|at| at <= now) {
-                    budget -= 1;
-                    let command = UUID4::new();
-                    target.due = None;
-                    target.sent = Some(vid);
-                    target.command = Some(command);
-                    sends.push((id, sweep.generation, target.instrument, cid, vid, command));
+                if sends.len() < budget && target.due.is_some_and(|at| at <= now) {
+                    sends.push((id, sweep.generation, target.instrument, cid, vid));
                 }
                 true
             });
@@ -309,39 +310,47 @@ impl LiveNodeContext {
             }
             true
         });
-        pending.budget = budget;
         pending.wake.notify_one();
         drop(cache);
         drop(pending);
-        for (id, generation, inst, cid, vid, command) in sends {
-            // A synchronous bus callback from an earlier send can retire a sweep.
-            if self
-                .execution
-                .fault_orders
-                .borrow()
-                .sweeps
-                .get(&id)
-                .filter(|s| s.generation == generation)
-                .and_then(|s| s.targets.get(&cid))
-                .and_then(|t| t.command)
-                != Some(command)
-            {
-                continue;
+        for (id, generation, inst, cid, vid) in sends {
+            let command = UUID4::new();
+            let cancel = CancelOrder::new(
+                self.trader_id,
+                None,
+                id,
+                inst,
+                cid,
+                Some(vid),
+                command,
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+                None,
+            );
+            // A synchronous bus callback can retire a sweep, consume another
+            // slot or reschedule this target. Charge only actual dispatches.
+            let mut pending = self.execution.fault_orders.borrow_mut();
+            let now = Instant::now();
+            if pending.available(now) == 0 {
+                break;
             }
+            let Some(target) = pending
+                .sweeps
+                .get_mut(&id)
+                .filter(|s| s.generation == generation)
+                .and_then(|s| s.targets.get_mut(&cid))
+                .filter(|t| t.due.is_some_and(|at| at <= now))
+            else {
+                continue;
+            };
+            target.due = None;
+            target.sent = Some(vid);
+            target.command = Some(command);
+            pending.sent_at.push_back(Instant::now());
+            drop(pending);
             msgbus::send_trading_command(
                 MessagingSwitchboard::exec_engine_queue_execute(),
-                TradingCommand::CancelOrder(CancelOrder::new(
-                    self.trader_id,
-                    None,
-                    id,
-                    inst,
-                    cid,
-                    Some(vid),
-                    command,
-                    get_atomic_clock_realtime().get_time_ns(),
-                    None,
-                    None,
-                )),
+                TradingCommand::CancelOrder(cancel),
             );
         }
     }

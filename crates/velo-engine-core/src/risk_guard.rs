@@ -48,7 +48,7 @@ use projection::ExposureView;
 use rate_limits::RateLimits;
 use reserve::OpenOrderReserve;
 
-pub use controls::{PreparedResume, ResumeEpoch, RiskLimitUpdate};
+pub use controls::{PendingHalt, PreparedResume, ResumeEpoch, RiskLimitUpdate};
 pub use policy::{
     OpeningPriceCheck, OrderBookFreshness, extract_opening_price_checks, quote_budget_remaining,
 };
@@ -120,6 +120,7 @@ struct GateInner {
     shutting_down: bool,
     session_paused: bool,
     emergency_latched: bool,
+    pending_halts: usize,
     resume_pending: bool,
     config: PersistedRiskConfig,
     ledger: ExposureView,
@@ -157,6 +158,7 @@ impl GateInner {
         self.config.paused
             || self.session_paused
             || self.emergency_latched
+            || self.pending_halts != 0
             || self.resume_pending
             || self.breach.is_some()
             || self.persistence_error.is_some()
@@ -181,6 +183,7 @@ impl GateInner {
             shutting_down: false,
             session_paused: false,
             emergency_latched: false,
+            pending_halts: 0,
             resume_pending: false,
             config,
             ledger: ExposureView::default(),
@@ -271,7 +274,8 @@ impl VeloRiskGuard {
         store: Arc<RiskConfigStore>,
         audit: Option<Arc<AuditLog>>,
     ) -> anyhow::Result<Self> {
-        let mut inner = GateInner::from_config(store.load()?).map_err(anyhow::Error::msg)?;
+        let config = controls::load_operator_config(&store)?;
+        let mut inner = GateInner::from_config(config).map_err(anyhow::Error::msg)?;
         inner.restore_checkpoint(&store)?;
         let inner = Arc::new(Mutex::new(inner));
         let signals = Arc::new(GateSignals::default());

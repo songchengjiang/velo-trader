@@ -107,7 +107,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn finish(&self, cid: ClientOrderId, vid: VenueOrderId, notify: bool) {
+    fn finish(&self, cid: ClientOrderId, vid: VenueOrderId, notify: bool) -> OrderEventAny {
         let now = get_atomic_clock_realtime().get_time_ns();
         let event = OrderEventAny::Canceled(OrderCanceled::new(
             self.ctx.trader_id,
@@ -131,6 +131,7 @@ impl Fixture {
         if notify {
             self.ctx.observe_fault_order(&event);
         }
+        event
     }
 
     fn rejection(&self, denied: bool) -> OrderEventAny {
@@ -195,6 +196,115 @@ async fn advance(ms: u64) {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(ms)).await;
     tokio::task::yield_now().await;
+}
+
+#[test]
+fn bus_causation_matches_only_the_current_cancel_and_retries_until_confirmed() {
+    run_test(async |f| {
+        let _subscriptions = lifecycle::subscribe_order_events_for_test(&f.ctx);
+        let _monitor = WatcherGuard::new(tokio::task::spawn_local(
+            f.ctx.clone().monitor_fault_orders(),
+        ));
+        let topic = msgbus::switchboard::get_event_order_topic(f.id);
+        let reject = |denied, cause| {
+            let mut event = f.rejection(denied);
+            match &mut event {
+                OrderEventAny::CancelRejected(e) => e.causation_id = Some(cause),
+                OrderEventAny::CancelDenied(e) => e.causation_id = Some(cause),
+                _ => unreachable!(),
+            }
+            msgbus::publish_order_event(topic, &event);
+        };
+        assert_eq!(f.ctx.cancel_strategy_orders_on_fault(f.id, 7), 1);
+        f.assert_count(1);
+        let first = f.sent.borrow()[0].command_id;
+        reject(false, UUID4::new());
+        advance(101).await;
+        f.assert_count(1);
+        reject(false, first);
+        advance(99).await;
+        f.assert_count(1);
+        advance(1).await;
+        f.assert_count(2);
+        f.assert_pending(1);
+        let second = f.sent.borrow()[1].command_id;
+        assert_ne!(second, first);
+        reject(true, first);
+        advance(201).await;
+        f.assert_count(2);
+        reject(true, second);
+        reject(true, second);
+        advance(199).await;
+        f.assert_count(2);
+        advance(1).await;
+        f.assert_count(3);
+        f.assert_pending(1);
+        let canceled = f.finish(f.cid, f.vid, false);
+        msgbus::publish_order_event(topic, &canceled);
+        f.assert_pending(0);
+        reject(false, f.sent.borrow()[2].command_id);
+        advance(500).await;
+        f.assert_count(3);
+    });
+}
+
+#[test]
+fn sliding_window_shares_eight_slots_across_late_ack_retry_and_reconnect() {
+    run_test(async |f| {
+        let _subscriptions = lifecycle::subscribe_order_events_for_test(&f.ctx);
+        let _monitor = WatcherGuard::new(tokio::task::spawn_local(
+            f.ctx.clone().monitor_fault_orders(),
+        ));
+        let topic = msgbus::switchboard::get_event_order_topic(f.id);
+        let mut late = Vec::new();
+        for n in 1..=7 {
+            let cid = ClientOrderId::from(format!("O-LATE-{n}").as_str());
+            submit_pending_fixture(&f.ctx, &f.inst, f.id, cid);
+            let now = get_atomic_clock_realtime().get_time_ns();
+            late.push(OrderEventAny::Accepted(OrderAccepted::new(
+                f.ctx.trader_id,
+                f.id,
+                f.inst.id(),
+                cid,
+                VenueOrderId::from((800 + n).to_string().as_str()),
+                f.ctx.account_id,
+                UUID4::new(),
+                now,
+                now,
+                false,
+            )));
+        }
+        let start = Instant::now();
+        assert_eq!(f.ctx.cancel_strategy_orders_on_fault(f.id, 7), 8);
+        f.assert_count(1);
+        msgbus::publish_order_event(topic, &f.rejection(false));
+        advance(99).await;
+        for event in late {
+            f.ctx.node.cache.borrow_mut().update_order(&event).unwrap();
+            msgbus::publish_order_event(topic, &event);
+        }
+        assert_eq!(f.sent.borrow().len(), 8);
+        f.ctx.reconcile_account_recovery().await.unwrap();
+        assert_eq!(f.sent.borrow().len(), 8);
+        let deadline = || f.ctx.execution.fault_orders.borrow().deadline();
+        assert_eq!(deadline(), Some(start + Duration::from_millis(100)));
+        advance(1).await;
+        assert_eq!(f.sent.borrow().len(), 9);
+        assert_eq!(deadline(), Some(start + Duration::from_millis(199)));
+        advance(98).await;
+        assert_eq!(f.sent.borrow().len(), 9);
+        advance(1).await;
+        assert_eq!(f.sent.borrow().len(), 16);
+        assert_eq!(deadline(), Some(start + Duration::from_secs(4)));
+        let mut counts = std::collections::HashMap::new();
+        for cancel in f.sent.borrow().iter() {
+            assert_eq!(cancel.strategy_id, f.id);
+            *counts.entry(cancel.client_order_id).or_insert(0) += 1;
+        }
+        assert_eq!(counts.len(), 8);
+        assert!(counts.values().all(|&n| n == 2));
+        f.assert_pending(8);
+    });
 }
 
 #[test]

@@ -47,6 +47,12 @@ struct RiskSyncGuard(
     TypedHandler<MarkPriceUpdate>,
     TypedHandler<OrderBookDeltas>,
 );
+
+#[cfg(test)]
+pub(super) fn subscribe_order_events_for_test(ctx: &LiveNodeContext) -> impl Sized {
+    subscribe_order_audit_and_equity(ctx)
+}
+
 impl Drop for RiskSyncGuard {
     fn drop(&mut self) {
         msgbus::unsubscribe_quotes(QUOTES.into(), &self.1);

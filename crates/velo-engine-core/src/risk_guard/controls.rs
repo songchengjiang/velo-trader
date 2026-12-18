@@ -61,6 +61,9 @@ impl GateInner {
         if self.resume_epoch() != expected {
             return Err(rerr("resume_superseded", "A newer halt superseded resume"));
         }
+        if self.pending_halts != 0 {
+            return Err(halt_pending());
+        }
         if let Some(err) = &self.persistence_error {
             return Err(err.clone());
         }
@@ -77,28 +80,74 @@ impl GateInner {
     }
 }
 
-/// Disk has been staged but no opening permission has been granted. The host
-/// must either commit on the command thread or roll back on a blocking thread.
+fn halt_pending() -> CommandError {
+    rerr("halt_pending", "An accepted halt is still being persisted")
+}
+
+// The operator pause belongs to the environment. Never key this marker by the
+// wallet-specific checkpoint path. Even an unreadable marker is a veto.
+fn resume_marker(store: &RiskConfigStore) -> std::path::PathBuf {
+    store.path().with_extension("resume-pending")
+}
+
+pub(super) fn load_operator_config(store: &RiskConfigStore) -> anyhow::Result<PersistedRiskConfig> {
+    let mut config = store.load()?;
+    if resume_marker(store).try_exists()? && !config.paused {
+        config.paused = true;
+        store.save(&config)?;
+    }
+    Ok(config)
+}
+
+/// Acquired on the command thread, owned by the blocking job until the halt
+/// finishes. Disconnecting the client cannot release the fence early.
+#[must_use]
+pub struct PendingHalt(VeloRiskGuard);
+
+impl PendingHalt {
+    pub fn persist(self) -> Result<RiskStatus, CommandError> {
+        self.0.mutate_config(None, false, true, None, |c| {
+            c.paused = true;
+            Ok(())
+        })
+    }
+}
+
+impl Drop for PendingHalt {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().pending_halts -= 1;
+    }
+}
+
+#[derive(PartialEq)]
+enum ResumePhase {
+    Staged,
+    Committed,
+    Published,
+    Finished,
+}
+
+/// Only a committed operator decision can publish a new configuration.
+/// The separate session and opening latches stay closed through publication.
 #[must_use]
 pub struct PreparedResume {
     gate: VeloRiskGuard,
     expected: ResumeEpoch,
     previous_breach: Option<CommandError>,
-    restore_config: bool,
-    committed: bool,
+    operator_paused: bool,
+    phase: ResumePhase,
 }
 
 impl PreparedResume {
-    /// Last blocking step. A halt during save or checkpoint must win.
     pub fn verify(&self) -> Result<(), CommandError> {
         self.gate.sync_checkpoint()?;
         self.gate.inner.lock().unwrap().check_resume(self.expected)
     }
 
-    /// No disk I/O. This is the only point that can release the emergency latch.
-    pub fn commit(&mut self) -> Result<RiskStatus, CommandError> {
+    /// Commit the operator decision on the command thread, without disk I/O.
+    pub fn commit(&mut self) -> Result<(), CommandError> {
         let mut inner = self.gate.inner.lock().unwrap();
-        if self.committed || !inner.resume_pending {
+        if self.phase != ResumePhase::Staged || !inner.resume_pending {
             return Err(rerr("resume_superseded", "Resume is no longer pending"));
         }
         inner.check_resume(self.expected)?;
@@ -106,50 +155,106 @@ impl PreparedResume {
             return Err(breach.clone());
         }
         inner.config.paused = false;
+        self.phase = ResumePhase::Committed;
+        self.gate.publish_change();
+        Ok(())
+    }
+
+    /// Blocking worker only. Serialize against *every* config writer. A newer
+    /// halt either invalidates this decision or persists after this writer.
+    pub fn publish(&mut self) -> Result<(), CommandError> {
+        self.publish_with(|| {})
+    }
+
+    fn publish_with(&mut self, after_write: impl FnOnce()) -> Result<(), CommandError> {
+        let gate = &self.gate;
+        let _persist = gate.persist_lock.lock().unwrap();
+        if self.phase != ResumePhase::Committed {
+            return Err(rerr("resume_superseded", "Resume was not committed"));
+        }
+        let mut config = {
+            let inner = gate.inner.lock().unwrap();
+            inner.check_resume(self.expected)?;
+            inner.config.clone()
+        };
+        if self.operator_paused
+            && let Some(store) = gate.live_store()
+        {
+            // The durable veto remains until both the config write and the
+            // final epoch check succeed. This check orders publication against
+            // a subsequent session-only nuke, without locking across file I/O.
+            let result = gate
+                .save_config(&config)
+                .map(|()| after_write())
+                .and_then(|()| gate.inner.lock().unwrap().check_resume(self.expected))
+                .and_then(|()| {
+                    std::fs::remove_file(resume_marker(store))
+                        .map_err(|e| rerr("risk_persist_failed", e.to_string()))
+                });
+            if let Err(error) = result {
+                // Normalize the JSON for readers. Safety on crash or repair
+                // failure comes from the environment marker, not this write.
+                config.paused = true;
+                if let Err(repair) = gate.save_config(&config) {
+                    gate.audit_breach(&repair, None);
+                    return Err(repair);
+                }
+                return Err(error);
+            }
+        }
+        self.phase = ResumePhase::Published;
+        Ok(())
+    }
+
+    /// The LocalSet alone retires the emergency latch and reopens trading.
+    pub fn finish(mut self) -> Result<RiskStatus, CommandError> {
+        let mut inner = self.gate.inner.lock().unwrap();
+        if self.phase != ResumePhase::Published {
+            return Err(rerr("resume_superseded", "Resume was not published"));
+        }
+        inner.check_resume(self.expected)?;
         inner.session_paused = false;
         inner.emergency_latched = false;
         inner.resume_pending = false;
-        self.committed = true;
+        self.phase = ResumePhase::Finished;
         self.gate.publish_change();
         inner.sync_gates();
         Ok(build_status(&inner, self.gate.audit.as_deref()))
     }
+}
 
-    pub fn rollback(self) -> Result<(), CommandError> {
-        if self.committed {
-            return Ok(());
+impl Drop for PreparedResume {
+    fn drop(&mut self) {
+        if self.phase == ResumePhase::Finished {
+            return;
         }
-        let gate = self.gate;
-        let _persist = gate.persist_lock.lock().unwrap();
-        let restore = if self.restore_config {
-            gate.save_config(&gate.config())
+        // Cancellation needs no filesystem cleanup. An abandoned marker is
+        // conservative and can be retired by the next successful resume.
+        let mut inner = self.gate.inner.lock().unwrap();
+        if self.phase != ResumePhase::Published {
+            inner.config.paused |= self.operator_paused;
         } else {
-            Ok(())
-        };
-        {
-            let mut inner = gate.inner.lock().unwrap();
-            if inner.breach.is_none() {
-                inner.breach = self.previous_breach;
-            }
-            if let Err(err) = &restore {
-                inner.persistence_error = Some(err.clone());
-                inner.invalidate_openings();
-                gate.audit_breach(err, None);
-            }
-            inner.resume_pending = false;
-            inner.sync_gates();
-            gate.publish_change();
+            inner.session_paused = true;
         }
-        restore?;
-        gate.sync_checkpoint()
+        if inner.breach.is_none() && self.previous_breach.is_some() {
+            inner.breach = self.previous_breach.take();
+            self.gate.checkpoint_changed(&mut inner);
+        }
+        inner.resume_pending = false;
+        inner.sync_gates();
+        self.gate.publish_change();
     }
 }
 
 impl VeloRiskGuard {
+    fn live_store(&self) -> Option<&RiskConfigStore> {
+        self.store
+            .as_deref()
+            .filter(|_| self.signals.simulated_time().is_none())
+    }
+
     fn save_config(&self, config: &PersistedRiskConfig) -> Result<(), CommandError> {
-        if let Some(store) = &self.store
-            && self.signals.simulated_time().is_none()
-        {
+        if let Some(store) = self.live_store() {
             store
                 .save(config)
                 .map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
@@ -157,9 +262,27 @@ impl VeloRiskGuard {
         Ok(())
     }
 
-    #[must_use]
-    pub fn resume_epoch(&self) -> ResumeEpoch {
-        self.inner.lock().unwrap().resume_epoch()
+    pub fn resume_epoch(&self) -> Result<ResumeEpoch, CommandError> {
+        let inner = self.inner.lock().unwrap();
+        if inner.pending_halts != 0 {
+            return Err(halt_pending());
+        }
+        Ok(inner.resume_epoch())
+    }
+
+    pub fn begin_halt(&self, engine: Option<&Rc<RefCell<RiskEngine>>>) -> PendingHalt {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.pending_halts += 1;
+            inner.invalidate_openings();
+            inner.session_paused = true;
+            inner.close_opening_gates();
+            self.publish_change();
+        }
+        if let Some(re) = engine {
+            re.borrow_mut().set_trading_state(TradingState::Reducing);
+        }
+        PendingHalt(self.clone())
     }
 
     #[must_use]
@@ -187,8 +310,8 @@ impl VeloRiskGuard {
     }
 
     pub fn prepare_resume(&self, expected: ResumeEpoch) -> Result<PreparedResume, CommandError> {
-        let persist = self.persist_lock.lock().unwrap();
-        let (mut candidate, previous_breach) = {
+        let _persist = self.persist_lock.lock().unwrap();
+        let (config, previous_breach) = {
             let mut inner = self.inner.lock().unwrap();
             inner.check_resume(expected)?;
             if inner.resume_pending {
@@ -206,17 +329,17 @@ impl VeloRiskGuard {
             gate: self.clone(),
             expected,
             previous_breach,
-            restore_config: candidate.paused,
-            committed: false,
+            operator_paused: config.paused,
+            phase: ResumePhase::Staged,
         };
-        // A session-only nuke never changes the operator's on-disk pause.
-        if candidate.paused {
-            candidate.paused = false;
-            if let Err(err) = self.save_config(&candidate) {
-                drop(persist);
-                prepared.rollback()?;
-                return Err(err);
-            }
+        // Stage only a durable pause. The official JSON remains unchanged
+        // until the command thread has committed this exact epoch.
+        if config.paused
+            && let Some(store) = self.live_store()
+        {
+            RiskConfigStore::new(resume_marker(store))
+                .save(&config)
+                .map_err(|e| rerr("risk_persist_failed", e.to_string()))?;
         }
         Ok(prepared)
     }
@@ -264,9 +387,6 @@ impl VeloRiskGuard {
         self.save_config(&candidate)?;
         let status = {
             let mut inner = self.inner.lock().unwrap();
-            if halt {
-                inner.invalidate_openings();
-            }
             inner.invalidate_resumed_strategies(&candidate, resume_strategy);
             // Removed limits also release the run, but cannot resurrect leases
             // issued before the pause.
@@ -348,24 +468,22 @@ impl VeloRiskGuard {
         risk_engine: Option<&Rc<RefCell<RiskEngine>>>,
     ) -> Result<RiskStatus, CommandError> {
         if paused {
-            self.set_paused_in_memory(true, risk_engine);
-            return self.mutate_config(risk_engine, false, true, None, |c| {
-                c.paused = true;
-                Ok(())
-            });
+            return self.begin_halt(risk_engine).persist();
         }
-        let expected = self.resume_epoch();
+        let expected = self.resume_epoch()?;
         if expected.emergency {
             return Err(rerr(
                 "emergency_latched",
                 "Resume through the emergency controller",
             ));
         }
-        let mut prepared = self.prepare_resume(expected)?;
-        let result = prepared.verify().and_then(|()| prepared.commit());
-        if result.is_err() {
-            prepared.rollback()?;
-        }
+        let result = (|| {
+            let mut prepared = self.prepare_resume(expected)?;
+            prepared.verify()?;
+            prepared.commit()?;
+            prepared.publish()?;
+            prepared.finish()
+        })();
         if let Some(re) = risk_engine {
             self.sync_to_risk_engine(re);
         }
@@ -552,6 +670,111 @@ fn build_status(inner: &GateInner, audit: Option<&AuditLog>) -> RiskStatus {
 mod resume_tests {
     use super::*;
 
+    fn paused_gate(dir: &tempfile::TempDir) -> (Arc<RiskConfigStore>, VeloRiskGuard) {
+        let mut store = RiskConfigStore::new(dir.path().join("risk.json"));
+        store.scope_checkpoint("wallet-a").unwrap();
+        let store = Arc::new(store);
+        let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
+        gate.on_equity_update(100.into());
+        gate.set_paused(true, None).unwrap();
+        (store, gate)
+    }
+
+    // Copy the durable image before any Drop, error handling or shutdown can
+    // change it. Each restart gets an independent copy of that same image.
+    fn assert_crash_paused(store: &RiskConfigStore, formal_pause: bool) {
+        assert_eq!(store.load().unwrap().paused, formal_pause);
+        for wallet in ["wallet-a", "clean-wallet"] {
+            let image = tempfile::tempdir().unwrap();
+            let mut recovered = RiskConfigStore::new(image.path().join("risk.json"));
+            recovered.scope_checkpoint(wallet).unwrap();
+            std::fs::copy(store.path(), recovered.path()).unwrap();
+            std::fs::copy(resume_marker(store), resume_marker(&recovered)).unwrap();
+            if wallet == "wallet-a" {
+                std::fs::copy(store.checkpoint_path(), recovered.checkpoint_path()).unwrap();
+            }
+            let recovered = Arc::new(recovered);
+            let gate = VeloRiskGuard::with_store(recovered.clone(), None).unwrap();
+            gate.on_equity_update(100.into());
+            assert!(gate.config().paused && gate.is_paused() && recovered.load().unwrap().paused);
+            assert!(!gate.reconcile_blocking());
+        }
+    }
+
+    #[test]
+    fn crash_before_publication_or_repair_preserves_pause_across_wallets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let mut staged = gate.prepare_resume(gate.resume_epoch().unwrap()).unwrap();
+        staged.verify().unwrap();
+        assert_crash_paused(&store, true);
+        staged.commit().unwrap();
+        assert!(gate.is_paused());
+        assert_crash_paused(&store, true);
+        let result = staged.publish_with(|| {
+            // A new freeze after JSON replacement but before the veto is
+            // retired must invalidate publication even if repair never runs.
+            gate.set_paused_in_memory(true, None);
+            assert_crash_paused(&store, false);
+        });
+        assert_eq!(result.unwrap_err().code, "resume_superseded");
+        drop(staged);
+        assert!(gate.is_paused() && store.load().unwrap().paused);
+        gate.set_paused(false, None).unwrap();
+        assert!(!resume_marker(&store).exists());
+        assert!(!gate.is_paused() && !store.load().unwrap().paused);
+    }
+
+    #[test]
+    fn interrupted_publication_and_repeated_halts_cannot_reorder_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let mut staged = gate.prepare_resume(gate.resume_epoch().unwrap()).unwrap();
+        staged.verify().unwrap();
+        staged.commit().unwrap();
+        let older = gate.begin_halt(None);
+        let newer = gate.begin_halt(None);
+        newer.persist().unwrap();
+        assert_eq!(
+            gate.set_paused(false, None).unwrap_err().code,
+            "halt_pending"
+        );
+        older.persist().unwrap();
+        assert_eq!(staged.publish().unwrap_err().code, "resume_superseded");
+        drop(staged);
+        assert!(gate.config().paused && store.load().unwrap().paused);
+        for pause in [false, true, true, false, true, false] {
+            gate.set_paused(pause, None).unwrap();
+            assert_eq!(gate.is_paused(), pause);
+            assert_eq!(store.load().unwrap().paused, pause);
+        }
+    }
+
+    #[test]
+    fn marker_write_failure_and_publication_failure_leave_openings_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, gate) = paused_gate(&dir);
+        let marker = resume_marker(&store);
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(
+            gate.set_paused(false, None).unwrap_err().code,
+            "risk_persist_failed"
+        );
+        assert!(gate.is_paused() && store.load().unwrap().paused);
+        std::fs::remove_dir(&marker).unwrap();
+        let mut staged = gate.prepare_resume(gate.resume_epoch().unwrap()).unwrap();
+        staged.verify().unwrap();
+        staged.commit().unwrap();
+        // Force replacement and repair to fail, with the durable veto intact.
+        std::fs::remove_file(store.path()).unwrap();
+        std::fs::create_dir(store.path()).unwrap();
+        assert_eq!(staged.publish().unwrap_err().code, "risk_persist_failed");
+        drop(staged);
+        assert!(gate.config().paused && gate.is_paused() && marker.exists());
+        std::fs::remove_dir(store.path()).unwrap();
+        assert!(load_operator_config(&store).unwrap().paused);
+    }
+
     #[test]
     fn renewed_operator_halt_invalidates_staged_resume_even_if_already_paused() {
         let dir = tempfile::tempdir().unwrap();
@@ -559,19 +782,19 @@ mod resume_tests {
         let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
         gate.on_equity_update(100.into());
         gate.set_paused(true, None).unwrap();
-        let mut staged = gate.prepare_resume(gate.resume_epoch()).unwrap();
+        let mut staged = gate.prepare_resume(gate.resume_epoch().unwrap()).unwrap();
         staged.verify().unwrap();
-        assert!(gate.is_paused() && !store.load().unwrap().paused);
+        assert!(gate.is_paused() && store.load().unwrap().paused);
         gate.set_paused(true, None).unwrap();
         assert_eq!(staged.commit().unwrap_err().code, "resume_superseded");
-        staged.rollback().unwrap();
+        drop(staged);
         assert!(gate.is_paused() && store.load().unwrap().paused);
         gate.set_paused(false, None).unwrap();
         assert!(!gate.is_paused() && !store.load().unwrap().paused);
     }
 
     #[test]
-    fn failed_checkpoint_after_config_write_restores_operator_pause() {
+    fn failed_checkpoint_never_publishes_operator_resume() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(RiskConfigStore::new(dir.path().join("risk.json")));
         let gate = VeloRiskGuard::with_store(store.clone(), None).unwrap();
