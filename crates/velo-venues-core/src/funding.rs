@@ -212,6 +212,7 @@ pub struct FundingClock {
     next_ms: Cell<u64>,
     notifications: Vec<(u64, InstrumentId, FundingNotice)>,
     emitted: Cell<usize>,
+    paired_mark: Rc<Cell<bool>>,
     pending: RefCell<Vec<PendingFunding>>,
     failed: Cell<bool>,
     account: Option<AccountId>,
@@ -285,12 +286,12 @@ impl FundingClock {
                 continue;
             }
             if let Some(px) = entry.row.oracle_price
-                && entry.visible_ms < to_ms
+                && (from_ms..to_ms).contains(&entry.visible_ms)
             {
                 notifications.push((entry.visible_ms, id, FundingNotice::Mark(px)));
             }
             if let Some(rate) = entry.row.hourly_rate
-                && entry.rate_visible_ms < to_ms
+                && (from_ms..to_ms).contains(&entry.rate_visible_ms)
             {
                 notifications.push((
                     entry.rate_visible_ms,
@@ -314,12 +315,33 @@ impl FundingClock {
             notifications,
             next_ms: Cell::new(from_ms),
             emitted: Cell::new(0),
+            paired_mark: Rc::default(),
             pending: RefCell::default(),
             failed: Cell::new(false),
             end_ms: if disabled { 0 } else { to_ms },
             total: Cell::new(Decimal::ZERO),
             journal: Rc::default(),
         }
+    }
+
+    /// Boundaries the replay host must visit even when there are no market
+    /// frames (a native bar timer may fire in the middle of such a gap).
+    pub fn replay_boundaries(&self) -> std::collections::BTreeSet<u64> {
+        self.plan
+            .times
+            .iter()
+            .filter_map(|(&(_, venue), &ts)| {
+                (venue == self.venue && (self.next_ms.get()..self.end_ms).contains(&ts))
+                    .then_some(ts)
+            })
+            .chain(self.notifications.iter().map(|&(ts, _, _)| ts))
+            .collect()
+    }
+
+    /// Synchronous publication only. A bridge merges an adjacent mark/rate
+    /// pair into one callback but must never defer a standalone mark.
+    pub fn paired_mark(&self) -> Rc<Cell<bool>> {
+        self.paired_mark.clone()
     }
 
     /// Wake for an official event, a missing-evidence boundary, or expiry.
@@ -368,7 +390,10 @@ impl FundingClock {
                         && let Ok(price) = Price::from_decimal_dp(px, dp)
                     {
                         let topic = msgbus::switchboard::get_mark_price_topic(id);
+                        self.paired_mark.set(matches!(self.notifications.get(self.emitted.get()),
+                            Some((t, instrument, FundingNotice::Rate { .. })) if *t == visible_ms && *instrument == id));
                         msgbus::publish_mark_price(topic, &MarkPriceUpdate::new(id, price, ts, ts));
+                        self.paired_mark.set(false);
                     }
                 }
                 FundingNotice::Rate { rate, event_ms } => {

@@ -158,6 +158,8 @@ fn add_paper_exec_client(
     account_id: AccountId,
     initial_balance: Money,
     funding: Option<(FundingWindow, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    risk_gate: VeloRiskGuard,
+    failure: Rc<RefCell<Option<String>>>,
 ) -> anyhow::Result<LiveNodeBuilder> {
     let sim_venue = HyperliquidAdapter::build_simulated_venue(&SimulatedVenueOptions {
         starting_balances: vec![initial_balance],
@@ -172,6 +174,8 @@ fn add_paper_exec_client(
             account_id,
             sim_venue,
             funding,
+            risk_gate,
+            failure,
         }),
     )
 }
@@ -481,12 +485,15 @@ impl LiveNodeHost {
                 "Paper funding window does not cover startup"
             );
         }
+        let failure = Rc::new(RefCell::new(None));
         builder = add_paper_exec_client(
             builder,
             venue,
             account_id,
             initial_balance,
             funding.map(|w| (w, unsettled.clone())),
+            risk_gate.clone(),
+            failure.clone(),
         )?;
         let mut host = finalize_node(
             builder,
@@ -505,6 +512,7 @@ impl LiveNodeHost {
                 paper_manual_quotes: true,
             },
         )?;
+        host.ctx.execution.last_reconcile_error = failure;
         host.ctx.venue.paper_funding_unsettled = Some(unsettled);
         Ok(host)
     }
@@ -555,6 +563,7 @@ impl LiveNodeHost {
             Duration::from_millis(50),
             fail_connect_error,
         )?;
+        let failure = Rc::new(RefCell::new(None));
         if connect_execution {
             builder = add_paper_exec_client(
                 builder,
@@ -562,9 +571,11 @@ impl LiveNodeHost {
                 account_id,
                 Money::from("100000 USDC"),
                 None,
+                risk_gate.clone(),
+                failure.clone(),
             )?;
         }
-        finalize_node(
+        let mut host = finalize_node(
             builder,
             FinalizeArgs {
                 trader_id,
@@ -580,6 +591,10 @@ impl LiveNodeHost {
                 live_execution_enabled: connect_execution,
                 paper_manual_quotes: false,
             },
-        )
+        )?;
+        if connect_execution {
+            host.ctx.execution.last_reconcile_error = failure;
+        }
+        Ok(host)
     }
 }

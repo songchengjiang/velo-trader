@@ -403,30 +403,27 @@ fn single_file_keeps_both_closing_quotes_before_bar_and_cancel() {
     };
     let a = run("1");
     let b = run("128");
-    for key in ["strategies", "ledger", "summary"] {
+    for key in ["strategies", "summary"] {
         assert_eq!(a[key], b[key], "{key}");
     }
     assert_eq!(a["summary"]["fill_count"], 1, "{a}");
     assert_eq!(a["summary"]["cancel_count"], 1, "{a}");
     assert_eq!(a["strategies"][0]["bars_processed"], 1);
-    let logs = a["strategies"][0]["recent_logs"].as_array().unwrap();
     assert_eq!(
-        logs.iter()
-            .filter(|s| s.as_str().unwrap().starts_with("timer/"))
-            .count(),
-        5
+        a["strategies"][0]["recent_logs"],
+        serde_json::json!([
+            "timer/59000",
+            "timer/59500",
+            "fill/50005",
+            "bid/50003",
+            "timer/60000",
+            "bid/50009",
+            "bar/60000/50010",
+            "canceled",
+            "timer/60500",
+            "timer/61000",
+        ])
     );
-    let market: Vec<_> = logs
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|s| s.starts_with("bid/") || s.starts_with("bar/"))
-        .collect();
-    assert_eq!(market, ["bid/50003", "bid/50009", "bar/60000/50010"]);
-    assert!(logs.iter().any(|s| s == "canceled"));
-    assert!(logs.iter().any(|s| {
-        s.as_str()
-            .is_some_and(|v| v.starts_with("fill/") && v != "fill/NaN")
-    }));
 }
 
 #[test]

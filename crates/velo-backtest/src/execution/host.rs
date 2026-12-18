@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -626,6 +626,41 @@ fn advance_bar_clock(engine: &mut BacktestEngine, end_ms: u64) -> anyhow::Result
     engine.run(Some(edge), Some(edge), None, true)
 }
 
+/// Let native timers strictly preceding a funding boundary run first.
+/// No market row is invented. The entire equal-time group stays together,
+/// after the cash posting and all notifications visible at that instant.
+fn replay_through(
+    engine: &mut BacktestEngine,
+    sampler: &PortfolioSampler,
+    boundaries: &mut BTreeSet<u64>,
+    initial_interval: &mut u64,
+    data: Vec<Data>,
+    through_ms: u64,
+) -> anyhow::Result<()> {
+    let mut data = data.into_iter();
+    while let Some(&ms) = boundaries.first().filter(|&&ms| ms <= through_ms) {
+        boundaries.pop_first();
+        let split = data
+            .as_slice()
+            .partition_point(|d| d.ts_init().as_millis() < ms);
+        if split != 0 {
+            run_chunk(
+                engine,
+                data.by_ref().take(split).collect(),
+                std::mem::take(initial_interval),
+            )?;
+        }
+        advance_bar_clock(engine, ms)?;
+        sampler
+            .funding
+            .advance_backtest(ms, |ts| sampler.begin_timestamp(ts))?;
+    }
+    if data.len() != 0 {
+        run_chunk(engine, data.collect(), std::mem::take(initial_interval))?;
+    }
+    Ok(())
+}
+
 fn run_chunk(
     engine: &mut BacktestEngine,
     data: Vec<Data>,
@@ -728,6 +763,7 @@ fn run_engine_thread(
         source.funding()?,
     );
     let ledger = funding.journal();
+    let mut boundaries = funding.replay_boundaries();
     let bindings: BTreeMap<_, _> = cfg
         .strategies
         .iter()
@@ -809,6 +845,7 @@ fn run_engine_thread(
                 // Native registration consumes the actor even on rejection.
                 // Keep this session alive until we know whether it was mounted.
                 let attaching = session.upgrade().expect("new replay binding");
+                attaching.borrow_mut().paired_mark = equity.funding.paired_mark();
                 match engine.add_strategy(bridge) {
                     Ok(()) => {
                         telemetries.push(strat.telemetry);
@@ -966,10 +1003,13 @@ fn run_engine_thread(
                 run_error = Some(err);
                 break;
             }
-            if let Err(err) = run_chunk(
+            if let Err(err) = replay_through(
                 &mut engine,
+                &equity,
+                &mut boundaries,
+                &mut initial_interval,
                 batch.data,
-                std::mem::take(&mut initial_interval),
+                batch.last_time_ms,
             ) {
                 run_error = Some(err);
                 break;
@@ -987,13 +1027,25 @@ fn run_engine_thread(
     }
 
     was_stopped |= stop_flag.load(Ordering::Acquire);
-    if ran_any_chunk && aggregate_bars && !was_stopped && run_error.is_none() {
-        // A bucket seeded during pre-roll may close in an otherwise idle window.
+    if (ran_any_chunk || !boundaries.is_empty()) && !was_stopped && run_error.is_none() {
+        // Even an entirely tick-free slice may own a delayed notification.
+        // A bucket seeded during pre-roll can also close in an idle window.
         let finish = (|| -> anyhow::Result<()> {
             if total_frames == 0 {
                 open_trading_window(&mounted, window_open)?;
             }
-            advance_bar_clock(&mut engine, cfg.to_ms)?;
+            ran_any_chunk = true;
+            replay_through(
+                &mut engine,
+                &equity,
+                &mut boundaries,
+                &mut initial_interval,
+                Vec::new(),
+                cfg.to_ms.saturating_sub(1),
+            )?;
+            if aggregate_bars {
+                advance_bar_clock(&mut engine, cfg.to_ms)?;
+            }
             check_history()
         })();
         if let Err(err) = finish {

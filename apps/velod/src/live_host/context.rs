@@ -194,9 +194,14 @@ impl LiveNodeContext {
         let state = match self.node.node_handle.state() {
             NodeState::Idle | NodeState::Starting => RecoveryState::Initializing,
             NodeState::Running => {
-                let retry_pending = self.execution.last_reconcile_error.borrow().is_some()
-                    && self.execution.reconcile_lock.try_lock().is_err();
+                let last_error = self.execution.last_reconcile_error.borrow();
+                let retry_pending =
+                    last_error.is_some() && self.execution.reconcile_lock.try_lock().is_err();
+                // A failed Paper consumer cannot be repaired by account reconciliation.
+                let paper_failed =
+                    self.venue.paper_funding_unsettled.is_some() && last_error.is_some();
                 if !dms_blocked
+                    && !paper_failed
                     && self.venue.recovery_ready()
                     && !retry_pending
                     && !self.execution.risk_gate.reconcile_blocking()

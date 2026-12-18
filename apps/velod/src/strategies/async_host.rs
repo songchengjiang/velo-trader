@@ -6,7 +6,7 @@ use std::{
 
 use nautilus_model::{
     data::QuoteTick,
-    identifiers::{InstrumentId, StrategyId},
+    identifiers::{AccountId, InstrumentId, StrategyId, Venue},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
 };
@@ -87,6 +87,42 @@ fn bounded_orders<T>(
         rows.push(row);
     }
     Ok(Value::Array(rows))
+}
+
+fn cached_open_orders(
+    cache: &nautilus_common::cache::Cache,
+    account: AccountId,
+    venue: Venue,
+    scope: Option<InstrumentId>,
+) -> Result<Value, CommandError> {
+    // Only the completely unfiltered view borrows the original hash set.
+    // Filtered views build intersections before a caller can enforce limits.
+    let ids = cache.client_order_ids_open_view(None, None, None, None);
+    if ids.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    if ids.len() > MAX_SCANNED_ORDERS {
+        return Err(error(
+            "strategy_query_limit",
+            "Open orders exceed the 4096 order scan budget",
+        ));
+    }
+    // HashSet iteration visits empty buckets too. Reject a sparse/high-water
+    // index before even requesting its first ID; never rebuild it on LocalSet.
+    if ids.capacity() > (ids.len() * 8).clamp(64, 2 * MAX_SCANNED_ORDERS) {
+        return Err(error(
+            "strategy_query_limit",
+            "Open order index exceeds the sparse bucket scan budget",
+        ));
+    }
+    let orders = ids.iter().filter_map(|id| cache.order_ref(id)).filter(|o| {
+        o.account_id() == Some(account)
+            && o.instrument_id().venue == venue
+            && scope.is_none_or(|id| o.instrument_id() == id)
+    });
+    bounded_orders(orders, |o| {
+        serde_json::to_value(order_to_status_report(&o, account))
+    })
 }
 
 pub(super) struct AsyncHost {
@@ -261,28 +297,7 @@ impl AsyncHost {
         let ctx = self.backend.live_slot()?.ctx;
         ctx.require_current_account()?;
         let cache = ctx.node.cache.borrow();
-        // Count candidates before filtering. A sparse scope must not cause an
-        // arbitrarily long intersection scan inside a single iterator step.
-        let mut ids = cache.iter_client_order_ids_open(None, None, None, None);
-        let orders = ids
-            .by_ref()
-            .take(MAX_SCANNED_ORDERS)
-            .filter_map(|id| cache.order_ref(&id))
-            .filter(|o| {
-                o.account_id() == Some(ctx.account_id)
-                    && o.instrument_id().venue == ctx.primary_venue
-                    && scope.is_none_or(|id| o.instrument_id() == id)
-            });
-        let result = bounded_orders(orders, |o| {
-            serde_json::to_value(order_to_status_report(&o, ctx.account_id))
-        })?;
-        if ids.next().is_some() {
-            return Err(error(
-                "strategy_query_limit",
-                "Open orders exceed the 4096 order scan budget",
-            ));
-        }
-        Ok(result)
+        cached_open_orders(&cache, ctx.account_id, ctx.primary_venue, scope)
     }
 
     fn query_at_version(
@@ -545,6 +560,152 @@ impl TsExecutionDriver for AsyncHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_orders_bound_real_cache_candidates_history_and_sparse_buckets() {
+        use nautilus_common::cache::Cache;
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            enums::{OrderSide, TimeInForce},
+            events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderSubmitted, OrderUpdated},
+            identifiers::{ClientOrderId, TraderId, VenueOrderId},
+            orders::{LimitOrder, OrderAny},
+            types::{Price, Quantity},
+        };
+        let mut cache = Cache::default();
+        let trader = TraderId::from("TEST-001");
+        let sid = StrategyId::from("QUERY-001");
+        let account = AccountId::from("HYPERLIQUID-001");
+        let other = AccountId::from("HYPERLIQUID-002");
+        let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let price = Price::from("50000.0");
+        let qty = Quantity::from("0.01");
+        let ts = UnixNanos::from(42u64);
+        let key = |n: usize| ClientOrderId::from(format!("Q-{n}").as_str());
+        let vid = |n: usize| VenueOrderId::from(format!("V-{n}").as_str());
+        let add = |cache: &mut Cache, n| {
+            let cid = key(n);
+            let order = OrderAny::Limit(LimitOrder::new(
+                trader,
+                sid,
+                id,
+                cid,
+                OrderSide::Buy,
+                qty,
+                price,
+                TimeInForce::Gtc,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                UUID4::new(),
+                ts,
+            ));
+            cache.add_order(order, None, None, false).unwrap();
+            for event in [
+                OrderEventAny::Submitted(OrderSubmitted::new(
+                    trader,
+                    sid,
+                    id,
+                    cid,
+                    account,
+                    UUID4::new(),
+                    ts,
+                    ts,
+                )),
+                OrderEventAny::Accepted(OrderAccepted::new(
+                    trader,
+                    sid,
+                    id,
+                    cid,
+                    vid(n),
+                    account,
+                    UUID4::new(),
+                    ts,
+                    ts,
+                    false,
+                )),
+            ] {
+                cache.update_order(&event).unwrap();
+            }
+        };
+        let cancel = |cache: &mut Cache, n| {
+            cache
+                .update_order(&OrderEventAny::Canceled(OrderCanceled::new(
+                    trader,
+                    sid,
+                    id,
+                    key(n),
+                    UUID4::new(),
+                    ts,
+                    ts,
+                    false,
+                    Some(vid(n)),
+                    Some(account),
+                    None,
+                )))
+                .unwrap();
+        };
+        let query = |cache: &Cache, acct| cached_open_orders(cache, acct, id.venue, Some(id));
+        add(&mut cache, 0);
+        let mut long = cache.order_ref(&key(0)).unwrap().cloned();
+        for n in 1..=10_000u64 {
+            let now = UnixNanos::from(42 + n);
+            long.apply(OrderEventAny::Updated(OrderUpdated::new(
+                trader,
+                sid,
+                id,
+                key(0),
+                qty,
+                UUID4::new(),
+                now,
+                now,
+                false,
+                Some(vid(0)),
+                Some(account),
+                Some(price),
+                None,
+                None,
+                false,
+            )))
+            .unwrap();
+        }
+        cache.replace_order(&long).unwrap();
+        let projected = query(&cache, account).unwrap();
+        assert_eq!(projected.as_array().unwrap().len(), 1);
+        assert_eq!(projected[0]["ts_accepted"], "42");
+        assert_eq!(projected[0]["ts_last"], "10042");
+        for n in 1..MAX_SCANNED_ORDERS {
+            add(&mut cache, n);
+        }
+        assert_eq!(query(&cache, other).unwrap(), serde_json::json!([]));
+        add(&mut cache, MAX_SCANNED_ORDERS);
+        assert!(query(&cache, other).unwrap_err().message.contains("4096"));
+        cancel(&mut cache, MAX_SCANNED_ORDERS);
+        assert_eq!(query(&cache, other).unwrap(), serde_json::json!([]));
+        for n in 1..MAX_SCANNED_ORDERS {
+            cancel(&mut cache, n);
+        }
+        assert!(
+            query(&cache, account)
+                .unwrap_err()
+                .message
+                .contains("sparse")
+        );
+        cancel(&mut cache, 0);
+        assert_eq!(query(&cache, account).unwrap(), serde_json::json!([]));
+    }
 
     #[test]
     fn open_order_limit_stops_before_projecting_the_extra_row() {

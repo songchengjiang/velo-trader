@@ -17,7 +17,7 @@ use nautilus_model::{
 pub use schedule::DispatchDelays;
 use schedule::ScheduledCommand;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     io,
     rc::{Rc, Weak},
@@ -45,7 +45,7 @@ pub struct ReplayDriver {
     pub(crate) frames: QuoteFrames,
     pending_exec_events: Vec<StrategyExecutionEvent>,
     pending_command_rejections: Vec<CommandRejection>,
-    pending_mark_funding: Option<MarkFundingEvent>,
+    pub(crate) paired_mark: Rc<Cell<bool>>,
     warming_up: bool,
     faulted: bool,
 }
@@ -63,7 +63,7 @@ impl ReplayDriver {
             frames: QuoteFrames::default(),
             pending_exec_events: Vec::new(),
             pending_command_rejections: Vec::new(),
-            pending_mark_funding: None,
+            paired_mark: Rc::default(),
             warming_up: false,
             faulted: false,
         }
@@ -102,12 +102,6 @@ impl ReplayDriver {
             Some(ts_ns / 1_000_000)
         } else {
             None
-        }
-    }
-
-    fn flush_marks(&mut self, ctx: &DriverContext<'_>) {
-        if let Some(ev) = self.pending_mark_funding.take() {
-            self.mark(ctx, ev);
         }
     }
 
@@ -268,7 +262,6 @@ impl ReplayDriver {
                 };
                 let has_pending = !self.pending_exec_events.is_empty()
                     || !self.pending_command_rejections.is_empty();
-                self.flush_marks(ctx);
                 if !inputs.book_deltas
                     && !inputs.quotes
                     && !has_pending
@@ -298,7 +291,6 @@ impl ReplayDriver {
                 {
                     return Ok(());
                 }
-                self.flush_marks(ctx);
                 self.step(ctx, tick.ts_init.as_u64(), |cache, i| {
                     i.book_snapshot = capture_book_snapshot(
                         cache,
@@ -311,7 +303,6 @@ impl ReplayDriver {
             }
             MarketEvent::Bar(bar, deliver) => {
                 let inst_id = bar.bar_type.instrument_id();
-                self.flush_marks(ctx);
                 self.step(ctx, bar.ts_init.as_u64(), |cache, i| {
                     i.book_snapshot = capture_book_snapshot(
                         cache,
@@ -323,18 +314,10 @@ impl ReplayDriver {
                 });
             }
             MarketEvent::MarkFunding(ev, funding) => {
-                // Coalesce only simultaneous components. A market gap can
-                // deliver a mark and its later rate in one clock advance.
-                if let Some(prev) = self.pending_mark_funding.take()
-                    && (prev.ts_event_ns != ev.ts_event_ns
-                        || prev.instrument_id != ev.instrument_id)
-                {
-                    self.mark(ctx, prev);
-                }
-                if funding {
+                // The bridge already holds the mark when the synchronous
+                // rate component arrives. All other updates are due now.
+                if funding || !self.paired_mark.get() {
                     self.mark(ctx, ev);
-                } else {
-                    self.pending_mark_funding = Some(ev);
                 }
             }
         }
@@ -354,7 +337,6 @@ impl ReplayDriver {
     }
 
     fn on_stop(&mut self, ctx: &DriverContext<'_>) -> Vec<BufferedStrategyCommand> {
-        self.flush_marks(ctx);
         // Do not send orders remaining at the end of the simulation.
         ctx.telemetry
             .pending_unsubmitted_commands
@@ -505,8 +487,17 @@ mod tests {
         let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
         let mut subs = BridgeSubscriptions::single(id, false, false, false, vec![]);
         subs.mark_funding = true;
+        #[derive(Clone, Default)]
+        struct Marks(Rc<Cell<Option<MarkFundingEvent>>>);
+        impl BacktestStepHandler for Marks {
+            fn on_step(&mut self, input: BacktestStepInput) -> BacktestStepOutput {
+                self.0.set(input.mark_funding);
+                BacktestStepOutput::default()
+            }
+        }
+        let marks = Marks::default();
         let (binding, session) =
-            ReplayDriver::new(Box::new(NoSteps), DispatchDelays::default()).bind();
+            ReplayDriver::new(Box::new(marks.clone()), DispatchDelays::default()).bind();
         let mut bridge = VeloStrategyBridge::new(
             StrategyId::from("VELO-WARMUP-1"),
             subs.plan(|_, _| MarketInputs::default()),
@@ -514,6 +505,13 @@ mod tests {
             VeloRiskGuard::in_memory(),
             BridgeTelemetry::default(),
         );
+        DataActorNative::core_mut(&mut bridge)
+            .register(
+                nautilus_model::identifiers::TraderId::from("WARMUP-001"),
+                Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new())),
+                Rc::default(),
+            )
+            .unwrap();
         session.upgrade().unwrap().borrow_mut().begin_warmup();
         bridge
             .on_mark_price(&MarkPriceUpdate::new(
@@ -523,14 +521,7 @@ mod tests {
                 1.into(),
             ))
             .unwrap();
-        assert!(
-            session
-                .upgrade()
-                .unwrap()
-                .borrow()
-                .pending_mark_funding
-                .is_none()
-        );
+        assert!(marks.0.get().is_none());
         session
             .upgrade()
             .unwrap()
@@ -545,12 +536,7 @@ mod tests {
                 2.into(),
             ))
             .unwrap();
-        let update = session
-            .upgrade()
-            .unwrap()
-            .borrow()
-            .pending_mark_funding
-            .unwrap();
+        let update = marks.0.take().unwrap();
         assert_eq!(update.mark_price, 0.0);
         assert_eq!(update.index_price, 101.0);
         drop(bridge);

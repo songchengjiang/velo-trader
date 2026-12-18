@@ -200,6 +200,191 @@ fn settlement_precedes_independently_visible_mark_and_rate() {
 }
 
 #[test]
+fn visible_mark_cancels_before_the_first_later_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(
+        root,
+        &[T, T + 150, T + 250],
+        T + 300,
+        &[(T, "0.001", "0.002")],
+    );
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_quote(ctx,q) {
+                if (!q.instrument_id.startsWith("BTC")) return;
+                if (q.ts_event === 3600006) ctx.trade.market({side:"BUY",amount:"0.01"});
+                ctx.log("quote/" + q.ts_event);
+            },
+            on_mark_funding(ctx,e) {
+                if (!e.instrument_id.startsWith("BTC")) return;
+                ctx.log([e.ts_event, ctx.query.positions("BTC").length,
+                    ctx.query.balance().balances[0].total, e.funding_rate].join("/"));
+                ctx.trade.cancelAll({all_owned:true});
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    for chunk in ["1", "128"] {
+        let report = run(root, chunk);
+        assert_eq!(
+            strategy_logs(&report),
+            [
+                "quote/3600006",
+                "3600106/0/10000.00000000 USDC/0",
+                "quote/3600156",
+                "3600206/0/10000.00000000 USDC/0.001",
+                "quote/3600256",
+            ]
+        );
+        assert_eq!(report["summary"]["fill_count"], 0);
+        assert_eq!(report["summary"]["funding_cashflow"], "0");
+    }
+    // The same buffered order must actually fill on that L2 frame without the cancellation.
+    let path = root.join("pair.ts");
+    let control = fs::read_to_string(&path)
+        .unwrap()
+        .replace("ctx.trade.cancelAll({all_owned:true});", "");
+    fs::write(path, control).unwrap();
+    let report = run(root, "1");
+    assert_eq!(report["summary"]["fill_count"], 1);
+    assert!(
+        strategy_logs(&report)
+            .iter()
+            .any(|line| line.starts_with("3600206/1/"))
+    );
+}
+
+#[test]
+fn marks_in_an_idle_gap_observe_only_their_own_settlement_before_bars_and_eof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(
+        root,
+        &[H - 2000, H - 1000, H + 1],
+        T + H + 300,
+        &[(T, "0.001", "0.002"), (T + H, "0.002", "0.001")],
+    );
+    revise_btc(root, "settlement_oracle", |v| {
+        v[0]["rate_visible_ms"] = json!(T + H + 200);
+    });
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_quote(ctx,q) {
+                if (q.instrument_id.startsWith("BTC") && q.ts_event === 3598000)
+                    ctx.trade.market({side:"BUY",amount:"0.01"});
+            },
+            on_mark_funding(ctx,e) {
+                if (!e.instrument_id.startsWith("BTC")) return;
+                ctx.log([e.ts_event, ctx.query.positions("BTC").length,
+                    ctx.query.balance().balances[0].total, e.funding_rate].join("/"));
+                ctx.trade.cancelAll({all_owned:true});
+            },
+            on_bar(ctx,b) {
+                if (Number(b.close) > 10000 && b.ts_event === 3660000)
+                    ctx.log("bar/" + b.ts_event);
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    revise(&root.join("run.json"), |v| v["bars"] = json!(["1m:mid"]));
+    let report = run(root, "128");
+    let logs = strategy_logs(&report);
+    assert_eq!(
+        logs,
+        [
+            "3600106/1/9999.23999500 USDC/0",
+            "bar/3660000",
+            "7200106/1/9998.21999500 USDC/0",
+            "7200206/1/9998.21999500 USDC/0.001",
+            "7200206/1/9998.21999500 USDC/0.002",
+        ]
+    );
+    assert_eq!(report["summary"]["funding_cashflow"], "-1.53");
+    assert_eq!(
+        report["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["event"] == "Funding")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_delayed_notice_belongs_to_its_visible_window_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let boundary = T + H + 100;
+    fixture(
+        root,
+        &[H - 2000, H - 1000, boundary, boundary + 1],
+        boundary + 300,
+        &[(T, "0.001", "0.002"), (T + H, "0", "0")],
+    );
+    revise_btc(root, "settlement_oracle", |v| {
+        v[0]["visible_ms"] = json!(boundary);
+        v[0]["rate_visible_ms"] = json!(boundary + 150);
+        v[1]["visible_ms"] = json!(boundary + 300);
+        v[1]["rate_visible_ms"] = json!(boundary + 300);
+    });
+    fs::write(
+        root.join("pair.ts"),
+        r#"
+        export default {
+            on_quote(ctx,q) {
+                if (q.instrument_id.startsWith("BTC") && q.ts_event === 3598000)
+                    ctx.trade.market({side:"BUY",amount:"0.01"});
+            },
+            on_mark_funding(ctx,e) {
+                if (e.instrument_id.startsWith("BTC"))
+                    ctx.log([e.ts_event, e.mark_price, e.funding_rate].join("/"));
+            }
+        };
+    "#,
+    )
+    .unwrap();
+    let manifest = root.join("run.json");
+    revise(&manifest, |v| v["to"] = json!(boundary));
+    let first = run(root, "1");
+    assert!(strategy_logs(&first).is_empty());
+    assert_eq!(first["summary"]["funding_cashflow"], "-0.51");
+    revise(&manifest, |v| {
+        v["from"] = json!(boundary);
+        v["to"] = json!(boundary + 300);
+    });
+    let second = run(root, "128");
+    assert_eq!(
+        strategy_logs(&second),
+        ["7200106/51000/0", "7200256/51000/0.001"]
+    );
+    assert_eq!(second["summary"]["funding_cashflow"], "0");
+    assert!(
+        second["ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "Funding")
+    );
+    // Keep the required L2 data in pre-roll. Only the rate is in the active slice.
+    // A mark visible before this slice must not be seeded into its callback.
+    revise(&manifest, |v| {
+        v["from"] = json!(boundary + 150);
+        v["warmup_ms"] = json!(150);
+    });
+    let tail = run(root, "1");
+    assert_eq!(strategy_logs(&tail), ["7200256/0/0.001"]);
+    assert_eq!(tail["summary"]["funding_cashflow"], "0");
+}
+
+#[test]
 fn gap_drains_rate_before_later_mark_and_excludes_window_end() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -222,6 +407,7 @@ fn gap_drains_rate_before_later_mark_and_excludes_window_end() {
     )
     .unwrap();
     for (mark, expected) in [
+        (T + 100, vec!["3600106/51000/0.001"]),
         (T + 200, vec!["3600106/0/0.001", "3600206/51000/0.001"]),
         (T + 250, vec!["3600106/0/0.001"]),
     ] {
