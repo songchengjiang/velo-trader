@@ -10,24 +10,26 @@
 | #62 · `b51c17c` | 49,548 | IPC 半帧超时、CLI 参数校验、退出时排空风控写入 |
 | #61 · `89f3c89` | 50,349 | 资金费与 Paper 事件顺序、跨队列风险复核及冷查询上限 |
 | #64 · `3ad6eaf` | 50,374 | NETTING 平均持仓时间、九包生产依赖检查和 Paper 正插入延迟护栏 |
-| B2 · `f6bd2f76bc3d60aad3374b8102b1eec5ef2eebdc` | 50,629 | 实例去重窗口、改参屏障、回测取消和逐回报可见性 |
+| #63 · `5c88f93be9ddb9a52c89fdf7816ac94b72362c67` | 51,480 | 平仓归属与剩余额度、原生 TWAP 估值和成交对账 |
+| B2 · `34d95ee709430a67a0463214fd25897d46c4fdc0` | 52,059 | 实例去重窗口、改参有效期与屏障、深度失效、回测取消和逐帧回报 |
 
-从仓库根目录用本次的 [production_loc.py](../../scripts/production_loc.py) 同时读取各 Git 树。最后一项为当前 HEAD，文档提交未改变生产 Rust 树。
+从仓库根目录用本次的 [production_loc.py](../../scripts/production_loc.py) 同时读取各 Git 树。最后两项分别为当前 HEAD 和工作区，用于核对文档提交未改变生产 Rust 树。
 
 ```sh
-python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf f6bd2f76bc3d60aad3374b8102b1eec5ef2eebdc HEAD
+python scripts/production_loc.py 0163b2a 063dca4 fa404e3 b51c17c 89f3c89 3ad6eaf 5c88f93 34d95ee709430a67a0463214fd25897d46c4fdc0 HEAD --worktree
 ```
 
 - 只估算 `apps/*/src/**/*.rs` 与 `crates/*/src/**/*.rs`（含直接位于 src 下的文件）。排除测试文件及目录、空行、独立注释和脚本识别的 `#[cfg(test)]`、`#[test]` 块。不计 vendor、独立集成测试、构建脚本或 TS。按文本行匹配，不能代替 Rust 语法分析。
 - 修正 `*_tests/` 排除后，`0163b2a` 剔除 `return_stats_tests/replay.rs` 454 行，原值 44,959。#61 剔除 `return_stats_tests/batch.rs` 291 行，原值 50,640。下方 `4c512c7` 的 41,668 行保留为当时记录，该本地检查点未在当前 Git 对象库中找到，不纳入本次同口径差值。
-- 本次代码树比迁移基线增加 6,124 行，比直接基线 #64 `3ad6eaf` 增加 255 行。仍高于阶段目标 24,000 行。安全与一致性门禁优先。
+- B2 初审树 `a39cd86` 基于 #64，历史实测 50,629 行，增量 255 行。本次变基后比迁移起点增加 7,554 行，比直接基线 #63 增加 579 行，其中回测库增加 258 行，执行核心增加 37 行，velod 增加 284 行。仍高于阶段目标 24,000 行。安全与一致性门禁优先。
 
 ### 实现与验收边界
 
 - Hyperliquid 只豁免交易所原生 TWAP，整笔预占，未知 ACK 保留限制，重连与 nuke 单独复核计划和仓位。客户端 `smart-orders` 拆单器仍禁用。
 - 钱包隔离的 `RiskCheckpoint` 保留熔断和权益水位，环境级 `.resume-pending` 否决恢复。规格要求业务正常退出且最终刷盘发布成功才允许 clean。
-- `StrategyStepEnvelope<StepBatch>` 携带 `StepStamp`。改参按序生效，暂停保留 Bar、Gap，独立控制无需等积压帧排空。TS 按单条原生回报读当前 Cache，原生处理器保留行情步。策略 timer 空窗跳过，不追补。
-- 回测服务活跃键由管道和工作线程共同持有，完成记录按会话有界轮换。取消先停策略释放预占，跳过交易所尾部清算，不发布 Opt 排名。Paper 的正插入延迟仍未开放，开放前必须接入 `InsertDelay::Buffered`。
+- `StrategyStepEnvelope<StepBatch>` 携带 `StepStamp`。改参按序生效，暂停保留 Bar、Gap，Gap 溢出计数并撤销本代。独立控制无需等积压帧排空。Paper 改参从首字节起最多等待 9 秒，未提交即过期或断连的请求不再生效，已提交后丢失应答须查询参数版本。
+- TS 按单条原生回报读当前 Cache。L2 成交追单按品种和实际回放帧序等待配对 BBO。连续拒绝在原事件时间处理，单链最多 32 次回调。原生处理器保留行情步，策略 timer 空窗跳过，不追补。
+- 回测服务活跃键由管道和工作线程共同持有，完成记录按会话有界轮换。取消先停策略释放预占，跳过交易所尾部清算，不发布 Opt 排名。取消与正常结算竞争且快照不可信时省略 `partial`。Paper 的正插入延迟仍未开放，开放前必须接入 `InsertDelay::Buffered`。
 
 ## 2026-12-18 历史数据与回测合并
 
