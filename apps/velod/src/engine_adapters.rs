@@ -28,6 +28,10 @@ impl VenueOpeningGate {
 }
 
 impl OpeningGate for VenueOpeningGate {
+    fn set_strategy_paused(&self, strategy: &str, paused: bool) {
+        self.0.set_strategy_paused(strategy, paused);
+    }
+
     fn account_snapshot_current(&self) -> bool {
         self.0.account_snapshot_current()
     }

@@ -17,7 +17,7 @@
 pub(crate) mod address_quota;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -141,9 +141,38 @@ struct PendingPositionChecks {
     discrepancy: Option<Arc<PositionCheck>>,
     liquidations: Option<Arc<PositionCheck>>,
     last_time: Option<(u64, u64)>,
+    // The account callback may arrive after another WS report. Bind each
+    // amount to its own position image even when the event loop falls behind.
+    valuations: VecDeque<(UnixNanos, Decimal, Arc<PositionCheck>)>,
 }
 
 impl PositionCheck {
+    fn from_state(
+        state: &crate::http::models::ClearinghouseState,
+        generation: u64,
+        revision: u64,
+    ) -> Self {
+        Self {
+            ts_ns: state.time.and_then(|ms| ms.checked_mul(1_000_000)).unwrap_or_default(),
+            generation,
+            revision,
+            positions: state
+                .asset_positions
+                .iter()
+                .map(|row| &row.position)
+                .filter(|p| !p.coin.contains(':'))
+                .map(|p| {
+                    (
+                        p.coin,
+                        p.szi,
+                        p.liquidation_px.unwrap_or_default().max(Decimal::ZERO),
+                        p.position_value.checked_div(p.szi.abs()).unwrap_or_default(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
     fn matches_cache(
         &self,
         cache: &Cache,
@@ -175,6 +204,48 @@ impl PositionCheck {
     }
 }
 
+#[cfg(test)]
+mod valuation_tests {
+    use super::*;
+    use crate::http::models::ClearinghouseState;
+
+    #[test]
+    fn valuations_match_emission_not_exchange_millisecond_or_latest_amount() {
+        let gates = HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        let cache = Cache::default();
+        let take = |ns: u64| {
+            gates.take_account_valuation(
+                ns.into(),
+                &cache,
+                AccountId::from("HYPERLIQUID-001"),
+                Venue::from("HYPERLIQUID"),
+            )
+        };
+        let report = |ns: u64, ms: Option<u64>, equity: i64| {
+            let state: ClearinghouseState =
+                serde_json::from_value(serde_json::json!({"time": ms})).unwrap();
+            gates.note_account_report(&state, ns.into(), Some(equity.into()), true)
+        };
+        report(9_000_001, Some(8), 90).unwrap();
+        report(9_000_002, Some(8), 100).unwrap();
+        assert_eq!(take(9_000_002).unwrap().0, Decimal::from(100));
+        let (amount, basis) = take(9_000_001).unwrap();
+        assert_eq!(amount, Decimal::from(90));
+        assert_eq!(basis.ts_ns, 8_000_000);
+        assert!(take(9_000_001).is_none());
+        assert!(report(9_000_003, Some(7), 110).is_err());
+        assert_eq!(gates.latest_equity_usdc(), Some(100.into()));
+        report(9_000_004, None, 120).unwrap();
+        assert_eq!(take(9_000_004).unwrap().1.ts_ns, 9_000_004);
+        report(9_000_005, Some(9), 130).unwrap();
+        gates.mark_disconnected();
+        gates.mark_connected();
+        assert!(take(9_000_005).is_none());
+    }
+}
+
 /// Shared safety gates governing order submission and cancellations on one execution client.
 #[derive(Clone, Debug)]
 pub struct HyperliquidExecutionGates {
@@ -195,11 +266,44 @@ pub struct HyperliquidExecutionGates {
     pub dms_rearm: Arc<tokio::sync::Notify>,
     pub(crate) dms_refresh_failures: Arc<AtomicU64>,
     pub(crate) address_quota: Arc<address_quota::AddressQuota>,
+    correction_gate: OrderGate,
+    corrections: Arc<parking_lot::Mutex<CorrectionState>>,
     recovering_since_ms: Arc<AtomicU64>,
     // Only needed between generate_mass_status and the first Running notification.
     startup: Arc<RwLock<Option<StartupRead>>>,
     private_revision: Arc<AtomicU64>,
     position_check: Arc<RwLock<PendingPositionChecks>>,
+}
+
+#[derive(Debug, Default)]
+struct CorrectionState {
+    active: usize,
+    verify: bool,
+}
+
+/// Opening permits acquired before an oversized replacement must not survive
+/// it. Dropping a task (including cancellation and shutdown) fails closed.
+#[derive(Debug)]
+pub(crate) struct CorrectionHold {
+    gates: HyperliquidExecutionGates,
+    pub(crate) confirmed: bool,
+}
+
+impl Drop for CorrectionHold {
+    fn drop(&mut self) {
+        let gates = &self.gates;
+        let mut state = gates.corrections.lock();
+        state.active -= 1;
+        if !self.confirmed {
+            state.verify = true;
+            gates.request_order_verification();
+        }
+        if state.active == 0 && !state.verify {
+            gates
+                .correction_gate
+                .open(gates.correction_gate.state().generation);
+        }
+    }
 }
 
 impl Default for HyperliquidExecutionGates {
@@ -214,6 +318,8 @@ impl HyperliquidExecutionGates {
     pub fn new() -> Self {
         let opening = OrderGate::new(OrderDenial::RiskPaused);
         opening.open(opening.state().generation);
+        let correction_gate = OrderGate::new(OrderDenial::Recovering);
+        correction_gate.open(correction_gate.state().generation);
         Self {
             connection: OrderGate::new(OrderDenial::Disconnected),
             recovery: OrderGate::new(OrderDenial::Recovering),
@@ -224,6 +330,8 @@ impl HyperliquidExecutionGates {
             dms_rearm: Arc::default(),
             dms_refresh_failures: Arc::default(),
             address_quota: Arc::default(),
+            correction_gate,
+            corrections: Arc::default(),
             recovering_since_ms: Arc::new(AtomicU64::new(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ms(),
             )),
@@ -262,46 +370,78 @@ impl HyperliquidExecutionGates {
         self.private_revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    // Only the latest default-DEX notification is needed. Never use it to
-    // overwrite positions or interpret the absence of a named DEX as flat.
-    pub(crate) fn note_positions(&self, state: &crate::http::models::ClearinghouseState) {
+    pub(crate) fn note_account_report(
+        &self,
+        state: &crate::http::models::ClearinghouseState,
+        emitted: UnixNanos,
+        equity: Option<Decimal>,
+        new_positions: bool,
+    ) -> anyhow::Result<()> {
         // Keep updates during startup and reconnect too. Position quantities
         // can change before the corresponding fill or balance update arrives.
         let connection = self.connection.state();
         if connection.ready && self.opening.requires_account_snapshot() {
-            let check = Arc::new(PositionCheck {
-                ts_ns: state.time.and_then(|ms| ms.checked_mul(1_000_000)).unwrap_or_default(),
-                generation: connection.generation,
-                revision: self.private_revision(),
-                positions: state
-                    .asset_positions
-                    .iter()
-                    .map(|row| &row.position)
-                    .filter(|p| !p.coin.contains(':'))
-                    .map(|p| {
-                        (
-                            p.coin,
-                            p.szi,
-                            p.liquidation_px.unwrap_or_default().max(Decimal::ZERO),
-                            p.position_value.checked_div(p.szi.abs()).unwrap_or_default(),
-                        )
-                    })
-                    .collect(),
-            });
+            let check = Arc::new(PositionCheck::from_state(
+                state,
+                connection.generation,
+                self.private_revision(),
+            ));
             let mut pending = self.position_check.write();
             if let Some(time) = state.time {
-                if pending.last_time.is_some_and(|(generation, previous)| {
-                    generation == connection.generation && time < previous
-                }) {
-                    return;
+                anyhow::ensure!(
+                    pending.last_time.is_none_or(|(generation, previous)| {
+                        generation != connection.generation || time >= previous
+                    }),
+                    "Stale clearinghouse state"
+                );
+                if new_positions {
+                    pending.last_time = Some((connection.generation, time));
                 }
-                pending.last_time = Some((connection.generation, time));
             }
-            pending.discrepancy = Some(Arc::clone(&check));
-            pending.liquidations = Some(check);
-            drop(pending);
-            self.account_activity.notify_one();
+            if let Some(equity) = equity {
+                if pending.valuations.len() == 64 {
+                    pending.valuations.pop_front();
+                }
+                pending.valuations.push_back((emitted, equity, Arc::clone(&check)));
+            }
+            // Spot collateral can change without refreshing the perp book.
+            // Never refresh liquidation prices from an old cached perp state.
+            if new_positions {
+                pending.discrepancy = Some(Arc::clone(&check));
+                pending.liquidations = Some(check);
+                drop(pending);
+                self.account_activity.notify_one();
+            }
         }
+        if let Some(equity) = equity {
+            self.set_latest_equity_usdc(equity);
+        }
+        Ok(())
+    }
+
+    /// Return only the exact account event and valuation basis. Discard a
+    /// report from a prior socket or one still missing its corresponding fill.
+    pub fn take_account_valuation(
+        &self,
+        emitted: UnixNanos,
+        cache: &Cache,
+        account: AccountId,
+        venue: Venue,
+    ) -> Option<(Decimal, LiquidationSnapshot)> {
+        let (_, equity, check) = {
+            let mut pending = self.position_check.write();
+            let index = pending.valuations.iter().position(|v| v.0 == emitted)?;
+            pending.valuations.remove(index)?
+        };
+        let mut snapshot = LiquidationSnapshot {
+            ts_ns: if check.ts_ns == 0 { emitted.as_u64() } else { check.ts_ns },
+            ..Default::default()
+        };
+        if !check.matches_cache(cache, account, venue, Some(&mut snapshot)) {
+            return None;
+        }
+        let connection = self.connection.state();
+        (connection.ready && connection.generation == check.generation).then_some((equity, snapshot))
     }
 
     pub fn take_position_discrepancy(
@@ -354,8 +494,46 @@ impl HyperliquidExecutionGates {
 
     /// Release startup reports only once the engine and risk gate have applied them.
     pub fn confirm_account_snapshot(&self, generation: u64) {
+        self.confirm_account_snapshot_if_current(generation, self.private_revision());
+    }
+
+    /// Commit the checked snapshot under the same lock that revokes it on
+    /// an uncertain correction. A read started before a fallback cancel must
+    /// never release the opening fence, even for a single writer poll.
+    pub fn confirm_account_snapshot_if_current(&self, generation: u64, revision: u64) -> bool {
+        let mut state = self.corrections.lock();
+        if self.private_revision() != revision || self.connection.state().generation != generation {
+            return false;
+        }
         *self.startup.write() = None;
         self.opening.confirm_account_snapshot(generation);
+        if state.verify {
+            state.verify = false;
+            if state.active == 0 {
+                self.correction_gate
+                    .open(self.correction_gate.state().generation);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn begin_correction(&self) -> CorrectionHold {
+        let mut state = self.corrections.lock();
+        if state.active == 0 {
+            self.correction_gate.close();
+        }
+        state.active += 1;
+        CorrectionHold {
+            gates: self.clone(),
+            confirmed: false,
+        }
+    }
+
+    fn request_order_verification(&self) {
+        // Invalidate any HTTP read that started before the fallback cancel.
+        self.note_execution();
+        self.opening.confirm_account_snapshot(u64::MAX);
+        self.account_activity.notify_one();
     }
 
     /// Returns whether Hyperliquid `scheduleCancel` (DMS) is currently armed.
@@ -380,7 +558,8 @@ impl HyperliquidExecutionGates {
             "connected": connection.ready,
             "connection_generation": connection.generation,
             "opening_ready": connection.ready && recovery.ready && self.opening.state().ready
-                && self.address_quota.normal_ready(),
+                && self.correction_gate.state().ready && self.address_quota.normal_ready(),
+            "amendment_verified": self.correction_gate.state().ready,
             "account_snapshot_current": self.opening.account_snapshot_current(),
             "recovery": {
                 "ready": recovery.ready,
@@ -455,13 +634,29 @@ impl HyperliquidExecutionGates {
     ///
     /// Returns the first closed [`OrderDenial`].
     pub fn acquire_order_guard(&self, opens_exposure: bool) -> Result<OrderGuard, OrderDenial> {
-        let mut gates = Vec::with_capacity(3);
+        let mut gates = Vec::with_capacity(4);
         gates.push(self.connection.clone());
         gates.push(self.recovery.clone());
         if opens_exposure {
             gates.push(self.opening.clone());
+            gates.push(self.correction_gate.clone());
         }
         OrderGuard::acquire(gates)
+    }
+
+    /// Pin each opening leg's strategy generation through the final WS write.
+    /// A pure reduction has no opening legs and needs only connection and recovery.
+    pub fn acquire_strategy_order_guard(
+        &self,
+        openings: impl IntoIterator<Item = (nautilus_model::identifiers::StrategyId, UnixNanos)>,
+    ) -> Result<OrderGuard, OrderDenial> {
+        let mut legs = openings.into_iter().peekable();
+        let mut guard = self.acquire_order_guard(legs.peek().is_some())?;
+        for (sid, created) in legs {
+            guard.bind_strategy(&self.opening, sid.as_str(), created.as_u64())?;
+        }
+        guard.check()?;
+        Ok(guard)
     }
 
     /// Acquires a connection-only [`OrderGuard`] for cancellations and non-order actions.

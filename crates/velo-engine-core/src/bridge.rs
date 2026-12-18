@@ -22,7 +22,7 @@ use nautilus_model::{
         Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate, OrderBookDeltas,
         QuoteTick, TradeTick,
     },
-    enums::{BookType, OrderStatus, TimeInForce},
+    enums::{BookAction, BookType, OrderStatus, TimeInForce},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected,
@@ -280,7 +280,7 @@ impl StrictOrdered {
         }
         let version = self.revision.load(Ordering::Acquire);
         if self.paused.load(Ordering::Acquire) {
-            if batch.bars.is_empty() {
+            if batch.bars.is_empty() && batch.gaps.is_empty() {
                 return Delivery::Queued;
             }
             if queue.frames.len() >= DEFAULT_MAILBOX_BAR_CAPACITY {
@@ -416,7 +416,9 @@ impl MarketMailbox {
             queue.merge_tail = None;
             ordered.paused.store(paused, Ordering::Release);
             if paused {
-                queue.frames.retain(|(_, _, frame)| !frame.bars.is_empty());
+                queue
+                    .frames
+                    .retain(|(_, _, frame)| !frame.bars.is_empty() || !frame.gaps.is_empty());
             } else {
                 let resumed = std::time::Instant::now();
                 for (queued, _, _) in queue.frames.iter_mut() {
@@ -637,6 +639,26 @@ impl MarketMailbox {
         }
         self.notify.notify_one();
         Ok(conflated)
+    }
+
+    fn invalidate_book(&self, id: InstrumentId) {
+        let Some(idx) = self.index(id) else { return };
+        let mut inner = self.inner.lock().unwrap();
+        inner.latest_books[idx] = None;
+        inner.latest_book_snapshots[idx] = None;
+        let gap = (id, InputGap::BookDeltas);
+        if self.ordered.is_some() {
+            drop(inner);
+            self.enqueue(StepBatch {
+                gaps: vec![gap],
+                ..Default::default()
+            });
+        } else {
+            if !inner.gaps.contains(&gap) {
+                inner.gaps.push(gap);
+            }
+            self.notify.notify_one();
+        }
     }
 
     pub fn push_book_snapshot(&self, snapshot: BookSnapshot) {
@@ -2552,6 +2574,17 @@ impl DataActor for VeloStrategyBridge {
             .fetch_add(1, Ordering::Relaxed);
         if let BridgeMode::Live { mailbox, .. } = &self.mode {
             let deliver_deltas = self.subscriptions.wants_book_deltas(deltas.instrument_id);
+            // An isolated CLEAR withdraws the last image. It is not a new
+            // snapshot and must not satisfy a strategy's depth dependency.
+            if deltas.deltas.len() == 1 && deltas.deltas[0].action == BookAction::Clear {
+                if deliver_deltas && let Some(gate) = &self.subscriptions.role_gate {
+                    gate.invalidate_book(deltas.instrument_id, deltas.ts_init.as_u64());
+                }
+                if deliver_deltas || self.subscriptions.wants_quotes(deltas.instrument_id) {
+                    mailbox.invalidate_book(deltas.instrument_id);
+                }
+                return Ok(());
+            }
             if self.started
                 && (deliver_deltas || self.subscriptions.wants_quotes(deltas.instrument_id))
             {

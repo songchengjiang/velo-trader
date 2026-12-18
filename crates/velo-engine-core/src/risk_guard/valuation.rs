@@ -100,6 +100,39 @@ impl VeloRiskGuard {
         self.record_equity(&mut self.inner.lock().unwrap(), equity, utc_day_index());
     }
 
+    /// A live account report includes the mark-to-market PnL of the supplied
+    /// positions. Replace both sides of the valuation under one lock. A
+    /// partial or older report cannot reset the estimate under newer quotes.
+    pub fn on_account_valuation(
+        &self,
+        equity: Decimal,
+        event_ns: u64,
+        marks: &HashMap<InstrumentId, Decimal>,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let event_ms = event_ns / 1_000_000;
+        let day = event_ms / 1000 / SECS_PER_DAY;
+        let view = &inner.ledger;
+        if inner.recovering()
+            || event_ms < view.last_valuation_ms.max(view.account_sample_ms)
+            || view.day_utc_index.is_some_and(|d| d > day)
+            || view.net_position_qty.keys().any(|id| {
+                marks.get(id).is_none_or(|p| *p <= Decimal::ZERO)
+                    || view.last_price_ns.get(id).is_some_and(|&t| t > event_ns)
+            })
+        {
+            return false;
+        }
+        self.value_strategy_snapshot(&mut inner, day, marks, None);
+        for (&id, &price) in marks {
+            inner.ledger.mark_market(id, price, event_ns);
+        }
+        self.replace_equity_sample(&mut inner, equity, event_ms);
+        true
+    }
+
+    /// For a portfolio already marked by the caller (simulation). A live
+    /// private report must use on_account_valuation.
     pub fn on_equity_at(&self, equity: Decimal, event_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
         let day = event_ms / 1000 / SECS_PER_DAY;
@@ -109,9 +142,18 @@ impl VeloRiskGuard {
         {
             return;
         }
+        self.replace_equity_sample(&mut inner, equity, event_ms);
+    }
+
+    pub(super) fn replace_equity_sample(
+        &self,
+        inner: &mut GateInner,
+        equity: Decimal,
+        event_ms: u64,
+    ) {
         inner.ledger.account_sample_ms = event_ms;
         inner.ledger.last_valuation_ms = event_ms;
-        self.record_equity(&mut inner, equity, day);
+        self.record_equity(inner, equity, event_ms / 1000 / SECS_PER_DAY);
     }
 
     fn record_equity(&self, inner: &mut GateInner, equity: Decimal, today: u64) -> bool {

@@ -5,6 +5,12 @@ use super::*;
 use velo_storage::StrategyRiskLimit;
 
 impl GateInner {
+    pub(super) fn sync_strategy_gate(&self, sid: &str) {
+        for gate in &self.opening_gates {
+            gate.set_strategy_paused(sid, self.strategy_paused(sid));
+        }
+    }
+
     pub(super) fn strategy_paused(&self, sid: &str) -> bool {
         self.config.per_strategy.get(sid).is_some_and(|s| s.paused)
             || self
@@ -130,7 +136,88 @@ impl VeloRiskGuard {
             if let Some(state) = inner.strategy_state.get_mut(sid.as_str()) {
                 let qty = inner.ledger.strategy_pos_qty[&(sid, id)];
                 let limit = &inner.config.per_strategy[sid.as_str()];
+                let was_halted = state.breach.is_some();
                 changed |= self.add_strategy_pnl(state, sid, limit, day, qty * movement);
+                if !was_halted && state.breach.is_some() {
+                    inner.sync_strategy_gate(sid.as_str());
+                }
+            }
+        }
+        if changed {
+            self.checkpoint_changed(inner);
+            self.publish_change();
+        }
+    }
+
+    pub(super) fn unverified_strategy_pnl(&self, inner: &mut GateInner, sid: StrategyId) -> bool {
+        let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
+            return false;
+        };
+        if state.breach.is_some()
+            || inner.config.per_strategy[sid.as_str()]
+                .max_daily_loss
+                .is_none()
+        {
+            return false;
+        }
+        let reason = format!("Strategy {sid} PnL cannot be verified after recovery");
+        self.audit_breach(&rerr("strategy_halted", reason.clone()), Some(sid));
+        state.breach = Some(reason);
+        inner.sync_strategy_gate(sid.as_str());
+        true
+    }
+
+    // A single account image moves all instruments together. Evaluate each
+    // strategy once, before the old prices and ownership proofs are replaced.
+    pub(super) fn value_strategy_snapshot(
+        &self,
+        inner: &mut GateInner,
+        day: u64,
+        marks: &HashMap<InstrumentId, Decimal>,
+        recovered: Option<&HashMap<(StrategyId, InstrumentId), Decimal>>,
+    ) {
+        if inner.strategy_state.is_empty() || inner.ledger.day_utc_index != Some(day) {
+            return;
+        }
+        let mut movements = HashMap::<StrategyId, Option<Decimal>>::new();
+        for (&(sid, id), &qty) in &inner.ledger.strategy_pos_qty {
+            if !inner
+                .config
+                .per_strategy
+                .get(sid.as_str())
+                .is_some_and(|l| l.max_daily_loss.is_some())
+            {
+                continue;
+            }
+            let total = movements.entry(sid).or_insert(Some(Decimal::ZERO));
+            if let (Some(old), Some(new), Some(delta)) = (
+                inner.ledger.position_mark_px.get(&id),
+                marks.get(&id),
+                total.as_mut(),
+            ) && *new > Decimal::ZERO
+                && recovered.is_none_or(|known| known.get(&(sid, id)) == Some(&qty))
+            {
+                *delta += qty * (*new - *old);
+            } else if recovered.is_some() {
+                // With a different quantity or owner the price difference
+                // alone is not a PnL. Require operator review for that run.
+                *total = None;
+            }
+        }
+        let mut changed = false;
+        for (sid, movement) in movements {
+            let Some(delta) = movement else {
+                changed |= self.unverified_strategy_pnl(inner, sid);
+                continue;
+            };
+            let Some(state) = inner.strategy_state.get_mut(sid.as_str()) else {
+                continue;
+            };
+            let was_halted = state.breach.is_some();
+            let limit = &inner.config.per_strategy[sid.as_str()];
+            changed |= self.add_strategy_pnl(state, sid, limit, day, delta);
+            if !was_halted && state.breach.is_some() {
+                inner.sync_strategy_gate(sid.as_str());
             }
         }
         if changed {
@@ -175,6 +262,9 @@ impl VeloRiskGuard {
             day,
             change * (mark - fill.last_px.as_decimal()) - fee,
         ) {
+            if state.breach.is_some() {
+                inner.sync_strategy_gate(sid.as_str());
+            }
             self.checkpoint_changed(inner);
         }
     }
@@ -213,6 +303,9 @@ impl VeloRiskGuard {
                 state,
                 &inner.config.per_strategy[sid.as_str()],
             );
+            if state.breach.is_some() {
+                inner.sync_strategy_gate(sid.as_str());
+            }
         } else if state.consecutive_rejections != 0 {
             state.consecutive_rejections = 0;
         } else {

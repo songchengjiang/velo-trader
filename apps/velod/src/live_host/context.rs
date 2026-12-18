@@ -238,13 +238,7 @@ impl LiveNodeContext {
         }
     }
 
-    fn sample_equity_usdc(&self, state: Option<&AccountState>) -> Option<Decimal> {
-        if self.live_execution_enabled
-            && let Some(adapter) = &self.adapter
-        {
-            self.require_current_account().ok()?;
-            return adapter.latest_equity_usdc();
-        }
+    fn simulated_equity_usdc(&self, state: Option<&AccountState>) -> Option<Decimal> {
         let base = state
             .and_then(|s| {
                 s.balances
@@ -276,14 +270,34 @@ impl LiveNodeContext {
     }
 
     pub(super) fn update_risk_equity(&self, state: Option<&AccountState>, event_ms: u64) {
-        if let Some(eq) = self.sample_equity_usdc(state) {
-            self.risk_gate.on_equity_at(eq, event_ms);
-            if self.risk_gate.is_paused()
-                && self.risk_engine.borrow().trading_state()
-                    != nautilus_model::enums::TradingState::Reducing
-            {
-                self.risk_gate.sync_to_risk_engine(&self.risk_engine);
+        if self.live_execution_enabled && self.adapter.is_some() {
+            if self.require_current_account().is_err() {
+                return;
             }
+            let Some((equity, basis)) = state.and_then(|report| {
+                self.adapter
+                    .as_ref()?
+                    .execution_handle()?
+                    .gates
+                    .take_account_valuation(
+                        report.ts_event,
+                        &self.cache.borrow(),
+                        self.account_id,
+                        self.primary_venue,
+                    )
+            }) else {
+                return;
+            };
+            self.risk_gate
+                .on_account_valuation(equity, basis.ts_ns, &basis.marks);
+        } else if let Some(eq) = self.simulated_equity_usdc(state) {
+            self.risk_gate.on_equity_at(eq, event_ms);
+        }
+        if self.risk_gate.is_paused()
+            && self.risk_engine.borrow().trading_state()
+                != nautilus_model::enums::TradingState::Reducing
+        {
+            self.risk_gate.sync_to_risk_engine(&self.risk_engine);
         }
     }
 

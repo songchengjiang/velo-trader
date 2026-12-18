@@ -185,7 +185,7 @@ flowchart LR
    - **`VeloRiskGuard`（使用引擎 `Clock`，实盘走实时钟、回测走模拟钟）负责补足 Nautilus `0.69.0` 缺失的全部动态规则**：
      1. **`risk set / clear` 全项动态限额与限频执行**：覆盖**单笔名义限额、单市场敞口、全账户敞口、最大挂单数、策略级独立限额与单策略暂停、按腿提交限频**（保持含开仓批次按 `leg_count` 计费）、**纯 `reduce_only` 豁免、独立撤单速率预算**（不阻塞紧急撤单）以及 **`max_daily_loss` / `max_drawdown_pct` 自动熔断**；热更新配置与重连对账**绝不白送额外限频令牌**。
      2. **退出路径保障**：鉴于 `RiskEngine` 在 `TradingState::Reducing` 下拒绝批单和所有改单、单笔减仓仍需同账户合法反向足量 `position_id` 且受原生提交限频（`Halted` 更会拒新减仓），`halt`、自动熔断与 `nuke` 统一使用 `TradingState::Reducing`（永不误锁 `Halted` 堵死平仓），并为 `reduce_only` 退出保留独立可用路径，不假设高优 WS 队列能绕开前置拒单。
-     3. **开仓行情新鲜度、价格偏离、点差保护与市价滑点上限**：仅校验非 `reduce_only` 开仓，直读 `Cache::quote()`（0 REST 回退），为市价开仓单注入 `PARAMS_ORDER_LIMIT_PRICE_CAP`。
+     3. **开仓行情新鲜度、价格偏离、点差保护与市价滑点上限**。Live 与 Paper 的非 `reduce_only` 开仓在本地缓存中选择当前连接上较新的有效 BBO 或托管 L2 顶档，时间相同时 BBO 优先。价格、数量和时间必须来自同一次更新。策略、手动台和风控共用该规则，市价开仓单注入 `PARAMS_ORDER_LIMIT_PRICE_CAP`。缺少有效顶档时拒绝新增风险，交易热路径不回退至 REST。L2 失效立即清除相应深度并通知依赖它的策略，直到新快照建立基线。
      4. **本地 STP 自成交防护**：覆盖所有静息限价单（**包含免开仓预占的减仓静息限价单**）；`batchModify` 先逻辑移除本批全部旧腿，再校验目标组合与其他挂单，同时覆盖“部分腿仍停留在旧价”与交易所逐腿拒绝（`vendor/nautilus-hyperliquid/src/execution.rs:638-1009`）场景；`normalTpsl` 仅原生触发子单可成组原子提交，普通限价子单走分阶段分支时若要求原子保护则整组预检失败即拒。
 
 2. **权益估值、自动熔断与账户/策略敞口口径（先证输入正确，再替换旧估值）**：

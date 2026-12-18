@@ -1,6 +1,9 @@
 // Copyright (C) 2026 Velo contributors. Licensed under LGPL-3.0-or-later.
 
+use std::collections::HashMap;
+
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use parking_lot::RwLock;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -73,6 +76,9 @@ pub struct OrderGate {
     snapshot: Arc<std::sync::OnceLock<AccountSnapshotGate>>,
     // MAX denotes explicitly disabled, zero means awaiting the first acknowledgement.
     dms_until: Arc<std::sync::atomic::AtomicU64>,
+    // Only the account opening gate uses this table. Reuse its children
+    // across pauses so already queued work can never regain authorization.
+    strategies: Arc<RwLock<HashMap<String, OrderGate>>>,
 }
 
 impl OrderGate {
@@ -86,6 +92,33 @@ impl OrderGate {
             denial,
             snapshot: Arc::default(),
             dms_until: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            strategies: Arc::default(),
+        }
+    }
+
+    fn strategy_gate(&self, sid: &str) -> Self {
+        if let Some(gate) = self.strategies.read().get(sid) {
+            return gate.clone();
+        }
+        self.strategies
+            .write()
+            .entry(sid.to_owned())
+            .or_insert_with(|| {
+                let gate = Self::new(OrderDenial::StrategyInvalidated);
+                gate.open(0);
+                gate
+            })
+            .clone()
+    }
+
+    /// Called under the risk lock, including when restoring a strategy circuit.
+    pub fn set_strategy_paused(&self, sid: &str, paused: bool) {
+        let child = self.strategy_gate(sid);
+        let state = child.state();
+        if paused && state.ready {
+            child.close();
+        } else if !paused && !state.ready {
+            child.open(state.generation);
         }
     }
 
@@ -173,6 +206,23 @@ pub struct OrderGuard {
 }
 
 impl OrderGuard {
+    pub(crate) fn bind_strategy(
+        &mut self,
+        opening: &OrderGate,
+        sid: &str,
+        created_ns: u64,
+    ) -> Result<(), OrderDenial> {
+        let gate = opening.strategy_gate(sid);
+        let state = gate.state();
+        // A command may already be in Nautilus's queue at pause/resume,
+        // before the adapter has had a chance to acquire a writer lease.
+        if !state.ready || (state.generation != 0 && created_ns < state.opened_ns) {
+            return Err(OrderDenial::StrategyInvalidated);
+        }
+        self.push_gate(gate, state.generation);
+        Ok(())
+    }
+
     fn push_gate(&mut self, gate: OrderGate, generation: u64) {
         if self.gates.iter().any(|(existing, existing_gen)| {
             existing.same_gate(&gate) && *existing_gen == generation

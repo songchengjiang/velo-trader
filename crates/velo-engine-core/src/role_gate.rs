@@ -35,6 +35,7 @@ enum BookStart {
 struct BookProgress {
     id: InstrumentId,
     time: u64,
+    received: u64,
     sequence: u64,
     start: BookStart,
 }
@@ -63,6 +64,7 @@ impl From<&OrderBookDeltas> for BookProgress {
         Self {
             id: d.instrument_id,
             time: d.ts_event.as_u64(),
+            received: d.ts_init.as_u64(),
             sequence: d.sequence,
             start,
         }
@@ -98,6 +100,7 @@ struct Progress {
     positions: HashMap<InstrumentId, u64>,
     stopped: bool,
     books: HashMap<InstrumentId, u64>,
+    book_floor: HashMap<InstrumentId, u64>,
     bars: HashMap<BarType, u64>,
     ready: BTreeSet<String>,
     connection: u64,
@@ -199,6 +202,7 @@ impl RoleGate {
         p.ready.clear();
         p.bars.clear();
         p.books.clear();
+        p.book_floor.clear();
         self.feeds()
     }
 
@@ -309,8 +313,25 @@ impl RoleGate {
         self.apply_book(BookProgress::from(d));
     }
 
+    // Revoke queued decisions as soon as the bridge receives the clear. A
+    // previously queued frame may still be awaiting the worker's reply.
+    pub(crate) fn invalidate_book(&self, id: InstrumentId, received: u64) {
+        let mut p = self.progress.lock().unwrap();
+        let feed = (id, InputGap::BookDeltas);
+        p.visible.remove(&feed);
+        *p.gaps.entry(feed).or_default() += 1;
+        p.books.remove(&id);
+        p.book_floor.insert(id, received);
+    }
+
     fn apply_book(&self, book: BookProgress) {
         self.update((book.id, InputGap::BookDeltas), book.time, |p| {
+            if let Some(&floor) = p.book_floor.get(&book.id) {
+                if book.received < floor || !matches!(book.start, BookStart::Snapshot) {
+                    return false;
+                }
+                p.book_floor.remove(&book.id);
+            }
             if !matches!(book.start, BookStart::Snapshot) {
                 let previous = p.books.remove(&book.id);
                 let BookStart::Continuation(first) = book.start else {
@@ -631,6 +652,13 @@ mod tests {
         }
         gate.commit(stage(vec![snapshot(12)]));
         assert_eq!(gate.visible_clock(), 12);
+        let queued = stage(vec![snapshot(13)]);
+        gate.invalidate_book(id, 14);
+        assert_eq!(gate.visible_clock(), 0);
+        gate.commit(queued);
+        assert_eq!(gate.visible_clock(), 0);
+        gate.commit(stage(vec![snapshot(15)]));
+        assert_eq!(gate.visible_clock(), 15);
     }
 
     #[test]

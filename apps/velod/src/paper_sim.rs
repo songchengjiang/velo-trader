@@ -659,15 +659,28 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                 // must never hold a cache borrow across exchange matching.
                 let sim = sim_deltas.clone();
                 let id = deltas.instrument_id;
-                let d = {
+                let (d, fallback) = {
                     let cache = sim.cache.borrow();
-                    Self::depth_update(
+                    let quote = cache.quote(&id);
+                    let d = Self::depth_update(
                         deltas,
                         cache.order_book(&id),
-                        cache.quote(&id),
+                        quote,
                         sim.exchange.borrow().get_book(id),
                         sim.quote_books.borrow().contains_key(&id),
-                    )
+                    );
+                    // Withdraw all depth on a reset. Only an independent BBO
+                    // at the same event time can stand in for the withdrawn
+                    // image here (newer BBOs already supersede this event).
+                    let fallback = quote.copied().filter(|q| {
+                        deltas.deltas.len() == 1
+                            && deltas.deltas[0].action == BookAction::Clear
+                            && q.ts_event == deltas.ts_event
+                            && q.bid_price < q.ask_price
+                            && q.bid_size.is_positive()
+                            && q.ask_size.is_positive()
+                    });
+                    (d, fallback)
                 };
                 let Some(d) = d else { return };
                 tokio::task::spawn_local(async move {
@@ -688,6 +701,16 @@ impl ExecutionClient for LiveSimulatedPaperClient {
                                 return;
                             }
                             sim.quote_books.borrow_mut().remove(&id);
+                            if let Some(q) = fallback
+                                && let Err(err) = Self::update_quote(
+                                    &mut ex,
+                                    &mut sim.quote_books.borrow_mut(),
+                                    q,
+                                )
+                            {
+                                *sim.failure.borrow_mut() = Some(err.to_string());
+                                return;
+                            }
                         }
                     }
                     sim.settle(ts);

@@ -618,7 +618,7 @@ impl HyperliquidExecutionClient {
             session_tasks,
             pending_tasks,
             shutdown_errors: Vec::new(),
-            ws_dispatch_state: Arc::new(WsDispatchState::new()),
+            ws_dispatch_state: Arc::new(WsDispatchState::with_gates(velo_gates.clone())),
             deferred_iocs: Arc::default(),
             staged_brackets: Arc::new(Mutex::new(StagedBracketState::default())),
             outcome_settlement_tracker: Arc::new(Mutex::new(OutcomeSettlementTracker::new())),
@@ -648,6 +648,7 @@ impl HyperliquidExecutionClient {
 
         struct ValidLeg {
             cmd: ModifyOrder,
+            owner: StrategyId,
             venue_order_id: Option<VenueOrderId>,
             old_venue_order_id: Option<VenueOrderId>,
             target_total_qty: Quantity,
@@ -870,6 +871,7 @@ impl HyperliquidExecutionClient {
 
             valid_legs.push(ValidLeg {
                 cmd,
+                owner: order.strategy_id(),
                 venue_order_id,
                 old_venue_order_id,
                 target_total_qty,
@@ -886,7 +888,11 @@ impl HyperliquidExecutionClient {
         }
 
         let opens_exposure = valid_legs.iter().any(|leg| !leg.reduce_only);
-        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+        let openings = valid_legs
+            .iter()
+            .filter(|leg| !leg.reduce_only)
+            .map(|leg| (leg.owner, leg.cmd.ts_init));
+        let order_guard = match self.velo_gates.acquire_strategy_order_guard(openings) {
             Ok(guard) => guard,
             Err(denial) => {
                 let reason = denial.to_string();
@@ -904,11 +910,7 @@ impl HyperliquidExecutionClient {
         };
 
         let dispatch_state = self.ws_dispatch_state.clone();
-        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-        if opens_exposure {
-            ws_client = ws_client
-                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
 
         let mut modifies = Vec::with_capacity(valid_legs.len());
         for leg in &mut valid_legs {
@@ -918,14 +920,13 @@ impl HyperliquidExecutionClient {
                 ws_client.cache_cloid_mapping(Ustr::from(&cloid.to_hex()), cid);
             }
             leg.modify_generation = leg.old_venue_order_id.map(|old_voi| {
-                let generation = dispatch_state.mark_pending_modify_with_causation(
+                dispatch_state.register_modify(
                     cid,
                     old_voi,
                     leg.target_total_qty,
                     Some(leg.cmd.command_id),
-                );
-                dispatch_state.stash_modify_request(cid, leg.request.clone());
-                generation
+                    Some(leg.request.clone()),
+                )
             });
             modifies.push(HyperliquidExchangeModifyOrderRequest {
                 oid: leg.modify_target.clone(),
@@ -1058,7 +1059,6 @@ impl HyperliquidExecutionClient {
         &self,
         order_guard: OrderGuard,
         opens_exposure: bool,
-        _client_order_ids: &[ClientOrderId],
     ) -> HyperliquidWebSocketClient {
         let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
         if opens_exposure {
@@ -1163,6 +1163,7 @@ impl HyperliquidExecutionClient {
             &spot_state,
             abstraction,
             self.clock.get_time_ns(),
+            false,
         )?;
 
         log::debug!("Account state updated successfully");
@@ -1639,7 +1640,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
 
         let opens_exposure = !order.is_reduce_only();
-        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+        let opening = opens_exposure.then_some((order.strategy_id(), cmd.ts_init));
+        let order_guard = match self.velo_gates.acquire_strategy_order_guard(opening) {
             Ok(guard) => guard,
             Err(denial) => {
                 self.emitter.emit_order_denied(&order, &denial.to_string());
@@ -1715,11 +1717,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let ws_client = self.arm_ws_client_for_order(
-                order_guard,
-                opens_exposure,
-                &[order.client_order_id()],
-            );
+            let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
             let dispatch_state = self.ws_dispatch_state.clone();
             let denied_order = order.clone();
 
@@ -1907,8 +1905,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let ws_client =
-            self.arm_ws_client_for_order(order_guard, opens_exposure, &[order.client_order_id()]);
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
         let cloid_hex = Ustr::from(&cloid.to_hex());
         let dispatch_state = self.ws_dispatch_state.clone();
         let nested_spawner = task_spawner.clone();
@@ -1993,7 +1990,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // Gate check BEFORE per-order conversion so disconnected / recovering / halted
         // lists fail fast and atomically with explicit OrderDenied events.
         let opens_exposure = orders.iter().any(|o| !o.is_closed() && !o.is_reduce_only());
-        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+        let openings = orders
+            .iter()
+            .filter(|o| !o.is_closed() && !o.is_reduce_only())
+            .map(|o| (o.strategy_id(), cmd.ts_init));
+        let order_guard = match self.velo_gates.acquire_strategy_order_guard(openings) {
             Ok(guard) => guard,
             Err(denial) => {
                 let reason = denial.to_string();
@@ -2140,11 +2141,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let emitter = self.emitter.clone();
         let clock = self.clock;
-        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-        if opens_exposure {
-            ws_client = ws_client
-                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
         let dispatch_state = self.ws_dispatch_state.clone();
         let staged_brackets = self.staged_brackets.clone();
         let builder = self.http_client.builder_attribution();
@@ -2223,7 +2220,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
 
         let opens_exposure = !order.is_reduce_only();
-        let order_guard = match self.velo_gates.acquire_order_guard(opens_exposure) {
+        let opening = opens_exposure.then_some((order.strategy_id(), cmd.ts_init));
+        let order_guard = match self.velo_gates.acquire_strategy_order_guard(opening) {
             Ok(guard) => guard,
             Err(denial) => {
                 emit_modify_failure(
@@ -2451,11 +2449,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
         hyperliquid_order.cloid = Some(cloid);
 
         let dispatch_state = self.ws_dispatch_state.clone();
-        let mut ws_client = self.ws_client.clone().with_order_guard(order_guard);
-        if opens_exposure {
-            ws_client = ws_client
-                .with_opening_guard(OrderGuard::acquire([self.velo_gates.opening.clone()]));
-        }
+        let ws_client = self.arm_ws_client_for_order(order_guard, opens_exposure);
 
         if let Some(cloid) = hyperliquid_order.cloid {
             http_client.cache_client_order_id_cloid(client_order_id, cloid);
@@ -2465,15 +2459,13 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // Register on the command thread so concurrent tasks cannot stash a request
         // onto another modify intent. Failed admission clears only this generation.
         let modify_generation = old_venue_order_id.map(|old_venue_order_id| {
-            let generation = dispatch_state.mark_pending_modify_with_causation(
+            dispatch_state.register_modify(
                 client_order_id,
                 old_venue_order_id,
                 target_total_qty,
                 Some(cmd.command_id),
-            );
-            // The promotion uses this request to reduce a replacement after an in-flight fill
-            dispatch_state.stash_modify_request(client_order_id, hyperliquid_order.clone());
-            generation
+                Some(hyperliquid_order.clone()),
+            )
         });
 
         let emitter = self.emitter.clone();
@@ -2940,7 +2932,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .context("failed to fetch user abstraction")?;
 
             let ts_event = clock.get_time_ns();
-            emit_account_state(&emitter, &velo_gates, &perp_state, &spot_state, abstraction, ts_event)
+            emit_account_state(&emitter, &velo_gates, &perp_state, &spot_state, abstraction, ts_event, false)
         });
 
         Ok(())
@@ -4201,15 +4193,30 @@ impl HyperliquidExecutionClient {
                 tokio::sync::mpsc::unbounded_channel::<FollowUpHistory>();
 
             loop {
-                let (event, source, recovery_open) = next_execution_event(
-                    &mut reconnect_rx,
-                    &mut recovery_window,
-                    &mut follow_up_rx,
-                    &mut ws_client,
-                    &http_client,
-                    &dispatch_state,
-                )
-                .await;
+                let (event, source, recovery_open) = tokio::select! {
+                    event = next_execution_event(
+                        &mut reconnect_rx,
+                        &mut recovery_window,
+                        &mut follow_up_rx,
+                        &mut ws_client,
+                        &http_client,
+                        &dispatch_state,
+                    ) => event,
+                    () = dispatch_state.query_corrections.notified() => {
+                        // Query promotions have no incoming WS report to drive the drain.
+                        let ids: Vec<_> = dispatch_state.pending_corrective.iter()
+                            .map(|c| *c.key()).collect();
+                        for cid in ids {
+                            if let Some(correction) = dispatch_state.take_corrective(&cid) {
+                                spawn_corrective_reduce(
+                                    &ws_client, &http_client, &dispatch_state, cid, correction,
+                                    &session_spawner, &velo_gates,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                };
 
                 if let Some((conn, recovery)) = recovery_open
                     && (velo_gates.connection.state().generation != conn
@@ -4365,6 +4372,7 @@ impl HyperliquidExecutionClient {
                                         cid,
                                         corrective,
                                         &session_spawner,
+                                        &velo_gates,
                                     );
                                 }
 
@@ -4455,8 +4463,10 @@ impl HyperliquidExecutionClient {
                                 continue;
                             }
                             let state = data.clearinghouse_state;
-                            if data.dex.as_deref().is_none_or(str::is_empty) {
-                                velo_gates.note_positions(&state);
+                            // The account valuation uses the default clearinghouse.
+                            // A named-DEX fragment is not an account replacement.
+                            if data.dex.as_deref().is_some_and(|dex| !dex.is_empty()) {
+                                continue;
                             }
                             emit_account_state(
                                 &emitter,
@@ -4465,6 +4475,7 @@ impl HyperliquidExecutionClient {
                                 &spot_state,
                                 abstraction,
                                 clock.get_time_ns(),
+                                true,
                             )
                             .inspect(|()| perp_state = state)
                             .unwrap_or_else(|e| {
@@ -4479,6 +4490,7 @@ impl HyperliquidExecutionClient {
                                 &state,
                                 abstraction,
                                 clock.get_time_ns(),
+                                false,
                             )
                             .inspect(|()| spot_state = state)
                             .unwrap_or_else(|e| {
@@ -4551,13 +4563,13 @@ fn emit_account_state(
     spot_state: &SpotClearinghouseState,
     abstraction: HyperliquidAccountAbstraction,
     ts_event: UnixNanos,
+    new_positions: bool,
 ) -> anyhow::Result<()> {
     let (balances, margins) =
         parse_combined_account_balances_and_margins(perp_state, spot_state, abstraction)
             .context("failed to parse combined account balances and margins")?;
-    if let Some(equity) = compute_account_equity_usdc(perp_state, spot_state, abstraction) {
-        velo_gates.set_latest_equity_usdc(equity);
-    }
+    let equity = compute_account_equity_usdc(perp_state, spot_state, abstraction);
+    velo_gates.note_account_report(perp_state, ts_event, equity, new_positions)?;
     emitter.emit_account_state(balances, margins, true, ts_event, None);
     Ok(())
 }
@@ -6306,13 +6318,13 @@ fn spawn_active_sibling_resize(
 
     // Tag OUO sibling resize with a fresh synthetic causation ID distinct from any user
     // `ModifyOrder::command_id` so it cannot spoof confirmation of a user amend.
-    let generation = dispatch_state.mark_pending_modify_with_causation(
+    let generation = dispatch_state.register_modify(
         client_order_id,
         old_venue_order_id,
         target_total_qty,
         Some(UUID4::new()),
+        Some(order.clone()),
     );
-    dispatch_state.stash_modify_request(client_order_id, order.clone());
     let action = HyperliquidExchangeAction::Modify {
         modify: HyperliquidExchangeModifyOrderRequest {
             oid: HyperliquidExchangeModifyTarget::Cloid(cloid),
@@ -6746,71 +6758,160 @@ fn handle_execution_report(
     }
 }
 
-/// Posts a corrective reduce queued by the cancel-replace promotion.
-///
-/// Runs on the runtime (not the WS receive loop) so the post does not block
-/// event processing. Keeps the re-armed pending-modify marker only while the
-/// reduce may still be live (a clean ack, or a transport failure the WS may
-/// reconcile); clears it otherwise so a stale marker cannot hold a later real
-/// `CANCELED(oid)` as a cancel-before-accept leg. Clears only the reduce's own
-/// marker, so a modify of the order still in flight keeps its own.
+/// A replacement can exceed its cumulative target even though the local
+/// order now shows only that target. Block additional openings until the
+/// shrink is confirmed, or a full verification follows a protective cancel.
 fn spawn_corrective_reduce(
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &Arc<WsDispatchState>,
     client_order_id: ClientOrderId,
-    corrective: CorrectiveReduce,
+    mut corrective: CorrectiveReduce,
     task_spawner: &TaskSpawner,
+    gates: &HyperliquidExecutionGates,
 ) {
-    let ws_client = ws_client.clone();
-    let http_client = http_client.clone();
-    let dispatch_state = dispatch_state.clone();
-    let CorrectiveReduce {
-        oid,
-        generation,
-        request,
-    } = corrective;
+    let ws = ws_client.clone();
+    let http = http_client.clone();
+    let state = dispatch_state.clone();
+    let gates = gates.clone();
+    let hold = corrective
+        .hold
+        .take()
+        .unwrap_or_else(|| gates.begin_correction());
+    let generation = corrective.generation;
+    let created = get_atomic_clock_realtime().get_time_ns();
 
     if let Err(e) = task_spawner.spawn(async move {
-        let action = HyperliquidExchangeAction::Modify {
-            modify: HyperliquidExchangeModifyOrderRequest {
-                oid: oid.into(),
-                order: request,
-            },
-        };
+        let mut hold = hold;
+        if !corrective.cancel_only {
+            if resize_replacement(
+                &ws,
+                &http,
+                &state,
+                &gates,
+                client_order_id,
+                &corrective,
+                created,
+            )
+            .await
+            {
+                hold.confirmed = true;
+                return;
+            }
+            state.clear_modify_generation(&client_order_id, generation);
+        }
 
-        let keep_marker = match ws_client.post_action_exec(&http_client, &action).await {
-            Ok(resp) if resp.is_ok() && extract_inner_error(&resp).is_none() => {
-                log::debug!("Corrective reduce acknowledged for {client_order_id} on oid {oid}");
-                true
+        // Cancel by stable CLOID first: a timed-out modify can already have
+        // replaced the old OID. An ACK alone does not release this hold;
+        // its drop requests reconciliation against actual venue leaves.
+        let cancel = protective_cancel(&corrective);
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
             }
-            Ok(resp) => {
-                let reason =
-                    extract_inner_error(&resp).unwrap_or_else(|| extract_error_message(&resp));
-                log::warn!(
-                    "Corrective reduce rejected for {client_order_id} on oid {oid}: {reason}"
-                );
-                false
+            let Ok(guard) = gates.acquire_cancel_guard() else {
+                continue;
+            };
+            let client = ws.clone().with_action_guard(guard);
+            match client.post_action_exec(&http, &cancel).await {
+                Ok(resp) if resp.is_ok() && extract_inner_error(&resp).is_none() => return,
+                Ok(resp) => log::warn!(
+                    "Protective cancel for {client_order_id} rejected: {}",
+                    extract_inner_error(&resp).unwrap_or_else(|| extract_error_message(&resp)),
+                ),
+                Err(e) => log::warn!("Protective cancel failed for {client_order_id}: {e}"),
             }
-            Err(e) if e.is_transport_error() => {
-                log::warn!(
-                    "Corrective reduce transport failure for {client_order_id} on oid {oid}: \
-                     {e}; awaiting WS reconciliation",
-                );
-                true
-            }
-            Err(e) => {
-                log::warn!("Corrective reduce failed for {client_order_id} on oid {oid}: {e}");
-                false
-            }
-        };
-
-        if !keep_marker {
+        }
+        log::error!("Unconfirmed protective cancel on {client_order_id}; verifying open orders");
+    }) {
+        if generation != 0 {
             dispatch_state.clear_modify_generation(&client_order_id, generation);
         }
-    }) {
-        log::warn!("Skipping Hyperliquid corrective reduce after shutdown began: {e}");
+        log::warn!("Corrective task unavailable for {client_order_id}: {e}");
     }
+}
+
+fn protective_cancel(correction: &CorrectiveReduce) -> HyperliquidExchangeAction {
+    let asset = correction.request.asset;
+    if let Some(cloid) = correction.request.cloid {
+        HyperliquidExchangeAction::CancelByCloid {
+            cancels: vec![HyperliquidExchangeCancelByCloidRequest { asset, cloid }],
+            fast: None,
+        }
+    } else {
+        HyperliquidExchangeAction::Cancel {
+            cancels: vec![HyperliquidExchangeCancelOrderRequest {
+                asset,
+                oid: correction.oid,
+            }],
+            fast: None,
+        }
+    }
+}
+
+async fn resize_replacement(
+    ws: &HyperliquidWebSocketClient,
+    http: &HyperliquidHttpClient,
+    state: &WsDispatchState,
+    gates: &HyperliquidExecutionGates,
+    cid: ClientOrderId,
+    correction: &CorrectiveReduce,
+    created: UnixNanos,
+) -> bool {
+    let confirmed = || {
+        !state.modify_pending(&cid, correction.generation)
+            && (state.filled_orders.contains(&cid)
+                || state
+                    .cached_venue_order_id(&cid)
+                    .is_some_and(|id| venue_oid(id) > correction.oid))
+    };
+    if !state.modify_pending(&cid, correction.generation) {
+        return confirmed();
+    }
+    // This task owns a correction hold. Preserve the other guards, including
+    // global halt and recovery, and fall back to cancel when they are closed.
+    let Ok(mut guard) = gates.acquire_order_guard(false) else {
+        return false;
+    };
+    let mut client = ws.clone();
+    if !correction.request.reduce_only {
+        let Some(context) = state.lookup_context(&cid) else {
+            return confirmed();
+        };
+        if guard
+            .bind_strategy(
+                &gates.opening,
+                context.identity.strategy_id.as_str(),
+                created.as_u64(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        client = client.with_opening_guard(OrderGuard::acquire([gates.opening.clone()]));
+    }
+    client = client.with_order_guard(guard);
+    let modify = HyperliquidExchangeModifyOrderRequest {
+        oid: correction.oid.into(),
+        order: correction.request.clone(),
+    };
+    if let Err(e) = client.post_corrective_modify(http, modify).await {
+        log::warn!("Corrective modify failed for {cid}: {e}");
+        return confirmed();
+    }
+    // A POST only acknowledges submission. Wait for the new leg or an
+    // observed terminal order. Never wait on the WS consumer thread.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let progress = state.modify_progress.notified();
+            if !state.modify_pending(&cid, correction.generation) {
+                return confirmed();
+            }
+            progress.await;
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn remove_cloid_mapping_for_client_order_id(
@@ -9588,6 +9689,220 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::partial("0.165", false)]
+    #[case::full("1.000", true)]
+    fn test_cancel_replace_old_trade_after_new_accept(
+        #[case] size: &str,
+        #[case] cancel_only: bool,
+    ) {
+        let ws = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let gates = super::HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let state = WsDispatchState::with_gates(gates.clone());
+        let cid = ClientOrderId::from("O-LATE-TRADE");
+        let mut context = test_context(cid);
+        context.quantity = Quantity::from("2.000");
+        state.register_context(context);
+        state.insert_accepted(cid);
+        let old = VenueOrderId::new("100");
+        state.record_venue_order_id(cid, old);
+        let target = Quantity::from("1.000");
+        let mut request = limit_request(Decimal::ONE);
+        request.cloid = Some(Cloid::from_client_order_id(cid));
+        let original = state.register_modify(cid, old, target, None, Some(request));
+        let dispatch = |report| {
+            handle_execution_report(report, &state, &emitter, &ws, &http, UnixNanos::default()).1
+        };
+        let mut canceled = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "100",
+            OrderStatus::Canceled,
+            context.quantity,
+        );
+        canceled.filled_qty = Quantity::from(size);
+        assert!(dispatch(ExecutionReport::Order(canceled)).is_none());
+        let accepted = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "101",
+            OrderStatus::Accepted,
+            target,
+        );
+        assert!(dispatch(ExecutionReport::Order(accepted)).is_none());
+        let old_fill =
+            make_fill_report_with_qty(Some(cid.as_str()), "100", "OLD-1", Quantity::from(size));
+        let opening = gates.acquire_order_guard(true).unwrap();
+        let (_, mut correction) = dispatch(ExecutionReport::Fill(old_fill.clone())).unwrap();
+        assert!(opening.check().is_err());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert_eq!(correction.oid, 101);
+        assert_eq!(correction.cancel_only, cancel_only);
+        assert!(matches!(
+            super::protective_cancel(&correction),
+            HyperliquidExchangeAction::CancelByCloid { cancels, .. }
+                if cancels[0].cloid == Cloid::from_client_order_id(cid)
+        ));
+        assert!(dispatch(ExecutionReport::Fill(old_fill)).is_none());
+        assert_eq!(drain_events(&mut rx).len(), 2);
+        if cancel_only {
+            assert!(state.filled_orders.contains(&cid));
+            assert!(!state.has_pending_modify(&cid));
+            return;
+        }
+        assert_eq!(correction.request.size, Decimal::new(835, 3));
+        assert!(!correction.request.reduce_only);
+        // Delayed failure of the original command cannot clear its successor.
+        state.clear_modify_generation(&cid, original);
+        assert!(state.modify_pending(&cid, correction.generation));
+        // Coalesce another old-leg fill until the shrink is acknowledged.
+        let late =
+            make_fill_report_with_qty(Some(cid.as_str()), "100", "OLD-2", Quantity::from("0.100"));
+        assert!(dispatch(ExecutionReport::Fill(late)).is_none());
+        let shrunk = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "102",
+            OrderStatus::Accepted,
+            Quantity::from("0.835"),
+        );
+        let (_, mut next) = dispatch(ExecutionReport::Order(shrunk)).unwrap();
+        correction.hold.as_mut().unwrap().confirmed = true;
+        drop(correction);
+        // No task has taken the next correction yet. Openings remain fenced.
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert_eq!(next.oid, 102);
+        assert_eq!(next.request.size, Decimal::new(735, 3));
+        let final_leg = make_status_report_with_quantity(
+            Some(cid.as_str()),
+            "103",
+            OrderStatus::Accepted,
+            Quantity::from("0.735"),
+        );
+        assert!(dispatch(ExecutionReport::Order(final_leg)).is_none());
+        next.hold.as_mut().unwrap().confirmed = true;
+        drop(next);
+        assert!(gates.acquire_order_guard(true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_cancel_replace_failed_correction_requires_verification() {
+        let gates = super::HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        gates.confirm_account_snapshot(gates.connection.state().generation);
+        let state = Arc::new(WsDispatchState::new());
+        let cid = ClientOrderId::from("O-CORRECTION-FAILED");
+        let context = test_context(cid);
+        state.register_context(context);
+        let request = limit_request(Decimal::ONE);
+        let generation = state.register_modify(
+            cid,
+            VenueOrderId::new("101"),
+            Quantity::from("1.000"),
+            None,
+            Some(request.clone()),
+        );
+        // Neither client is connected. The sender and the fallback cancel
+        // must fail locally, revoke old leases and wake account verification.
+        let tasks = TaskGroup::new();
+        let before = gates.acquire_order_guard(true).unwrap();
+        super::spawn_corrective_reduce(
+            &make_ws_client(),
+            &make_http_client(),
+            &state,
+            cid,
+            super::CorrectiveReduce {
+                oid: 101,
+                generation,
+                request,
+                cancel_only: false,
+                hold: None,
+            },
+            &tasks.spawner().unwrap(),
+            &gates,
+        );
+        assert!(before.check().is_err());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            gates.account_activity.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(!state.has_pending_modify(&cid));
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+    }
+
+    #[test]
+    fn test_cancel_replace_terminal_old_trade_before_accept_preserves_cancel() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::from("O-FULL-BEFORE-ACCEPT");
+        let old = VenueOrderId::new("100");
+        let context = test_context(cid);
+        state.register_context(context);
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, old);
+        let mut request = limit_request(context.quantity.as_decimal());
+        request.cloid = Some(Cloid::from_client_order_id(cid));
+        state.register_modify(cid, old, context.quantity, None, Some(request));
+        let (emitter, _rx) = test_emitter();
+        let fill = make_fill_report_with_qty(Some(cid.as_str()), "100", "OLD-1", context.quantity);
+        let (_, cancel) = handle_execution_report(
+            ExecutionReport::Fill(fill),
+            &state,
+            &emitter,
+            &make_ws_client(),
+            &make_http_client(),
+            UnixNanos::default(),
+        );
+        let (_, cancel) = cancel.unwrap();
+        assert!(state.filled_orders.contains(&cid));
+        assert!(!state.has_pending_modify(&cid));
+        assert!(cancel.cancel_only);
+        assert!(matches!(
+            super::protective_cancel(&cancel),
+            HyperliquidExchangeAction::CancelByCloid { cancels, .. }
+                if cancels[0].cloid == Cloid::from_client_order_id(cid)
+        ));
+    }
+
+    #[test]
+    fn test_cancel_replace_fences_openings_until_confirmed_or_verified() {
+        let gates = super::HyperliquidExecutionGates::new();
+        gates.opening.bind_account_connection(&gates.connection);
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let conn = gates.connection.state().generation;
+        gates.confirm_account_snapshot(conn);
+        let queued = gates.acquire_order_guard(true).unwrap();
+        let mut first = gates.begin_correction();
+        let second = gates.begin_correction();
+        assert!(queued.check().is_err());
+        assert!(gates.acquire_order_guard(true).is_err());
+        assert!(gates.acquire_order_guard(false).is_ok());
+        assert!(gates.acquire_cancel_guard().is_ok());
+        first.confirmed = true;
+        drop(first);
+        assert!(gates.acquire_order_guard(true).is_err());
+        let revision = gates.private_revision();
+        drop(second);
+        assert!(gates.private_revision() > revision);
+        assert!(!gates.confirm_account_snapshot_if_current(conn, revision));
+        assert!(!gates.opening.account_snapshot_current());
+        assert!(gates.acquire_order_guard(true).is_err());
+        gates.confirm_account_snapshot(conn);
+        assert!(gates.acquire_order_guard(true).is_ok());
+        assert!(queued.check().is_err());
+        let mut normal = gates.begin_correction();
+        normal.confirmed = true;
+        drop(normal);
+        assert!(gates.acquire_order_guard(true).is_ok());
+    }
+
     /// A partial fill landing mid-modify leaves the cancel-replace replacement
     /// oversized (sized at the full target). The promotion must queue a
     /// corrective reduce to `target - filled` and re-arm the marker.
@@ -9751,11 +10066,15 @@ mod tests {
         assert!(state.modify_request(&cid).is_none());
     }
 
-    /// A fill buffered during the in-flight cancel-replace is drained before
-    /// the corrective is computed, so the corrective must size from the
-    /// post-drain cumulative. A pre-drain read would see 0 filled and skip it.
+    /// The venue already debits a new-leg fill from its resting quantity.
+    /// A late old-leg fill alone creates extra quantity on the replacement.
     #[rstest]
-    fn test_cancel_replace_corrective_uses_post_drain_buffered_fill() {
+    #[case::old_leg("445117664938", true)]
+    #[case::new_leg("445117686214", false)]
+    fn test_cancel_replace_corrective_uses_post_drain_buffered_fill(
+        #[case] filled_oid: &str,
+        #[case] should_shrink: bool,
+    ) {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
@@ -9774,7 +10093,7 @@ mod tests {
 
         let buffered = make_fill_report_with_qty(
             Some("O-HER-4154-BUF"),
-            new_voi,
+            filled_oid,
             "trade-buf-4154",
             Quantity::from("0.165"),
         );
@@ -9796,16 +10115,16 @@ mod tests {
         );
 
         let _ = drain_events(&mut rx);
-        let (_, queued) =
-            corrective.expect("buffered fill drained before compute must still queue a corrective");
-        assert_eq!(queued.request.size, "0.835".parse::<Decimal>().unwrap());
+        assert_eq!(corrective.is_some(), should_shrink);
+        if let Some((_, queued)) = corrective {
+            assert_eq!(queued.request.size, "0.835".parse::<Decimal>().unwrap());
+        }
     }
 
     /// When an in-flight fill brings cumulative filled to exactly the target,
-    /// the remaining is zero, so no corrective (a reduce-to-zero is not valid)
-    /// must be queued and the marker is cleared.
+    /// cancel the replacement. A zero-sized modify is not a cancellation.
     #[rstest]
-    fn test_cancel_replace_no_corrective_when_filled_equals_target() {
+    fn test_cancel_replace_cancels_when_filled_equals_target() {
         let ws_client = make_ws_client();
         let (emitter, mut rx) = test_emitter();
         let state = WsDispatchState::new();
@@ -9838,7 +10157,12 @@ mod tests {
         );
 
         let _ = drain_events(&mut rx);
-        assert!(corrective.is_none());
+        let (_, cancel) = corrective.expect("cancel the remaining venue leg");
+        assert!(cancel.cancel_only);
+        assert!(matches!(
+            super::protective_cancel(&cancel),
+            HyperliquidExchangeAction::Cancel { cancels, .. } if cancels[0].oid == 445_117_686_214
+        ));
         assert!(state.pending_modify(&cid).is_none());
     }
 

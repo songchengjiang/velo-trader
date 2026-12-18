@@ -524,6 +524,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_strategy_request_is_revoked_even_if_pause_and_resume_coalesce() {
+        use crate::velo::HyperliquidExecutionGates;
+        use nautilus_model::identifiers::StrategyId;
+
+        let gates = HyperliquidExecutionGates::new();
+        gates.mark_connected();
+        gates.mark_recovery_ready();
+        let writer = ActionWriter::new(64, gates.connection.clone());
+        let mut queues = writer.open_queue();
+        let a = StrategyId::from("STRAT-A");
+        let b = StrategyId::from("STRAT-B");
+        let now = || nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+        let old = now();
+        let guard = gates
+            .acquire_strategy_order_guard([(b, old), (a, old)])
+            .unwrap();
+        let other = gates.acquire_strategy_order_guard([(b, old)]).unwrap();
+        let request = writer.submit(
+            1,
+            PostRequest::Action {
+                payload: dummy_action_request(1),
+            },
+            0,
+            Duration::from_secs(5),
+            Some(&guard),
+            ActionPriority::Normal,
+        );
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let queued = queues.normal.try_recv().unwrap();
+        gates.opening.set_strategy_paused(a.as_str(), true);
+        assert!(gates.acquire_strategy_order_guard([(a, now())]).is_err());
+        assert!(gates.acquire_strategy_order_guard([]).is_ok());
+        assert!(gates.acquire_cancel_guard().is_ok());
+        gates.opening.set_strategy_paused(a.as_str(), false);
+        assert!(matches!(
+            timeout(Duration::from_secs(1), request).await.unwrap(),
+            Err(PostRequestError::BeforeDispatch(Error::OrderNotSent(
+                OrderDenial::StrategyInvalidated
+            )))
+        ));
+        assert_eq!(queued.guard.check(), Err(OrderDenial::StrategyInvalidated));
+        assert!(gates.acquire_strategy_order_guard([(a, old)]).is_err());
+        assert!(gates.acquire_strategy_order_guard([(a, now())]).is_ok());
+        assert!(other.check().is_ok());
+    }
+
+    #[tokio::test]
     async fn priority_cancel_dispatches_without_blocking_when_normal_queue_saturated() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

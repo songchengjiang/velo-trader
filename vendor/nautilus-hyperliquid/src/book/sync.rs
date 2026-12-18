@@ -125,6 +125,23 @@ impl BookSyncTracker {
         publication.cancel();
     }
 
+    /// Serialize the downstream clear with publication retirement. A depth-only
+    /// consumer must not invalidate another subscription's managed delta book.
+    pub(crate) fn invalidate_deltas(
+        &self,
+        instrument_id: InstrumentId,
+        compact: bool,
+        clear: impl FnOnce(),
+    ) {
+        let books = self.books.lock();
+        if let Some(book) = books.get(&instrument_id)
+            && matches!(book.sync.phase(), BookPhase::Synced(()))
+            && (!compact || book.deltas.as_ref().is_some_and(|t| !t.is_cancelled()))
+        {
+            clear();
+        }
+    }
+
     /// Commits a new compact use after any required snapshot write is queued.
     pub(crate) fn register_compact<T>(
         &self,

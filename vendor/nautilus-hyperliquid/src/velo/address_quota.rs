@@ -78,6 +78,12 @@ impl Cost {
     pub(crate) fn priority(self) -> bool {
         self.priority
     }
+
+    // Only the execution adapter can request this path for a single
+    // corrective shrink. The wire order must retain its reduce-only flag.
+    pub(crate) fn corrective_modify() -> Self {
+        Self::new(1, true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -409,6 +415,24 @@ mod tests {
         quota.update(limits(500), 42);
         assert_eq!(quota.health()["state"], "normal");
         assert!(quota.reserve(normal, false).is_ok());
+    }
+
+    #[test]
+    fn corrective_resize_is_charged_but_not_blocked_by_the_previous_modify() {
+        for expires in [false, true] {
+            let quota = AddressQuota::default();
+            quota.update(limits(37), 0);
+            let normal = Cost::new(1, false);
+            let mut original = quota.reserve(normal, expires).unwrap();
+            original.acknowledged(normal);
+            drop(original);
+            assert!(quota.reserve(normal, false).is_err());
+            let corrective = Cost::corrective_modify();
+            assert!(corrective.priority());
+            drop(quota.reserve(corrective, false).unwrap());
+            assert_eq!(quota.health()["remaining"], 35);
+            assert!(quota.reserve(normal, false).is_err());
+        }
     }
 
     #[test]

@@ -298,6 +298,7 @@ struct MockLiveState {
     settlement: tokio::sync::watch::Sender<Value>,
     btc_quote: tokio::sync::watch::Sender<(u64, u64)>,
     btc_book: tokio::sync::watch::Sender<(u64, u64)>,
+    btc_l2_subscriptions: AtomicUsize,
     btc_mark: tokio::sync::watch::Sender<u64>,
     book_reads: AtomicUsize,
     charge_taker: std::sync::atomic::AtomicBool,
@@ -572,13 +573,22 @@ async fn spawn_minimal_mock_ws(
                             ws.send(Message::Text(bbo.to_string().into())).await.unwrap();
                             continue;
                         }
-                        Ok(()) = books.changed(), if btc_streams.contains("l2Book") => {
+                        Ok(()) = books.changed(), if btc_streams.contains("l2Book") || btc_streams.contains("l2") => {
                             let (ask, time) = *books.borrow_and_update();
-                            let book = json!({"channel":"l2Book","data":{
-                                "coin":"BTC","time":time,"levels":[
-                                    [level(ask - 1),level(ask - 2)],[level(ask),level(ask + 1)]
-                                ]
-                            }});
+                            let book = if ask == 0 {
+                                // An out-of-order incremental update invalidates the compact book.
+                                json!({"channel":"l2","data":{"u":{"c":"BTC","t":time,"r":[[],[]],"l":[[],[]]}}})
+                            } else {
+                                let bid = if ask == 50_033 { 50_012 } else { ask - 1 };
+                                let snapshot = json!({"coin":"BTC","time":time,"levels":[
+                                    [level(bid),level(bid - 1)],[level(ask),level(ask + 1)]
+                                ]});
+                                if btc_streams.contains("l2") {
+                                    json!({"channel":"l2","data":{"s":snapshot}})
+                                } else {
+                                    json!({"channel":"l2Book","data":snapshot})
+                                }
+                            };
                             ws.send(Message::Text(book.to_string().into())).await.unwrap();
                             continue;
                         }
@@ -639,13 +649,16 @@ async fn spawn_minimal_mock_ws(
                             });
                             let _ = ws.send(Message::Text(ack.to_string().into())).await;
                             if val["method"] == "unsubscribe" {
-                                if sub["coin"] == "BTC" {
+                                if sub["coin"] == "BTC" || sub["c"] == "BTC" {
                                     btc_streams.remove(sub_type);
                                 }
                                 continue;
                             }
-                            if sub["coin"] == "BTC" {
+                            if sub["coin"] == "BTC" || sub["c"] == "BTC" {
                                 btc_streams.insert(sub_type.to_owned());
+                                if sub_type == "l2" {
+                                    state.btc_l2_subscriptions.fetch_add(1, Ordering::SeqCst);
+                                }
                             }
                             if sub_type == "clearinghouseState" {
                                 account_user = sub.get("user").cloned();
@@ -1101,6 +1114,7 @@ async fn mock_live_host(
         max_order_notional,
         max_market_exposure,
         false,
+        BookFeedMode::Snapshot,
     )
     .await
 }
@@ -1111,11 +1125,13 @@ async fn mock_host(
     max_order_notional: Option<Decimal>,
     max_market_exposure: Option<Decimal>,
     paper: bool,
+    book_feed: BookFeedMode,
 ) -> MockHost {
     let state = Arc::new(MockLiveState {
         settlement: tokio::sync::watch::channel(Value::Null).0,
         btc_quote: tokio::sync::watch::channel((50_000, 0)).0,
         btc_book: tokio::sync::watch::channel((50_000, 0)).0,
+        btc_l2_subscriptions: AtomicUsize::new(0),
         btc_mark: tokio::sync::watch::channel(50_000).0,
         book_reads: AtomicUsize::new(0),
         charge_taker: std::sync::atomic::AtomicBool::new(false),
@@ -1134,7 +1150,7 @@ async fn mock_host(
     let venue = Venue::from("HYPERLIQUID");
 
     let options = HyperliquidLiveOptions {
-        book_feed: BookFeedMode::Snapshot,
+        book_feed,
         normalize_prices: true,
         base_url_http: Some(format!("http://{http_addr}/info")),
         base_url_ws: Some(format!("ws://{ws_addr}/ws")),
@@ -1197,18 +1213,27 @@ async fn mock_host(
 #[test]
 fn live_ts_books_survive_manual_unsubscribe() {
     for deltas in [false, true] {
-        check_ts_depth(false, deltas);
+        check_ts_depth(false, deltas, BookFeedMode::Snapshot);
     }
 }
 
 #[test]
 fn paper_ts_books_and_ioc_follow_bbo_when_depth_stalls() {
     for deltas in [false, true] {
-        check_ts_depth(true, deltas);
+        check_ts_depth(true, deltas, BookFeedMode::Snapshot);
     }
 }
 
-fn check_ts_depth(paper: bool, deltas: bool) {
+#[test]
+fn compact_ts_books_clear_on_gap_and_use_the_newest_top_for_admission() {
+    for paper in [true, false] {
+        for deltas in [false, true] {
+            check_ts_depth(paper, deltas, BookFeedMode::Compact);
+        }
+    }
+}
+
+fn check_ts_depth(paper: bool, deltas: bool, feed: BookFeedMode) {
     use nautilus_model::enums::OrderStatus;
     use velo_command::strategy_step::{
         Session, StepBatch, StepReply, StepRequest, StrategyMarketSnapshot,
@@ -1216,7 +1241,8 @@ fn check_ts_depth(paper: bool, deltas: bool) {
     use velod::bridge::MarketMailbox;
 
     run_isolated_local_test(move || async move {
-        let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper).await;
+        let compact = feed == BookFeedMode::Compact;
+        let (host, dir, http, ws, state) = mock_host(None, false, None, None, paper, feed).await;
         host.run_hosted(move |ctx| async move {
             ctx.wait_until_running(Duration::from_secs(5)).await?;
             timeout(Duration::from_secs(5), async {
@@ -1320,6 +1346,9 @@ fn check_ts_depth(paper: bool, deltas: bool) {
                 (50_014, &["depth", "quote"][..]),
                 (50_023, &["quote"][..]),
             ] {
+                if compact && ask == 50_023 {
+                    break;
+                }
                 match ask {
                     50_013 => owner = Some(ctx.subscribe_manual_market(id).unwrap()),
                     50_014 => drop(owner.take()),
@@ -1381,22 +1410,75 @@ fn check_ts_depth(paper: bool, deltas: bool) {
                     );
                 }
             }
+            if compact {
+                let subs = state.btc_l2_subscriptions.load(Ordering::SeqCst);
+                state.btc_book.send_replace((0, previous_ms - 1));
+                timeout(Duration::from_secs(4), async {
+                    while state.btc_l2_subscriptions.load(Ordering::SeqCst) <= subs
+                        || mailbox.depth() == 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("compact invalidation must trigger both a reset and resubscription");
+                let mut gap = StepBatch::default();
+                assert!(mailbox.drain_into_batch(&mut gap));
+                assert_eq!(
+                    gap.gaps,
+                    [(id, velo_command::strategy_step::InputGap::BookDeltas)]
+                );
+                assert!(gap.book_deltas.is_empty());
+                driver
+                    .send(StepRequest::StepBatch(Box::new(gap)), 1, 0)
+                    .unwrap();
+                assert!(matches!(
+                    driver.receive().await.unwrap(),
+                    StepReply::StepDone { .. }
+                ));
+                assert_eq!(
+                    ctx.query_book_from_cache(&instrument, 2)
+                        .unwrap()
+                        .asks
+                        .len(),
+                    1
+                );
+                assert!(!mailbox.push_timer(previous_ms + 1));
+                let mut timer = StepBatch::default();
+                assert!(mailbox.drain_into_batch(&mut timer));
+                driver
+                    .send(StepRequest::StepBatch(Box::new(timer)), 1, 0)
+                    .unwrap();
+                let StepReply::StepDone { logs, .. } = driver.receive().await.unwrap() else {
+                    panic!("timer failed after compact invalidation")
+                };
+                assert_eq!(
+                    logs,
+                    [json!(["timer", 1, 1, 50013, 50014, 50014, 1]).to_string()]
+                );
+            }
+            let ioc = |price: &str, amount: &str| StrategyTrade::Limit {
+                instrument_id: id,
+                side: OrderSide::Buy,
+                amount: amount.into(),
+                price: price.into(),
+                tif: Some(StrategyTimeInForce::Ioc),
+                sl: None,
+                tp: None,
+                reduce_only: false,
+                ttl_ms: None,
+                client_order_id: None,
+            };
             if paper {
-                // An IOC through the prior 50014 ask must not fill. The same
-                // size at the new ask must still execute at the current price.
-                for (count, price) in [(1, "50016"), (2, "50023")] {
-                    let order = StrategyTrade::Limit {
-                        instrument_id: id,
-                        side: OrderSide::Buy,
-                        amount: "0.01000".into(),
-                        price: price.into(),
-                        tif: Some(StrategyTimeInForce::Ioc),
-                        sl: None,
-                        tp: None,
-                        reduce_only: false,
-                        ttl_ms: None,
-                        client_order_id: None,
-                    };
+                // Compact recovery may consume the BBO, never the retired second level.
+                // For snapshots, a newer BBO must replace the prior 50014 ask.
+                let cases: &[(usize, &str)] = if compact {
+                    &[(1, "50016")]
+                } else {
+                    &[(1, "50016"), (2, "50023")]
+                };
+                for &(count, price) in cases {
+                    let order = ioc(price, if compact { "0.60000" } else { "0.01000" });
                     ctx.dispatch_strategy_trade_fire_and_forget(sid, &order, &instrument)
                         .unwrap();
                     timeout(Duration::from_secs(4), async {
@@ -1421,7 +1503,10 @@ fn check_ts_depth(paper: bool, deltas: bool) {
                         .iter()
                         .find(|o| o.price().unwrap().as_f64() == price.parse::<f64>().unwrap())
                         .unwrap();
-                    if count == 1 {
+                    if compact {
+                        assert_eq!(order.status(), OrderStatus::Canceled);
+                        assert_eq!(order.filled_qty().as_f64(), 0.5);
+                    } else if count == 1 {
                         assert_eq!(order.status(), OrderStatus::Canceled);
                         assert_eq!(order.filled_qty().as_f64(), 0.0);
                         assert!(
@@ -1435,11 +1520,172 @@ fn check_ts_depth(paper: bool, deltas: bool) {
                     }
                 }
             }
+            if compact {
+                // A recovered, wider L2 outranks the narrow BBO until the next quote.
+                let time = nautilus_core::time::get_atomic_clock_realtime()
+                    .get_time_ms()
+                    .max(previous_ms + 1);
+                state.btc_book.send_replace((50_033, time));
+                let mut batch = StepBatch::default();
+                timeout(Duration::from_secs(4), async {
+                    while !mailbox.drain_into_batch(&mut batch) {
+                        mailbox.notified().await;
+                    }
+                })
+                .await?;
+                driver
+                    .send(StepRequest::StepBatch(Box::new(batch)), 1, 0)
+                    .unwrap();
+                assert!(matches!(
+                    driver.receive().await.unwrap(),
+                    StepReply::StepDone { .. }
+                ));
+                assert!(!mailbox.push_timer(time));
+                let mut timer = StepBatch::default();
+                assert!(mailbox.drain_into_batch(&mut timer));
+                driver
+                    .send(StepRequest::StepBatch(Box::new(timer)), 1, 0)
+                    .unwrap();
+                let StepReply::StepDone { logs, .. } = driver.receive().await.unwrap() else {
+                    panic!("timer failed after compact recovery")
+                };
+                assert_eq!(
+                    logs,
+                    [json!(["timer", 2, 2, 50012, 50033, 50033, 2]).to_string()]
+                );
+                let book = ctx.query_book_from_cache(&instrument, 2).unwrap();
+                let q = ctx.cached_quote(&instrument).unwrap();
+                assert_eq!(q.ts_event.as_u64(), time * 1_000_000);
+                assert_eq!(q.ask_price, book.asks[0].price);
+                assert_eq!(q.bid_price, book.bids[0].price);
+                assert_eq!(ctx.query_quote(&instrument).await.unwrap(), q);
+                ctx.risk_gate()
+                    .configure(
+                        velo_engine_core::risk_guard::RiskLimitUpdate {
+                            max_spread_bps: Some(2),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let err = ctx
+                    .dispatch_strategy_trade_fire_and_forget(
+                        sid,
+                        &ioc("50033", "0.01000"),
+                        &instrument,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.code, "spread_too_wide");
+                // A conflicting BBO at the very same millisecond takes precedence.
+                // A subsequent BBO must keep advancing the selected top as well.
+                for (ask, at) in [(50_034, time), (50_035, time + 1)] {
+                    state.btc_quote.send_replace((ask, at));
+                    let mut batch = StepBatch::default();
+                    timeout(Duration::from_secs(4), async {
+                        while !mailbox.drain_into_batch(&mut batch) {
+                            mailbox.notified().await;
+                        }
+                    })
+                    .await?;
+                    let quote = batch.quotes[0];
+                    assert_eq!(ctx.cached_quote(&instrument).unwrap(), quote);
+                    assert_eq!(ctx.query_quote(&instrument).await.unwrap(), quote);
+                    assert_eq!(
+                        ctx.query_book_from_cache(&instrument, 2)
+                            .unwrap()
+                            .asks
+                            .len(),
+                        1
+                    );
+                    driver
+                        .send(StepRequest::StepBatch(Box::new(batch)), 1, 0)
+                        .unwrap();
+                    let StepReply::StepDone { logs, .. } = driver.receive().await.unwrap() else {
+                        panic!("new BBO failed after compact recovery")
+                    };
+                    assert_eq!(
+                        logs,
+                        [json!(["quote", 1, 1, ask - 1, ask, ask, 1]).to_string()]
+                    );
+                }
+            }
             for request in [StepRequest::Stop, StepRequest::FinishStop] {
                 driver.send(request, 1, 0).unwrap();
                 driver.receive().await.unwrap();
             }
             driver.exit.await.unwrap().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn live_strategy_pauses_revoke_pending_openings_without_affecting_siblings() {
+    use nautilus_model::identifiers::ClientOrderId;
+    use velo_engine_core::risk_guard::{ProposedRiskOrder, RiskLimitUpdate};
+
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, _) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            let gates = &handle.gates;
+            timeout(Duration::from_secs(4), async {
+                while !gates.recovery.state().ready {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let sid = StrategyId::from("VELO-STRAT-PAUSE");
+            let sibling = StrategyId::from("VELO-STRAT-OTHER");
+            let risk = ctx.risk_gate();
+            let now = || nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+            let acquire = || gates.acquire_strategy_order_guard([(sid, now())]);
+            let other = gates
+                .acquire_strategy_order_guard([(sibling, now())])
+                .unwrap();
+            let before_config = acquire().unwrap();
+            risk.set_strategy_paused(sid.as_str(), true).unwrap();
+            assert!(before_config.check().is_err());
+            assert!(acquire().is_err());
+            risk.clear_strategy_limits(sid.as_str()).unwrap();
+            assert!(before_config.check().is_err());
+            let queued = acquire().unwrap();
+            risk.configure(
+                RiskLimitUpdate {
+                    strategy: Some(sid.to_string()),
+                    max_consecutive_rejections: Some(1),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let cid = ClientOrderId::from("O-PAUSE-1");
+            risk.admit(&[ProposedRiskOrder {
+                client_order_id: cid,
+                instrument_id: ctx.resolve_instrument("BTC").unwrap().id(),
+                strategy_id: Some(sid),
+                side: OrderSide::Buy,
+                price: Price::from("50000"),
+                quantity: Decimal::ONE,
+                notional: Some(50000.into()),
+                reduce_only: false,
+                is_resting_limit: true,
+            }])
+            .unwrap();
+            risk.on_order_rejected(&cid);
+            assert!(queued.check().is_err());
+            assert!(acquire().is_err());
+            assert!(other.check().is_ok());
+            assert!(gates.acquire_strategy_order_guard([]).is_ok());
+            assert!(gates.acquire_cancel_guard().is_ok());
+            risk.set_strategy_paused(sid.as_str(), false).unwrap();
+            assert!(queued.check().is_err());
+            assert!(acquire().is_ok());
             Ok(())
         })
         .await
@@ -1669,6 +1915,77 @@ fn live_startup_uses_current_positions_even_with_one_sided_fill_history() {
             ws.abort();
         });
     }
+}
+
+#[test]
+fn private_equity_and_public_quotes_value_the_same_position_once() {
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use velo_engine_core::risk_guard::RiskLimitUpdate;
+
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(Some("0.001"), false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ctx.wait_until_running(Duration::from_secs(5)).await?;
+            let handle = ctx.adapter.as_ref().unwrap().execution_handle().unwrap();
+            timeout(Duration::from_secs(4), async {
+                while !handle.gates.recovery.state().ready {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let _owner = ctx.subscribe_manual_market(id).unwrap();
+            let gate = ctx.risk_gate();
+            gate.configure(
+                RiskLimitUpdate {
+                    max_daily_loss: Some(Decimal::new(10, 2)),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(gate.status().current_equity, Some(100_000.into()));
+            let now = || get_atomic_clock_realtime().get_time_ms();
+            // The private account already includes the move from 50,000 to
+            // 50,060. The next BBO has not yet arrived on the public socket.
+            state.settlement.send_replace(json!({
+                "time": now(),
+                "assetPositions":[{"type":"oneWay","position":{
+                    "coin":"BTC","szi":"0.001","entryPx":"50000","positionValue":"50.06",
+                    "unrealizedPnl":"0.06","returnOnEquity":"0.006","marginUsed":"10.012",
+                    "leverage":{"type":"cross","value":5},
+                    "cumFunding":{"allTime":"0","sinceOpen":"0","sinceChange":"0"}
+                }}],
+                "withdrawable":"99950",
+                "crossMarginSummary":{"accountValue":"100000.06","totalRawUsd":"99950",
+                    "totalNtlPos":"50.06","totalMarginUsed":"10.012"}
+            }));
+            let peak = Decimal::new(10_000_006, 2);
+            timeout(Duration::from_secs(4), async {
+                while gate.status().current_equity != Some(peak) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            // Midpoint 49,890.5 gives a loss of 0.1095, beyond the 0.10 limit.
+            state.btc_quote.send_replace((49_891, now()));
+            timeout(Duration::from_secs(4), async {
+                while gate.status().current_equity == Some(peak) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            let status = gate.status();
+            assert_eq!(status.current_equity, Some(Decimal::new(999_998_905, 4)));
+            assert_eq!(status.peak_equity, Some(peak));
+            assert!(status.paused);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
 }
 
 #[test]

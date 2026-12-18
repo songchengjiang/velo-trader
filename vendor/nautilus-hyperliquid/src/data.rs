@@ -58,8 +58,11 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
-    enums::{BookType, OrderSide},
+    data::{
+        BookOrder, CustomData, Data, DataType, FundingRateUpdate, OrderBookDelta, OrderBookDeltas,
+        TradeTick,
+    },
+    enums::{BookType, OrderSide, RecordFlag},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -764,6 +767,14 @@ impl HyperliquidDataClient {
                                         is_snapshot,
                                         Instant::now(),
                                         |publish_deltas, publish_depth| {
+                                            // The compact reducer already applied every indexed
+                                            // update. A replacement stream may start behind the
+                                            // last published image; do not redeliver that history.
+                                            if publish_deltas && !snapshots.advance(
+                                                MarketDataChannel::Deltas, deltas.instrument_id, deltas.ts_event,
+                                            ) {
+                                                return;
+                                            }
                                             // A retired subscription or an update without a
                                             // synchronized baseline cannot refresh this feed.
                                             if publish_deltas || (publish_depth && depth.is_some()) {
@@ -814,6 +825,24 @@ impl HyperliquidDataClient {
                                         continue;
                                     }
 
+                                    // Resubscribing alone leaves the last image resident in
+                                    // Nautilus, the strategy worker and the paper exchange.
+                                    // Clear it in stream order without advancing venue time
+                                    // or refreshing any quote or book freshness clock.
+                                    book_sync.invalidate_deltas(instrument_id, output_gate.is_some(), || {
+                                        let ts_event = snapshots.0
+                                            .get(&(MarketDataChannel::Deltas, instrument_id))
+                                            .copied()
+                                            .unwrap_or_default();
+                                        let mut clear = OrderBookDelta::clear(
+                                            instrument_id, 0, ts_event, get_atomic_clock_realtime().get_time_ns(),
+                                        );
+                                        clear.flags |= RecordFlag::F_LAST as u8;
+                                        let reset = OrderBookDeltas::new(instrument_id, vec![clear]);
+                                        if let Err(e) = data_sender.send(DataEvent::Data(Data::BookDeltas(Box::new(reset)))) {
+                                            log::error!("Failed to invalidate {instrument_id} book: {e}");
+                                        }
+                                    });
                                     book::recovery::reject_snapshot(
                                         instrument_id,
                                         &book_sync,
@@ -2191,6 +2220,10 @@ impl SnapshotTimes {
         let Some((channel, id, at)) = stream_health_update(msg) else {
             return true;
         };
+        self.advance(channel, id, at)
+    }
+
+    fn advance(&mut self, channel: MarketDataChannel, id: InstrumentId, at: UnixNanos) -> bool {
         let latest = self.0.entry((channel, id)).or_insert(at);
         if at < *latest {
             return false;

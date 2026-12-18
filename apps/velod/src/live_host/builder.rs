@@ -247,6 +247,7 @@ fn finalize_node(builder: LiveNodeBuilder, args: FinalizeArgs) -> anyhow::Result
         live_execution_enabled: args.live_execution_enabled,
         paper_manual_quotes: args.paper_manual_quotes,
         manual_markets: Default::default(),
+        book_receipts: Default::default(),
         paper_funding_unsettled: None,
         reconcile_lock: Rc::new(tokio::sync::Mutex::new(())),
         twaps: Rc::default(),

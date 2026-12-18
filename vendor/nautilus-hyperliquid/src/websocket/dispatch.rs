@@ -62,8 +62,8 @@
 //! replacement `ACCEPTED`), so a dropped `ACCEPTED` does not strand the fill.
 //! A fill is buffered into [`WsDispatchState::buffered_fills`] only when the
 //! context has no price to promote with; `handle_accepted` drains the buffer
-//! on the replacement `ACCEPTED`. A delayed earlier-leg fill during a chained
-//! modify is a known limitation. See GH-3972.
+//! on the replacement `ACCEPTED`. The accepted leg retains its intended total
+//! and request size so that even a late fill on a superseded leg can resize it.
 //!
 //! When neither the replacement `ACCEPTED` nor a fill arrives, a query that
 //! resolves the replacement by `cloid` promotes the binding the same way via
@@ -72,7 +72,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ahash::AHashMap;
@@ -97,6 +97,7 @@ use ustr::Ustr;
 use crate::{
     common::consts::HYPERLIQUID_POST_ONLY_WOULD_MATCH,
     http::models::HyperliquidExchangePlaceOrderRequest,
+    velo::{CorrectionHold, HyperliquidExecutionGates},
     websocket::ExecutionReport,
 };
 
@@ -139,7 +140,7 @@ pub struct ModifyIntent {
 ///
 /// The reduce registers its own modify intent, so a failed post clears only
 /// that intent and leaves other modifies of the order queued.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CorrectiveReduce {
     /// Venue order id of the oversized replacement the reduce modifies.
     pub oid: u64,
@@ -147,6 +148,20 @@ pub struct CorrectiveReduce {
     pub generation: u64,
     /// Reduced request to send.
     pub request: HyperliquidExchangePlaceOrderRequest,
+    /// A filled target has no remaining quantity. Never post a zero-size modify.
+    pub cancel_only: bool,
+    // Acquired before publishing the correction, retained across task startup.
+    pub(crate) hold: Option<CorrectionHold>,
+}
+
+/// Keep the last accepted leg until terminal confirmation. An old leg's
+/// userEvents fill may follow both orderUpdates for the cancel-replace.
+#[derive(Debug)]
+struct Replacement {
+    oid: VenueOrderId,
+    target: Quantity,
+    request: HyperliquidExchangePlaceOrderRequest,
+    correcting: bool,
 }
 
 /// Bounded FIFO chain of in-flight modify intents for one order.
@@ -158,7 +173,6 @@ pub struct CorrectiveReduce {
 #[derive(Debug, Default)]
 struct ModifyChain {
     intents: VecDeque<ModifyIntent>,
-    next_generation: u64,
     held_cancel: Option<OrderStatusReport>,
 }
 
@@ -245,6 +259,11 @@ pub struct WsDispatchState {
     /// `OrderUpdated` path; the front intent is claimed on promotion and the
     /// next intent's old leg advances to the promoted replacement.
     pending_modify_chains: DashMap<ClientOrderId, ModifyChain>,
+    next_modify_generation: AtomicU64,
+    replacements: DashMap<ClientOrderId, Replacement>,
+    gates: Option<HyperliquidExecutionGates>,
+    pub(crate) query_corrections: tokio::sync::Notify,
+    pub(crate) modify_progress: tokio::sync::Notify,
     /// `FillReport`s buffered only when a cancel-replace fill cannot be promoted
     /// (the context carries no price); drained by the cancel-replace branch of
     /// `handle_accepted`. The common path promotes on the fill instead. See
@@ -279,6 +298,11 @@ impl Default for WsDispatchState {
             closed_venue_order_ids: Mutex::new(FifoCache::new()),
             cached_venue_order_ids: DashMap::new(),
             pending_modify_chains: DashMap::new(),
+            next_modify_generation: AtomicU64::new(1),
+            replacements: DashMap::new(),
+            gates: None,
+            query_corrections: tokio::sync::Notify::new(),
+            modify_progress: tokio::sync::Notify::new(),
             buffered_fills: DashMap::new(),
             order_filled_qty: DashMap::new(),
             order_filled_qty_by_venue: Mutex::new(AHashMap::new()),
@@ -298,6 +322,13 @@ impl WsDispatchState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_gates(gates: HyperliquidExecutionGates) -> Self {
+        Self {
+            gates: Some(gates),
+            ..Self::default()
+        }
     }
 
     /// Registers an order context. Called by the execution client at order
@@ -463,17 +494,36 @@ impl WsDispatchState {
         target_qty: Quantity,
         causation_id: Option<UUID4>,
     ) -> u64 {
+        self.register_modify(
+            client_order_id,
+            old_venue_order_id,
+            target_qty,
+            causation_id,
+            None,
+        )
+    }
+
+    /// Register terms atomically. A compensating resize queued by the
+    /// receiver must never take the request from a concurrent user modify.
+    pub(crate) fn register_modify(
+        &self,
+        client_order_id: ClientOrderId,
+        old_venue_order_id: VenueOrderId,
+        target_qty: Quantity,
+        causation_id: Option<UUID4>,
+        sent_request: Option<HyperliquidExchangePlaceOrderRequest>,
+    ) -> u64 {
         let mut chain = self
             .pending_modify_chains
             .entry(client_order_id)
             .or_default();
-        let generation = chain.next_generation;
-        chain.next_generation += 1;
+        // An asynchronous rejection can outlive the entire previous chain.
+        let generation = self.next_modify_generation.fetch_add(1, Ordering::Relaxed);
         chain.intents.push_back(ModifyIntent {
             generation,
             old_venue_order_id: Some(old_venue_order_id),
             target_qty,
-            sent_request: None,
+            sent_request,
             causation_id,
         });
 
@@ -490,6 +540,12 @@ impl WsDispatchState {
     /// Clears the entire pending modify chain for a client order id.
     pub fn clear_pending_modify(&self, client_order_id: &ClientOrderId) {
         self.pending_modify_chains.remove(client_order_id);
+    }
+
+    pub(crate) fn modify_pending(&self, id: &ClientOrderId, generation: u64) -> bool {
+        self.pending_modify_chains
+            .get(id)
+            .is_some_and(|chain| chain.intents.iter().any(|m| m.generation == generation))
     }
 
     /// Removes a single modify intent by generation, leaving newer queued
@@ -767,7 +823,13 @@ impl WsDispatchState {
         self.pending_submission_rejections.remove(client_order_id);
         self.cached_venue_order_ids.remove(client_order_id);
         self.pending_modify_chains.remove(client_order_id);
-        self.pending_corrective.remove(client_order_id);
+        if self.replacements.remove(client_order_id).is_some() {
+            self.modify_progress.notify_waiters();
+        }
+        // A late old-leg fill can close the local order while the replacement
+        // is still resting. Its cancel must survive until the consumer takes it.
+        self.pending_corrective
+            .remove_if(client_order_id, |_, c| !c.cancel_only);
         self.buffered_fills.remove(client_order_id);
         self.order_filled_qty.remove(client_order_id);
         self.order_filled_qty_by_venue
@@ -913,12 +975,10 @@ pub fn dispatch_order_fill(
         return DispatchOutcome::External;
     };
 
-    // Set when a fill promotes, so the corrective-reduce runs after the fill applies
-    let mut promoted_corrective: Option<(Quantity, HyperliquidExchangePlaceOrderRequest)> = None;
-
     // Promote the binding from the fill so a dropped replacement ACCEPTED cannot
     // strand it (see module docs).
     // An older leg's fill must not move the binding back to that leg
+    let _handover;
     if state.has_pending_modify(&client_order_id)
         && let Some(cached_voi) = state.cached_venue_order_id(&client_order_id)
         && report.venue_order_id != cached_voi
@@ -941,7 +1001,7 @@ pub fn dispatch_order_fill(
             return DispatchOutcome::Tracked;
         };
         let updated_quantity = target.unwrap_or(context.quantity);
-        promote_cancel_replace(
+        _handover = promote_cancel_replace(
             client_order_id,
             &context,
             state,
@@ -956,10 +1016,6 @@ pub fn dispatch_order_fill(
         );
         // Re-read the context advanced by the promotion (quantity and price)
         context = state.lookup_context(&client_order_id).unwrap_or(context);
-
-        if let (Some(target), Some(sent_request)) = (target, sent_request) {
-            promoted_corrective = Some((target, sent_request));
-        }
     }
 
     if state.check_and_insert_trade(report.trade_id) {
@@ -1025,18 +1081,32 @@ pub fn dispatch_order_fill(
         *quantity = *quantity + report.last_qty;
     }
 
-    // Cumulative now includes this fill, so the reduce sizes against the true remaining
-    if let Some((target, sent_request)) = promoted_corrective {
-        maybe_queue_corrective_reduce(
-            state,
-            client_order_id,
-            report.venue_order_id,
-            target,
-            sent_request,
-        );
-    }
+    // Recheck after *every* distinct fill, even when the new leg's acceptance
+    // consumed the modify intent before the old trade was delivered.
+    maybe_queue_corrective_reduce(state, client_order_id);
 
     if is_terminal_fill {
+        // A full fill on the old leg can precede even the first replacement
+        // report. Local cleanup would discard the outstanding intent and
+        // suppress later reports, so cancel the chain by its stable CLOID.
+        if !state.pending_corrective.contains_key(&client_order_id)
+            && let Some(request) = state.modify_request(&client_order_id)
+            && request.cloid.is_some()
+        {
+            state.queue_corrective(
+                client_order_id,
+                CorrectiveReduce {
+                    oid: venue_oid(report.venue_order_id),
+                    generation: 0,
+                    request,
+                    cancel_only: true,
+                    hold: state
+                        .gates
+                        .as_ref()
+                        .map(HyperliquidExecutionGates::begin_correction),
+                },
+            );
+        }
         state.cleanup_terminal(&client_order_id);
         return DispatchOutcome::Tracked;
     }
@@ -1106,9 +1176,7 @@ fn handle_accepted(
         // fall back when no marker (external modify).
         let target_total_qty = state.pending_modify_target_qty(&client_order_id);
         let updated_quantity = target_total_qty.unwrap_or(report.quantity);
-        let sent_request = state.modify_request(&client_order_id);
-
-        promote_cancel_replace(
+        let _handover = promote_cancel_replace(
             client_order_id,
             context,
             state,
@@ -1122,15 +1190,7 @@ fn handle_accepted(
             ts_init,
         );
 
-        if let (Some(target), Some(sent_request)) = (target_total_qty, sent_request) {
-            maybe_queue_corrective_reduce(
-                state,
-                client_order_id,
-                venue_order_id,
-                target,
-                sent_request,
-            );
-        }
+        maybe_queue_corrective_reduce(state, client_order_id);
 
         return DispatchOutcome::Tracked;
     }
@@ -1181,12 +1241,36 @@ fn promote_cancel_replace(
     trigger_price: Option<Price>,
     ts_event: UnixNanos,
     ts_init: UnixNanos,
-) {
+) -> Option<CorrectionHold> {
+    // The previous resize task can finish as soon as its intent is claimed.
+    // Keep its opening fence across the caller's fill accounting and recheck,
+    // until any follow-up correction has acquired its own hold.
+    let handover = state.gates.as_ref().and_then(|gates| {
+        let leg = state.replacements.get(&client_order_id)?;
+        leg.correcting.then(|| {
+            let mut hold = gates.begin_correction();
+            hold.confirmed = true;
+            hold
+        })
+    });
     state.record_venue_order_id(client_order_id, venue_order_id);
     state.update_context_quantity(&client_order_id, quantity);
     state.update_context_price(&client_order_id, Some(price));
     // Claim the front intent; the next queued modify advances to this replacement
     let claimed_intent = state.claim_front_modify(&client_order_id, venue_order_id);
+    if let Some(request) = claimed_intent.as_ref().and_then(|m| m.sent_request.clone()) {
+        state.replacements.insert(
+            client_order_id,
+            Replacement {
+                oid: venue_order_id,
+                target: quantity,
+                request,
+                correcting: false,
+            },
+        );
+    } else {
+        state.replacements.remove(&client_order_id);
+    }
 
     let mut updated = OrderUpdated::new(
         emitter.trader_id(),
@@ -1216,6 +1300,8 @@ fn promote_cancel_replace(
     for fill in buffered {
         dispatch_order_fill(&fill, state, emitter, ts_init);
     }
+    state.modify_progress.notify_waiters();
+    handover
 }
 
 /// Promotes a cancel-replace replacement surfaced by a query during an in-flight modify.
@@ -1246,7 +1332,9 @@ pub fn promote_replacement_from_query(
         return false;
     };
 
-    if report.venue_order_id == cached_voi {
+    if report.venue_order_id == cached_voi
+        || venue_oid(report.venue_order_id) < venue_oid(cached_voi)
+    {
         return false;
     }
 
@@ -1267,7 +1355,7 @@ pub fn promote_replacement_from_query(
         .pending_modify_target_qty(&client_order_id)
         .unwrap_or(report.quantity);
 
-    promote_cancel_replace(
+    let _handover = promote_cancel_replace(
         client_order_id,
         &context,
         state,
@@ -1281,20 +1369,21 @@ pub fn promote_replacement_from_query(
         ts_init,
     );
 
+    maybe_queue_corrective_reduce(state, client_order_id);
+    if state.pending_corrective.contains_key(&client_order_id) {
+        state.query_corrections.notify_one();
+    }
     log::debug!("Promoted cancel-replace replacement for {client_order_id} from query");
 
     true
 }
 
-// Queue a corrective reduce when a fill that raced the modify left the replacement
-// oversized. Reached from both promotion paths; the engine overfill guard backstops.
-fn maybe_queue_corrective_reduce(
-    state: &WsDispatchState,
-    client_order_id: ClientOrderId,
-    venue_order_id: VenueOrderId,
-    target: Quantity,
-    sent_request: HyperliquidExchangePlaceOrderRequest,
-) {
+fn maybe_queue_corrective_reduce(state: &WsDispatchState, client_order_id: ClientOrderId) {
+    let Some(mut leg) = state.replacements.get_mut(&client_order_id) else {
+        return;
+    };
+    let venue_order_id = leg.oid;
+    let target = leg.target;
     // Recovery opens closed legs before replaying their fills, those legs cannot be reduced
     if state
         .closed_venue_order_ids
@@ -1311,40 +1400,50 @@ fn maybe_queue_corrective_reduce(
     let filled = state
         .previous_filled_qty(&client_order_id)
         .unwrap_or_else(|| Quantity::zero(target.precision));
-    if filled >= target {
+    // The venue already removed fills on this leg from its resting size.
+    // Only the excess relative to the cumulative cross-leg target is at risk.
+    let leg_fills = filled_qty_for_venue(state, client_order_id, venue_order_id);
+    let leaves = leg.request.size - leg_fills.as_decimal();
+    let remaining = (target.as_decimal() - filled.as_decimal()).max(Default::default());
+    if leaves <= remaining || (leg.correcting && !remaining.is_zero()) {
         return;
     }
-
-    let remaining = (target - filled).as_decimal().normalize();
-
-    let sent_size = sent_request.size;
-    if sent_size > remaining {
-        let mut corrective = sent_request;
-        corrective.size = remaining;
-
-        // Assign a fresh synthetic causation ID distinct from any user `ModifyOrder::command_id`
-        // so this compensating shrink can never spoof confirmation of a subsequent user amend.
-        let generation = state.mark_pending_modify_with_causation(
+    // An overlapping user modify cannot safely be overtaken by a priority
+    // modify on the same venue ID. Cancel the chain and verify instead.
+    let cancel_only = remaining.is_zero() || state.has_pending_modify(&client_order_id);
+    let hold = state
+        .gates
+        .as_ref()
+        .map(HyperliquidExecutionGates::begin_correction);
+    leg.correcting = true;
+    let mut request = leg.request.clone();
+    let generation = if cancel_only {
+        0
+    } else {
+        request.size = remaining.normalize();
+        // A fresh causation ID ensures a correction cannot acknowledge a user amend.
+        state.register_modify(
             client_order_id,
             venue_order_id,
             target,
             Some(UUID4::new()),
-        );
-        state.stash_modify_request(client_order_id, corrective.clone());
-        state.queue_corrective(
-            client_order_id,
-            CorrectiveReduce {
-                oid: new_oid,
-                generation,
-                request: corrective,
-            },
-        );
-
-        log::warn!(
-            "Cancel-replace left {client_order_id} oversized on {venue_order_id} \
-             (sent {sent_size}, remaining {remaining}); queuing corrective reduce",
-        );
-    }
+            Some(request.clone()),
+        )
+    };
+    state.queue_corrective(
+        client_order_id,
+        CorrectiveReduce {
+            oid: new_oid,
+            generation,
+            request,
+            cancel_only,
+            hold,
+        },
+    );
+    log::warn!(
+        "Oversized replacement {client_order_id} on {venue_order_id}: \
+         leaves={leaves}, target remaining={remaining}, cancel={cancel_only}",
+    );
 }
 
 fn handle_triggered(
@@ -1434,7 +1533,8 @@ fn handle_canceled(
 
         // The replacement can close before its acceptance arrives, promote without queuing
         // a corrective reduce against the already closed leg.
-        promote_cancel_replace(
+        state.record_closed_venue_order_id(venue_order_id);
+        let _handover = promote_cancel_replace(
             client_order_id,
             context,
             state,
@@ -2014,6 +2114,8 @@ mod tests {
                 oid: 1,
                 generation: 0,
                 request,
+                cancel_only: false,
+                hold: None,
             },
         );
 

@@ -22,6 +22,9 @@ use crate::manual_desk::ManualMarketUpdate;
 
 const FIRST_TICK_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) type ManualMarkets = Rc<RefCell<HashMap<InstrumentId, Weak<ManualMarket>>>>;
+// Nautilus keeps event time on OrderBook, but not socket receive time.
+// Retain only this stamp, never a duplicate price or size projection.
+pub(super) type BookReceipts = Rc<RefCell<HashMap<InstrumentId, (UnixNanos, UnixNanos)>>>;
 
 /// Each IPC session holds a strong reference until it switches, clears or disconnects.
 pub struct ManualMarket {
@@ -170,23 +173,11 @@ impl LiveNodeContext {
                     .and_then(|_| cache.quote(&id).copied());
                 // BBO is change-driven. A two-sided L2 update can arrive first or
                 // be newer. Preserve its venue and receive times without writing a tick.
-                let top = market.current(&market.book).and_then(|received| {
-                    let book = cache.order_book(&id)?;
-                    if quote.is_some_and(|q| q.ts_event >= book.ts_last) {
-                        return None;
-                    }
-                    QuoteTick::new_checked(
-                        id,
-                        book.best_bid_price()?,
-                        book.best_ask_price()?,
-                        book.best_bid_size()?,
-                        book.best_ask_size()?,
-                        book.ts_last,
-                        received,
-                    )
+                let book = market
+                    .current(&market.book)
+                    .and_then(|received| cache.order_book(&id).map(|b| (b, received)));
+                self.check_cached_quote(super::queries::best_top(quote, book)?)
                     .ok()
-                });
-                self.check_cached_quote(top.or(quote)?).ok()
             })
             .await
     }

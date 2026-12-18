@@ -149,13 +149,19 @@ impl LocalMarket {
         // Reconnect invalidates all books. Only consumers of raw deltas have
         // a continuity check to wait for. Snapshot-only workers resync on
         // the next managed image after the connection gate reopens.
-        if source == InputGap::BookDeltas
-            && self
+        if source == InputGap::BookDeltas {
+            if self
                 .worker
                 .as_ref()
                 .is_none_or(|w| w.delta_instruments.contains(&id))
-        {
-            self.awaiting_book.insert(id);
+            {
+                self.awaiting_book.insert(id);
+            }
+            // The independent BBO may still be fresh. Rebuild just its top;
+            // book() enforces its original timestamp and a Quote gap removes it.
+            if let Some(q) = self.worker.as_ref().and_then(|w| w.quotes.get(&id)) {
+                self.books.insert(id, quote_snapshot(*q));
+            }
         }
         if source == InputGap::Quote
             && let Some(worker) = &mut self.worker

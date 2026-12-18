@@ -26,6 +26,44 @@ fn quote_is_fresh(quote: &QuoteTick, now_ns: u64, budget: Duration) -> bool {
     u128::from(now_ns.saturating_sub(quote.ts_event.as_u64())) <= budget.as_nanos()
 }
 
+/// Never combine prices from one stream with sizes or timestamps from the
+/// other. Equal-time disagreements are resolved in favor of the BBO.
+pub(super) fn best_top(
+    quote: Option<QuoteTick>,
+    book: Option<(&OrderBook, UnixNanos)>,
+) -> Option<QuoteTick> {
+    let quote = quote.filter(|q| {
+        q.bid_price.raw() > 0
+            && q.bid_price < q.ask_price
+            && q.bid_size.is_positive()
+            && q.ask_size.is_positive()
+    });
+    let Some((book, received)) = book.filter(|(b, _)| quote.is_none_or(|q| b.ts_last > q.ts_event))
+    else {
+        return quote;
+    };
+    let top = || {
+        let bid = book.best_bid_price()?;
+        let ask = book.best_ask_price()?;
+        let bid_size = book.best_bid_size()?;
+        let ask_size = book.best_ask_size()?;
+        if bid.raw() <= 0 || bid >= ask || !bid_size.is_positive() || !ask_size.is_positive() {
+            return None;
+        }
+        QuoteTick::new_checked(
+            book.instrument_id,
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+            book.ts_last,
+            received,
+        )
+        .ok()
+    };
+    top().or(quote)
+}
+
 // Match the strategy bridge's snapshot selection without converting the
 // manual desk's exact decimal prices and quantities through f64.
 fn prefer_book(book: &OrderBook, quote: Option<&QuoteTick>) -> bool {
@@ -67,19 +105,35 @@ impl LiveNodeContext {
         ))
     }
 
-    /// Reads a quote strictly from `Cache` without REST fallback (`quote_unavailable` / `quote_stale`).
-    pub fn cached_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        let quote = self
-            .cache
+    pub(super) fn current_top(&self, id: InstrumentId) -> Option<QuoteTick> {
+        let cache = self.cache.borrow();
+        let gate = self.market_gate.as_ref().map(|g| g.state());
+        let current =
+            |received: UnixNanos| gate.is_none_or(|g| g.ready && received.as_u64() >= g.opened_ns);
+        let quote = cache.quote(&id).copied().filter(|q| current(q.ts_init));
+        let book = self
+            .book_receipts
             .borrow()
-            .quote(&instrument.id())
+            .get(&id)
             .copied()
-            .ok_or_else(|| {
-                CommandError::new(
-                    "quote_unavailable",
-                    format!("No cached quote available for {}", instrument.id()),
-                )
-            })?;
+            .filter(|(_, received)| current(*received))
+            .and_then(|(at, received)| {
+                cache
+                    .order_book(&id)
+                    .filter(|b| b.ts_last == at)
+                    .map(|b| (b, received))
+            });
+        best_top(quote, book)
+    }
+
+    /// Read the newest local BBO or managed top without issuing a REST request.
+    pub fn cached_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
+        let quote = self.current_top(instrument.id()).ok_or_else(|| {
+            CommandError::new(
+                "quote_unavailable",
+                format!("No cached quote available for {}", instrument.id()),
+            )
+        })?;
         self.check_cached_quote(quote)
     }
 
@@ -101,7 +155,7 @@ impl LiveNodeContext {
 
     /// Reads a fresh cached quote when present, otherwise fetches and caches a venue snapshot.
     pub async fn query_quote(&self, instrument: &InstrumentAny) -> Result<QuoteTick, CommandError> {
-        let cached = self.cache.borrow().quote(&instrument.id()).copied();
+        let cached = self.current_top(instrument.id());
         if let Some(quote) = cached
             && self.risk_gate.price_freshness_budget().is_none_or(|b| {
                 quote_is_fresh(
@@ -114,14 +168,13 @@ impl LiveNodeContext {
             return Ok(quote);
         }
         let quote = self.query_venue_quote(instrument).await?;
-        let mut cache = self.cache.borrow_mut();
         // An order's REST fallback can finish after a newer stream update.
-        if let Some(newer) = cache.quote(&instrument.id())
-            && newer.ts_event > quote.ts_event
+        if let Some(newer) = self.current_top(instrument.id())
+            && newer.ts_event >= quote.ts_event
         {
-            return Ok(*newer);
+            return Ok(newer);
         }
-        let _ = cache.add_quote(quote);
+        let _ = self.cache.borrow_mut().add_quote(quote);
         Ok(quote)
     }
 
@@ -630,13 +683,30 @@ fn manual_book_uses_bbo_when_depth_lags_or_same_time_top_disagrees() {
     assert!(prefer_book(&book, Some(&quote)));
     quote.ask_size = Quantity::from("0.50000");
     assert!(!prefer_book(&book, Some(&quote)));
+    assert_eq!(
+        best_top(Some(quote), Some((&book, 105.into()))),
+        Some(quote)
+    );
     quote.ts_event = 99.into();
     assert!(prefer_book(&book, Some(&quote)));
+    let top = best_top(Some(quote), Some((&book, 105.into()))).unwrap();
+    assert_eq!(top.ts_init.as_u64(), 105);
+    assert_eq!(top.ts_event.as_u64(), 100);
+    assert_eq!(top.ask_size, Quantity::from("2.00000"));
     quote.ts_event = 101.into();
     quote.ask_price = Price::from("50023.0");
     assert!(!prefer_book(&book, Some(&quote)));
+    assert_eq!(
+        best_top(Some(quote), Some((&book, 105.into()))),
+        Some(quote)
+    );
     book.clear(1, 102.into());
     assert!(!prefer_book(&book, Some(&quote)));
+    assert_eq!(best_top(None, Some((&book, 105.into()))), None);
+    assert_eq!(
+        best_top(Some(quote), Some((&book, 105.into()))),
+        Some(quote)
+    );
 }
 
 #[test]

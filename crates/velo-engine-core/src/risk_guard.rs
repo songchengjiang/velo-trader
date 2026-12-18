@@ -17,7 +17,7 @@ use std::{
 use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4};
 use nautilus_model::{
-    data::QuoteTick,
+    data::{MarkPriceUpdate, QuoteTick},
     enums::{OrderSide, PositionSide, TimeInForce, TradingState},
     events::OrderFilled,
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, Venue},
@@ -52,6 +52,8 @@ fn rerr(code: &str, msg: impl Into<String>) -> CommandError {
 pub trait OpeningGate: fmt::Debug + Send + Sync {
     fn close(&self);
     fn open(&self);
+    /// Retire this run's unsent openings independently of other strategies.
+    fn set_strategy_paused(&self, _strategy: &str, _paused: bool) {}
     fn account_snapshot_current(&self) -> bool {
         true
     }
@@ -952,9 +954,21 @@ impl VeloRiskGuard {
                 }
             }
             inner.invalidate_resumed_strategies(&candidate, resume_strategy);
+            // Removed limits also release the run, but cannot resurrect leases
+            // issued before the pause.
+            for sid in inner.config.per_strategy.keys() {
+                if !candidate.per_strategy.contains_key(sid) && inner.strategy_paused(sid) {
+                    for gate in &inner.opening_gates {
+                        gate.set_strategy_paused(sid, false);
+                    }
+                }
+            }
             inner.config = candidate;
             inner.refresh_liquidation_buffer();
             self.refresh_strategy_limits(&mut inner, resume_strategy);
+            for sid in inner.config.per_strategy.keys() {
+                inner.sync_strategy_gate(sid);
+            }
             if inner.breach.is_none() {
                 let _ = self.maybe_drawdown_halt(&mut inner);
             }
@@ -1005,6 +1019,9 @@ impl VeloRiskGuard {
 
     pub fn register_opening_gate(&self, gate: Arc<dyn OpeningGate>) {
         let mut inner = self.inner.lock().unwrap();
+        for sid in inner.config.per_strategy.keys() {
+            gate.set_strategy_paused(sid, inner.strategy_paused(sid));
+        }
         if inner.paused() || inner.recovering() || !inner.liquidation.clear() {
             gate.close();
         } else {
@@ -1779,6 +1796,10 @@ impl VeloRiskGuard {
         let id = fill.instrument_id;
         let cid = &fill.client_order_id;
         let mut inner = self.inner.lock().unwrap();
+        let check_recovery = inner.reconcile_blocking
+            && !inner.strategy_state.is_empty()
+            && inner.ledger.day_utc_index == Some(fill.ts_event.as_millis() / 1000 / SECS_PER_DAY);
+        let mut unverified = Vec::new();
         let view = &mut inner.ledger;
         let mut net = Decimal::ZERO;
         let mut owned = HashMap::new();
@@ -1805,6 +1826,19 @@ impl VeloRiskGuard {
         view.update_position_qty(id, net, px);
         if let Some(old) = view.holders.remove(&id) {
             for sid in old {
+                // Nautilus can project an inferred fill before we receive
+                // the final image. Do not lose the previous owner silently.
+                if check_recovery
+                    && owned.get(&sid) != view.strategy_pos_qty.get(&(sid, id))
+                    && (fill.reconciliation
+                        || sid != fill.strategy_id
+                        || (net - previous_net).abs() != fill.last_qty.as_decimal()
+                        || cache.order(cid).is_none_or(|o| {
+                            o.init_event().reconciliation || o.strategy_id() != sid
+                        }))
+                {
+                    unverified.push(sid);
+                }
                 view.update_strategy_position_qty(sid, id, Decimal::ZERO, px);
             }
         }
@@ -1814,6 +1848,11 @@ impl VeloRiskGuard {
         view.refresh_ownership(id);
         self.publish_change();
         self.signals.refresh_positions(view);
+        for sid in unverified {
+            if self.unverified_strategy_pnl(&mut inner, sid) {
+                self.checkpoint_changed(&mut inner);
+            }
+        }
         if net != previous_net {
             inner.liquidation_quantity_changed(id, net);
         }
@@ -2047,7 +2086,8 @@ impl VeloRiskGuard {
         open_orders: &[OpenOrderSnapshot],
         cache: Option<&Cache>,
     ) {
-        self.reconcile_scoped_snapshot(positions, open_orders, cache, None, None);
+        self.reconcile_scoped_snapshot(positions, open_orders, cache, None, None, None)
+            .expect("an unscoped snapshot has no equity sample to validate");
     }
 
     fn reconcile_scoped_snapshot(
@@ -2057,8 +2097,22 @@ impl VeloRiskGuard {
         cache: Option<&Cache>,
         venue: Option<&Venue>,
         account: Option<&AccountId>,
-    ) {
+        sample: Option<(u64, Decimal)>,
+    ) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
+        if let Some((ms, _)) = sample
+            && (ms
+                < inner
+                    .ledger
+                    .account_sample_ms
+                    .max(inner.ledger.last_valuation_ms)
+                || inner
+                    .ledger
+                    .day_utc_index
+                    .is_some_and(|day| day > ms / 1000 / SECS_PER_DAY))
+        {
+            return Err("Account snapshot predates the latest equity valuation".into());
+        }
         let mut pending = Vec::new();
         let mut owners = HashMap::new();
         let mut known = HashMap::new();
@@ -2093,6 +2147,16 @@ impl VeloRiskGuard {
         } else {
             // A net-only snapshot cannot establish any new owner.
             known = std::mem::take(&mut inner.ledger.strategy_pos_qty);
+        }
+        if account.is_some()
+            && inner.reconcile_blocking
+            && !inner.strategy_state.is_empty()
+            && let Some(day) = sample
+                .map(|(ms, _)| ms / 1000 / SECS_PER_DAY)
+                .or(inner.ledger.day_utc_index)
+        {
+            let marks = positions.iter().map(|&(id, _, px)| (id, px)).collect();
+            self.value_strategy_snapshot(&mut inner, day, &marks, Some(&known));
         }
         inner.ledger.clear_orders_and_positions();
         self.publish_change();
@@ -2139,6 +2203,10 @@ impl VeloRiskGuard {
                 .reserve
                 .insert_open_order(o.client_order_id, o.entry());
         }
+        if let Some((ms, equity)) = sample {
+            self.replace_equity_sample(&mut inner, equity, ms);
+        }
+        Ok(())
     }
 
     /// Restore a venue-scheduled order which has no ordinary order in Cache.
@@ -2191,7 +2259,7 @@ impl VeloRiskGuard {
     }
 
     pub fn sync_from_cache(&self, cache: &Cache) {
-        self.sync_cached_exposure(cache, None, None)
+        self.sync_cached_exposure(cache, None, None, None)
             .expect("unscoped cache sync has no live account preconditions");
     }
 
@@ -2202,7 +2270,26 @@ impl VeloRiskGuard {
         venue: &Venue,
         account: &AccountId,
     ) -> Result<(), String> {
-        self.sync_cached_exposure(cache, Some(venue), Some(account))
+        self.sync_cached_exposure(cache, Some(venue), Some(account), None)
+    }
+
+    /// Use prices from the same verified account image as its equity. The
+    /// public mark in Cache can already be newer than the recovery snapshot.
+    pub fn sync_verified_account(
+        &self,
+        cache: &Cache,
+        venue: &Venue,
+        account: &AccountId,
+        sample_ms: u64,
+        equity: Decimal,
+        marks: &[MarkPriceUpdate],
+    ) -> Result<(), String> {
+        self.sync_cached_exposure(
+            cache,
+            Some(venue),
+            Some(account),
+            Some((sample_ms, equity, marks)),
+        )
     }
 
     fn sync_cached_exposure(
@@ -2210,7 +2297,14 @@ impl VeloRiskGuard {
         cache: &Cache,
         venue: Option<&Venue>,
         account: Option<&AccountId>,
+        verified: Option<(u64, Decimal, &[MarkPriceUpdate])>,
     ) -> Result<(), String> {
+        let basis = verified.map(|(_, _, marks)| {
+            marks
+                .iter()
+                .map(|m| (m.instrument_id, m.value.as_decimal()))
+                .collect::<HashMap<_, _>>()
+        });
         let mut totals = HashMap::new();
         for p in cache.positions_open_refs(venue, None, None, account, None) {
             if account.is_some() {
@@ -2227,9 +2321,14 @@ impl VeloRiskGuard {
                 PositionSide::Short => -p.quantity.as_decimal().abs(),
                 _ => continue,
             };
-            let px = cache
-                .mark_price(&p.instrument_id)
-                .map(|m| m.value.as_decimal())
+            let px = basis
+                .as_ref()
+                .and_then(|m| m.get(&p.instrument_id).copied())
+                .or_else(|| {
+                    cache
+                        .mark_price(&p.instrument_id)
+                        .map(|m| m.value.as_decimal())
+                })
                 .or_else(|| {
                     cache.quote(&p.instrument_id).map(|q| {
                         (q.bid_price.as_decimal() + q.ask_price.as_decimal()) / Decimal::TWO
@@ -2248,10 +2347,10 @@ impl VeloRiskGuard {
             .filter_map(|order| OpenOrderSnapshot::from_order(&order))
             .collect();
         if account.is_some() {
-            if positions
-                .iter()
-                .any(|(_, q, p)| !q.is_zero() && *p <= Decimal::ZERO)
-            {
+            if positions.iter().any(|(id, q, p)| {
+                !q.is_zero()
+                    && (*p <= Decimal::ZERO || basis.as_ref().is_some_and(|m| !m.contains_key(id)))
+            }) {
                 return Err("Missing price for non-flat position".into());
             }
             if open_orders
@@ -2261,8 +2360,14 @@ impl VeloRiskGuard {
                 return Err("Missing price for open order".into());
             }
         }
-        self.reconcile_scoped_snapshot(&positions, &open_orders, Some(cache), venue, account);
-        Ok(())
+        self.reconcile_scoped_snapshot(
+            &positions,
+            &open_orders,
+            Some(cache),
+            venue,
+            account,
+            verified.map(|(ms, equity, _)| (ms, equity)),
+        )
     }
 }
 

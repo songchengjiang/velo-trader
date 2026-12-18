@@ -897,9 +897,31 @@ impl HyperliquidWebSocketClient {
         expires_after: Option<u64>,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
         let parsed = self
-            .post_action_raw(signer, action, timeout, expires_after)
+            .post_action_raw(signer, action, timeout, expires_after, Cost::action(action))
             .await?;
         self.check_post_action_response(parsed)
+    }
+
+    /// Priority is local only. Preserve the original wire reduce-only flag
+    /// and charge one address action even when normal modifies are paced.
+    pub(crate) async fn post_corrective_modify(
+        &self,
+        signer: &HyperliquidHttpClient,
+        modify: HyperliquidExchangeModifyOrderRequest,
+    ) -> HyperliquidResult<()> {
+        let action = HyperliquidExchangeAction::Modify { modify };
+        let result = self
+            .post_action_raw(
+                signer,
+                &action,
+                self.post_timeout,
+                None,
+                Cost::corrective_modify(),
+            )
+            .await
+            .and_then(|response| self.check_post_action_response(response))
+            .map_err(PostRequestError::into_error)?;
+        ensure_ws_action_accepted(&result, "Corrective modify")
     }
 
     // Batch cancels need the raw response to report each result separately.
@@ -910,6 +932,7 @@ impl HyperliquidWebSocketClient {
         action: &HyperliquidExchangeAction,
         timeout: Duration,
         expires_after: Option<u64>,
+        cost: Cost,
     ) -> Result<HyperliquidExchangeResponse, PostRequestError> {
         let weight = exec_action_weight(action);
         let guard = match action {
@@ -953,7 +976,6 @@ impl HyperliquidWebSocketClient {
                 PostRequestError::BeforeDispatch(HyperliquidError::OrderNotSent(denial))
             })?;
         }
-        let cost = Cost::action(action);
         let mut reservation = signer
             .inner
             .reserve_address(cost, expires_after.is_some())
@@ -1354,7 +1376,7 @@ impl HyperliquidWebSocketClient {
         signer: &HyperliquidHttpClient,
         action: &HyperliquidExchangeAction,
     ) -> HyperliquidResult<HyperliquidExchangeResponse> {
-        self.post_action_raw(signer, action, self.post_timeout, None)
+        self.post_action_raw(signer, action, self.post_timeout, None, Cost::action(action))
             .await
             .map_err(PostRequestError::into_error)
     }

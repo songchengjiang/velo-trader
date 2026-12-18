@@ -1708,6 +1708,260 @@ fn cache_rebuild_preserves_pre_dispatch_reservations() {
 }
 
 #[test]
+fn account_equity_and_marks_rebase_as_one_sample_in_both_arrival_orders() {
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    for quote_first in [false, true] {
+        for (initial, next, halt) in [(94, 94, false), (106, 89, true)] {
+            let g = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            g.sync_from_snapshot(&[(btc, 1.into(), 100.into())], &[]);
+            g.on_equity_at(100.into(), 1);
+            if quote_first {
+                g.on_mark(btc, initial.into(), 2_000_000);
+            }
+            let marks = HashMap::from([(btc, initial.into())]);
+            assert!(g.on_account_valuation(initial.into(), 3_000_000, &marks));
+            g.on_mark(btc, next.into(), 4_000_000);
+            assert_eq!(g.status().current_equity, Some(next.into()));
+            assert_eq!(g.status().peak_equity, Some(initial.max(100).into()));
+            assert_eq!(g.is_paused(), halt);
+            assert!(!g.on_account_valuation(120.into(), 3_999_999, &marks));
+            assert_eq!(g.status().current_equity, Some(next.into()));
+        }
+    }
+}
+
+#[test]
+fn complete_account_image_values_offsetting_strategy_positions_together() {
+    let gate = VeloRiskGuard::in_memory();
+    gate.configure(
+        RiskLimitUpdate {
+            strategy: Some("STRAT-1".into()),
+            max_daily_loss: Some(10.into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    gate.on_equity_at(1_000.into(), 1);
+    let btc = "BTC-USD-PERP.HYPERLIQUID";
+    let eth = "ETH-USD-PERP.HYPERLIQUID";
+    for (market, side) in [(btc, OrderSide::Buy), (eth, OrderSide::Sell)] {
+        let entry = prop(market, market, Some("STRAT-1"), side, "100", "1", false);
+        gate.admit(std::slice::from_ref(&entry)).unwrap();
+        gate.on_order_filled(
+            &entry.client_order_id,
+            entry.instrument_id,
+            side,
+            1.into(),
+            100.into(),
+            true,
+        );
+    }
+    let mut marks = HashMap::from([(InstrumentId::from(btc), 80.into())]);
+    assert!(!gate.on_account_valuation(980.into(), 2_000_000, &marks));
+    assert_eq!(gate.status().current_equity, Some(1_000.into()));
+    marks.insert(InstrumentId::from(eth), 81.into());
+    assert!(gate.on_account_valuation(999.into(), 2_000_000, &marks));
+    gate.on_mark(InstrumentId::from(btc), 80.into(), 3_000_000);
+    gate.on_mark(InstrumentId::from(eth), 81.into(), 3_000_000);
+    let status = gate.status();
+    assert_eq!(status.current_equity, Some(999.into()));
+    assert_eq!(status.per_strategy["STRAT-1"].daily_pnl, -Decimal::ONE);
+    assert!(!status.per_strategy["STRAT-1"].paused);
+}
+
+#[test]
+fn reconnect_settles_strategy_loss_before_replacing_verified_position_marks() {
+    use nautilus_model::{
+        enums::{LiquiditySide, OmsType, OrderType},
+        events::{OrderEventAny, OrderSubmitted},
+        identifiers::{TraderId, VenueOrderId},
+        orders::limit::LimitOrder,
+        types::Currency,
+    };
+    let market = "BTC-USD-PERP.HYPERLIQUID";
+    let inst =
+        crate::backtest_host::return_stats_tests::test_perp_instrument(market, Currency::USDC());
+    let id = inst.id();
+    let account = AccountId::from("HYPERLIQUID-001");
+    let trader = TraderId::from("TRADER-001");
+    let sid = StrategyId::from("STRAT-1");
+    let entry = prop(
+        "LONG-1",
+        market,
+        Some(sid.as_str()),
+        OrderSide::Buy,
+        "100",
+        "1",
+        false,
+    );
+    let cid = entry.client_order_id;
+    let mut cache = Cache::default();
+    cache.add_instrument(inst.clone()).unwrap();
+    let qty = Quantity::from("1.0000");
+    let px = Price::from("100.00");
+    let ts = UnixNanos::from(1_000_000_000u64);
+    let order = LimitOrder::new(
+        trader,
+        sid,
+        id,
+        cid,
+        OrderSide::Buy,
+        qty,
+        px,
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        ts,
+    );
+    cache
+        .add_order(OrderAny::Limit(order), None, None, false)
+        .unwrap();
+    cache
+        .update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+            trader,
+            sid,
+            id,
+            cid,
+            account,
+            UUID4::new(),
+            ts,
+            ts,
+        )))
+        .unwrap();
+    let fill = OrderFilled::new(
+        trader,
+        sid,
+        id,
+        cid,
+        VenueOrderId::from("1"),
+        account,
+        TradeId::from("1"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        qty,
+        px,
+        Currency::USDC(),
+        LiquiditySide::Maker,
+        UUID4::new(),
+        ts,
+        ts,
+        false,
+        Some(PositionId::from("1")),
+        None,
+        None,
+    );
+    cache
+        .update_order(&OrderEventAny::Filled(fill.clone()))
+        .unwrap();
+    cache
+        .add_position(&Position::new(&inst, fill.clone()), OmsType::Netting)
+        .unwrap();
+    let ts = UnixNanos::from(2_000_000_000u64);
+    let mark = MarkPriceUpdate::new(id, Price::from("89.00"), ts, ts);
+    cache.add_mark_price(mark).unwrap();
+    for sample_ms in [2_000, 2_001, 2_002, 86_400_001] {
+        let gate = VeloRiskGuard::in_memory();
+        gate.configure(
+            RiskLimitUpdate {
+                strategy: Some(sid.to_string()),
+                max_daily_loss: Some(10.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        gate.on_equity_at(1_000.into(), 500);
+        gate.admit(std::slice::from_ref(&entry)).unwrap();
+        gate.on_live_fill(&cache, &fill);
+        gate.on_mark(id, 98.into(), 1_100_000_000);
+        assert_eq!(
+            gate.status().per_strategy[sid.as_str()].daily_pnl,
+            Decimal::from(-2)
+        );
+        gate.set_reconcile_blocking(true);
+        gate.on_mark(id, 89.into(), 1_999_000_000);
+        assert!(
+            gate.sync_verified_account(&cache, &id.venue, &account, 1_099, 989.into(), &[mark])
+                .is_err()
+        );
+        assert!(
+            gate.sync_verified_account(&cache, &id.venue, &account, sample_ms, 989.into(), &[])
+                .is_err()
+        );
+        assert_eq!(gate.status().current_equity, Some(998.into()));
+        assert_eq!(
+            gate.status().per_strategy[sid.as_str()].daily_pnl,
+            Decimal::from(-2)
+        );
+        if matches!(sample_ms, 2_001 | 2_002) {
+            // No closing fill can be proved. A flat venue report cannot
+            // silently release the daily strategy circuit breaker.
+            if sample_ms == 2_002 {
+                let mut inferred = fill.clone();
+                inferred.reconciliation = true;
+                inferred.order_side = OrderSide::Sell;
+                gate.on_cached_fill(&Cache::default(), &inferred);
+            }
+            gate.sync_verified_account(
+                &Cache::default(),
+                &id.venue,
+                &account,
+                sample_ms,
+                989.into(),
+                &[],
+            )
+            .unwrap();
+            gate.set_reconcile_blocking(false);
+            assert!(gate.status().per_strategy[sid.as_str()].paused);
+            continue;
+        }
+        for _ in 0..2 {
+            gate.sync_verified_account(&cache, &id.venue, &account, sample_ms, 989.into(), &[mark])
+                .unwrap();
+        }
+        gate.set_reconcile_blocking(false);
+        gate.on_mark(id, 89.into(), sample_ms * 1_000_000 + 1);
+        let strategy = &gate.status().per_strategy[sid.as_str()];
+        let next = prop(
+            "NEXT-1",
+            market,
+            Some(sid.as_str()),
+            OrderSide::Buy,
+            "89",
+            "1",
+            false,
+        );
+        if sample_ms == 2_000 {
+            assert_eq!(strategy.daily_pnl, Decimal::from(-11));
+            assert_eq!(gate.admit(&[next]).unwrap_err().code, "strategy_halted");
+        } else {
+            assert_eq!(strategy.daily_pnl, Decimal::ZERO);
+            gate.admit(&[next]).unwrap();
+        }
+        assert_eq!(gate.status().current_equity, Some(989.into()));
+    }
+}
+
+#[test]
 fn equity_on_mark_without_account_or_fill() {
     let gate = VeloRiskGuard::in_memory_with_config(PersistedRiskConfig {
         max_daily_loss: Some(10.into()),

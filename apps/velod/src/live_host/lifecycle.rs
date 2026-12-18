@@ -10,7 +10,7 @@ use std::{
 use nautilus_common::msgbus::{self, TypedHandler};
 use nautilus_live::node::{LiveNodeHandle, NodeRunMode, NodeState};
 use nautilus_model::{
-    data::{MarkPriceUpdate, QuoteTick},
+    data::{MarkPriceUpdate, OrderBookDeltas, QuoteTick},
     events::{AccountState, OrderEventAny},
     identifiers::{InstrumentId, StrategyId},
     instruments::Instrument,
@@ -40,15 +40,18 @@ impl Drop for AccountEventSubscription {
 
 const QUOTES: &str = "data.quotes.*";
 const MARKS: &str = "data.mark_prices.*";
+const BOOKS: &str = "data.book.deltas.*";
 struct RiskSyncGuard(
     VeloRiskGuard,
     TypedHandler<QuoteTick>,
     TypedHandler<MarkPriceUpdate>,
+    TypedHandler<OrderBookDeltas>,
 );
 impl Drop for RiskSyncGuard {
     fn drop(&mut self) {
         msgbus::unsubscribe_quotes(QUOTES.into(), &self.1);
         msgbus::unsubscribe_mark_prices(MARKS.into(), &self.2);
+        msgbus::unsubscribe_book_deltas(BOOKS.into(), &self.3);
         self.0.set_global_event_sync(false);
     }
 }
@@ -84,7 +87,14 @@ fn subscribe_order_audit_and_equity(
     });
     msgbus::subscribe_quotes(QUOTES.into(), quote_fn.clone(), Some(1));
     msgbus::subscribe_mark_prices(MARKS.into(), mark_fn.clone(), Some(1));
-    let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn);
+    let receipts = ctx.book_receipts.clone();
+    let book_fn = TypedHandler::from(move |book: &OrderBookDeltas| {
+        receipts
+            .borrow_mut()
+            .insert(book.instrument_id, (book.ts_event, book.ts_init));
+    });
+    msgbus::subscribe_book_deltas(BOOKS.into(), book_fn.clone(), Some(1));
+    let risk_guard = RiskSyncGuard(risk.clone(), quote_fn, mark_fn, book_fn);
     let (ctx_fill, ctx_acct) = (ctx.clone(), ctx.clone());
     let order_handler = TypedHandler::from(move |event: &OrderEventAny| {
         ctx_fill.state_version.fetch_add(1, Ordering::AcqRel);
@@ -445,7 +455,9 @@ async fn monitor_live_account(
             () = tokio::time::sleep_until(verify_at.unwrap_or_else(Instant::now)), if verify_at.is_some() => {
                 verify_at = None;
                 if !pending_reconnect_sync && gate.state().ready
-                    && (ctx.risk_gate.reconcile_blocking() || handle.gates.take_position_discrepancy(&ctx.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
+                    && (ctx.risk_gate.reconcile_blocking()
+                        || !handle.gates.opening.account_snapshot_current()
+                        || handle.gates.take_position_discrepancy(&ctx.cache.borrow(), ctx.account_id, ctx.primary_venue)) {
                     ctx.risk_gate.set_reconcile_blocking(true);
                     ctx.risk_gate.sync_to_risk_engine(&ctx.risk_engine);
                     pending_reconnect_sync = true;

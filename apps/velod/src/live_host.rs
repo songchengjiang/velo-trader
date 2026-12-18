@@ -109,6 +109,7 @@ pub struct LiveNodeContext {
     pub live_execution_enabled: bool,
     paper_manual_quotes: bool,
     manual_markets: market::ManualMarkets,
+    book_receipts: market::BookReceipts,
     paper_funding_unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
     reconcile_lock: Rc<tokio::sync::Mutex<()>>,
     twaps: Rc<RefCell<twap::TwapBook>>,
