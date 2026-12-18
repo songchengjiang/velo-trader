@@ -377,7 +377,6 @@ impl LiveNodeContext {
         {
             return Err("Invalid current account snapshot".into());
         }
-        self.verify_twap_positions(&mut twaps, mass)?;
         // A reused startup snapshot can predate this collection. Keep a
         // report newer than either boundary only when all values agree.
         let newer = self
@@ -416,6 +415,9 @@ impl LiveNodeContext {
         handle
             .check_reconnect_cache(&self.node.cache.borrow(), mass)
             .map_err(|e| e.to_string())?;
+        // Include ordinary fills recovered by the same account image before
+        // attributing any remaining signed change to native plans.
+        self.verify_twap_positions(&mut twaps, mass)?;
         if gates.take_position_discrepancy(
             &self.node.cache.borrow(),
             self.account_id,

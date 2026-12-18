@@ -9,6 +9,14 @@ use velod::live_host::LiveNodeContext;
 #[derive(Default)]
 pub(super) struct MockPlans {
     pub start: Option<u64>,
+    pub starts: std::collections::HashMap<u64, u64>,
+    pub executed_by_id: std::collections::HashMap<u64, &'static str>,
+    pub exits: Vec<Decimal>,
+    pub fill_next_limit: bool,
+    pub slice_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     pub ack: bool,
     pub submits: usize,
     pub cancels: usize,
@@ -18,6 +26,7 @@ pub(super) struct MockPlans {
     )>,
     pub reduction: bool,
     pub terminate_on_cancel: bool,
+    pub rows_after_cancel: Option<Vec<(u64, &'static str)>>,
     pub rows: Option<Vec<(u64, &'static str)>>,
     pub executed: Option<&'static str>,
     pub slices: Vec<Value>,
@@ -40,10 +49,17 @@ pub(super) fn history(state: &MockLiveState, user: &Value) -> Value {
     Value::Array(
         rows.iter()
             .map(|&(id, status)| {
+                let start = plans.starts.get(&id).copied().unwrap_or(start);
+                let executed = plans
+                    .executed_by_id
+                    .get(&id)
+                    .copied()
+                    .or(plans.executed)
+                    .unwrap_or("0");
                 json!({
                     "twapId":id,"time":start/1000,"status":{"status":status},
                     "state":{"user":user,"coin":"BTC","side":side,"sz":size,
-                        "executedSz":plans.executed.unwrap_or("0"),"executedNtl":"0",
+                        "executedSz":executed,"executedNtl":"0",
                         "reduceOnly":reduce,"minutes":5,"randomize":false,"timestamp":start}
                 })
             })
@@ -666,6 +682,378 @@ fn terminal_sell_requires_signed_change_from_existing_position() {
                 assert!(!gate.reconcile_blocking());
                 assert_eq!(held(), 0);
             }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+fn ordinary_fill_during_native_plan(reverse: bool) {
+    run_isolated_local_test(move || async move {
+        let limit = (!reverse).then(|| Decimal::from(225));
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, limit).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let gate = ctx.risk_gate();
+            let _market = ctx.subscribe_manual_market(id).unwrap();
+            state.btc_tick(50001, true);
+            if reverse {
+                *state.current_qty.lock().unwrap() = Some("0.010");
+                ctx.reconcile_account_recovery().await.unwrap();
+            }
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.ack = true;
+                p.reduction = reverse;
+            }
+            let text = if reverse {
+                "twap sell 0.006 --minutes 5 --reduce-only -s BTC"
+            } else {
+                "twap buy 0.002 --minutes 5 -s BTC"
+            };
+            ctx.execute_manual_command(&Command::parse_repl(text).unwrap(), None)
+                .await
+                .unwrap();
+            let held = gate.status().total_open_notional;
+            if !reverse {
+                assert_eq!(held, Decimal::from(103));
+            }
+            state.native_twap.lock().unwrap().fill_next_limit = true;
+            state
+                .ioc_time_ms
+                .store(get_atomic_clock_realtime().get_time_ms(), Ordering::Release);
+            open_limit(&ctx, "0.002").await.unwrap();
+            let net = || {
+                ctx.node
+                    .cache
+                    .borrow()
+                    .positions_open_refs(None, Some(&id), None, Some(&ctx.account_id), None)
+                    .iter()
+                    .map(|p| p.signed_decimal_qty())
+                    .sum::<Decimal>()
+            };
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let filled = ctx
+                        .node
+                        .cache
+                        .borrow()
+                        .orders(None, Some(&id), None, None, None)
+                        .iter()
+                        .any(|o| {
+                            !o.init_event().reconciliation
+                                && o.order_side() == OrderSide::Buy
+                                && o.filled_qty().as_decimal() == Decimal::new(2, 3)
+                        });
+                    if filled
+                        && net() == Decimal::new(if reverse { 12 } else { 2 }, 3)
+                        && gate.status().total_open_notional == held
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                p.executed = Some(if reverse { "0.006" } else { "0.002" });
+                p.rows = Some(vec![(42, "terminated")]);
+            }
+            if !reverse {
+                *state.current_qty.lock().unwrap() = Some("0.002");
+                for _ in 0..2 {
+                    let sync = ctx.reconcile_account_recovery().await;
+                    let held = gate.status().total_open_notional;
+                    let add = open_limit(&ctx, "0.001").await;
+                    eprintln!(
+                        "ORDINARY_ONLY net={} sync={sync:?} held={held} add50={add:?}",
+                        net()
+                    );
+                    assert!(sync.is_err() && gate.reconcile_blocking());
+                    assert_eq!(held, Decimal::from(103));
+                    assert_eq!(add.unwrap_err(), "recovery_in_progress");
+                }
+            }
+            *state.current_qty.lock().unwrap() = Some(if reverse { "0.006" } else { "0.004" });
+            for _ in 0..2 {
+                let sync = ctx.reconcile_account_recovery().await;
+                eprintln!(
+                    "ORDINARY_SYNC reverse={reverse} net={} sync={sync:?} held={}",
+                    net(),
+                    gate.status().total_open_notional
+                );
+                sync.unwrap();
+                assert_eq!(net(), Decimal::new(if reverse { 6 } else { 4 }, 3));
+                assert!(!gate.reconcile_blocking());
+                assert_eq!(gate.status().total_open_notional, Decimal::ZERO);
+            }
+            if !reverse {
+                let add = open_limit(&ctx, "0.001").await;
+                let small = open_limit(&ctx, "0.0004").await;
+                eprintln!("ORDINARY_RECOVER add50={add:?} add20={small:?}");
+                assert_eq!(add.unwrap_err(), "risk_market_limit");
+                small.unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn ordinary_fill_cannot_cover_native_buy() {
+    ordinary_fill_during_native_plan(false);
+}
+
+#[test]
+fn ordinary_fill_offsets_native_sell_without_locking() {
+    ordinary_fill_during_native_plan(true);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SliceEnd {
+    Success,
+    Error,
+    Cancel,
+}
+
+#[test]
+fn parsed_history_waiting_for_slices_blocks_stale_binding() {
+    interleave_slices(SliceEnd::Success);
+}
+#[test]
+fn parsed_history_survives_slice_error() {
+    interleave_slices(SliceEnd::Error);
+}
+#[test]
+fn parsed_history_survives_query_cancellation() {
+    interleave_slices(SliceEnd::Cancel);
+}
+
+fn interleave_slices(end: SliceEnd) {
+    run_isolated_local_test(move || async move {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let id = ctx.resolve_instrument("BTC").unwrap().id();
+            let gate = ctx.risk_gate();
+            let rows = |v| state.native_twap.lock().unwrap().rows = Some(v);
+            rows(vec![]);
+            let place = Command::parse_repl("twap buy 0.002 --minutes 5 -s BTC").unwrap();
+            assert_eq!(
+                ctx.execute_manual_command(&place, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "twap_order_outcome_unknown"
+            );
+            ctx.reconcile_account_recovery().await.unwrap();
+            let cid = gate.close_reservations(id, OrderSide::Buy)[0].client_order_id;
+            let c = (44, "terminated");
+            rows(vec![c]);
+            let other = ctx.clone();
+            let (entered, account) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let (parsed, slices) = tokio::sync::oneshot::channel();
+            let (cancel, canceled) = tokio::sync::oneshot::channel();
+            let (complete, respond) = tokio::sync::oneshot::channel();
+            state.native_twap.lock().unwrap().pause = Some((entered, wait));
+            let (old, query, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        let old = ctx.reconcile_account_recovery().await;
+                        let pending = ctx.recovery_status().native_unconfirmed_count;
+                        let held = gate.status().total_open_notional;
+                        eprintln!("SLICE_WAIT old={old:?} U={pending} held={held}");
+                        if matches!(end, SliceEnd::Cancel) {
+                            cancel.send(()).unwrap();
+                        }
+                        complete.send(()).unwrap();
+                        (old, pending, held)
+                    },
+                    async {
+                        account.await.unwrap();
+                        rows(vec![(42, "terminated"), (43, "terminated"), c]);
+                        state.native_twap.lock().unwrap().slice_pause = Some((parsed, respond));
+                        if matches!(end, SliceEnd::Error) {
+                            state.native_twap.lock().unwrap().slices =
+                                vec![json!({"malformed":true})];
+                        }
+                        let cmd = Command::parse_repl("query twap 44").unwrap();
+                        tokio::select! {
+                            biased;
+                            Ok(()) = canceled => None,
+                            result = other.execute_manual_command(&cmd,None)=>Some(result)
+                        }
+                    },
+                    async {
+                        slices.await.unwrap();
+                        rows(vec![c]);
+                        resume.send(()).unwrap();
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            match end {
+                SliceEnd::Success => assert!(query.unwrap().is_ok()),
+                SliceEnd::Error => assert!(query.unwrap().is_err()),
+                SliceEnd::Cancel => assert!(query.is_none()),
+            }
+            eprintln!(
+                "SLICE_DONE U={} held={}",
+                ctx.recovery_status().native_unconfirmed_count,
+                gate.status().total_open_notional
+            );
+            assert!(old.0.is_err());
+            assert_eq!((old.1, old.2), (1, Decimal::from(103)));
+            for _ in 0..2 {
+                ctx.reconcile_account_recovery().await.unwrap();
+                assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+                assert_eq!(gate.status().total_open_notional, Decimal::from(103));
+                let orders = gate.close_reservations(id, OrderSide::Buy);
+                assert_eq!(orders.len(), 1);
+                assert_eq!(orders[0].client_order_id, cid);
+            }
+            let err = other
+                .execute_manual_command(&place, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "twap_unconfirmed");
+            assert!(err.message.contains("ambiguous"));
+            let p = state.native_twap.lock().unwrap();
+            assert_eq!((p.submits, p.cancels), (1, 0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn ordinary_and_first_parent_cannot_also_cover_second_parent() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) =
+            mock_live_host(None, false, None, Some(325.into())).await;
+        host.run_hosted(move |ctx|async move{
+            ready(&ctx).await;
+            let id=ctx.resolve_instrument("BTC").unwrap().id();
+            let gate=ctx.risk_gate();
+            let _market=ctx.subscribe_manual_market(id).unwrap();
+            state.btc_tick(50001,true);
+            state.native_twap.lock().unwrap().ack=true;
+            let place=Command::parse_repl("twap buy 0.002 --minutes 5 -s BTC").unwrap();
+            for expected in [42,43] {
+                let ack=ctx.execute_manual_command(&place,None).await.unwrap();
+                assert!(matches!(ack.exchange,Some(ExchangeResult::TwapPlaced(r)) if r.twap_id==expected));
+            }
+            assert_eq!(gate.status().total_open_notional,Decimal::from(206));
+            state.native_twap.lock().unwrap().fill_next_limit=true;
+            state.ioc_time_ms.store(get_atomic_clock_realtime().get_time_ms(),Ordering::Release);
+            open_limit(&ctx,"0.002").await.unwrap();
+            timeout(Duration::from_secs(3),async{
+                while !ctx.node.cache.borrow().orders_refs(None,Some(&id),None,Some(&ctx.account_id),None).iter()
+                    .any(|o|!o.init_event().reconciliation && o.filled_qty().as_decimal()==Decimal::new(2,3)){
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            {
+                let mut p=state.native_twap.lock().unwrap();
+                p.rows=Some(vec![(42,"terminated"),(43,"activated")]);
+                p.executed_by_id.insert(42,"0.002");
+            }
+            *state.current_qty.lock().unwrap()=Some("0.004");
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert_eq!(gate.status().total_open_notional,Decimal::from(103));
+            let cid=gate.close_reservations(id,OrderSide::Buy)[0].client_order_id;
+            {
+                let mut p=state.native_twap.lock().unwrap();
+                p.rows=Some(vec![(42,"terminated"),(43,"terminated")]);
+                p.executed_by_id.insert(43,"0.002");
+            }
+            for _ in 0..2{
+                let err=ctx.reconcile_account_recovery().await.unwrap_err();
+                eprintln!("SECOND_PARENT {err} held={}",gate.status().total_open_notional);
+                assert!(err.contains("expected 0.006"),"{err}");
+                assert_eq!(gate.status().total_open_notional,Decimal::from(103));
+                assert_eq!(gate.close_reservations(id,OrderSide::Buy)[0].client_order_id,cid);
+            }
+            *state.current_qty.lock().unwrap()=Some("0.006");
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert_eq!(gate.status().total_open_notional,Decimal::ZERO);
+            assert_eq!(open_limit(&ctx,"0.001").await.unwrap_err(),"risk_market_limit");
+            open_limit(&ctx,"0.0004").await.unwrap();
+            Ok(())
+        }).await.unwrap();
+        http.abort();
+        ws.abort();
+    });
+}
+
+#[test]
+fn nuke_confirmation_preserves_candidates_when_slice_query_fails() {
+    run_isolated_local_test(|| async {
+        let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+        host.run_hosted(move |ctx| async move {
+            ready(&ctx).await;
+            let gate = ctx.risk_gate();
+            state.native_twap.lock().unwrap().rows = Some(vec![]);
+            let place = Command::parse_repl("twap buy 0.002 --minutes 5 -s BTC").unwrap();
+            assert_eq!(
+                ctx.execute_manual_command(&place, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "twap_order_outcome_unknown"
+            );
+            ctx.reconcile_account_recovery().await.unwrap();
+            let c = (44, "terminated");
+            {
+                let mut p = state.native_twap.lock().unwrap();
+                // 80 predates U. Only its cancellation confirmation sees A+B.
+                let start = p.start.unwrap();
+                p.starts.insert(80, start - 10000);
+                p.rows = Some(vec![(80, "activated")]);
+                p.rows_after_cancel = Some(vec![
+                    (80, "terminated"),
+                    (42, "terminated"),
+                    (43, "terminated"),
+                    c,
+                ]);
+                p.slices = vec![json!({"malformed":true})];
+            }
+            let report = velod::nuke_manager::execute_kill_switch(&ctx, None, false)
+                .await
+                .unwrap();
+            assert_eq!(report.canceled_orders.len(), 1);
+            assert_eq!(
+                report.canceled_orders[0].venue_order_id.as_deref(),
+                Some("twap:80")
+            );
+            assert_eq!(report.canceled_orders[0].status, "unconfirmed");
+            assert!(
+                !report.failure_reasons.is_empty()
+                    && report.latched
+                    && report.close_attempts.is_empty()
+            );
+            state.native_twap.lock().unwrap().rows = Some(vec![c]);
+            ctx.reconcile_account_recovery().await.unwrap();
+            assert_eq!(ctx.recovery_status().native_unconfirmed_count, 1);
+            assert_eq!(gate.status().total_open_notional, Decimal::from(103));
+            assert!(gate.emergency_latched() && !ctx.is_nuke_in_progress());
+            let p = state.native_twap.lock().unwrap();
+            assert_eq!((p.submits, p.cancels), (1, 1));
             Ok(())
         })
         .await

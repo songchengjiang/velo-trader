@@ -1220,6 +1220,18 @@ impl LiveNodeContext {
                 // Reject the entire market before sending even its first leg.
                 let targets = if net != local {
                     Err(reject("venue and local positions disagree"))
+                } else if let Some((repair, _)) = self.verified_twap_offset(id) {
+                    let owner = positions
+                        .iter()
+                        .find(|p| p.id != repair)
+                        .expect("verified sole owner");
+                    let mut owned = owner.signed_decimal_qty();
+                    allocate_close_target(&cache, owner, &mut owned)
+                        .map(|mut leg| {
+                            leg.qty = net.abs();
+                            vec![leg]
+                        })
+                        .map_err(|reason| reject(&reason))
                 } else if gross != net.abs() {
                     Err(reject("opposing positions cannot be safely allocated"))
                 } else {
@@ -1314,17 +1326,20 @@ impl LiveNodeContext {
         let cache = self.node.cache.borrow();
         let account = Some(&self.account_id);
         let mut positions = HashMap::new();
+        let adjustment = self.verified_twap_offset(id);
         for p in cache.positions_open_refs(None, Some(&id), None, account, None) {
+            if adjustment.is_some_and(|(pid, _)| pid == p.id) {
+                continue;
+            }
+            let current =
+                p.quantity.as_decimal() - adjustment.map_or(Decimal::ZERO, |(_, qty)| qty);
             // A new fill may shrink this leg, but cannot grant more than
             // the verified allocation from the original account snapshot.
             let allocation = verified
                 .get(&p.id)
                 .ok_or_else(|| format!("unverified new PID {}", p.id))?;
             if positions
-                .insert(
-                    p.strategy_id,
-                    (p.id, p.quantity.as_decimal().min(*allocation)),
-                )
+                .insert(p.strategy_id, (p.id, current.min(*allocation)))
                 .is_some()
             {
                 return Err(format!("multiple PIDs for {}", p.strategy_id));
@@ -1482,14 +1497,17 @@ impl LiveNodeContext {
             Some(&self.account_id),
             None,
         );
+        let adjustment = self.verified_twap_offset(id);
         if !positions.iter().any(|p| {
             p.id == target.position_id
                 && p.strategy_id == target.owner
                 && p.opening_order_id == target.opening_order_id
-                && p.quantity.as_decimal() >= target.qty
+                && p.quantity.as_decimal()
+                    >= target.qty + adjustment.map_or(Decimal::ZERO, |(_, qty)| qty)
         }) || positions.iter().any(|p| {
-            (p.signed_decimal_qty().is_sign_positive() != (target.side == OrderSide::Buy))
-                || !velo_engine_core::risk_guard::verified_position_owner(&cache, p)
+            adjustment.is_none_or(|(pid, _)| pid != p.id)
+                && ((p.signed_decimal_qty().is_sign_positive() != (target.side == OrderSide::Buy))
+                    || !velo_engine_core::risk_guard::verified_position_owner(&cache, p))
         }) {
             return Err(CommandError::new(
                 "invalid_close_target",

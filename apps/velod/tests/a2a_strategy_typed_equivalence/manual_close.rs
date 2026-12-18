@@ -34,6 +34,8 @@ enum Case {
 enum Commitment {
     Twap,
     PartialFill,
+    CaughtUp,
+    LargerOpening,
     CancelAck,
     Terminal,
     VenueOnly,
@@ -125,8 +127,32 @@ async fn commit(
             if matches!(kind, Commitment::Twap | Commitment::MultipleOwners) {
                 return;
             }
-            if kind == Commitment::PartialFill {
+            if matches!(
+                kind,
+                Commitment::PartialFill | Commitment::CaughtUp | Commitment::LargerOpening
+            ) {
+                let opening = if kind == Commitment::LargerOpening {
+                    10
+                } else {
+                    8
+                };
+                {
+                    let cache = ctx.node.cache.borrow();
+                    let orders = cache.orders(None, Some(&inst.id()), Some(&sid), None, None);
+                    assert_eq!(orders.len(), 1);
+                    assert_eq!(orders[0].order_side(), OrderSide::Buy);
+                    assert_eq!(
+                        orders[0].filled_qty().as_decimal(),
+                        Decimal::new(opening, 3)
+                    );
+                }
                 state.native_twap.lock().unwrap().executed = Some("0.002");
+                if kind == Commitment::CaughtUp {
+                    ctx.reconcile_account_recovery().await.unwrap();
+                    *state.current_qty.lock().unwrap() = Some("0.006");
+                } else if kind == Commitment::LargerOpening {
+                    *state.current_qty.lock().unwrap() = Some("0.008");
+                }
             } else {
                 ctx.execute_manual_command(&command("twap cancel 42 -s BTC"), None)
                     .await
@@ -281,7 +307,7 @@ async fn exercise(
         open(
             "VELO-FIRST",
             match case {
-                Case::Committed(Commitment::PartialFill) => "0.008",
+                Case::Committed(Commitment::PartialFill | Commitment::CaughtUp) => "0.008",
                 Case::Committed(_) => "0.010",
                 _ => "0.02",
             },
@@ -321,7 +347,7 @@ async fn exercise(
     }
     if let Some(state) = &state {
         *state.current_qty.lock().unwrap() = Some(match case {
-            Case::Committed(Commitment::PartialFill) => "0.008",
+            Case::Committed(Commitment::PartialFill | Commitment::CaughtUp) => "0.008",
             Case::Committed(Commitment::MultipleOwners) => "0.020",
             Case::Committed(_) => "0.010",
             Case::Manual => "0.01",
@@ -363,7 +389,31 @@ async fn exercise(
         amount: (case == Case::Partial).then_some(Amount::Percent(Decimal::from(50))),
         ttl_ms: None,
     };
+    let partial = matches!(
+        case,
+        Case::Committed(Commitment::PartialFill | Commitment::CaughtUp | Commitment::LargerOpening)
+    );
+    if partial {
+        eprintln!("CLOSE_BEFORE {case:?} paused={paused} all={all} positions={before:?}");
+        let observed = if case == Case::Committed(Commitment::CaughtUp) {
+            6
+        } else {
+            8
+        };
+        let net: Decimal = ctx
+            .node
+            .cache
+            .borrow()
+            .positions_open_refs(None, Some(&id), None, Some(&ctx.account_id), None)
+            .iter()
+            .map(|p| p.signed_decimal_qty())
+            .sum();
+        assert_eq!(net, Decimal::new(observed, 3));
+    }
     let result = ctx.execute_manual_command(&cmd, None).await;
+    if partial {
+        eprintln!("CLOSE_RESULT {case:?} error={:?}", result.as_ref().err());
+    }
     let unsafe_group = matches!(
         case,
         Case::External
@@ -410,6 +460,8 @@ async fn exercise(
                     batch.items.len(),
                     if case == Case::Partial {
                         2
+                    } else if partial {
+                        1
                     } else {
                         before.len()
                     }
@@ -422,6 +474,35 @@ async fn exercise(
                 }
             }
             other => panic!("missing close receipts: {other:?}"),
+        }
+    }
+    if partial {
+        // Include the close just sent in the next account image. Even when
+        // the native fill still lags, the same free quantity cannot be reused.
+        let state = state.as_ref().unwrap();
+        let residual = if case == Case::Committed(Commitment::PartialFill) {
+            "0.006"
+        } else {
+            "0.004"
+        };
+        if state.native_twap.lock().unwrap().exits.len() == 1 {
+            *state.current_qty.lock().unwrap() = Some(residual);
+            let retry = ctx.execute_manual_command(&cmd, None).await;
+            let err = if all {
+                let Some(ExchangeResult::CloseBatch(mut batch)) = retry.unwrap().exchange else {
+                    panic!("missing retry")
+                };
+                let CloseBatchOutcome::Failed(e) = batch.items.pop().unwrap().outcome else {
+                    panic!("spent twice")
+                };
+                e
+            } else {
+                retry.unwrap_err()
+            };
+            assert!(
+                err.message.contains(&format!("residual net={residual}")),
+                "{err}"
+            );
         }
     }
     let cache = ctx.node.cache.borrow();
@@ -460,12 +541,20 @@ async fn exercise(
         let expected = match case {
             Case::Partial => gross / Decimal::TWO,
             Case::Committed(Commitment::Terminal) => gross,
+            Case::Committed(Commitment::PartialFill | Commitment::CaughtUp) => Decimal::new(2, 3),
             Case::Committed(_) => Decimal::new(4, 3),
             _ => gross,
         };
         eprintln!(
             "{case:?} paused={paused} all={all} gross={gross} submitted={total} expected={expected}"
         );
+        if partial {
+            assert_eq!(closes.len(), 1);
+            assert_eq!(closes[0].strategy_id(), StrategyId::from("VELO-FIRST"));
+            let plans = state.as_ref().unwrap().native_twap.lock().unwrap();
+            assert_eq!((plans.submits, plans.cancels), (1, 0));
+            assert_eq!(plans.exits, vec![total]);
+        }
         assert_eq!(total, expected);
         if expected == gross {
             assert_eq!(
@@ -550,7 +639,6 @@ fn competing_close_reservations_limit_both_commands_in_active_and_reducing() {
         for all in [false, true] {
             for kind in [
                 Commitment::Twap,
-                Commitment::PartialFill,
                 Commitment::CancelAck,
                 Commitment::Terminal,
                 Commitment::VenueOnly,
@@ -575,6 +663,38 @@ fn competing_close_reservations_limit_both_commands_in_active_and_reducing() {
             }
         }
     }
+}
+
+fn partial_matrix(kind: Commitment) {
+    for paused in [false, true] {
+        for all in [false, true] {
+            run_isolated_local_test(move || async move {
+                let (host, _dir, http, ws, state) = mock_live_host(None, false, None, None).await;
+                host.run_hosted(move |ctx| {
+                    exercise(ctx, Case::Committed(kind), Some(state), paused, all)
+                })
+                .await
+                .unwrap();
+                http.abort();
+                ws.abort();
+            });
+        }
+    }
+}
+
+#[test]
+fn partial_exit_still_owes_unreflected_fill() {
+    partial_matrix(Commitment::PartialFill);
+}
+
+#[test]
+fn partial_exit_releases_only_after_catchup() {
+    partial_matrix(Commitment::CaughtUp);
+}
+
+#[test]
+fn partial_exit_from_larger_opening_uses_synced_position() {
+    partial_matrix(Commitment::LargerOpening);
 }
 
 fn paper_exit_pair(oco: bool) {

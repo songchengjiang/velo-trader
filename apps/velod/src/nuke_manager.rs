@@ -561,7 +561,9 @@ async fn cancel_twaps(
     let history = async |with_fills: bool| {
         timeout_at(deadline, async {
             if with_fills {
-                adapter.query_twap_progress().await
+                adapter
+                    .query_twap_progress_observed(|rows| ctx.record_twap_evidence(rows))
+                    .await
             } else {
                 adapter.query_twap_history().await
             }

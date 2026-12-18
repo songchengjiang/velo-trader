@@ -461,6 +461,7 @@ async fn spawn_minimal_mock_http(
                                         "0.001" => "50",
                                         "0.0015" => "75",
                                         "0.004" => "200",
+                                        "0.006" => "300",
                                         "0.008" => "400",
                                         "0.010" => "500",
                                         "0.01165" => "582.5",
@@ -557,7 +558,14 @@ async fn spawn_minimal_mock_http(
                         "frontendOpenOrders" | "openOrders" => {
                             json!(state.native_twap.lock().unwrap().orders)
                         }
-                        "userTwapSliceFills" => json!(state.native_twap.lock().unwrap().slices),
+                        "userTwapSliceFills" => {
+                            let pause = state.native_twap.lock().unwrap().slice_pause.take();
+                            if let Some((entered, resume)) = pause {
+                                entered.send(()).unwrap();
+                                let _ = resume.await;
+                            }
+                            json!(state.native_twap.lock().unwrap().slices)
+                        }
                         "userFills" | "userFillsByTime" | "historicalOrders" | "userFunding" => {
                             json!([])
                         }
@@ -748,20 +756,23 @@ async fn spawn_minimal_mock_ws(
                             let response_payload = match action_type {
                                 "twapOrder" => {
                                     let mut plans = state.native_twap.lock().unwrap();
-                                    plans.start = Some(
-                                        nautilus_core::time::get_atomic_clock_realtime()
-                                            .get_time_ms(),
-                                    );
+                                    let now = nautilus_core::time::get_atomic_clock_realtime()
+                                        .get_time_ms();
+                                    plans.start = Some(now);
+                                    let twap_id = 42 + plans.submits as u64;
+                                    plans.starts.insert(twap_id, now);
                                     plans.submits += 1;
                                     if !plans.ack {
                                         continue;
                                     }
-                                    json!({"type":"twapOrder","data":{"status":{"running":{"twapId":42}}}})
+                                    json!({"type":"twapOrder","data":{"status":{"running":{"twapId":twap_id}}}})
                                 }
                                 "twapCancel" => {
                                     let mut plans = state.native_twap.lock().unwrap();
                                     plans.cancels += 1;
-                                    if plans.terminate_on_cancel {
+                                    if let Some(rows) = plans.rows_after_cancel.take() {
+                                        plans.rows = Some(rows);
+                                    } else if plans.terminate_on_cancel {
                                         plans.rows = Some(vec![(42, "terminated")]);
                                     }
                                     json!({"type":"twapCancel", "data":{"status":"success"}})
@@ -824,7 +835,14 @@ async fn spawn_minimal_mock_ws(
                                         let is_ioc =
                                             o.pointer("/t/limit/tif").and_then(Value::as_str)
                                                 == Some("Ioc");
-                                        if is_ioc {
+                                        let fill_limit = {
+                                            let mut p = state.native_twap.lock().unwrap();
+                                            if o["r"].as_bool() == Some(true) && is_ioc {
+                                                p.exits.push(Decimal::from_str_exact(&sz).unwrap());
+                                            }
+                                            !is_ioc && std::mem::take(&mut p.fill_next_limit)
+                                        };
+                                        if is_ioc || fill_limit {
                                             let fill_ms = state.ioc_time_ms.load(Ordering::Acquire);
                                             // Match the account snapshot's entry price for close recovery.
                                             let fill_px =

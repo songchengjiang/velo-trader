@@ -167,8 +167,18 @@ impl HyperliquidAdapter {
     /// A slice can fill even after the terminal history event. Both sources
     /// overlap, and recent slices alone may omit earlier executions.
     pub async fn query_twap_progress(&self) -> VenueResult<Vec<VenueTwap>> {
+        self.query_twap_progress_observed(|_| {}).await
+    }
+
+    /// Observe validated account history before a slow, failed or canceled
+    /// slice query can hide it from the caller.
+    pub async fn query_twap_progress_observed(
+        &self,
+        observe: impl FnOnce(&[VenueTwap]),
+    ) -> VenueResult<Vec<VenueTwap>> {
         let handle = self.require_exec_handle()?;
         let mut history = query_history(&handle).await?;
+        observe(&history);
         if history.iter().any(|t| t.executed_quantity < t.quantity) {
             let response =
                 query_account(&handle, HyperliquidInfoRequestType::UserTwapSliceFills).await?;

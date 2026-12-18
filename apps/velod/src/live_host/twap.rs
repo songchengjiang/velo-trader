@@ -9,8 +9,9 @@ use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::QuoteTick,
     enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId},
+    identifiers::{ClientOrderId, InstrumentId, PositionId},
     instruments::{Instrument, InstrumentAny},
+    orders::Order,
     reports::ExecutionMassStatus,
 };
 use rust_decimal::Decimal;
@@ -41,8 +42,53 @@ pub(super) struct TwapBook {
     // immutable plan identity must agree across all reads on that account.
     progress: HashMap<u64, PlanProgress>,
     // Signed net at the covered quantities, including pre-existing positions.
-    position_basis: HashMap<String, Decimal>,
+    position_basis: HashMap<String, PositionBasis>,
     observation: u64,
+    readers: usize,
+}
+
+// A history read can be waiting for slice fills even after the exchange
+// has returned the raw candidates. Cancellation must retire the reader too.
+struct HistoryRead<'a>(&'a LiveNodeContext);
+
+impl Drop for HistoryRead<'_> {
+    fn drop(&mut self) {
+        let mut book = self.0.execution.twaps.borrow_mut();
+        book.readers -= 1;
+    }
+}
+
+struct PositionBasis {
+    net: Decimal,
+    // Cumulative signed fills, keyed by local order, at the same boundary as net.
+    ordinary: HashMap<ClientOrderId, Decimal>,
+    owner: Option<ReductionOwner>,
+}
+
+#[derive(Clone, Copy)]
+struct ReductionOwner {
+    pid: PositionId,
+    opening: ClientOrderId,
+    since_ns: u64,
+    adjustment: Decimal,
+    last_repair: Option<ClientOrderId>,
+}
+
+impl PositionBasis {
+    fn ordinary_delta(&self, current: &HashMap<ClientOrderId, Decimal>) -> Result<Decimal, String> {
+        // Do not infer a reverse trade from a missing order or a reset CID.
+        for (cid, previous) in &self.ordinary {
+            if !current.get(cid).is_some_and(|qty| {
+                qty.is_sign_positive() == previous.is_sign_positive() && qty.abs() >= previous.abs()
+            }) {
+                return Err(format!("Cannot verify prior ordinary fill {cid}"));
+            }
+        }
+        Ok(current
+            .iter()
+            .map(|(cid, qty)| *qty - self.ordinary.get(cid).copied().unwrap_or_default())
+            .sum())
+    }
 }
 
 struct PlanProgress {
@@ -222,7 +268,7 @@ pub(super) struct TwapSnapshot {
     restored: HashMap<u64, ProposedRiskOrder>,
     binding: Option<(ClientOrderId, u64)>,
     observation: u64,
-    settled: HashMap<String, Decimal>,
+    settled: HashMap<String, PositionBasis>,
 }
 
 impl TwapSnapshot {
@@ -387,23 +433,23 @@ impl LiveNodeContext {
     ) -> HashMap<ClientOrderId, Decimal> {
         let book = self.execution.twaps.borrow();
         book.live
-            .values()
-            .chain(book.pending.iter().map(|p| &p.hold))
-            .filter(|h| {
+            .iter()
+            .map(|(id, hold)| {
+                (
+                    hold,
+                    book.progress.get(id).map_or(Decimal::ZERO, |p| p.covered),
+                )
+            })
+            .chain(book.pending.iter().map(|p| (&p.hold, Decimal::ZERO)))
+            .filter(|(h, _)| {
                 h.local
                     && h.order.instrument_id == id
                     && h.order.side == side
                     && h.order.reduce_only
             })
-            .map(|h| {
-                (
-                    h.order.client_order_id,
-                    h.order.quantity
-                        - h.last
-                            .as_ref()
-                            .map_or(Decimal::ZERO, |r| r.executed_quantity),
-                )
-            })
+            // An observed slice still competes with other exits until the
+            // corresponding position movement has been verified.
+            .map(|(h, covered)| (h.order.client_order_id, h.order.quantity - covered))
             .collect()
     }
 
@@ -425,8 +471,16 @@ impl LiveNodeContext {
         Ok(())
     }
 
+    fn start_history_read(&self) -> HistoryRead<'_> {
+        let mut book = self.execution.twaps.borrow_mut();
+        book.readers += 1;
+        book.observation += 1;
+        HistoryRead(self)
+    }
+
     async fn twap_history(&self) -> Result<Vec<VenueTwap>, CommandError> {
         self.require_live_twap()?;
+        let _reading = self.start_history_read();
         let history = venue_query(
             self.venue
                 .require_adapter(self.primary_venue)?
@@ -448,10 +502,14 @@ impl LiveNodeContext {
             return Err(invalid("TWAP ID must be positive"));
         }
         self.require_live_twap()?;
+        let _reading = self.start_history_read();
         let history = venue_query(
             self.venue
                 .require_adapter(self.primary_venue)?
-                .query_twap_progress(),
+                .query_twap_progress_observed(|rows| {
+                    self.record_twap_evidence(rows);
+                    self.request_sync_if_changed(rows);
+                }),
             "exchange_query_timeout",
             "TWAP progress query timed out",
         )
@@ -617,14 +675,6 @@ impl LiveNodeContext {
         let cid = risk.client_order_id;
         // Capture this before dispatch: the private stream may already have
         // moved by the time either the ACK or the first history row arrives.
-        let net = self
-            .node
-            .cache
-            .borrow()
-            .positions_open_refs(None, Some(&inst.id()), None, Some(&self.account_id), None)
-            .iter()
-            .map(|p| p.signed_decimal_qty())
-            .sum();
         {
             let mut book = self.execution.twaps.borrow_mut();
             if !book
@@ -632,8 +682,37 @@ impl LiveNodeContext {
                 .values()
                 .any(|h| h.order.instrument_id == inst.id())
             {
-                book.position_basis
-                    .insert(inst.raw_symbol().to_string(), net);
+                let cache = self.node.cache.borrow();
+                let positions = cache.positions_open_refs(
+                    None,
+                    Some(&inst.id()),
+                    None,
+                    Some(&self.account_id),
+                    None,
+                );
+                let net = positions.iter().map(|p| p.signed_decimal_qty()).sum();
+                let owner = match positions.as_slice() {
+                    [p] if args.reduce_only
+                        && velo_engine_core::risk_guard::verified_position_owner(&cache, p) =>
+                    {
+                        Some(ReductionOwner {
+                            pid: p.id,
+                            opening: p.opening_order_id,
+                            since_ns: get_atomic_clock_realtime().get_time_ns().as_u64(),
+                            adjustment: Decimal::ZERO,
+                            last_repair: None,
+                        })
+                    }
+                    _ => None,
+                };
+                book.position_basis.insert(
+                    inst.raw_symbol().to_string(),
+                    PositionBasis {
+                        net,
+                        ordinary: self.ordinary_fills(inst.id()),
+                        owner,
+                    },
+                );
             }
         }
         self.execution.twaps.borrow_mut().pending = Some(PendingTwap {
@@ -919,7 +998,77 @@ impl LiveNodeContext {
     }
 
     pub(super) fn twap_snapshot_current(&self, snapshot: &TwapSnapshot) -> bool {
-        self.execution.twaps.borrow().observation == snapshot.observation
+        let book = self.execution.twaps.borrow();
+        !self.is_nuke_in_progress() && book.readers == 0 && book.observation == snapshot.observation
+    }
+
+    // Use the cumulative fill on each real order, including closed orders
+    // and partials. Nautilus synthetic position repairs are not ordinary trades.
+    fn ordinary_fills(&self, id: InstrumentId) -> HashMap<ClientOrderId, Decimal> {
+        self.node
+            .cache
+            .borrow()
+            .orders_refs(None, Some(&id), None, Some(&self.account_id), None)
+            .into_iter()
+            .filter(|o| !o.init_event().reconciliation && !o.filled_qty().is_zero())
+            .map(|o| {
+                let qty = o.filled_qty().as_decimal();
+                (
+                    o.client_order_id(),
+                    if o.order_side() == OrderSide::Buy {
+                        qty
+                    } else {
+                        -qty
+                    },
+                )
+            })
+            .collect()
+    }
+
+    // Nautilus books a net position repair under the manual desk, even for
+    // a single strategy position. It is a debit against the proven owner,
+    // never a second executable leg. Reject actual opposing orders or any
+    // unknown event, reused PID, multiple owners or mismatched delta.
+    pub(super) fn verified_twap_offset(&self, id: InstrumentId) -> Option<(PositionId, Decimal)> {
+        let cache = self.node.cache.borrow();
+        let inst = cache.instrument(&id)?;
+        let book = self.execution.twaps.borrow();
+        let proof = book.position_basis.get(inst.raw_symbol().as_str())?.owner?;
+        if proof.adjustment.is_zero() {
+            return None;
+        }
+        let positions =
+            cache.positions_open_refs(None, Some(&id), None, Some(&self.account_id), None);
+        if positions.len() != 2 {
+            return None;
+        }
+        let owner = positions.iter().find(|p| p.id == proof.pid)?;
+        let repair = positions.iter().find(|p| p.id != proof.pid)?;
+        if owner.opening_order_id != proof.opening
+            || !velo_engine_core::risk_guard::verified_position_owner(&cache, owner)
+            || owner.signed_decimal_qty().is_sign_positive() == proof.adjustment.is_sign_positive()
+            || owner.quantity.as_decimal() < proof.adjustment.abs()
+            || repair.signed_decimal_qty() != proof.adjustment
+            || repair.strategy_id.as_str() != crate::manual_desk::MANUAL_DESK_STRATEGY_ID
+            || repair.events.last()?.client_order_id != proof.last_repair?
+            || !repair.events.iter().all(|e| {
+                e.ts_init.as_u64() >= proof.since_ns
+                    && e.account_id == self.account_id
+                    && e.instrument_id == id
+                    && e.strategy_id == repair.strategy_id
+                    && e.position_id == Some(repair.id)
+                    && e.venue_order_id.as_str() == e.client_order_id.as_str()
+                    && (e.order_side == OrderSide::Buy) == proof.adjustment.is_sign_positive()
+                    && cache.order(&e.client_order_id).is_some_and(|o| {
+                        o.init_event().reconciliation
+                            && o.instrument_id() == id
+                            && o.account_id() == Some(self.account_id)
+                    })
+            })
+        {
+            return None;
+        }
+        Some((repair.id, proof.adjustment.abs()))
     }
 
     // A fresh HTTP response can still report the same old position as Cache.
@@ -956,7 +1105,9 @@ impl LiveNodeContext {
         }
         for (coin, (delta, terminal)) in changes {
             let actual = positions.get(coin).copied().unwrap_or_default();
-            let Some(&prior) = book.position_basis.get(coin) else {
+            let instrument = self.resolve_instrument(coin).map_err(|e| e.message)?.id();
+            let ordinary = self.ordinary_fills(instrument);
+            let Some(prior) = book.position_basis.get(coin) else {
                 // Existing venue plans at startup are already in the initial
                 // account image. Never bootstrap from a known-lagging history.
                 if book.progress.values().any(|p| {
@@ -969,21 +1120,58 @@ impl LiveNodeContext {
                 }) {
                     return Err(format!("Waiting for initial TWAP history for {coin}"));
                 }
-                snapshot.settled.insert(coin.to_owned(), actual);
+                snapshot.settled.insert(
+                    coin.to_owned(),
+                    PositionBasis {
+                        net: actual,
+                        ordinary,
+                        owner: None,
+                    },
+                );
                 continue;
             };
-            let expected = prior + delta;
-            let caught_up = if delta > Decimal::ZERO {
-                actual >= expected
-            } else if delta < Decimal::ZERO {
-                actual <= expected
-            } else {
-                actual == expected
-            };
-            if caught_up {
-                // Advance by the proven delta only. The position
-                // can already include slices that history has not shown us.
-                snapshot.settled.insert(coin.to_owned(), expected);
+            let expected = prior.net + prior.ordinary_delta(&ordinary)? + delta;
+            if actual == expected {
+                let mut owner = prior.owner;
+                for (&id, progress) in &book.progress {
+                    if progress.highest.coin != coin || progress.delta().is_zero() {
+                        continue;
+                    }
+                    if !book
+                        .live
+                        .get(&id)
+                        .is_some_and(|h| h.local && h.order.reduce_only)
+                    {
+                        owner = None;
+                        break;
+                    }
+                    if let Some(p) = owner.as_mut() {
+                        p.adjustment += progress.delta();
+                    }
+                }
+                if let Some(proof) = owner.as_mut() {
+                    // Pin the actual repair in this image. A later unrelated
+                    // adjustment of the same size cannot inherit this proof.
+                    proof.last_repair = cache
+                        .positions_open_refs(
+                            None,
+                            Some(&instrument),
+                            None,
+                            Some(&self.account_id),
+                            None,
+                        )
+                        .iter()
+                        .find(|p| p.id != proof.pid && p.signed_decimal_qty() == proof.adjustment)
+                        .and_then(|p| p.events.last().map(|e| e.client_order_id));
+                }
+                snapshot.settled.insert(
+                    coin.to_owned(),
+                    PositionBasis {
+                        net: actual,
+                        ordinary,
+                        owner,
+                    },
+                );
             } else if terminal {
                 return Err(format!(
                     "TWAP fills not reflected in {coin} position: expected {expected}, observed {actual}"
