@@ -756,6 +756,220 @@ mod tests {
     }
 
     #[test]
+    fn risk_queue_opening_is_denied_after_callback_fault_and_run_teardown() {
+        exercise_risk_queue(true);
+    }
+
+    #[test]
+    fn risk_queue_healthy_strategy_still_fills() {
+        exercise_risk_queue(false);
+    }
+
+    fn exercise_risk_queue(fault: bool) {
+        use crate::{local::new_shared_live_state, strategies::VeloStrategySupervisor};
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, switchboard::get_quotes_topic},
+            runner::{get_trading_cmd_sender, replace_exec_cmd_sender},
+        };
+        use nautilus_live::runner::AsyncTradingCommandSender;
+        use nautilus_model::{
+            enums::OrderStatus, events::OrderEventAny, identifiers::TraderId, types::Money,
+        };
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+        use tokio::time::timeout;
+        use velo_command::{command::StratCmd, protocol::Environment, strategy::StrategyState};
+        use velod::live_host::{LIVE_NODE_TEST_LOCK, LiveNodeHost};
+
+        let _lock = LIVE_NODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("strategies")).unwrap();
+        std::fs::write(
+            dir.path().join("strategies/deferred.ts"),
+            r#"
+            let sent = false;
+            export default {
+                on_quote(ctx) {
+                    if (sent) return;
+                    sent = true;
+                    ctx.trade.market({ side: "BUY", amount: "0.01" });
+                    ctx.trade.cancel({ order_id: "MISSING" });
+                },
+                on_order_event(ctx, ev) {
+                    if (FAIL && ev.type === "OrderDenied") throw Error("fault after local denial");
+                }
+            };
+        "#
+            .replace("FAIL", if fault { "true" } else { "false" }),
+        )
+        .unwrap();
+
+        let exercise = |ctx: velod::live_host::LiveNodeContext| async move {
+            let limit = Duration::from_secs(5);
+            ctx.wait_until_running(limit).await?;
+            let supervisor = VeloStrategySupervisor::new(SupervisorBackend::Live {
+                environment: Environment::Paper,
+                state: new_shared_live_state(ctx.clone(), true, None),
+            });
+            let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+            let quote = timeout(limit, async {
+                loop {
+                    if let Some(q) = ctx.node.cache.borrow().quote(&btc).copied() {
+                        break q;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            // Keep Nautilus's real deferred sender and dispatch context. Only the
+            // timing of the runner's first receive is controlled by the fixture.
+            let original = get_trading_cmd_sender();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            replace_exec_cmd_sender(Arc::new(AsyncTradingCommandSender::new(tx)));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let observed = events.clone();
+            msgbus::subscribe_order_events(
+                "events.order.*".into(),
+                msgbus::TypedHandler::from(move |ev: &OrderEventAny| {
+                    observed.borrow_mut().push(ev.clone())
+                }),
+                None,
+            );
+            supervisor
+                .handle(
+                    &StratCmd::Start {
+                        name: "deferred".into(),
+                        symbol: Some("BTC".into()),
+                        bind: vec![],
+                        candle: None,
+                        bar_source: None,
+                        params: vec![],
+                    },
+                    None,
+                    Some(dir.path()),
+                )
+                .await
+                .unwrap();
+            let mut status = supervisor.runs.borrow().entries[0].status.clone();
+            timeout(
+                limit,
+                status.wait_for(|s| s.state != StrategyState::Starting),
+            )
+            .await??;
+            msgbus::publish_quote(get_quotes_topic(btc), &quote);
+            let held = timeout(limit, rx.recv())
+                .await?
+                .expect("a real risk command");
+            replace_exec_cmd_sender(original);
+            let (cid, sid) = {
+                let events = events.borrow();
+                let [OrderEventAny::Initialized(order)] = events.as_slice() else {
+                    panic!("expected only Initialized: {events:?}")
+                };
+                (order.client_order_id, order.strategy_id)
+            };
+            assert_eq!(
+                sid.as_str(),
+                format!("VELO-STRAT-{}", status.borrow().run_id)
+            );
+            if fault {
+                // finish_run publishes Faulted only after the live loop returned
+                // and dropped AsyncHost, including its PaperRun registration.
+                let failed = timeout(
+                    limit,
+                    status.wait_for(|s| s.state == StrategyState::Faulted),
+                )
+                .await??;
+                let reason = failed.last_error.as_deref().unwrap();
+                assert!(
+                    reason.contains("fault after local denial")
+                        && reason.contains("1 order(s) awaiting terminal confirmation"),
+                    "{reason}"
+                );
+            } else {
+                assert_eq!(status.borrow().state, StrategyState::Running);
+            }
+            {
+                let cache = ctx.node.cache.borrow();
+                let order = cache.order_ref(&cid).unwrap();
+                assert_eq!(order.status(), OrderStatus::Initialized);
+                assert!(!cache.is_order_dispatched(&cid));
+                assert!(order.venue_order_id().is_none());
+            }
+            let risk = ctx.risk_gate();
+            assert!(!risk.is_paused());
+            assert_eq!(risk.status().open_orders_count, 1);
+            assert!(risk.status().total_open_notional > rust_decimal::Decimal::ZERO);
+            let mut first = true;
+            held.dispatch_trading(|msg| {
+                if first {
+                    first = false;
+                    assert_eq!(msg.endpoint(), MessagingSwitchboard::risk_engine_execute());
+                    assert!(matches!(msg.command(), TradingCommand::SubmitOrder(c)
+                        if c.client_order_id == cid && c.strategy_id == sid));
+                }
+            });
+            assert!(!first);
+            timeout(limit, async {
+                while !ctx.node.cache.borrow().order_ref(&cid).unwrap().is_closed() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let events = events.borrow();
+            let cache = ctx.node.cache.borrow();
+            let order = cache.order_ref(&cid).unwrap();
+            if fault {
+                assert_eq!(order.status(), OrderStatus::Denied, "{events:?}");
+                assert!(
+                    matches!(events.as_slice(), [OrderEventAny::Initialized(_), OrderEventAny::Denied(e)]
+                        if e.client_order_id == cid && e.strategy_id == sid
+                            && e.reason.as_str().contains("Paper"))
+                );
+                assert!(order.filled_qty().is_zero());
+                assert_eq!(cache.positions_open_count(None, None, None, None, None), 0);
+                assert_eq!(
+                    ctx.cancel_strategy_orders_on_fault(sid, status.borrow().run_epoch),
+                    0
+                );
+            } else {
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, OrderEventAny::Submitted(_)))
+                );
+                assert_eq!(cache.positions_open_count(None, None, None, None, None), 1);
+            }
+            assert_eq!(risk.status().open_orders_count, 0);
+            assert_eq!(
+                risk.status().total_open_notional,
+                rust_decimal::Decimal::ZERO
+            );
+            Ok(())
+        };
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let host = LiveNodeHost::build_paper(
+                TraderId::from("PAPER-RISK-001"),
+                Venue::from("HYPERLIQUID"),
+                Money::from("100000 USDC"),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            host.run_hosted(exercise).await.unwrap();
+        });
+    }
+
+    #[test]
     fn cold_orders_bound_real_cache_candidates_history_and_sparse_buckets() {
         use nautilus_common::cache::Cache;
         use nautilus_core::{UUID4, UnixNanos};
