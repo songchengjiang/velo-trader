@@ -48,7 +48,7 @@ use projection::ExposureView;
 use rate_limits::RateLimits;
 use reserve::OpenOrderReserve;
 
-pub use controls::RiskLimitUpdate;
+pub use controls::{PreparedResume, ResumeEpoch, RiskLimitUpdate};
 pub use policy::{
     OpeningPriceCheck, OrderBookFreshness, extract_opening_price_checks, quote_budget_remaining,
 };
@@ -119,6 +119,8 @@ struct GateInner {
     persistence_error: Option<CommandError>,
     shutting_down: bool,
     session_paused: bool,
+    emergency_latched: bool,
+    resume_pending: bool,
     config: PersistedRiskConfig,
     ledger: ExposureView,
     rates: RateLimits,
@@ -154,6 +156,8 @@ impl GateInner {
     fn paused(&self) -> bool {
         self.config.paused
             || self.session_paused
+            || self.emergency_latched
+            || self.resume_pending
             || self.breach.is_some()
             || self.persistence_error.is_some()
     }
@@ -176,6 +180,8 @@ impl GateInner {
             persistence_error: None,
             shutting_down: false,
             session_paused: false,
+            emergency_latched: false,
+            resume_pending: false,
             config,
             ledger: ExposureView::default(),
             rates,
@@ -409,6 +415,7 @@ impl VeloRiskGuard {
         inner.awaiting_equity = false;
         inner.shutting_down = false;
         inner.session_paused = false;
+        inner.emergency_latched = false;
         inner.breach = None;
         inner.invalidate_openings();
         self.signals.refresh_positions(&inner.ledger);

@@ -186,6 +186,7 @@ pub(super) fn execute_strategy_query(
                     pending_count: 0,
                     native_unconfirmed_count: 0,
                     orphan_open_order_count: 0,
+                    unverified_fault_orders: 0,
                     account_configured: false,
                     funding_unsettled: false,
                     execution_connected: false,

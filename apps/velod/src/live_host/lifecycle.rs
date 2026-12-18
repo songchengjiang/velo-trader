@@ -384,6 +384,9 @@ fn spawn_ready_watcher(
 ) -> WatcherGuard {
     WatcherGuard::new(tokio::task::spawn_local(async move {
         let _order_audit_guard = subscribe_order_audit_and_equity(&ready_ctx);
+        let _fault_monitor = WatcherGuard::new(tokio::task::spawn_local(
+            ready_ctx.clone().monitor_fault_orders(),
+        ));
         let (mut changes, manual_sid, mut claimed) = (
             None,
             StrategyId::from(MANUAL_DESK_STRATEGY_ID),

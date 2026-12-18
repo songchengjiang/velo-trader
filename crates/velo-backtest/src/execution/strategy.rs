@@ -736,6 +736,7 @@ pub fn answer_backtest_query_with_risk(
             pending_count: 0,
             native_unconfirmed_count: 0,
             orphan_open_order_count: 0,
+            unverified_fault_orders: 0,
             account_configured: true,
             funding_unsettled: false,
             execution_connected: true,

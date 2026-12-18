@@ -122,10 +122,14 @@ impl LiveNodeContext {
     async fn run_account_recovery_locked(&self) -> Result<(), String> {
         if !self.venue.live_execution_enabled || self.venue.adapter.is_none() {
             self.execution.risk_gate.set_reconcile_blocking(false);
+            self.service_fault_orders(true);
             return Ok(());
         }
         self.execution.risk_gate.set_reconcile_blocking(true);
         let result = self.sync_reconciled_account().await;
+        if result.is_ok() {
+            self.service_fault_orders(true);
+        }
         self.execution
             .risk_gate
             .set_reconcile_blocking(result.is_err());
